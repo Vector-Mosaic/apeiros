@@ -359,9 +359,21 @@ out.
 
 ## Potential proof or disproof
 
-Any Candidate purporting to prove or disprove RH receives Candidate A1
-protection immediately. Preserve it privately and do not let author confidence,
-formal output, a green test, or process state clear the hold.
+State the strongest mathematical reach warranted by the exact hypotheses,
+domain, normalization, dependencies, and composition. When a Candidate
+purports to prove or disprove RH, record that meaning through v3
+`complete_target_claim`; the Candidate and OPEN A1 are then preserved
+atomically. Do not wait for proof-material linkage, review preparation,
+confidence, source readiness, formal output, or a green test before triage.
+Those facts belong to the verification that follows. Structural authority,
+atomicity, and Store integrity still apply.
+
+Use a fresh-context advisory maximum-reach review only when material
+uncertainty or a consequential narrowing, rejection, or abandonment warrants
+an independent semantic challenge. It is not required for every negative
+judgment and cannot write Mission state or establish truth. A later Candidate
+revision may explicitly retract, demote, or correct its current complete-target
+reach with mathematical basis; the earlier revision and A1 remain preserved.
 
 Before any canonical admission could be considered, require:
 

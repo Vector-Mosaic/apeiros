@@ -378,13 +378,22 @@ _EXISTING_CAPTURE_SCOPE = _closed(
         "coverage": _enum("partial_artifact", "complete_artifact"),
     }
 )
+_ADOPTED_NATIVE_LINEAGE = _closed(
+    {
+        "material_kind": _enum("assignment", "output"),
+        "parent_thread_id": _TEXT,
+        "child_thread_id": _TEXT,
+    }
+)
 _ADOPTED_ROOT_CAPTURE_SCOPE = _closed(
     {
         "adopted_root_material": _closed(
             {
                 "channel": _TEXT,
                 "content": _TEXT,
-            }
+                "native_lineage": _ADOPTED_NATIVE_LINEAGE,
+            },
+            required=("channel", "content"),
         ),
         "exact_scope": _TEXT,
         "coverage": _enum("partial_artifact", "complete_artifact"),
@@ -449,6 +458,12 @@ _CANDIDATE_GENEALOGY = _closed(
         "candidate": _CANDIDATE_SELECTOR,
     }
 )
+_COMPLETE_TARGET_CLAIM = _closed(
+    {
+        "target": {"const": "riemann_hypothesis"},
+        "disposition": _enum("proof", "disproof"),
+    }
+)
 _CANDIDATE_INPUT = _closed(
     {
         "candidate_id": _CANDIDATE_RECORD_ID,
@@ -480,6 +495,7 @@ _CANDIDATE_INPUT = _closed(
         "limitations": _TEXTS,
         "non_inferences": _TEXTS,
         "genealogy": _array(_CANDIDATE_GENEALOGY),
+        "complete_target_claim": _COMPLETE_TARGET_CLAIM,
     },
     required=("candidate_id", "proposal_kind", "exact_statement", "standing"),
 )
@@ -964,6 +980,10 @@ _MODEL_INPUT_EXAMPLES: Mapping[str, Sequence[Mapping[str, Any]]] = {
                 },
                 "mechanism": "A purported unconditional argument for every nontrivial zero.",
                 "scope_and_reach": "Complete proof of the Riemann Hypothesis.",
+                "complete_target_claim": {
+                    "target": "riemann_hypothesis",
+                    "disposition": "proof",
+                },
                 "non_inferences": [
                     "Do not infer that RH is proved or that the Candidate has survived review."
                 ],
@@ -1177,10 +1197,12 @@ _CANDIDATE_A1_RESULT = _closed(
                 "kind": {"const": "candidate"},
                 "identity": _TEXT,
                 "revision": {"type": "integer", "minimum": 1},
+                "payload_sha256": _LOWER_SHA256,
             }
         ),
         "retrieval_handle": _TEXT,
         "classification": _enum("purported_complete_rh_proof_or_disproof"),
+        "disposition": _enum("proof", "disproof", "legacy_unspecified"),
         "hold_lifecycle": _enum("open"),
     }
 )
@@ -2185,6 +2207,13 @@ def validate_semantic_result(operation: str, value: Mapping[str, Any]) -> Mappin
         # every other result location and for every semantic request.
         for item in owner_fact_view["result"]["formal_requests"]:
             item.pop("selected_bet_sha256")
+    if operation == RECORD_CANDIDATE and owner_fact_view.get("status") == "completed":
+        # An OPEN A1 result must name the exact Candidate revision held for
+        # review.  Its digest is an owner-derived retrieval selector, not
+        # model-authored proof material or general custody accounting.
+        open_candidate_a1 = owner_fact_view["result"]["open_candidate_a1"]
+        if open_candidate_a1 is not None:
+            open_candidate_a1["candidate_ref"].pop("payload_sha256")
     forbidden = _owner_fact_violation(owner_fact_view)
     if forbidden and forbidden[0].endswith(("_base64", "_sha256", "_byte_length")):
         raise MissionOperationContractError(

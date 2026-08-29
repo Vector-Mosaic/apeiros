@@ -34,7 +34,10 @@ from research_attempt_adapter import (  # noqa: E402
     sha256_file,
 )
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
-from research_core.candidate_revision import prepare_candidate_revision  # noqa: E402
+from research_core.candidate_revision import (  # noqa: E402
+    _prepare_candidate_revision_v2_legacy_document,
+    prepare_candidate_revision,
+)
 from research_core.evidence_store import EvidenceCAS  # noqa: E402
 from research_core.formal_session import (  # noqa: E402
     _current_formal_request,
@@ -67,6 +70,7 @@ from research_core.mission_owner import (  # noqa: E402
     SUCCESSOR_MISSION_OBJECTIVE,
     successor_mission_contract,
 )
+from research_core.research_model import deep_thaw  # noqa: E402
 from research_core.mission_operation_contract import (  # noqa: E402
     CHECKPOINT,
     INTERPRET_MATERIAL,
@@ -4144,6 +4148,10 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             ),
             "mechanism": "A purported unconditional argument proves RH.",
             "scope_and_reach": "complete proof of the Riemann Hypothesis",
+            "complete_target_claim": {
+                "target": "riemann_hypothesis",
+                "disposition": "proof",
+            },
             "standing": {
                 "status": "open",
                 "basis": "The purported proof requires adversarial review.",
@@ -4160,6 +4168,10 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertEqual(
             purported_complete["status"], "completed", purported_complete
         )
+        complete_stored = self.store.read_candidate_revision(
+            mission_id="mission.1",
+            candidate_id="candidate.direct-result-complete-rh",
+        )
         self.assertEqual(
             purported_complete["result"]["open_candidate_a1"],
             {
@@ -4167,11 +4179,13 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     "kind": "candidate",
                     "identity": "candidate.direct-result-complete-rh",
                     "revision": 1,
+                    "payload_sha256": complete_stored["payload_digest"],
                 },
                 "retrieval_handle": (
                     "candidate:candidate.direct-result-complete-rh@1"
                 ),
                 "classification": "purported_complete_rh_proof_or_disproof",
+                "disposition": "proof",
                 "hold_lifecycle": "open",
             },
         )
@@ -4182,6 +4196,182 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             executive_epoch_id=epoch_id,
         )
         self.assertEqual(replay, purported_complete)
+
+    def test_record_candidate_v3_uses_only_structured_complete_target_claim(self) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+
+        text_only = self._execute(
+            RECORD_CANDIDATE,
+            {
+                "candidate_id": "candidate:candidate.direct-v3-text-only",
+                "proposal_kind": "proof_architecture",
+                "exact_statement": "This purported argument proves RH.",
+                "mechanism": "A text-only purported proof architecture.",
+                "scope_and_reach": "complete proof of the Riemann Hypothesis",
+                "standing": {
+                    "status": "open",
+                    "basis": "The text-only scope remains an ordinary v3 Candidate.",
+                },
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(text_only["status"], "completed", text_only)
+        self.assertIsNone(text_only["result"]["open_candidate_a1"])
+        text_only_stored = self.store.read_candidate_revision(
+            mission_id="mission.1",
+            candidate_id="candidate.direct-v3-text-only",
+        )
+        self.assertEqual(text_only_stored["payload"]["schema_version"], 3)
+        self.assertNotIn("complete_target_claim", text_only_stored["payload"])
+
+        disproof = self._execute(
+            RECORD_CANDIDATE,
+            {
+                "candidate_id": "candidate:candidate.direct-v3-disproof",
+                "proposal_kind": "mathematical_statement",
+                "exact_statement": "One exact target-facing result requires review.",
+                "standing": {
+                    "status": "open",
+                    "basis": "No proof material is required in this semantic request.",
+                },
+                "complete_target_claim": {
+                    "target": "riemann_hypothesis",
+                    "disposition": "disproof",
+                },
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(disproof["status"], "completed", disproof)
+        disproof_a1 = disproof["result"]["open_candidate_a1"]
+        self.assertEqual(disproof_a1["disposition"], "disproof")
+        self.assertEqual(
+            disproof_a1["retrieval_handle"],
+            "candidate:candidate.direct-v3-disproof@1",
+        )
+        disproof_stored = self.store.read_candidate_revision(
+            mission_id="mission.1",
+            candidate_id="candidate.direct-v3-disproof",
+        )
+        self.assertEqual(
+            disproof_a1["candidate_ref"]["payload_sha256"],
+            disproof_stored["payload_digest"],
+        )
+        self.assertEqual(
+            set(disproof["result"]),
+            {"record_id", "revision", "semantic_summary", "open_candidate_a1"},
+        )
+
+    def test_record_candidate_advances_legacy_v2_to_v3_without_regex_a1(self) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        authority = self.interface._direct_epoch_authority(epoch_id)
+        legacy_v2 = _prepare_candidate_revision_v2_legacy_document(
+            authority=authority,
+            candidate_id="candidate.direct-v2-upgrade",
+            proposal_kind="proof_architecture",
+            exact_statement="This purported argument proves RH.",
+            mechanism="A legacy purported proof architecture.",
+            standing={
+                "status": "open",
+                "basis": "Legacy v2 uses its historical conservative detector.",
+            },
+            scope_and_reach="complete proof of the Riemann Hypothesis",
+            repo_root=REPO_ROOT,
+        )
+        metadata = self.store.read_metadata()
+        legacy_payload = deep_thaw(legacy_v2.document)
+        legacy_digest = canonical_payload(legacy_payload).sha256
+        auxiliary_writes, evidence_advances = (
+            self.store._prepare_successor_candidate_a1_projection(
+                candidate_id="candidate.direct-v2-upgrade",
+                candidate_payload=legacy_payload,
+                candidate_digest=legacy_digest,
+                actor="test.direct-v2-upgrade",
+                expected_canonical_authority_digest=str(
+                    metadata["canonical_authority_digest"]
+                ),
+            )
+        )
+        legacy_write = RevisionWrite(
+            TypedWorkspaceId(
+                IdentityKind.CANDIDATE, "candidate.direct-v2-upgrade"
+            ),
+            legacy_payload,
+            expected_revision=None,
+        )
+        # Materialize retained v2 history through the explicit fixture-only
+        # storage primitive, never through the current Candidate write API.
+        with mock.patch.object(
+            self.store,
+            "_validate_current_successor_candidate_a1",
+            return_value=None,
+        ):
+            self.store._apply_successor_storage_command(
+                family=RevisionCommandFamily.CANDIDATE,
+                lease=self.interface._writer_lease(),
+                command_id="test.direct-v2-upgrade.historical-fixture",
+                actor="test.direct-v2-upgrade",
+                command_kind="commit_candidate_revision",
+                executive_epoch_id=epoch_id,
+                request={
+                    "mission_id": "mission.1",
+                    "candidate_id": "candidate.direct-v2-upgrade",
+                    "historical_fixture": True,
+                },
+                semantic_payload=legacy_payload,
+                writes=(legacy_write,),
+                auxiliary_writes=auxiliary_writes,
+                evidence_head_advances=evidence_advances,
+                target_head_key=legacy_write.object_id.key,
+                expected_target_revision=None,
+                expected_target_payload_digest=None,
+                dependency_heads=None,
+                expected_canonical_authority_digest=str(
+                    metadata["canonical_authority_digest"]
+                ),
+            )
+        stored_v2 = self.store.read_candidate_revision(
+            mission_id="mission.1",
+            candidate_id="candidate.direct-v2-upgrade",
+        )
+        self.assertEqual(stored_v2["payload"]["schema_version"], 2)
+        legacy_projection = self.interface.reconstruct()["recovery_opening"][
+            "open_candidate_a1"
+        ]
+        self.assertEqual(len(legacy_projection), 1)
+        self.assertEqual(legacy_projection[0]["disposition"], "legacy_unspecified")
+
+        upgraded = self._execute(
+            RECORD_CANDIDATE,
+            {
+                "candidate_id": "candidate:candidate.direct-v2-upgrade",
+                "proposal_kind": "proof_architecture",
+                "exact_statement": "This purported argument proves RH.",
+                "mechanism": "A legacy purported proof architecture.",
+                "standing": {
+                    "status": "open",
+                    "basis": "Legacy v2 uses its historical conservative detector.",
+                },
+                "scope_and_reach": "complete proof of the Riemann Hypothesis",
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(upgraded["status"], "completed", upgraded)
+        self.assertEqual(upgraded["result"]["revision"], 2)
+        self.assertIsNone(upgraded["result"]["open_candidate_a1"])
+        current = self.store.read_candidate_revision(
+            mission_id="mission.1",
+            candidate_id="candidate.direct-v2-upgrade",
+        )
+        self.assertEqual(current["payload"]["schema_version"], 3)
+        self.assertNotIn("complete_target_claim", current["payload"])
+        retained = self.interface.reconstruct()["recovery_opening"][
+            "open_candidate_a1"
+        ]
+        self.assertEqual(len(retained), 1)
+        self.assertEqual(retained[0]["candidate_ref"]["revision"], 1)
+        self.assertEqual(retained[0]["disposition"], "legacy_unspecified")
 
     def test_purported_complete_rh_candidate_atomically_opens_a1(self) -> None:
         epoch_id = self._authorize()
@@ -4197,6 +4387,10 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 "A purported unconditional argument proves the exact statement."
             ),
             "scope_and_reach": "complete proof of the Riemann Hypothesis",
+            "complete_target_claim": {
+                "target": "riemann_hypothesis",
+                "disposition": "proof",
+            },
             "standing": {
                 "status": "open",
                 "basis": "The purported complete argument requires adversarial review.",
@@ -4253,6 +4447,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             {
                 "candidate_ref": candidate_delta["current_reference"],
                 "classification": "purported_complete_rh_proof_or_disproof",
+                "disposition": "proof",
                 "hold_lifecycle": "open",
                 "canonical_effect": "none",
                 "mathematical_effect": "none",
@@ -4267,6 +4462,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                         "candidate:candidate.direct-complete-rh@1"
                     ),
                     "classification": "purported_complete_rh_proof_or_disproof",
+                    "disposition": "proof",
                     "hold_lifecycle": "open",
                     "canonical_effect": "none",
                     "mathematical_effect": "none",
@@ -4374,6 +4570,10 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             ),
             "mechanism": "Purported complete argument revision one.",
             "scope_and_reach": "complete proof of the Riemann Hypothesis",
+            "complete_target_claim": {
+                "target": "riemann_hypothesis",
+                "disposition": "proof",
+            },
             "standing": {
                 "status": "open",
                 "basis": "Independent reconstruction is still required.",
@@ -4920,6 +5120,216 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
         self.assertEqual(artifact.content_bytes, exact_content.encode("utf-8"))
         self.assertEqual(self.interface._pending_capture_locators(), ())
+
+    def test_adopted_native_assignment_recovery_preserves_exact_lineage(self) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        content = "Investigate the exact local obstruction in the delegated branch."
+        parent_thread_id = "thread:researcher:assignment-parent"
+        child_thread_id = "thread:researcher:assignment-child"
+        lineage = {
+            "material_kind": "assignment",
+            "parent_thread_id": parent_thread_id,
+            "child_thread_id": child_thread_id,
+        }
+        semantic_input = {
+            "evidence_id": "evidence:recovered-native-assignment",
+            "capture_scopes": [
+                {
+                    "adopted_root_material": {
+                        "channel": "native_assignment",
+                        "content": content,
+                        "native_lineage": lineage,
+                    },
+                    "exact_scope": "The complete delegated assignment.",
+                    "coverage": "complete_artifact",
+                }
+            ],
+            "interpretation": "The worker received this exact bounded assignment.",
+            "scope": "The exact recovered native assignment only.",
+            "strength": "source",
+            "limitations": ["No worker output is inferred from its assignment."],
+            "significance": "The assignment lineage is available for recovery.",
+        }
+
+        wrong_channel = json.loads(json.dumps(semantic_input))
+        wrong_channel["capture_scopes"][0]["adopted_root_material"][
+            "channel"
+        ] = "native_output"
+        rejected = self._execute(
+            INTERPRET_MATERIAL,
+            wrong_channel,
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(rejected["status"], "rejected", rejected)
+        self.assertEqual(self.store.list_mission_raw_captures("mission.1"), ())
+
+        interpreted = self._execute(
+            INTERPRET_MATERIAL,
+            semantic_input,
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(interpreted["status"], "completed", interpreted)
+        expected_observation_id = hashlib.sha256(
+            canonical_json_bytes(
+                {
+                    "materialKind": "assignment",
+                    "content": content,
+                    "rootThreadId": self.goal_thread_id,
+                    "parentThreadId": parent_thread_id,
+                    "childThreadId": child_thread_id,
+                }
+            )
+        ).hexdigest()
+        evidence = read_evidence_meaning(
+            self.store,
+            evidence_id="recovered-native-assignment",
+        )
+        self.assertEqual(len(evidence.sources), 1)
+        capture_id = evidence.sources[0].capture_id
+        capture = read_raw_capture(self.store, capture_id=capture_id)
+        self.assertEqual(capture.capture_kind, "assignment")
+        self.assertEqual(capture.observation_id, expected_observation_id)
+        self.assertEqual(capture.assignment_id, child_thread_id)
+        self.assertEqual(
+            capture.provenance,
+            {
+                "bridge": "native_host_observation",
+                "observation_id": expected_observation_id,
+                "material_kind": "assignment",
+                "root_thread_id": self.goal_thread_id,
+                "parent_thread_id": parent_thread_id,
+                "child_thread_id": child_thread_id,
+            },
+        )
+        self.assertEqual(capture.artifacts[0].role, "native_assignment")
+        self.assertEqual(
+            capture.artifacts[0].logical_name,
+            f"{expected_observation_id}.assignment.txt",
+        )
+
+        replay = self.interface.capture_native_material_observation(
+            {
+                "observationId": expected_observation_id,
+                "materialKind": "assignment",
+                "content": content,
+                "rootThreadId": self.goal_thread_id,
+                "parentThreadId": parent_thread_id,
+                "childThreadId": child_thread_id,
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(replay["material_id"], f"capture:{capture_id}")
+        self.assertEqual(len(self.store.list_mission_raw_captures("mission.1")), 1)
+
+        retrieved = self._execute(
+            RETRIEVE,
+            {
+                "mode": "read",
+                "purpose": "Read the exact recovered assignment lineage.",
+                "ids": [f"capture:{capture_id}"],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        readable = json.loads(retrieved["result"]["items"][0]["readable_content"])
+        self.assertEqual(readable["capture_kind"], "assignment")
+        self.assertEqual(readable["observation_id"], expected_observation_id)
+        self.assertEqual(readable["assignment_id"], child_thread_id)
+        self.assertEqual(
+            readable["native_lineage"],
+            {
+                "parent_thread_id": parent_thread_id,
+                "child_thread_id": child_thread_id,
+            },
+        )
+        descriptor = next(
+            item
+            for item in self.interface.reconstruct()["recovery_opening"][
+                "raw_captures"
+            ]
+            if item["capture_id"] == capture_id
+        )
+        self.assertEqual(descriptor["capture_kind"], "assignment")
+        self.assertEqual(descriptor["observation_id"], expected_observation_id)
+        self.assertEqual(descriptor["assignment_id"], child_thread_id)
+        self.assertEqual(descriptor["native_lineage"], readable["native_lineage"])
+
+    def test_adopted_identical_native_outputs_from_distinct_children_do_not_collapse(
+        self,
+    ) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        content = "Both workers returned this byte-identical mathematical result."
+        children = (
+            "thread:identical-output:first",
+            "thread:identical-output:second",
+        )
+        interpreted = self._execute(
+            INTERPRET_MATERIAL,
+            {
+                "evidence_id": "evidence:distinct-identical-native-outputs",
+                "capture_scopes": [
+                    {
+                        "adopted_root_material": {
+                            "channel": "native_output",
+                            "content": content,
+                            "native_lineage": {
+                                "material_kind": "output",
+                                "parent_thread_id": self.goal_thread_id,
+                                "child_thread_id": child_thread_id,
+                            },
+                        },
+                        "exact_scope": f"The complete output from {child_thread_id}.",
+                        "coverage": "complete_artifact",
+                    }
+                    for child_thread_id in children
+                ],
+                "interpretation": (
+                    "Two distinct delegated children independently returned the same text."
+                ),
+                "scope": "The two exact native outputs and their separate lineages.",
+                "strength": "source",
+                "limitations": ["Text equality does not identify the assignments."],
+                "significance": "Both child results remain separately attributable.",
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(interpreted["status"], "completed", interpreted)
+        evidence = read_evidence_meaning(
+            self.store,
+            evidence_id="distinct-identical-native-outputs",
+        )
+        capture_ids = {source.capture_id for source in evidence.sources}
+        self.assertEqual(len(capture_ids), 2)
+        captures = [
+            read_raw_capture(self.store, capture_id=capture_id)
+            for capture_id in sorted(capture_ids)
+        ]
+        self.assertEqual({item.assignment_id for item in captures}, set(children))
+        self.assertEqual({item.capture_kind for item in captures}, {"output"})
+        self.assertEqual(len({item.observation_id for item in captures}), 2)
+        for capture in captures:
+            artifact = read_raw_capture_artifact(
+                self.store,
+                cas=self.cas,
+                mission_id="mission.1",
+                capture_id=capture.capture_id,
+                artifact_ordinal=0,
+            )
+            self.assertEqual(artifact.content_bytes, content.encode("utf-8"))
+
+        descriptors = {
+            item["capture_id"]: item
+            for item in self.interface.reconstruct()["recovery_opening"][
+                "raw_captures"
+            ]
+            if item["capture_id"] in capture_ids
+        }
+        self.assertEqual(set(descriptors), capture_ids)
+        self.assertEqual(
+            {item["assignment_id"] for item in descriptors.values()},
+            set(children),
+        )
 
     def test_adopted_root_capture_replays_after_evidence_commit_failure(self) -> None:
         epoch_id = self._authorize()

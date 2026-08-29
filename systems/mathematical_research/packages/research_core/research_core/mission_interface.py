@@ -17,8 +17,9 @@ from typing import Any, Callable, Mapping
 
 from .candidate_revision import (
     candidate_a1_requirement,
+    candidate_complete_target_claim,
     commit_candidate_revision,
-    prepare_candidate_revision,
+    prepare_candidate_revision_v3,
     read_candidate_revision,
 )
 from .context_revision import (
@@ -3361,6 +3362,7 @@ class MissionInterface:
             "discriminators",
             "limitations",
             "non_inferences",
+            "complete_target_claim",
         )
         candidate_kwargs = {
             key: semantic_input[key]
@@ -3375,7 +3377,7 @@ class MissionInterface:
             ]
         if genealogy:
             candidate_kwargs["genealogy"] = genealogy
-        record = prepare_candidate_revision(
+        record = prepare_candidate_revision_v3(
             authority=authority,
             candidate_id=candidate_id,
             proposal_kind=semantic_input["proposal_kind"],
@@ -3431,9 +3433,13 @@ class MissionInterface:
                         "kind": "candidate",
                         "identity": str(persisted.record.document["candidate_id"]),
                         "revision": persisted.revision,
+                        "payload_sha256": persisted.payload_digest,
                     },
                     "retrieval_handle": f"{record_id}@{persisted.revision}",
                     "classification": str(a1_requirement["classification"]),
+                    "disposition": self._candidate_a1_disposition(
+                        persisted.record.document
+                    ),
                     "hold_lifecycle": "open",
                 }
             ),
@@ -3951,6 +3957,7 @@ class MissionInterface:
         authority: DirectExecutiveEpochAuthority,
         channel: str,
         content: str,
+        native_lineage: Mapping[str, Any] | None = None,
     ) -> RawCaptureRecord:
         """Preserve exact root material explicitly selected for interpretation."""
 
@@ -3961,6 +3968,73 @@ class MissionInterface:
             )
         normalized_channel = _require_text(channel, "adopted root material channel")
         exact_content = _require_text(content, "adopted root material content")
+        if native_lineage is not None:
+            material_kind = _require_text(
+                native_lineage["material_kind"],
+                "adopted native lineage material_kind",
+            )
+            if material_kind not in {"assignment", "output"}:
+                raise ValueError(
+                    "adopted native lineage material_kind must be assignment or output"
+                )
+            expected_channel = f"native_{material_kind}"
+            if normalized_channel != expected_channel:
+                raise ValueError(
+                    "adopted native lineage channel must exactly match "
+                    f"{expected_channel}"
+                )
+            parent_thread_id = _require_text(
+                native_lineage["parent_thread_id"],
+                "adopted native lineage parent_thread_id",
+            )
+            child_thread_id = _require_text(
+                native_lineage["child_thread_id"],
+                "adopted native lineage child_thread_id",
+            )
+            observation_digest = hashlib.sha256(
+                canonical_json_bytes(
+                    {
+                        "materialKind": material_kind,
+                        "content": exact_content,
+                        "rootThreadId": authority.goal_thread_id,
+                        "parentThreadId": parent_thread_id,
+                        "childThreadId": child_thread_id,
+                    }
+                )
+            ).hexdigest()
+            record = prepare_raw_capture(
+                self._store,
+                mission_id=self._mission_id,
+                executive_epoch_id=authority.executive_epoch_id,
+                capture_kind=material_kind,
+                observation_id=observation_digest,
+                assignment_id=child_thread_id,
+                provenance={
+                    "bridge": "native_host_observation",
+                    "observation_id": observation_digest,
+                    "material_kind": material_kind,
+                    "root_thread_id": authority.goal_thread_id,
+                    "parent_thread_id": parent_thread_id,
+                    "child_thread_id": child_thread_id,
+                },
+                artifacts=(
+                    RawCaptureArtifactInput(
+                        role=f"native_{material_kind}",
+                        logical_name=f"{observation_digest}.{material_kind}.txt",
+                        content_bytes=exact_content.encode("utf-8"),
+                        media_type="text/plain",
+                        encoding="utf-8",
+                    ),
+                ),
+            )
+            commit_raw_capture(
+                self._store,
+                cas=self._cas,
+                record=record,
+                lease=self._writer_lease(),
+                actor=_ACTOR,
+            )
+            return read_raw_capture(self._store, capture_id=record.capture_id)
         observation_digest = hashlib.sha256(
             canonical_json_bytes(
                 {
@@ -4071,6 +4145,7 @@ class MissionInterface:
                 authority=authority,
                 channel=adopted["channel"],
                 content=adopted["content"],
+                native_lineage=adopted.get("native_lineage"),
             )
             sources.append(
                 CaptureScope(
@@ -4396,10 +4471,38 @@ class MissionInterface:
         return result
 
     @staticmethod
+    def _candidate_a1_disposition(document: Mapping[str, Any]) -> str:
+        complete_target_claim = candidate_complete_target_claim(document)
+        if complete_target_claim is None and document.get("schema_version") == 1:
+            # Retained Candidate-v1 A1 bindings predate a structured direction.
+            # Preserve their exact historical identity without inventing one.
+            return "legacy_unspecified"
+        if complete_target_claim is None:
+            raise WorkspaceIntegrityError(
+                "Candidate A1 has no exact complete-target disposition"
+            )
+        return str(complete_target_claim["disposition"])
+
     def _candidate_a1_projection(
+        self,
         binding: CandidateA1StoreBinding,
     ) -> Mapping[str, Any]:
         binding.verify_issued()
+        stored = self._read_recovery_owner_revision(
+            kind="candidate",
+            identity=binding.candidate_id,
+            revision=binding.candidate_revision,
+        )
+        if stored["reference"]["payload_sha256"] != binding.candidate_digest:
+            raise WorkspaceIntegrityError(
+                "Candidate A1 projection differs from its exact Candidate digest"
+            )
+        document = stored["document"]
+        requirement = candidate_a1_requirement(document)
+        if requirement is None and document.get("schema_version") != 1:
+            raise WorkspaceIntegrityError(
+                "Candidate A1 projection refers to a Candidate that does not require A1"
+            )
         candidate_ref = {
             "kind": "candidate",
             "identity": binding.candidate_id,
@@ -4412,6 +4515,7 @@ class MissionInterface:
                 f"candidate:{binding.candidate_id}@{binding.candidate_revision}"
             ),
             "classification": "purported_complete_rh_proof_or_disproof",
+            "disposition": self._candidate_a1_disposition(document),
             "hold_lifecycle": binding.hold_lifecycle,
             "canonical_effect": binding.canonical_effect,
             "mathematical_effect": binding.mathematical_effect,

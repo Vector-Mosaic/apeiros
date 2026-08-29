@@ -458,6 +458,14 @@ explicitly advanced toward Admission requires independent review; a purported
 complete RH proof or disproof also receives its separately accepted
 preservation-first protection. Neither condition itself promotes mathematics.
 
+Candidate A1 is the high-recall preservation and owner-attention boundary for
+a structured complete-target claim; Admission is the high-specificity truth
+boundary. A structurally valid complete-target Candidate enters A1 regardless
+of proof-material linkage, review readiness, confidence, or source readiness.
+Those facts govern later verification, not triage. The historical fact that a
+revision made the claim is immutable, while a later revision may explicitly
+correct or demote current reach without erasing the earlier revision or A1.
+
 **Distinctions and relationships.** Candidate is distinct from a Discovery
 Branch, which owns the durable question; a Research Session, which performs one
 assignment; Evidence, which records support or challenge; and a Canonical

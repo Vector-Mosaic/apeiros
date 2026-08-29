@@ -28,6 +28,10 @@ CANDIDATE_REVISION_SCHEMA_VERSION = 2
 CANDIDATE_REVISION_SCHEMA_REPO_PATH = (
     "systems/mathematical_research/contracts/schemas/candidate_revision.v2.schema.json"
 )
+CANDIDATE_REVISION_V3_SCHEMA_VERSION = 3
+CANDIDATE_REVISION_V3_SCHEMA_REPO_PATH = (
+    "systems/mathematical_research/contracts/schemas/candidate_revision.v3.schema.json"
+)
 
 _IDENTITY_FIELDS = (
     "proposal_kind",
@@ -86,11 +90,27 @@ def _default_repo_root() -> Path:
     return Path(__file__).resolve().parents[5]
 
 
-def _schema(
+def _schema_for_version(
+    schema_version: int,
     repo_root: Path | str | None,
 ) -> tuple[Mapping[str, Any] | None, str | None, OperationResult[Any] | None]:
     root = _default_repo_root() if repo_root is None else Path(repo_root).resolve()
-    path = (root / CANDIDATE_REVISION_SCHEMA_REPO_PATH).resolve()
+    schema_paths = {
+        CANDIDATE_REVISION_SCHEMA_VERSION: CANDIDATE_REVISION_SCHEMA_REPO_PATH,
+        CANDIDATE_REVISION_V3_SCHEMA_VERSION: CANDIDATE_REVISION_V3_SCHEMA_REPO_PATH,
+    }
+    schema_path = schema_paths.get(schema_version)
+    if schema_path is None:
+        return (
+            None,
+            None,
+            _failure(
+                "candidate_contract_schema_invalid",
+                "candidate_revision.schema_version",
+                f"unsupported Candidate schema version {schema_version!r}",
+            ),
+        )
+    path = (root / schema_path).resolve()
     try:
         path.relative_to(root)
         raw = path.read_bytes()
@@ -108,10 +128,30 @@ def _schema(
     return schema, _sha256(raw), None
 
 
+def _schema(
+    repo_root: Path | str | None,
+) -> tuple[Mapping[str, Any] | None, str | None, OperationResult[Any] | None]:
+    """Load immutable Candidate-v2 schema bytes for compatibility callers."""
+
+    return _schema_for_version(CANDIDATE_REVISION_SCHEMA_VERSION, repo_root)
+
+
 def candidate_schema_digest(repo_root: Path | str | None = None) -> str:
     """Return the digest of the exact successor Candidate schema bytes."""
 
     _, digest, failed = _schema(repo_root)
+    if failed is not None or digest is None:
+        assert failed is not None and failed.failure is not None
+        raise ValueError(failed.failure.message)
+    return digest
+
+
+def candidate_schema_digest_v3(repo_root: Path | str | None = None) -> str:
+    """Return the digest of the exact Candidate-v3 schema bytes."""
+
+    _, digest, failed = _schema_for_version(
+        CANDIDATE_REVISION_V3_SCHEMA_VERSION, repo_root
+    )
     if failed is not None or digest is None:
         assert failed is not None and failed.failure is not None
         raise ValueError(failed.failure.message)
@@ -225,12 +265,13 @@ def _candidate_v2_dependency_heads(
     return _reference_rows(document)
 
 
-def validate_candidate_revision_v2(
+def _validate_candidate_revision(
     document: Mapping[str, Any],
     *,
+    schema_version: int,
     repo_root: Path | str | None = None,
 ) -> OperationResult[Mapping[str, Any]]:
-    """Validate sparse executive-authored Candidate meaning."""
+    """Validate one versioned sparse executive-authored Candidate meaning."""
 
     if not isinstance(document, Mapping):
         return _failure(
@@ -238,7 +279,7 @@ def validate_candidate_revision_v2(
             "candidate_revision",
             "must be an object",
         )
-    schema, schema_digest, failed = _schema(repo_root)
+    schema, schema_digest, failed = _schema_for_version(schema_version, repo_root)
     if failed is not None or schema is None or schema_digest is None:
         return failed or _failure(
             "candidate_contract_schema_invalid",
@@ -343,6 +384,59 @@ def validate_candidate_revision_v2(
     return OperationResult(value=deep_freeze(deep_thaw(document)))
 
 
+def validate_candidate_revision_v2(
+    document: Mapping[str, Any],
+    *,
+    repo_root: Path | str | None = None,
+) -> OperationResult[Mapping[str, Any]]:
+    """Validate immutable Candidate-v2 meaning and its legacy contract."""
+
+    return _validate_candidate_revision(
+        document,
+        schema_version=CANDIDATE_REVISION_SCHEMA_VERSION,
+        repo_root=repo_root,
+    )
+
+
+def validate_candidate_revision_v3(
+    document: Mapping[str, Any],
+    *,
+    repo_root: Path | str | None = None,
+) -> OperationResult[Mapping[str, Any]]:
+    """Validate Candidate-v3 meaning and its structured complete-target claim."""
+
+    return _validate_candidate_revision(
+        document,
+        schema_version=CANDIDATE_REVISION_V3_SCHEMA_VERSION,
+        repo_root=repo_root,
+    )
+
+
+def validate_candidate_revision(
+    document: Mapping[str, Any],
+    *,
+    repo_root: Path | str | None = None,
+) -> OperationResult[Mapping[str, Any]]:
+    """Validate one supported Candidate revision by its immutable schema version."""
+
+    if not isinstance(document, Mapping):
+        return _failure(
+            "candidate_contract_invalid",
+            "candidate_revision",
+            "must be an object",
+        )
+    schema_version = document.get("schema_version")
+    if schema_version == CANDIDATE_REVISION_SCHEMA_VERSION:
+        return validate_candidate_revision_v2(document, repo_root=repo_root)
+    if schema_version == CANDIDATE_REVISION_V3_SCHEMA_VERSION:
+        return validate_candidate_revision_v3(document, repo_root=repo_root)
+    return _failure(
+        "candidate_contract_invalid",
+        "candidate_revision.schema_version",
+        f"unsupported Candidate schema version {schema_version!r}",
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class CandidateRevisionV2:
     """One sparse, deterministic, executive-authored Candidate meaning."""
@@ -418,21 +512,103 @@ class PersistedCandidateRevisionV2:
             raise TypeError("Candidate current-head state must be boolean")
 
 
+@dataclass(frozen=True, slots=True)
+class CandidateRevisionV3:
+    """One sparse Candidate with optional structured complete-target reach."""
+
+    document: Mapping[str, Any]
+    digest_sha256: str
+    dependency_heads: tuple[Mapping[str, Any], ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "document", deep_freeze(self.document))
+        object.__setattr__(
+            self,
+            "dependency_heads",
+            tuple(deep_freeze(value) for value in self.dependency_heads),
+        )
+        validated = validate_candidate_revision_v3(self.document)
+        if not validated.ok:
+            assert validated.failure is not None
+            raise ValueError(validated.failure.message)
+        if self.digest_sha256 != _sha256(canonical_json_bytes(self.document)):
+            raise ValueError("Candidate revision digest is stale")
+        if self.dependency_heads != _candidate_v2_dependency_heads(self.document):
+            raise ValueError("Candidate dependency heads are stale")
+
+    def verify_integrity(self) -> None:
+        if type(self) is not CandidateRevisionV3:
+            raise ValueError("Candidate subclasses have no authority")
+        self.__post_init__()
+
+    def verify_issued(self) -> None:
+        self.verify_integrity()
+
+
+@dataclass(frozen=True, slots=True)
+class PersistedCandidateRevisionV3:
+    """One Store-owned Candidate-v3 revision and its head metadata."""
+
+    record: CandidateRevisionV3
+    revision: int
+    payload_digest: str
+    predecessor_revision: int | None
+    created_actor: str
+    created_at: str
+    is_current_head: bool
+
+    def __post_init__(self) -> None:
+        if type(self.record) is not CandidateRevisionV3:
+            raise TypeError("persisted Candidate requires its exact value type")
+        self.record.verify_integrity()
+        _require_positive_int(self.revision, "Candidate revision")
+        if self.predecessor_revision is None:
+            if self.revision != 1:
+                raise ValueError(
+                    "only the first Candidate revision lacks a predecessor"
+                )
+        else:
+            _require_positive_int(
+                self.predecessor_revision,
+                "Candidate predecessor revision",
+            )
+            if self.predecessor_revision != self.revision - 1:
+                raise ValueError("Candidate predecessor revision is not contiguous")
+        if (
+            _require_sha256(self.payload_digest, "Candidate payload digest")
+            != self.record.digest_sha256
+        ):
+            raise ValueError("persisted Candidate payload digest is stale")
+        _require_text(self.created_actor, "Candidate created actor")
+        _require_text(self.created_at, "Candidate created at")
+        if not isinstance(self.is_current_head, bool):
+            raise TypeError("Candidate current-head state must be boolean")
+
+
+CandidateRevision = CandidateRevisionV2 | CandidateRevisionV3
+PersistedCandidateRevision = (
+    PersistedCandidateRevisionV2 | PersistedCandidateRevisionV3
+)
+
+
 def _candidate_revision_from_document(
     document: Mapping[str, Any],
     *,
     repo_root: Path | str | None = None,
-) -> CandidateRevisionV2:
-    validated = validate_candidate_revision_v2(document, repo_root=repo_root)
+) -> CandidateRevision:
+    validated = validate_candidate_revision(document, repo_root=repo_root)
     if not validated.ok or validated.value is None:
         assert validated.failure is not None
         raise ValueError(validated.failure.message)
     material = deep_thaw(validated.value)
-    return CandidateRevisionV2(
-        document=material,
-        digest_sha256=_sha256(canonical_json_bytes(material)),
-        dependency_heads=_candidate_v2_dependency_heads(material),
-    )
+    values = {
+        "document": material,
+        "digest_sha256": _sha256(canonical_json_bytes(material)),
+        "dependency_heads": _candidate_v2_dependency_heads(material),
+    }
+    if material["schema_version"] == CANDIDATE_REVISION_SCHEMA_VERSION:
+        return CandidateRevisionV2(**values)
+    return CandidateRevisionV3(**values)
 
 
 def _identity_material(document: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -445,7 +621,7 @@ def _identity_material(document: Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def _persisted_reference(
-    value: PersistedCandidateRevisionV2,
+    value: PersistedCandidateRevision,
 ) -> Mapping[str, Any]:
     return deep_freeze(
         {
@@ -456,7 +632,7 @@ def _persisted_reference(
     )
 
 
-def prepare_candidate_revision(
+def _prepare_candidate_revision_v2_legacy_document(
     *,
     authority: DirectExecutiveEpochAuthority,
     candidate_id: str,
@@ -485,7 +661,7 @@ def prepare_candidate_revision(
     provenance: Mapping[str, Any] | None = None,
     repo_root: Path | str | None = None,
 ) -> CandidateRevisionV2:
-    """Prepare one sparse Candidate without fabricating formal ancestry."""
+    """Prepare immutable v2 material for historical compatibility fixtures."""
 
     if type(authority) is not DirectExecutiveEpochAuthority:
         raise TypeError("Candidate requires direct Executive Epoch authority")
@@ -569,6 +745,8 @@ def prepare_candidate_revision(
         document["genealogy"] = normalized_genealogy
 
     candidate = _candidate_revision_from_document(document, repo_root=repo_root)
+    if type(candidate) is not CandidateRevisionV2:
+        raise ValueError("Candidate-v2 preparation produced the wrong schema version")
     if predecessor is None:
         return candidate
     predecessor_id = str(predecessor.record.document["candidate_id"])
@@ -593,8 +771,161 @@ def prepare_candidate_revision(
     return candidate
 
 
-def candidate_requires_a1(document: Mapping[str, Any]) -> bool:
-    """Conservatively identify a purported complete RH proof or disproof."""
+def prepare_candidate_revision_v3(
+    *,
+    authority: DirectExecutiveEpochAuthority,
+    candidate_id: str,
+    proposal_kind: str,
+    exact_statement: str,
+    standing: Mapping[str, Any],
+    predecessor: PersistedCandidateRevision | None = None,
+    complete_target_claim: Mapping[str, Any] | None = None,
+    mechanism: str | None = None,
+    scope_and_reach: str | None = None,
+    objects: Sequence[str] | None = None,
+    hypotheses: Sequence[str] | None = None,
+    domain: str | None = None,
+    quantifiers: Sequence[str] | None = None,
+    normalization: Sequence[str] | None = None,
+    argument_edges: Sequence[Mapping[str, Any]] | None = None,
+    supporting_refs: Sequence[Mapping[str, Any]] | None = None,
+    obligations: Sequence[str] | None = None,
+    gaps: Sequence[str] | None = None,
+    objections: Sequence[str] | None = None,
+    circularity_risks: Sequence[str] | None = None,
+    falsifiers: Sequence[str] | None = None,
+    discriminators: Sequence[str] | None = None,
+    limitations: Sequence[str] | None = None,
+    non_inferences: Sequence[str] | None = None,
+    genealogy: Sequence[Mapping[str, Any]] | None = None,
+    provenance: Mapping[str, Any] | None = None,
+    repo_root: Path | str | None = None,
+) -> CandidateRevisionV3:
+    """Prepare one Candidate-v3 revision without fabricating formal ancestry."""
+
+    if type(authority) is not DirectExecutiveEpochAuthority:
+        raise TypeError("Candidate requires direct Executive Epoch authority")
+    authority.verify_integrity()
+    candidate_id = _require_text(candidate_id, "candidate_id")
+    proposal_kind = _require_text(proposal_kind, "proposal_kind")
+    exact_statement = _require_text(exact_statement, "exact_statement")
+    if not isinstance(standing, Mapping):
+        raise ValueError("standing must be an object")
+    if predecessor is not None:
+        if type(predecessor) not in (
+            PersistedCandidateRevisionV2,
+            PersistedCandidateRevisionV3,
+        ):
+            raise TypeError("predecessor must be a persisted Candidate revision")
+        predecessor.__post_init__()
+        if not predecessor.is_current_head:
+            raise ValueError("Candidate predecessor must be the current head")
+        if predecessor.record.document["mission_id"] != authority.mission_id:
+            raise ValueError("Candidate predecessor belongs to another Mission")
+
+    if provenance is None:
+        if (
+            predecessor is not None
+            and predecessor.record.document["candidate_id"] == candidate_id
+        ):
+            selected_provenance = deep_thaw(predecessor.record.document["provenance"])
+        else:
+            selected_provenance = {
+                "kind": "native_executive_epoch",
+                "executive_epoch_id": authority.executive_epoch_id,
+                "executive_epoch_authority_sha256": authority.authority_sha256,
+            }
+    else:
+        if not isinstance(provenance, Mapping):
+            raise ValueError("provenance must be an object")
+        selected_provenance = deep_thaw(provenance)
+
+    document: dict[str, Any] = {
+        "schema_version": CANDIDATE_REVISION_V3_SCHEMA_VERSION,
+        "kind": "candidate_revision",
+        "contract_schema_sha256": candidate_schema_digest_v3(repo_root),
+        "candidate_id": candidate_id,
+        "mission_id": _require_text(authority.mission_id, "mission_id"),
+        "proposal_kind": proposal_kind,
+        "exact_statement": exact_statement,
+        "standing": deep_thaw(standing),
+        "provenance": selected_provenance,
+        "authority_class": "candidate_only",
+        "canonical_effect": "none",
+    }
+    if complete_target_claim is not None:
+        if not isinstance(complete_target_claim, Mapping):
+            raise ValueError("complete_target_claim must be an object")
+        document["complete_target_claim"] = deep_thaw(complete_target_claim)
+    for field_name, value in (
+        ("mechanism", mechanism),
+        ("scope_and_reach", scope_and_reach),
+        ("domain", domain),
+    ):
+        if value is not None:
+            document[field_name] = _require_text(value, field_name)
+    for field_name, values in (
+        ("objects", objects),
+        ("hypotheses", hypotheses),
+        ("quantifiers", quantifiers),
+        ("normalization", normalization),
+        ("obligations", obligations),
+        ("gaps", gaps),
+        ("objections", objections),
+        ("circularity_risks", circularity_risks),
+        ("falsifiers", falsifiers),
+        ("discriminators", discriminators),
+        ("limitations", limitations),
+        ("non_inferences", non_inferences),
+    ):
+        normalized = _normalize_texts(values, field_name)
+        if normalized:
+            document[field_name] = normalized
+    normalized_edges = _normalize_argument_edges(argument_edges)
+    if normalized_edges:
+        document["argument_edges"] = normalized_edges
+    normalized_refs = _normalize_mappings(supporting_refs, "supporting_refs")
+    if normalized_refs:
+        document["supporting_refs"] = normalized_refs
+    normalized_genealogy = _normalize_mappings(genealogy, "genealogy")
+    if normalized_genealogy:
+        document["genealogy"] = normalized_genealogy
+
+    candidate = _candidate_revision_from_document(document, repo_root=repo_root)
+    if type(candidate) is not CandidateRevisionV3:
+        raise ValueError("Candidate-v3 preparation produced the wrong schema version")
+    if predecessor is None:
+        return candidate
+    predecessor_id = str(predecessor.record.document["candidate_id"])
+    if predecessor_id == candidate_id:
+        if _identity_material(candidate.document) != _identity_material(
+            predecessor.record.document
+        ):
+            raise ValueError(
+                "identity-defining Candidate change requires a linked new identity"
+            )
+        return candidate
+
+    expected_link = _persisted_reference(predecessor)
+    linked = any(
+        deep_thaw(edge["candidate_ref"]) == deep_thaw(expected_link)
+        for edge in candidate.document.get("genealogy", ())
+    )
+    if not linked:
+        raise ValueError(
+            "new Candidate identity requires an exact genealogy link to its predecessor"
+        )
+    return candidate
+
+
+# ``prepare_candidate_revision`` is the current public constructor.  Candidate
+# v2 remains readable for retained history, but no public constructor issues a
+# new v2 document after v3 activation.
+prepare_candidate_revision = prepare_candidate_revision_v3
+
+
+def _candidate_v2_requires_a1(document: Mapping[str, Any]) -> bool:
+    """Preserve the immutable Candidate-v2 wording-based A1 classification."""
 
     statement_parts = [document.get("exact_statement"), document.get("mechanism")]
     statement = " ".join(
@@ -610,6 +941,37 @@ def candidate_requires_a1(document: Mapping[str, Any]) -> bool:
     )
 
 
+def candidate_requires_a1(document: Mapping[str, Any]) -> bool:
+    """Identify A1 by the exact version-owned Candidate contract."""
+
+    if document.get("schema_version") == CANDIDATE_REVISION_SCHEMA_VERSION:
+        return _candidate_v2_requires_a1(document)
+    if document.get("schema_version") == CANDIDATE_REVISION_V3_SCHEMA_VERSION:
+        return "complete_target_claim" in document
+    return False
+
+
+def candidate_complete_target_claim(
+    document: Mapping[str, Any],
+) -> Mapping[str, Any] | None:
+    """Project exact v3 reach or the explicitly unspecified v2 legacy direction."""
+
+    if document.get("schema_version") == CANDIDATE_REVISION_V3_SCHEMA_VERSION:
+        claim = document.get("complete_target_claim")
+        return None if claim is None else deep_freeze(deep_thaw(claim))
+    if (
+        document.get("schema_version") == CANDIDATE_REVISION_SCHEMA_VERSION
+        and _candidate_v2_requires_a1(document)
+    ):
+        return deep_freeze(
+            {
+                "target": "riemann_hypothesis",
+                "disposition": "legacy_unspecified",
+            }
+        )
+    return None
+
+
 def candidate_a1_requirement(
     document: Mapping[str, Any],
 ) -> Mapping[str, Any] | None:
@@ -621,7 +983,7 @@ def candidate_a1_requirement(
 
 
 def _candidate_store_dependency_heads(
-    record: CandidateRevisionV2,
+    record: CandidateRevision,
 ) -> Mapping[str, tuple[int, str]]:
     prefixes = {
         "evidence": "evidence",
@@ -643,7 +1005,7 @@ def commit_candidate_revision(
     store: Any,
     *,
     authority: DirectExecutiveEpochAuthority,
-    record: CandidateRevisionV2,
+    record: CandidateRevision,
     lease: Any,
     actor: str,
     expected_head_revision: int | None = None,
@@ -653,8 +1015,10 @@ def commit_candidate_revision(
 ) -> Any:
     """Commit one Candidate and any required A1 hold atomically."""
 
-    if type(record) is not CandidateRevisionV2:
-        raise TypeError("commit_candidate_revision requires CandidateRevisionV2")
+    if type(record) is not CandidateRevisionV3:
+        raise TypeError(
+            "current Candidate commits require an exact Candidate-v3 value"
+        )
     record.verify_integrity()
     if type(authority) is not DirectExecutiveEpochAuthority:
         raise TypeError("Candidate commit requires direct Executive Epoch authority")
@@ -729,7 +1093,7 @@ def read_candidate_revision(
     mission_id: str,
     candidate_id: str,
     revision: int | None = None,
-) -> PersistedCandidateRevisionV2:
+) -> PersistedCandidateRevision:
     """Read one current or historical Candidate owner revision."""
 
     mission_id = _require_text(mission_id, "mission_id")
@@ -755,34 +1119,48 @@ def read_candidate_revision(
             mission_id=mission_id,
         )
     )
-    return PersistedCandidateRevisionV2(
-        record=record,
-        revision=int(stored["revision"]),
-        payload_digest=str(stored["payload_digest"]),
-        predecessor_revision=(
+    values = {
+        "record": record,
+        "revision": int(stored["revision"]),
+        "payload_digest": str(stored["payload_digest"]),
+        "predecessor_revision": (
             None
             if stored["predecessor_revision"] is None
             else int(stored["predecessor_revision"])
         ),
-        created_actor=str(stored["created_actor"]),
-        created_at=str(stored["created_at"]),
-        is_current_head=(
+        "created_actor": str(stored["created_actor"]),
+        "created_at": str(stored["created_at"]),
+        "is_current_head": (
             int(current["revision"]) == int(stored["revision"])
             and str(current["payload_digest"]) == str(stored["payload_digest"])
         ),
-    )
+    }
+    if type(record) is CandidateRevisionV2:
+        return PersistedCandidateRevisionV2(**values)
+    return PersistedCandidateRevisionV3(**values)
 
 
 __all__ = [
     "CANDIDATE_REVISION_SCHEMA_REPO_PATH",
     "CANDIDATE_REVISION_SCHEMA_VERSION",
+    "CANDIDATE_REVISION_V3_SCHEMA_REPO_PATH",
+    "CANDIDATE_REVISION_V3_SCHEMA_VERSION",
+    "CandidateRevision",
     "CandidateRevisionV2",
+    "CandidateRevisionV3",
+    "PersistedCandidateRevision",
     "PersistedCandidateRevisionV2",
+    "PersistedCandidateRevisionV3",
     "candidate_a1_requirement",
+    "candidate_complete_target_claim",
     "candidate_requires_a1",
     "candidate_schema_digest",
+    "candidate_schema_digest_v3",
     "commit_candidate_revision",
     "prepare_candidate_revision",
+    "prepare_candidate_revision_v3",
     "read_candidate_revision",
+    "validate_candidate_revision",
     "validate_candidate_revision_v2",
+    "validate_candidate_revision_v3",
 ]

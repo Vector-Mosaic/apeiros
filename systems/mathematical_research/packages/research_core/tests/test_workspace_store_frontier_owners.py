@@ -23,6 +23,7 @@ from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E4
 from research_core.candidate_revision import (  # noqa: E402
     candidate_a1_requirement,
     candidate_schema_digest,
+    candidate_schema_digest_v3,
 )
 from research_core.evidence_store import EvidenceCAS, EvidenceItemRevision  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
@@ -41,6 +42,8 @@ from research_core.workspace_schema import (  # noqa: E402
 )
 from research_core.workspace_store import (  # noqa: E402
     CommandConflictError,
+    RevisionCommandFamily,
+    RevisionWrite,
     StaleCommandError,
     WorkspaceIntegrityError,
     WorkspaceStore,
@@ -212,9 +215,26 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
             mission_id=mission_id,
             candidate_id=candidate_id,
             payload={
+                "schema_version": 3,
+                "kind": "candidate_revision",
+                "contract_schema_sha256": candidate_schema_digest_v3(REPO_ROOT),
                 "candidate_id": candidate_id,
                 "mission_id": mission_id,
-                "meaning": meaning,
+                "proposal_kind": "mathematical_statement",
+                "exact_statement": meaning,
+                "standing": {
+                    "status": "open",
+                    "basis": "focused frontier-owner Store fixture",
+                },
+                "provenance": {
+                    "kind": "native_executive_epoch",
+                    "executive_epoch_id": self.executive_epoch_id,
+                    "executive_epoch_authority_sha256": (
+                        self.executive_epoch_authority_sha256
+                    ),
+                },
+                "authority_class": "candidate_only",
+                "canonical_effect": "none",
             },
             expected_head_revision=expected_revision,
             expected_head_payload_digest=expected_digest,
@@ -443,7 +463,10 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
             candidate_id="candidate.alpha",
             revision=1,
         )
-        self.assertEqual(alpha_history["payload"]["meaning"], "meaning for candidate.alpha")
+        self.assertEqual(
+            alpha_history["payload"]["exact_statement"],
+            "meaning for candidate.alpha",
+        )
         self.assertEqual(
             self.store.read_candidate_revision(
                 mission_id="mission.1",
@@ -535,9 +558,9 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
         candidate_id: str = "candidate.complete-rh",
     ) -> dict[str, object]:
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "kind": "candidate_revision",
-            "contract_schema_sha256": candidate_schema_digest(REPO_ROOT),
+            "contract_schema_sha256": candidate_schema_digest_v3(REPO_ROOT),
             "candidate_id": candidate_id,
             "mission_id": "mission.1",
             "proposal_kind": "mathematical_statement",
@@ -546,6 +569,10 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
                 "complete unconditional proof."
             ),
             "scope_and_reach": "complete unconditional proof of RH",
+            "complete_target_claim": {
+                "target": "riemann_hypothesis",
+                "disposition": "proof",
+            },
             "standing": {
                 "status": "open",
                 "basis": "unverified Candidate requiring independent Admission",
@@ -593,6 +620,48 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
             "authority_class": "candidate_only",
             "canonical_effect": "none",
         }
+
+    def _seed_historical_candidate_v2(
+        self,
+        payload: dict[str, object],
+        *,
+        command_id: str,
+    ):
+        """Materialize retained v2 history without using the current write API."""
+
+        candidate_id = str(payload["candidate_id"])
+        write = RevisionWrite(
+            TypedWorkspaceId(IdentityKind.CANDIDATE, candidate_id),
+            payload,
+            expected_revision=None,
+        )
+        with patch.object(
+            self.store,
+            "_validate_current_successor_candidate_a1",
+            return_value=None,
+        ):
+            return self.store._apply_successor_storage_command(
+                family=RevisionCommandFamily.CANDIDATE,
+                lease=self.lease,
+                command_id=command_id,
+                actor="frontier-owner-historical-fixture",
+                command_kind="commit_candidate_revision",
+                executive_epoch_id=self.executive_epoch_id,
+                request={
+                    "mission_id": "mission.1",
+                    "candidate_id": candidate_id,
+                    "historical_fixture": True,
+                },
+                semantic_payload=payload,
+                writes=(write,),
+                auxiliary_writes=(),
+                evidence_head_advances=(),
+                target_head_key=write.object_id.key,
+                expected_target_revision=None,
+                expected_target_payload_digest=None,
+                dependency_heads=None,
+                expected_canonical_authority_digest=self.authority_digest,
+            )
 
     def _commit_full_rh_candidate(
         self,
@@ -708,6 +777,138 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
                     ("candidate.a1.semantic-noop",),
                 ).fetchone()
             )
+
+    def test_v3_complete_claim_opens_a1_and_later_removal_preserves_history(
+        self,
+    ) -> None:
+        candidate_id = "candidate.v3-complete-rh"
+        v2 = self._ordinary_candidate_v2_payload(
+            candidate_id=candidate_id,
+            executive_epoch_id=self.executive_epoch_id,
+            executive_epoch_authority_sha256=(
+                self.executive_epoch_authority_sha256
+            ),
+        )
+        metadata_before_rejection = self.store.read_metadata()
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            "Candidate-v3.*historical read/recovery",
+        ):
+            self.store.commit_candidate_revision(
+                executive_epoch_id=self.executive_epoch_id,
+                mission_id="mission.1",
+                candidate_id=candidate_id,
+                payload=v2,
+                expected_head_revision=None,
+                expected_head_payload_digest=None,
+                a1_requirement=None,
+                lease=self.lease,
+                command_id="candidate.v2.current-rejected",
+                actor="frontier-owner-test",
+                expected_canonical_authority_digest=self.authority_digest,
+            )
+        self.assertEqual(self.store.read_metadata(), metadata_before_rejection)
+        self.assertIsNone(
+            self.store.get_head(
+                TypedWorkspaceId(IdentityKind.CANDIDATE, candidate_id)
+            )
+        )
+        first = self._seed_historical_candidate_v2(
+            v2,
+            command_id="candidate.v3.evolution.historical-v2-fixture",
+        )
+        first_readback = self.store.read_candidate_revision(
+            mission_id="mission.1",
+            candidate_id=candidate_id,
+        )
+        self.assertEqual(first_readback["revision"], 1)
+        self.assertEqual(first_readback["payload"]["schema_version"], 2)
+
+        v3 = dict(v2)
+        v3["schema_version"] = 3
+        v3["contract_schema_sha256"] = candidate_schema_digest_v3(REPO_ROOT)
+        v3["complete_target_claim"] = {
+            "target": "riemann_hypothesis",
+            "disposition": "proof",
+        }
+        requirement = candidate_a1_requirement(v3)
+        self.assertIsNotNone(requirement)
+        opened = self.store.commit_candidate_revision(
+            executive_epoch_id=self.executive_epoch_id,
+            mission_id="mission.1",
+            candidate_id=candidate_id,
+            payload=v3,
+            expected_head_revision=1,
+            expected_head_payload_digest=str(first_readback["payload_digest"]),
+            a1_requirement=requirement,
+            lease=self.lease,
+            command_id="candidate.v3.evolution.open-a1",
+            actor="frontier-owner-test",
+            expected_canonical_authority_digest=self.authority_digest,
+        )
+        self.assertEqual(opened.project_commit, first.project_commit + 1)
+        complete_readback = self.store.read_candidate_revision(
+            mission_id="mission.1",
+            candidate_id=candidate_id,
+        )
+        historical_binding = self.store.read_candidate_a1_binding(
+            candidate_id=candidate_id,
+            candidate_revision=2,
+            candidate_digest=str(complete_readback["payload_digest"]),
+        )
+        historical_binding.verify_issued()
+
+        withdrawn = dict(v3)
+        del withdrawn["complete_target_claim"]
+        withdrawn["standing"] = {
+            "status": "withdrawn",
+            "basis": "the purported complete reach was withdrawn",
+        }
+        self.assertIsNone(candidate_a1_requirement(withdrawn))
+        self.store.commit_candidate_revision(
+            executive_epoch_id=self.executive_epoch_id,
+            mission_id="mission.1",
+            candidate_id=candidate_id,
+            payload=withdrawn,
+            expected_head_revision=2,
+            expected_head_payload_digest=str(complete_readback["payload_digest"]),
+            a1_requirement=None,
+            lease=self.lease,
+            command_id="candidate.v3.evolution.withdraw",
+            actor="frontier-owner-test",
+            expected_canonical_authority_digest=self.authority_digest,
+        )
+        current = self.store.read_candidate_revision(
+            mission_id="mission.1",
+            candidate_id=candidate_id,
+        )
+        self.assertEqual(current["revision"], 3)
+        self.assertNotIn("complete_target_claim", current["payload"])
+        retained = [
+            binding
+            for binding in self.store.list_mission_candidate_a1_bindings("mission.1")
+            if binding.candidate_id == candidate_id
+        ]
+        self.assertEqual(
+            [(binding.candidate_id, binding.candidate_revision) for binding in retained],
+            [(candidate_id, 2)],
+        )
+        self.assertEqual(retained[0].evidence_id, historical_binding.evidence_id)
+
+        reopened = WorkspaceStore.open(
+            self.store.paths,
+            expected_project_id="project.rh",
+        )
+        reconstructed = [
+            binding
+            for binding in reopened.list_mission_candidate_a1_bindings("mission.1")
+            if binding.candidate_id == candidate_id
+        ]
+        self.assertEqual(len(reconstructed), 1)
+        reconstructed[0].verify_issued()
+        self.assertEqual(reconstructed[0].candidate_revision, 2)
+        self.assertEqual(reconstructed[0].hold_lifecycle, "open")
+        self.assertEqual(reconstructed[0].evidence_id, historical_binding.evidence_id)
 
     def test_complete_candidate_a1_rolls_back_every_database_effect(self) -> None:
         tracked_tables = (

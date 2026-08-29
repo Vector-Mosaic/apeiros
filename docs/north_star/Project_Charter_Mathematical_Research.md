@@ -30,6 +30,10 @@ real project establishes that need.
   statement, dependencies, derivation, assumptions, and verification package
   can withstand independent reconstruction. No architecture or software gate
   makes that outcome likely or claims it has occurred.
+- The system preserves the strongest mathematical reach warranted by the
+  evidence in both directions. It may neither promote unsupported mathematics
+  nor suppress a complete proof or disproof because of significance, surprise,
+  incomplete review preparation, or generalized caution.
 - A future researcher can identify the first open dependency without rereading
   assistant-generated working notes.
 - Exact statements, hypotheses, verdicts, citations, and downstream usability
@@ -59,3 +63,7 @@ real project establishes that need.
    only the shifted ladder is not enough.
 5. Literature citations must record exact theorem or proposition locators and
    hypotheses before they are used as proof inputs.
+6. Candidate A1 is a high-recall preservation and owner-attention boundary;
+   Admission is the high-specificity truth boundary. Proof-readiness defects
+   may affect verification but cannot suppress preservation of a structurally
+   valid complete-target Candidate.

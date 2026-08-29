@@ -103,6 +103,16 @@ meanings or no semantic delta. It ends when consequential material has reached
 its true owners and the next decision is reconstructable, not when a stage list
 or worker quota has been completed.
 
+The executive states the strongest warranted mathematical reach rather than
+defaulting either upward or downward. When consequential material is
+interpreted or synthesized, it considers the exact hypotheses, domain,
+normalization, dependency closure, and composition to RH or an accepted
+RH-equivalent target. A fresh-context advisory maximum-reach review is an
+available technique when reach is materially uncertain or a consequential
+negative disposition deserves challenge; it is never a prerequisite, has no
+Mission-write or proof authority, and does not displace the executive's own
+judgment.
+
 The Mission state-transition capability, called the Mission Controller in
 architecture prose, is subordinate to that executive. It validates
 authorization, lifecycle, safety/effect boundaries, invariants, and typed
@@ -689,17 +699,26 @@ circular premise, all analytic and computational obligations closed, exact
 composition to the theorem, independent adversarial review, and no unresolved
 contradiction.
 
-A purported complete RH proof or disproof creates an A1 research hold before
-it creates any Admission or disclosure status. The exact Candidate and
-Evidence are frozen, broad speculation pivots to focused verification, the
-exact Candidate becomes a causal input to a `continue` Strategy, and checkpoint
-surfaces the OPEN A1 for
-directed independent reconstruction or falsification. A purported complete
-claim from a descendant follows the same route through the root executive.
-A1 remains
-explicitly unverified and has no canonical or public effect. An integrity,
-authority, security, or safety problem creates a dependency-scoped A2 freeze
-and takes precedence over contaminated A1 material.
+A structurally valid Candidate whose authored `complete_target_claim` purports
+to prove or disprove RH is committed together with an OPEN A1 before any
+Admission or disclosure status. Proof completeness, material linkage, review
+state, confidence, and source readiness cannot block that preservation-first
+transition. Existing authority, atomicity, and Store-integrity requirements
+still apply. A1 optimizes recall: it preserves the exact Candidate revision,
+surfaces it to the owner, and pivots only the affected claim toward directed
+independent reconstruction or falsification while unrelated research
+continues. Admission optimizes correctness and remains the sole route to a
+canonical verdict.
+
+An older Candidate revision's complete-target assertion and resulting A1
+remain immutable history. A later Candidate revision may explicitly retract,
+demote, or correct the current claimed reach with its mathematical basis; that
+correction does not erase the earlier revision or silently resolve its A1.
+Candidate v2 retains its historical complete-claim interpretation. New
+Candidate revisions use structured meaning rather than English-wording
+classification. A1 remains explicitly unverified and has no canonical or
+public effect. An integrity, authority, security, or safety problem creates a
+dependency-scoped A2 freeze and takes precedence over contaminated A1 material.
 
 [Private operational or separate-project material omitted.]
 

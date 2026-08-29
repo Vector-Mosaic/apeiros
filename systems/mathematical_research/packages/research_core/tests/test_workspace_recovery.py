@@ -25,7 +25,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
 from research_core.candidate_revision import (  # noqa: E402
     candidate_a1_requirement,
-    candidate_schema_digest,
+    candidate_schema_digest_v3,
 )
 from research_core.evidence_store import EvidenceCAS  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
@@ -486,9 +486,9 @@ class WorkspaceRecoveryTests(unittest.TestCase):
         )
         candidate_id = "candidate.recovery-closure"
         candidate = {
-            "schema_version": 2,
+            "schema_version": 3,
             "kind": "candidate_revision",
-            "contract_schema_sha256": candidate_schema_digest(REPO_ROOT),
+            "contract_schema_sha256": candidate_schema_digest_v3(REPO_ROOT),
             "candidate_id": candidate_id,
             "mission_id": mission_id,
             "proposal_kind": "mathematical_statement",
@@ -497,6 +497,10 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                 "complete unconditional proof."
             ),
             "scope_and_reach": "complete unconditional proof of RH",
+            "complete_target_claim": {
+                "target": "riemann_hypothesis",
+                "disposition": "proof",
+            },
             "standing": {
                 "status": "open",
                 "basis": "recovery fixture preserving one exact A1 closure",

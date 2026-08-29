@@ -189,6 +189,7 @@ type EpochScenario =
       terminalGoalStatus?: 'complete' | 'blocked'
       goalRemainsActiveAfterCheckpoint?: boolean
       goalBecomesUsageLimitedAfterCheckpoint?: boolean
+      recoverRejectedNativeMaterial?: boolean
     }>
   | Readonly<{ kind: 'semantic_stop'; terminalGoalStatus?: 'complete' | 'blocked' }>
   | Readonly<{ kind: 'candidate_a1' }>
@@ -880,9 +881,10 @@ class FakeOwnerBridge implements MissionOwnerBridge {
             },
             retrieval_handle: `candidate:${candidateId}@1`,
             classification: 'malformed-notification-only-classification',
+            disposition: 'proof',
             hold_lifecycle: 'open',
             canonical_effect: 'none',
-            mathematical_effect: 'unverified',
+            mathematical_effect: 'none',
           }]
         : [{
         candidate_ref: {
@@ -893,9 +895,10 @@ class FakeOwnerBridge implements MissionOwnerBridge {
         },
         retrieval_handle: `candidate:${candidateId}@1`,
         classification: 'purported_complete_rh_proof_or_disproof',
+        disposition: 'proof',
         hold_lifecycle: 'open',
         canonical_effect: 'none',
-        mathematical_effect: 'unverified',
+        mathematical_effect: 'none',
       }]
       return {
         status: 'completed',
@@ -913,6 +916,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
                 },
                 retrieval_handle: `candidate:${candidateId}@1`,
                 classification: 'malformed-notification-only-classification',
+                disposition: 'proof',
                 hold_lifecycle: 'open',
               }
             : {
@@ -920,9 +924,11 @@ class FakeOwnerBridge implements MissionOwnerBridge {
               kind: 'candidate',
               identity: candidateId,
               revision: 1,
+              payload_sha256: 'e'.repeat(64),
             },
             retrieval_handle: `candidate:${candidateId}@1`,
             classification: 'purported_complete_rh_proof_or_disproof',
+            disposition: 'proof',
             hold_lifecycle: 'open',
           },
         },
@@ -1108,6 +1114,7 @@ class ScriptedBoundary {
   realFormalReconciliation: JsonObject | null = null
   tamperFailureText: string | null = null
   readonly checkpointTerminalHandoffs: Array<string | null> = []
+  readonly rootToolResultContentItemCounts: number[] = []
   readonly stopCalls: Array<{ threadId: string; reason: string }> = []
   readonly recoveryCalls: Array<{
     threadId: string
@@ -1261,6 +1268,7 @@ class ScriptedBoundary {
     if (!result.success) {
       throw new Error(`scripted dynamic tool call failed: ${JSON.stringify(result.contentItems)}`)
     }
+    this.rootToolResultContentItemCounts.push(result.contentItems.length)
     if (call?.arguments?.operation === 'checkpoint') {
       this.checkpointTerminalHandoffs.push(result.terminalHandoff ?? null)
     }
@@ -2298,8 +2306,19 @@ class ScriptedBoundary {
             operation: 'record_candidate',
             input: {
               candidate_id: 'candidate:complete-rh',
-              proposal_kind: 'purported proof',
+              proposal_kind: 'proof_architecture',
               exact_statement: 'This candidate purports to prove the Riemann Hypothesis.',
+              scope_and_reach: 'A complete proof of the Riemann Hypothesis.',
+              complete_target_claim: {
+                target: 'riemann_hypothesis',
+                disposition: 'proof',
+              },
+              supporting_refs: [{
+                kind: 'evidence',
+                id: 'evidence:purported-complete-rh',
+                revision: 1,
+                digest_sha256: 'f'.repeat(64),
+              }],
               standing: {
                 status: 'open',
                 basis: 'An unverified argument requires independent reconstruction.',
@@ -2357,6 +2376,30 @@ class ScriptedBoundary {
         childThreadId,
       }, this.rootOperationContext())
     }
+    const captureScopes: JsonObject[] = this.scenario.recoverRejectedNativeMaterial
+      ? [
+          {
+            adopted_root_material: {
+              channel: 'native_assignment',
+              content: 'Investigate useful RH route 0',
+              native_lineage: {
+                material_kind: 'assignment',
+                parent_thread_id: this.threadId,
+                child_thread_id: `${this.threadId}.child.0`,
+              },
+            },
+            exact_scope: 'The complete returned worker assignment.',
+            coverage: 'complete_artifact',
+          },
+        ]
+      : [
+          {
+            captured_material_id: 'raw-capture:useful-worker-material',
+            artifact_ordinal: 0,
+            exact_scope: 'The complete returned worker result.',
+            coverage: 'complete_artifact',
+          },
+        ]
     await this.requireSuccessfulToolCall(
       this.toolCall(
         'rh_mission',
@@ -2364,14 +2407,7 @@ class ScriptedBoundary {
           operation: 'interpret_material',
           input: {
             evidence_id: 'evidence:useful-worker-material',
-            capture_scopes: [
-              {
-                captured_material_id: 'raw-capture:useful-worker-material',
-                artifact_ordinal: 0,
-                exact_scope: 'The complete returned worker result.',
-                coverage: 'complete_artifact',
-              },
-            ],
+            capture_scopes: captureScopes,
             interpretation: 'The captured result advances the exact assigned mathematical route.',
             scope: 'The exact returned worker result.',
             strength: 'heuristic',
@@ -3147,6 +3183,17 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.match(prompt, /purported complete proof or disproof of RH/)
     assert.match(prompt, /preserve the exact claim immediately with record_candidate/)
     assert.match(prompt, /unverified, proof-neutral Candidate/)
+    assert.match(prompt, /do not collapse a supported result to a safer weaker claim/)
+    assert.match(prompt, /strongest scope_and_reach warranted by the exact proof material/)
+    assert.match(prompt, /structured complete_target_claim/)
+    assert.match(prompt, /already-available exact proof-material owner references in supporting_refs/)
+    assert.match(prompt, /do not delay Candidate A1 triage to assemble, recover, or link proof material/)
+    assert.match(prompt, /missing proof-readiness material is a post-triage defect/)
+    assert.match(prompt, /mathematically equivalent claim whose proof or disproof would settle RH/)
+    assert.match(prompt, /fresh-context advisory reach review is available only when material uncertainty remains/)
+    assert.match(prompt, /consequential negative disposition could discard supported reach/)
+    assert.match(prompt, /purpose-coupled and optional, never a mandatory gate/)
+    assert.match(prompt, /Host never dispatches it automatically/)
     assert.match(prompt, /Pivot broad exploration into focused independent reconstruction/)
     assert.match(prompt, /Mission process keeps running/)
     assert.match(prompt, /external coordinator monitors, repairs and tests locally/)
@@ -3185,6 +3232,7 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.doesNotMatch(prompt, /RH_ROLE|citation|attestation|receipt|token budget|token limit/i)
     assert.doesNotMatch(prompt, /concurrency limit/i)
     assert.doesNotMatch(prompt, /must create one Context per worker|must create one Evidence per worker|must annotate every output/i)
+    assert.doesNotMatch(prompt, /mandatory fresh-context|must obtain.*reach review|fresh-context reach review is required/i)
     assert.equal('tokenBudget' in harness.boundaryFactory.requests[0]!, false)
     assert.equal('wallClockMs' in harness.boundaryFactory.requests[0]!, false)
     assert.equal('instructionHierarchy' in harness.boundaryFactory.requests[0]!, false)
@@ -5525,9 +5573,14 @@ test('owner checkpoint committing during operator suspension wins without a fail
   }
 })
 
-test('one rejected material capture does not discard the rest of a productive epoch', async () => {
+test('one rejected material capture keeps the restart-stable visible recovery route', async () => {
   const harness = await createHarness([
-    { kind: 'checkpoint', workerCount: 1, missionContinuation: 'continue' },
+    {
+      kind: 'checkpoint',
+      workerCount: 1,
+      missionContinuation: 'continue',
+      recoverRejectedNativeMaterial: true,
+    },
     { kind: 'semantic_stop' },
   ])
   harness.bridge.captureFailuresRemaining = 1
@@ -5544,6 +5597,34 @@ test('one rejected material capture does not discard the rest of a productive ep
       harness.bridge.semantics.map(({ request }) => (request as Record<string, unknown>).operation),
       ['interpret_material', 'record_strategy', 'checkpoint', 'record_strategy', 'checkpoint'],
     )
+    const interpretation = harness.bridge.semantics[0]?.request as JsonObject
+    const interpretationInput = interpretation.input as JsonObject
+    assert.deepEqual(interpretationInput.capture_scopes, [
+      {
+        adopted_root_material: {
+          channel: 'native_assignment',
+          content: 'Investigate useful RH route 0',
+          native_lineage: {
+            material_kind: 'assignment',
+            parent_thread_id: 'thread.0',
+            child_thread_id: 'thread.0.child.0',
+          },
+        },
+        exact_scope: 'The complete returned worker assignment.',
+        coverage: 'complete_artifact',
+      },
+    ])
+    const firstBoundary = harness.boundaryFactory.boundaries[0]
+    assert.deepEqual(firstBoundary?.rootToolResultContentItemCounts.slice(-3), [1, 1, 1])
+    assert.equal(harness.boundaryFactory.requests.length, 2)
+    for (const request of harness.boundaryFactory.requests) {
+      const prompt = String(request.developerInstructions)
+      assert.match(prompt, /If automatic custody of already-visible plaintext fails/)
+      assert.match(prompt, /interpret_material capture_scopes\[\]\.adopted_root_material/)
+      assert.match(prompt, /native_lineage/)
+      assert.match(prompt, /material_kind, parent_thread_id, and child_thread_id/)
+      assert.match(prompt, /survives Host restart/)
+    }
   } finally {
     await cleanup(harness)
   }
@@ -6306,6 +6387,40 @@ test('JSON state store rejects a v6 checkpoint claim mislabeled as legacy state'
   }
 })
 
+test('OPEN Candidate A1 reconstruction accepts the exact proof-neutral owner projection', async () => {
+  const harness = await createHarness([])
+  const notifications = new RecordingNotificationSink()
+  harness.bridge.seedCheckpoint('thread.a1-reconstruction', 'closeout')
+  harness.bridge.openCandidateA1 = [{
+    candidate_ref: {
+      kind: 'candidate',
+      identity: 'complete-rh-reconstructed',
+      revision: 2,
+      payload_sha256: '9'.repeat(64),
+    },
+    retrieval_handle: 'candidate:complete-rh-reconstructed@2',
+    classification: 'purported_complete_rh_proof_or_disproof',
+    disposition: 'disproof',
+    hold_lifecycle: 'open',
+    canonical_effect: 'none',
+    mathematical_effect: 'none',
+  }]
+  try {
+    const result = await createHost(harness, notifications).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    const candidateNotifications = notifications.notifications.filter(
+      ({ title }) => title === 'RH Candidate A1 requires review',
+    )
+    assert.equal(candidateNotifications.length, 1)
+    assert.match(candidateNotifications[0]?.summary ?? '', /complete-rh-reconstructed@2/)
+    assert.match(candidateNotifications[0]?.summary ?? '', /disposition=disproof/)
+    assert.match(candidateNotifications[0]?.summary ?? '', new RegExp(`digest=${'9'.repeat(64)}`))
+  } finally {
+    await cleanup(harness)
+  }
+})
+
 test('OPEN Candidate A1 is surfaced once without a redundant generic pause alert', async () => {
   const harness = await createHarness([{ kind: 'candidate_a1' }, { kind: 'semantic_stop' }])
   const notifications = new RecordingNotificationSink()
@@ -6318,11 +6433,32 @@ test('OPEN Candidate A1 is surfaced once without a redundant generic pause alert
     )
     assert.equal(candidateNotifications.length, 1)
     assert.equal(candidateNotifications[0]?.reason, 'critical')
-    assert.match(candidateNotifications[0]?.summary ?? '', /complete-rh@1/)
+    const summary = candidateNotifications[0]?.summary ?? ''
+    assert.match(summary, /complete-rh@1/)
+    assert.match(summary, new RegExp(`digest=${'e'.repeat(64)}`))
+    assert.match(summary, /disposition=proof/)
+    assert.match(summary, /retrieval_handle=candidate:complete-rh@1/)
+    assert.match(summary, /contains no proof bytes/)
+    assert.doesNotMatch(summary, /This candidate purports to prove the Riemann Hypothesis/)
     assert.match(
       candidateNotifications[0]?.operationId ?? '',
       /^rh-mission:candidate-a1:/,
     )
+    assert.match(candidateNotifications[0]?.operationId ?? '', new RegExp('e{64}'))
+    const candidateRequest = harness.bridge.semantics.find(
+      ({ request }) => isRecordForTest(request) && request.operation === 'record_candidate',
+    )?.request as JsonObject
+    const candidateInput = candidateRequest.input as JsonObject
+    assert.deepEqual(candidateInput.complete_target_claim, {
+      target: 'riemann_hypothesis',
+      disposition: 'proof',
+    })
+    assert.deepEqual(candidateInput.supporting_refs, [{
+      kind: 'evidence',
+      id: 'evidence:purported-complete-rh',
+      revision: 1,
+      digest_sha256: 'f'.repeat(64),
+    }])
   } finally {
     await cleanup(harness)
   }

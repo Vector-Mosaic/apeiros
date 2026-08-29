@@ -664,6 +664,52 @@ class MissionOperationContractTests(unittest.TestCase):
         ):
             self.assertNotIn(arbitrary_limit, serialized)
 
+    def test_candidate_complete_target_claim_is_optional_and_closed(self) -> None:
+        ordinary = {
+            "candidate_id": "candidate:local-obstruction",
+            "proposal_kind": "lemma",
+            "exact_statement": "The normalized obstruction is positive at n=3.",
+            "standing": {
+                "status": "open",
+                "basis": "The exact finite calculation has not been generalized.",
+            },
+        }
+        proof = {
+            **ordinary,
+            "candidate_id": "candidate:complete-target-proof",
+            "complete_target_claim": {
+                "target": "riemann_hypothesis",
+                "disposition": "proof",
+            },
+        }
+        disproof = {
+            **ordinary,
+            "candidate_id": "candidate:complete-target-disproof",
+            "complete_target_claim": {
+                "target": "riemann_hypothesis",
+                "disposition": "disproof",
+            },
+        }
+        for semantic_input in (ordinary, proof, disproof):
+            request = _request(RECORD_CANDIDATE, semantic_input)
+            self.assertEqual(
+                deep_thaw(validate_semantic_request(request)),
+                request,
+            )
+
+        for malformed_claim in (
+            {"target": "some_other_target", "disposition": "proof"},
+            {"target": "riemann_hypothesis", "disposition": "unknown"},
+            {
+                "target": "riemann_hypothesis",
+                "disposition": "proof",
+                "proof_material": "forbidden extra field",
+            },
+        ):
+            malformed = {**proof, "complete_target_claim": malformed_claim}
+            with self.assertRaises(MissionOperationContractError):
+                validate_semantic_request(_request(RECORD_CANDIDATE, malformed))
+
     def test_candidate_result_returns_exact_open_a1_fact_or_null(self) -> None:
         ordinary = {
             "schema_version": MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
@@ -691,9 +737,11 @@ class MissionOperationContractTests(unittest.TestCase):
                     "kind": "candidate",
                     "identity": "complete-rh",
                     "revision": 2,
+                    "payload_sha256": "a" * 64,
                 },
                 "retrieval_handle": "candidate:complete-rh@2",
                 "classification": "purported_complete_rh_proof_or_disproof",
+                "disposition": "proof",
                 "hold_lifecycle": "open",
             },
         }
@@ -1034,6 +1082,14 @@ class MissionOperationContractTests(unittest.TestCase):
             adopted_properties["adopted_root_material"]["properties"]["channel"],
             {"type": "string", "minLength": 1},
         )
+        native_lineage_schema = adopted_properties["adopted_root_material"][
+            "properties"
+        ]["native_lineage"]
+        self.assertEqual(
+            set(native_lineage_schema["required"]),
+            {"material_kind", "parent_thread_id", "child_thread_id"},
+        )
+        self.assertFalse(native_lineage_schema["additionalProperties"])
         annotation_properties = variants[1]["properties"]
         self.assertEqual(
             annotation_properties["judgment"]["const"],
@@ -1071,6 +1127,31 @@ class MissionOperationContractTests(unittest.TestCase):
             },
         )
         self.assertEqual(deep_thaw(validate_semantic_request(request)), request)
+
+        native_recovery = json.loads(json.dumps(request))
+        adopted_native = native_recovery["input"]["capture_scopes"][1][
+            "adopted_root_material"
+        ]
+        adopted_native["channel"] = "native_output"
+        adopted_native["native_lineage"] = {
+            "material_kind": "output",
+            "parent_thread_id": "thread:researcher",
+            "child_thread_id": "thread:researcher:worker",
+        }
+        self.assertEqual(
+            deep_thaw(validate_semantic_request(native_recovery)),
+            native_recovery,
+        )
+        malformed_native = json.loads(json.dumps(native_recovery))
+        malformed_native["input"]["capture_scopes"][1][
+            "adopted_root_material"
+        ]["native_lineage"]["observation_id"] = "not accepted from the model"
+        with self.assertRaises(MissionOperationContractError) as rejected_native:
+            validate_semantic_request(malformed_native)
+        self.assertEqual(
+            rejected_native.exception.location,
+            "$.input.capture_scopes[1].adopted_root_material.native_lineage.observation_id",
+        )
 
         invalid_evidence = json.loads(json.dumps(request))
         invalid_evidence["input"]["evidence_id"] = "not-an-evidence-owner"

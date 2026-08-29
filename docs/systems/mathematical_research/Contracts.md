@@ -180,24 +180,35 @@ dependencies, evidence references, objections, nonclaims, limitations,
 genealogy, and current status. References are exact owner identities and
 revisions; dependency and argument graphs must remain coherent.
 
-Candidate A1 applies to any Candidate purporting to prove or disprove RH. The
-Store atomically retains the Candidate and its preservation hold. A complete
-label, formal output, executive assertion, green check, or later restart cannot
-bypass or clear the hold. Any future canonical admission and any public
-disclosure require their own separately authorized, independently grounded
-boundary.
+Candidate v2 retains its historical wording-based A1 interpretation only for
+existing v2 revisions. Every new Candidate revision uses v3. Its optional
+`complete_target_claim` records the Candidate author's semantic assertion that
+the exact Candidate purports to prove or disprove RH; it has no truth or
+Admission authority. Presence of that field requires the Store to atomically
+retain the Candidate and OPEN A1. Proof completeness, Evidence linkage, review
+state, confidence, and source readiness are not Candidate/A1 prerequisites.
+Existing structural validation, direct Executive Epoch authority, atomicity,
+and Store integrity remain mandatory.
 
-The root executive must immediately route a purported complete claim from
-itself or any descendant through `record_candidate`, treat it as unverified,
-redirect broad exploration to focused independent verification, and cite the
-exact current Candidate in Strategy `causal_inputs`. An OPEN Candidate A1 is a
-checkpoint guard: checkpoint is rejected until current Strategy is `continue`,
-carries every exact OPEN A1 Candidate reference, and makes that focused
-verification pivot explicit. Recovery exposes the proof-neutral A1 projection and its
-full Candidate retrieval handle without turning A1 plumbing into a new owner,
-receipt, or semantic operation. The projection is revision-aware: advancing a
-Candidate head neither aliases nor hides an older exact OPEN A1, and a resolved
-A1 remains readable history but is not a checkpoint blocker.
+Candidate identity follows the mathematics rather than its serialization
+version, so one stable Candidate may advance from a v2 revision to v3. A later
+revision may explicitly correct or demote current complete-target reach with a
+mathematical basis. The prior revision and its A1 remain immutable history and
+cannot be erased or silently resolved by that correction.
+
+The root executive assesses the strongest warranted reach of consequential
+material and routes a complete claim from itself or any descendant through
+`record_candidate`. A fresh-context maximum-reach review is available when
+material uncertainty or a consequential negative disposition warrants an
+independent challenge; it is advisory, not mandatory, and has no Mission-write
+or proof authority. An OPEN Candidate A1 is a checkpoint guard: checkpoint is
+rejected until current Strategy is `continue`, carries every exact OPEN A1
+Candidate reference, and makes the affected verification pivot explicit.
+Recovery and owner notification expose the exact Candidate identity, revision,
+digest, proof/disproof disposition, and retrieval handle without proof bytes or
+a new owner, receipt, or semantic operation. Advancing a Candidate head neither
+aliases nor hides an older exact OPEN A1, and a resolved A1 remains readable
+history but is not a checkpoint blocker.
 
 ## Branch, synthesis, and Strategy contract
 

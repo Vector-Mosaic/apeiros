@@ -5886,23 +5886,23 @@ def _validate_durable_candidate_document(
             "durable Candidate does not bind one exact Store revision"
         )
 
-    successor_candidate_v2 = (
+    successor_candidate = (
         int(metadata["schema_version"]) == 9
         and int(metadata["root_digest_version"]) == 5
         and str(metadata["operating_mode"]) == "mission_runtime"
-        and candidate.get("schema_version") == 2
+        and candidate.get("schema_version") in {2, 3}
     )
-    if successor_candidate_v2:
+    if successor_candidate:
         from .candidate_revision import (
             candidate_a1_requirement,
-            validate_candidate_revision_v2,
+            validate_candidate_revision,
         )
 
-        validation = validate_candidate_revision_v2(candidate)
+        validation = validate_candidate_revision(candidate)
         if not validation.ok or validation.value is None:
             assert validation.failure is not None
             raise WorkspaceIntegrityError(
-                "durable Candidate-v2 contract is invalid: "
+                "durable Candidate contract is invalid: "
                 f"{validation.failure.location}: {validation.failure.message}"
             )
         if (
@@ -5910,7 +5910,7 @@ def _validate_durable_candidate_document(
             or candidate.get("canonical_effect") != "none"
         ):
             raise WorkspaceIntegrityError(
-                "durable Candidate-v2 is not native and proof-neutral"
+                "durable Candidate is not native and proof-neutral"
             )
         requires_a1 = candidate_a1_requirement(candidate) is not None
     else:
@@ -12691,7 +12691,11 @@ class WorkspaceStore:
             "provenance_id": provenance_id,
             "evidence_id": evidence.evidence_id,
             "evidence_revision": 1,
-            "origin": {"source": "issued_candidate_revision_v2"},
+            "origin": {
+                "source": (
+                    f"issued_candidate_revision_v{candidate_payload['schema_version']}"
+                )
+            },
             "activity": {"kind": "preserve_before_atomic_a1"},
             "agent": {"id": actor},
             "tool": {"id": "workspace-store"},
@@ -13038,20 +13042,24 @@ class WorkspaceStore:
 
         from .candidate_revision import (
             candidate_a1_requirement as required_candidate_a1,
-            validate_candidate_revision_v2,
+            validate_candidate_revision,
         )
 
         material = deep_thaw(payload)
+        if material.get("schema_version") != 3:
+            raise WorkspaceIntegrityError(
+                "current Candidate writes require Candidate-v3; Candidate-v2 is "
+                "historical read/recovery material only"
+            )
         required_a1: Mapping[str, Any] | None = None
-        if material.get("schema_version") == 2:
-            validation = validate_candidate_revision_v2(material)
-            if not validation.ok:
-                assert validation.failure is not None
-                raise WorkspaceIntegrityError(
-                    "Candidate-v2 payload is invalid at the Store boundary: "
-                    f"{validation.failure.location}: {validation.failure.message}"
-                )
-            required_a1 = required_candidate_a1(material)
+        validation = validate_candidate_revision(material)
+        if not validation.ok:
+            assert validation.failure is not None
+            raise WorkspaceIntegrityError(
+                "Candidate payload is invalid at the Store boundary: "
+                f"{validation.failure.location}: {validation.failure.message}"
+            )
+        required_a1 = required_candidate_a1(material)
         if a1_requirement is not None:
             if (
                 required_a1 is None
@@ -14230,7 +14238,7 @@ class WorkspaceStore:
         auxiliary_writes: Sequence[AuxiliaryWrite],
         evidence_head_advances: Sequence[EvidenceHeadAdvance],
     ) -> None:
-        """Require one complete Candidate-v2 A1 chain in the current transaction."""
+        """Require one complete successor-Candidate A1 chain in the transaction."""
 
         if (
             source is None
@@ -14269,16 +14277,16 @@ class WorkspaceStore:
 
         from .candidate_revision import (
             candidate_a1_requirement,
-            validate_candidate_revision_v2,
+            validate_candidate_revision,
         )
 
         required_a1: Mapping[str, Any] | None = None
-        if candidate.get("schema_version") == 2:
-            validation = validate_candidate_revision_v2(candidate)
+        if candidate.get("schema_version") in {2, 3}:
+            validation = validate_candidate_revision(candidate)
             if not validation.ok:
                 assert validation.failure is not None
                 raise WorkspaceIntegrityError(
-                    "current Candidate-v2 is invalid during A1 validation: "
+                    "current Candidate is invalid during A1 validation: "
                     f"{validation.failure.location}: {validation.failure.message}"
                 )
             required_a1 = candidate_a1_requirement(candidate)
@@ -14291,7 +14299,7 @@ class WorkspaceStore:
             return
         if deep_thaw(required_a1) != dict(_SUCCESSOR_CANDIDATE_A1_REQUIREMENT):
             raise WorkspaceIntegrityError(
-                "current Candidate-v2 A1 classification is outside the closed contract"
+                "current Candidate A1 classification is outside the closed contract"
             )
 
         if projection_required:
@@ -14985,17 +14993,17 @@ class WorkspaceStore:
                 raise WorkspaceIntegrityError(
                     "direct-owner Candidate A1 payload digest is stale"
                 )
-            if candidate.get("schema_version") == 2:
+            if candidate.get("schema_version") in {2, 3}:
                 from .candidate_revision import (
                     candidate_a1_requirement,
-                    validate_candidate_revision_v2,
+                    validate_candidate_revision,
                 )
 
-                validation = validate_candidate_revision_v2(candidate)
+                validation = validate_candidate_revision(candidate)
                 if not validation.ok:
                     assert validation.failure is not None
                     raise WorkspaceIntegrityError(
-                        "direct-owner Candidate-v2 A1 payload is invalid: "
+                        "direct-owner Candidate A1 payload is invalid: "
                         f"{validation.failure.location}: {validation.failure.message}"
                     )
                 requires_a1 = candidate_a1_requirement(candidate) is not None
@@ -15119,12 +15127,12 @@ class WorkspaceStore:
                 result: list[CandidateA1StoreBinding] = []
                 from .candidate_revision import (
                     candidate_a1_requirement,
-                    validate_candidate_revision_v2,
+                    validate_candidate_revision,
                 )
 
                 for row in rows:
                     candidate = loads_strict_json_object(str(row["payload_json"]))
-                    if candidate.get("schema_version") == 2:
+                    if candidate.get("schema_version") in {2, 3}:
                         candidate_mission_id = candidate.get("mission_id")
                     else:
                         author = candidate.get("author")
@@ -15143,12 +15151,12 @@ class WorkspaceStore:
                             )
                     if candidate_mission_id != mission_id:
                         continue
-                    if candidate.get("schema_version") == 2:
-                        validation = validate_candidate_revision_v2(candidate)
+                    if candidate.get("schema_version") in {2, 3}:
+                        validation = validate_candidate_revision(candidate)
                         if not validation.ok:
                             assert validation.failure is not None
                             raise WorkspaceIntegrityError(
-                                "direct-owner Candidate-v2 A1 enumeration found an "
+                                "direct-owner Candidate A1 enumeration found an "
                                 "invalid revision: "
                                 f"{validation.failure.location}: "
                                 f"{validation.failure.message}"

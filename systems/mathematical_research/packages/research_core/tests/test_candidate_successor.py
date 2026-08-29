@@ -19,15 +19,23 @@ if str(PACKAGE_ROOT) not in sys.path:
 
 from research_core.candidate_revision import (  # noqa: E402
     CANDIDATE_REVISION_SCHEMA_REPO_PATH,
+    CANDIDATE_REVISION_V3_SCHEMA_REPO_PATH,
     CandidateRevisionV2,
+    CandidateRevisionV3,
     PersistedCandidateRevisionV2,
+    PersistedCandidateRevisionV3,
     candidate_a1_requirement,
+    candidate_complete_target_claim,
     candidate_requires_a1,
     candidate_schema_digest,
+    candidate_schema_digest_v3,
     commit_candidate_revision,
+    _prepare_candidate_revision_v2_legacy_document,
     prepare_candidate_revision,
+    prepare_candidate_revision_v3,
     read_candidate_revision,
     validate_candidate_revision_v2,
+    validate_candidate_revision_v3,
 )
 from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.mission_executive import (  # noqa: E402
@@ -128,12 +136,29 @@ class _CandidateStoreFake:
 
 
 def _persisted(
-    record: CandidateRevisionV2,
+    record: CandidateRevisionV3,
     *,
     revision: int = 1,
     current: bool = True,
-) -> PersistedCandidateRevisionV2:
-    return PersistedCandidateRevisionV2(
+) -> PersistedCandidateRevisionV3:
+    return PersistedCandidateRevisionV3(
+        record=record,
+        revision=revision,
+        payload_digest=record.digest_sha256,
+        predecessor_revision=None if revision == 1 else revision - 1,
+        created_actor="coordinating-codex",
+        created_at="2026-08-23T12:00:00Z",
+        is_current_head=current,
+    )
+
+
+def _persisted_v3(
+    record: CandidateRevisionV3,
+    *,
+    revision: int,
+    current: bool = True,
+) -> PersistedCandidateRevisionV3:
+    return PersistedCandidateRevisionV3(
         record=record,
         revision=revision,
         payload_digest=record.digest_sha256,
@@ -147,7 +172,7 @@ def _persisted(
 def _base_candidate(
     authority: DirectExecutiveEpochAuthority,
     **overrides: Any,
-) -> CandidateRevisionV2:
+) -> CandidateRevisionV3:
     values: dict[str, Any] = {
         "authority": authority,
         "candidate_id": "candidate.theta-transfer.1",
@@ -172,7 +197,205 @@ def _base_candidate(
     return prepare_candidate_revision(**values, repo_root=REPO_ROOT)
 
 
+def _historical_candidate_v2(
+    authority: DirectExecutiveEpochAuthority,
+    **overrides: Any,
+) -> CandidateRevisionV2:
+    """Build immutable v2 material only as an explicit historical test fixture."""
+
+    values: dict[str, Any] = {
+        "authority": authority,
+        "candidate_id": "candidate.theta-transfer.1",
+        "proposal_kind": "lemma",
+        "exact_statement": (
+            "The normalized transfer operator preserves the stated test-function core."
+        ),
+        "standing": {
+            "status": "open",
+            "basis": "Historical Candidate-v2 fixture.",
+        },
+        "objects": ("transfer operator", "test-function core"),
+        "hypotheses": ("the core is invariant", "the normalization is fixed"),
+        "domain": "the stated test-function core",
+        "quantifiers": ("for every normalized core element",),
+        "normalization": ("unit core norm",),
+        "obligations": ("prove closure on the exact domain",),
+        "falsifiers": ("one normalized core element leaving the core",),
+        "non_inferences": ("does not establish the Riemann Hypothesis",),
+    }
+    values.update(overrides)
+    return _prepare_candidate_revision_v2_legacy_document(
+        **values, repo_root=REPO_ROOT
+    )
+
+
 class CandidateSuccessorContractTests(unittest.TestCase):
+    def test_v2_is_historical_read_only_at_the_current_core_boundary(self) -> None:
+        authority = _authority()
+        historical = _historical_candidate_v2(authority)
+        store = _CandidateStoreFake()
+        store.rows[str(historical.document["candidate_id"])] = [
+            {
+                "payload": deep_thaw(historical.document),
+                "revision": 1,
+                "payload_digest": historical.digest_sha256,
+                "predecessor_revision": None,
+                "created_actor": "historical-fixture",
+                "created_at": "2026-08-23T12:00:00Z",
+            }
+        ]
+        readback = read_candidate_revision(
+            store,
+            mission_id="mission.1",
+            candidate_id=str(historical.document["candidate_id"]),
+        )
+        self.assertIsInstance(readback, PersistedCandidateRevisionV2)
+        with self.assertRaisesRegex(TypeError, "Candidate-v3"):
+            commit_candidate_revision(
+                store,
+                authority=authority,
+                record=historical,
+                lease="lease.1",
+                actor="coordinating-codex",
+            )
+        self.assertEqual(store.commit_calls, [])
+
+    def test_v3_uses_structured_complete_target_claim_without_wording_regex(
+        self,
+    ) -> None:
+        schema_path = REPO_ROOT / CANDIDATE_REVISION_V3_SCHEMA_REPO_PATH
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        Draft202012Validator.check_schema(schema)
+        self.assertEqual(
+            candidate_schema_digest_v3(REPO_ROOT),
+            hashlib.sha256(schema_path.read_bytes()).hexdigest(),
+        )
+
+        authority = _authority()
+        wording_only = prepare_candidate_revision_v3(
+            authority=authority,
+            candidate_id="candidate.rh.wording-only.1",
+            proposal_kind="proof_architecture",
+            exact_statement="This purported argument proves the Riemann Hypothesis.",
+            standing={"status": "open", "basis": "requires exact review"},
+            mechanism="A purported unconditional argument proves the exact statement.",
+            scope_and_reach="complete unconditional proof of RH",
+            repo_root=REPO_ROOT,
+        )
+        self.assertFalse(candidate_requires_a1(wording_only.document))
+        self.assertIsNone(candidate_a1_requirement(wording_only.document))
+
+        structured = prepare_candidate_revision_v3(
+            authority=authority,
+            candidate_id="candidate.rh.structured.1",
+            proposal_kind="proof_architecture",
+            exact_statement="The attached material reaches the stated target.",
+            standing={"status": "open", "basis": "requires exact review"},
+            mechanism="One claimed proof architecture reaches the stated target.",
+            complete_target_claim={
+                "target": "riemann_hypothesis",
+                "disposition": "disproof",
+            },
+            repo_root=REPO_ROOT,
+        )
+        self.assertTrue(validate_candidate_revision_v3(structured.document).ok)
+        self.assertTrue(candidate_requires_a1(structured.document))
+        self.assertEqual(
+            deep_thaw(candidate_complete_target_claim(structured.document)),
+            {"target": "riemann_hypothesis", "disposition": "disproof"},
+        )
+        self.assertIsNotNone(candidate_a1_requirement(structured.document))
+
+        store = _CandidateStoreFake()
+        store.rows[str(structured.document["candidate_id"])] = [
+            {
+                "payload": deep_thaw(structured.document),
+                "revision": 1,
+                "payload_digest": structured.digest_sha256,
+                "predecessor_revision": None,
+                "created_actor": "coordinating-codex",
+                "created_at": "2026-08-23T12:00:00Z",
+            }
+        ]
+        self.assertIsInstance(
+            read_candidate_revision(
+                store,
+                mission_id="mission.1",
+                candidate_id=str(structured.document["candidate_id"]),
+            ),
+            PersistedCandidateRevisionV3,
+        )
+
+        invalid = deep_thaw(structured.document)
+        invalid["complete_target_claim"]["disposition"] = "unknown"
+        self.assertFalse(validate_candidate_revision_v3(invalid).ok)
+
+    def test_same_identity_evolves_v2_to_v3_and_may_change_or_remove_claim(
+        self,
+    ) -> None:
+        authority = _authority()
+        v2 = _historical_candidate_v2(authority)
+        v2_persisted = PersistedCandidateRevisionV2(
+            record=v2,
+            revision=1,
+            payload_digest=v2.digest_sha256,
+            predecessor_revision=None,
+            created_actor="historical-fixture",
+            created_at="2026-08-23T12:00:00Z",
+            is_current_head=True,
+        )
+        v3 = prepare_candidate_revision_v3(
+            authority=authority,
+            candidate_id=str(v2.document["candidate_id"]),
+            proposal_kind=str(v2.document["proposal_kind"]),
+            exact_statement=str(v2.document["exact_statement"]),
+            standing={"status": "open", "basis": "complete reach is now claimed"},
+            predecessor=v2_persisted,
+            complete_target_claim={
+                "target": "riemann_hypothesis",
+                "disposition": "proof",
+            },
+            hypotheses=tuple(v2.document["hypotheses"]),
+            domain=str(v2.document["domain"]),
+            normalization=tuple(v2.document["normalization"]),
+            repo_root=REPO_ROOT,
+        )
+        v3_persisted = _persisted_v3(v3, revision=2)
+        changed = prepare_candidate_revision_v3(
+            authority=authority,
+            candidate_id=str(v3.document["candidate_id"]),
+            proposal_kind=str(v3.document["proposal_kind"]),
+            exact_statement=str(v3.document["exact_statement"]),
+            standing={"status": "open", "basis": "disposition corrected"},
+            predecessor=v3_persisted,
+            complete_target_claim={
+                "target": "riemann_hypothesis",
+                "disposition": "disproof",
+            },
+            hypotheses=tuple(v3.document["hypotheses"]),
+            domain=str(v3.document["domain"]),
+            normalization=tuple(v3.document["normalization"]),
+            repo_root=REPO_ROOT,
+        )
+        removed = prepare_candidate_revision_v3(
+            authority=authority,
+            candidate_id=str(changed.document["candidate_id"]),
+            proposal_kind=str(changed.document["proposal_kind"]),
+            exact_statement=str(changed.document["exact_statement"]),
+            standing={"status": "withdrawn", "basis": "complete reach withdrawn"},
+            predecessor=_persisted_v3(changed, revision=3),
+            hypotheses=tuple(changed.document["hypotheses"]),
+            domain=str(changed.document["domain"]),
+            normalization=tuple(changed.document["normalization"]),
+            repo_root=REPO_ROOT,
+        )
+        self.assertIsNone(candidate_complete_target_claim(v2.document))
+        self.assertEqual(
+            deep_thaw(candidate_complete_target_claim(changed.document)),
+            {"target": "riemann_hypothesis", "disposition": "disproof"},
+        )
+        self.assertFalse(candidate_requires_a1(removed.document))
+
     def test_schema_is_registered_and_sparse_document_has_no_runtime_filler(
         self,
     ) -> None:
@@ -188,23 +411,27 @@ class CandidateSuccessorContractTests(unittest.TestCase):
                 REPO_ROOT / "systems/mathematical_research/system.manifest.json"
             ).read_text(encoding="utf-8")
         )
-        registered = [
+        expected_candidate_schemas = [
+            "contracts/schemas/candidate_revision.v2.schema.json",
+            "contracts/schemas/candidate_revision.v3.schema.json",
+        ]
+        registered = sorted(
             row["path"]
             for row in manifest["contracts"]
-            if row["path"] == "contracts/schemas/candidate_revision.v2.schema.json"
-        ]
-        self.assertEqual(
-            registered, ["contracts/schemas/candidate_revision.v2.schema.json"]
+            if row["path"] in expected_candidate_schemas
         )
+        self.assertEqual(registered, expected_candidate_schemas)
 
-        candidate = _base_candidate(_authority())
+        historical_v2 = _historical_candidate_v2(_authority())
         self.assertTrue(
             validate_candidate_revision_v2(
-                candidate.document,
+                historical_v2.document,
                 repo_root=REPO_ROOT,
             ).ok
         )
-        self.assertEqual(candidate.document["schema_version"], 2)
+        candidate = _base_candidate(_authority())
+        self.assertTrue(validate_candidate_revision_v3(candidate.document).ok)
+        self.assertEqual(candidate.document["schema_version"], 3)
         self.assertEqual(candidate.document["authority_class"], "candidate_only")
         self.assertEqual(candidate.document["canonical_effect"], "none")
         for forbidden in (
@@ -403,7 +630,7 @@ class CandidateSuccessorContractTests(unittest.TestCase):
         self.assertEqual(formal.document["provenance"]["kind"], "formal_attempt")
         self.assertNotIn("executive_epoch_id", formal.document["provenance"])
 
-    def test_commit_forwards_exact_a1_requirement_and_read_reissues_v2(self) -> None:
+    def test_commit_forwards_exact_a1_requirement_and_read_reissues_v3(self) -> None:
         authority = _authority()
         store = _CandidateStoreFake()
         ordinary = _base_candidate(authority)
@@ -439,6 +666,10 @@ class CandidateSuccessorContractTests(unittest.TestCase):
                 "status": "open",
                 "basis": "The purported complete argument requires adversarial review.",
             },
+            complete_target_claim={
+                "target": "riemann_hypothesis",
+                "disposition": "proof",
+            },
             repo_root=REPO_ROOT,
         )
         self.assertTrue(candidate_requires_a1(purported_complete.document))
@@ -450,6 +681,13 @@ class CandidateSuccessorContractTests(unittest.TestCase):
         self.assertEqual(
             deep_thaw(candidate_a1_requirement(purported_complete.document)),
             expected_requirement,
+        )
+        self.assertEqual(
+            deep_thaw(candidate_complete_target_claim(purported_complete.document)),
+            {
+                "target": "riemann_hypothesis",
+                "disposition": "proof",
+            },
         )
         commit_candidate_revision(
             store,
@@ -479,6 +717,10 @@ class CandidateSuccessorContractTests(unittest.TestCase):
             standing={
                 "status": "open",
                 "basis": "The purported disproof requires adversarial review.",
+            },
+            complete_target_claim={
+                "target": "riemann_hypothesis",
+                "disposition": "disproof",
             },
             repo_root=REPO_ROOT,
         )
