@@ -127,6 +127,30 @@ not alter that factual identity, so an exact retry after a later Evidence
 failure reuses the already committed capture. No exhaustive tool-output or
 transcript inventory is stored.
 
+Native assignment/output delivery returns one custody outcome for the exact
+observation identity. Success names the committed capture reference. An
+ordinary owner rejection instead retains a content-free
+`capture_recovery_required` outcome with the owner code, exact
+root/parent/child lineage, and the existing
+`interpret_material.capture_scopes[].adopted_root_material` route. The notice
+does not copy the assignment/output: the exact plaintext remains in the Codex
+thread until same-root recovery adopts those already-visible bytes into this
+Raw Capture/CAS owner. The Host attempts to persist the notice; successful
+persistence makes it restart-stable, while persistence failure emits a local
+content-free warning and retains the in-process outcome when possible.
+Successful direct capture or exact matching-lineage adoption establishes
+custody and requests durable clearing. A failed clear leaves custody valid and
+the notice unresolved for exact replay. Independently sourced material without
+exact matching lineage remains ordinary adopted-root material and does not
+clear the notice. A successor may preserve/report an unresolved predecessor
+notice, but has no authority to claim or retrieve predecessor plaintext, use
+that observation as support, or clear it; that cross-thread custody route
+requires a separate security/authority decision.
+
+Unrelated owner state does not depend on notice resolution. A Candidate or
+Admission case binds only exact material it actually relies upon, so additional
+unresolved notices do not enlarge that case or its readiness obligations.
+
 Availability requires committed metadata, a complete closure, and verified
 readback. Missing, corrupt, deleted, or quarantined content remains represented
 but cannot be used as available Evidence. Repair or replacement creates new

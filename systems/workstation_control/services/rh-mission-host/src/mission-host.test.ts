@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -52,6 +53,23 @@ const SOURCE_REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '../../../../..',
 )
+
+function stableJsonForTest(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => stableJsonForTest(item)).join(',')}]`
+  }
+  if (isRecordForTest(value)) {
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${stableJsonForTest(value[key])}`)
+      .join(',')}}`
+  }
+  return JSON.stringify(value)
+}
+
+function nativeObservationIdForTest(input: Record<string, unknown>): string {
+  return createHash('sha256').update(stableJsonForTest(input)).digest('hex')
+}
 
 function resolvePythonExecutable(): string {
   const completed = spawnSync(
@@ -191,11 +209,12 @@ type EpochScenario =
       goalRemainsActiveAfterCheckpoint?: boolean
       goalBecomesUsageLimitedAfterCheckpoint?: boolean
       recoverRejectedNativeMaterial?: boolean
+      attemptPredecessorCaptureRecovery?: 'exact' | 'omitted_lineage' | 'wrong_channel'
     }>
   | Readonly<{ kind: 'semantic_stop'; terminalGoalStatus?: 'complete' | 'blocked' }>
   | Readonly<{ kind: 'candidate_a1' }>
   | Readonly<{ kind: 'blocked_without_checkpoint' }>
-  | Readonly<{ kind: 'usage_limited' }>
+  | Readonly<{ kind: 'usage_limited'; captureRecovery?: boolean }>
   | Readonly<{ kind: 'model_contract_violation' }>
   | Readonly<{ kind: 'mission_fence' }>
   | Readonly<{ kind: 'historical_advisory' }>
@@ -345,6 +364,7 @@ function freshState(config: MissionHostConfig): MissionHostState {
     schemaVersion: HOST_STATE_SCHEMA_VERSION,
     missionId: config.missionId,
     activeGoal: null,
+    captureRecoveryRequired: [],
     updatedAt: new Date(0).toISOString(),
   }
 }
@@ -359,6 +379,17 @@ type SeededTerminal = Readonly<{
 
 class MemoryStateStore implements MissionHostStateStore {
   readonly saves: MissionHostState[] = []
+  saveFailuresRemaining = 0
+  deferSaves = false
+  private readonly deferredSaves: Array<Readonly<{
+    state: MissionHostState
+    resolve: () => void
+    reject: (error: Error) => void
+  }>> = []
+  private readonly deferredSaveWaiters: Array<Readonly<{
+    count: number
+    resolve: () => void
+  }>> = []
 
   constructor(public state: MissionHostState) {}
 
@@ -367,8 +398,60 @@ class MemoryStateStore implements MissionHostStateStore {
   }
 
   async save(state: MissionHostState): Promise<void> {
-    this.state = structuredClone(state)
-    this.saves.push(structuredClone(state))
+    if (this.saveFailuresRemaining > 0) {
+      this.saveFailuresRemaining -= 1
+      throw new Error('simulated durable Host-state save failure')
+    }
+    const snapshot = structuredClone(state)
+    if (this.deferSaves) {
+      await new Promise<void>((resolve, reject) => {
+        this.deferredSaves.push({
+          state: snapshot,
+          resolve: () => {
+            this.state = structuredClone(snapshot)
+            this.saves.push(structuredClone(snapshot))
+            resolve()
+          },
+          reject,
+        })
+        this.resolveDeferredSaveWaiters()
+      })
+      return
+    }
+    this.state = snapshot
+    this.saves.push(structuredClone(snapshot))
+  }
+
+  async waitForDeferredSaveCount(count: number): Promise<void> {
+    if (this.deferredSaves.length >= count) {
+      return
+    }
+    await new Promise<void>((resolve) => {
+      this.deferredSaveWaiters.push({ count, resolve })
+    })
+  }
+
+  resolveLastDeferredSave(): void {
+    const pending = this.deferredSaves.pop()
+    assert.ok(pending)
+    pending.resolve()
+  }
+
+  rejectFirstDeferredSave(): void {
+    const pending = this.deferredSaves.shift()
+    assert.ok(pending)
+    pending.reject(new Error('simulated deferred Host-state save failure'))
+  }
+
+  private resolveDeferredSaveWaiters(): void {
+    for (let index = this.deferredSaveWaiters.length - 1; index >= 0; index -= 1) {
+      const waiter = this.deferredSaveWaiters[index]!
+      if (this.deferredSaves.length < waiter.count) {
+        continue
+      }
+      this.deferredSaveWaiters.splice(index, 1)
+      waiter.resolve()
+    }
   }
 }
 
@@ -400,6 +483,8 @@ class FakeOwnerBridge implements MissionOwnerBridge {
   readonly nativeMaterialSignals: AbortSignal[] = []
   captureFailuresRemaining = 0
   captureFailureCode = 'invalid_invocation'
+  nativeMaterialIdOverride: string | null = null
+  nativeMaterialRevision = 1
   largeReadContent: string | null = null
   historicalGrantEnvelopeMutator: ((envelope: JsonObject) => JsonObject) | null = null
   blockCheckpointResponse = false
@@ -1077,7 +1162,17 @@ class FakeOwnerBridge implements MissionOwnerBridge {
     }
     this.nativeBindings.push(structuredClone(binding))
     this.nativeMaterial.push(structuredClone(observation))
-    return { status: 'completed' }
+    const observed = observation as Record<string, unknown>
+    const captureDigest = createHash('sha256')
+      .update(String(observed.observationId))
+      .digest('hex')
+    return {
+      material_id: this.nativeMaterialIdOverride ??
+        `capture:raw-capture:${captureDigest.slice(0, 48)}`,
+      revision: this.nativeMaterialRevision,
+      custody_status: 'store_cas_verified',
+      canonical_effect: 'none',
+    }
   }
 
   async fenceMission(context: GoalStopContext): Promise<JsonObject> {
@@ -1116,6 +1211,8 @@ class ScriptedBoundary {
   tamperFailureText: string | null = null
   readonly checkpointTerminalHandoffs: Array<string | null> = []
   readonly rootToolResultContentItemCounts: number[] = []
+  readonly rootToolResultPayloads: JsonObject[] = []
+  readonly nativeMaterialCustodyOutcomes: JsonObject[] = []
   readonly stopCalls: Array<{ threadId: string; reason: string }> = []
   readonly recoveryCalls: Array<{
     threadId: string
@@ -1270,6 +1367,9 @@ class ScriptedBoundary {
       throw new Error(`scripted dynamic tool call failed: ${JSON.stringify(result.contentItems)}`)
     }
     this.rootToolResultContentItemCounts.push(result.contentItems.length)
+    this.rootToolResultPayloads.push(
+      JSON.parse(result.contentItems[0]?.text ?? '{}') as JsonObject,
+    )
     if (call?.arguments?.operation === 'checkpoint') {
       this.checkpointTerminalHandoffs.push(result.terminalHandoff ?? null)
     }
@@ -1303,10 +1403,41 @@ class ScriptedBoundary {
       return
     }
     this.acted = true
-    if (
-      this.scenario.kind === 'usage_limited' ||
-      this.scenario.kind === 'blocked_without_checkpoint'
-    ) {
+    if (this.scenario.kind === 'usage_limited') {
+      if (this.scenario.captureRecovery) {
+        const childThreadId = `${this.threadId}.child.0`
+        const assignment = {
+          materialKind: 'assignment',
+          content: 'Investigate useful RH route 0',
+          rootThreadId: this.threadId,
+          parentThreadId: this.threadId,
+          childThreadId,
+        } as const
+        const assignmentOutcome = await this.callbacks.onNativeMaterialObserved({
+          observationId: nativeObservationIdForTest(assignment),
+          ...assignment,
+        }, this.rootOperationContext())
+        if (assignmentOutcome) {
+          this.nativeMaterialCustodyOutcomes.push(structuredClone(assignmentOutcome))
+        }
+        const output = {
+          materialKind: 'output',
+          content: 'Unrelated useful RH output remains capturable.',
+          rootThreadId: this.threadId,
+          parentThreadId: this.threadId,
+          childThreadId,
+        } as const
+        const outputOutcome = await this.callbacks.onNativeMaterialObserved({
+          observationId: nativeObservationIdForTest(output),
+          ...output,
+        }, this.rootOperationContext())
+        if (outputOutcome) {
+          this.nativeMaterialCustodyOutcomes.push(structuredClone(outputOutcome))
+        }
+      }
+      return
+    }
+    if (this.scenario.kind === 'blocked_without_checkpoint') {
       return
     }
     if (this.scenario.kind === 'model_contract_violation') {
@@ -2360,23 +2491,74 @@ class ScriptedBoundary {
     assert.equal(Array.isArray(retrieveGuidePayload.examples), true)
     for (let index = 0; index < this.scenario.workerCount; index += 1) {
       const childThreadId = `${this.threadId}.child.${index}`
-      await this.callbacks.onNativeMaterialObserved({
-        observationId: `assignment.${childThreadId}`,
+      const assignment = {
         materialKind: 'assignment',
         content: `Investigate useful RH route ${index}`,
         rootThreadId: this.threadId,
         parentThreadId: this.threadId,
         childThreadId,
+      } as const
+      const assignmentOutcome = await this.callbacks.onNativeMaterialObserved({
+        observationId: nativeObservationIdForTest(assignment),
+        ...assignment,
       }, this.rootOperationContext())
-      await this.callbacks.onNativeMaterialObserved({
-        observationId: `output.${childThreadId}`,
+      if (assignmentOutcome) {
+        this.nativeMaterialCustodyOutcomes.push(structuredClone(assignmentOutcome))
+      }
+      const output = {
         materialKind: 'output',
         content: `Mathematically useful result ${index}`,
         rootThreadId: this.threadId,
         parentThreadId: this.threadId,
         childThreadId,
+      } as const
+      const outputOutcome = await this.callbacks.onNativeMaterialObserved({
+        observationId: nativeObservationIdForTest(output),
+        ...output,
       }, this.rootOperationContext())
+      if (outputOutcome) {
+        this.nativeMaterialCustodyOutcomes.push(structuredClone(outputOutcome))
+      }
     }
+    const usesCaptureRecovery =
+      this.scenario.recoverRejectedNativeMaterial ||
+      this.scenario.attemptPredecessorCaptureRecovery
+    if (usesCaptureRecovery) {
+      const recoveryNotice = await this.requireSuccessfulToolCall(
+        this.toolCall('rh_mission', { operation: 'usage', input: {} }, 'capture-recovery'),
+      )
+      const recoveryPayload = JSON.parse(
+        recoveryNotice.contentItems[0]?.text ?? '{}',
+      ) as JsonObject
+      assert.equal(Array.isArray(recoveryPayload.capture_recovery_required), true)
+    }
+    const predecessorAdoptedRootMaterial: JsonObject | null =
+      this.scenario.attemptPredecessorCaptureRecovery === 'omitted_lineage'
+        ? {
+            channel: 'native_assignment',
+            content: 'Investigate useful RH route 0',
+          }
+        : this.scenario.attemptPredecessorCaptureRecovery === 'wrong_channel'
+          ? {
+              channel: 'native_output',
+              content: 'Investigate useful RH route 0',
+              native_lineage: {
+                material_kind: 'assignment',
+                parent_thread_id: 'thread.0',
+                child_thread_id: 'thread.0.child.0',
+              },
+            }
+          : this.scenario.attemptPredecessorCaptureRecovery === 'exact'
+            ? {
+                channel: 'native_assignment',
+                content: 'Investigate useful RH route 0',
+                native_lineage: {
+                  material_kind: 'assignment',
+                  parent_thread_id: 'thread.0',
+                  child_thread_id: 'thread.0.child.0',
+                },
+              }
+            : null
     const captureScopes: JsonObject[] = this.scenario.recoverRejectedNativeMaterial
       ? [
           {
@@ -2393,6 +2575,14 @@ class ScriptedBoundary {
             coverage: 'complete_artifact',
           },
         ]
+      : this.scenario.attemptPredecessorCaptureRecovery
+        ? [
+            {
+              adopted_root_material: predecessorAdoptedRootMaterial!,
+              exact_scope: 'The complete returned predecessor worker assignment.',
+              coverage: 'complete_artifact',
+            },
+          ]
       : [
           {
             captured_material_id: 'raw-capture:useful-worker-material',
@@ -2401,24 +2591,58 @@ class ScriptedBoundary {
             coverage: 'complete_artifact',
           },
         ]
-    await this.requireSuccessfulToolCall(
-      this.toolCall(
-        'rh_mission',
-        {
-          operation: 'interpret_material',
-          input: {
-            evidence_id: 'evidence:useful-worker-material',
-            capture_scopes: captureScopes,
-            interpretation: 'The captured result advances the exact assigned mathematical route.',
-            scope: 'The exact returned worker result.',
-            strength: 'heuristic',
-            limitations: ['No broader theorem is inferred by this test.'],
-            significance: 'The result is relevant to the current Strategy decision.',
-          },
+    const interpretationCall = this.toolCall(
+      'rh_mission',
+      {
+        operation: 'interpret_material',
+        input: {
+          evidence_id: 'evidence:useful-worker-material',
+          capture_scopes: captureScopes,
+          interpretation: 'The captured result advances the exact assigned mathematical route.',
+          scope: 'The exact returned worker result.',
+          strength: 'heuristic',
+          limitations: ['No broader theorem is inferred by this test.'],
+          significance: 'The result is relevant to the current Strategy decision.',
         },
-        'interpret',
-      ),
+      },
+      'interpret',
     )
+    if (this.scenario.attemptPredecessorCaptureRecovery === 'exact') {
+      const rejected = await this.callbacks.onDynamicToolCall(
+        interpretationCall,
+        this.rootOperationContext(),
+      )
+      assert.equal(rejected.success, false)
+      const rejectedPayload = JSON.parse(
+        rejected.contentItems[0]?.text ?? '{}',
+      ) as JsonObject
+      assert.equal(rejectedPayload.status, 'error')
+      assert.match(
+        String((rejectedPayload.error as JsonObject).message),
+        /predecessor Goal or Executive Epoch/,
+      )
+      assert.equal(Array.isArray(rejectedPayload.capture_recovery_required), true)
+      this.rootToolResultContentItemCounts.push(rejected.contentItems.length)
+      this.rootToolResultPayloads.push(rejectedPayload)
+    } else {
+      await this.requireSuccessfulToolCall(interpretationCall)
+    }
+    if (this.scenario.recoverRejectedNativeMaterial) {
+      const recovered = await this.requireSuccessfulToolCall(
+        this.toolCall('rh_mission', { operation: 'usage', input: {} }, 'capture-recovered'),
+      )
+      const recoveredPayload = JSON.parse(recovered.contentItems[0]?.text ?? '{}') as JsonObject
+      assert.equal(Object.hasOwn(recoveredPayload, 'capture_recovery_required'), false)
+    }
+    if (this.scenario.attemptPredecessorCaptureRecovery) {
+      const unresolved = await this.requireSuccessfulToolCall(
+        this.toolCall('rh_mission', { operation: 'usage', input: {} }, 'capture-unresolved'),
+      )
+      const unresolvedPayload = JSON.parse(
+        unresolved.contentItems[0]?.text ?? '{}',
+      ) as JsonObject
+      assert.equal(Array.isArray(unresolvedPayload.capture_recovery_required), true)
+    }
     await this.recordContinuation(this.scenario.missionContinuation, 'strategy')
     await this.requireSuccessfulToolCall(
       this.toolCall(
@@ -4041,6 +4265,7 @@ test('explicit Host start replaces a historical pause and continues directly int
     )
     assert.deepEqual(Object.keys(harness.store.state).sort(), [
       'activeGoal',
+      'captureRecoveryRequired',
       'missionId',
       'schemaVersion',
       'updatedAt',
@@ -4361,6 +4586,7 @@ test('historical advisory grant stays exact-child read-only ephemeral and bridge
     )
     assert.deepEqual(Object.keys(harness.store.state).sort(), [
       'activeGoal',
+      'captureRecoveryRequired',
       'missionId',
       'schemaVersion',
       'updatedAt',
@@ -5647,6 +5873,33 @@ test('one rejected material capture keeps the restart-stable visible recovery ro
       (harness.bridge.nativeMaterial[0] as Record<string, unknown>).materialKind,
       'output',
     )
+    const firstBoundary = harness.boundaryFactory.boundaries[0]
+    assert.deepEqual(
+      firstBoundary?.nativeMaterialCustodyOutcomes.map((outcome) => outcome.status),
+      ['capture_recovery_required', 'captured'],
+    )
+    const recoveryOutcome = firstBoundary?.nativeMaterialCustodyOutcomes[0] as JsonObject
+    assert.equal(recoveryOutcome.ownerCode, 'invalid_invocation')
+    assert.deepEqual(recoveryOutcome.nativeLineage, {
+      materialKind: 'assignment',
+      rootThreadId: 'thread.0',
+      parentThreadId: 'thread.0',
+      childThreadId: 'thread.0.child.0',
+    })
+    assert.equal(
+      JSON.stringify(recoveryOutcome).includes('Investigate useful RH route 0'),
+      false,
+    )
+    const visibleNotice = firstBoundary?.rootToolResultPayloads.find(
+      (payload) => Array.isArray(payload.capture_recovery_required),
+    )
+    assert.ok(visibleNotice)
+    assert.equal(
+      JSON.stringify(visibleNotice.capture_recovery_required).includes(
+        'Investigate useful RH route 0',
+      ),
+      false,
+    )
     assert.deepEqual(
       harness.bridge.semantics.map(({ request }) => (request as Record<string, unknown>).operation),
       ['interpret_material', 'record_strategy', 'checkpoint', 'record_strategy', 'checkpoint'],
@@ -5668,8 +5921,8 @@ test('one rejected material capture keeps the restart-stable visible recovery ro
         coverage: 'complete_artifact',
       },
     ])
-    const firstBoundary = harness.boundaryFactory.boundaries[0]
     assert.deepEqual(firstBoundary?.rootToolResultContentItemCounts.slice(-3), [1, 1, 1])
+    assert.deepEqual(harness.store.state.captureRecoveryRequired, [])
     assert.equal(harness.boundaryFactory.requests.length, 2)
     for (const request of harness.boundaryFactory.requests) {
       const prompt = String(request.developerInstructions)
@@ -5677,12 +5930,154 @@ test('one rejected material capture keeps the restart-stable visible recovery ro
       assert.match(prompt, /interpret_material capture_scopes\[\]\.adopted_root_material/)
       assert.match(prompt, /native_lineage/)
       assert.match(prompt, /material_kind, parent_thread_id, and child_thread_id/)
-      assert.match(prompt, /survives Host restart/)
+      assert.match(prompt, /Successful Host-state persistence makes the unresolved notice restart-stable/)
     }
   } finally {
     await cleanup(harness)
   }
 })
+
+test('capture recovery notice survives same-root Host restart and clears after exact adoption', async () => {
+  const harness = await createHarness([
+    { kind: 'usage_limited', captureRecovery: true },
+    {
+      kind: 'checkpoint',
+      workerCount: 0,
+      missionContinuation: 'continue',
+      recoverRejectedNativeMaterial: true,
+    },
+    { kind: 'semantic_stop' },
+  ])
+  harness.bridge.captureFailuresRemaining = 1
+  try {
+    const first = await createHost(harness).run()
+
+    assert.equal(first.status, 'usage_limited')
+    assert.equal(harness.store.state.activeGoal?.phase, 'suspended')
+    assert.equal(harness.store.state.activeGoal?.threadId, 'thread.0')
+    assert.equal(harness.store.state.captureRecoveryRequired.length, 1)
+    const retained = harness.store.state.captureRecoveryRequired[0]!
+    assert.equal(retained.status, 'capture_recovery_required')
+    assert.equal(retained.plaintextReference.kind, 'codex_native_material')
+    assert.equal(retained.nativeLineage.childThreadId, 'thread.0.child.0')
+    assert.equal(
+      JSON.stringify(retained).includes('Investigate useful RH route 0'),
+      false,
+    )
+    assert.equal(harness.bridge.nativeMaterial.length, 1)
+    assert.equal(
+      (harness.bridge.nativeMaterial[0] as Record<string, unknown>).content,
+      'Unrelated useful RH output remains capturable.',
+    )
+
+    const resumed = await createHost(harness).run()
+
+    assert.equal(resumed.status, 'stopped_semantically')
+    assert.equal(harness.boundaryFactory.resumeRequests[0]?.threadId, 'thread.0')
+    const resumedBoundary = harness.boundaryFactory.boundaries[1]
+    const visibleNotice = resumedBoundary?.rootToolResultPayloads.find(
+      (payload) => Array.isArray(payload.capture_recovery_required),
+    )
+    assert.ok(visibleNotice)
+    assert.deepEqual(harness.store.state.captureRecoveryRequired, [])
+    assert.equal(harness.bridge.nativeMaterial.length, 1)
+    const adopted = harness.bridge.semantics.find(
+      ({ request }) => (request as Record<string, unknown>).operation === 'interpret_material',
+    )?.request as JsonObject
+    const adoptedInput = adopted.input as JsonObject
+    assert.deepEqual(adoptedInput.capture_scopes, [
+      {
+        adopted_root_material: {
+          channel: 'native_assignment',
+          content: 'Investigate useful RH route 0',
+          native_lineage: {
+            material_kind: 'assignment',
+            parent_thread_id: 'thread.0',
+            child_thread_id: 'thread.0.child.0',
+          },
+        },
+        exact_scope: 'The complete returned worker assignment.',
+        coverage: 'complete_artifact',
+      },
+    ])
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+for (const predecessorRecoveryShape of ['exact', 'omitted_lineage', 'wrong_channel'] as const) {
+test(`a successor cannot clear predecessor capture via ${predecessorRecoveryShape}`, async () => {
+  const harness = await createHarness([
+    { kind: 'usage_limited', captureRecovery: true },
+    {
+      kind: 'checkpoint',
+      workerCount: 0,
+      missionContinuation: 'continue',
+    },
+    {
+      kind: 'checkpoint',
+      workerCount: 0,
+      missionContinuation: 'closeout',
+      attemptPredecessorCaptureRecovery: predecessorRecoveryShape,
+    },
+  ])
+  harness.bridge.captureFailuresRemaining = 1
+  try {
+    assert.equal((await createHost(harness).run()).status, 'usage_limited')
+
+    const resumed = await createHost(harness).run()
+
+    assert.equal(resumed.status, 'stopped_semantically')
+    assert.equal(harness.boundaryFactory.resumeRequests[0]?.threadId, 'thread.0')
+    assert.equal(harness.store.state.captureRecoveryRequired.length, 1)
+    assert.equal(
+      harness.store.state.captureRecoveryRequired[0]?.nativeLineage.rootThreadId,
+      'thread.0',
+    )
+    const successorBoundary = harness.boundaryFactory.boundaries[2]
+    assert.ok(successorBoundary)
+    assert.equal(harness.boundaryFactory.requests.length, 2)
+    assert.equal(
+      successorBoundary.rootToolResultPayloads.some(
+        (payload) => Array.isArray(payload.capture_recovery_required),
+      ),
+      true,
+    )
+    const semanticRequests = harness.bridge.semantics.map(({ request }) => request as JsonObject)
+    const operations = semanticRequests.map(({ operation }) => operation)
+    if (predecessorRecoveryShape === 'exact') {
+      assert.deepEqual(
+        operations,
+        ['interpret_material', 'record_strategy', 'checkpoint', 'record_strategy', 'checkpoint'],
+      )
+    } else {
+      assert.deepEqual(
+        operations,
+        [
+          'interpret_material',
+          'record_strategy',
+          'checkpoint',
+          'interpret_material',
+          'record_strategy',
+          'checkpoint',
+        ],
+      )
+    }
+    assert.equal(
+      semanticRequests.some((request) => JSON.stringify(request).includes(
+        'The complete returned predecessor worker assignment.',
+      )),
+      predecessorRecoveryShape !== 'exact',
+    )
+    assert.match(
+      String(harness.boundaryFactory.requests[1]?.developerInstructions),
+      /predecessor root whose plaintext is not visible/,
+    )
+  } finally {
+    await cleanup(harness)
+  }
+})
+}
 
 test('native material binding mismatch remains an explicit Mission consistency failure', async () => {
   const harness = await createHarness([{ kind: 'semantic_stop' }])
@@ -5735,6 +6130,364 @@ test('confirmed shared material integrity failure remains a Mission-wide authori
       ),
       { name: 'GoalEpochSharedAuthorityLossError' },
     )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('capture recovery persistence failure stays local and exact capture can clear it', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  const host = createHost(harness)
+  const observation = {
+    observationId: 'late.recovery-persistence',
+    materialKind: 'output' as const,
+    content: 'Late exact material whose ordinary capture requires recovery.',
+    rootThreadId: 'thread.0',
+    parentThreadId: 'thread.0',
+    childThreadId: 'thread.0.child.recovery-persistence',
+  }
+  try {
+    assert.equal((await host.run()).status, 'stopped_semantically')
+    harness.bridge.captureFailuresRemaining = 1
+    harness.store.saveFailuresRemaining = 1
+
+    const recovery = await host.onNativeMaterialObserved(
+      observation,
+      rootGoalOperationContext('thread.0'),
+    )
+    assert.equal(recovery.status, 'capture_recovery_required')
+    assert.deepEqual(harness.store.state.captureRecoveryRequired, [])
+    assert.equal(
+      (host as unknown as { state: MissionHostState }).state
+        .captureRecoveryRequired.length,
+      1,
+    )
+
+    const captured = await host.onNativeMaterialObserved(
+      observation,
+      rootGoalOperationContext('thread.0'),
+    )
+    assert.equal(captured.status, 'captured')
+    assert.deepEqual(harness.store.state.captureRecoveryRequired, [])
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('capture recovery retains one exact identity across changing local owner failures', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  const host = createHost(harness)
+  const material = {
+    materialKind: 'output' as const,
+    content: 'One exact observation can encounter more than one local capture failure.',
+    rootThreadId: 'thread.0',
+    parentThreadId: 'thread.0',
+    childThreadId: 'thread.0.child.recovery-retry',
+  }
+  const observation = {
+    observationId: nativeObservationIdForTest(material),
+    ...material,
+  }
+  try {
+    assert.equal((await host.run()).status, 'stopped_semantically')
+    harness.bridge.captureFailuresRemaining = 1
+    harness.bridge.captureFailureCode = 'invalid_invocation'
+
+    const first = await host.onNativeMaterialObserved(
+      observation,
+      rootGoalOperationContext('thread.0'),
+    )
+    assert.equal(first.status, 'capture_recovery_required')
+    harness.bridge.captureFailuresRemaining = 1
+    harness.bridge.captureFailureCode = 'mission_operation_unavailable'
+
+    const second = await host.onNativeMaterialObserved(
+      observation,
+      rootGoalOperationContext('thread.0'),
+    )
+    assert.equal(second.status, 'capture_recovery_required')
+    assert.equal(harness.store.state.captureRecoveryRequired.length, 1)
+    assert.equal(
+      harness.store.state.captureRecoveryRequired[0]?.ownerCode,
+      'invalid_invocation',
+    )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('concurrent capture recovery retention durably preserves every exact observation', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  const host = createHost(harness)
+  const firstMaterial = {
+    materialKind: 'output' as const,
+    content: 'First concurrent observation whose ordinary capture requires recovery.',
+    rootThreadId: 'thread.0',
+    parentThreadId: 'thread.0',
+    childThreadId: 'thread.0.child.concurrent-retain-first',
+  }
+  const secondMaterial = {
+    materialKind: 'output' as const,
+    content: 'Second concurrent observation whose ordinary capture requires recovery.',
+    rootThreadId: 'thread.0',
+    parentThreadId: 'thread.0',
+    childThreadId: 'thread.0.child.concurrent-retain-second',
+  }
+  const firstObservation = {
+    observationId: nativeObservationIdForTest(firstMaterial),
+    ...firstMaterial,
+  }
+  const secondObservation = {
+    observationId: nativeObservationIdForTest(secondMaterial),
+    ...secondMaterial,
+  }
+  try {
+    assert.equal((await host.run()).status, 'stopped_semantically')
+    harness.bridge.captureFailuresRemaining = 2
+    harness.store.deferSaves = true
+
+    const firstRecovery = host.onNativeMaterialObserved(
+      firstObservation,
+      rootGoalOperationContext('thread.0'),
+    )
+    const secondRecovery = host.onNativeMaterialObserved(
+      secondObservation,
+      rootGoalOperationContext('thread.0'),
+    )
+
+    await harness.store.waitForDeferredSaveCount(1)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    harness.store.resolveLastDeferredSave()
+    await harness.store.waitForDeferredSaveCount(1)
+    harness.store.resolveLastDeferredSave()
+
+    assert.deepEqual(
+      (await Promise.all([firstRecovery, secondRecovery])).map(({ status }) => status),
+      ['capture_recovery_required', 'capture_recovery_required'],
+    )
+    assert.deepEqual(
+      harness.store.state.captureRecoveryRequired
+        .map(({ observationId }) => observationId)
+        .sort(),
+      [firstObservation.observationId, secondObservation.observationId].sort(),
+    )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('a failed concurrent capture recovery clear cannot erase its retained notice', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  const host = createHost(harness)
+  const firstMaterial = {
+    materialKind: 'output' as const,
+    content: 'First retained observation with a concurrent clear attempt.',
+    rootThreadId: 'thread.0',
+    parentThreadId: 'thread.0',
+    childThreadId: 'thread.0.child.concurrent-clear-first',
+  }
+  const secondMaterial = {
+    materialKind: 'output' as const,
+    content: 'Second retained observation with a concurrent clear attempt.',
+    rootThreadId: 'thread.0',
+    parentThreadId: 'thread.0',
+    childThreadId: 'thread.0.child.concurrent-clear-second',
+  }
+  const firstObservation = {
+    observationId: nativeObservationIdForTest(firstMaterial),
+    ...firstMaterial,
+  }
+  const secondObservation = {
+    observationId: nativeObservationIdForTest(secondMaterial),
+    ...secondMaterial,
+  }
+  try {
+    assert.equal((await host.run()).status, 'stopped_semantically')
+    harness.bridge.captureFailuresRemaining = 2
+    assert.equal(
+      (await host.onNativeMaterialObserved(
+        firstObservation,
+        rootGoalOperationContext('thread.0'),
+      )).status,
+      'capture_recovery_required',
+    )
+    assert.equal(
+      (await host.onNativeMaterialObserved(
+        secondObservation,
+        rootGoalOperationContext('thread.0'),
+      )).status,
+      'capture_recovery_required',
+    )
+    assert.equal(harness.store.state.captureRecoveryRequired.length, 2)
+    harness.store.deferSaves = true
+
+    const firstClear = host.onNativeMaterialObserved(
+      firstObservation,
+      rootGoalOperationContext('thread.0'),
+    )
+    const secondClear = host.onNativeMaterialObserved(
+      secondObservation,
+      rootGoalOperationContext('thread.0'),
+    )
+
+    await harness.store.waitForDeferredSaveCount(1)
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    harness.store.rejectFirstDeferredSave()
+    await harness.store.waitForDeferredSaveCount(1)
+    harness.store.resolveLastDeferredSave()
+
+    assert.deepEqual(
+      (await Promise.all([firstClear, secondClear])).map(({ status }) => status),
+      ['captured', 'captured'],
+    )
+    assert.deepEqual(
+      harness.store.state.captureRecoveryRequired.map(({ observationId }) => observationId),
+      [firstObservation.observationId],
+    )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('a failed capture recovery clear remains durable across an ordinary concurrent state save', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  const host = createHost(harness)
+  const material = {
+    materialKind: 'output' as const,
+    content: 'One retained observation interleaved with an ordinary Host-state save.',
+    rootThreadId: 'thread.0',
+    parentThreadId: 'thread.0',
+    childThreadId: 'thread.0.child.concurrent-state-save',
+  }
+  const observation = {
+    observationId: nativeObservationIdForTest(material),
+    ...material,
+  }
+  try {
+    assert.equal((await host.run()).status, 'stopped_semantically')
+    harness.bridge.captureFailuresRemaining = 1
+    assert.equal(
+      (await host.onNativeMaterialObserved(
+        observation,
+        rootGoalOperationContext('thread.0'),
+      )).status,
+      'capture_recovery_required',
+    )
+    const retained = structuredClone(harness.store.state.captureRecoveryRequired)
+    harness.store.deferSaves = true
+
+    const failedClear = host.onNativeMaterialObserved(
+      observation,
+      rootGoalOperationContext('thread.0'),
+    )
+    await harness.store.waitForDeferredSaveCount(1)
+    const ordinarySave = (
+      host as unknown as { saveState(): Promise<void> }
+    ).saveState()
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    harness.store.rejectFirstDeferredSave()
+    await harness.store.waitForDeferredSaveCount(1)
+    harness.store.resolveLastDeferredSave()
+
+    assert.equal((await failedClear).status, 'captured')
+    await ordinarySave
+    assert.deepEqual(
+      (await harness.store.load()).captureRecoveryRequired,
+      retained,
+    )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('capture recovery clearing failure preserves the notice without rejecting owner success', async () => {
+  const harness = await createHarness([
+    { kind: 'usage_limited', captureRecovery: true },
+  ])
+  const host = createHost(harness)
+  const observation = {
+    materialKind: 'assignment' as const,
+    content: 'Investigate useful RH route 0',
+    rootThreadId: 'thread.0',
+    parentThreadId: 'thread.0',
+    childThreadId: 'thread.0.child.0',
+  }
+  harness.bridge.captureFailuresRemaining = 1
+  try {
+    assert.equal((await host.run()).status, 'usage_limited')
+    const retained = harness.store.state.captureRecoveryRequired[0]!
+    assert.equal(retained.observationId, nativeObservationIdForTest(observation))
+    harness.store.saveFailuresRemaining = 1
+
+    const firstCaptured = await host.onNativeMaterialObserved(
+      { observationId: retained.observationId, ...observation },
+      rootGoalOperationContext('thread.0'),
+    )
+    assert.equal(firstCaptured.status, 'captured')
+    assert.deepEqual(harness.store.state.captureRecoveryRequired, [retained])
+
+    const captured = await host.onNativeMaterialObserved(
+      { observationId: retained.observationId, ...observation },
+      rootGoalOperationContext('thread.0'),
+    )
+    assert.equal(captured.status, 'captured')
+    assert.deepEqual(harness.store.state.captureRecoveryRequired, [])
+
+    const privateHost = host as unknown as {
+      retainCaptureRecoveryRequired(
+        recovery: typeof retained,
+      ): Promise<void>
+      clearAdoptedCaptureRecoveryRequired(request: JsonObject): Promise<void>
+    }
+    await privateHost.retainCaptureRecoveryRequired(retained)
+    harness.store.saveFailuresRemaining = 1
+    const adoptedRequest = {
+      operation: 'interpret_material',
+      input: {
+        capture_scopes: [{
+          adopted_root_material: {
+            channel: 'native_assignment',
+            content: observation.content,
+            native_lineage: {
+              material_kind: 'assignment',
+              parent_thread_id: observation.parentThreadId,
+              child_thread_id: observation.childThreadId,
+            },
+          },
+        }],
+      },
+    }
+    await privateHost.clearAdoptedCaptureRecoveryRequired(adoptedRequest)
+    assert.deepEqual(harness.store.state.captureRecoveryRequired, [retained])
+    await privateHost.clearAdoptedCaptureRecoveryRequired(adoptedRequest)
+    assert.deepEqual(harness.store.state.captureRecoveryRequired, [])
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('malformed owner capture identity remains recovery-required rather than typed success', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  const host = createHost(harness)
+  try {
+    assert.equal((await host.run()).status, 'stopped_semantically')
+    harness.bridge.nativeMaterialIdOverride = 'not-a-capture-reference'
+
+    const outcome = await host.onNativeMaterialObserved(
+      {
+        observationId: 'a'.repeat(64),
+        materialKind: 'output',
+        content: 'Exact material whose malformed owner response cannot establish custody.',
+        rootThreadId: 'thread.0',
+        parentThreadId: 'thread.0',
+        childThreadId: 'thread.0.child.invalid-capture-ref',
+      },
+      rootGoalOperationContext('thread.0'),
+    )
+
+    assert.equal(outcome.status, 'capture_recovery_required')
+    assert.equal(outcome.ownerCode, 'mission_native_capture_bridge_failure')
+    assert.equal(harness.store.state.captureRecoveryRequired.length, 1)
   } finally {
     await cleanup(harness)
   }
@@ -5822,6 +6575,7 @@ test('Host continues through checkpoints until one checkpoint semantically stops
     assert.equal(harness.bridge.authorizations.length, 3)
     assert.deepEqual(Object.keys(harness.store.state).sort(), [
       'activeGoal',
+      'captureRecoveryRequired',
       'missionId',
       'schemaVersion',
       'updatedAt',
@@ -6374,10 +7128,11 @@ test('JSON state store preserves an operator-suspended Goal for exact-thread res
   }
 })
 
-test('JSON state store upgrades prior lean v4 and v5 states without inventing lifecycle data', async () => {
+test('JSON state store upgrades prior lean v4, v5, and v6 states without inventing custody data', async () => {
   for (const schemaVersion of [
     'workstation_control.rh_mission_host_state.v4',
     'workstation_control.rh_mission_host_state.v5',
+    'workstation_control.rh_mission_host_state.v6',
   ]) {
     const harness = await createHarness([])
     try {
@@ -6394,8 +7149,10 @@ test('JSON state store upgrades prior lean v4 and v5 states without inventing li
 
       assert.equal(loaded.schemaVersion, HOST_STATE_SCHEMA_VERSION)
       assert.equal(loaded.activeGoal, null)
+      assert.deepEqual(loaded.captureRecoveryRequired, [])
       assert.deepEqual(Object.keys(loaded).sort(), [
         'activeGoal',
+        'captureRecoveryRequired',
         'missionId',
         'schemaVersion',
         'updatedAt',
@@ -6406,7 +7163,7 @@ test('JSON state store upgrades prior lean v4 and v5 states without inventing li
   }
 })
 
-test('JSON state store rejects a v6 checkpoint claim mislabeled as legacy state', async () => {
+test('JSON state store rejects a checkpoint claim under a pre-checkpoint Host schema', async () => {
   for (const schemaVersion of [
     'workstation_control.rh_mission_host_state.v4',
     'workstation_control.rh_mission_host_state.v5',
@@ -6438,6 +7195,63 @@ test('JSON state store rejects a v6 checkpoint claim mislabeled as legacy state'
     } finally {
       await cleanup(harness)
     }
+  }
+})
+
+test('JSON state store upgrades a v6 checkpoint and preserves current capture recovery', async () => {
+  const harness = await createHarness([])
+  try {
+    const workspaceRoot = await harness.allocateWorkspace()
+    await fs.promises.writeFile(
+      harness.config.statePath,
+      JSON.stringify({
+        schemaVersion: 'workstation_control.rh_mission_host_state.v6',
+        missionId: harness.config.missionId,
+        activeGoal: {
+          phase: 'checkpointed',
+          threadId: 'thread.v6-checkpoint',
+          objective: MISSION_OBJECTIVE,
+          workspaceRoot,
+          executiveEpochId: 'epoch.v6-checkpoint',
+          failureReason: null,
+        },
+        updatedAt: new Date(0).toISOString(),
+      }),
+    )
+    const store = new JsonMissionHostStateStore(harness.config)
+    const upgraded = await store.load()
+    assert.equal(upgraded.schemaVersion, HOST_STATE_SCHEMA_VERSION)
+    assert.equal(upgraded.activeGoal?.phase, 'checkpointed')
+    assert.deepEqual(upgraded.captureRecoveryRequired, [])
+
+    const recovery = {
+      status: 'capture_recovery_required' as const,
+      observationId: 'observation.restart-safe',
+      ownerCode: 'invalid_invocation',
+      executiveEpochId: 'epoch.v6-checkpoint',
+      nativeLineage: {
+        materialKind: 'output' as const,
+        rootThreadId: 'thread.v6-checkpoint',
+        parentThreadId: 'thread.v6-checkpoint',
+        childThreadId: 'thread.v6-checkpoint.child.0',
+      },
+      plaintextReference: {
+        kind: 'codex_native_material' as const,
+        observationId: 'observation.restart-safe',
+        rootThreadId: 'thread.v6-checkpoint',
+        parentThreadId: 'thread.v6-checkpoint',
+        childThreadId: 'thread.v6-checkpoint.child.0',
+      },
+      recovery: {
+        operation: 'interpret_material' as const,
+        inputRoute: 'capture_scopes[].adopted_root_material' as const,
+        channel: 'native_output' as const,
+      },
+    }
+    await store.save({ ...upgraded, captureRecoveryRequired: [recovery] })
+    assert.deepEqual((await store.load()).captureRecoveryRequired, [recovery])
+  } finally {
+    await cleanup(harness)
   }
 })
 

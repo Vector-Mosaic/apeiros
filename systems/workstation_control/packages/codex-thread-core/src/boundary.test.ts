@@ -9,6 +9,7 @@ import test from 'node:test'
 import {
   CodexAppServerBoundary,
   GoalEpochCancelledError,
+  GoalEpochMissionConsistencyError,
   GoalEpochSharedAuthorityLossError,
   GoalEpochStartEffectUnknownError,
   goalConfigArgs,
@@ -1932,6 +1933,117 @@ test('native assignments and completed outputs are preserved once as readable ma
       'A useful candidate lemma with a precise obstruction.',
     ],
   )
+})
+
+test('rejected native-material delivery is unmarked so exact replay can redeliver', async () => {
+  const attempts: GoalEpochNativeMaterialObservation[] = []
+  let rejectDelivery = true
+  const boundary = new FakeGoalBoundary({
+    onNativeMaterialObserved: async (material) => {
+      attempts.push(material)
+      if (rejectDelivery) {
+        rejectDelivery = false
+        throw new Error('durable custody delivery failed before acceptance')
+      }
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  const observation = spawnItem('child-custody-replay')
+
+  await assert.rejects(
+    boundary.deliver(observation),
+    /durable custody delivery failed before acceptance/,
+  )
+  assert.equal(
+    (await boundary.readGoalEpochState(ROOT_THREAD_ID)).nativeMaterialObservations.length,
+    0,
+  )
+
+  await boundary.deliver(observation)
+  const state = await boundary.readGoalEpochState(ROOT_THREAD_ID)
+  assert.equal(attempts.length, 2)
+  assert.equal(attempts[0]?.observationId, attempts[1]?.observationId)
+  assert.equal(state.nativeMaterialObservations.length, 1)
+  assert.equal(state.nativeMaterialObservations[0]?.observationId, attempts[1]?.observationId)
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('capture-recovery outcome completes local native-material custody', async () => {
+  const outcomes: string[] = []
+  const boundary = new FakeGoalBoundary({
+    onNativeMaterialObserved: async (material) => {
+      outcomes.push(material.observationId)
+      return {
+        status: 'capture_recovery_required',
+        observationId: material.observationId,
+        ownerCode: 'mission_capture_rejected',
+        executiveEpochId: 'epoch:capture-recovery',
+        nativeLineage: {
+          materialKind: material.materialKind,
+          rootThreadId: material.rootThreadId,
+          parentThreadId: material.parentThreadId,
+          childThreadId: material.childThreadId,
+        },
+        plaintextReference: {
+          kind: 'codex_native_material',
+          observationId: material.observationId,
+          rootThreadId: material.rootThreadId,
+          parentThreadId: material.parentThreadId,
+          childThreadId: material.childThreadId,
+        },
+        recovery: {
+          operation: 'interpret_material',
+          inputRoute: 'capture_scopes[].adopted_root_material',
+          channel: material.materialKind === 'assignment' ? 'native_assignment' : 'native_output',
+        },
+      }
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  const observation = spawnItem('child-custody-recovery')
+
+  await boundary.deliver(observation)
+  await boundary.deliver(observation)
+  const state = await boundary.readGoalEpochState(ROOT_THREAD_ID)
+
+  assert.equal(outcomes.length, 1)
+  assert.equal(state.goal?.status, 'active')
+  assert.equal(state.nativeMaterialObservations.length, 1)
+  assert.equal(state.nativeMaterialObservations[0]?.observationId, outcomes[0])
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('mismatched native-material custody outcome rejects without consuming the observation', async () => {
+  const missionFences: GoalEpochStopContext[] = []
+  const boundary = new FakeGoalBoundary({
+    onNativeMaterialObserved: async (material) => ({
+      status: 'captured',
+      observationId: material.observationId === 'f'.repeat(64)
+        ? 'e'.repeat(64)
+        : 'f'.repeat(64),
+      captureRef: {
+        materialId: 'raw-capture:mismatched-custody-outcome',
+        revision: 1,
+      },
+    }),
+    onMissionFence: async (context) => {
+      missionFences.push(context)
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+
+  await assert.rejects(
+    boundary.deliver(spawnItem('child-custody-identity-mismatch')),
+    GoalEpochMissionConsistencyError,
+  )
+  await boundary.waitForFatalBoundaryFence()
+  const terminal = await boundary.readGoalEpochState(ROOT_THREAD_ID)
+
+  assert.deepEqual(
+    missionFences.map(({ reason, containmentScope }) => ({ reason, containmentScope })),
+    [{ reason: 'mission_consistency_failure', containmentScope: 'mission_fence' }],
+  )
+  assert.equal(terminal.nativeMaterialObservations.length, 0)
 })
 
 test('V1 descendant final output is preserved before root wait and deduplicated on wait', async () => {

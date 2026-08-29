@@ -110,6 +110,29 @@ nickname, task-path, notification order, lifecycle event,
 or model-attestation mismatches do not erase attributable mathematical material
 or become research-admission gates.
 
+Automatic native capture returns a typed custody outcome. An ordinary local
+rejection leaves the exact observation unresolved, and the Host attempts to
+persist a content-free recovery notice. Successful persistence makes the notice
+restart-stable and exposes the existing `interpret_material`
+adopted-root-material route on the next same-root owner result; persistence
+failure leaves a content-free warning and retains the in-process outcome when
+possible. Neither case stops the Mission or blocks other native material. The
+root copies only the identified already-visible assignment/output and exact
+lineage. Successful direct capture or exact matching-lineage adoption
+establishes Raw Capture/CAS custody and requests durable notice clearing. If the
+clear persists, the notice is removed; if clearing fails, custody remains valid
+and the notice remains for exact replay without Mission fencing. Independently
+sourced material, even with identical bytes, remains ordinary adopted-root
+material and neither inherits nor clears the notice. The notice is not
+plaintext authority: a later successor that cannot see the predecessor thread
+must preserve/report it and cannot claim recovery, interpretation, Candidate
+support, clearing, or any later semantic effect from those unavailable bytes.
+
+An unresolved notice constrains use of only that exact observation. It is not
+a Candidate, A1, Strategy, checkpoint, or Admission prerequisite; if a later
+claim actually relies on those bytes, that exact material must first enter Raw
+Capture/CAS custody through an authorized route.
+
 Provider usage exhaustion is nonsemantic suspension. The same bound Executive
 Epoch, root thread, exact captures, and completed page-backed owner results
 remain available; no failed-before-checkpoint event or automatic retry is

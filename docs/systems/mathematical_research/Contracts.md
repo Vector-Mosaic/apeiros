@@ -165,6 +165,32 @@ The owner commits adopted material to raw-capture/CAS custody before it creates
 the Evidence revision. The operation does not capture unselected tool output
 and does not add a semantic operation, receipt, quota, or completeness gate.
 
+Each native assignment/output observation returns either `captured` with its
+exact capture reference or `capture_recovery_required` with its stable
+observation identity, owner code, exact native lineage, content-free Codex
+plaintext reference, and the existing adoption route. An ordinary rejection is
+local: the Host attempts to persist and surface that content-free outcome to the
+same root while unrelated research continues. Successful persistence makes it
+restart-stable; persistence failure emits a local warning and retains the in-
+process outcome when possible. Shared Store/CAS integrity loss and retained-
+binding mismatch keep their existing Goal/Mission containment behavior. The
+recovery notice contains no proof bytes and is not another Mission operation,
+queue, ledger, or Store. Recovery or clearing of this notice requires the
+already-visible bytes and exact matching native channel and lineage.
+Independently sourced material, even with identical bytes, remains valid
+ordinary adopted-root material and neither inherits nor clears the notice.
+Successful direct capture or exact matching-lineage adoption establishes Raw
+Capture/CAS custody and requests durable clearing; a failed clear leaves valid
+custody intact and the notice available for exact replay without Mission
+fencing. A successor without visibility of the predecessor transcript may only
+preserve/report the unresolved notice; it cannot claim predecessor plaintext,
+use that observation as support, or clear the predecessor notice.
+
+The notice has no global readiness effect: unrelated Candidates, A1, Strategy,
+checkpoints, and Admission cases proceed. Only a case that actually relies on
+the exact observation must establish custody for that observation before using
+it as mathematical support.
+
 Invalid existing capture references reject before new adoption. Raw-capture or
 CAS failure prevents Evidence creation. A capture committed before a later
 Evidence failure remains pending, and exact replay reuses its content-derived

@@ -265,6 +265,40 @@ export type GoalEpochNativeMaterialObservation = Readonly<{
   childThreadId: string
 }>
 
+export type GoalEpochNativeMaterialCustodyOutcome =
+  | Readonly<{
+      status: 'captured'
+      observationId: string
+      captureRef: Readonly<{
+        materialId: string
+        revision: number
+      }>
+    }>
+  | Readonly<{
+      status: 'capture_recovery_required'
+      observationId: string
+      ownerCode: string
+      executiveEpochId: string
+      nativeLineage: Readonly<{
+        materialKind: 'assignment' | 'output'
+        rootThreadId: string
+        parentThreadId: string
+        childThreadId: string
+      }>
+      plaintextReference: Readonly<{
+        kind: 'codex_native_material'
+        observationId: string
+        rootThreadId: string
+        parentThreadId: string
+        childThreadId: string
+      }>
+      recovery: Readonly<{
+        operation: 'interpret_material'
+        inputRoute: 'capture_scopes[].adopted_root_material'
+        channel: 'native_assignment' | 'native_output'
+      }>
+    }>
+
 export type GoalEpochState = {
   goal: ThreadGoal | null
   threadStatus: unknown
@@ -364,7 +398,7 @@ export type CodexAppServerBoundaryOptions = {
   onNativeMaterialObserved?: (
     observation: GoalEpochNativeMaterialObservation,
     context: GoalEpochOperationContext,
-  ) => Promise<void>
+  ) => Promise<GoalEpochNativeMaterialCustodyOutcome | void>
   onGoalEpochIdentityMaterialized?: (identity: GoalEpochMaterializedIdentity) => Promise<void>
   onDescendantToolGrantRevoked?: (
     event: GoalEpochDescendantToolGrantRevocation,
@@ -441,7 +475,7 @@ type GoalRuntime = {
   descendants: Map<string, DescendantRuntime>
   pendingAgentMessages: PendingNativeAgentMessage[]
   materials: Map<string, GoalEpochNativeMaterialObservation>
-  pendingMaterials: Map<string, Promise<void>>
+  pendingMaterials: Map<string, Promise<GoalEpochNativeMaterialCustodyOutcome | void>>
 }
 
 type CachedDynamicToolCall = {
@@ -2039,7 +2073,7 @@ export class CodexAppServerBoundary
   private observeMaterial(
     runtime: GoalRuntime,
     input: Omit<GoalEpochNativeMaterialObservation, 'observationId'>,
-  ): Promise<void> {
+  ): Promise<GoalEpochNativeMaterialCustodyOutcome | void> {
     const observationId = this.materialId(input)
     const existing = runtime.materials.get(observationId)
     if (existing) {
@@ -2074,12 +2108,22 @@ export class CodexAppServerBoundary
                 grantId: null,
                 assignmentId: null,
               },
-        ).catch((error) => {
+        ).then((outcome) => {
+          if (outcome && outcome.observationId !== observationId) {
+            throw new GoalEpochMissionConsistencyError(
+              'native material custody outcome differs from its observation identity',
+            )
+          }
+          return outcome
+        }).catch((error) => {
+          if (runtime.materials.get(observationId) === observation) {
+            runtime.materials.delete(observationId)
+          }
           if (!operationSignal.aborted) {
             throw error
           }
         })
-      : Promise.resolve()
+      : Promise.resolve(undefined)
     runtime.pendingMaterials.set(observationId, delivery)
     void delivery.then(
       () => runtime.pendingMaterials.delete(observationId),
