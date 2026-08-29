@@ -310,7 +310,11 @@ may verify retained state, reissue current authority, and reconcile an in-flight
 Attempt. It may not invent a checkpoint, interpretation, Strategy decision,
 successful effect, or canonical admission. Ordinary stop waits for graceful
 cancellation and reconciliation without a hidden repository deadline;
-force-stop is an explicit operator action.
+force-stop is an explicit operator action. The distinct external
+stop-after-checkpoint intent may be consumed only after a durable checkpointed
+Goal terminal and before successor admission. It is cancelable while pending,
+one-shot, and nonsemantic; it cannot be armed by a researcher or an error and
+cannot add Strategy meaning, a timer, or a research gate.
 
 ## Admission, canonical mutation, and disclosure boundary
 

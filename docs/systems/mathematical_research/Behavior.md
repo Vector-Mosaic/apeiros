@@ -273,6 +273,15 @@ exit without an automatic repository deadline. Explicit force-stop is a
 separate operator containment decision over the owned process tree. Neither
 form of stopping deletes preserved mathematical work.
 
+Planned maintenance may use the distinct operator-owned stop-after-checkpoint
+intent. It is armed outside the Mission, is cancelable while pending, and does
+not interrupt or steer the current executive, descendants, or mathematics. The
+Host may consume it only after a durable Continuation Checkpoint has terminally
+contained that Goal and before a successor is admitted. The resulting process
+exit contributes no Strategy meaning. It adds no timer, progress rule, monitor,
+ledger, or research/error-triggered pause path beyond the explicitly armed
+maintenance stop itself. Researchers and operational errors cannot arm it.
+
 ## Execution and network containment
 
 Workstation Control owns process, filesystem, network, credential, and provider

@@ -48,6 +48,7 @@ const SAFE_JSON_RPC_METHODS = new Set([
   'turn/start',
 ])
 const FORCE_STOP_PENDING_FILE = 'force-stop.pending'
+const CHECKPOINT_STOP_PENDING_FILE = 'checkpoint-stop.pending'
 
 type PendingForceStopReconciler = Pick<MissionHost, 'reconcilePendingExplicitForceStop'>
 
@@ -66,6 +67,31 @@ export async function consumePendingForceStop(
   }
   await createHost().reconcilePendingExplicitForceStop()
   await fs.promises.unlink(markerPath)
+}
+
+export async function consumePendingCheckpointStop(runtimeDir: string): Promise<boolean> {
+  const markerPath = path.join(runtimeDir, CHECKPOINT_STOP_PENDING_FILE)
+  let details: fs.Stats
+  try {
+    details = await fs.promises.lstat(markerPath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return false
+    }
+    throw error
+  }
+  if (!details.isFile() || details.isSymbolicLink() || details.size !== 0) {
+    return false
+  }
+  try {
+    await fs.promises.unlink(markerPath)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return false
+    }
+    throw error
+  }
+  return true
 }
 
 function safeTerminationSignal(value: unknown): string | null {
@@ -228,6 +254,7 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
     undefined,
     undefined,
     notificationSink,
+    () => consumePendingCheckpointStop(config.runtimeDir),
   )
   await consumePendingForceStop(config.runtimeDir, createHost)
   const host = createHost()

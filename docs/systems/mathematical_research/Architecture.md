@@ -197,7 +197,13 @@ containment, cancellation, and uncertain-effect state. It cannot infer semantic
 stagnation or stop research because mathematics has not changed within a time,
 token, result, or checkpoint interval. Only the executive can make that
 semantic judgment, and an operator may explicitly stop or force-stop the owned
-process tree. The target systemd unit is configured disabled with `Restart=no`;
+process tree. For planned maintenance, the external operator may instead arm
+one cancelable one-shot stop at the next committed Continuation Checkpoint.
+Arming does not signal the active Goal or alter Strategy. After the checkpoint
+is durable and the root and descendants are contained, the Host consumes that
+intent and exits before successor admission. This is Workstation-owned process
+lifecycle intent, not a mathematical event, pause, timer, progress threshold,
+or error reaction. The target systemd unit is configured disabled with `Restart=no`;
 a new process starts only on an explicit operator command and reconciles
 durable state before work. This is a configuration contract, not a claim about
 current remote state. Provider usage exhaustion suspends rather than fails the

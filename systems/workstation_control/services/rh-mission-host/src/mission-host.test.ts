@@ -35,6 +35,7 @@ import {
   HOST_STATE_SCHEMA_VERSION,
   JsonMissionHostStateStore,
   MissionHost,
+  type CheckpointStopIntentConsumer,
   type CodexEpochBoundary,
   type CodexEpochBoundaryCallbacks,
   type CodexEpochBoundaryFactory,
@@ -3011,6 +3012,7 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
 function createHost(
   harness: Harness,
   notificationSink: MissionNotificationSink | null = null,
+  consumeCheckpointStopIntent: CheckpointStopIntentConsumer = async () => false,
 ): MissionHost {
   return new MissionHost(
     harness.config,
@@ -3020,6 +3022,7 @@ function createHost(
     async () => {},
     harness.allocateWorkspace,
     notificationSink,
+    consumeCheckpointStopIntent,
   )
 }
 
@@ -3395,6 +3398,57 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
       successorInstructions,
       /first use|before owner Executive Epoch authority/i,
     )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('explicit checkpoint-stop intent exits after the committed checkpoint without starting a successor', async () => {
+  const harness = await createHarness([
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
+    { kind: 'semantic_stop' },
+  ])
+  let pending = true
+  let consumeCalls = 0
+  try {
+    const result = await createHost(harness, null, async () => {
+      consumeCalls += 1
+      if (!pending) {
+        return false
+      }
+      pending = false
+      return true
+    }).run()
+
+    assert.equal(result.status, 'operator_stopped_after_checkpoint')
+    assert.equal(pending, false)
+    assert.equal(consumeCalls, 1)
+    assert.equal(harness.bridge.authorizations.length, 1)
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]?.checkpointTerminalHandoffs, [
+      'owner_checkpoint',
+    ])
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('restart consumes a checkpoint-stop intent before admitting a successor', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  harness.bridge.seedCheckpoint('thread.predecessor', 'continue')
+  let consumeCalls = 0
+  try {
+    const result = await createHost(harness, null, async () => {
+      consumeCalls += 1
+      return true
+    }).run()
+
+    assert.equal(result.status, 'operator_stopped_after_checkpoint')
+    assert.equal(consumeCalls, 1)
+    assert.deepEqual(harness.bridge.authorizations, [])
+    assert.deepEqual(harness.boundaryFactory.requests, [])
+    assert.equal(harness.store.state.activeGoal, null)
   } finally {
     await cleanup(harness)
   }

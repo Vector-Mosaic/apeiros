@@ -166,10 +166,12 @@ export interface MissionHostRunResult {
     | 'stopped_semantically'
     | 'usage_limited'
     | 'operator_stopped'
+    | 'operator_stopped_after_checkpoint'
 }
 
 type Sleep = (milliseconds: number) => Promise<void>
 type GoalWorkspaceAllocator = () => Promise<string>
+export type CheckpointStopIntentConsumer = () => Promise<boolean>
 export type MissionOwnerBridgeFactory = () => MissionOwnerBridge
 type EpochMonitorResult =
   | Readonly<{ status: 'completed'; reconstruction: JsonObject }>
@@ -221,6 +223,13 @@ type OpenCandidateA1Attention = Readonly<{
   retrievalHandle: string
   disposition: 'proof' | 'disproof' | 'legacy_unspecified'
 }>
+
+class ValidatedCheckpointContainmentReadbackError extends Error {
+  constructor() {
+    super('owner reconstruction did not expose the validated checkpoint terminal during containment')
+    this.name = 'ValidatedCheckpointContainmentReadbackError'
+  }
+}
 
 type HistoricalReadGrantEnvelope = JsonObject & Readonly<{
   schema_version: typeof HISTORICAL_READ_GRANT_SCHEMA_VERSION
@@ -1791,7 +1800,20 @@ export class MissionHost {
     private readonly sleep: Sleep = defaultSleep,
     private readonly allocateGoalWorkspace: GoalWorkspaceAllocator = () => allocateEmptyGoalWorkspace(config),
     private readonly notificationSink: MissionNotificationSink | null = null,
+    private readonly consumeCheckpointStopIntent: CheckpointStopIntentConsumer = async () => false,
   ) {}
+
+  private async stopAfterCheckpointIfRequested(
+    reconstruction: JsonObject,
+  ): Promise<MissionHostRunResult | null> {
+    if (epochFromReconstruction(reconstruction)?.state !== 'checkpointed') {
+      return null
+    }
+    if (!await this.consumeCheckpointStopIntent()) {
+      return null
+    }
+    return { status: 'operator_stopped_after_checkpoint' }
+  }
 
   private async beginExplicitForceStop(
     recovery?: Readonly<{
@@ -3127,6 +3149,9 @@ export class MissionHost {
         operationSignal(this.operatorSignal, context),
       )
     } catch (error) {
+      if (error instanceof MissionBridgeCancelledError) {
+        throw error
+      }
       if (materialCaptureHasOwnerCode(error, 'mission_shared_integrity_failure')) {
         throw new GoalEpochSharedAuthorityLossError(
           'native material capture detected shared Store/CAS integrity loss',
@@ -3285,9 +3310,7 @@ export class MissionHost {
       )
     if (!exactTerminal) {
       if (validatedOwnerCheckpoint) {
-        throw new Error(
-          'owner reconstruction did not expose the validated checkpoint terminal during containment',
-        )
+        throw new ValidatedCheckpointContainmentReadbackError()
       }
       if (
         epoch === null ||
@@ -3821,6 +3844,9 @@ export class MissionHost {
       try {
         return await this.monitorEpoch(identity, boundary, signal)
       } catch (error) {
+        if (error instanceof ValidatedCheckpointContainmentReadbackError) {
+          throw error
+        }
         if (this.activeGoal) {
           if (this.requireActive().phase === 'checkpointed') {
             const contained = await this.containActive(
@@ -3905,6 +3931,9 @@ export class MissionHost {
         await this.saveState()
         return await this.monitorEpoch(identity, boundary, signal)
       } catch (error) {
+        if (error instanceof ValidatedCheckpointContainmentReadbackError) {
+          throw error
+        }
         if (!this.activeGoal) {
           throw error
         }
@@ -4236,6 +4265,10 @@ export class MissionHost {
       this.publishSemanticStop(reconstruction)
       return { status: 'stopped_semantically' }
     }
+    const pendingCheckpointStop = await this.stopAfterCheckpointIfRequested(reconstruction)
+    if (pendingCheckpointStop) {
+      return pendingCheckpointStop
+    }
     while (!signal?.aborted) {
       const result = await this.runEpoch(reconstruction, signal)
       if (result.status === 'operator_stop') {
@@ -4252,6 +4285,10 @@ export class MissionHost {
       if (missionContinuationFromReconstruction(reconstruction) === 'closeout') {
         this.publishSemanticStop(reconstruction)
         return { status: 'stopped_semantically' }
+      }
+      const checkpointStop = await this.stopAfterCheckpointIfRequested(reconstruction)
+      if (checkpointStop) {
+        return checkpointStop
       }
     }
     return { status: 'operator_stopped' }

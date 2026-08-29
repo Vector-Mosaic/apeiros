@@ -6,6 +6,7 @@ import path from 'node:path'
 import test from 'node:test'
 
 import {
+  consumePendingCheckpointStop,
   consumePendingForceStop,
   errorClassForLog,
   jsonRpcErrorFieldsForLog,
@@ -153,6 +154,64 @@ test('failed pending force reconciliation retains the marker and does not create
     assert.equal(hostCount, 1)
     assert.equal(fs.existsSync(markerPath), true)
   } finally {
+    await fs.promises.rm(root, { recursive: true, force: true })
+  }
+})
+
+test('checkpoint-stop intent is consumed exactly once from a regular marker', async () => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-checkpoint-stop-intent-'))
+  const markerPath = path.join(root, 'checkpoint-stop.pending')
+  try {
+    assert.equal(await consumePendingCheckpointStop(root), false)
+    await fs.promises.writeFile(markerPath, '', { flag: 'wx' })
+    assert.equal(await consumePendingCheckpointStop(root), true)
+    assert.equal(fs.existsSync(markerPath), false)
+    assert.equal(await consumePendingCheckpointStop(root), false)
+  } finally {
+    await fs.promises.rm(root, { recursive: true, force: true })
+  }
+})
+
+test('checkpoint-stop intent ignores a non-file marker without consuming it', async () => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-checkpoint-stop-invalid-'))
+  const markerPath = path.join(root, 'checkpoint-stop.pending')
+  await fs.promises.mkdir(markerPath)
+  try {
+    assert.equal(await consumePendingCheckpointStop(root), false)
+    assert.equal(fs.existsSync(markerPath), true)
+  } finally {
+    await fs.promises.rm(root, { recursive: true, force: true })
+  }
+})
+
+test('checkpoint-stop intent ignores nonempty material without consuming it', async () => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-checkpoint-stop-nonempty-'))
+  const markerPath = path.join(root, 'checkpoint-stop.pending')
+  await fs.promises.writeFile(markerPath, 'not-an-intent')
+  try {
+    assert.equal(await consumePendingCheckpointStop(root), false)
+    assert.equal(await fs.promises.readFile(markerPath, 'utf8'), 'not-an-intent')
+  } finally {
+    await fs.promises.rm(root, { recursive: true, force: true })
+  }
+})
+
+test('checkpoint-stop cancellation that wins the consume race remains a benign clear', async () => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-checkpoint-stop-clear-race-'))
+  const markerPath = path.join(root, 'checkpoint-stop.pending')
+  const originalUnlink = fs.promises.unlink
+  await fs.promises.writeFile(markerPath, '', { flag: 'wx' })
+  try {
+    fs.promises.unlink = async (target: fs.PathLike): Promise<void> => {
+      await originalUnlink(target)
+      const error = new Error('already cleared') as NodeJS.ErrnoException
+      error.code = 'ENOENT'
+      throw error
+    }
+    assert.equal(await consumePendingCheckpointStop(root), false)
+    assert.equal(fs.existsSync(markerPath), false)
+  } finally {
+    fs.promises.unlink = originalUnlink
     await fs.promises.rm(root, { recursive: true, force: true })
   }
 })
