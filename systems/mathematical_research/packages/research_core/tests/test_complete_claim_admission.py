@@ -145,8 +145,24 @@ class CompleteClaimAdmissionDomainTests(unittest.TestCase):
             decision_basis="The exact material objection defeats this Case.",
             candidate_disposition="proof",
             exact_claim=case.exact_claim,
+            objections=(
+                AdmissionMaterialObjection(
+                    "The terminal implication omits one required case.",
+                    "the exact frozen final implication",
+                    "Without that case the complete RH claim does not follow.",
+                ),
+            ),
+            cited_basis=(
+                AdmissionOwnerRevisionRef(
+                    "evidence", "evidence.basis", 1, "e" * 64
+                ),
+            ),
         )
         self.assertIsNone(rejected.canonical_result_binding)
+        self.assertEqual(
+            admission_decision_from_evidence(rejected.evidence), rejected
+        )
+        self.assertEqual(len(rejected.objections), 1)
 
         disproof_case = prepare_admission_case(
             project_id="project.rh",
@@ -211,6 +227,50 @@ class CompleteClaimAdmissionDomainTests(unittest.TestCase):
             replace(
                 self.actor(ADMISSION_REVIEWER_ROLE, "reviewer"),
                 parent_thread_id="thread:other",
+            )
+
+    def test_decision_reject_requires_concrete_objection_and_exact_basis(self) -> None:
+        case = self.case()
+        review = self.review(case)
+        case_ref = AdmissionEvidenceRef(
+            case.evidence.evidence_id, 1, case.payload_digest
+        )
+        review_ref = AdmissionEvidenceRef(
+            review.evidence.evidence_id, 1, review.payload_digest
+        )
+        common = {
+            "candidate_ref": self.candidate(),
+            "case_ref": case_ref,
+            "review_ref": review_ref,
+            "admitter": self.actor(ADMISSION_ADMITTER_ROLE, "admitter"),
+            "disposition": ADMISSION_DECISION_REJECT,
+            "decision_basis": "A concrete defect defeats this exact Case.",
+            "candidate_disposition": "proof",
+            "exact_claim": case.exact_claim,
+        }
+        objection = AdmissionMaterialObjection(
+            "The terminal implication omits one required case.",
+            "the exact frozen final implication",
+            "Without that case the complete RH claim does not follow.",
+        )
+        with self.assertRaisesRegex(ValueError, "concrete material objection"):
+            prepare_admission_decision(**common)
+        with self.assertRaisesRegex(ValueError, "Case-bounded cited basis"):
+            prepare_admission_decision(**common, objections=(objection,))
+        with self.assertRaisesRegex(ValueError, "cannot carry objections"):
+            prepare_admission_decision(
+                **{**common, "disposition": ADMISSION_DECISION_AUTHORIZE},
+                objections=(objection,),
+            )
+        with self.assertRaisesRegex(ValueError, "cannot carry cited basis"):
+            prepare_admission_decision(
+                **{**common, "disposition": ADMISSION_DECISION_AUTHORIZE},
+                cited_basis=(
+                    AdmissionOwnerRevisionRef(
+                        "candidate", self.candidate().candidate_id,
+                        self.candidate().revision, self.candidate().digest_sha256,
+                    ),
+                ),
             )
 
     def test_stale_evidence_bytes_are_rejected(self) -> None:

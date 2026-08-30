@@ -59,7 +59,6 @@ const CANDIDATE_A1_REVIEW_MODES = ['usage', 'retrieve', 'submit'] as const
 const CANDIDATE_A1_REVIEW_DISPOSITIONS = ['invalidated', 'admission_ready'] as const
 const ADMISSION_GRANT_ROLES = ['reviewer', 'admitter'] as const
 const ADMISSION_REVIEW_DISPOSITIONS = ['no_material_objection', 'material_objection'] as const
-const ADMISSION_DECISION_DISPOSITIONS = ['authorize_exact_delta', 'reject'] as const
 const RELEASE_SHA = /^[0-9a-f]{40}$/
 const MISSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/
 const DEFAULT_WORKSPACE_ROOT = '/example/research-state/rh-mission/projects'
@@ -702,7 +701,7 @@ function validateAdmissionRequestSchema(value: unknown): Record<string, unknown>
   }
   requireExactKeys(value, ['oneOf'], 'RH Mission Admission request schema')
   const branches = value.oneOf
-  if (!Array.isArray(branches) || branches.length !== 4) {
+  if (!Array.isArray(branches) || branches.length !== 5) {
     throw new Error('RH Mission Admission request schema differs from the pinned owner contract')
   }
   const usageProperties = requireClosedObjectSchema(
@@ -770,23 +769,61 @@ function validateAdmissionRequestSchema(value: unknown): Record<string, unknown>
   requireTextArraySchema(reviewProperties.limitations, 'RH Mission Admission Review limitations schema')
   requireTextArraySchema(reviewProperties.non_inferences, 'RH Mission Admission Review non-inferences schema')
 
-  const decisionProperties = requireClosedObjectSchema(
+  const authorizeProperties = requireClosedObjectSchema(
     branches[3],
     ['decision_basis', 'disposition', 'limitations', 'mode', 'non_inferences'],
     ['mode', 'disposition', 'decision_basis'],
-    'RH Mission Admission Decision submit request',
+    'RH Mission Admission authorize submit request',
   )
-  if (!isRecord(decisionProperties.mode) || decisionProperties.mode.const !== 'submit') {
-    throw new Error('RH Mission Admission Decision submit request differs from the pinned owner contract')
+  if (
+    !isRecord(authorizeProperties.mode) || authorizeProperties.mode.const !== 'submit' ||
+    !isRecord(authorizeProperties.disposition) ||
+    authorizeProperties.disposition.const !== 'authorize_exact_delta'
+  ) {
+    throw new Error('RH Mission Admission authorize submit request differs from the pinned owner contract')
   }
-  requireEnumSchema(
-    decisionProperties.disposition,
-    ADMISSION_DECISION_DISPOSITIONS,
-    'RH Mission Admission Decision disposition schema',
+  requireTextSchema(authorizeProperties.decision_basis, 'RH Mission Admission authorize basis schema')
+  requireTextArraySchema(authorizeProperties.limitations, 'RH Mission Admission authorize limitations schema')
+  requireTextArraySchema(authorizeProperties.non_inferences, 'RH Mission Admission authorize non-inferences schema')
+
+  const rejectProperties = requireClosedObjectSchema(
+    branches[4],
+    ['cited_basis', 'decision_basis', 'disposition', 'limitations', 'mode', 'non_inferences', 'objections'],
+    ['mode', 'disposition', 'decision_basis', 'objections', 'cited_basis'],
+    'RH Mission Admission reject submit request',
   )
-  requireTextSchema(decisionProperties.decision_basis, 'RH Mission Admission Decision basis schema')
-  requireTextArraySchema(decisionProperties.limitations, 'RH Mission Admission Decision limitations schema')
-  requireTextArraySchema(decisionProperties.non_inferences, 'RH Mission Admission Decision non-inferences schema')
+  if (
+    !isRecord(rejectProperties.mode) || rejectProperties.mode.const !== 'submit' ||
+    !isRecord(rejectProperties.disposition) || rejectProperties.disposition.const !== 'reject'
+  ) {
+    throw new Error('RH Mission Admission reject submit request differs from the pinned owner contract')
+  }
+  requireTextSchema(rejectProperties.decision_basis, 'RH Mission Admission reject basis schema')
+  const rejectObjectionProperties = requireClosedObjectSchema(
+    requireOwnerArraySchema(rejectProperties.objections, 1, 'RH Mission Admission reject objections schema'),
+    ['affected_scope', 'exact_objection', 'materiality_basis'],
+    ['exact_objection', 'affected_scope', 'materiality_basis'],
+    'RH Mission Admission reject objection schema',
+  )
+  for (const key of ['affected_scope', 'exact_objection', 'materiality_basis'] as const) {
+    requireTextSchema(rejectObjectionProperties[key], `RH Mission Admission reject objection ${key} schema`)
+  }
+  const rejectCitedBasis = requireClosedObjectSchema(
+    requireOwnerArraySchema(rejectProperties.cited_basis, 1, 'RH Mission Admission reject cited basis schema'),
+    ['identity', 'kind', 'payload_sha256', 'revision'],
+    ['kind', 'identity', 'revision', 'payload_sha256'],
+    'RH Mission Admission reject cited basis reference schema',
+  )
+  requireEnumSchema(rejectCitedBasis.kind, ['evidence', 'context', 'branch', 'candidate'], 'RH Mission Admission reject cited basis kind schema')
+  requireTextSchema(rejectCitedBasis.identity, 'RH Mission Admission reject cited basis identity schema')
+  if (
+    !isRecord(rejectCitedBasis.revision) || rejectCitedBasis.revision.type !== 'integer' || rejectCitedBasis.revision.minimum !== 1 ||
+    !isRecord(rejectCitedBasis.payload_sha256) || rejectCitedBasis.payload_sha256.pattern !== '^[0-9a-f]{64}(?![\\s\\S])'
+  ) {
+    throw new Error('RH Mission Admission reject cited basis reference schema differs from the pinned owner contract')
+  }
+  requireTextArraySchema(rejectProperties.limitations, 'RH Mission Admission reject limitations schema')
+  requireTextArraySchema(rejectProperties.non_inferences, 'RH Mission Admission reject non-inferences schema')
   return value
 }
 

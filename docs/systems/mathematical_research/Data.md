@@ -223,11 +223,25 @@ The independent Admission Review and Admission Decision are separate reserved
 immutable Evidence revisions. Each carries exact Case/Candidate references,
 direct-child role and Context/grant provenance, its captured submission,
 disposition, findings or decision basis, limitations, and non-inferences. A
-Review may be `material_objection` or `no_material_objection`; a Decision may be
-`reject` or `authorize_exact_delta`. The admitter is disjoint from the root,
-Candidate author, A1 triage reviewer, and Admission reviewer. These three
-Evidence records remain proof-neutral and create no canonical, A1, Strategy,
-Mission, or public effect.
+Review may be `material_objection` only with one or more concrete preserved
+material mathematical objections, or `no_material_objection`. A Decision may be
+`reject` after either Review disposition, but it must carry the admitter's own
+one or more concrete preserved objections sufficient to defeat the exact frozen
+claim and exact cited basis bounded by the Case. A Decision may be
+`authorize_exact_delta` only from exact `no_material_objection` and with no
+Decision objections. Generic uncertainty, incomplete review, or operational
+readiness produces neither a rejecting Decision nor an A1 resolution. The
+admitter is disjoint from the root, Candidate author, A1 triage reviewer, and
+Admission reviewer. These three Evidence records remain proof-neutral and
+create no canonical, Strategy, Mission, or public effect.
+
+Committing a valid `reject` atomically appends the independently invalidated
+resolution for only that exact A1. The earlier `admission_ready` triage Evidence
+and its disposition remain immutable and exact-readable alongside the rejecting
+Decision, Decision-authored objections, Case-bounded cited basis, Candidate, and
+prior OPEN history. The resolution
+is not a canonical RH result and grants no public effect. Case, Review, and an
+authorizing Decision do not resolve A1.
 
 The canonical admitted result is not another Admission record. It is the closed
 project-level `admitted_result` inside tracked `research_state.json`, with

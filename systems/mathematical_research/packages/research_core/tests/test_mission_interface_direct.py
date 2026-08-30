@@ -2178,40 +2178,201 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             },
             binding=invalid_binding,
         )
-        invalidated = self.interface.execute_candidate_a1_review(
+        invalid_triage = self.interface.execute_candidate_a1_review(
             {
                 "mode": "submit",
-                "disposition": "invalidated",
-                "review_finding": "A quantified implication fails at its stated domain.",
-                "concrete_defects": [
-                    {
-                        "exact_defect": "The implication omits the required boundary case.",
-                        "affected_scope": "The claimed unconditional final implication.",
-                        "sufficiency_basis": (
-                            "Without that boundary case, the conclusion does not follow."
-                        ),
-                    }
-                ],
-                "no_remaining_material_objection": False,
+                "disposition": "admission_ready",
+                "review_finding": (
+                    "Independent triage found a purported complete claim requiring "
+                    "the separate Admission plane."
+                ),
+                "no_remaining_material_objection": True,
             },
             grant=invalid_grant,
             binding=invalid_binding,
         )
-        self.assertEqual(invalidated["disposition"], "invalidated")
+        self.assertEqual(invalid_triage["disposition"], "admission_ready")
         invalid_binding_state = next(
             item
             for item in self.store.list_mission_candidate_a1_bindings("mission.1")
             if item.candidate_id == "candidate.a1-invalidated"
         )
-        self.assertEqual(invalid_binding_state.triage_disposition, "invalidated")
+        self.assertEqual(invalid_binding_state.triage_disposition, "admission_ready")
+        self.assertEqual(invalid_binding_state.hold_lifecycle, "open")
+
+        rejected_case = self.interface.open_complete_claim_admission_case(
+            {
+                "candidate_ref": {
+                    "id": "candidate:candidate.a1-invalidated",
+                    "revision": invalid_ref["revision"],
+                    "payload_sha256": invalid_ref["payload_sha256"],
+                }
+            },
+            executive_epoch_id=epoch_id,
+        )
+        rejected_reviewer = "child-thread:complete-claim-rejection-reviewer"
+        rejected_reviewer_binding = {
+            **owner_binding,
+            "actual_child_thread_id": rejected_reviewer,
+        }
+        rejected_review_grant = self.interface.issue_admission_review_grant(
+            {
+                "child_thread_id": rejected_reviewer,
+                "assignment": "Independently identify any fatal exact objection.",
+                "context": {
+                    "id": "context:context.a1-invalidation-review",
+                    "revision": 1,
+                },
+                "case_ref": rejected_case["case_ref"],
+            },
+            binding=rejected_reviewer_binding,
+        )
+        exact_objection = {
+            "exact_objection": "The implication omits the required boundary case.",
+            "affected_scope": "The claimed unconditional final implication.",
+            "materiality_basis": (
+                "Without that boundary case, the complete RH claim does not follow."
+            ),
+        }
+        rejected_review = self.interface.execute_admission_review(
+            {
+                "mode": "submit",
+                "disposition": "no_material_objection",
+                "review_finding": (
+                    "The independent reviewer found no material objection; the later "
+                    "admitter must still be able to preserve a newly discovered fatal defect."
+                ),
+                "cited_basis": [
+                    {
+                        "kind": "candidate",
+                        "identity": "candidate.a1-invalidated",
+                        "revision": invalid_ref["revision"],
+                        "payload_sha256": invalid_ref["payload_sha256"],
+                    }
+                ],
+            },
+            grant=rejected_review_grant,
+            binding=rejected_reviewer_binding,
+        )
+        self.assertEqual(rejected_review["disposition"], "no_material_objection")
+        rejected_admitter = "child-thread:complete-claim-rejection-admitter"
+        rejected_admitter_binding = {
+            **owner_binding,
+            "actual_child_thread_id": rejected_admitter,
+        }
+        rejected_decision_grant = self.interface.issue_admission_decision_grant(
+            {
+                "child_thread_id": rejected_admitter,
+                "assignment": "Decide the exact frozen Case from the fatal objection.",
+                "context": {
+                    "id": "context:context.a1-invalidation-review",
+                    "revision": 1,
+                },
+                "case_ref": rejected_case["case_ref"],
+            },
+            binding=rejected_admitter_binding,
+        )
+        before_denied_reject = int(
+            self.store.read_metadata()["current_project_commit"]
+        )
+        canonical_before_reject = deep_thaw(self.canonical.state)
+        with self.assertRaises(MissionInterfaceError) as bare_reject:
+            self.interface.execute_admission_decision(
+                {
+                    "mode": "submit",
+                    "disposition": "reject",
+                    "decision_basis": "Operational caution is not a fatal objection.",
+                },
+                grant=rejected_decision_grant,
+                binding=rejected_admitter_binding,
+            )
+        self.assertEqual(
+            bare_reject.exception.code,
+            "admission_decision_request_invalid",
+        )
+        with self.assertRaises(MissionInterfaceError) as outside_reject_basis:
+            self.interface.execute_admission_decision(
+                {
+                    "mode": "submit",
+                    "disposition": "reject",
+                    "decision_basis": "An unrelated Candidate cannot defeat this Case.",
+                    "objections": [exact_objection],
+                    "cited_basis": [
+                        {
+                            "kind": "candidate",
+                            "identity": "candidate.a1-unrelated",
+                            "revision": unrelated_owner["revision"],
+                            "payload_sha256": unrelated_owner["payload_digest"],
+                        }
+                    ],
+                },
+                grant=rejected_decision_grant,
+                binding=rejected_admitter_binding,
+            )
+        self.assertEqual(outside_reject_basis.exception.code, "admission_basis_denied")
+        self.assertEqual(
+            int(self.store.read_metadata()["current_project_commit"]),
+            before_denied_reject,
+        )
+        rejected_decision_request = {
+            "mode": "submit",
+            "disposition": "reject",
+            "decision_basis": (
+                "The exact cited omission is sufficient to defeat this frozen claim."
+            ),
+            "objections": [exact_objection],
+            "cited_basis": [
+                {
+                    "kind": "candidate",
+                    "identity": "candidate.a1-invalidated",
+                    "revision": invalid_ref["revision"],
+                    "payload_sha256": invalid_ref["payload_sha256"],
+                }
+            ],
+        }
+        invalidated = self.interface.execute_admission_decision(
+            rejected_decision_request,
+            grant=rejected_decision_grant,
+            binding=rejected_admitter_binding,
+        )
+        self.assertEqual(invalidated["disposition"], "reject")
+        self.assertEqual(
+            invalidated["candidate_a1_effect"],
+            "resolve_exact_a1_as_independently_invalidated",
+        )
+        self.assertEqual(deep_thaw(self.canonical.state), canonical_before_reject)
+        invalid_binding_state = next(
+            item
+            for item in self.store.list_mission_candidate_a1_bindings("mission.1")
+            if item.candidate_id == "candidate.a1-invalidated"
+        )
+        self.assertEqual(invalid_binding_state.triage_disposition, "admission_ready")
         self.assertEqual(invalid_binding_state.hold_lifecycle, "resolved")
+        self.assertEqual(
+            invalid_binding_state.admission_rejection["disposition"],
+            "independently_invalidated",
+        )
+        self.assertEqual(
+            invalid_binding_state.admission_rejection["objections"][0],
+            exact_objection,
+        )
+        original_authorized_a1 = next(
+            item
+            for item in self.store.list_mission_candidate_a1_bindings("mission.1")
+            if item.candidate_id == "candidate.a1-complete"
+        )
+        self.assertEqual(original_authorized_a1.hold_lifecycle, "open")
+        self.assertEqual(original_authorized_a1.triage_disposition, "admission_ready")
         invalid_candidate_handle = (
             "candidate:candidate.a1-invalidated@"
             f"{invalid_ref['revision']}"
         )
         invalid_triage_handle = (
-            f"evidence:{invalidated['triage_evidence_ref']['evidence_id']}"
-            f"@{invalidated['triage_evidence_ref']['revision']}"
+            f"evidence:{invalid_triage['triage_evidence_ref']['evidence_id']}"
+            f"@{invalid_triage['triage_evidence_ref']['revision']}"
+        )
+        invalid_decision_handle = (
+            f"{invalidated['record_ref']['id']}@{invalidated['record_ref']['revision']}"
         )
         invalid_readbacks = MissionInterface.open(
             self.interface.workspace_root,
@@ -2221,6 +2382,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             selected_readback_handles=[
                 invalid_candidate_handle,
                 invalid_triage_handle,
+                invalid_decision_handle,
             ]
         )["selected_readback"]
         self.assertEqual(
@@ -2229,18 +2391,38 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
         self.assertEqual(
             invalid_readbacks[0]["candidate_a1"]["triage"]["disposition"],
-            "invalidated",
+            "admission_ready",
         )
         self.assertEqual(
             invalid_readbacks[0]["candidate_a1"]["triage"]["retrieval_handle"],
             invalid_triage_handle,
         )
         self.assertEqual(
-            invalid_readbacks[1]["document"]["subject"]["concrete_defects"][0][
-                "exact_defect"
-            ],
+            invalid_readbacks[0]["candidate_a1"]["admission_rejection"][
+                "objections"
+            ][0]["exact_objection"],
             "The implication omits the required boundary case.",
         )
+        self.assertEqual(
+            invalid_readbacks[0]["candidate_a1"]["admission_rejection"][
+                "retrieval_handle"
+            ],
+            invalid_decision_handle,
+        )
+        self.assertEqual(
+            invalid_readbacks[2]["document"]["subject"]["disposition"],
+            "reject",
+        )
+        self.assertEqual(
+            invalid_readbacks[2]["document"]["subject"]["objections"][0],
+            exact_objection,
+        )
+        replayed_rejection = self.interface.execute_admission_decision(
+            rejected_decision_request,
+            grant=rejected_decision_grant,
+            binding=rejected_admitter_binding,
+        )
+        self.assertTrue(replayed_rejection["replayed"])
 
         decision_ref = AdmissionEvidenceRef(
             decision_result["record_ref"]["id"].removeprefix("evidence:"),

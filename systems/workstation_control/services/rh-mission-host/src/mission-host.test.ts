@@ -219,7 +219,10 @@ type EpochScenario =
   | Readonly<{ kind: 'candidate_a1' }>
   | Readonly<{ kind: 'candidate_a1_review' }>
   | Readonly<{ kind: 'candidate_a1_review_grant_mismatch' }>
-  | Readonly<{ kind: 'complete_claim_admission' }>
+  | Readonly<{
+      kind: 'complete_claim_admission'
+      decisionDisposition?: 'authorize_exact_delta' | 'reject'
+    }>
   | Readonly<{ kind: 'blocked_without_checkpoint' }>
   | Readonly<{ kind: 'usage_limited'; captureRecovery?: boolean }>
   | Readonly<{ kind: 'model_contract_violation' }>
@@ -2282,20 +2285,50 @@ class ScriptedBoundary {
       assert.equal(reviewSubmission.success, true)
 
       const decisionGrant = await grant('admitter', admitterThreadId)
-      const decision = await callAs(
+      const genericReject = await callAs(
         admitterThreadId,
         decisionGrant,
         {
           mode: 'submit',
-          disposition: 'authorize_exact_delta',
-          decision_basis: 'The frozen exact claim and role-disjoint review qualify.',
-          limitations: ['Canonical mutation remains an external exact writer action.'],
+          disposition: 'reject',
+          decision_basis: 'RH is extraordinary and I want more confirmation.',
         },
+        'admission-decision-generic-reject',
+      )
+      assert.equal(genericReject.success, false)
+      const rejectDecision = this.scenario.decisionDisposition === 'reject'
+      const decisionRequest = rejectDecision
+        ? {
+            mode: 'submit',
+            disposition: 'reject',
+            decision_basis: 'The admitter found a fatal gap in the frozen implication.',
+            objections: [{
+              exact_objection: 'The final implication uses its converse without proof.',
+              affected_scope: 'The frozen claim final implication.',
+              materiality_basis: 'Without the missing direction, the argument does not establish RH.',
+            }],
+            cited_basis: [{
+              kind: 'candidate',
+              identity: 'complete-rh',
+              revision: 2,
+              payload_sha256: 'a'.repeat(64),
+            }],
+          }
+        : {
+            mode: 'submit',
+            disposition: 'authorize_exact_delta',
+            decision_basis: 'The frozen exact claim and role-disjoint review qualify.',
+            limitations: ['Canonical mutation remains an external exact writer action.'],
+          }
+      const decision = await callAs(
+        admitterThreadId,
+        decisionGrant,
+        decisionRequest,
         'admission-decision-submit',
       )
       assert.equal(decision.success, true)
       const decisionPayload = JSON.parse(decision.contentItems[0]?.text ?? '{}') as JsonObject
-      assert.equal(decisionPayload.disposition, 'authorize_exact_delta')
+      assert.equal(decisionPayload.disposition, rejectDecision ? 'reject' : 'authorize_exact_delta')
       assert.equal(decisionPayload.canonical_effect, 'none')
       assert.equal(decisionPayload.public_effect, 'none')
 
@@ -4333,12 +4366,26 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
           additionalProperties: false,
           properties: {
             mode: { const: 'submit' },
-            disposition: { type: 'string', enum: ['authorize_exact_delta', 'reject'] },
+            disposition: { const: 'authorize_exact_delta' },
             decision_basis: { type: 'string', minLength: 1 },
             limitations: { type: 'array' },
             non_inferences: { type: 'array' },
           },
           required: ['mode', 'disposition', 'decision_basis'],
+        },
+        {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            mode: { const: 'submit' },
+            disposition: { const: 'reject' },
+            decision_basis: { type: 'string', minLength: 1 },
+            objections: { type: 'array', minItems: 1 },
+            cited_basis: { type: 'array', minItems: 1 },
+            limitations: { type: 'array' },
+            non_inferences: { type: 'array' },
+          },
+          required: ['mode', 'disposition', 'decision_basis', 'objections', 'cited_basis'],
         },
       ],
     },
@@ -4572,7 +4619,10 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.match(prompt, /missing proof-readiness material is a post-triage defect/)
     assert.match(prompt, /call rh_mission_admission_open to freeze its authored mathematical basis/)
     assert.match(prompt, /grant that Case first to one independent direct-child reviewer and only after its persisted review to a different direct-child admitter/)
-    assert.match(prompt, /authorize_exact_delta has zero canonical or public effect until the separate exact external canonical writer acts/)
+    assert.match(prompt, /authorize_exact_delta requires the exact no_material_objection Review/)
+    assert.match(prompt, /has zero canonical or public effect until the separate exact external canonical writer acts/)
+    assert.match(prompt, /Generic caution, confidence, theorem significance, desire for more review, missing independent confirmation, or an operational or readiness blocker is not reject/)
+    assert.match(prompt, /A persisted reject resolves only that exact A1 as independently invalidated/)
     assert.match(prompt, /mathematically equivalent claim whose proof or disproof would settle RH/)
     assert.match(prompt, /fresh-context advisory reach review is available only when material uncertainty remains/)
     assert.match(prompt, /consequential negative disposition could discard supported reach/)
@@ -5929,6 +5979,52 @@ test('Admission reaches one persisted Decision through exact disjoint child gran
     assert.doesNotMatch(
       JSON.stringify(harness.store.saves),
       /complete_claim_admission_grant|grant_id|assignment_id/,
+    )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('Admission routes an admitter-discovered concrete rejection after a no-objection review', async () => {
+  const harness = await createHarness([{
+    kind: 'complete_claim_admission',
+    decisionDisposition: 'reject',
+  }])
+  try {
+    const result = await createHost(harness).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(
+      harness.boundaryFactory.boundaries[0]?.actFailure,
+      null,
+      harness.boundaryFactory.boundaries[0]?.actFailure ?? undefined,
+    )
+    assert.deepEqual(
+      harness.bridge.admissionDecisions.map(({ request }) => request),
+      [{
+        mode: 'submit',
+        disposition: 'reject',
+        decision_basis: 'The admitter found a fatal gap in the frozen implication.',
+        objections: [{
+          exact_objection: 'The final implication uses its converse without proof.',
+          affected_scope: 'The frozen claim final implication.',
+          materiality_basis: 'Without the missing direction, the argument does not establish RH.',
+        }],
+        cited_basis: [{
+          kind: 'candidate',
+          identity: 'complete-rh',
+          revision: 2,
+          payload_sha256: 'a'.repeat(64),
+        }],
+      }],
+    )
+    assert.equal(
+      harness.bridge.admissionDecisions[0]?.grant.role,
+      'independent_complete_claim_admitter',
+    )
+    assert.deepEqual(
+      harness.bridge.semantics.map(({ request }) => (request as JsonObject).operation),
+      ['record_strategy', 'checkpoint'],
     )
   } finally {
     await cleanup(harness)

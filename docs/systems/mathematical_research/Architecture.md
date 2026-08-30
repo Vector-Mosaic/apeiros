@@ -1535,10 +1535,19 @@ That Case contains the exact Candidate revision and only its actually relied
 transitive mathematical owner revisions. One author- and triage-disjoint direct
 child independently reviews the Case; a different direct child makes the
 Admission Decision. Their closed retrieval and captured submissions create
-immutable reserved Evidence meanings with no canonical, A1, Strategy, Mission,
-or public effect. A review records either `material_objection` with exact
-objections or `no_material_objection`; the disjoint Decision records either
-`reject` or `authorize_exact_delta`. No reviewer count, quorum, score,
+immutable reserved Evidence meanings with no canonical, Strategy, Mission, or
+public effect. A review records `material_objection` only with one or more exact
+concrete material mathematical objections, or records
+`no_material_objection`. Generic uncertainty, incomplete checking, confidence,
+or operational readiness leaves the A1 live and cannot persist a rejecting
+Decision. The disjoint admitter may find a fatal defect the reviewer missed, so
+`reject` may follow either Review disposition; the Decision itself must carry
+concrete preserved objections sufficient to defeat the exact frozen claim and
+exact Case-bounded cited basis. It then resolves only the bound A1 as
+independently invalidated while preserving the immutable earlier
+`admission_ready` triage. `authorize_exact_delta` still requires exact
+`no_material_objection` and no Decision objections and alone may enter the later
+canonical writer. No reviewer count, quorum, score,
 confidence threshold, mandatory round, or all-Workspace readiness condition is
 part of this plane.
 

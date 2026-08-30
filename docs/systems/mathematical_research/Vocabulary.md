@@ -178,16 +178,24 @@ Admission Decision may authorize canonical change, and the canonical
 transaction must still succeed. Case preparation, simulation, shadow replay,
 review evidence, worker votes, Mission authorization, green tests, qualification,
 or post-commit rebind cannot decide mathematical truth. A rejected case changes
-no canonical mathematics, although its Evidence may be retained.
+no canonical mathematics. A valid `reject` exists only when concrete preserved
+Decision objections defeat that exact frozen claim and their cited basis stays
+inside the Case; it may follow either Review disposition when the admitter finds
+a fatal defect the reviewer missed. It resolves only that exact A1 as
+independently invalidated while retaining the immutable `admission_ready`
+triage and Admission Evidence. Generic uncertainty or operational readiness
+cannot create that result and leaves the A1 live.
 
 **Distinctions and relationships.** Admission is the enduring mathematical
 membrane, not an alias for Recognition, a Candidate, A1 triage, review, or a
-potential-proof hold. Persisting a Case, review, or decision alone has no
-canonical, mathematical, Mission, A1-resolution, or public effect. A formal Session,
-Attempt, result envelope, Context manifest, output Evidence, or output closure
-appears only when the underlying mathematics or custody actually requires it;
-none is mandatory Admission ancestry. Repository source implements the
-separate role-scoped Admission plane and exclusive atomic canonical writer.
+potential-proof hold. Persisting a Case or Review has no A1-resolution effect;
+a valid rejecting Decision has only the exact-A1 independently-invalidated
+effect described above. No Case, Review, or Decision has canonical, Strategy,
+Mission, or public effect. A formal Session, Attempt, result envelope, Context
+manifest, output Evidence, or output closure appears only when the underlying
+mathematics or custody actually requires it; none is mandatory Admission
+ancestry. Repository source implements the separate role-scoped Admission plane
+and exclusive atomic canonical writer.
 That writer remains a mechanical consumer of one exact persisted authorizing
 Decision; Mission, Strategy, Candidate, review, checkpoint, and operator
 confidence cannot substitute for that Decision or decide mathematical truth.

@@ -1879,14 +1879,17 @@ def validate_admission_decision_grant_request(
     )
 
 
-def admission_review_request_schema() -> Mapping[str, Any]:
-    objection = _closed(
+def _admission_material_objection_schema() -> Mapping[str, Any]:
+    return _closed(
         {
             "exact_objection": _TEXT,
             "affected_scope": _TEXT,
             "materiality_basis": _TEXT,
         }
     )
+
+
+def admission_review_request_schema() -> Mapping[str, Any]:
     return deep_freeze(
         {
             "oneOf": [
@@ -1904,7 +1907,7 @@ def admission_review_request_schema() -> Mapping[str, Any]:
                         "mode": {"const": "submit"},
                         "disposition": _enum(*ADMISSION_REVIEW_DISPOSITIONS),
                         "review_finding": _TEXT,
-                        "objections": _array(objection),
+                        "objections": _array(_admission_material_objection_schema()),
                         "cited_basis": _array(
                             _admission_owner_revision_ref_schema()
                         ),
@@ -1945,12 +1948,34 @@ def admission_decision_request_schema() -> Mapping[str, Any]:
                 _closed(
                     {
                         "mode": {"const": "submit"},
-                        "disposition": _enum(*ADMISSION_DECISION_DISPOSITIONS),
+                        "disposition": {"const": "authorize_exact_delta"},
                         "decision_basis": _TEXT,
                         "limitations": _TEXTS,
                         "non_inferences": _TEXTS,
                     },
                     required=("mode", "disposition", "decision_basis"),
+                ),
+                _closed(
+                    {
+                        "mode": {"const": "submit"},
+                        "disposition": {"const": "reject"},
+                        "decision_basis": _TEXT,
+                        "objections": _array(
+                            _admission_material_objection_schema(), nonempty=True
+                        ),
+                        "cited_basis": _array(
+                            _admission_owner_revision_ref_schema(), nonempty=True
+                        ),
+                        "limitations": _TEXTS,
+                        "non_inferences": _TEXTS,
+                    },
+                    required=(
+                        "mode",
+                        "disposition",
+                        "decision_basis",
+                        "objections",
+                        "cited_basis",
+                    ),
                 ),
             ]
         }
@@ -1994,6 +2019,7 @@ def admission_child_request_schema() -> Mapping[str, Any]:
                 review[1],
                 review[2],
                 decision[2],
+                decision[3],
             ]
         }
     )

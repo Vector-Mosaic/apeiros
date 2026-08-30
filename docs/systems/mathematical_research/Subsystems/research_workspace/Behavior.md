@@ -155,6 +155,17 @@ reserved Evidence using the existing Store/CAS path. The Review is
 `authorize_exact_delta`. There is no reviewer count, quorum, score, confidence
 threshold, mandatory round, or all-Workspace readiness condition.
 
+`material_objection` requires concrete preserved material mathematical
+objections. The admitter may identify a fatal defect the reviewer missed, so
+`reject` may follow either Review disposition; its Decision must preserve its
+own concrete objections sufficient to defeat the exact frozen claim and exact
+Case-bounded cited basis. It atomically resolves only the bound A1 as
+independently invalidated while preserving the immutable earlier
+`admission_ready` triage. Generic uncertainty, incomplete review, confidence,
+or operational readiness persists no reject and leaves A1 live.
+`authorize_exact_delta` continues to require exact `no_material_objection` and
+no Decision objections.
+
 [Private operational or separate-project material omitted.]
 
 ## Inactive upgrade behavior

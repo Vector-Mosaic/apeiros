@@ -419,9 +419,21 @@ Case, require:
 
 Open a Case only for one exact OPEN `admission_ready` Candidate. Give the Case
 and its relied closure to one independent direct-child reviewer. A Review with
-a material objection cannot authorize; a Review with no material objection is
-then considered by a different direct-child admitter. `reject` preserves the
-records and changes no canonical truth. `authorize_exact_delta` permits only the
+a material objection preserves one or more concrete material mathematical
+objections and cannot authorize. Generic uncertainty, incomplete checking,
+confidence, or operational readiness is not an objection: persist no `reject`
+and leave the exact A1 live. A Review with exact `no_material_objection` is then
+considered by a different direct-child admitter for authorization.
+
+The admitter may discover a fatal defect the reviewer missed, including after
+`no_material_objection`. `reject` may therefore follow either Review
+disposition, but its Decision must itself preserve one or more concrete
+material mathematical objections sufficient to defeat the exact frozen claim
+and exact cited basis bounded by the Case. It atomically resolves only that
+exact A1 as independently invalidated, preserves the earlier immutable
+`admission_ready` triage and all prior history, and changes no canonical truth
+or public state. `authorize_exact_delta` still requires exact
+`no_material_objection`, carries no Decision objections, and permits only the
 exact symmetric project result bound to that Candidate and Decision; it does
 not itself mutate the canonical file.
 
@@ -431,7 +443,9 @@ rebound, one same-Mission successor records the warranted final Strategy
 closeout. Admission creates the canonical result; the canonical result warrants
 closeout. Never use closeout as evidence for Admission or proof validity.
 Canonical admission does not itself authorize public disclosure. Disclosure is
-a separate owner decision.
+a separate owner decision. A rejecting Decision never enters this operator-
+mediated writer route; preserving that exclusive effect boundary is
+intentional.
 
 ## Historical recovery
 

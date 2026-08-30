@@ -27,6 +27,7 @@ from research_core.mission_operation_contract import (  # noqa: E402
     RECORD_STRATEGY,
     RETRIEVE,
     SYNTHESIZE,
+    admission_child_request_schema,
     mission_operation,
     mission_operation_contract,
     parse_semantic_request_bytes,
@@ -114,6 +115,43 @@ class MissionOperationContractTests(unittest.TestCase):
         self.assertEqual(
             deep_thaw(validate_admission_decision_request(decision)), decision
         )
+        rejected = {
+            "mode": "submit",
+            "disposition": "reject",
+            "decision_basis": "One exact material objection defeats the claim.",
+            "objections": [
+                {
+                    "exact_objection": "The final implication omits one case.",
+                    "affected_scope": "The exact frozen final implication.",
+                    "materiality_basis": "The complete claim does not follow.",
+                }
+            ],
+            "cited_basis": [owner_ref],
+        }
+        self.assertEqual(
+            deep_thaw(validate_admission_decision_request(rejected)), rejected
+        )
+        child_branches = deep_thaw(admission_child_request_schema())["oneOf"]
+        self.assertEqual(len(child_branches), 5)
+        self.assertEqual(
+            child_branches[3]["properties"]["disposition"],
+            {"const": "authorize_exact_delta"},
+        )
+        self.assertEqual(
+            child_branches[4]["properties"]["disposition"],
+            {"const": "reject"},
+        )
+        for missing in ("objections", "cited_basis"):
+            with self.subTest(missing=missing), self.assertRaises(
+                MissionOperationContractError
+            ):
+                validate_admission_decision_request(
+                    {key: value for key, value in rejected.items() if key != missing}
+                )
+        with self.assertRaises(MissionOperationContractError):
+            validate_admission_decision_request(
+                {**decision, "objections": rejected["objections"]}
+            )
         with self.assertRaises(MissionOperationContractError):
             validate_admission_decision_request(
                 {**decision, "disposition": "blocked"}
@@ -268,7 +306,7 @@ class MissionOperationContractTests(unittest.TestCase):
             admission["grant_input_schema"]["properties"]["role"]["enum"],
             ["reviewer", "admitter"],
         )
-        self.assertEqual(len(admission["request_schema"]["oneOf"]), 4)
+        self.assertEqual(len(admission["request_schema"]["oneOf"]), 5)
         root_retrieve = projection["root_tool"]["model_projection"]["usage"][
             "operation_guides"
         ][RETRIEVE]["input_schema"]

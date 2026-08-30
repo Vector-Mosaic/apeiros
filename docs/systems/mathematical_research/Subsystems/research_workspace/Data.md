@@ -94,8 +94,17 @@ Candidate actually relies on. The independent Review and disjoint Decision are
 separate immutable reserved Evidence revisions with exact Case, Candidate,
 role/Context/grant, captured-submission, basis, limitation, and non-inference
 references. Review is `material_objection` or `no_material_objection`; Decision
-is `reject` or `authorize_exact_delta`. None of these records resolves A1 or
-changes Strategy, canonical truth, Mission lifecycle, or public state.
+is `reject` or `authorize_exact_delta`. A material-objection Review must carry
+one or more concrete preserved material mathematical objections. A rejecting
+Decision may follow either Review disposition, but must carry the admitter's
+own concrete objections sufficient to defeat the exact frozen claim and exact
+Case-bounded cited basis. Its commit atomically appends the independently
+invalidated resolution for only the bound A1. The earlier `admission_ready`
+triage remains immutable and exact-readable. Generic uncertainty, incomplete
+review, confidence, or operational readiness creates neither reject nor
+resolution and leaves A1 live. None of these records changes Strategy,
+canonical truth, Mission lifecycle, or public state; Case, Review, and authorize
+do not resolve A1.
 
 Branch records one research line, its relations and attention, exact failure
 scope and non-exclusions, surviving residue, composition hooks, revival

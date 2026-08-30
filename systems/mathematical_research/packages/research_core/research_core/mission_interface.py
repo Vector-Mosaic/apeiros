@@ -34,9 +34,11 @@ from .candidate_a1_triage import (
 from .complete_claim_admission import (
     ADMISSION_ADMITTER_ROLE,
     ADMISSION_DECISION_AUTHORIZE,
+    ADMISSION_DECISION_REJECT,
     ADMISSION_REVIEWER_ROLE,
     ADMISSION_REVIEW_NO_MATERIAL_OBJECTION,
     AdmissionActorProvenance,
+    AdmissionDecisionRecord,
     AdmissionEvidenceRef,
     AdmissionMaterialObjection,
     AdmissionOwnerRevisionRef,
@@ -2407,14 +2409,14 @@ class MissionInterface:
         case_ref = AdmissionEvidenceRef.from_payload(validated["case_ref"])
         case = self._store.read_complete_claim_admission_case(case_ref)
         actor = self._admission_actor(validated)
+        candidate_basis = AdmissionOwnerRevisionRef(
+            kind="candidate",
+            identity=case.candidate_ref.candidate_id,
+            revision=case.candidate_ref.revision,
+            payload_sha256=case.candidate_ref.digest_sha256,
+        )
+        authorized = {*case.source_closure, candidate_basis}
         if role == ADMISSION_REVIEWER_ROLE:
-            candidate_basis = AdmissionOwnerRevisionRef(
-                kind="candidate",
-                identity=case.candidate_ref.candidate_id,
-                revision=case.candidate_ref.revision,
-                payload_sha256=case.candidate_ref.digest_sha256,
-            )
-            authorized = {*case.source_closure, candidate_basis}
             cited: list[AdmissionOwnerRevisionRef] = []
             for item in parsed.get("cited_basis", ()):
                 reference = AdmissionOwnerRevisionRef.from_payload(item)
@@ -2456,11 +2458,25 @@ class MissionInterface:
                     "admission_authorization_denied",
                     "authorize_exact_delta requires no_material_objection review.",
                 )
+            cited = []
+            for item in parsed.get("cited_basis", ()):
+                reference = AdmissionOwnerRevisionRef.from_payload(item)
+                if reference not in authorized:
+                    raise MissionInterfaceError(
+                        "admission_basis_denied",
+                        "Admission cited basis leaves the exact Case.",
+                    )
+                cited.append(reference)
             record = prepare_admission_decision(
                 candidate_ref=case.candidate_ref, case_ref=case_ref, review_ref=review_ref,
                 admitter=actor, disposition=str(parsed["disposition"]),
                 decision_basis=str(parsed["decision_basis"]),
                 candidate_disposition=case.candidate_disposition, exact_claim=case.exact_claim,
+                objections=tuple(
+                    AdmissionMaterialObjection(**deep_thaw(item))
+                    for item in parsed.get("objections", ())
+                ),
+                cited_basis=tuple(cited),
                 limitations=tuple(parsed.get("limitations", ())),
                 non_inferences=tuple(parsed.get("non_inferences", ())),
             )
@@ -2488,6 +2504,12 @@ class MissionInterface:
                 "disposition": record.disposition,
                 "record_ref": self._admission_outward_ref(result_ref),
                 "canonical_result_binding": deep_thaw(getattr(record, "canonical_result_binding", None)),
+                "candidate_a1_effect": (
+                    "resolve_exact_a1_as_independently_invalidated"
+                    if type(record) is AdmissionDecisionRecord
+                    and record.disposition == ADMISSION_DECISION_REJECT
+                    else "none"
+                ),
                 "replayed": outcome.replayed,
                 "canonical_effect": "none", "mathematical_effect": "none",
                 "mission_effect": "none", "strategy_effect": "none", "public_effect": "none",
@@ -5983,6 +6005,24 @@ class MissionInterface:
                     f"evidence:{binding.triage_evidence_id}"
                     f"@{binding.triage_evidence_revision}"
                 ),
+            }
+        if binding.admission_rejection is not None:
+            rejection = deep_thaw(binding.admission_rejection)
+            decision = rejection["admission_decision_ref"]
+            projection["admission_rejection"] = {
+                "disposition": rejection["disposition"],
+                "candidate_ref": rejection["candidate_ref"],
+                "decision_ref": {
+                    "kind": "evidence",
+                    "identity": decision["decision_id"],
+                    "revision": 1,
+                    "payload_sha256": decision["digest_sha256"],
+                },
+                "retrieval_handle": (
+                    f"evidence:{decision['decision_id']}@1"
+                ),
+                "objections": rejection["objections"],
+                "cited_basis": rejection["cited_basis"],
             }
         return projection
 

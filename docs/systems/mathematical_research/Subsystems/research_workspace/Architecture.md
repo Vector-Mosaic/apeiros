@@ -972,17 +972,31 @@ Provider, process, or model diversity may
 strengthen Evidence but does not substitute for role separation or a valid
 proof.
 
+`material_objection` requires one or more concrete preserved material
+mathematical objections. The admitter may identify a fatal defect the reviewer
+missed, so a valid `reject` may follow either Review disposition; its Decision
+must carry its own concrete objections sufficient to defeat the exact frozen
+claim and exact Case-bounded cited basis. It atomically resolves only the bound
+A1 as independently invalidated while preserving the immutable earlier
+`admission_ready` triage. Generic uncertainty, incomplete review, confidence,
+or operational readiness persists no rejecting Decision and leaves the A1
+live. `authorize_exact_delta` still requires exact `no_material_objection` and
+no Decision objections.
+
 Case, Review, and Decision persist as immutable reserved Evidence through the
 existing Raw Capture/CAS and command/journal owners. Persistence stops before
-canonical mutation, A1 resolution, Mission closeout or rebind, Context
-invalidation, derived regeneration, or disclosure. The exclusive external
-controller writer may
+canonical mutation, Mission closeout or rebind, Context invalidation, derived
+regeneration, or disclosure; only a valid reject has the exact-A1 resolution
+effect above. The exclusive external controller writer may
 apply only the exact authorizing Decision's symmetric project delta atomically
 at the inactive checkpoint boundary; the canonical result, never closeout,
 then warrants Strategy reaction. The retained schema-9
 `admission_case`, `admission_review`, `admission_decision`,
 `admission_canonical_transaction`, and `hold_resolution` surfaces are not
 reactivated for this route.
+
+A rejecting Decision never enters the canonical writer. Keeping that effect
+behind the inactive operator-mediated controller boundary is intentional.
 
 A purported complete proof or disproof enters preservation-first A1 protection
 atomically with the Candidate write. Broad exploration pivots immediately to

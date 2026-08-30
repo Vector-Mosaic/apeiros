@@ -3,9 +3,12 @@
 The three immutable Evidence subtypes in this module are the Mathematical
 Research-owned Admission plane.  They preserve an exact case, one independent
 review, and one role-disjoint decision.  None of them changes canonical truth,
-Strategy, Mission lifecycle, Candidate A1 state, or public state.  An
-``authorize_exact_delta`` decision only prepares the exact symmetric result
-binding consumed by the separately authorized canonical writer.
+Strategy, Mission lifecycle, or public state.  An ``authorize_exact_delta``
+decision only prepares the exact symmetric result binding consumed by the
+separately authorized canonical writer.  A ``reject`` decision carries the
+concrete material objections that defeat its exact frozen claim and resolves
+only that Candidate A1 as independently invalidated; it does not rewrite the
+Candidate or its immutable triage history.
 """
 
 from __future__ import annotations
@@ -42,11 +45,18 @@ ADMISSION_DECISION_DISPOSITIONS = frozenset(
 )
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
-_NON_INFERENCES = (
+_BASE_NON_INFERENCES = (
     "does not change canonical RH truth",
-    "does not change Candidate A1 state",
     "does not change Mission or Strategy state",
     "does not authorize public disclosure",
+)
+_CASE_REVIEW_NON_INFERENCES = (
+    *_BASE_NON_INFERENCES,
+    "does not change Candidate A1 state",
+)
+_DECISION_NON_INFERENCES = (
+    *_BASE_NON_INFERENCES,
+    "does not rewrite immutable Candidate A1 triage history",
 )
 _SECURITY = "workspace_internal"
 _RETENTION = "mission_complete_claim_admission"
@@ -416,7 +426,7 @@ class AdmissionCaseRecord:
         closure = _normalized_owner_refs(self.source_closure)
         limitations = _texts(self.limitations, "limitations")
         non_inferences = _texts(self.non_inferences, "non_inferences")
-        if any(item not in non_inferences for item in _NON_INFERENCES):
+        if any(item not in non_inferences for item in _CASE_REVIEW_NON_INFERENCES):
             raise ValueError("Admission Case must preserve all non-inferences")
         object.__setattr__(self, "source_closure", closure)
         object.__setattr__(self, "limitations", limitations)
@@ -472,7 +482,14 @@ def prepare_admission_case(
 ) -> AdmissionCaseRecord:
     closure = _normalized_owner_refs(source_closure)
     limits = _texts(limitations, "limitations")
-    non = tuple(sorted({*_texts(non_inferences, "non_inferences"), *_NON_INFERENCES}))
+    non = tuple(
+        sorted(
+            {
+                *_texts(non_inferences, "non_inferences"),
+                *_CASE_REVIEW_NON_INFERENCES,
+            }
+        )
+    )
     subject = {
         "project_id": project_id,
         "mission_id": candidate_ref.mission_id,
@@ -546,7 +563,7 @@ class AdmissionReviewRecord:
         cited = _normalized_owner_refs(self.cited_basis, "cited_basis")
         limits = _texts(self.limitations, "limitations")
         non = _texts(self.non_inferences, "non_inferences")
-        if any(item not in non for item in _NON_INFERENCES):
+        if any(item not in non for item in _CASE_REVIEW_NON_INFERENCES):
             raise ValueError("Admission Review must preserve all non-inferences")
         object.__setattr__(self, "objections", objections)
         object.__setattr__(self, "cited_basis", cited)
@@ -602,7 +619,14 @@ def prepare_admission_review(
     obs = tuple(sorted(objections))
     cited = _normalized_owner_refs(cited_basis, "cited_basis")
     limits = _texts(limitations, "limitations")
-    non = tuple(sorted({*_texts(non_inferences, "non_inferences"), *_NON_INFERENCES}))
+    non = tuple(
+        sorted(
+            {
+                *_texts(non_inferences, "non_inferences"),
+                *_CASE_REVIEW_NON_INFERENCES,
+            }
+        )
+    )
     subject = {
         "mission_id": candidate_ref.mission_id,
         "candidate_ref": candidate_ref.to_payload(),
@@ -653,6 +677,8 @@ class AdmissionDecisionRecord:
     admitter: AdmissionActorProvenance
     disposition: str
     decision_basis: str
+    objections: tuple[AdmissionMaterialObjection, ...]
+    cited_basis: tuple[AdmissionOwnerRevisionRef, ...]
     canonical_result_binding: Mapping[str, Any] | None
     limitations: tuple[str, ...]
     non_inferences: tuple[str, ...]
@@ -664,9 +690,24 @@ class AdmissionDecisionRecord:
         if self.disposition not in ADMISSION_DECISION_DISPOSITIONS:
             raise ValueError("unsupported Admission Decision disposition")
         _text(self.decision_basis, "Admission decision basis")
+        objections = tuple(sorted(self.objections))
+        if any(type(item) is not AdmissionMaterialObjection for item in objections):
+            raise TypeError("Admission Decision objections require exact values")
+        if self.disposition == ADMISSION_DECISION_AUTHORIZE and objections:
+            raise ValueError("authorize_exact_delta cannot carry objections")
+        if self.disposition == ADMISSION_DECISION_REJECT and not objections:
+            raise ValueError(
+                "reject requires a concrete material objection sufficient to "
+                "defeat the exact frozen claim"
+            )
+        cited = _normalized_owner_refs(self.cited_basis, "cited_basis")
+        if self.disposition == ADMISSION_DECISION_AUTHORIZE and cited:
+            raise ValueError("authorize_exact_delta cannot carry cited basis")
+        if self.disposition == ADMISSION_DECISION_REJECT and not cited:
+            raise ValueError("reject requires exact Case-bounded cited basis")
         limits = _texts(self.limitations, "limitations")
         non = _texts(self.non_inferences, "non_inferences")
-        if any(item not in non for item in _NON_INFERENCES):
+        if any(item not in non for item in _DECISION_NON_INFERENCES):
             raise ValueError("Admission Decision must preserve all non-inferences")
         binding = (
             None
@@ -709,6 +750,8 @@ class AdmissionDecisionRecord:
             "canonical_result_binding",
             None if binding is None else deep_thaw(binding),
         )
+        object.__setattr__(self, "objections", objections)
+        object.__setattr__(self, "cited_basis", cited)
         object.__setattr__(self, "limitations", limits)
         object.__setattr__(self, "non_inferences", non)
         _verify_record_evidence(
@@ -732,6 +775,8 @@ class AdmissionDecisionRecord:
             "admitter": self.admitter.to_payload(),
             "disposition": self.disposition,
             "decision_basis": self.decision_basis,
+            "objections": [item.to_payload() for item in self.objections],
+            "cited_basis": [item.to_payload() for item in self.cited_basis],
             "canonical_result_binding": deep_thaw(self.canonical_result_binding),
             "canonical_effect": "none",
             "mathematical_effect": "none",
@@ -756,6 +801,8 @@ def prepare_admission_decision(
     decision_basis: str,
     candidate_disposition: str,
     exact_claim: str,
+    objections: Sequence[AdmissionMaterialObjection] = (),
+    cited_basis: Sequence[AdmissionOwnerRevisionRef] = (),
     limitations: Sequence[str] = (),
     non_inferences: Sequence[str] = (),
 ) -> AdmissionDecisionRecord:
@@ -772,8 +819,17 @@ def prepare_admission_decision(
             "case_ref": case_ref.to_payload(),
             "review_ref": review_ref.to_payload(),
         }
+    obs = tuple(sorted(objections))
+    cited = _normalized_owner_refs(cited_basis, "cited_basis")
     limits = _texts(limitations, "limitations")
-    non = tuple(sorted({*_texts(non_inferences, "non_inferences"), *_NON_INFERENCES}))
+    non = tuple(
+        sorted(
+            {
+                *_texts(non_inferences, "non_inferences"),
+                *_DECISION_NON_INFERENCES,
+            }
+        )
+    )
     subject = {
         "mission_id": candidate_ref.mission_id,
         "candidate_ref": candidate_ref.to_payload(),
@@ -782,6 +838,8 @@ def prepare_admission_decision(
         "admitter": admitter.to_payload(),
         "disposition": disposition,
         "decision_basis": decision_basis,
+        "objections": [item.to_payload() for item in obs],
+        "cited_basis": [item.to_payload() for item in cited],
         "canonical_result_binding": binding,
         "canonical_effect": "none",
         "mathematical_effect": "none",
@@ -806,6 +864,8 @@ def prepare_admission_decision(
         admitter=admitter,
         disposition=disposition,
         decision_basis=decision_basis,
+        objections=obs,
+        cited_basis=cited,
         canonical_result_binding=binding,
         limitations=limits,
         non_inferences=non,
@@ -934,6 +994,8 @@ def admission_decision_from_evidence(
                 "admitter",
                 "disposition",
                 "decision_basis",
+                "objections",
+                "cited_basis",
                 "canonical_result_binding",
                 "canonical_effect",
                 "mathematical_effect",
@@ -952,6 +1014,14 @@ def admission_decision_from_evidence(
         admitter=AdmissionActorProvenance.from_payload(subject["admitter"]),
         disposition=subject["disposition"],
         decision_basis=subject["decision_basis"],
+        objections=tuple(
+            AdmissionMaterialObjection.from_payload(item)
+            for item in subject["objections"]
+        ),
+        cited_basis=tuple(
+            AdmissionOwnerRevisionRef.from_payload(item)
+            for item in subject["cited_basis"]
+        ),
         canonical_result_binding=subject["canonical_result_binding"],
         limitations=evidence.limitations,
         non_inferences=evidence.non_inferences,

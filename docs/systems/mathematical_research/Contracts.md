@@ -394,20 +394,33 @@ readiness obligation.
 
 One exact direct-child independent review preserves reviewer identity and role
 separation, `material_objection` or `no_material_objection`, findings, concrete
-blocking objections, non-inferences, and cited basis. One different direct-
-child Admission Decision binds the exact Case, Candidate, and relied review and
-preserves `reject` or `authorize_exact_delta` plus its basis. Authorization
-requires the relied review to carry no material objection. The admitting role
-is disjoint from Candidate authorship, A1 triage, the root, and the independent
-reviewer for that exact Candidate. No count, quorum, score, confidence
-threshold, or mandatory extra round exists. Persisting a Case, review, or
-Decision has `canonical_effect=none`, `mathematical_effect=none`, no Mission or
-public effect, and cannot by itself resolve Candidate A1. Each submission is
-captured once through the existing Raw Capture/CAS owner before its immutable
-reserved Evidence meaning commits. A formal Session, Attempt, result envelope,
-Context manifest, output Evidence, or output closure is included only when
-independently required by actual formal execution or material custody; none is
-mandatory Admission ancestry.
+blocking objections, non-inferences, and cited basis. `material_objection`
+requires one or more concrete preserved material mathematical objections.
+Generic uncertainty, incomplete review, confidence, operational readiness, or
+a desire for more checking is neither an objection nor a basis for `reject`;
+it leaves the exact A1 live and persists no rejecting Decision.
+
+One different direct-child Admission Decision binds the exact Case, Candidate,
+and relied review and preserves `reject` or `authorize_exact_delta` plus its
+basis. `reject` may follow either Review disposition because the admitter can
+identify a fatal defect the reviewer missed, but it must itself carry one or
+more concrete preserved Decision objections sufficient to defeat the exact
+frozen claim plus exact cited basis bounded by the Case. It atomically resolves
+only that exact A1 as independently invalidated while preserving the earlier
+immutable `admission_ready` triage and all prior Candidate/A1 history.
+Authorization requires the relied review to carry exact
+`no_material_objection` and the Decision to carry no objections. The admitting
+role is disjoint from Candidate authorship, A1
+triage, the root, and the independent reviewer for that exact Candidate. No
+count, quorum, score, confidence threshold, or mandatory extra round exists.
+Case and Review persistence and an authorizing Decision have no A1-resolution
+effect; every Case, Review, or Decision has `canonical_effect=none`, no Strategy,
+Mission, or public effect, and cannot change canonical mathematics. Each
+submission is captured once through the existing Raw Capture/CAS owner before
+its immutable reserved Evidence meaning commits. A formal Session, Attempt,
+result envelope, Context manifest, output Evidence, or output closure is
+included only when independently required by actual formal execution or
+material custody; none is mandatory Admission ancestry.
 
 Current Case/review/Decision writes use reserved immutable Evidence revisions
 and the existing command/journal path. The retained schema-9 `admission_case`, `admission_review`,
@@ -436,6 +449,8 @@ canonical prestate, and schema-valid symmetric `proved` or `disproved` result.
 It may change only project `proof_status`, replace `active_target` with the
 Decision-bound `admitted_result`, and preserve every other canonical byte. It
 does not commit or push Git and cannot decide, widen, or repair the mathematics.
+A rejecting Decision never enters this writer path. Keeping this effect behind
+the inactive operator-mediated controller boundary is intentional.
 
 After that delta is committed into one exact release, the retained Mission may
 be rebound only while fully inactive at its latest durable checkpoint, with no

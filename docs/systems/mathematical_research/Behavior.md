@@ -251,12 +251,19 @@ Admission reviewer, admitter, and root remain role-disjoint where the exact Case
 requires it. Each specialist receives closed `usage`, paged `retrieve`, and one
 captured `submit` capability over the Case; neither receives the nine-operation
 root Mission console. Review records either `material_objection` with concrete
-objections or `no_material_objection`. The admitter records either `reject` or
-`authorize_exact_delta`, and authorization is unavailable unless the relied
-review has no material objection. Case, review, and Decision are immutable
-reserved Evidence meanings in the existing Store/CAS path. They have
-`canonical_effect=none`, do not resolve A1, and create no Strategy, Mission, or
-public effect.
+material mathematical objections, or `no_material_objection`. Generic
+uncertainty, unfinished checking, confidence, or operational readiness leaves
+the A1 live and cannot produce a rejecting Decision. The admitter may record
+`reject` after either Review disposition, including when it independently finds
+a fatal defect the reviewer missed, but the Decision must itself preserve
+concrete objections sufficient to defeat the exact frozen claim and exact
+Case-bounded cited basis. It records `authorize_exact_delta` only from exact
+`no_material_objection` and with no Decision objections.
+Case, review, and Decision are immutable reserved Evidence meanings in the
+existing Store/CAS path. A valid reject atomically resolves only the bound A1 as
+independently invalidated while preserving its immutable `admission_ready`
+triage; every Admission record has `canonical_effect=none` and creates no
+Strategy, Mission, or public effect.
 
 The canonical transition is a later external effect. In one clean repository
 worktree, `rh_admission.py write-canonical-result` consumes one exact ignored
@@ -265,7 +272,9 @@ Case, Review, Decision, triage, frozen Candidate, Mission, selected source
 commit, and exact canonical prestate. It then atomically replaces only the RH project's
 `incomplete`/`active_target` pair with a symmetric `proved` or `disproved`
 `admitted_result` bound to that Candidate and Decision. The controller commits
-and pushes that single canonical delta through ordinary Git ownership.
+and pushes that single canonical delta through ordinary Git ownership. A
+rejecting Decision never enters that writer path; the inactive operator-
+mediated boundary remains the intentional exclusive canonical effect boundary.
 
 Once the exact resulting release is installed and the retained Mission is
 fully inactive at its latest durable checkpoint, the Workstation controller's

@@ -206,12 +206,28 @@ function admissionProjection(): Record<string, unknown> {
         closedSchema(
           {
             mode: { const: 'submit' },
-            disposition: { type: 'string', enum: ['authorize_exact_delta', 'reject'] },
+            disposition: { const: 'authorize_exact_delta' },
             decision_basis: text,
             limitations: textArray,
             non_inferences: textArray,
           },
           ['mode', 'disposition', 'decision_basis'],
+        ),
+        closedSchema(
+          {
+            mode: { const: 'submit' },
+            disposition: { const: 'reject' },
+            decision_basis: text,
+            objections: ownerArraySchema(closedSchema({
+              exact_objection: text,
+              affected_scope: text,
+              materiality_basis: text,
+            }), 1),
+            cited_basis: ownerArraySchema(ownerRef, 1),
+            limitations: textArray,
+            non_inferences: textArray,
+          },
+          ['mode', 'disposition', 'decision_basis', 'objections', 'cited_basis'],
         ),
       ],
     },
@@ -426,7 +442,16 @@ test('config owns only fixed transport identity and model launch facts', () => {
       (branch) =>
         ((branch.properties as Record<string, Record<string, unknown>>).mode).const,
     )),
-    ['usage', 'retrieve', 'submit', 'submit'],
+    ['usage', 'retrieve', 'submit', 'submit', 'submit'],
+  )
+  const admissionBranches = config.admissionRequestSchema.oneOf as Array<Record<string, unknown>>
+  assert.equal(
+    ((admissionBranches[3].properties as Record<string, Record<string, unknown>>).disposition).const,
+    'authorize_exact_delta',
+  )
+  assert.equal(
+    ((admissionBranches[4].properties as Record<string, Record<string, unknown>>).disposition).const,
+    'reject',
   )
   assert.deepEqual(config.trustedMcpServerIds, [])
   assert.deepEqual(config.trustedAppIds, [])
@@ -682,11 +707,25 @@ test('config rejects closeout or Admission projection drift', () => {
   const decision = (requestSchema.oneOf as Array<Record<string, unknown>>)[3]!
   const properties = decision.properties as Record<string, unknown>
   const disposition = properties.disposition as Record<string, unknown>
-  disposition.enum = ['authorize_exact_delta']
+  disposition.const = 'reject'
   fs.writeFileSync(requestFixture.projectionPath, JSON.stringify(requestProjection))
   assert.throws(
     () => readMissionHostConfig('mission.rh', requestFixture.overrides),
-    /Decision disposition schema differs from the pinned owner contract/,
+    /authorize submit request differs from the pinned owner contract/,
+  )
+
+  const rejectFixture = fixture()
+  const rejectProjection = modelProjection()
+  const rejectTool = rejectProjection.admission_tool as Record<string, unknown>
+  const rejectSchema = rejectTool.request_schema as Record<string, unknown>
+  const rejectDecision = (rejectSchema.oneOf as Array<Record<string, unknown>>)[4]!
+  const rejectProperties = rejectDecision.properties as Record<string, unknown>
+  const objections = rejectProperties.objections as Record<string, unknown>
+  objections.minItems = 0
+  fs.writeFileSync(rejectFixture.projectionPath, JSON.stringify(rejectProjection))
+  assert.throws(
+    () => readMissionHostConfig('mission.rh', rejectFixture.overrides),
+    /reject objections schema/,
   )
 })
 

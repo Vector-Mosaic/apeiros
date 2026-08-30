@@ -36,6 +36,7 @@ from .complete_claim_admission import (
     ADMISSION_CASE_EVIDENCE_SUBTYPE,
     ADMISSION_DECISION_AUTHORIZE,
     ADMISSION_DECISION_EVIDENCE_SUBTYPE,
+    ADMISSION_DECISION_REJECT,
     ADMISSION_RESERVED_PREFIXES,
     ADMISSION_RESERVED_SUBTYPES,
     ADMISSION_REVIEW_EVIDENCE_SUBTYPE,
@@ -45,8 +46,11 @@ from .complete_claim_admission import (
     AdmissionEvidenceRef,
     AdmissionOwnerRevisionRef,
     AdmissionReviewRecord,
+    admission_case_evidence_id,
     admission_case_from_evidence,
+    admission_decision_evidence_id,
     admission_decision_from_evidence,
+    admission_review_evidence_id,
     admission_review_from_evidence,
 )
 from .evidence_store import (
@@ -1450,6 +1454,7 @@ class CandidateA1StoreBinding:
     admission_decision_id: str | None
     admission_decision_digest: str | None
     admitted_result: Mapping[str, Any] | None
+    admission_rejection: Mapping[str, Any] | None
     admission_project_commit: int | None
     admission_transition_digest: str | None
     resolution_id: str | None
@@ -1490,6 +1495,12 @@ class CandidateA1StoreBinding:
                 "admitted_result",
                 deep_freeze(self.admitted_result),
             )
+        if self.admission_rejection is not None:
+            object.__setattr__(
+                self,
+                "admission_rejection",
+                deep_freeze(self.admission_rejection),
+            )
         for label, value in (
             ("root digest", self.root_digest),
             ("canonical authority", self.canonical_authority_digest),
@@ -1511,16 +1522,32 @@ class CandidateA1StoreBinding:
         if self.hold_lifecycle not in {"open", "resolved"}:
             raise ValueError("Candidate A1 lifecycle must be open or resolved")
         has_resolution = self.resolution_id is not None
-        admission_values = (
+        admission_decision_values = (
             self.admission_decision_id,
             self.admission_decision_digest,
+        )
+        admitted_result_values = (
             self.admitted_result,
             self.admission_project_commit,
             self.admission_transition_digest,
         )
         has_admission = self.admission_decision_id is not None
-        if any((value is None) != (not has_admission) for value in admission_values):
-            raise ValueError("Candidate A1 Admission terminal fields are not exact")
+        has_admitted_result = self.admitted_result is not None
+        has_admission_rejection = self.admission_rejection is not None
+        if any(
+            (value is None) != (not has_admission)
+            for value in admission_decision_values
+        ):
+            raise ValueError("Candidate A1 Admission Decision fields are not exact")
+        if any(
+            (value is None) != (not has_admitted_result)
+            for value in admitted_result_values
+        ):
+            raise ValueError("Candidate A1 admitted-result fields are not exact")
+        if has_admission != (has_admitted_result or has_admission_rejection) or (
+            has_admitted_result and has_admission_rejection
+        ):
+            raise ValueError("Candidate A1 Admission terminal kind is not exact")
         triage_values = (
             self.triage_disposition,
             self.triage_evidence_id,
@@ -1594,7 +1621,7 @@ class CandidateA1StoreBinding:
                 or triage.payload_digest != self.triage_evidence_payload_digest
             ):
                 raise ValueError("Candidate A1 triage readback is stale")
-        if has_admission:
+        if has_admitted_result:
             admitted = self.admitted_result
             assert admitted is not None
             decision_ref = admitted.get("admission_decision_ref")
@@ -1645,6 +1672,75 @@ class CandidateA1StoreBinding:
                 is None
             ):
                 raise ValueError("Candidate A1 Admission terminal binding is stale")
+        if has_admission_rejection:
+            rejection = self.admission_rejection
+            assert rejection is not None
+            candidate_ref = rejection.get("candidate_ref")
+            decision_ref = rejection.get("admission_decision_ref")
+            objections = rejection.get("objections")
+            cited_basis = rejection.get("cited_basis")
+            try:
+                normalized_cited_basis = tuple(
+                    AdmissionOwnerRevisionRef.from_payload(item)
+                    for item in cited_basis
+                )
+            except (TypeError, ValueError):
+                normalized_cited_basis = ()
+            if (
+                self.triage_disposition != CANDIDATE_A1_TRIAGE_ADMISSION_READY
+                or set(rejection)
+                != {
+                    "disposition",
+                    "candidate_ref",
+                    "admission_decision_ref",
+                    "objections",
+                    "cited_basis",
+                }
+                or rejection.get("disposition") != "independently_invalidated"
+                or not isinstance(candidate_ref, Mapping)
+                or set(candidate_ref)
+                != {
+                    "mission_id",
+                    "candidate_id",
+                    "revision",
+                    "digest_sha256",
+                }
+                or not isinstance(candidate_ref.get("mission_id"), str)
+                or not candidate_ref["mission_id"]
+                or candidate_ref.get("candidate_id") != self.candidate_id
+                or candidate_ref.get("revision") != self.candidate_revision
+                or candidate_ref.get("digest_sha256") != self.candidate_digest
+                or decision_ref
+                != {
+                    "decision_id": self.admission_decision_id,
+                    "digest_sha256": self.admission_decision_digest,
+                }
+                or not isinstance(objections, (list, tuple))
+                or not objections
+                or any(
+                    not isinstance(item, Mapping)
+                    or set(item)
+                    != {"exact_objection", "affected_scope", "materiality_basis"}
+                    or any(
+                        not isinstance(item[key], str) or not item[key].strip()
+                        for key in (
+                            "exact_objection",
+                            "affected_scope",
+                            "materiality_basis",
+                        )
+                    )
+                    for item in objections
+                )
+                or not isinstance(cited_basis, (list, tuple))
+                or not cited_basis
+                or len(normalized_cited_basis) != len(cited_basis)
+                or normalized_cited_basis != tuple(sorted(normalized_cited_basis))
+                or len(normalized_cited_basis) != len(set(normalized_cited_basis))
+                or not isinstance(self.admission_decision_digest, str)
+                or re.fullmatch(r"[0-9a-f]{64}", self.admission_decision_digest)
+                is None
+            ):
+                raise ValueError("Candidate A1 Admission rejection binding is stale")
         if has_resolution:
             if set(self.resolution_authorization or {}) != {
                 "command_request_digest",
@@ -1715,6 +1811,7 @@ class CandidateA1StoreBinding:
             "admission_decision_id": self.admission_decision_id,
             "admission_decision_digest": self.admission_decision_digest,
             "admitted_result": deep_thaw(self.admitted_result),
+            "admission_rejection": deep_thaw(self.admission_rejection),
             "admission_project_commit": self.admission_project_commit,
             "admission_transition_digest": self.admission_transition_digest,
             "resolution_id": self.resolution_id,
@@ -5665,6 +5762,138 @@ def _admission_review_from_connection(
     return record
 
 
+def _admission_lineage_authority_violation(
+    *,
+    case: AdmissionCaseRecord,
+    review: AdmissionReviewRecord,
+    decision: AdmissionDecisionRecord,
+    candidate_ref: CandidateA1Ref,
+) -> str | None:
+    """Return the first exact persisted Admission lineage-authority defect."""
+
+    case_ref = AdmissionEvidenceRef(
+        case.evidence.evidence_id,
+        case.evidence.revision,
+        case.payload_digest,
+    )
+    review_ref = AdmissionEvidenceRef(
+        review.evidence.evidence_id,
+        review.evidence.revision,
+        review.payload_digest,
+    )
+    authorized_basis = {
+        *case.source_closure,
+        AdmissionOwnerRevisionRef(
+            kind="candidate",
+            identity=candidate_ref.candidate_id,
+            revision=candidate_ref.revision,
+            payload_sha256=candidate_ref.digest_sha256,
+        ),
+    }
+    if case.candidate_ref != candidate_ref:
+        return "Case Candidate differs"
+    if review.candidate_ref != candidate_ref or review.case_ref != case_ref:
+        return "Review lineage differs"
+    if (
+        decision.candidate_ref != candidate_ref
+        or decision.case_ref != case_ref
+        or decision.review_ref != review_ref
+    ):
+        return "Decision lineage differs"
+    if any(item not in authorized_basis for item in review.cited_basis):
+        return "Review cited basis leaves the exact Case"
+    if any(item not in authorized_basis for item in decision.cited_basis):
+        return "Decision cited basis leaves the exact Case"
+    root_thread_id = case.candidate_author_thread_id
+    if (
+        case.triage_reviewer_thread_id == root_thread_id
+        or review.reviewer.root_thread_id != root_thread_id
+        or decision.admitter.root_thread_id != root_thread_id
+        or review.reviewer.thread_id
+        in {root_thread_id, case.triage_reviewer_thread_id}
+        or decision.admitter.thread_id
+        in {
+            root_thread_id,
+            case.triage_reviewer_thread_id,
+            review.reviewer.thread_id,
+        }
+    ):
+        return "Admission roles are not thread-disjoint from the exact Candidate lineage"
+    return None
+
+
+def _candidate_a1_admission_rejection_from_connection(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    candidate_ref: CandidateA1Ref,
+) -> Mapping[str, Any] | None:
+    """Derive one exact A1 rejection solely from its persisted Decision Evidence."""
+
+    case_evidence = _admission_evidence_from_connection(
+        connection,
+        evidence_id=admission_case_evidence_id(project_id, candidate_ref),
+        subtype=ADMISSION_CASE_EVIDENCE_SUBTYPE,
+    )
+    if case_evidence is None:
+        return None
+    case = admission_case_from_evidence(case_evidence)
+    if case.project_id != project_id or case.candidate_ref != candidate_ref:
+        raise WorkspaceIntegrityError("Admission Case differs from its exact Candidate A1")
+    case_ref = AdmissionEvidenceRef(
+        case.evidence.evidence_id,
+        case.evidence.revision,
+        case.payload_digest,
+    )
+    review_evidence = _admission_evidence_from_connection(
+        connection,
+        evidence_id=admission_review_evidence_id(case_ref),
+        subtype=ADMISSION_REVIEW_EVIDENCE_SUBTYPE,
+    )
+    if review_evidence is None:
+        return None
+    review = admission_review_from_evidence(review_evidence)
+    if review.case_ref != case_ref or review.candidate_ref != candidate_ref:
+        raise WorkspaceIntegrityError(
+            "Admission Review differs from its exact Candidate A1 Case"
+        )
+    review_ref = AdmissionEvidenceRef(
+        review.evidence.evidence_id,
+        review.evidence.revision,
+        review.payload_digest,
+    )
+    decision_evidence = _admission_evidence_from_connection(
+        connection,
+        evidence_id=admission_decision_evidence_id(case_ref, review_ref),
+        subtype=ADMISSION_DECISION_EVIDENCE_SUBTYPE,
+    )
+    if decision_evidence is None:
+        return None
+    decision = admission_decision_from_evidence(decision_evidence)
+    lineage_violation = _admission_lineage_authority_violation(
+        case=case,
+        review=review,
+        decision=decision,
+        candidate_ref=candidate_ref,
+    )
+    if lineage_violation is not None:
+        raise WorkspaceIntegrityError(
+            f"Admission rejection authority is stale: {lineage_violation}"
+        )
+    if decision.disposition != ADMISSION_DECISION_REJECT:
+        return None
+    return {
+        "disposition": "independently_invalidated",
+        "candidate_ref": candidate_ref.to_payload(),
+        "admission_decision_ref": {
+            "decision_id": decision.evidence.evidence_id,
+            "digest_sha256": decision.payload_digest,
+        },
+        "objections": [item.to_payload() for item in decision.objections],
+        "cited_basis": [item.to_payload() for item in decision.cited_basis],
+    }
+
+
 def _admission_capture_matches_actor(
     connection: sqlite3.Connection,
     *,
@@ -5813,18 +6042,18 @@ def _validate_complete_claim_admission_inputs(
         case.triage_reviewer_thread_id,
         record.reviewer.root_thread_id if isinstance(record, AdmissionReviewRecord) else record.admitter.root_thread_id,
     }
+    authorized_basis = {
+        *case.source_closure,
+        AdmissionOwnerRevisionRef(
+            kind="candidate",
+            identity=case.candidate_ref.candidate_id,
+            revision=case.candidate_ref.revision,
+            payload_sha256=case.candidate_ref.digest_sha256,
+        ),
+    }
     if isinstance(record, AdmissionReviewRecord):
         if record.reviewer.thread_id in forbidden_threads:
             raise StaleCommandError("Admission reviewer has a conflicting prior role")
-        authorized_basis = {
-            *case.source_closure,
-            AdmissionOwnerRevisionRef(
-                kind="candidate",
-                identity=case.candidate_ref.candidate_id,
-                revision=case.candidate_ref.revision,
-                payload_sha256=case.candidate_ref.digest_sha256,
-            ),
-        }
         if any(item not in authorized_basis for item in record.cited_basis):
             raise StaleCommandError("Admission Review cites material outside the exact Case")
         _admission_capture_matches_actor(
@@ -5836,13 +6065,16 @@ def _validate_complete_claim_admission_inputs(
         return
 
     review = _admission_review_from_connection(connection, record.review_ref)
-    if review.case_ref != case_ref or review.candidate_ref != candidate_ref:
-        raise StaleCommandError("Admission Decision review ref is stale")
-    if record.admitter.thread_id in {
-        *forbidden_threads,
-        review.reviewer.thread_id,
-    }:
-        raise StaleCommandError("Admission admitter has a conflicting prior role")
+    lineage_violation = _admission_lineage_authority_violation(
+        case=case,
+        review=review,
+        decision=record,
+        candidate_ref=candidate_ref,
+    )
+    if lineage_violation is not None:
+        raise StaleCommandError(
+            f"Admission Decision authority is stale: {lineage_violation}"
+        )
     if (
         record.disposition == ADMISSION_DECISION_AUTHORIZE
         and review.disposition != ADMISSION_REVIEW_NO_MATERIAL_OBJECTION
@@ -6737,6 +6969,17 @@ def _candidate_a1_material(
     triage_invalidated = (
         triage is not None and triage.disposition == CANDIDATE_A1_TRIAGE_INVALIDATED
     )
+    exact_candidate_ref = CandidateA1Ref(
+        mission_id=candidate_mission_id,
+        candidate_id=str(candidate["candidate_id"]),
+        revision=candidate_revision,
+        digest_sha256=candidate_digest,
+    )
+    candidate_rejection = _candidate_a1_admission_rejection_from_connection(
+        connection,
+        project_id=store.project_id,
+        candidate_ref=exact_candidate_ref,
+    )
     admitted_terminal = _current_admitted_result_from_connection(
         connection,
         project_id=store.project_id,
@@ -6759,7 +7002,17 @@ def _candidate_a1_material(
         raise WorkspaceIntegrityError(
             "canonical admitted result lacks admission_ready triage for its exact A1"
         )
-    if require_open and (resolutions or triage_invalidated or candidate_admission):
+    if candidate_rejection is not None and (
+        triage is None
+        or triage.disposition != CANDIDATE_A1_TRIAGE_ADMISSION_READY
+        or candidate_admission is not None
+    ):
+        raise WorkspaceIntegrityError(
+            "Admission rejection lacks admission_ready triage or conflicts with an admitted result"
+        )
+    if require_open and (
+        resolutions or triage_invalidated or candidate_admission or candidate_rejection
+    ):
         raise StaleCommandError(
             "Candidate registration requires its exact A1 hold to remain open"
         )
@@ -6890,7 +7143,7 @@ def _candidate_a1_material(
         "scope": scope,
         "hold_lifecycle": (
             "resolved"
-            if resolutions or triage_invalidated or candidate_admission
+            if resolutions or triage_invalidated or candidate_admission or candidate_rejection
             else "open"
         ),
         "triage_disposition": (None if triage is None else triage.disposition),
@@ -6907,17 +7160,26 @@ def _candidate_a1_material(
         ),
         "admission_decision_id": (
             None
-            if candidate_admission is None
-            else candidate_admission["admission_decision_ref"]["id"]
+            if candidate_admission is None and candidate_rejection is None
+            else (
+                candidate_admission["admission_decision_ref"]["id"]
+                if candidate_admission is not None
+                else candidate_rejection["admission_decision_ref"]["decision_id"]
+            )
         ),
         "admission_decision_digest": (
             None
-            if candidate_admission is None
-            else candidate_admission["admission_decision_ref"]["digest_sha256"]
+            if candidate_admission is None and candidate_rejection is None
+            else (
+                candidate_admission["admission_decision_ref"]["digest_sha256"]
+                if candidate_admission is not None
+                else candidate_rejection["admission_decision_ref"]["digest_sha256"]
+            )
         ),
         "admitted_result": (
             None if candidate_admission is None else candidate_admission["admitted_result"]
         ),
+        "admission_rejection": candidate_rejection,
         "admission_project_commit": (
             None
             if candidate_admission is None

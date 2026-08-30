@@ -22,6 +22,8 @@ from research_core.complete_claim_admission import (
     ADMISSION_DECISION_REJECT,
     AdmissionActorProvenance,
     AdmissionEvidenceRef,
+    AdmissionMaterialObjection,
+    AdmissionOwnerRevisionRef,
     prepare_admission_decision,
 )
 
@@ -45,6 +47,23 @@ class CanonicalAdmissionTests(unittest.TestCase):
             revision=3,
             digest_sha256="a" * 64,
         )
+        reject_kwargs = {}
+        if disposition == ADMISSION_DECISION_REJECT:
+            reject_kwargs = {
+                "objections": (
+                    AdmissionMaterialObjection(
+                        "The terminal implication omits one required case.",
+                        "the exact frozen final implication",
+                        "Without it the complete claim does not follow.",
+                    ),
+                ),
+                "cited_basis": (
+                    AdmissionOwnerRevisionRef(
+                        "candidate", candidate.candidate_id, candidate.revision,
+                        candidate.digest_sha256,
+                    ),
+                ),
+            }
         return prepare_admission_decision(
             candidate_ref=candidate,
             case_ref=AdmissionEvidenceRef(
@@ -78,6 +97,7 @@ class CanonicalAdmissionTests(unittest.TestCase):
                 if candidate_disposition == "proof"
                 else "A nontrivial zero of the Riemann zeta function has real part other than 1/2."
             ),
+            **reject_kwargs,
         )
 
     def test_symmetric_authorized_decisions_derive_exact_project_results(self) -> None:

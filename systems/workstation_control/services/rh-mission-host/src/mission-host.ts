@@ -1465,7 +1465,13 @@ function admissionChildRequest(
     : value.mode === 'retrieve'
       ? 1
       : value.mode === 'submit'
-        ? role === ADMISSION_REVIEWER_ROLE ? 2 : 3
+        ? role === ADMISSION_REVIEWER_ROLE
+          ? 2
+          : value.disposition === 'authorize_exact_delta'
+            ? 3
+            : value.disposition === 'reject'
+              ? 4
+              : -1
         : -1
   const branch = branchIndex < 0 ? null : schema.oneOf[branchIndex]
   if (!isRecord(branch) || !isRecord(branch.properties)) {
@@ -5215,7 +5221,12 @@ export class MissionHost {
         description: (
           'Role-scoped Complete-Claim Admission alias for one exact direct child. Begin with mode=usage, '
           + 'retrieve only the frozen Case and its authorized basis, and submit only the finding belonging '
-          + 'to the live reviewer or admitter grant. Review and Decision remain noncanonical and nonpublic.'
+          + 'to the live reviewer or admitter grant. An admitter may authorize only after the exact '
+          + 'no_material_objection Review. Reject is mathematical invalidation: it requires the admitter own '
+          + 'concrete objections sufficient to defeat the exact frozen claim, cited only to the Case basis, '
+          + 'even when the reviewer missed that defect. Generic caution, confidence, theorem significance, '
+          + 'desire for more review, missing confirmation, or operational readiness is not reject; submit no '
+          + 'Decision and leave the A1 live. Review and Decision remain noncanonical and nonpublic.'
         ),
         inputSchema: this.config.admissionRequestSchema,
       },
@@ -5442,7 +5453,7 @@ export class MissionHost {
         'A fresh-context advisory reach review is available only when material uncertainty remains about whether a result reaches the complete target, or when a consequential negative disposition could discard supported reach. The executive may assign that review through ordinary native delegation; it is purpose-coupled and optional, never a mandatory gate before every Candidate, Strategy, negative result, checkpoint, or closeout, and the Host never dispatches it automatically.',
         'If you or any descendant produces a purported complete proof or disproof of RH, including a mathematically equivalent claim whose proof or disproof would settle RH, preserve the exact claim immediately with record_candidate as an unverified, proof-neutral Candidate. Populate the structured complete_target_claim exactly for target riemann_hypothesis and disposition proof or disproof. Include already-available exact proof-material owner references in supporting_refs, but do not delay Candidate A1 triage to assemble, recover, or link proof material; missing proof-readiness material is a post-triage defect. Prose, model confidence, or Host inference is not a substitute for the structured claim. Pivot broad exploration into focused independent reconstruction and adversarial falsification, make that exact Candidate a causal input to a Strategy continue decision, checkpoint, and surface it for owner attention; neither model confidence nor this escalation establishes RH, and the Mission process keeps running.',
         'For one OPEN Candidate A1, create an independent direct-child reviewer and issue rh_mission_a1_review_grant with that exact Candidate revision and one review Context. The reviewer sees only the frozen Candidate and the transitive exact owner mathematics authored into its basis; related Workspace material cannot enlarge the case. Author withdrawal, downgrade, uncertainty, missing confidence, theorem significance, desire for more review, or absence of independent confirmation never resolves A1. The reviewer may submit invalidated only when it preserves one concrete mathematical defect and supporting Evidence sufficient to defeat that exact complete-target claim, or admission_ready only when no material objection remains. No disposition means the exact A1 remains live. A triage result has no canonical or public effect; admission_ready stays A1-protected for the later separate Admission authority.',
-        'For one exact admission_ready Candidate A1, call rh_mission_admission_open to freeze its authored mathematical basis, then grant that Case first to one independent direct-child reviewer and only after its persisted review to a different direct-child admitter. Each child uses rh_mission_admission and rh_mission_admission_page only under its exact live role grant. Reviewer and admitter findings remain noncanonical and nonpublic; even authorize_exact_delta has zero canonical or public effect until the separate exact external canonical writer acts.',
+        'For one exact admission_ready Candidate A1, call rh_mission_admission_open to freeze its authored mathematical basis, then grant that Case first to one independent direct-child reviewer and only after its persisted review to a different direct-child admitter. Each child uses rh_mission_admission and rh_mission_admission_page only under its exact live role grant. authorize_exact_delta requires the exact no_material_objection Review and has zero canonical or public effect until the separate exact external canonical writer acts. reject is available only when the admitter preserves its own concrete material objection or objections sufficient to defeat the exact frozen claim and cites only the Candidate or Case source closure; the admitter may discover such a defect even after a no_material_objection Review. Generic caution, confidence, theorem significance, desire for more review, missing independent confirmation, or an operational or readiness blocker is not reject: submit no Decision and leave the exact A1 live. A persisted reject resolves only that exact A1 as independently invalidated, preserves the earlier admission_ready triage unchanged, and has zero canonical or public effect.',
         'When Context, Evidence, or another owner actually changes Strategy, cite its exact reference in causal_inputs, context_treatment, and owner_refs as applicable. Do not populate references merely for completeness.',
         'For synthesize, inspect both records and indexed rejections. Accepted records are already committed and survive a rejected sibling; never repeat the whole call. Submit only a corrected rejected consequence when its revised mathematical judgment remains warranted.',
         'Use rh_mission as the only Mission semantic console. Its usage command is the zero-effect discovery route; every other operation executes immediately. Use targeted usage rather than guessing an operation input. Call orient or retrieve only when you intend that read, and retrieve only the exact backing material needed for the next decision; do not fetch both a projection and a claim when one already contains the other.',
