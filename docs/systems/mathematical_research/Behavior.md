@@ -237,20 +237,21 @@ owner revisions the Candidate actually relies on. Current heads, related
 Evidence, unresolved captures, formal artifacts, and other Workspace material
 do not join the Case unless the Candidate's exact relied basis names them.
 
-The root uses `rh_mission_admission_open` to freeze that Case and
-`rh_mission_admission_grant` to bind one exact already-created direct child in
-role `reviewer` or `admitter`. The granted child receives only
+The active root uses `rh_mission_admission_open` to freeze that Case and
+`rh_mission_admission_grant` to bind one of its exact already-created direct
+children in role `reviewer` or `admitter`. The granted child receives only
 `rh_mission_admission` with modes `usage`, `retrieve`, and `submit`, plus
 caller-bound `rh_mission_admission_page` continuation for a large result.
 These aliases are separate Host tools; ordinary `rh_mission` remains exactly
 nine semantic operations.
 
-The root assigns two different registered direct children: one independent
-Admission reviewer and one admitter. The Candidate author, A1 triage reviewer,
-Admission reviewer, admitter, and root remain role-disjoint where the exact Case
-requires it. Each specialist receives closed `usage`, paged `retrieve`, and one
-captured `submit` capability over the Case; neither receives the nine-operation
-root Mission console. Review records either `material_objection` with concrete
+The reviewer and admitter may be assigned in different Executive Epochs using
+fresh grants from their own active roots. Their actual thread identities retain
+the author, triage, and reviewer separation in [Contracts](Contracts.md), and
+each specialist differs from its own root. Each receives closed `usage`, paged
+`retrieve`, and one captured `submit` capability over the Case; neither receives
+the nine-operation root Mission console. Review records either
+`material_objection` with concrete
 material mathematical objections, or `no_material_objection`. Generic
 uncertainty, unfinished checking, confidence, or operational readiness leaves
 the A1 live and cannot produce a rejecting Decision. The admitter may record

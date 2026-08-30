@@ -143,12 +143,14 @@ mathematical result.
 The separate Admission plane may freeze only one exact OPEN
 `admission_ready` A1. Its Case contains the exact Candidate revision and only
 the transitive mathematical owner revisions that Candidate actually relies on.
-The root freezes it with `rh_mission_admission_open`, binds one existing direct
-child and role through `rh_mission_admission_grant`, and gives that child only
-`rh_mission_admission` (`usage`, `retrieve`, `submit`) plus caller-bound
-`rh_mission_admission_page` continuation.
+The active root freezes it with `rh_mission_admission_open`, binds one of its
+existing direct children and role through `rh_mission_admission_grant`, and
+gives that child only `rh_mission_admission` (`usage`, `retrieve`, `submit`)
+plus caller-bound `rh_mission_admission_page` continuation.
 One author- and triage-disjoint direct child independently reviews the frozen
-Case; a different direct child makes the Admission Decision. Closed
+Case; a different direct child makes the Admission Decision. Each role is
+authenticated under its own active root, including fresh grants over retained
+role-appropriate Admission Evidence after an Executive-Epoch transition. Closed
 role-scoped retrieval and one captured submission per role persist immutable
 reserved Evidence using the existing Store/CAS path. The Review is
 `material_objection` or `no_material_objection`; the Decision is `reject` or

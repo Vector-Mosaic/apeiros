@@ -392,6 +392,17 @@ snapshot, a semantic-closure dossier, or a coverage/completeness assertion.
 Additional related Workspace material does not enlarge the Case or create a
 readiness obligation.
 
+Case, Review, and Decision are durable across Executive Epochs. The reviewer
+and admitter may act in different epochs under different roots. Each actor is
+authenticated as a registered direct child of its own active root through its
+current role, Context, assignment, and grant. The actual Candidate-author,
+A1-triage-reviewer, Admission-reviewer, and admitter threads remain distinct.
+Each Admission actor also differs from its own active root. No equality with
+the Candidate-author root or between the two actors' roots is required. An
+Executive-Epoch transition revokes predecessor grants and pages, not immutable
+Admission Evidence. A successor obtains a fresh
+grant over the retained exact Case and, for the admitter, its exact Review.
+
 One exact direct-child independent review preserves reviewer identity and role
 separation, `material_objection` or `no_material_objection`, findings, concrete
 blocking objections, non-inferences, and cited basis. `material_objection`
@@ -411,8 +422,9 @@ immutable `admission_ready` triage and all prior Candidate/A1 history.
 Authorization requires the relied review to carry exact
 `no_material_objection` and the Decision to carry no objections. The admitting
 role is disjoint from Candidate authorship, A1
-triage, the root, and the independent reviewer for that exact Candidate. No
-count, quorum, score, confidence threshold, or mandatory extra round exists.
+triage, its own active root, and the independent reviewer for that exact
+Candidate. No count, quorum, score, confidence threshold, or mandatory extra
+round exists.
 Case and Review persistence and an authorizing Decision have no A1-resolution
 effect; every Case, Review, or Decision has `canonical_effect=none`, no Strategy,
 Mission, or public effect, and cannot change canonical mathematics. Each
@@ -433,9 +445,10 @@ and `research_admission_decision_outcome.v1`—are likewise not current contract
 The exact nine Mission operations remain unchanged; Admission is a separate
 Mathematical-Research-owned plane, not a tenth operation.
 
-The Host names that plane explicitly. Root-only `rh_mission_admission_open`
-freezes the Case, root-only `rh_mission_admission_grant` binds one existing
-direct child and role, the granted child receives only
+The Host names that plane explicitly. Active-root-only
+`rh_mission_admission_open` freezes the Case, and active-root-only
+`rh_mission_admission_grant` binds one of its
+existing direct children and role, the granted child receives only
 `rh_mission_admission` (`usage`, `retrieve`, `submit`), and
 `rh_mission_admission_page` continues only that caller's large result. The
 closeout successor omits all four Admission aliases and receives only the root

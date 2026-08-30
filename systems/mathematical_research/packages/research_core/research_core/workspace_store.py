@@ -5804,16 +5804,14 @@ def _admission_lineage_authority_violation(
         return "Review cited basis leaves the exact Case"
     if any(item not in authorized_basis for item in decision.cited_basis):
         return "Decision cited basis leaves the exact Case"
-    root_thread_id = case.candidate_author_thread_id
+    candidate_author_thread_id = case.candidate_author_thread_id
     if (
-        case.triage_reviewer_thread_id == root_thread_id
-        or review.reviewer.root_thread_id != root_thread_id
-        or decision.admitter.root_thread_id != root_thread_id
+        case.triage_reviewer_thread_id == candidate_author_thread_id
         or review.reviewer.thread_id
-        in {root_thread_id, case.triage_reviewer_thread_id}
+        in {candidate_author_thread_id, case.triage_reviewer_thread_id}
         or decision.admitter.thread_id
         in {
-            root_thread_id,
+            candidate_author_thread_id,
             case.triage_reviewer_thread_id,
             review.reviewer.thread_id,
         }

@@ -1561,6 +1561,319 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             [name for name in removed if hasattr(MissionInterface, name)]
         )
 
+    def test_admission_decisions_survive_successor_epoch_roots(self) -> None:
+        for split_decision_epoch in (False, True):
+            for disposition in ("authorize_exact_delta", "reject"):
+                with self.subTest(
+                    split_decision_epoch=split_decision_epoch,
+                    disposition=disposition,
+                ):
+                    suffix = f"{disposition}-{int(split_decision_epoch)}"
+                    self.interface = MissionInterface.initialize_from_owner(
+                        Path(self.temporary.name) / f"admission-{suffix}",
+                        project_id="project.rh",
+                        mission_id="mission.1",
+                        canonical_snapshot=self.canonical,
+                        genesis_seed=_direct_genesis_fixture(),
+                        owner_command_id=f"admission.{suffix}.bootstrap",
+                    )
+                    self.store = self.interface._store
+                    self.cas = EvidenceCAS(self.store.paths)
+
+                    def bind_epoch(label: str) -> str:
+                        self.goal_thread_id = f"root:{suffix}:{label}"
+                        self.goal_workspace = (
+                            Path(self.temporary.name) / f"goal-{suffix}-{label}"
+                        )
+                        self.goal_workspace.mkdir()
+                        result = self._authorize()
+                        self._bind(result)
+                        return result
+
+                    def child_binding(child: str) -> dict[str, object]:
+                        return {
+                            "project_id": "project.rh",
+                            "mission_id": "mission.1",
+                            "executive_epoch_id": epoch_id,
+                            "root_thread_id": self.goal_thread_id,
+                            "actual_parent_thread_id": self.goal_thread_id,
+                            "actual_child_thread_id": child,
+                            "actual_depth": 1,
+                        }
+
+                    epoch_id = bind_epoch("a")
+                    author_root = self.goal_thread_id
+                    candidate_id = f"candidate.admission-{suffix}"
+                    complete = self._execute(
+                        RECORD_CANDIDATE,
+                        {
+                            "candidate_id": f"candidate:{candidate_id}",
+                            "proposal_kind": "mathematical_statement",
+                            "exact_statement": "The synthetic exact argument proves RH.",
+                            "complete_target_claim": {
+                                "target": "riemann_hypothesis",
+                                "disposition": "proof",
+                            },
+                            "standing": {
+                                "status": "open",
+                                "basis": "Synthetic complete-claim Admission fixture.",
+                            },
+                        },
+                        executive_epoch_id=epoch_id,
+                    )
+                    self.assertEqual(complete["status"], "completed", complete)
+                    candidate_ref = complete["result"]["open_candidate_a1"][
+                        "candidate_ref"
+                    ]
+                    context = self._execute(
+                        RECORD_CONTEXT,
+                        {
+                            "context_id": "context:context.admission-cross-epoch",
+                            "subject": "One frozen complete-target claim",
+                            "question": "Does the exact claim survive independent review?",
+                            "material": [
+                                {
+                                    "id": f"candidate:{candidate_id}",
+                                    "why": "The exact claim is the review subject.",
+                                }
+                            ],
+                        },
+                        executive_epoch_id=epoch_id,
+                    )
+                    self.assertEqual(context["status"], "completed", context)
+                    context_ref = {
+                        "id": "context:context.admission-cross-epoch",
+                        "revision": 1,
+                    }
+                    selector = {
+                        "id": f"candidate:{candidate_id}",
+                        "revision": candidate_ref["revision"],
+                        "payload_sha256": candidate_ref["payload_sha256"],
+                    }
+                    triage_thread = f"child:{suffix}:triage-a"
+                    triage_binding = child_binding(triage_thread)
+                    triage_grant = self.interface.issue_candidate_a1_review_grant(
+                        {
+                            "child_thread_id": triage_thread,
+                            "assignment": "Independently triage the exact claim.",
+                            "context": context_ref,
+                            "candidate_ref": selector,
+                        },
+                        binding=triage_binding,
+                    )
+                    triage = self.interface.execute_candidate_a1_review(
+                        {
+                            "mode": "submit",
+                            "disposition": "admission_ready",
+                            "review_finding": "No material triage objection remains.",
+                            "no_remaining_material_objection": True,
+                        },
+                        grant=triage_grant,
+                        binding=triage_binding,
+                    )
+                    case = self.interface.open_complete_claim_admission_case(
+                        {"candidate_ref": selector},
+                        executive_epoch_id=epoch_id,
+                    )
+                    stale_thread = f"child:{suffix}:review-a"
+                    stale_binding = child_binding(stale_thread)
+                    stale_grant = self.interface.issue_admission_review_grant(
+                        {
+                            "child_thread_id": stale_thread,
+                            "assignment": "This predecessor grant must expire at handoff.",
+                            "context": context_ref,
+                            "case_ref": case["case_ref"],
+                        },
+                        binding=stale_binding,
+                    )
+                    continued = self._execute(
+                        RECORD_STRATEGY,
+                        {
+                            "mission_continuation": "continue",
+                            "integrated_comparison": "Carry the exact A1 into successor review.",
+                            "causal_inputs": [{
+                                "source": {"id": f"candidate:{candidate_id}"},
+                                "decision_consequence": "Preserve focused Admission review.",
+                            }],
+                            "reconsideration_conditions": [{
+                                "condition": "React to the exact Admission outcome.",
+                                "owner_refs": [{"id": f"candidate:{candidate_id}"}],
+                            }],
+                        },
+                        executive_epoch_id=epoch_id,
+                    )
+                    self.assertEqual(continued["status"], "completed", continued)
+                    checkpoint = self._execute(
+                        CHECKPOINT, {}, executive_epoch_id=epoch_id
+                    )
+                    self.assertEqual(checkpoint["status"], "completed", checkpoint)
+                    epoch_id = bind_epoch("b")
+                    reviewer_root = self.goal_thread_id
+                    grant_request = {
+                        "assignment": "Independently review the frozen historical Case.",
+                        "context": context_ref,
+                        "case_ref": case["case_ref"],
+                    }
+                    before_denials = dict(self.store.read_metadata())
+                    with self.assertRaisesRegex(StaleCommandError, "binding differs"):
+                        self.interface.execute_admission_review(
+                            {"mode": "usage"}, grant=stale_grant, binding=stale_binding
+                        )
+                    with self.assertRaises(MissionInterfaceError) as own_root:
+                        self.interface.issue_admission_review_grant(
+                            {**grant_request, "child_thread_id": self.goal_thread_id},
+                            binding=child_binding(self.goal_thread_id),
+                        )
+                    self.assertEqual(
+                        own_root.exception.code, "candidate_a1_review_binding_invalid"
+                    )
+                    for conflicting_thread in (author_root, triage_thread):
+                        with self.assertRaises(MissionInterfaceError) as conflict:
+                            self.interface.issue_admission_review_grant(
+                                {
+                                    **grant_request,
+                                    "child_thread_id": conflicting_thread,
+                                },
+                                binding=child_binding(conflicting_thread),
+                            )
+                        self.assertEqual(
+                            conflict.exception.code, "admission_role_conflict"
+                        )
+                    self.assertEqual(before_denials, dict(self.store.read_metadata()))
+                    reviewer_thread = f"child:{suffix}:review-b"
+                    reviewer_binding = child_binding(reviewer_thread)
+                    review_grant = self.interface.issue_admission_review_grant(
+                        {**grant_request, "child_thread_id": reviewer_thread},
+                        binding=reviewer_binding,
+                    )
+                    cited_basis = [{
+                        "kind": "candidate",
+                        "identity": candidate_id,
+                        "revision": candidate_ref["revision"],
+                        "payload_sha256": candidate_ref["payload_sha256"],
+                    }]
+                    reviewed = self.interface.execute_admission_review(
+                        {
+                            "mode": "submit",
+                            "disposition": "no_material_objection",
+                            "review_finding": "The exact frozen claim survives review.",
+                            "cited_basis": cited_basis,
+                        },
+                        grant=review_grant,
+                        binding=reviewer_binding,
+                    )
+                    if split_decision_epoch:
+                        checkpoint = self._execute(
+                            CHECKPOINT, {}, executive_epoch_id=epoch_id
+                        )
+                        self.assertEqual(checkpoint["status"], "completed", checkpoint)
+                        epoch_id = bind_epoch("c")
+                    before_denials = dict(self.store.read_metadata())
+                    if split_decision_epoch:
+                        with self.assertRaisesRegex(StaleCommandError, "binding differs"):
+                            self.interface.execute_admission_review(
+                                {"mode": "usage"},
+                                grant=review_grant,
+                                binding=reviewer_binding,
+                            )
+                    for conflicting_thread in (
+                        author_root, triage_thread, reviewer_thread
+                    ):
+                        with self.assertRaises(MissionInterfaceError) as conflict:
+                            self.interface.issue_admission_decision_grant(
+                                {
+                                    **grant_request,
+                                    "child_thread_id": conflicting_thread,
+                                },
+                                binding=child_binding(conflicting_thread),
+                            )
+                        self.assertEqual(
+                            conflict.exception.code, "admission_role_conflict"
+                        )
+                    self.assertEqual(before_denials, dict(self.store.read_metadata()))
+                    admitter_thread = f"child:{suffix}:admitter"
+                    admitter_binding = child_binding(admitter_thread)
+                    decision_grant = self.interface.issue_admission_decision_grant(
+                        {**grant_request, "child_thread_id": admitter_thread},
+                        binding=admitter_binding,
+                    )
+                    request = {
+                        "mode": "submit",
+                        "disposition": disposition,
+                        "decision_basis": "The exact Case and Review ground this decision.",
+                    }
+                    if disposition == "reject":
+                        request.update({
+                            "objections": [{
+                                "exact_objection": "The terminal implication omits one case.",
+                                "affected_scope": "The frozen complete-target implication.",
+                                "materiality_basis": "The omission defeats the complete claim.",
+                            }],
+                            "cited_basis": cited_basis,
+                        })
+                    canonical_before = self.store.read_metadata()[
+                        "canonical_authority_digest"
+                    ]
+                    decided = self.interface.execute_admission_decision(
+                        request, grant=decision_grant, binding=admitter_binding
+                    )
+                    self.assertEqual(decided["disposition"], disposition)
+                    self.assertEqual(decided["canonical_effect"], "none")
+                    self.assertEqual(decided["strategy_effect"], "none")
+                    self.assertEqual(decided["public_effect"], "none")
+                    reopened = MissionInterface.open(
+                        self.interface.workspace_root,
+                        expected_project_id="project.rh",
+                        expected_mission_id="mission.1",
+                    )
+                    retained = next(
+                        item for item in reopened._store.list_mission_candidate_a1_bindings(
+                            "mission.1"
+                        ) if item.candidate_id == candidate_id
+                    )
+                    self.assertEqual(retained.candidate_digest, selector["payload_sha256"])
+                    self.assertEqual(retained.triage_disposition, "admission_ready")
+                    self.assertEqual(
+                        retained.triage_evidence_id,
+                        triage["triage_evidence_ref"]["evidence_id"],
+                    )
+                    self.assertEqual(
+                        retained.hold_lifecycle,
+                        "resolved" if disposition == "reject" else "open",
+                    )
+                    self.assertIsNone(retained.admitted_result)
+                    stored_review = reopened._store.read_complete_claim_admission_review(
+                        AdmissionEvidenceRef(
+                            reviewed["record_ref"]["id"].removeprefix("evidence:"),
+                            1, reviewed["record_ref"]["payload_sha256"],
+                        )
+                    )
+                    stored_decision = reopened._store.read_complete_claim_admission_decision(
+                        AdmissionEvidenceRef(
+                            decided["record_ref"]["id"].removeprefix("evidence:"),
+                            1, decided["record_ref"]["payload_sha256"],
+                        )
+                    )
+                    self.assertEqual(stored_review.reviewer.root_thread_id, reviewer_root)
+                    self.assertEqual(
+                        stored_decision.admitter.root_thread_id, self.goal_thread_id
+                    )
+                    self.assertNotEqual(reviewer_root, author_root)
+                    if split_decision_epoch:
+                        self.assertNotEqual(
+                            stored_decision.admitter.root_thread_id, reviewer_root
+                        )
+                    before_replay = dict(reopened._store.read_metadata())
+                    replayed = reopened.execute_admission_decision(
+                        request, grant=decision_grant, binding=admitter_binding
+                    )
+                    self.assertTrue(replayed["replayed"])
+                    self.assertEqual(before_replay, dict(reopened._store.read_metadata()))
+                    self.assertEqual(
+                        reopened._store.read_metadata()["canonical_authority_digest"],
+                        canonical_before,
+                    )
+
     def test_candidate_a1_review_grant_is_transitive_bounded_and_replayable(
         self,
     ) -> None:

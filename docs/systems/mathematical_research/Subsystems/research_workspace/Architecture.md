@@ -960,14 +960,17 @@ mathematical revisions actually relied upon by that claim. Case preparation
 copies no workspace-wide dossier, creates no semantic-closure manifest, and
 does not expand the basis because other related material exists.
 
-One author- and triage-disjoint direct-child reviewer owns exact findings,
-concrete objections, non-inferences, cited basis, and either
+One author- and triage-disjoint direct-child reviewer, authenticated under its
+own active root, owns exact findings, concrete objections, non-inferences,
+cited basis, and either
 `material_objection` or `no_material_objection`. Deterministic or
 formal checking is conditional: when the mathematics requires it, its exact
 result enters through ordinary custody and Evidence and may be cited; it does
 not define Admission ancestry. A different direct-child Admission role,
-disjoint from the root, Candidate author, A1 triage reviewer, and independent
-reviewer, makes the exact `reject` or `authorize_exact_delta` Decision.
+disjoint from its own active root, Candidate author, A1 triage reviewer, and
+independent reviewer, makes the exact `reject` or `authorize_exact_delta`
+Decision. It may act in a later Executive Epoch using a fresh grant over the
+retained Case and Review, as specified in [Contracts](../../Contracts.md).
 Provider, process, or model diversity may
 strengthen Evidence but does not substitute for role separation or a valid
 proof.
