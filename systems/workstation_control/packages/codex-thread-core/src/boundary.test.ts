@@ -719,6 +719,7 @@ test('goalConfigArgs selects launch preferences and enforces process containment
   const args = goalConfigArgs(GOAL_POLICY, WORKSPACE)
   const joined = args.join('\n')
 
+  assert.deepEqual(args, goalConfigArgs({ ...GOAL_POLICY, networkAccess: true }, WORKSPACE))
   assert.equal(args[0], '--strict-config')
   assert.match(joined, /default_permissions="rh-mission-test"/)
   assert.match(joined, /model="gpt-5\.6-sol"/)
@@ -792,6 +793,124 @@ test('goalConfigArgs selects launch preferences and enforces process containment
   assert.match(joined, /features\.goals=true/)
   assert.doesNotMatch(joined, /windows\.sandbox/)
   assert.doesNotMatch(joined, /attestation|sessionId|nickname/)
+})
+
+test('offline goalConfigArgs disables network and provider-hosted or ambient capabilities', () => {
+  const joined = goalConfigArgs({ ...GOAL_POLICY, networkAccess: false }, WORKSPACE).join('\n')
+  assert.match(joined, /network = \{ enabled = false \}/)
+  assert.doesNotMatch(joined, /domains =|network = \{ enabled = true/)
+  assert.match(joined, /web_search="disabled"/)
+  assert.match(joined, /features\.network_proxy\.enabled=false/)
+  assert.match(joined, /orchestrator\.skills\.enabled=false/)
+  assert.match(joined, /orchestrator\.mcp\.enabled=false/)
+  for (const name of [
+    'apps', 'browser_use', 'browser_use_external', 'computer_use', 'enable_mcp_apps',
+    'hooks', 'image_generation', 'memories', 'multi_agent', 'plugins', 'remote_plugin',
+    'standalone_web_search',
+  ]) {
+    assert.ok(joined.includes('features.' + name + '=false'), name)
+  }
+  assert.match(joined, /features\.goals=true/)
+  assert.match(joined, /features\.shell_tool=true/)
+  assert.ok(joined.includes(JSON.stringify(READ_ROOT.replaceAll('\\', '/')) + ' = "read"'))
+  assert.ok(joined.includes(JSON.stringify(PROTECTED_ROOT.replaceAll('\\', '/')) + ' = "deny"'))
+  assert.match(joined, /":workspace_roots" = \{ "\." = "write" \}/)
+  assert.throws(
+    () => goalConfigArgs({ ...GOAL_POLICY, networkAccess: 'false' as unknown as boolean }, WORKSPACE),
+    /goalPolicy.networkAccess must be a boolean/,
+  )
+})
+
+test('offline Goal start and resume retain local tools and reject network readback drift', async () => {
+  const boundary = new FakeGoalBoundary({ goalPolicy: { ...GOAL_POLICY, networkAccess: false } })
+  boundary.startResultOverrides = { sandbox: { networkAccess: false } }
+  await boundary.startBoundedGoalEpoch(request())
+  const limitedGoal = boundary.setGoalStatus(ROOT_THREAD_ID, 'usageLimited')
+  await boundary.deliver({
+    method: 'thread/goal/updated',
+    params: { threadId: ROOT_THREAD_ID, goal: limitedGoal },
+  })
+  await boundary.suspendBoundedGoalEpoch(ROOT_THREAD_ID)
+  await boundary.resumeBoundedGoalEpoch(ROOT_THREAD_ID, request())
+
+  for (const method of ['thread/start', 'thread/resume']) {
+    const call = boundary.requests.find((entry) => entry.method === method)!
+    const config = call.params.config as Record<string, unknown>
+    assert.equal(config.web_search, 'disabled')
+    assert.equal(config['features.shell_tool'], true)
+    assert.equal(config['features.goals'], true)
+    for (const name of [
+      'apps', 'browser_use', 'browser_use_external', 'computer_use', 'enable_mcp_apps',
+      'hooks', 'image_generation', 'memories', 'multi_agent', 'plugins', 'remote_plugin',
+      'standalone_web_search',
+    ]) {
+      assert.equal(config['features.' + name], false, method + ': ' + name)
+    }
+    assert.equal(config['orchestrator.skills.enabled'], false)
+    assert.equal(config['orchestrator.mcp.enabled'], false)
+    assert.deepEqual(call.params.runtimeWorkspaceRoots, [WORKSPACE])
+    assert.equal(call.params.permissions, GOAL_POLICY.permissionProfileId)
+  }
+  assert.deepEqual(boundary.requests.find(({ method }) => method === 'thread/start')!.params.dynamicTools, [])
+  assert.equal((await boundary.readGoalEpochState(ROOT_THREAD_ID)).goal?.status, 'active')
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('Goal start requires exact requested network access before creating its Goal', async () => {
+  for (const networkAccess of [true, false]) {
+    for (const reported of [!networkAccess, undefined, String(networkAccess)]) {
+      const boundary = new FakeGoalBoundary({ goalPolicy: { ...GOAL_POLICY, networkAccess } })
+      boundary.startResultOverrides = { sandbox: { networkAccess: reported } }
+      await assert.rejects(boundary.startBoundedGoalEpoch(request()), /thread\/start did not preserve root Goal containment/)
+      assert.equal(boundary.requests.some(({ method }) => method === 'thread/goal/set'), false)
+      assert.equal(boundary.requests.some(({ method }) => method === 'thread/archive'), true)
+    }
+  }
+})
+
+test('Goal resume requires exact requested network access before reactivating its Goal', async () => {
+  for (const networkAccess of [true, false]) {
+    const boundary = new FakeGoalBoundary({ goalPolicy: { ...GOAL_POLICY, networkAccess } })
+    boundary.startResultOverrides = { sandbox: { networkAccess } }
+    await boundary.startBoundedGoalEpoch(request())
+    const limitedGoal = boundary.setGoalStatus(ROOT_THREAD_ID, 'usageLimited')
+    await boundary.deliver({
+      method: 'thread/goal/updated',
+      params: { threadId: ROOT_THREAD_ID, goal: limitedGoal },
+    })
+    await boundary.suspendBoundedGoalEpoch(ROOT_THREAD_ID)
+    const setsBeforeResume = boundary.requests.filter(({ method }) => method === 'thread/goal/set').length
+    boundary.startResultOverrides = { sandbox: { networkAccess: !networkAccess } }
+    await assert.rejects(boundary.resumeBoundedGoalEpoch(ROOT_THREAD_ID, request()), /thread\/resume did not preserve root Goal containment/)
+    assert.equal(boundary.requests.filter(({ method }) => method === 'thread/goal/set').length, setsBeforeResume)
+    assert.equal((await boundary.readGoalEpochState(ROOT_THREAD_ID)).goal?.status, 'usageLimited')
+    await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+  }
+})
+
+test('offline Goal rejects every selected capability family before model work', async () => {
+  const selections = [
+    ...(['skill', 'plugin'] as const).map((kind) => selectedCapabilities({
+      localRoots: [{
+        kind,
+        id: 'selected-local-root',
+        location: { type: 'environment', environmentId: 'local', path: SELECTED_CAPABILITY_ROOT },
+      }],
+    })),
+    selectedCapabilities({ mcpServers: [{ id: 'trusted-mcp', enabledTools: ['read'] }] }),
+    selectedCapabilities({ apps: [{ id: 'trusted-app', enabledTools: ['read'] }] }),
+    selectedCapabilities({ browser: { mode: 'isolated_ephemeral_unauthenticated' } }),
+  ]
+  for (const selection of selections) {
+    const boundary = new FakeGoalBoundary({
+      goalPolicy: { ...GOAL_POLICY, networkAccess: false },
+      trustedMcpServerIds: ['trusted-mcp'],
+      trustedAppIds: ['trusted-app'],
+    })
+    await assert.rejects(boundary.startBoundedGoalEpoch(request({ selectedCapabilities: selection })), /offline bounded Goal requires empty selectedCapabilities/)
+    await assert.rejects(boundary.resumeBoundedGoalEpoch(ROOT_THREAD_ID, request({ selectedCapabilities: selection })), /offline bounded Goal requires empty selectedCapabilities/)
+    assert.equal(boundary.requests.length, 0)
+  }
 })
 
 test('goalConfigArgs rejects a protected root that overlaps any readable or writable root', () => {

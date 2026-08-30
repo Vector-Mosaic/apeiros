@@ -63,6 +63,8 @@ export type GoalProcessConfig = {
   appServerCwd: string
   protectedRoot: string
   readOnlyRoots?: readonly string[]
+  /** Defaults to true. False confines model tools to local material and output. */
+  networkAccess?: boolean
 }
 
 export type GoalEpochInstructionHierarchy = Readonly<{
@@ -419,6 +421,7 @@ type ValidatedBoundedGoalEpochRequest = {
   expectedModelProvider: 'openai'
   expectedModel: string
   reasoningEffort: string
+  networkAccess: boolean
   dynamicTools: readonly DynamicToolSpec[]
   environments: readonly GoalEpochEnvironmentSelection[]
   selectedCapabilities: GoalEpochCapabilitySelections
@@ -1055,12 +1058,12 @@ function normalizeCapabilitySelections(
   }
 }
 
-function goalProcessFeatureConfig(): Record<string, boolean> {
+function goalProcessFeatureConfig(networkAccess = true): Record<string, boolean> {
   return {
     browser_use_full_cdp_access: false,
     goals: true,
     in_app_browser: false,
-    multi_agent: true,
+    multi_agent: networkAccess,
     plugin_sharing: false,
     plugins: false,
     remote_plugin: false,
@@ -1069,17 +1072,30 @@ function goalProcessFeatureConfig(): Record<string, boolean> {
     shell_tool: true,
     skill_mcp_dependency_install: false,
     token_budget: false,
+    // Provider-hosted tools and ambient hooks are not confined by shell network policy.
+    ...(!networkAccess ? {
+      apps: false,
+      browser_use: false,
+      browser_use_external: false,
+      computer_use: false,
+      enable_mcp_apps: false,
+      hooks: false,
+      image_generation: false,
+      memories: false,
+      standalone_web_search: false,
+    } : {}),
   }
 }
 
 function goalThreadFeatureConfig(
   selected: GoalEpochCapabilitySelections,
+  networkAccess: boolean,
 ): Record<string, boolean> {
   const hasApps = selected.apps.length > 0
   const hasBrowser = selected.browser !== null
   const hasPlugins = selected.localRoots.some((root) => root.kind === 'plugin')
   return {
-    ...goalProcessFeatureConfig(),
+    ...goalProcessFeatureConfig(networkAccess),
     apps: hasApps,
     browser_use: hasBrowser,
     browser_use_external: hasBrowser,
@@ -1151,7 +1167,12 @@ function normalizeGoalProcessConfig(config: GoalProcessConfig, workspaceRoot: st
   modelCatalogPath: string
   protectedRoot: string
   readOnlyRoots: readonly string[]
+  networkAccess: boolean
 } {
+  if (config.networkAccess !== undefined && typeof config.networkAccess !== 'boolean') {
+    throw new Error('goalPolicy.networkAccess must be a boolean')
+  }
+  const networkAccess = config.networkAccess ?? true
   const permissionProfileId = requireNonEmpty(config.permissionProfileId, 'goalPolicy.permissionProfileId')
   if (!PERMISSION_PROFILE_ID.test(permissionProfileId)) {
     throw new Error('goalPolicy.permissionProfileId is invalid')
@@ -1229,6 +1250,7 @@ function normalizeGoalProcessConfig(config: GoalProcessConfig, workspaceRoot: st
     appServerCwd,
     protectedRoot,
     readOnlyRoots,
+    networkAccess,
   }
 }
 
@@ -1253,7 +1275,9 @@ export function goalConfigArgs(config: GoalProcessConfig | undefined, workspaceR
     'extends = ":workspace"',
     'workspace_roots = { ' + workspaceRoots + ' }',
     'filesystem = { ' + filesystem + ' }',
-    'network = { enabled = true, mode = "limited", allow_local_binding = false, allow_upstream_proxy = false, dangerously_allow_non_loopback_proxy = false, dangerously_allow_all_unix_sockets = false, domains = { "*" = "allow" } } }',
+    policy.networkAccess
+      ? 'network = { enabled = true, mode = "limited", allow_local_binding = false, allow_upstream_proxy = false, dangerously_allow_non_loopback_proxy = false, dangerously_allow_all_unix_sockets = false, domains = { "*" = "allow" } } }'
+      : 'network = { enabled = false } }',
   ].join(', ')
   const overrides = [
     'permissions.' + policy.permissionProfileId + '=' + profile,
@@ -1262,7 +1286,7 @@ export function goalConfigArgs(config: GoalProcessConfig | undefined, workspaceR
     'model_provider="openai"',
     'model_reasoning_effort=' + JSON.stringify(policy.reasoningEffort),
     'model_catalog_json=' + JSON.stringify(policy.modelCatalogPath),
-    'web_search="live"',
+    'web_search=' + JSON.stringify(policy.networkAccess ? 'live' : 'disabled'),
     'apps._default.enabled=false',
     'apps._default.destructive_enabled=false',
     'apps._default.open_world_enabled=false',
@@ -1271,13 +1295,14 @@ export function goalConfigArgs(config: GoalProcessConfig | undefined, workspaceR
     'shell_environment_policy.ignore_default_excludes=false',
     'project_root_markers=[]',
     'skills.bundled.enabled=false',
-    'orchestrator.skills.enabled=true',
+    'orchestrator.skills.enabled=' + policy.networkAccess,
+    ...(!policy.networkAccess ? ['orchestrator.mcp.enabled=false'] : []),
     'tools.experimental_request_user_input.enabled=false',
     'features.multi_agent_v2.enabled=false',
     'agents.max_depth=' + GOAL_DELEGATION_MAX_DEPTH,
     'agents.max_threads=' + CODEX_V1_THREAD_CAPACITY_TOML,
-    'features.network_proxy.enabled=true',
-    ...Object.entries(goalProcessFeatureConfig()).map(([name, enabled]) => 'features.' + name + '=' + enabled),
+    'features.network_proxy.enabled=' + policy.networkAccess,
+    ...Object.entries(goalProcessFeatureConfig(policy.networkAccess)).map(([name, enabled]) => 'features.' + name + '=' + enabled),
   ]
   return ['--strict-config', ...overrides.flatMap((value) => ['-c', value])]
 }
@@ -2920,6 +2945,15 @@ export class CodexAppServerBoundary
       trustedMcpServerIds,
       trustedAppIds,
     )
+    if (
+      !normalizedPolicy.networkAccess &&
+      (selectedCapabilities.localRoots.length > 0 ||
+        selectedCapabilities.mcpServers.length > 0 ||
+        selectedCapabilities.apps.length > 0 ||
+        selectedCapabilities.browser !== null)
+    ) {
+      throw new Error('offline bounded Goal requires empty selectedCapabilities')
+    }
     if (dynamicTools.length > 0 && !this.options.dynamicToolHandler) {
       throw new Error('bounded Goal dynamic tools require one handler')
     }
@@ -2931,6 +2965,7 @@ export class CodexAppServerBoundary
       expectedModelProvider: normalizedPolicy.expectedModelProvider,
       expectedModel: normalizedPolicy.expectedModel,
       reasoningEffort: normalizedPolicy.reasoningEffort,
+      networkAccess: normalizedPolicy.networkAccess,
       dynamicTools,
       environments,
       selectedCapabilities,
@@ -3036,7 +3071,7 @@ export class CodexAppServerBoundary
         allowProviderModelFallback: false,
         config: {
           ...Object.fromEntries(
-            Object.entries(goalThreadFeatureConfig(request.selectedCapabilities)).map(([name, enabled]) => [
+            Object.entries(goalThreadFeatureConfig(request.selectedCapabilities, request.networkAccess)).map(([name, enabled]) => [
               'features.' + name,
               enabled,
             ]),
@@ -3048,7 +3083,7 @@ export class CodexAppServerBoundary
             request.trustedAppIds,
           ),
           'tools.experimental_request_user_input.enabled': false,
-          web_search: 'live',
+          web_search: request.networkAccess ? 'live' : 'disabled',
         },
         dynamicTools: request.dynamicTools,
         environments: request.environments,
@@ -3075,7 +3110,7 @@ export class CodexAppServerBoundary
     if (
       path.resolve(String(result.cwd)) !== request.workspaceRoot ||
       result.activePermissionProfile?.id !== request.permissionProfileId ||
-      result.sandbox?.networkAccess !== true ||
+      result.sandbox?.networkAccess !== request.networkAccess ||
       effectiveModelDrift(
         result,
         request.expectedModelProvider,
@@ -3214,7 +3249,7 @@ export class CodexAppServerBoundary
         permissions: request.permissionProfileId,
         config: {
           ...Object.fromEntries(
-            Object.entries(goalThreadFeatureConfig(request.selectedCapabilities)).map(([name, enabled]) => [
+            Object.entries(goalThreadFeatureConfig(request.selectedCapabilities, request.networkAccess)).map(([name, enabled]) => [
               'features.' + name,
               enabled,
             ]),
@@ -3226,7 +3261,7 @@ export class CodexAppServerBoundary
             request.trustedAppIds,
           ),
           'tools.experimental_request_user_input.enabled': false,
-          web_search: 'live',
+          web_search: request.networkAccess ? 'live' : 'disabled',
         },
         developerInstructions: request.developerInstructions,
         excludeTurns: true,
@@ -3255,7 +3290,7 @@ export class CodexAppServerBoundary
       result.approvalPolicy !== 'never' ||
       result.approvalsReviewer !== 'user' ||
       result.activePermissionProfile?.id !== request.permissionProfileId ||
-      result.sandbox?.networkAccess !== true ||
+      result.sandbox?.networkAccess !== request.networkAccess ||
       result.modelProvider !== request.expectedModelProvider ||
       result.model !== request.expectedModel ||
       result.reasoningEffort !== request.reasoningEffort ||
