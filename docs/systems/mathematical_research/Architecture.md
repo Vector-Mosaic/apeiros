@@ -1484,9 +1484,11 @@ The root model-visible semantic surface is exactly `orient`, `retrieve`,
 `record_branch`, `synthesize`, `record_strategy`, and `checkpoint`.
 Descendants receive no root Mission console. The deployed historical-advisory
 path gives an exact authorized direct child only its caller-bound read
-projection. Current source additionally implements the separate exact-child A1
-triage projection described above; that T029B3 route is not yet deployed and
-does not add a semantic Mission operation.
+projection. Current source and selected/bound release
+`0000000000000000000000000000000000000000` also contain the separate exact-
+child A1 triage projection described above; no inspected evidence establishes
+its actual use or a dedicated live canary there, and it adds no semantic Mission
+operation.
 Formal execution is one separate narrow Host action selected only by current
 Strategy. The formal controller persists the deterministic Session and concrete
 Workstation Attempt before effect, stages exact Context/CAS files, preserves

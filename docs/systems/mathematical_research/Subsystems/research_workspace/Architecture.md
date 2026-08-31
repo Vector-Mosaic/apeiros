@@ -244,8 +244,10 @@ confirmation is insufficient. The exact captured submission is the sole source
 for deterministic reserved triage Evidence, while optional cited Evidence is
 limited to the frozen closure. `admission_ready` keeps A1 OPEN for later
 Admission. Neither disposition affects Strategy, canonical or public state,
-and no second reviewer, quorum, or review round is added. This T029B3 path is
-source-only and is not deployed.
+and no second reviewer, quorum, or review round is added. Current selected/bound
+release `0000000000000000000000000000000000000000` contains this T029B3 path; no
+inspected evidence establishes actual reviewer use or a dedicated live canary
+there.
 
 ### Workstation Control
 
@@ -1242,11 +1244,13 @@ The direct successor's current source route has:
 - Candidate A1 preservation for purported complete RH proof/disproof material;
 - the deployed exact-child Historical Opportunity Scout/Lifecycle Historian
   fixed-cut read path without changing the nine-operation root console;
-- source-only exact-child Candidate A1 triage with `usage`, `retrieve`, and
-  `submit`, not yet deployed;
-- source-only complete-claim Case, role-disjoint Review and Decision,
-  Decision-bound symmetric canonical writer, inactive authority rebind, and
-  canonical-result-driven one-successor closeout route, not yet deployed;
+- exact-child Candidate A1 triage with `usage`, `retrieve`, and `submit`,
+  present in the current selected/bound release but not evidenced as used or
+  live-canaried there;
+- complete-claim Case, role-disjoint Review and Decision, Decision-bound
+  symmetric canonical writer, inactive authority rebind, and canonical-result-
+  driven one-successor closeout route, present in the current selected/bound
+  release but not evidenced as used or live-canaried there;
 - Strategy-selected formal execution through a separate narrow Host action,
   deterministic Session-before-effect, Workstation-owned Attempt custody,
   restart reconciliation without relaunch, and explicit correction basis;
@@ -1269,8 +1273,9 @@ read-only provenance.
 Source integration, exact deployment, live smoke, and long-Mission health are
 separate claims. [Status](../../Status.md) owns exact release and runtime truth.
 Complete-claim Admission and the exclusive inactive canonical-result route are
-implemented only in later source and remain unavailable on the deployed Host;
-public disclosure remains unavailable to the Mission. The historical-read
-projection described above is deployed in release
-`0000000000000000000000000000000000000000`; Candidate A1 triage and terminal
-liveness remain later source.
+present in current selected/bound release
+`0000000000000000000000000000000000000000`; no inspected evidence establishes
+their use, a dedicated live canary, or a canonical result. Public disclosure
+remains unavailable to the Mission. The historical-read projection was first
+deployed and canaried in release
+`0000000000000000000000000000000000000000` and is also present in `00000000...`.

@@ -85,9 +85,9 @@ consequence are explicit.
 
 The [historical advisory access ADR](../../../adr/20260828_mathematical_research_historical_advisory_access.md)
 defines two executive-delegated assignment modes: Historical Opportunity Scout
-and Lifecycle Historian. Repository source implements their read-only Mission
-capability; the installed Mission runtime has not been deployed or activated
-with it. The roles are ordinary temporary
+and Lifecycle Historian. Repository source and the current selected/bound
+Mission release implement their read-only Mission capability; [Status](../Status.md)
+owns exact release, runtime, activation, and use truth. The roles are ordinary temporary
 assignments, not persisted entities, coordinators, writers, proof authorities,
 monitors, queues, or standing workers. The executive remains the sole
 integrator and keeps the full nine-operation Mission console; the target

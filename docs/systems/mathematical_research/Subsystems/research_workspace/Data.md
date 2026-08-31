@@ -171,8 +171,10 @@ the complete successor. Retention is not a compatibility lane.
 ## Current boundary
 
 Current implementation and deployment evidence lives in [Status](Status.md)
-and [Testing](Testing.md). The historical-advisory, Candidate-v3,
-checkpoint-stop, and capture-recovery data paths are deployed in exact release
-`0000000000000000000000000000000000000000`. Candidate A1 triage and the
-complete-claim Admission/rebind route are later source-only work and are not
-deployed. No workspace record by itself proves a theorem or RH.
+and [Testing](Testing.md). Historical-advisory, Candidate-v3, checkpoint-stop,
+and capture-recovery data paths were deployed and canaried in exact release
+`0000000000000000000000000000000000000000`. Current selected/bound release
+`0000000000000000000000000000000000000000` also contains those paths plus
+Candidate A1 triage and the complete-claim Admission/rebind route. No inspected
+evidence establishes actual use or a dedicated live canary for those later
+surfaces, and no workspace record by itself proves a theorem or RH.
