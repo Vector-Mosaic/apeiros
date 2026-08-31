@@ -160,6 +160,16 @@ authority. An exact registered direct child may receive only the zero-effect
 `usage` handshake plus `orient` and `retrieve` through an owner-generated
 read projection.
 
+Every ordinary successor orientation privately evaluates historical relevance.
+When one named pending decision, one plausible relevant retained-history
+relationship/result/residue/source family, and one potentially decision-changing
+outcome are all present, the executive must answer from already-known exact
+history through the root retrieval path or, when the relationship or records are
+not selected, complete the appropriate exact-child Scout or Historian route
+below before resolving only that affected decision. Timing alone creates no
+assignment, the Host performs no trigger judgment or auto-spawn, and unrelated
+research and successor operation continue.
+
 `mission_operation_contract.py` remains the one operation-schema owner and
 generates that ordered read subset rather than duplicating it. A focused pinned-
 App-Server probe did not establish safe caller-specific same-name attachment,
@@ -220,10 +230,13 @@ The implemented historical-advisory boundary preserves this dependency order:
 4. enforce Codex Core caller/grant policy, replay identity, and revocation;
 5. use the Host alias, grant dispatch, page custody, projection generation, and
    inactive-release packaging; and
-6. verify unseeded Scout discovery, Historian lineage reconstruction, fixed-cut
-   stability, truthful coverage limits, denied-write locality, caller isolation,
-   revocation, untrusted-content treatment, and unchanged root behavior before
-   current-contract or runbook activation.
+6. verify the three positive materiality predicates, each absent predicate and
+   timing-only negative case, known-exact direct retrieval, appropriate Scout or
+   Historian selection, affected-decision-only waiting, unseeded discovery,
+   Historian lineage reconstruction, fixed-cut stability, truthful coverage
+   limits, denied-write locality, caller isolation, revocation, untrusted-content
+   treatment, no Host auto-spawn, and unchanged root behavior before current-
+   contract or runbook activation.
 
 The implementation introduces no second Store, historical service,
 global graph, vector or FTS database, queue, ledger, monitor, semantic operation,
@@ -723,6 +736,10 @@ sequence:
    indispensable ground, freezes the pre-exposure result, and receives full
    applicable Context collision before decision use. Ordinary native delegation
    does not become an Attempt merely because it occurred.
+   This general freedom is bounded by the decision-local Historical Advisory
+   rule: after all three materiality predicates hold, the executive must use
+   direct exact retrieval or the appropriate Scout/Historian route before
+   resolving only the affected decision.
 5. If work independently needs isolation, frozen input, exact-source/artifact
    custody, external effects, alternate environment/model configuration,
    reproduction, or recoverable process ownership, the executive selects the

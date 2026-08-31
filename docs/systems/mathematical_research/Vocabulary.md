@@ -652,15 +652,19 @@ then goes to ordinary proof workers and a separate hostile checker.
 
 **Applying owners.** [Architecture](Architecture.md) owns the advisory role,
 historical-read semantics, and executive integration boundary. The
-[historical advisory access ADR](../../adr/20260828_mathematical_research_historical_advisory_access.md)
-owns the cross-system access decision. [Status](Status.md) owns whether that
-access exists in current code or deployment.
+[historical advisory materiality ADR](../../adr/20260831_mathematical_research_historical_advisory_materiality_obligation.md)
+owns the decision-local action rule and cross-system access decision.
+[Status](Status.md) owns whether that action rule and access exist in current
+code or deployment.
 
 **Intentionally deferred.** This term creates no persisted Scout entity,
 standing worker, automatic schedule, monitor, queue, score, coverage target,
-history service, graph, or mandatory assignment. Transport names, schema
-layout, and the exact pinned-runtime projection remain implementation choices
-inside the accepted authority boundary.
+history service, graph, or unconditional specialist assignment. When the
+three-part materiality threshold is satisfied, historical action is mandatory,
+but the executive retrieves already-known exact material directly and uses a
+Scout only when the relevant relationship or records are not already selected.
+Transport names, schema layout, and the exact pinned-runtime projection remain
+implementation choices inside the accepted authority boundary.
 
 ### Lifecycle Historian
 
@@ -687,17 +691,23 @@ the Historian recovered it.
 selected; the Historian challenges a specific decision with relevant history;
 the synthesizer relates selected mathematical records; the hostile checker
 attacks a currently relied-upon claim. These roles may be sequenced by the
-executive but do not transfer authority among themselves.
+executive but do not transfer authority among themselves. When the three
+materiality predicates hold for the Historian's named decision and direct exact
+retrieval is insufficient because the relevant lineage is not selected, the
+executive must assign the Historian before resolving only that decision. This
+decision-local obligation is not an automatic spawn or standing review service.
 
 **Applying owners.** [Architecture](Architecture.md) owns lifecycle relevance,
-advisory flow, and executive judgment. The [historical advisory access
-ADR](../../adr/20260828_mathematical_research_historical_advisory_access.md)
-owns the cross-system access decision. [Status](Status.md) owns current
-implementation and activation truth.
+advisory flow, and executive judgment. The [historical advisory materiality
+ADR](../../adr/20260831_mathematical_research_historical_advisory_materiality_obligation.md)
+owns the decision-local action rule and cross-system access decision.
+[Status](Status.md) owns current implementation and activation truth.
 
 **Intentionally deferred.** This term creates no persisted Historian entity,
-second coordinator, decision gate, standing review service, automatic spawn,
-global history audit, completion receipt, or delay to unrelated research.
+second coordinator, persisted or Host-enforced decision gate, standing review
+service, automatic spawn, global history audit, completion receipt, or delay to
+unrelated research. The accepted affected-decision-only wait remains private
+executive sequencing, not a global or mechanical gate.
 
 ### Research Session
 
@@ -817,11 +827,16 @@ with lossless access to complete current and historical owner revisions. The
 panorama is a regenerable orientation layer, not a minimum packet or archive
 dump.
 
-At every successor orientation the executive performs a lightweight
-historical-relevance evaluation. Dispatching a Historical Opportunity Scout or
-Lifecycle Historian remains conditional and is not an opening disposition gate.
-An absent trigger, unavailable advisory read, or no-delta return cannot block
-the successor transition or unrelated research.
+At every ordinary successor orientation the executive performs a lightweight
+historical-relevance evaluation. A successor boundary alone creates no
+assignment. When one named pending decision, one plausible relevant retained-
+history relationship/result/residue/source family, and one potentially
+decision-changing outcome are all present, the executive must directly retrieve
+already-known exact material or dispatch the appropriate Historical Opportunity
+Scout or Lifecycle Historian before resolving only that affected decision. This
+is not an opening disposition gate, Host trigger, or automatic schedule. An
+absent trigger or valid no-delta return cannot block successor operation or
+unrelated research.
 
 A Continuation Checkpoint is an immutable proof-neutral handoff cut over the
 exact current owner revisions and pending captured material on which the next

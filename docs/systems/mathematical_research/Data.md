@@ -79,10 +79,13 @@ are regenerated from current heads and are not persisted as authority.
 
 ## Historical advisory Context and fixed-cut reads
 
-The [historical advisory access ADR](../../adr/20260828_mathematical_research_historical_advisory_access.md)
-is implemented in repository source as a bounded direct-child historical-read
-data path and is deployed in exact release
-`0000000000000000000000000000000000000000`.
+The bounded direct-child historical-read data path carried forward by the
+[historical advisory materiality ADR](../../adr/20260831_mathematical_research_historical_advisory_materiality_obligation.md)
+is implemented in repository source, was first deployed in exact release
+`0000000000000000000000000000000000000000`, and is present in current
+selected/bound release `0000000000000000000000000000000000000000`.
+The ADR's stronger positive-materiality action obligation is accepted target
+behavior and is not implemented by that deployed read path alone.
 
 Context is version-dispatched logical v2 while historical v1 remains
 readable. The logical form distinguishes:

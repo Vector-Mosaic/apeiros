@@ -83,7 +83,7 @@ consequence are explicit.
 
 ## Bounded historical advisory assignments
 
-The [historical advisory access ADR](../../../adr/20260828_mathematical_research_historical_advisory_access.md)
+The [historical advisory materiality ADR](../../../adr/20260831_mathematical_research_historical_advisory_materiality_obligation.md)
 defines two executive-delegated assignment modes: Historical Opportunity Scout
 and Lifecycle Historian. Repository source and the current selected/bound
 Mission release implement their read-only Mission capability; [Status](../Status.md)
@@ -95,17 +95,33 @@ specialists receive only zero-effect `usage` plus read-only `orient` and
 `retrieve` through the owner-generated historical projection.
 
 The executive performs a lightweight historical-relevance evaluation at every
-successor orientation and reevaluates after a relevant representation,
+ordinary successor orientation and reevaluates after a relevant representation,
 normalization, or target-object change; a new lemma; repeated obstruction; a
 serious route's first exact obstruction; consequential abandonment or
 supersession; affected closeout; or checkpoint continuity. The Host exposes
 factual lifecycle events, and this protocol requires the executive to perform
 the relevance evaluation; the Host never decides that a trigger fired or
-spawns either role. Dispatch remains an executive judgment rather than an
-automatic schedule, successor-opening gate, or worker-completion ritual. Only
-the affected decision may wait; unrelated research and successor transition
-continue. An absent trigger, failed advisory read, or no-delta result creates
-no assignment requirement, coverage claim, or delay.
+spawns either role.
+
+The materiality threshold is satisfied only when there is one named pending
+current decision, one plausible relevant retained-history relationship, result,
+residue, or source family, and a possible outcome capable of reversing,
+narrowing, strengthening, qualifying, unlocking, or otherwise changing that
+decision rather than merely adding background, confidence, or interest. Before
+resolving that affected decision, the executive must directly retrieve already-
+known exact material or dispatch the appropriate specialist when the relevant
+relationship or records are not already selected. Use a Scout for unseeded
+historical search under a current lens and a Historian for one named
+consequential decision and lineage.
+
+This is neither an automatic schedule, successor-opening gate, nor worker-
+completion ritual. A successor boundary, elapsed time, worker completion,
+ordinary assignment ending, or abstract possibility that history might help is
+insufficient by itself. Only the affected decision waits for the direct answer
+or valid advisory return; unrelated research and successor operation continue.
+A failed read stays local and may be retried or reframed. An absent trigger or
+truthful no-delta result creates no coverage claim, quota, or delay to unrelated
+work.
 
 The executive gives a Scout one bounded current mathematical lens without
 preselecting historical candidates. A Scout return remains captured plaintext

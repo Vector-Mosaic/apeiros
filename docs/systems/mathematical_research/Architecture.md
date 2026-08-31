@@ -349,8 +349,9 @@ call instead of forcing schema guessing.
 
 ### Historical advisory discovery and decision protection
 
-The Mission executive may delegate two bounded historical advisory jobs when
-retained work can materially improve a current decision:
+The Mission executive uses two bounded historical advisory jobs when retained
+work may materially change a current decision and the relevant relationship or
+records are not already selected:
 
 - a **Historical Opportunity Scout** searches for a serious combination,
   transfer, application, complementary residue, or satisfied revival condition
@@ -361,19 +362,39 @@ retained work can materially improve a current decision:
 
 [Private operational or separate-project material omitted.]
 
-Lifecycle evaluation is part of executive cognition, not a Host decision or
-timer. At every successor orientation the executive performs a lightweight
-historical-relevance evaluation; dispatch remains conditional and is not an
-opening disposition gate. It reevaluates after a material representation,
-normalization, target-object, or lemma change; when distinct branches leave
-complementary residue or repeatedly meet the same obstruction; at a serious
-route's first exact obstruction before abandonment; when an explicit revival
-condition may have become true; before a consequential supersession or affected
-closeout decision; and when checkpoint continuity exposes such a relationship.
-It need not dispatch a worker merely because an epoch, timer, or ordinary
-assignment ended. Only the affected decision may wait; unrelated research and
-successor transition continue. An absent trigger, failed advisory read, or
-no-delta result creates no coverage claim, quota, or procedural delay.
+Lifecycle evaluation is private executive cognition, not a Host decision or
+timer. At every ordinary successor orientation the executive performs a
+lightweight historical-relevance evaluation. It reevaluates after a material
+representation, normalization, target-object, or lemma change; when distinct
+branches leave complementary residue or repeatedly meet the same obstruction;
+at a serious route's first exact obstruction before abandonment; when an
+explicit revival condition may have become true; before a consequential
+supersession or affected closeout decision; and when checkpoint continuity
+exposes such a relationship.
+
+The executive must take historical action only when all three materiality
+predicates hold:
+
+1. one named current decision is pending;
+2. one plausible retained-history relationship, result, residue, or source
+   family is relevant to it; and
+3. the possible historical outcome could reverse, narrow, strengthen, qualify,
+   unlock, or otherwise change that decision rather than merely add background,
+   confidence, or interest.
+
+Before resolving that affected decision, the executive directly retrieves
+already-known exact material or dispatches the appropriate specialist when the
+relationship or records are not already selected. A Scout searches an unseeded
+historical scope under the current lens; a Historian challenges one named
+consequential decision and its lineage. A successor boundary, elapsed time,
+worker completion, ordinary assignment ending, or abstract possibility that
+history might help is insufficient by itself. This is not an automatic schedule,
+Host trigger, opening disposition gate, or mandatory specialist at every epoch.
+Only the affected decision waits for the direct answer or valid advisory return;
+unrelated research and successor operation continue. A failed read remains
+local and may be retried or reframed without manufacturing a result. An absent
+trigger or truthful no-delta result creates no coverage claim, quota, or delay
+to unrelated work.
 
 The executive supplies the Scout a bounded current mathematical lens: the
 bottleneck, target object or missing property; exact definitions, hypotheses,
@@ -1224,15 +1245,17 @@ research bet.
 ### Q. Unseeded historical advisory discovery
 
 At successor orientation the executive performs the lightweight relevance
-evaluation without an opening disposition gate. It gives a Scout one bounded
-current lens but no historical candidate. The Scout discovers an exact retained
+evaluation without an opening disposition gate. When the three materiality
+predicates hold and the relevant relationship or records are not selected, it
+gives a Scout one bounded current lens but no historical candidate before
+resolving the affected decision. The Scout discovers an exact retained
 relationship under its authorized cut, reports its scope and smallest
 falsifier, and cannot write. Before that relationship supports a consequential
 lifecycle decision, a separate Historian checks the named decision and lineage.
 The executive alone may capture, interpret, synthesize, or revise Strategy. A
 wrong child, leaf, sibling, grant, write request, or page handle fails locally
-without owner mutation or Mission-wide containment, and an absent or no-delta
-result does not block successor transition or unrelated work.
+without owner mutation or Mission-wide containment. A no-trigger or valid no-
+delta result does not block successor transition or unrelated work.
 
 ## Invariants and constraints
 
@@ -1305,10 +1328,14 @@ may silently change them.
 Noncanonical history follows a different rule. Recovery begins from a present
 decision or discovery lens: an obligation, Branch fingerprint, Candidate gap,
 revival condition, analogous failure, composition interface, source hypothesis,
-Context defect, or credible repeat risk. The executive may retrieve known
-material directly or assign a Historical Opportunity Scout to search a bounded
-authorized cut for a relationship the executive has not selected. A Lifecycle
-Historian may then test a named decision against the relevant lineage. The
+Context defect, or credible repeat risk. When that lens satisfies all three
+materiality predicates for one named current decision, the executive must
+retrieve known exact material directly or assign a Historical Opportunity Scout
+to search a bounded authorized cut for a relationship the executive has not
+selected before resolving that decision. A Lifecycle Historian must test a
+named consequential decision against the relevant lineage when that is the
+unresolved historical job, and must separately test any Scout proposal before
+the executive relies on it for such a lifecycle decision. The
 executive collides the result with current truth, extracts consequential meaning
 at current truthful strength, and writes it once through the existing Evidence,
 Candidate, Branch, Context, or Strategy owner. Historical receipts,
@@ -1484,8 +1511,12 @@ The root model-visible semantic surface is exactly `orient`, `retrieve`,
 `record_branch`, `synthesize`, `record_strategy`, and `checkpoint`.
 Descendants receive no root Mission console. The deployed historical-advisory
 path gives an exact authorized direct child only its caller-bound read
-projection. Current source and selected/bound release
-`0000000000000000000000000000000000000000` also contain the separate exact-
+projection. The selected/bound release
+`0000000000000000000000000000000000000000` requires private successor
+relevance evaluation but still phrases post-judgment specialist creation as
+conditional; it does not yet implement the stronger materiality-triggered
+direct-retrieval-or-dispatch obligation above. Current source and that release
+also contain the separate exact-
 child A1 triage projection described above; no inspected evidence establishes
 its actual use or a dedicated live canary there, and it adds no semantic Mission
 operation.
@@ -1529,7 +1560,9 @@ triage disposition and its exact Evidence reference/retrieval handle remain
 visible in restart reconstruction and exact Candidate A1 readback, including
 resolved invalidation history. This
 source capability has no Strategy, Admission, canonical, or public effect and
-is not part of the deployed release yet.
+is present in current selected/bound release
+`0000000000000000000000000000000000000000`; presence does not establish actual
+reviewer use, a live canary, or any of those effects.
 
 Current source also implements the distinct complete-claim Admission plane.
 The root may freeze only one OPEN `admission_ready` A1 as an Admission Case.

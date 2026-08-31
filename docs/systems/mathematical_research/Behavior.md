@@ -92,11 +92,21 @@ them.
 ## Adaptive research and learning
 
 The coordinating executive may do useful work itself or create whatever branch
-researcher portfolio serves the current mathematical frontier. Zero workers is
-valid; multiple branch researchers are valid. For a serious branch, one
-researcher plus an alternative constructor and hostile checker that it creates
-as leaf helpers is the ordinary functional pod, not a quota. The researcher may
-adapt that helper portfolio, receives helper results directly, and synthesizes
+researcher portfolio serves the current mathematical frontier. Under the
+accepted [historical advisory materiality
+contract](../../adr/20260831_mathematical_research_historical_advisory_materiality_obligation.md),
+zero workers is valid when no positive three-predicate historical trigger
+applies or when direct retrieval of already-selected exact material satisfies
+that trigger. A positive trigger with an unselected historical relationship or
+record requires the bounded Scout or Historian dispatch before the affected
+decision is resolved. Current selected/bound release
+`0000000000000000000000000000000000000000` still carries the superseded
+discretionary developer-contract wording, so this obligation remains accepted
+target behavior rather than a current implementation claim. Multiple branch
+researchers are valid. For a serious branch, one researcher plus an alternative
+constructor and hostile checker that it creates as leaf helpers is the ordinary
+functional pod, not a quota. The researcher may adapt that helper portfolio,
+receives helper results directly, and synthesizes
 them before returning its branch conclusion. A leaf helper cannot spawn, and
 the Mission boundary independently contains any depth-three spawn/thread event.
 The repository imposes no lifetime worker count, epoch count, Attempt count,
@@ -104,9 +114,12 @@ token, elapsed-time, Context, objective, tool, output, or cumulative-compute
 stopping rule.
 
 Assignments are deliberately different research bets rather than fixed roles
-or a mandatory choreography. Workers may construct, transfer, compute,
-formalize, falsify, challenge, repair, or recombine. Purpose-shaped Context
-preserves the relied-on question and ground; it is grouped by question and
+or a mandatory global choreography. The decision-local historical-advisory
+obligation is the bounded exception; it does not prescribe a standing worker
+portfolio, every-epoch specialist, schedule, or quota. Workers may construct,
+transfer, compute, formalize, falsify, challenge, repair, or recombine.
+Purpose-shaped Context preserves the relied-on question and ground; it is
+grouped by question and
 purpose rather than worker count. Mission schema discovery and owner operations
 remain with the root executive because native workers do not receive the
 `rh_mission` console. The pinned V1 boundary captures readable assignments and
@@ -226,7 +239,22 @@ submission is captured once as Raw Capture source material and deterministically
 becomes the reserved triage Evidence; optional `cited_basis` entries may name
 only Evidence already inside that frozen closure.
 
-[Private operational or separate-project material omitted.]
+The reviewer submits only `invalidated` or `admission_ready`. `invalidated`
+must identify a concrete mathematical defect and why it defeats the exact
+complete-target claim. The captured submission makes that defect preserved and
+inspectable without requiring a preexisting Evidence item. Generic skepticism,
+uncertainty, missing confirmation, author withdrawal, confidence, theorem
+significance, or desire for another review cannot resolve A1.
+`admission_ready` records no remaining material objection at this boundary but
+keeps the exact A1 OPEN for a later Admission. No second mandatory review
+round, quorum, or score is created. Either outcome is proof-neutral and has no
+Strategy, canonical, public, or Mission-lifecycle effect. Restart reconstruction
+projects an `admission_ready` disposition on the OPEN A1, while exact Candidate
+A1 readback preserves the disposition and exact triage-Evidence handle for both
+OPEN and resolved history. This direct-child route is implemented in source and
+present in current selected/bound release
+`0000000000000000000000000000000000000000`; no inspected evidence establishes
+actual reviewer use or a dedicated live canary on that release.
 
 ## Complete-claim Admission and terminal result
 
