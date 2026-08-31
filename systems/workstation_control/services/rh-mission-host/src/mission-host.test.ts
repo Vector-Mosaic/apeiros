@@ -228,6 +228,7 @@ type EpochScenario =
   | Readonly<{ kind: 'model_contract_violation' }>
   | Readonly<{ kind: 'mission_fence' }>
   | Readonly<{ kind: 'historical_advisory' }>
+  | Readonly<{ kind: 'historical_advisory_historian' }>
   | Readonly<{ kind: 'historical_advisory_race' }>
   | Readonly<{ kind: 'historical_grant_mismatch' }>
   | Readonly<{ kind: 'large_read' }>
@@ -266,6 +267,27 @@ type FinalPageReplay = Readonly<{
 
 function isRecordForTest(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function assertHistoricalAdvisoryMaterialityContract(prompt: string): void {
+  assert.match(prompt, /At every successor orientation, perform a lightweight historical-relevance evaluation/)
+  assert.match(prompt, /Historical action is required only when all three materiality predicates hold together/)
+  assert.match(prompt, /\(1\) one named current decision is pending/)
+  assert.match(prompt, /\(2\) one plausible retained-history relationship, result, residue, or source family is relevant to it/)
+  assert.match(prompt, /\(3\) the possible historical outcome could reverse, narrow, strengthen, qualify, unlock, or otherwise change that decision rather than merely add background, confidence, or interest/)
+  assert.match(prompt, /Every predicate is required/)
+  assert.match(prompt, /successor boundary, elapsed time, worker completion, ordinary assignment ending, end-of-epoch timing, or an abstract possibility that history might help is insufficient by itself/)
+  assert.match(prompt, /private executive cognition, not a Host decision, automatic dispatch, timer, persisted record, persistent state, validator, standing review, opening gate, or checkpoint precondition/)
+  assert.match(prompt, /A valid no-trigger judgment creates no record or assignment/)
+  assert.match(prompt, /When all three materiality predicates hold, before resolving the affected decision choose the smallest faithful action/)
+  assert.match(prompt, /directly retrieve already-known exact historical material through the root rh_mission retrieve operation when the relevant relationship and records are selected/)
+  assert.match(prompt, /dispatch a Historical Opportunity Scout when the current lens is known but the relevant historical relationship or records are not selected/)
+  assert.match(prompt, /dispatch a Lifecycle Historian when one named consequential Strategy, continuation, abandonment, supersession, checkpoint-continuity, or closeout decision and its lineage are at stake/)
+  assert.match(prompt, /Only the affected decision waits for the direct answer or valid advisory return; unrelated research and successor operation continue/)
+  assert.match(prompt, /A failed read is local and is not an answer or valid return/)
+  assert.match(prompt, /While all three predicates remain true, keep only the affected decision unresolved; the executive may retry or reframe the read within the same authorized scope without manufacturing a result or widening scope/)
+  assert.match(prompt, /A truthful no-useful-historical-delta return is valid and creates no coverage claim, quota, or wider delay/)
+  assert.doesNotMatch(prompt, /conditionally create and grant a specialist/)
 }
 
 function rootGoalOperationContext(
@@ -2349,6 +2371,147 @@ class ScriptedBoundary {
       )
       assert.equal(unrelated.success, false)
       await this.recordContinuation('closeout', 'admission-strategy')
+      await this.requireSuccessfulToolCall(
+        this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
+      )
+      return
+    }
+    if (this.scenario.kind === 'historical_advisory_historian') {
+      const childThreadId = `${this.threadId}.child.historian`
+      this.directChildThreadIds.add(childThreadId)
+      const assignment = {
+        materialKind: 'assignment' as const,
+        content: 'Determine whether the exact retained lineage changes Strategy decision strategy:historian-pending.',
+        rootThreadId: this.threadId,
+        parentThreadId: this.threadId,
+        childThreadId,
+      }
+      const assignmentCustody = await this.callbacks.onNativeMaterialObserved({
+        observationId: nativeObservationIdForTest(assignment),
+        ...assignment,
+      }, this.rootOperationContext())
+      assert.equal(assignmentCustody?.status, 'captured')
+      this.nativeMaterialCustodyOutcomes.push(structuredClone(assignmentCustody!))
+
+      await this.requireSuccessfulToolCall(
+        this.toolCall(
+          'rh_mission_history_grant',
+          {
+            child_thread_id: childThreadId,
+            assignment_mode: 'lifecycle_historian',
+            assignment: 'Determine whether the exact retained lineage changes Strategy decision strategy:historian-pending.',
+            context: { id: 'context:history-historian', revision: 1 },
+            source_families: ['strategies', 'candidates'],
+            raw_body_policy: 'metadata_only',
+          },
+          'historian-grant',
+        ),
+      )
+      const installed = this.installedHistoricalGrants.at(-1)
+      assert.ok(installed)
+      const childContext: GoalEpochOperationContext = {
+        signal: this.operationController.signal,
+        rootThreadId: this.threadId,
+        callerThreadId: childThreadId,
+        parentThreadId: this.threadId,
+        depth: 1,
+        turnId: `turn.${childThreadId}`,
+        status: 'active',
+        grantId: installed.grantId,
+        assignmentId: installed.assignmentId,
+      }
+      const childCall = (
+        operation: 'usage' | 'orient' | 'retrieve',
+        input: Record<string, unknown>,
+        suffix: string,
+      ): Promise<any> => this.callbacks.onDynamicToolCall(
+        this.toolCallFor(
+          childThreadId,
+          'rh_mission_history',
+          { operation, input },
+          suffix,
+        ),
+        childContext,
+      )
+      assert.equal((await childCall('usage', {}, 'historian-usage')).success, true)
+      assert.equal((await childCall('orient', {}, 'historian-orient')).success, true)
+      assert.equal((await childCall(
+        'retrieve',
+        {
+          mode: 'read',
+          purpose: 'Read the exact retained Strategy revision for the named pending decision.',
+          ids: ['strategy:historian-prior@2'],
+        },
+        'historian-retrieve',
+      )).success, true)
+
+      const output = {
+        materialKind: 'output' as const,
+        content: 'The exact retained lineage narrows strategy:historian-pending to its surviving compatible branch.',
+        rootThreadId: this.threadId,
+        parentThreadId: this.threadId,
+        childThreadId,
+      }
+      const outputCustody = await this.callbacks.onNativeMaterialObserved({
+        observationId: nativeObservationIdForTest(output),
+        ...output,
+      }, this.rootOperationContext())
+      assert.equal(outputCustody?.status, 'captured')
+      this.nativeMaterialCustodyOutcomes.push(structuredClone(outputCustody!))
+      await this.callbacks.onDescendantToolGrantRevoked?.({
+        rootThreadId: this.threadId,
+        childThreadId,
+        parentThreadId: this.threadId,
+        depth: 1,
+        grantId: installed.grantId,
+        assignmentId: installed.assignmentId,
+        reason: 'child_turn_completed',
+      })
+
+      await this.requireSuccessfulToolCall(
+        this.toolCall(
+          'rh_mission',
+          {
+            operation: 'interpret_material',
+            input: {
+              evidence_id: 'evidence:historian-decision-lineage',
+              capture_scopes: [{
+                captured_material_id: outputCustody!.captureRef.materialId,
+                artifact_ordinal: 0,
+                exact_scope: 'The complete Lifecycle Historian return for strategy:historian-pending.',
+                coverage: 'complete_artifact',
+              }],
+              interpretation: 'The retained lineage narrows the named Strategy decision to its compatible surviving branch.',
+              scope: 'Only Strategy decision strategy:historian-pending and its exact retained lineage.',
+              strength: 'heuristic',
+              limitations: ['The advisory return does not certify the surviving branch.'],
+              significance: 'The named pending decision changes before it is resolved.',
+            },
+          },
+          'historian-interpret',
+        ),
+      )
+      await this.requireSuccessfulToolCall(
+        this.toolCall(
+          'rh_mission',
+          {
+            operation: 'record_strategy',
+            input: {
+              mission_continuation: 'closeout',
+              integrated_comparison: 'The interpreted historical lineage resolves the named pending decision narrowly.',
+              causal_inputs: [{
+                source: { id: 'evidence:historian-decision-lineage', revision: 1 },
+                decision_consequence: 'Narrow strategy:historian-pending to the surviving compatible branch.',
+              }],
+              reconsideration_conditions: [{
+                condition: 'Reconsider if the exact retained lineage or compatibility boundary changes.',
+                owner_refs: [{ id: 'evidence:historian-decision-lineage', revision: 1 }],
+              }],
+            },
+          },
+          'historian-strategy',
+        ),
+      )
       await this.requireSuccessfulToolCall(
         this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
       )
@@ -4496,6 +4659,8 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     const result = await createHost(harness).run()
 
     assert.equal(result.status, 'stopped_semantically')
+    assert.equal(harness.bridge.historicalGrantRequests.length, 0)
+    assert.equal(harness.bridge.delegatedReads.length, 0)
     assert.equal(harness.bridge.nativeMaterial.length, 2)
     assert.deepEqual(Object.keys(harness.bridge.nativeMaterial[0] as Record<string, unknown>).sort(), [
       'childThreadId',
@@ -4575,17 +4740,13 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.match(prompt, /independent Candidate A1 reviewer may receive rh_mission_a1_review and rh_mission_a1_review_page/)
     assert.match(prompt, /role-disjoint Admission reviewer or admitter may receive rh_mission_admission and rh_mission_admission_page/)
     assert.match(prompt, /Both are advisory specialist staff/)
-    assert.match(prompt, /At every successor orientation, perform a lightweight historical-relevance evaluation/)
+    assertHistoricalAdvisoryMaterialityContract(prompt)
     assert.match(prompt, /material representation, normalization, target-object, or lemma change/)
     assert.match(prompt, /distinct branches leave complementary residue or repeatedly meet the same obstruction/)
     assert.match(prompt, /first exact obstruction before abandonment/)
     assert.match(prompt, /explicit revival condition may have become true/)
     assert.match(prompt, /before a consequential abandonment, supersession, or affected closeout decision/)
     assert.match(prompt, /checkpoint continuity exposes such a relationship/)
-    assert.match(prompt, /executive cognition, not a Host decision, automatic dispatch, timer, persisted record, persistent state, validator, standing review, opening gate, or checkpoint precondition/)
-    assert.match(prompt, /Do not dispatch merely because an epoch, timer, or ordinary assignment ended/)
-    assert.match(prompt, /Only an affected decision may wait; unrelated research and successor transition continue/)
-    assert.match(prompt, /absent trigger, failed advisory read, or no-delta result creates no assignment requirement, coverage claim, quota, or procedural delay/)
     assert.match(prompt, /without preselecting historical candidates or a historical cluster/)
     assert.match(prompt, /Give a Historian one named decision and its current basis/)
     assert.match(prompt, /Require a Scout return to identify exact current and historical references/)
@@ -4781,8 +4942,7 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.equal('schema_version' in (missionInputSchema.properties as JsonObject), false)
     const successorInstructions = String(successorRequest.developerInstructions)
     assert.match(successorInstructions, /Begin undecided/i)
-    assert.match(successorInstructions, /At every successor orientation, perform a lightweight historical-relevance evaluation/)
-    assert.match(successorInstructions, /Only an affected decision may wait; unrelated research and successor transition continue/)
+    assertHistoricalAdvisoryMaterialityContract(successorInstructions)
     assert.doesNotMatch(successorInstructions, /Recovery-first task/)
     const openingMarker = 'Current strategic recovery opening:\n'
     const openingOffset = successorInstructions.indexOf(openingMarker)
@@ -5045,6 +5205,7 @@ test('a rebound canonical admitted result opens one fresh closeout-only successo
     assert.match(instructions, /Do not reopen the predecessor, Candidate A1, Admission review, or Admission Decision/i)
     assert.match(instructions, /Do not commission mathematical research, proof review, historical advisory work, or worker consensus/i)
     assert.doesNotMatch(instructions, /At every successor orientation, perform a lightweight historical-relevance evaluation/)
+    assert.doesNotMatch(instructions, /all three materiality predicates/)
     assert.match(instructions, /zero-effect targeted usage for record_strategy/i)
     assert.match(instructions, /record the truthful final Strategy closeout/i)
     assert.match(instructions, /checkpoint with its exactly empty input/i)
@@ -5595,6 +5756,9 @@ test('explicit Host start replaces a historical pause and continues directly int
       String(harness.boundaryFactory.requests[0]!.developerInstructions),
       /reopens work from a historical Strategy pause/,
     )
+    for (const request of harness.boundaryFactory.requests) {
+      assertHistoricalAdvisoryMaterialityContract(String(request.developerInstructions))
+    }
     assert.deepEqual(
       harness.bridge.semantics.map(({ request }) =>
         (request as Record<string, unknown>).operation),
@@ -5646,6 +5810,7 @@ test('explicit Host start reopens one reconsideration epoch after a failed termi
       /reopens work from a historical Strategy pause/,
     )
     const instructions = String(harness.boundaryFactory.requests[0]!.developerInstructions)
+    assertHistoricalAdvisoryMaterialityContract(instructions)
     assert.match(instructions, /Recovery-first task/)
     assert.match(instructions, /exact failed predecessor epoch epoch\.owner-terminal/)
     assert.match(instructions, /retained 1 output capture/)
@@ -6172,6 +6337,104 @@ test('historical advisory grant stays exact-child read-only ephemeral and bridge
     assert.equal(
       fs.existsSync(path.join(harness.config.runtimeDir, '.rh-mission-owner-results')),
       false,
+    )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('named-decision Lifecycle Historian uses the positive Host grant-read-capture-integration route', async () => {
+  const harness = await createHarness([{ kind: 'historical_advisory_historian' }])
+  try {
+    const result = await createHost(harness).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(harness.bridge.historicalGrantRequests.length, 1)
+    assert.deepEqual(harness.bridge.historicalGrantRequests[0]?.request, {
+      child_thread_id: 'thread.0.child.historian',
+      assignment_mode: 'lifecycle_historian',
+      assignment: 'Determine whether the exact retained lineage changes Strategy decision strategy:historian-pending.',
+      context: { id: 'context:history-historian', revision: 1 },
+      source_families: ['strategies', 'candidates'],
+      raw_body_policy: 'metadata_only',
+    })
+    const boundary = harness.boundaryFactory.boundaries[0]
+    assert.deepEqual(
+      boundary?.installedHistoricalGrants[0] && {
+        rootThreadId: boundary.installedHistoricalGrants[0].rootThreadId,
+        childThreadId: boundary.installedHistoricalGrants[0].childThreadId,
+        parentThreadId: boundary.installedHistoricalGrants[0].parentThreadId,
+        depth: boundary.installedHistoricalGrants[0].depth,
+      },
+      {
+        rootThreadId: 'thread.0',
+        childThreadId: 'thread.0.child.historian',
+        parentThreadId: 'thread.0',
+        depth: 1,
+      },
+    )
+    assert.deepEqual(boundary?.installedHistoricalGrants[0]?.allowedToolNames, [
+      'rh_mission_history',
+      'rh_mission_history_page',
+    ])
+    assert.deepEqual(
+      harness.bridge.delegatedReads.map(({ request }) =>
+        (request as JsonObject).operation),
+      ['orient', 'retrieve'],
+    )
+    assert.equal(
+      harness.bridge.delegatedReads.every(({ binding }) =>
+        binding.rootThreadId === 'thread.0' &&
+        binding.executiveEpochId === 'epoch.0' &&
+        binding.callerThreadId === 'thread.0.child.historian' &&
+        binding.parentThreadId === 'thread.0' &&
+        binding.depth === 1),
+      true,
+    )
+    const historicalRetrieve = harness.bridge.delegatedReads[1]?.request as JsonObject
+    assert.deepEqual(historicalRetrieve.input, {
+      mode: 'read',
+      purpose: 'Read the exact retained Strategy revision for the named pending decision.',
+      ids: ['strategy:historian-prior@2'],
+    })
+    assert.deepEqual(
+      harness.bridge.nativeMaterial.map((observation) => ({
+        materialKind: (observation as JsonObject).materialKind,
+        parentThreadId: (observation as JsonObject).parentThreadId,
+        childThreadId: (observation as JsonObject).childThreadId,
+      })),
+      [
+        {
+          materialKind: 'assignment',
+          parentThreadId: 'thread.0',
+          childThreadId: 'thread.0.child.historian',
+        },
+        {
+          materialKind: 'output',
+          parentThreadId: 'thread.0',
+          childThreadId: 'thread.0.child.historian',
+        },
+      ],
+    )
+    assert.deepEqual(
+      boundary?.nativeMaterialCustodyOutcomes.map(({ status }) => status),
+      ['captured', 'captured'],
+    )
+    assert.deepEqual(
+      harness.bridge.semantics.map(({ request }) =>
+        (request as JsonObject).operation),
+      ['interpret_material', 'record_strategy', 'checkpoint'],
+    )
+    const strategy = harness.bridge.semantics[1]?.request as JsonObject
+    assert.deepEqual((strategy.input as JsonObject).causal_inputs, [{
+      source: { id: 'evidence:historian-decision-lineage', revision: 1 },
+      decision_consequence: 'Narrow strategy:historian-pending to the surviving compatible branch.',
+    }])
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.deepEqual(harness.bridge.fences, [])
+    assert.doesNotMatch(
+      JSON.stringify(harness.store.saves),
+      /historical_read_grant|grant_id|assignment_id/,
     )
   } finally {
     await cleanup(harness)
@@ -8880,6 +9143,17 @@ test('distributed synthetic Recognition composes A plus B plus existing C into o
     const result = await createHost(harness, notifications).run()
 
     assert.equal(result.status, 'stopped_semantically')
+    const semanticRequests = harness.bridge.semantics.map(({ request }) => request as JsonObject)
+    const knownExactReadIndex = semanticRequests.findIndex(({ operation, input }) =>
+      operation === 'retrieve' &&
+      isRecordForTest(input) &&
+      Array.isArray(input.ids) &&
+      input.ids.includes('evidence:synthetic-conditional-rh@7'))
+    const candidateRecordIndex = semanticRequests.findIndex(({ operation }) =>
+      operation === 'record_candidate')
+    assert.ok(knownExactReadIndex >= 0 && knownExactReadIndex < candidateRecordIndex)
+    assert.equal(harness.bridge.historicalGrantRequests.length, 0)
+    assert.equal(harness.bridge.delegatedReads.length, 0)
     const candidateNotifications = notifications.notifications.filter(
       ({ title }) => title === 'RH Candidate A1 requires review',
     )

@@ -1511,15 +1511,16 @@ The root model-visible semantic surface is exactly `orient`, `retrieve`,
 `record_branch`, `synthesize`, `record_strategy`, and `checkpoint`.
 Descendants receive no root Mission console. The deployed historical-advisory
 path gives an exact authorized direct child only its caller-bound read
-projection. The selected/bound release
-`0000000000000000000000000000000000000000` requires private successor
-relevance evaluation but still phrases post-judgment specialist creation as
-conditional; it does not yet implement the stronger materiality-triggered
-direct-retrieval-or-dispatch obligation above. Current source and that release
-also contain the separate exact-
-child A1 triage projection described above; no inspected evidence establishes
-its actual use or a dedicated live canary there, and it adds no semantic Mission
-operation.
+projection. Current repository source expresses the stronger materiality-
+triggered direct-retrieval-or-dispatch obligation above in every ordinary root
+developer contract and preserves the advisory-free canonical closeout branch.
+The selected/bound release `0000000000000000000000000000000000000000`
+still requires private successor relevance evaluation but phrases post-judgment
+specialist creation as conditional, so the source correction is not deployed.
+Current source and that release also contain the separate exact-child A1 triage
+projection described above; no inspected evidence establishes actual advisory
+or A1-review use or a dedicated live canary there, and neither adds a semantic
+Mission operation.
 Formal execution is one separate narrow Host action selected only by current
 Strategy. The formal controller persists the deterministic Session and concrete
 Workstation Attempt before effect, stages exact Context/CAS files, preserves

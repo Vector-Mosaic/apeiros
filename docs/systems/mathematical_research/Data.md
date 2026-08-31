@@ -84,8 +84,10 @@ The bounded direct-child historical-read data path carried forward by the
 is implemented in repository source, was first deployed in exact release
 `0000000000000000000000000000000000000000`, and is present in current
 selected/bound release `0000000000000000000000000000000000000000`.
-The ADR's stronger positive-materiality action obligation is accepted target
-behavior and is not implemented by that deployed read path alone.
+Repository source now expresses the ADR's stronger positive-materiality action
+obligation in the Mission Host developer contract. That semantic correction
+uses this existing data path and adds no relevance record, no-trigger receipt,
+checkpoint field, queue, or mutable owner.
 
 Context is version-dispatched logical v2 while historical v1 remains
 readable. The logical form distinguishes:

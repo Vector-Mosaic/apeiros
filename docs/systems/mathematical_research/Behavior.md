@@ -99,10 +99,13 @@ zero workers is valid when no positive three-predicate historical trigger
 applies or when direct retrieval of already-selected exact material satisfies
 that trigger. A positive trigger with an unselected historical relationship or
 record requires the bounded Scout or Historian dispatch before the affected
-decision is resolved. Current selected/bound release
+decision is resolved. Current repository source expresses that obligation in
+the ordinary root developer contract and provider-free tests exercise known-
+exact retrieval, Scout discovery, and named-decision Historian routing without
+Host auto-spawn. Current selected/bound release
 `0000000000000000000000000000000000000000` still carries the superseded
-discretionary developer-contract wording, so this obligation remains accepted
-target behavior rather than a current implementation claim. Multiple branch
+discretionary wording, so source implementation does not establish deployment,
+actual use, or universal private executive compliance. Multiple branch
 researchers are valid. For a serious branch, one researcher plus an alternative
 constructor and hostile checker that it creates as leaf helpers is the ordinary
 functional pod, not a quota. The researcher may adapt that helper portfolio,
