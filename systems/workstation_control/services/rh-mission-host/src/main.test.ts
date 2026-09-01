@@ -8,6 +8,7 @@ import test from 'node:test'
 import {
   consumePendingCheckpointStop,
   consumePendingForceStop,
+  consumePendingSingleEpochCanary,
   errorClassForLog,
   jsonRpcErrorFieldsForLog,
   serializeErrorForLog,
@@ -209,6 +210,99 @@ test('checkpoint-stop cancellation that wins the consume race remains a benign c
       throw error
     }
     assert.equal(await consumePendingCheckpointStop(root), false)
+    assert.equal(fs.existsSync(markerPath), false)
+  } finally {
+    fs.promises.unlink = originalUnlink
+    await fs.promises.rm(root, { recursive: true, force: true })
+  }
+})
+
+test('single-epoch canary intent is consumed exactly once from a regular marker', async () => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-single-epoch-canary-intent-'))
+  const markerPath = path.join(root, 'single-epoch-canary.pending')
+  const hostStatePath = path.join(root, 'mission-host-state.json')
+  const hostStateBytes = Buffer.from('{"activeGoal":null,"schemaVersion":"sentinel"}\n')
+  try {
+    assert.equal(await consumePendingSingleEpochCanary(root), false)
+    await fs.promises.writeFile(hostStatePath, hostStateBytes, { flag: 'wx' })
+    await fs.promises.writeFile(markerPath, '', { flag: 'wx' })
+    assert.equal(await consumePendingSingleEpochCanary(root), true)
+    assert.equal(fs.existsSync(markerPath), false)
+    assert.deepEqual(await fs.promises.readFile(hostStatePath), hostStateBytes)
+    assert.equal(await consumePendingSingleEpochCanary(root), false)
+    assert.deepEqual(await fs.promises.readFile(hostStatePath), hostStateBytes)
+  } finally {
+    await fs.promises.rm(root, { recursive: true, force: true })
+  }
+})
+
+test('single-epoch canary rejects invalid marker material without consuming it', async () => {
+  const directoryRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-single-epoch-invalid-'))
+  const directoryMarker = path.join(directoryRoot, 'single-epoch-canary.pending')
+  await fs.promises.mkdir(directoryMarker)
+  try {
+    await assert.rejects(
+      consumePendingSingleEpochCanary(directoryRoot),
+      /single-epoch canary marker must be an empty regular file/,
+    )
+    assert.equal(fs.existsSync(directoryMarker), true)
+  } finally {
+    await fs.promises.rm(directoryRoot, { recursive: true, force: true })
+  }
+
+  const nonemptyRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-single-epoch-nonempty-'))
+  const nonemptyMarker = path.join(nonemptyRoot, 'single-epoch-canary.pending')
+  await fs.promises.writeFile(nonemptyMarker, 'not-an-intent')
+  try {
+    await assert.rejects(
+      consumePendingSingleEpochCanary(nonemptyRoot),
+      /single-epoch canary marker must be an empty regular file/,
+    )
+    assert.equal(await fs.promises.readFile(nonemptyMarker, 'utf8'), 'not-an-intent')
+  } finally {
+    await fs.promises.rm(nonemptyRoot, { recursive: true, force: true })
+  }
+})
+
+test('single-epoch canary rejects a symlink marker without consuming its target', async (context) => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-single-epoch-symlink-'))
+  const targetPath = path.join(root, 'target')
+  const markerPath = path.join(root, 'single-epoch-canary.pending')
+  await fs.promises.writeFile(targetPath, '')
+  try {
+    try {
+      await fs.promises.symlink(targetPath, markerPath, 'file')
+    } catch (error) {
+      if (['EPERM', 'EACCES'].includes(String((error as NodeJS.ErrnoException).code))) {
+        context.skip('file symlink creation is unavailable on this platform')
+        return
+      }
+      throw error
+    }
+    await assert.rejects(
+      consumePendingSingleEpochCanary(root),
+      /single-epoch canary marker must be an empty regular file/,
+    )
+    assert.equal((await fs.promises.lstat(markerPath)).isSymbolicLink(), true)
+    assert.equal(await fs.promises.readFile(targetPath, 'utf8'), '')
+  } finally {
+    await fs.promises.rm(root, { recursive: true, force: true })
+  }
+})
+
+test('single-epoch canary cancellation that wins the consume race remains a benign clear', async () => {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-single-epoch-clear-race-'))
+  const markerPath = path.join(root, 'single-epoch-canary.pending')
+  const originalUnlink = fs.promises.unlink
+  await fs.promises.writeFile(markerPath, '', { flag: 'wx' })
+  try {
+    fs.promises.unlink = async (target: fs.PathLike): Promise<void> => {
+      await originalUnlink(target)
+      const error = new Error('already cleared') as NodeJS.ErrnoException
+      error.code = 'ENOENT'
+      throw error
+    }
+    assert.equal(await consumePendingSingleEpochCanary(root), false)
     assert.equal(fs.existsSync(markerPath), false)
   } finally {
     fs.promises.unlink = originalUnlink

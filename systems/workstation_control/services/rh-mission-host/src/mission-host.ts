@@ -195,14 +195,24 @@ export interface MissionHostRunResult {
     | 'usage_limited'
     | 'operator_stopped'
     | 'operator_stopped_after_checkpoint'
+    | 'operator_stopped_after_single_epoch'
 }
 
 type Sleep = (milliseconds: number) => Promise<void>
 type GoalWorkspaceAllocator = () => Promise<string>
 export type CheckpointStopIntentConsumer = () => Promise<boolean>
+export type SingleEpochCanaryIntentConsumer = () => Promise<boolean>
 export type MissionOwnerBridgeFactory = () => MissionOwnerBridge
 type EpochMonitorResult =
   | Readonly<{ status: 'completed'; reconstruction: JsonObject }>
+  | Readonly<{ status: 'usage_limited' }>
+  | Readonly<{ status: 'operator_stop' }>
+type EpochRunResult =
+  | Readonly<{
+      status: 'completed'
+      reconstruction: JsonObject
+      singleEpochCanaryTerminal: ReconstructedEpoch | null
+    }>
   | Readonly<{ status: 'usage_limited' }>
   | Readonly<{ status: 'operator_stop' }>
 
@@ -2679,6 +2689,7 @@ export class MissionHost {
     private readonly allocateGoalWorkspace: GoalWorkspaceAllocator = () => allocateEmptyGoalWorkspace(config),
     private readonly notificationSink: MissionNotificationSink | null = null,
     private readonly consumeCheckpointStopIntent: CheckpointStopIntentConsumer = async () => false,
+    private readonly consumeSingleEpochCanaryIntent: SingleEpochCanaryIntentConsumer = async () => false,
   ) {}
 
   private async stopAfterCheckpointIfRequested(
@@ -2691,6 +2702,21 @@ export class MissionHost {
       return null
     }
     return { status: 'operator_stopped_after_checkpoint' }
+  }
+
+  private async stopAfterSingleEpochIfRequested(
+    terminal: ReconstructedEpoch | null,
+  ): Promise<MissionHostRunResult | null> {
+    if (
+      terminal === null ||
+      (terminal.state !== 'checkpointed' && terminal.state !== 'failed_before_checkpoint')
+    ) {
+      return null
+    }
+    if (!await this.consumeSingleEpochCanaryIntent()) {
+      return null
+    }
+    return { status: 'operator_stopped_after_single_epoch' }
   }
 
   private async beginExplicitForceStop(
@@ -5611,20 +5637,24 @@ export class MissionHost {
   private async runEpoch(
     reconstruction: JsonObject,
     signal?: AbortSignal,
-  ): Promise<EpochMonitorResult> {
+  ): Promise<EpochRunResult> {
     const launchContract = missionLaunchContract(reconstruction, this.config)
     const objective = launchContract.objective
     const workspaceRoot = await this.allocateGoalWorkspace()
     await requireFreshGoalWorkspace(this.config, workspaceRoot)
-    return this.withBoundary(workspaceRoot, async (boundary) => {
+    let runExecutiveEpochId: string | null = null
+    let runRootThreadId: string | null = null
+    const result = await this.withBoundary<EpochMonitorResult>(workspaceRoot, async (boundary) => {
       const planned = await this.planEpoch(objective, workspaceRoot)
       let identity: BoundedGoalEpochIdentity
       try {
         await this.authorizeEpoch(planned, signal)
+        runExecutiveEpochId = planned.executiveEpochId
         identity = await boundary.startBoundedGoalEpoch(
           this.goalRequest(launchContract, reconstruction, workspaceRoot),
           signal,
         )
+        runRootThreadId = identity.threadId
       } catch (error) {
         if (this.activeGoal?.threadId !== null && this.activeGoal?.phase !== 'authorized') {
           try {
@@ -5711,6 +5741,25 @@ export class MissionHost {
         throw error
       }
     }, signal)
+    if (result.status !== 'completed') {
+      return result
+    }
+    const terminal = epochFromReconstruction(result.reconstruction)
+    const exactRunTerminal =
+      !signal?.aborted &&
+      !this.explicitForceStopRequested &&
+      runExecutiveEpochId !== null &&
+      runRootThreadId !== null &&
+      terminal !== null &&
+      (terminal.state === 'checkpointed' || terminal.state === 'failed_before_checkpoint') &&
+      terminal.executiveEpochId === runExecutiveEpochId &&
+      terminal.epochThreadId === runRootThreadId
+        ? terminal
+        : null
+    return {
+      ...result,
+      singleEpochCanaryTerminal: exactRunTerminal,
+    }
   }
 
   private async resumeSuspendedGoal(
@@ -6110,6 +6159,9 @@ export class MissionHost {
         return { status: 'usage_limited' }
       }
       reconstruction = result.reconstruction
+      const singleEpochStop = await this.stopAfterSingleEpochIfRequested(
+        result.singleEpochCanaryTerminal,
+      )
       if (!missionIsEffective(reconstruction)) {
         this.publishSemanticStop(reconstruction)
         return { status: 'stopped_semantically' }
@@ -6121,6 +6173,9 @@ export class MissionHost {
       const checkpointStop = await this.stopAfterCheckpointIfRequested(reconstruction)
       if (checkpointStop) {
         return checkpointStop
+      }
+      if (singleEpochStop) {
+        return singleEpochStop
       }
     }
     return { status: 'operator_stopped' }

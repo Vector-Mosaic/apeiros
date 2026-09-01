@@ -47,6 +47,7 @@ import {
   type CodexEpochBoundaryFactory,
   type MissionHostState,
   type MissionHostStateStore,
+  type SingleEpochCanaryIntentConsumer,
 } from './mission-host.js'
 import type {
   AgentCommunicationsNotification,
@@ -587,6 +588,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
   openCandidateA1: JsonObject[] = []
   admittedResult: unknown = null
   malformedCandidateNotificationProjection = false
+  nextLatestExecutiveEpochOverride: JsonObject | null | undefined
 
   private readonly nativeCaptureRefs = new Set<string>()
   private readonly exactEvidenceRevisions = new Map<string, {
@@ -844,7 +846,10 @@ class FakeOwnerBridge implements MissionOwnerBridge {
       })
     }
     let latestExecutiveEpoch = this.latestExecutiveEpoch
-    if (
+    if (this.nextLatestExecutiveEpochOverride !== undefined) {
+      latestExecutiveEpoch = this.nextLatestExecutiveEpochOverride
+      this.nextLatestExecutiveEpochOverride = undefined
+    } else if (
       this.checkpointPreterminalEpoch !== null &&
       this.staleCheckpointReadbacksRemaining > 0
     ) {
@@ -4222,6 +4227,7 @@ interface Harness {
   store: MemoryStateStore
   boundaryFactory: ScriptedBoundaryFactory
   allocateWorkspace: () => Promise<string>
+  allocatedWorkspaces: string[]
 }
 
 async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
@@ -4608,9 +4614,11 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
     reasoningEffort: 'ultra',
   }
   let workspaceSequence = 0
+  const allocatedWorkspaces: string[] = []
   const allocateWorkspace = async (): Promise<string> => {
     const workspace = path.join(goalsRoot, `epoch-${workspaceSequence++}`)
     await fs.promises.mkdir(workspace)
+    allocatedWorkspaces.push(workspace)
     return workspace
   }
   const bridge = new FakeOwnerBridge()
@@ -4622,6 +4630,7 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
     store,
     boundaryFactory: new ScriptedBoundaryFactory([...scenarios], runtimeDir),
     allocateWorkspace,
+    allocatedWorkspaces,
   }
 }
 
@@ -4629,6 +4638,7 @@ function createHost(
   harness: Harness,
   notificationSink: MissionNotificationSink | null = null,
   consumeCheckpointStopIntent: CheckpointStopIntentConsumer = async () => false,
+  consumeSingleEpochCanaryIntent: SingleEpochCanaryIntentConsumer = async () => false,
 ): MissionHost {
   return new MissionHost(
     harness.config,
@@ -4639,6 +4649,7 @@ function createHost(
     harness.allocateWorkspace,
     notificationSink,
     consumeCheckpointStopIntent,
+    consumeSingleEpochCanaryIntent,
   )
 }
 
@@ -5117,6 +5128,278 @@ test('restart consumes a checkpoint-stop intent before admitting a successor', a
     assert.equal(harness.store.state.activeGoal, null)
   } finally {
     await cleanup(harness)
+  }
+})
+
+test('single-epoch canary waits through transient live blocking and stops after the exact checkpointed epoch', async () => {
+  const harness = await createHarness([
+    {
+      kind: 'checkpoint',
+      workerCount: 0,
+      missionContinuation: 'continue',
+      transientBlockedSameTurnBeforeCheckpoint: true,
+    },
+    { kind: 'semantic_stop' },
+  ])
+  let pending = true
+  let consumeCalls = 0
+  try {
+    const result = await createHost(harness, null, undefined, async () => {
+      consumeCalls += 1
+      if (!pending) {
+        return false
+      }
+      pending = false
+      return true
+    }).run()
+    const reconstruction = await harness.bridge.reconstruct()
+    const terminal = reconstruction.latest_executive_epoch
+    const boundary = harness.boundaryFactory.boundaries[0]
+    assert.ok(isRecordForTest(terminal))
+    assert.ok(boundary)
+
+    assert.equal(result.status, 'operator_stopped_after_single_epoch')
+    assert.equal(pending, false)
+    assert.equal(consumeCalls, 1)
+    assert.deepEqual(
+      {
+        executiveEpochId: terminal.executive_epoch_id,
+        state: terminal.state,
+        rootThreadId: terminal.goal_thread_id,
+      },
+      {
+        executiveEpochId: 'epoch.0',
+        state: 'checkpointed',
+        rootThreadId: 'thread.0',
+      },
+    )
+    assert.deepEqual(boundary.monitorEvents, [
+      { kind: 'goal_state', status: 'active', activeTurnId: 'turn.thread.0' },
+      { kind: 'goal_state', status: 'blocked', activeTurnId: 'turn.thread.0' },
+      { kind: 'same_turn_normal_activity', status: 'blocked', activeTurnId: 'turn.thread.0' },
+    ])
+    assert.equal(boundary.rootToolResultPayloads[0]?.status, 'ok')
+    assert.deepEqual(boundary.checkpointTerminalHandoffs, ['owner_checkpoint'])
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
+    assert.equal(harness.allocatedWorkspaces.length, 1)
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.equal(harness.boundaryFactory.boundaries.length, 1)
+    assert.equal(harness.store.state.activeGoal, null)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('single-epoch canary stops after the exact failed-before-checkpoint epoch without admitting a successor', async () => {
+  const harness = await createHarness([
+    { kind: 'blocked_without_checkpoint' },
+    { kind: 'semantic_stop' },
+  ])
+  let consumeCalls = 0
+  try {
+    const result = await createHost(harness, null, undefined, async () => {
+      consumeCalls += 1
+      return true
+    }).run()
+    const reconstruction = await harness.bridge.reconstruct()
+    const terminal = reconstruction.latest_executive_epoch
+    assert.ok(isRecordForTest(terminal))
+    assert.ok(isRecordForTest(terminal.reconciliation))
+
+    assert.equal(result.status, 'operator_stopped_after_single_epoch')
+    assert.equal(consumeCalls, 1)
+    assert.deepEqual(
+      {
+        executiveEpochId: terminal.executive_epoch_id,
+        state: terminal.state,
+        rootThreadId: terminal.goal_thread_id,
+        failureReason: terminal.reconciliation.failure_reason,
+      },
+      {
+        executiveEpochId: 'epoch.0',
+        state: 'failed_before_checkpoint',
+        rootThreadId: 'thread.0',
+        failureReason: 'boundary_failure',
+      },
+    )
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
+    assert.equal(harness.allocatedWorkspaces.length, 1)
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.equal(harness.boundaryFactory.boundaries.length, 1)
+    assert.equal(harness.store.state.activeGoal, null)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('single-epoch canary never consumes a terminal predecessor and instead stops after one newly run epoch', async () => {
+  const harness = await createHarness([
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
+    { kind: 'semantic_stop' },
+  ])
+  harness.bridge.seedCheckpoint('thread.predecessor', 'continue', 'epoch.predecessor')
+  let consumeCalls = 0
+  try {
+    const result = await createHost(harness, null, undefined, async () => {
+      consumeCalls += 1
+      return true
+    }).run()
+    const reconstruction = await harness.bridge.reconstruct()
+    const terminal = reconstruction.latest_executive_epoch
+    assert.ok(isRecordForTest(terminal))
+
+    assert.equal(result.status, 'operator_stopped_after_single_epoch')
+    assert.equal(consumeCalls, 1)
+    assert.equal(terminal.executive_epoch_id, 'epoch.0')
+    assert.notEqual(terminal.executive_epoch_id, 'epoch.predecessor')
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
+    assert.equal(harness.allocatedWorkspaces.length, 1)
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('single-epoch canary may remain unarmed for one terminal and consume after a later single run', async () => {
+  const harness = await createHarness([
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
+    { kind: 'semantic_stop' },
+  ])
+  let consumeCalls = 0
+  try {
+    const result = await createHost(harness, null, undefined, async () => {
+      consumeCalls += 1
+      return consumeCalls === 2
+    }).run()
+
+    assert.equal(result.status, 'operator_stopped_after_single_epoch')
+    assert.equal(consumeCalls, 2)
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0', 'epoch.1'])
+    assert.equal(harness.allocatedWorkspaces.length, 2)
+    assert.equal(harness.boundaryFactory.requests.length, 2)
+    assert.equal(harness.boundaryFactory.boundaries.length, 2)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('consumed single-epoch canary is one-shot and a later Host start follows ordinary unarmed behavior', async () => {
+  const harness = await createHarness([
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
+    { kind: 'semantic_stop' },
+  ])
+  let pending = true
+  let consumeCalls = 0
+  const consumeSingleEpochCanary = async (): Promise<boolean> => {
+    consumeCalls += 1
+    if (!pending) {
+      return false
+    }
+    pending = false
+    return true
+  }
+  try {
+    const canaryResult = await createHost(
+      harness,
+      null,
+      undefined,
+      consumeSingleEpochCanary,
+    ).run()
+
+    assert.equal(canaryResult.status, 'operator_stopped_after_single_epoch')
+    assert.equal(pending, false)
+    assert.equal(consumeCalls, 1)
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
+    assert.equal(harness.allocatedWorkspaces.length, 1)
+
+    const laterResult = await createHost(
+      harness,
+      null,
+      undefined,
+      consumeSingleEpochCanary,
+    ).run()
+
+    assert.equal(laterResult.status, 'stopped_semantically')
+    assert.equal(consumeCalls, 2)
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0', 'epoch.1'])
+    assert.equal(harness.allocatedWorkspaces.length, 2)
+    assert.equal(harness.boundaryFactory.requests.length, 2)
+    assert.equal(harness.boundaryFactory.boundaries.length, 2)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('single-epoch canary rejects a stale predecessor terminal returned by an unmaterialized run', async () => {
+  const harness = await createHarness([{ kind: 'pre_identity_start_failure' }])
+  harness.bridge.seedCheckpoint('thread.predecessor', 'continue', 'epoch.predecessor')
+  const predecessorReconstruction = await harness.bridge.reconstruct()
+  const predecessorTerminal = predecessorReconstruction.latest_executive_epoch
+  assert.ok(isRecordForTest(predecessorTerminal))
+  harness.bridge.failAuthorizationResponseAfterCommit = true
+  harness.bridge.onAuthorize = () => {
+    harness.bridge.setMissionState('held', false)
+    harness.bridge.nextLatestExecutiveEpochOverride = structuredClone(predecessorTerminal)
+  }
+  let consumeCalls = 0
+  try {
+    const result = await createHost(harness, null, undefined, async () => {
+      consumeCalls += 1
+      return true
+    }).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(consumeCalls, 0)
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
+    assert.equal(harness.allocatedWorkspaces.length, 1)
+    assert.equal(harness.boundaryFactory.boundaries.length, 1)
+    assert.equal(harness.boundaryFactory.requests.length, 0)
+    assert.equal(harness.store.state.activeGoal, null)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('semantic closeout and checkpoint-stop retain result precedence while settling single-epoch canary', async () => {
+  const semanticHarness = await createHarness([{
+    kind: 'checkpoint',
+    workerCount: 0,
+    missionContinuation: 'closeout',
+  }])
+  let semanticCanaryCalls = 0
+  try {
+    const result = await createHost(semanticHarness, null, undefined, async () => {
+      semanticCanaryCalls += 1
+      return true
+    }).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(semanticCanaryCalls, 1)
+  } finally {
+    await cleanup(semanticHarness)
+  }
+
+  const checkpointHarness = await createHarness([
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
+    { kind: 'semantic_stop' },
+  ])
+  let checkpointCanaryCalls = 0
+  try {
+    const result = await createHost(
+      checkpointHarness,
+      null,
+      async () => true,
+      async () => {
+        checkpointCanaryCalls += 1
+        return true
+      },
+    ).run()
+
+    assert.equal(result.status, 'operator_stopped_after_checkpoint')
+    assert.equal(checkpointCanaryCalls, 1)
+  } finally {
+    await cleanup(checkpointHarness)
   }
 })
 
@@ -7368,6 +7651,7 @@ test('explicit force-stop terminalizes an active bound Goal', async () => {
   const harness = await createHarness([])
   const boundaryFactory = new SignalBlockingBoundaryFactory('read')
   const controller = new AbortController()
+  let canaryConsumeCalls = 0
   const host = new MissionHost(
     harness.config,
     () => harness.bridge,
@@ -7375,6 +7659,12 @@ test('explicit force-stop terminalizes an active bound Goal', async () => {
     harness.store,
     async () => {},
     harness.allocateWorkspace,
+    null,
+    async () => false,
+    async () => {
+      canaryConsumeCalls += 1
+      return true
+    },
   )
   try {
     const running = host.run(controller.signal)
@@ -7384,6 +7674,7 @@ test('explicit force-stop terminalizes an active bound Goal', async () => {
     const result = await running
 
     assert.equal(result.status, 'operator_stopped')
+    assert.equal(canaryConsumeCalls, 0)
     assert.deepEqual(boundaryFactory.boundary?.stopCalls, [
       { threadId: 'thread.signal-cancellation', reason: 'explicit_force_stop' },
     ])
@@ -8538,6 +8829,7 @@ test('blocked idle Goal failure stays local when unchanged Strategy continues to
     assert.equal(result.status, 'stopped_semantically')
     assert.equal(harness.store.state.activeGoal, null)
     assert.deepEqual(harness.bridge.authorizations, ['epoch.0', 'epoch.1'])
+    assert.equal(harness.allocatedWorkspaces.length, 2)
     assert.equal(harness.boundaryFactory.requests.length, 2)
     assert.deepEqual(
       harness.bridge.failures.map(({ reconciliation }) => reconciliation.failure_reason),

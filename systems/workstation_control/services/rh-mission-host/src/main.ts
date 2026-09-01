@@ -49,6 +49,7 @@ const SAFE_JSON_RPC_METHODS = new Set([
 ])
 const FORCE_STOP_PENDING_FILE = 'force-stop.pending'
 const CHECKPOINT_STOP_PENDING_FILE = 'checkpoint-stop.pending'
+const SINGLE_EPOCH_CANARY_PENDING_FILE = 'single-epoch-canary.pending'
 
 type PendingForceStopReconciler = Pick<MissionHost, 'reconcilePendingExplicitForceStop'>
 
@@ -69,8 +70,12 @@ export async function consumePendingForceStop(
   await fs.promises.unlink(markerPath)
 }
 
-export async function consumePendingCheckpointStop(runtimeDir: string): Promise<boolean> {
-  const markerPath = path.join(runtimeDir, CHECKPOINT_STOP_PENDING_FILE)
+async function consumePendingEmptyMarker(
+  runtimeDir: string,
+  markerName: string,
+  invalidMarkerBehavior: 'ignore' | 'reject' = 'ignore',
+): Promise<boolean> {
+  const markerPath = path.join(runtimeDir, markerName)
   let details: fs.Stats
   try {
     details = await fs.promises.lstat(markerPath)
@@ -81,6 +86,9 @@ export async function consumePendingCheckpointStop(runtimeDir: string): Promise<
     throw error
   }
   if (!details.isFile() || details.isSymbolicLink() || details.size !== 0) {
+    if (invalidMarkerBehavior === 'reject') {
+      throw new Error('single-epoch canary marker must be an empty regular file')
+    }
     return false
   }
   try {
@@ -92,6 +100,14 @@ export async function consumePendingCheckpointStop(runtimeDir: string): Promise<
     throw error
   }
   return true
+}
+
+export async function consumePendingCheckpointStop(runtimeDir: string): Promise<boolean> {
+  return consumePendingEmptyMarker(runtimeDir, CHECKPOINT_STOP_PENDING_FILE)
+}
+
+export async function consumePendingSingleEpochCanary(runtimeDir: string): Promise<boolean> {
+  return consumePendingEmptyMarker(runtimeDir, SINGLE_EPOCH_CANARY_PENDING_FILE, 'reject')
 }
 
 function safeTerminationSignal(value: unknown): string | null {
@@ -256,6 +272,7 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
     undefined,
     notificationSink,
     () => consumePendingCheckpointStop(config.runtimeDir),
+    () => consumePendingSingleEpochCanary(config.runtimeDir),
   )
   await consumePendingForceStop(config.runtimeDir, createHost)
   const host = createHost()
