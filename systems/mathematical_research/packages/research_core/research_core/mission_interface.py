@@ -6392,7 +6392,7 @@ class MissionInterface:
             tuple[str, int, str], CandidateA1StoreBinding
         ],
     ) -> list[Mapping[str, Any]]:
-        """Read exact owner revisions or raw artifacts requested by handle."""
+        """Read exact owner revisions, Epoch summaries, or raw artifacts by handle."""
 
         artifact_inventory: dict[
             tuple[str, int], tuple[Mapping[str, Any], Mapping[str, Any]]
@@ -6410,6 +6410,37 @@ class MissionInterface:
         selected: list[Mapping[str, Any]] = []
         for handle in handles:
             kind, identity, revision = self._parse_retrieval_id(handle)
+            if kind == "epoch":
+                if revision is not None:
+                    raise MissionInterfaceError(
+                        "mission_interface_request_invalid",
+                        "selected Executive Epoch readback requires its exact "
+                        "unversioned event-chain handle.",
+                    )
+                epoch_chain = self._store.read_executive_epoch_events(
+                    executive_epoch_id=handle,
+                    mission_id=self._mission_id,
+                )
+                if not epoch_chain:
+                    raise StaleCommandError(
+                        "selected Executive Epoch is absent from current Mission custody"
+                    )
+                epoch_summary = self._compact_executive_epoch(epoch_chain)
+                if (
+                    epoch_summary is None
+                    or epoch_summary["executive_epoch_id"] != handle
+                ):
+                    raise WorkspaceIntegrityError(
+                        "selected Executive Epoch readback identity drifted"
+                    )
+                selected.append(
+                    {
+                        "retrieval_handle": handle,
+                        "readback_kind": "executive_epoch_summary",
+                        "executive_epoch": epoch_summary,
+                    }
+                )
+                continue
             if kind in _RECOVERY_OWNER_SUMMARY_FIELDS:
                 if revision is None:
                     raise MissionInterfaceError(
@@ -6528,8 +6559,8 @@ class MissionInterface:
             if kind != "capture-artifact" or revision is not None:
                 raise MissionInterfaceError(
                     "mission_interface_request_invalid",
-                    "selected recovery readback accepts current owner, exact OPEN-A1 "
-                    "Candidate, or raw artifact handles only.",
+                    "selected recovery readback accepts an exact Executive Epoch, "
+                    "current owner, exact OPEN-A1 Candidate, or raw artifact handle only.",
                 )
             capture_id, artifact_ordinal = (
                 self._parse_raw_capture_artifact_identity(identity)
@@ -6603,14 +6634,14 @@ class MissionInterface:
         return selected
 
     @staticmethod
-    def _compact_latest_executive_epoch(
+    def _compact_executive_epoch(
         epoch_chain: Any,
     ) -> Mapping[str, Any] | None:
         if epoch_chain is None:
             return None
         if not epoch_chain:
             raise WorkspaceIntegrityError(
-                "latest Executive Epoch read returned an empty chain"
+                "Executive Epoch read returned an empty chain"
             )
         authorized = epoch_chain[0]
         bound = next(
@@ -7083,7 +7114,7 @@ class MissionInterface:
                     "admitted_result": deep_thaw(admitted_result),
                 },
                 "latest_executive_epoch": (
-                    self._compact_latest_executive_epoch(epoch_chain)
+                    self._compact_executive_epoch(epoch_chain)
                 ),
             }
             if selection_requested:
