@@ -15,6 +15,7 @@ import type {
   GoalEpochDescendantToolGrantRevocation,
   GoalEpochDirectChildToolGrantTarget,
   GoalEpochDirectChildToolGrantTargetInput,
+  GoalEpochDiagnosticEvent,
   GoalEpochNativeMaterialObservation,
   GoalEpochOperationContext,
   GoalEpochState,
@@ -142,6 +143,7 @@ export interface CodexEpochBoundary {
 }
 
 export interface CodexEpochBoundaryCallbacks {
+  onGoalEpochDiagnostic(event: GoalEpochDiagnosticEvent): void
   onDynamicToolCall(
     call: DynamicToolCall,
     context: GoalEpochOperationContext,
@@ -3795,6 +3797,7 @@ export class MissionHost {
 
   private callbacks(): CodexEpochBoundaryCallbacks {
     return {
+      onGoalEpochDiagnostic: (event) => this.onGoalEpochDiagnostic(event),
       onDynamicToolCall: (call, context) => this.onDynamicToolCall(call, context),
       onNativeMaterialObserved: (observation, context) =>
         this.onNativeMaterialObserved(observation, context),
@@ -3802,6 +3805,62 @@ export class MissionHost {
       onMissionFence: (context) => this.onMissionFence(context),
       onEpochIdentityMaterialized: (identity) => this.onEpochIdentityMaterialized(identity),
       onDescendantToolGrantRevoked: (event) => this.onDescendantToolGrantRevoked(event),
+    }
+  }
+
+  private onGoalEpochDiagnostic(event: GoalEpochDiagnosticEvent): void {
+    try {
+      const active = this.activeGoal
+      const executiveEpochId =
+        active?.threadId === event.rootThreadId && active.executiveEpochId !== null
+          ? active.executiveEpochId
+          : this.historicalEpochBindings.get(event.rootThreadId) ?? null
+      if (executiveEpochId === null) {
+        process.stderr.write(`${JSON.stringify({
+          status: 'warning',
+          system: 'workstation_control',
+          component: 'rh_mission_host',
+          event: 'rh_mission.goal_lifecycle_diagnostic_unbound',
+          mission_id: this.config.missionId,
+          diagnostic_sequence: event.sequence,
+          diagnostic_kind: event.kind,
+          root_thread_id: event.rootThreadId,
+        })}\n`)
+        return
+      }
+      process.stderr.write(`${JSON.stringify({
+        status: 'info',
+        system: 'workstation_control',
+        component: 'rh_mission_host',
+        event: 'rh_mission.goal_lifecycle_diagnostic',
+        mission_id: this.config.missionId,
+        executive_epoch_id: executiveEpochId,
+        diagnostic_sequence: event.sequence,
+        diagnostic_kind: event.kind,
+        root_thread_id: event.rootThreadId,
+        active_turn_id: event.activeTurnId,
+        turn_id: event.turnId,
+        prior_goal_status: event.priorGoalStatus,
+        new_goal_status: event.newGoalStatus,
+        transition_source: event.transitionSource,
+        transition_category: event.transitionCategory,
+        app_server_event_category: event.appServerEventCategory,
+        error_category: event.errorCategory,
+        error_subtype: event.errorSubtype,
+        error_class: event.errorClass,
+        error_code: event.errorCode,
+        error_will_retry: event.errorWillRetry,
+        error_associated_with_root_turn: event.errorAssociatedWithRootTurn,
+        same_turn_activity_after_error: event.sameTurnActivityAfterError,
+        same_turn_activity_after_blocked: event.sameTurnActivityAfterBlocked,
+        compaction_event_category: event.compactionEventCategory,
+        blocked_recovered_without_host_intervention:
+          event.blockedRecoveredWithoutHostIntervention,
+        root_turn_terminal_status: event.rootTurnTerminalStatus,
+        host_turn_interrupt_requested: event.hostTurnInterruptRequested,
+      })}\n`)
+    } catch {
+      // Operational telemetry must never change Goal lifecycle behavior.
     }
   }
 

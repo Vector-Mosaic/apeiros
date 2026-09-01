@@ -52,6 +52,69 @@ export type ThreadGoal = {
   updatedAt: number
 }
 
+export type GoalEpochDiagnosticTransitionSource =
+  | 'app_server_notification'
+  | 'host_issued_mutation'
+  | 'readback'
+
+export type GoalEpochDiagnosticErrorSubtype =
+  | 'contextWindowExceeded'
+  | 'sessionBudgetExceeded'
+  | 'usageLimitExceeded'
+  | 'serverOverloaded'
+  | 'cyberPolicy'
+  | 'misalignmentPolicyViolation'
+  | 'httpConnectionFailed'
+  | 'responseStreamConnectionFailed'
+  | 'internalServerError'
+  | 'unauthorized'
+  | 'badRequest'
+  | 'threadRollbackFailed'
+  | 'sandboxError'
+  | 'responseStreamDisconnected'
+  | 'responseTooManyFailedAttempts'
+  | 'activeTurnNotSteerableReview'
+  | 'activeTurnNotSteerableCompact'
+  | 'other'
+  | 'unclassified'
+
+export type GoalEpochDiagnosticEventKind =
+  | 'goal_status_transition'
+  | 'app_server_error'
+  | 'same_turn_activity_after_transition'
+  | 'context_management'
+  | 'root_turn_terminal'
+  | 'host_turn_interrupt_requested'
+
+export type GoalEpochDiagnosticEvent = Readonly<{
+  sequence: number
+  kind: GoalEpochDiagnosticEventKind
+  rootThreadId: string
+  activeTurnId: string | null
+  turnId: string | null
+  priorGoalStatus: ThreadGoalStatus | null
+  newGoalStatus: ThreadGoalStatus | null
+  transitionSource: GoalEpochDiagnosticTransitionSource | null
+  transitionCategory: 'thread/goal/updated' | 'thread/goal/set' | 'thread/goal/get' | null
+  appServerEventCategory: string | null
+  errorCategory: 'app_server_turn_error' | null
+  errorSubtype: GoalEpochDiagnosticErrorSubtype | null
+  errorClass: 'TurnError' | null
+  errorCode: number | null
+  errorWillRetry: boolean | null
+  errorAssociatedWithRootTurn: boolean | null
+  sameTurnActivityAfterError: boolean | null
+  sameTurnActivityAfterBlocked: boolean | null
+  compactionEventCategory:
+    | 'context_compaction_started'
+    | 'context_compaction_completed'
+    | 'thread_compacted'
+    | null
+  blockedRecoveredWithoutHostIntervention: boolean | null
+  rootTurnTerminalStatus: 'completed' | 'failed' | 'interrupted' | null
+  hostTurnInterruptRequested: boolean
+}>
+
 /** Process-wide policy inherited by the root Goal and its native children. */
 export type GoalProcessConfig = {
   permissionProfileId: string
@@ -402,6 +465,7 @@ export type CodexAppServerBoundaryOptions = {
     context: GoalEpochOperationContext,
   ) => Promise<GoalEpochNativeMaterialCustodyOutcome | void>
   onGoalEpochIdentityMaterialized?: (identity: GoalEpochMaterializedIdentity) => Promise<void>
+  onGoalEpochDiagnostic?: (event: GoalEpochDiagnosticEvent) => void
   onDescendantToolGrantRevoked?: (
     event: GoalEpochDescendantToolGrantRevocation,
   ) => Promise<void>
@@ -480,7 +544,24 @@ type GoalRuntime = {
   pendingAgentMessages: PendingNativeAgentMessage[]
   materials: Map<string, GoalEpochNativeMaterialObservation>
   pendingMaterials: Map<string, Promise<GoalEpochNativeMaterialCustodyOutcome | void>>
+  diagnostic: {
+    sequence: number
+    blockedTurnId: string | null
+    errorTurnId: string | null
+    sameTurnActivityAfterBlockedEmitted: boolean
+    sameTurnActivityAfterErrorEmitted: boolean
+    hostInterventionAfterBlocked: boolean
+    pendingReadbackTransition: {
+      priorStatus: ThreadGoalStatus | null
+      newStatus: ThreadGoalStatus
+    } | null
+  }
 }
+
+type GoalEpochDiagnosticEventInput = Readonly<
+  Pick<GoalEpochDiagnosticEvent, 'kind'> &
+    Partial<Omit<GoalEpochDiagnosticEvent, 'sequence' | 'kind' | 'rootThreadId' | 'activeTurnId'>>
+>
 
 type CachedDynamicToolCall = {
   fingerprint: string
@@ -1618,6 +1699,104 @@ function boundaryErrorLogFields(error: unknown): Record<string, unknown> {
   return { error_class: error instanceof Error ? 'Error' : 'UnknownError' }
 }
 
+const SAFE_CODEX_ERROR_SUBTYPES = new Set<GoalEpochDiagnosticErrorSubtype>([
+  'contextWindowExceeded',
+  'sessionBudgetExceeded',
+  'usageLimitExceeded',
+  'serverOverloaded',
+  'cyberPolicy',
+  'misalignmentPolicyViolation',
+  'httpConnectionFailed',
+  'responseStreamConnectionFailed',
+  'internalServerError',
+  'unauthorized',
+  'badRequest',
+  'threadRollbackFailed',
+  'sandboxError',
+  'responseStreamDisconnected',
+  'responseTooManyFailedAttempts',
+  'other',
+])
+
+const NORMAL_ROOT_ACTIVITY_METHODS = new Set([
+  'hook/started',
+  'hook/completed',
+  'turn/diff/updated',
+  'turn/plan/updated',
+  'rawResponseItem/completed',
+  'rawResponse/completed',
+  'item/agentMessage/delta',
+  'item/plan/delta',
+  'item/commandExecution/outputDelta',
+  'item/commandExecution/terminalInteraction',
+  'item/fileChange/outputDelta',
+  'item/fileChange/patchUpdated',
+  'item/mcpToolCall/progress',
+  'item/reasoning/summaryTextDelta',
+  'item/reasoning/summaryPartAdded',
+  'item/reasoning/textDelta',
+  'thread/tokenUsage/updated',
+])
+
+function safeCodexErrorInfo(value: unknown): Readonly<{
+  subtype: GoalEpochDiagnosticErrorSubtype
+  code: number | null
+}> {
+  if (
+    typeof value === 'string' &&
+    SAFE_CODEX_ERROR_SUBTYPES.has(value as GoalEpochDiagnosticErrorSubtype)
+  ) {
+    return { subtype: value as GoalEpochDiagnosticErrorSubtype, code: null }
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return { subtype: 'unclassified', code: null }
+  }
+  const entries = Object.entries(value)
+  if (entries.length !== 1) {
+    return { subtype: 'unclassified', code: null }
+  }
+  const [key, detail] = entries[0]!
+  if (key === 'activeTurnNotSteerable') {
+    const turnKind = (detail as { turnKind?: unknown } | null)?.turnKind
+    return {
+      subtype:
+        turnKind === 'review'
+          ? 'activeTurnNotSteerableReview'
+          : turnKind === 'compact'
+            ? 'activeTurnNotSteerableCompact'
+            : 'unclassified',
+      code: null,
+    }
+  }
+  if (!SAFE_CODEX_ERROR_SUBTYPES.has(key as GoalEpochDiagnosticErrorSubtype)) {
+    return { subtype: 'unclassified', code: null }
+  }
+  const statusCode = (detail as { httpStatusCode?: unknown } | null)?.httpStatusCode
+  return {
+    subtype: key as GoalEpochDiagnosticErrorSubtype,
+    code:
+      typeof statusCode === 'number' &&
+      Number.isSafeInteger(statusCode) &&
+      statusCode >= 100 &&
+      statusCode <= 599
+        ? statusCode
+        : null,
+  }
+}
+
+function rootNotificationIdentity(message: any): Readonly<{
+  threadId: string | null
+  turnId: string | null
+}> {
+  return {
+    threadId:
+      typeof message?.params?.threadId === 'string' && message.params.threadId.length > 0
+        ? message.params.threadId
+        : null,
+    turnId: extractTurnId(message?.params),
+  }
+}
+
 export class CodexAppServerBoundary
   extends EventEmitter
   implements CodexBoundary, CodexGoalEpochBoundary
@@ -2518,11 +2697,204 @@ export class CodexAppServerBoundary
     }
   }
 
+  private emitGoalEpochDiagnostic(
+    runtime: GoalRuntime,
+    input: GoalEpochDiagnosticEventInput,
+  ): void {
+    if (!this.options.onGoalEpochDiagnostic) {
+      return
+    }
+    const event: GoalEpochDiagnosticEvent = {
+      sequence: ++runtime.diagnostic.sequence,
+      kind: input.kind,
+      rootThreadId: runtime.threadId,
+      activeTurnId: runtime.activeTurnId,
+      turnId: input.turnId ?? null,
+      priorGoalStatus: input.priorGoalStatus ?? null,
+      newGoalStatus: input.newGoalStatus ?? null,
+      transitionSource: input.transitionSource ?? null,
+      transitionCategory: input.transitionCategory ?? null,
+      appServerEventCategory: input.appServerEventCategory ?? null,
+      errorCategory: input.errorCategory ?? null,
+      errorSubtype: input.errorSubtype ?? null,
+      errorClass: input.errorClass ?? null,
+      errorCode: input.errorCode ?? null,
+      errorWillRetry: input.errorWillRetry ?? null,
+      errorAssociatedWithRootTurn: input.errorAssociatedWithRootTurn ?? null,
+      sameTurnActivityAfterError: input.sameTurnActivityAfterError ?? null,
+      sameTurnActivityAfterBlocked: input.sameTurnActivityAfterBlocked ?? null,
+      compactionEventCategory: input.compactionEventCategory ?? null,
+      blockedRecoveredWithoutHostIntervention:
+        input.blockedRecoveredWithoutHostIntervention ?? null,
+      rootTurnTerminalStatus: input.rootTurnTerminalStatus ?? null,
+      hostTurnInterruptRequested: input.hostTurnInterruptRequested ?? false,
+    }
+    try {
+      this.options.onGoalEpochDiagnostic(event)
+    } catch (error) {
+      this.logger.error(
+        'bridge.boundary.goal_epoch_diagnostic_failed',
+        boundaryErrorLogFields(error),
+      )
+    }
+  }
+
+  private observeGoalStatus(
+    runtime: GoalRuntime,
+    goal: ThreadGoal,
+    source: GoalEpochDiagnosticTransitionSource,
+    category: GoalEpochDiagnosticEvent['transitionCategory'],
+    turnId: string | null,
+  ): void {
+    const priorStatus = runtime.goal?.status ?? null
+    if (source === 'host_issued_mutation' && runtime.diagnostic.blockedTurnId !== null) {
+      runtime.diagnostic.hostInterventionAfterBlocked = true
+    }
+    runtime.goal = goal
+    if (priorStatus === goal.status) {
+      const pendingReadback = runtime.diagnostic.pendingReadbackTransition
+      if (
+        source === 'app_server_notification' &&
+        pendingReadback?.newStatus === goal.status
+      ) {
+        if (goal.status === 'blocked' && turnId !== null) {
+          runtime.diagnostic.blockedTurnId = turnId
+        }
+        runtime.diagnostic.pendingReadbackTransition = null
+        this.emitGoalEpochDiagnostic(runtime, {
+          kind: 'goal_status_transition',
+          turnId,
+          priorGoalStatus: pendingReadback.priorStatus,
+          newGoalStatus: pendingReadback.newStatus,
+          transitionSource: source,
+          transitionCategory: category,
+          appServerEventCategory: 'thread/goal/updated',
+        })
+      }
+      return
+    }
+    runtime.diagnostic.pendingReadbackTransition =
+      source === 'readback'
+        ? { priorStatus, newStatus: goal.status }
+        : null
+    if (goal.status === 'blocked') {
+      runtime.diagnostic.blockedTurnId = turnId ?? runtime.activeTurnId
+      runtime.diagnostic.sameTurnActivityAfterBlockedEmitted = false
+      runtime.diagnostic.hostInterventionAfterBlocked = false
+    }
+    const recoveredWithoutHostIntervention =
+      priorStatus === 'blocked' && goal.status !== 'blocked'
+        ? source === 'host_issued_mutation'
+          ? false
+          : !runtime.diagnostic.hostInterventionAfterBlocked
+        : null
+    this.emitGoalEpochDiagnostic(runtime, {
+      kind: 'goal_status_transition',
+      turnId,
+      priorGoalStatus: priorStatus,
+      newGoalStatus: goal.status,
+      transitionSource: source,
+      transitionCategory: category,
+      appServerEventCategory:
+        source === 'app_server_notification' ? 'thread/goal/updated' : null,
+      blockedRecoveredWithoutHostIntervention: recoveredWithoutHostIntervention,
+    })
+  }
+
+  private observeRootDiagnosticNotification(message: any): void {
+    const method = typeof message?.method === 'string' ? message.method : null
+    if (!method) {
+      return
+    }
+    const { threadId, turnId } = rootNotificationIdentity(message)
+    const runtime = threadId ? this.activeGoals.get(threadId) : null
+    if (!runtime) {
+      return
+    }
+    if (method === 'error') {
+      const errorInfo = safeCodexErrorInfo(message?.params?.error?.codexErrorInfo)
+      runtime.diagnostic.errorTurnId = turnId
+      runtime.diagnostic.sameTurnActivityAfterErrorEmitted = false
+      this.emitGoalEpochDiagnostic(runtime, {
+        kind: 'app_server_error',
+        turnId,
+        appServerEventCategory: method,
+        errorCategory: 'app_server_turn_error',
+        errorSubtype: errorInfo.subtype,
+        errorClass: 'TurnError',
+        errorCode: errorInfo.code,
+        errorWillRetry:
+          typeof message?.params?.willRetry === 'boolean' ? message.params.willRetry : null,
+        errorAssociatedWithRootTurn:
+          turnId !== null &&
+          (turnId === runtime.activeTurnId || turnId === runtime.diagnostic.blockedTurnId),
+      })
+      return
+    }
+    const isItemLifecycle = method === 'item/started' || method === 'item/completed'
+    if (isItemLifecycle && message?.params?.item?.type === 'contextCompaction') {
+      this.emitGoalEpochDiagnostic(runtime, {
+        kind: 'context_management',
+        turnId,
+        appServerEventCategory: method,
+        compactionEventCategory:
+          method === 'item/started'
+            ? 'context_compaction_started'
+            : 'context_compaction_completed',
+      })
+      return
+    }
+    if (method === 'thread/compacted') {
+      this.emitGoalEpochDiagnostic(runtime, {
+        kind: 'context_management',
+        turnId,
+        appServerEventCategory: method,
+        compactionEventCategory: 'thread_compacted',
+      })
+      return
+    }
+    if (method === 'turn/completed') {
+      const status = message?.params?.turn?.status
+      this.emitGoalEpochDiagnostic(runtime, {
+        kind: 'root_turn_terminal',
+        turnId,
+        appServerEventCategory: method,
+        rootTurnTerminalStatus:
+          status === 'failed' ? 'failed' : status === 'interrupted' ? 'interrupted' : 'completed',
+      })
+      return
+    }
+    if (!NORMAL_ROOT_ACTIVITY_METHODS.has(method) && !isItemLifecycle) {
+      return
+    }
+    const afterError =
+      turnId !== null &&
+      turnId === runtime.diagnostic.errorTurnId &&
+      !runtime.diagnostic.sameTurnActivityAfterErrorEmitted
+    const afterBlocked =
+      turnId !== null &&
+      turnId === runtime.diagnostic.blockedTurnId &&
+      !runtime.diagnostic.sameTurnActivityAfterBlockedEmitted
+    if (!afterError && !afterBlocked) {
+      return
+    }
+    runtime.diagnostic.sameTurnActivityAfterErrorEmitted ||= afterError
+    runtime.diagnostic.sameTurnActivityAfterBlockedEmitted ||= afterBlocked
+    this.emitGoalEpochDiagnostic(runtime, {
+      kind: 'same_turn_activity_after_transition',
+      turnId,
+      appServerEventCategory: method,
+      sameTurnActivityAfterError: afterError ? true : null,
+      sameTurnActivityAfterBlocked: afterBlocked ? true : null,
+    })
+  }
+
   protected async handleNotification(message: any): Promise<void> {
     const method = typeof message?.method === 'string' ? message.method : null
     if (!method || this.activeGoals.size === 0) {
       return
     }
+    this.observeRootDiagnosticNotification(message)
     if (method === 'model/rerouted' || method === 'thread/settings/updated') {
       const threadId = message?.params?.threadId
       const binding = typeof threadId === 'string' ? this.findBinding(threadId) : null
@@ -2615,7 +2987,13 @@ export class CodexAppServerBoundary
       if (goal.threadId !== runtime.threadId || goal.objective !== runtime.expectedObjective) {
         throw new GoalEpochMissionConsistencyError('Goal update changed the bounded objective')
       }
-      runtime.goal = goal
+      this.observeGoalStatus(
+        runtime,
+        goal,
+        'app_server_notification',
+        'thread/goal/updated',
+        extractTurnId(message?.params),
+      )
       if (goal.status !== 'active') {
         runtime.acceptingTools = false
       }
@@ -3007,6 +3385,15 @@ export class CodexAppServerBoundary
       pendingAgentMessages: [],
       materials: new Map(),
       pendingMaterials: new Map(),
+      diagnostic: {
+        sequence: 0,
+        blockedTurnId: null,
+        errorTurnId: null,
+        sameTurnActivityAfterBlockedEmitted: false,
+        sameTurnActivityAfterErrorEmitted: false,
+        hostInterventionAfterBlocked: false,
+        pendingReadbackTransition: null,
+      },
     }
   }
 
@@ -3160,7 +3547,13 @@ export class CodexAppServerBoundary
       ) {
         throw new Error('thread/goal/set did not preserve the bounded Goal objective')
       }
-      runtime.goal = goal
+      this.observeGoalStatus(
+        runtime,
+        goal,
+        'host_issued_mutation',
+        'thread/goal/set',
+        null,
+      )
       if (signal?.aborted) {
         await this.containCancelledGoal(threadId, signal)
         throw cancellationError(signal, 'Goal activation reconciliation')
@@ -3347,7 +3740,13 @@ export class CodexAppServerBoundary
       ) {
         throw new Error('thread/goal/set did not reactivate the exact suspended Goal')
       }
-      runtime.goal = activated
+      this.observeGoalStatus(
+        runtime,
+        activated,
+        'host_issued_mutation',
+        'thread/goal/set',
+        null,
+      )
       const requestSignalStop = (): void => {
         signalStopPromise ??= this.containCancelledGoal(threadId, signal!)
         void signalStopPromise.catch(() => undefined)
@@ -3564,13 +3963,13 @@ export class CodexAppServerBoundary
         null,
       ),
     ])
-    if (goal) {
-      runtime.goal = goal
-    }
     const thread = extractThreadResult(read)?.thread
     if (thread) {
       runtime.threadStatus = thread.status
       runtime.activeTurnId ??= latestActiveTurnId(thread)
+    }
+    if (goal) {
+      this.observeGoalStatus(runtime, goal, 'readback', 'thread/goal/get', null)
     }
     return structuredClone(this.stateFromRuntime(runtime))
   }
@@ -3657,6 +4056,15 @@ export class CodexAppServerBoundary
       }
       const rootTurnId = await this.currentTurnId(runtime.threadId, runtime.activeTurnId)
       if (rootTurnId) {
+        if (runtime.diagnostic.blockedTurnId !== null) {
+          runtime.diagnostic.hostInterventionAfterBlocked = true
+        }
+        this.emitGoalEpochDiagnostic(runtime, {
+          kind: 'host_turn_interrupt_requested',
+          turnId: rootTurnId,
+          transitionSource: 'host_issued_mutation',
+          hostTurnInterruptRequested: true,
+        })
         await this.request('turn/interrupt', { threadId: runtime.threadId, turnId: rootTurnId })
       }
       runtime.activeTurnId = null
@@ -3725,6 +4133,15 @@ export class CodexAppServerBoundary
       pendingAgentMessages: [],
       materials: new Map(),
       pendingMaterials: new Map(),
+      diagnostic: {
+        sequence: 0,
+        blockedTurnId: null,
+        errorTurnId: null,
+        sameTurnActivityAfterBlockedEmitted: false,
+        sameTurnActivityAfterErrorEmitted: false,
+        hostInterventionAfterBlocked: false,
+        pendingReadbackTransition: null,
+      },
     }
     this.activeGoals.set(threadId, runtime)
     return runtime
@@ -3866,6 +4283,13 @@ export class CodexAppServerBoundary
           ) {
             throw new Error('thread/goal/set did not preserve the suspended Goal')
           }
+          this.observeGoalStatus(
+            runtime!,
+            goal,
+            'host_issued_mutation',
+            'thread/goal/set',
+            null,
+          )
         } catch (error) {
           goalError = error
         }
@@ -4138,6 +4562,13 @@ export class CodexAppServerBoundary
         )
         if (paused) {
           goal = coerceThreadGoal(extractThreadResult(paused).goal)
+          this.observeGoalStatus(
+            runtime!,
+            goal,
+            'host_issued_mutation',
+            'thread/goal/set',
+            null,
+          )
         }
       }
       if (goal && reason === 'usage_limited') {

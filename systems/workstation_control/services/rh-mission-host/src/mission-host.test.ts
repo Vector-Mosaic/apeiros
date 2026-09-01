@@ -11,6 +11,7 @@ import {
   GoalEpochCancelledError,
   type GoalEpochDescendantToolGrantBinding,
   type GoalEpochDescendantToolGrantInput,
+  type GoalEpochDiagnosticEvent,
   type GoalEpochOperationContext,
   type GoalEpochStopReason,
 } from '../../../packages/codex-thread-core/dist/index.js'
@@ -3942,6 +3943,7 @@ class ScriptedBoundary {
 
 class ScriptedBoundaryFactory implements CodexEpochBoundaryFactory {
   readonly boundaries: ScriptedBoundary[] = []
+  readonly callbackSets: CodexEpochBoundaryCallbacks[] = []
   readonly requests: Record<string, unknown>[] = []
   readonly resumeRequests: Array<{ threadId: string; request: Record<string, unknown> }> = []
   retainedLargePage: LargePageDescriptor | null = null
@@ -3961,6 +3963,7 @@ class ScriptedBoundaryFactory implements CodexEpochBoundaryFactory {
     if (!scenario) {
       throw new Error('no scripted Boundary scenario remains')
     }
+    this.callbackSets.push(callbacks)
     const boundary = new ScriptedBoundary(
       workspaceRoot,
       this.runtimeDir,
@@ -8357,6 +8360,85 @@ test('Strategy continue at a blocked idle Goal starts a fresh successor', async 
     assert.equal(harness.bridge.authorizations.length, 2)
     assert.equal(harness.boundaryFactory.requests.length, 2)
     assert.equal(harness.bridge.failures.length, 0)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('Goal lifecycle diagnostics retain the exact Mission and Executive Epoch binding', async () => {
+  const harness = await createHarness([
+    { kind: 'semantic_stop' },
+  ])
+  try {
+    await createHost(harness).run()
+    const callbacks = harness.boundaryFactory.callbackSets[0]
+    assert.ok(callbacks)
+    const diagnostic: GoalEpochDiagnosticEvent = {
+      sequence: 7,
+      kind: 'app_server_error',
+      rootThreadId: 'thread.0',
+      activeTurnId: 'turn.thread.0',
+      turnId: 'turn.thread.0',
+      priorGoalStatus: 'active',
+      newGoalStatus: 'blocked',
+      transitionSource: 'app_server_notification',
+      transitionCategory: 'thread/goal/updated',
+      appServerEventCategory: 'error',
+      errorCategory: 'app_server_turn_error',
+      errorSubtype: 'responseStreamDisconnected',
+      errorClass: 'TurnError',
+      errorCode: 503,
+      errorWillRetry: false,
+      errorAssociatedWithRootTurn: true,
+      sameTurnActivityAfterError: true,
+      sameTurnActivityAfterBlocked: true,
+      compactionEventCategory: 'context_compaction_started',
+      blockedRecoveredWithoutHostIntervention: null,
+      rootTurnTerminalStatus: null,
+      hostTurnInterruptRequested: false,
+    }
+    const stderr: string[] = []
+    const originalWrite = process.stderr.write
+    process.stderr.write = ((chunk: unknown) => {
+      stderr.push(Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk))
+      return true
+    }) as typeof process.stderr.write
+    try {
+      callbacks.onGoalEpochDiagnostic(diagnostic)
+    } finally {
+      process.stderr.write = originalWrite
+    }
+
+    assert.deepEqual(JSON.parse(stderr.join('').trim()), {
+      status: 'info',
+      system: 'workstation_control',
+      component: 'rh_mission_host',
+      event: 'rh_mission.goal_lifecycle_diagnostic',
+      mission_id: 'mission.example.rh.fixture6',
+      executive_epoch_id: 'epoch.0',
+      diagnostic_sequence: 7,
+      diagnostic_kind: 'app_server_error',
+      root_thread_id: 'thread.0',
+      active_turn_id: 'turn.thread.0',
+      turn_id: 'turn.thread.0',
+      prior_goal_status: 'active',
+      new_goal_status: 'blocked',
+      transition_source: 'app_server_notification',
+      transition_category: 'thread/goal/updated',
+      app_server_event_category: 'error',
+      error_category: 'app_server_turn_error',
+      error_subtype: 'responseStreamDisconnected',
+      error_class: 'TurnError',
+      error_code: 503,
+      error_will_retry: false,
+      error_associated_with_root_turn: true,
+      same_turn_activity_after_error: true,
+      same_turn_activity_after_blocked: true,
+      compaction_event_category: 'context_compaction_started',
+      blocked_recovered_without_host_intervention: null,
+      root_turn_terminal_status: null,
+      host_turn_interrupt_requested: false,
+    })
   } finally {
     await cleanup(harness)
   }

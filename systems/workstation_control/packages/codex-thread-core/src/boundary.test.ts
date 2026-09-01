@@ -17,6 +17,7 @@ import {
   type CodexAppServerBoundaryOptions,
   type DynamicToolCallResult,
   type GoalEpochCapabilitySelections,
+  type GoalEpochDiagnosticEvent,
   type GoalEpochDescendantToolGrantRevocation,
   type GoalEpochNativeMaterialObservation,
   type GoalEpochOperationContext,
@@ -2653,6 +2654,288 @@ test('completion keeps available child output despite irrelevant thread projecti
     ),
     true,
   )
+})
+
+test('Goal diagnostics capture active to blocked while the root turn remains active', async () => {
+  const diagnostics: GoalEpochDiagnosticEvent[] = []
+  const boundary = new FakeGoalBoundary({
+    onGoalEpochDiagnostic: (event) => diagnostics.push(event),
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  diagnostics.length = 0
+
+  const blockedGoal = boundary.setGoalStatus(ROOT_THREAD_ID, 'blocked')
+  await boundary.deliver({
+    method: 'thread/goal/updated',
+    params: { threadId: ROOT_THREAD_ID, turnId: ROOT_TURN_ID, goal: blockedGoal },
+  })
+
+  assert.deepEqual(diagnostics, [
+    {
+      sequence: 2,
+      kind: 'goal_status_transition',
+      rootThreadId: ROOT_THREAD_ID,
+      activeTurnId: ROOT_TURN_ID,
+      turnId: ROOT_TURN_ID,
+      priorGoalStatus: 'active',
+      newGoalStatus: 'blocked',
+      transitionSource: 'app_server_notification',
+      transitionCategory: 'thread/goal/updated',
+      appServerEventCategory: 'thread/goal/updated',
+      errorCategory: null,
+      errorSubtype: null,
+      errorClass: null,
+      errorCode: null,
+      errorWillRetry: null,
+      errorAssociatedWithRootTurn: null,
+      sameTurnActivityAfterError: null,
+      sameTurnActivityAfterBlocked: null,
+      compactionEventCategory: null,
+      blockedRecoveredWithoutHostIntervention: null,
+      rootTurnTerminalStatus: null,
+      hostTurnInterruptRequested: false,
+    },
+  ])
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('Goal diagnostics retain the causal notification when readback observes blocked first', async () => {
+  const diagnostics: GoalEpochDiagnosticEvent[] = []
+  const boundary = new FakeGoalBoundary({
+    onGoalEpochDiagnostic: (event) => diagnostics.push(event),
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  diagnostics.length = 0
+
+  const blockedGoal = boundary.setGoalStatus(ROOT_THREAD_ID, 'blocked')
+  await boundary.readGoalEpochState(ROOT_THREAD_ID)
+  await boundary.deliver({
+    method: 'thread/goal/updated',
+    params: { threadId: ROOT_THREAD_ID, turnId: ROOT_TURN_ID, goal: blockedGoal },
+  })
+
+  assert.deepEqual(
+    diagnostics.map((event) => ({
+      sequence: event.sequence,
+      prior: event.priorGoalStatus,
+      next: event.newGoalStatus,
+      source: event.transitionSource,
+      activeTurnId: event.activeTurnId,
+      turnId: event.turnId,
+    })),
+    [
+      {
+        sequence: 2,
+        prior: 'active',
+        next: 'blocked',
+        source: 'readback',
+        activeTurnId: ROOT_TURN_ID,
+        turnId: null,
+      },
+      {
+        sequence: 3,
+        prior: 'active',
+        next: 'blocked',
+        source: 'app_server_notification',
+        activeTurnId: ROOT_TURN_ID,
+        turnId: ROOT_TURN_ID,
+      },
+    ],
+  )
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('Goal diagnostics capture blocked after the root turn becomes inactive', async () => {
+  const diagnostics: GoalEpochDiagnosticEvent[] = []
+  const boundary = new FakeGoalBoundary({
+    onGoalEpochDiagnostic: (event) => diagnostics.push(event),
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  await boundary.deliver({
+    method: 'turn/completed',
+    params: {
+      threadId: ROOT_THREAD_ID,
+      turn: { id: ROOT_TURN_ID, status: 'failed' },
+    },
+  })
+  diagnostics.length = 0
+
+  const blockedGoal = boundary.setGoalStatus(ROOT_THREAD_ID, 'blocked')
+  await boundary.deliver({
+    method: 'thread/goal/updated',
+    params: { threadId: ROOT_THREAD_ID, turnId: ROOT_TURN_ID, goal: blockedGoal },
+  })
+
+  assert.equal(diagnostics.length, 1)
+  assert.equal(diagnostics[0]!.kind, 'goal_status_transition')
+  assert.equal(diagnostics[0]!.priorGoalStatus, 'active')
+  assert.equal(diagnostics[0]!.newGoalStatus, 'blocked')
+  assert.equal(diagnostics[0]!.activeTurnId, null)
+  assert.equal(diagnostics[0]!.turnId, ROOT_TURN_ID)
+  await boundary.finalizeCompletedGoalEpoch(ROOT_THREAD_ID)
+})
+
+test('Goal diagnostics preserve blocked, Error, compaction, and continued-activity order safely', async () => {
+  const diagnostics: GoalEpochDiagnosticEvent[] = []
+  const boundary = new FakeGoalBoundary({
+    onGoalEpochDiagnostic: (event) => diagnostics.push(event),
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  diagnostics.length = 0
+
+  const blockedGoal = boundary.setGoalStatus(ROOT_THREAD_ID, 'blocked')
+  await boundary.deliver({
+    method: 'thread/goal/updated',
+    params: { threadId: ROOT_THREAD_ID, turnId: ROOT_TURN_ID, goal: blockedGoal },
+  })
+  await boundary.deliver({
+    method: 'error',
+    params: {
+      threadId: ROOT_THREAD_ID,
+      turnId: ROOT_TURN_ID,
+      willRetry: false,
+      error: {
+        message: 'private provider text must not be retained',
+        additionalDetails: { raw: 'private payload' },
+        codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 503 } },
+      },
+    },
+  })
+  await boundary.deliver({
+    method: 'item/started',
+    params: {
+      threadId: ROOT_THREAD_ID,
+      turnId: ROOT_TURN_ID,
+      item: { id: 'private-item-id', type: 'contextCompaction' },
+    },
+  })
+  await boundary.deliver({
+    method: 'thread/tokenUsage/updated',
+    params: { threadId: ROOT_THREAD_ID, turnId: ROOT_TURN_ID, tokenUsage: {} },
+  })
+
+  assert.deepEqual(
+    diagnostics.map((event) => [event.sequence, event.kind]),
+    [
+      [2, 'goal_status_transition'],
+      [3, 'app_server_error'],
+      [4, 'context_management'],
+      [5, 'same_turn_activity_after_transition'],
+    ],
+  )
+  assert.deepEqual(
+    diagnostics.find((event) => event.kind === 'app_server_error'),
+    {
+      sequence: 3,
+      kind: 'app_server_error',
+      rootThreadId: ROOT_THREAD_ID,
+      activeTurnId: ROOT_TURN_ID,
+      turnId: ROOT_TURN_ID,
+      priorGoalStatus: null,
+      newGoalStatus: null,
+      transitionSource: null,
+      transitionCategory: null,
+      appServerEventCategory: 'error',
+      errorCategory: 'app_server_turn_error',
+      errorSubtype: 'responseStreamDisconnected',
+      errorClass: 'TurnError',
+      errorCode: 503,
+      errorWillRetry: false,
+      errorAssociatedWithRootTurn: true,
+      sameTurnActivityAfterError: null,
+      sameTurnActivityAfterBlocked: null,
+      compactionEventCategory: null,
+      blockedRecoveredWithoutHostIntervention: null,
+      rootTurnTerminalStatus: null,
+      hostTurnInterruptRequested: false,
+    },
+  )
+  const activity = diagnostics.at(-1)!
+  assert.equal(activity.appServerEventCategory, 'thread/tokenUsage/updated')
+  assert.equal(activity.sameTurnActivityAfterError, true)
+  assert.equal(activity.sameTurnActivityAfterBlocked, true)
+  assert.equal(diagnostics[2]!.compactionEventCategory, 'context_compaction_started')
+  const serialized = JSON.stringify(diagnostics)
+  assert.doesNotMatch(serialized, /private provider text|private payload|private-item-id/)
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('Goal diagnostics distinguish Host mutations from turn-attributed App Server transitions', async () => {
+  const diagnostics: GoalEpochDiagnosticEvent[] = []
+  const boundary = new FakeGoalBoundary({
+    onGoalEpochDiagnostic: (event) => diagnostics.push(event),
+  })
+  await boundary.startBoundedGoalEpoch(request())
+
+  const hostActivation = diagnostics.find(
+    (event) => event.transitionCategory === 'thread/goal/set',
+  )!
+  assert.equal(hostActivation.transitionSource, 'host_issued_mutation')
+  assert.equal(hostActivation.turnId, null)
+
+  const blockedGoal = boundary.setGoalStatus(ROOT_THREAD_ID, 'blocked')
+  await boundary.deliver({
+    method: 'thread/goal/updated',
+    params: { threadId: ROOT_THREAD_ID, turnId: ROOT_TURN_ID, goal: blockedGoal },
+  })
+  const recoveredGoal = boundary.setGoalStatus(ROOT_THREAD_ID, 'active')
+  await boundary.deliver({
+    method: 'thread/goal/updated',
+    params: { threadId: ROOT_THREAD_ID, turnId: null, goal: recoveredGoal },
+  })
+
+  const appServerBlocked = diagnostics.find((event) => event.newGoalStatus === 'blocked')!
+  assert.equal(appServerBlocked.transitionSource, 'app_server_notification')
+  assert.equal(appServerBlocked.turnId, ROOT_TURN_ID)
+  const externallyOriginatedRecovery = diagnostics.find(
+    (event) => event.priorGoalStatus === 'blocked' && event.newGoalStatus === 'active',
+  )!
+  assert.equal(externallyOriginatedRecovery.transitionSource, 'app_server_notification')
+  assert.equal(externallyOriginatedRecovery.turnId, null)
+  assert.equal(externallyOriginatedRecovery.blockedRecoveredWithoutHostIntervention, true)
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('Goal diagnostics do not call recovery unassisted after a Host interrupt request', async () => {
+  const diagnostics: GoalEpochDiagnosticEvent[] = []
+  const boundary = new FakeGoalBoundary({
+    onGoalEpochDiagnostic: (event) => diagnostics.push(event),
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  const blockedGoal = boundary.setGoalStatus(ROOT_THREAD_ID, 'blocked')
+  await boundary.deliver({
+    method: 'thread/goal/updated',
+    params: { threadId: ROOT_THREAD_ID, turnId: ROOT_TURN_ID, goal: blockedGoal },
+  })
+
+  const interrupt = boundary.blockMethod('turn/interrupt')
+  const stopping = boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+  await waitUntil(
+    () => boundary.requests.some((entry) => entry.method === 'turn/interrupt'),
+    'Host root turn interrupt request',
+  )
+  const recoveredGoal = boundary.setGoalStatus(ROOT_THREAD_ID, 'active')
+  await boundary.deliver({
+    method: 'thread/goal/updated',
+    params: { threadId: ROOT_THREAD_ID, turnId: null, goal: recoveredGoal },
+  })
+
+  const recovery = diagnostics.find(
+    (event) => event.priorGoalStatus === 'blocked' && event.newGoalStatus === 'active',
+  )!
+  assert.equal(recovery.blockedRecoveredWithoutHostIntervention, false)
+  assert.equal(
+    diagnostics.some(
+      (event) =>
+        event.kind === 'host_turn_interrupt_requested' &&
+        event.turnId === ROOT_TURN_ID &&
+        event.hostTurnInterruptRequested,
+    ),
+    true,
+  )
+
+  interrupt.resolve()
+  await stopping
 })
 
 test('successful finalization accepts a blocked Goal after its root turn is inactive', async () => {
