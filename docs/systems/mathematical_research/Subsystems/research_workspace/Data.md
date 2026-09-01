@@ -56,7 +56,12 @@ and protected filesystem/network/credential exclusions. It contains no
 repository research budget or hidden expiry.
 
 Executive Epoch events retain authorization, Goal/workspace binding,
-checkpointed terminal, or exact failure-before-checkpoint fact.
+checkpointed terminal, or exact failure-before-checkpoint fact. Owner
+reconstruction can derive one compact current or historical summary from the
+validated event chain selected by its canonical `epoch:<sha256>` id. The
+summary contains only lifecycle, Goal thread, last project commit, checkpoint
+reference, and stored reconciliation. It does not return a transcript, prompt,
+tool output, or mathematical body.
 
 A Continuation Checkpoint binds current owner heads and a concise frontier:
 selected Evidence, causal Strategy, alternatives, unresolved questions, risks,
