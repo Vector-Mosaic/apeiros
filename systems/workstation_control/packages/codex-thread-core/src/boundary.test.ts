@@ -2699,6 +2699,157 @@ test('Goal diagnostics capture active to blocked while the root turn remains act
   await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
 
+test('transient blocked preserves live-root tool authority through activity and recovery', async () => {
+  const calls: string[] = []
+  const diagnostics: GoalEpochDiagnosticEvent[] = []
+  const boundary = new FakeGoalBoundary({
+    dynamicToolHandler: async (call) => {
+      calls.push(String(paramsOf(call.arguments).value))
+      return {
+        success: true,
+        contentItems: [{ type: 'inputText', text: 'preserved' }],
+      }
+    },
+    onGoalEpochDiagnostic: (event) => diagnostics.push(event),
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: [DYNAMIC_TOOL] }))
+  diagnostics.length = 0
+
+  const blockedGoal = boundary.setGoalStatus(ROOT_THREAD_ID, 'blocked')
+  await boundary.deliver({
+    method: 'thread/goal/updated',
+    params: { threadId: ROOT_THREAD_ID, turnId: ROOT_TURN_ID, goal: blockedGoal },
+  })
+  await boundary.deliver({
+    method: 'thread/tokenUsage/updated',
+    params: { threadId: ROOT_THREAD_ID, turnId: ROOT_TURN_ID, tokenUsage: {} },
+  })
+  await boundary.deliver(
+    dynamicToolRequest('blocked-tool-response', ROOT_THREAD_ID, 'blocked-tool-call', 'blocked'),
+  )
+
+  const recoveredGoal = boundary.setGoalStatus(ROOT_THREAD_ID, 'active')
+  await boundary.deliver({
+    method: 'thread/goal/updated',
+    params: { threadId: ROOT_THREAD_ID, turnId: ROOT_TURN_ID, goal: recoveredGoal },
+  })
+  await boundary.deliver(
+    dynamicToolRequest('recovered-tool-response', ROOT_THREAD_ID, 'recovered-tool-call', 'active'),
+  )
+
+  assert.deepEqual(calls, ['blocked', 'active'])
+  assert.deepEqual(
+    boundary.responses.slice(-2).map(({ result }) => result.success),
+    [true, true],
+  )
+  assert.equal(
+    diagnostics.some(
+      (event) =>
+        event.kind === 'same_turn_activity_after_transition' &&
+        event.turnId === ROOT_TURN_ID &&
+        event.sameTurnActivityAfterBlocked,
+    ),
+    true,
+  )
+  assert.equal(
+    diagnostics.some(
+      (event) =>
+        event.priorGoalStatus === 'blocked' &&
+        event.newGoalStatus === 'active' &&
+        event.activeTurnId === ROOT_TURN_ID &&
+        event.blockedRecoveredWithoutHostIntervention,
+    ),
+    true,
+  )
+
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('blocked root loses dynamic tool authority once its root turn is inactive', async () => {
+  let toolCalls = 0
+  const boundary = new FakeGoalBoundary({
+    dynamicToolHandler: async () => {
+      toolCalls += 1
+      return {
+        success: true,
+        contentItems: [{ type: 'inputText', text: 'must not execute' }],
+      }
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: [DYNAMIC_TOOL] }))
+  await boundary.deliver({
+    method: 'turn/completed',
+    params: {
+      threadId: ROOT_THREAD_ID,
+      turn: { id: ROOT_TURN_ID, status: 'completed' },
+    },
+  })
+  const blockedGoal = boundary.setGoalStatus(ROOT_THREAD_ID, 'blocked')
+  await boundary.deliver({
+    method: 'thread/goal/updated',
+    params: { threadId: ROOT_THREAD_ID, turnId: ROOT_TURN_ID, goal: blockedGoal },
+  })
+
+  await boundary.deliver(
+    dynamicToolRequest('inactive-tool-response', ROOT_THREAD_ID, 'inactive-tool-call', 'inactive'),
+  )
+
+  assert.equal(toolCalls, 0)
+  assert.equal(boundary.responses.at(-1)?.result.success, false)
+  assert.match(
+    boundary.responses.at(-1)?.result.contentItems[0]?.text ?? '',
+    /outside the active Goal authority/,
+  )
+  const observed = await boundary.readGoalEpochState(ROOT_THREAD_ID)
+  assert.equal(observed.goal?.status, 'blocked')
+  assert.equal(observed.activeTurnId, null)
+
+  await boundary.finalizeCompletedGoalEpoch(ROOT_THREAD_ID)
+})
+
+test('transient blocked authorizes only the exact live root turn', async () => {
+  const calls: string[] = []
+  const boundary = new FakeGoalBoundary({
+    dynamicToolHandler: async (call) => {
+      calls.push(String(paramsOf(call.arguments).value))
+      return {
+        success: true,
+        contentItems: [{ type: 'inputText', text: 'preserved' }],
+      }
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: [DYNAMIC_TOOL] }))
+  const blockedGoal = boundary.setGoalStatus(ROOT_THREAD_ID, 'blocked')
+  await boundary.deliver({
+    method: 'thread/goal/updated',
+    params: { threadId: ROOT_THREAD_ID, turnId: ROOT_TURN_ID, goal: blockedGoal },
+  })
+
+  await boundary.deliver(
+    dynamicToolRequest(
+      'late-turn-tool-response',
+      ROOT_THREAD_ID,
+      'late-turn-tool-call',
+      'late',
+      DYNAMIC_TOOL.name,
+      'prior-root-turn',
+    ),
+  )
+  await boundary.deliver(
+    dynamicToolRequest('live-turn-tool-response', ROOT_THREAD_ID, 'live-turn-tool-call', 'live'),
+  )
+
+  assert.deepEqual(calls, ['live'])
+  assert.equal(boundary.responses.at(-2)?.result.success, false)
+  assert.match(
+    boundary.responses.at(-2)?.result.contentItems[0]?.text ?? '',
+    /outside the active Goal authority/,
+  )
+  assert.equal(boundary.responses.at(-1)?.result.success, true)
+
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
 test('Goal diagnostics retain the causal notification when readback observes blocked first', async () => {
   const diagnostics: GoalEpochDiagnosticEvent[] = []
   const boundary = new FakeGoalBoundary({

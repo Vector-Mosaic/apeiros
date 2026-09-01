@@ -2994,9 +2994,10 @@ export class CodexAppServerBoundary
         'thread/goal/updated',
         extractTurnId(message?.params),
       )
-      if (goal.status !== 'active') {
-        runtime.acceptingTools = false
-      }
+      runtime.acceptingTools =
+        !runtime.stopping &&
+        runtime.activeTurnId !== null &&
+        (goal.status === 'active' || goal.status === 'blocked')
       if (goal.status === 'usageLimited') {
         this.scheduleSuspension(runtime.threadId)
       }
@@ -3089,6 +3090,7 @@ export class CodexAppServerBoundary
       binding &&
       !descendant &&
       binding.runtime.acceptingTools &&
+      binding.runtime.activeTurnId === call.turnId &&
       !DESCENDANT_TOOL_NAME_SET.has(call.tool) &&
       binding.runtime.toolNames.has(call.tool) &&
       dynamicToolHandler,

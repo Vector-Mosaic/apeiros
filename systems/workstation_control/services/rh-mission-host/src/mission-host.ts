@@ -5597,7 +5597,11 @@ export class MissionHost {
         const suspended = await this.suspendActive(boundary)
         return this.resultFromSuspension(suspended)
       }
-      if (!observed.goal || ['paused', 'blocked'].includes(observed.goal.status)) {
+      if (
+        !observed.goal ||
+        observed.goal.status === 'paused' ||
+        (observed.goal.status === 'blocked' && observed.activeTurnId === null)
+      ) {
         throw new Error(`Executive Epoch reached non-success terminal ${observed.goal?.status ?? 'goal_absent'}`)
       }
       await this.sleep(this.config.pollIntervalMs)

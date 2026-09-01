@@ -213,6 +213,7 @@ type EpochScenario =
       terminalGoalStatus?: 'complete' | 'blocked'
       goalRemainsActiveAfterCheckpoint?: boolean
       goalBecomesUsageLimitedAfterCheckpoint?: boolean
+      transientBlockedSameTurnBeforeCheckpoint?: boolean
       recoverRejectedNativeMaterial?: boolean
       attemptPredecessorCaptureRecovery?: 'exact' | 'omitted_lineage' | 'wrong_channel'
     }>
@@ -1709,6 +1710,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
 class ScriptedBoundary {
   private request: Record<string, unknown> | null = null
   private acted = false
+  private monitorReadCount = 0
   private readonly operationController = new AbortController()
   actFailure: string | null = null
   largeReadResult: JsonObject | null = null
@@ -1724,6 +1726,11 @@ class ScriptedBoundary {
     threadId: string
     reason: string
     recovery: { phase: 'pending' | 'registered'; expectedObjective: string }
+  }> = []
+  readonly monitorEvents: Array<{
+    kind: 'goal_state' | 'same_turn_normal_activity'
+    status: 'active' | 'blocked'
+    activeTurnId: string
   }> = []
   readonly directChildThreadIds = new Set<string>()
   readonly installedHistoricalGrants: GoalEpochDescendantToolGrantBinding[] = []
@@ -3802,8 +3809,12 @@ class ScriptedBoundary {
     )
   }
 
-  private state(status: string): any {
-    const hasActiveTurn = status !== 'complete' && status !== 'blocked'
+  private state(status: string, activeTurnIdOverride?: string | null): any {
+    const activeTurnId = activeTurnIdOverride === undefined
+      ? status !== 'complete' && status !== 'blocked'
+        ? `turn.${this.threadId}`
+        : null
+      : activeTurnIdOverride
     return {
       goal: {
         threadId: this.threadId,
@@ -3815,8 +3826,8 @@ class ScriptedBoundary {
         updatedAt: 1,
         workspaceRoot: this.workspaceRoot,
       },
-      threadStatus: hasActiveTurn ? 'active' : 'idle',
-      activeTurnId: hasActiveTurn ? `turn.${this.threadId}` : null,
+      threadStatus: activeTurnId === null ? 'idle' : 'active',
+      activeTurnId,
       descendants: [],
       nativeMaterialObservations: [],
     }
@@ -3874,6 +3885,36 @@ class ScriptedBoundary {
   }
 
   async readGoalEpochState(): Promise<any> {
+    this.monitorReadCount += 1
+    if (
+      this.scenario.kind === 'checkpoint' &&
+      this.scenario.transientBlockedSameTurnBeforeCheckpoint
+    ) {
+      const activeTurnId = `turn.${this.threadId}`
+      if (this.monitorReadCount === 1) {
+        this.monitorEvents.push({ kind: 'goal_state', status: 'active', activeTurnId })
+        return this.state('active', activeTurnId)
+      }
+      if (this.monitorReadCount === 2) {
+        this.monitorEvents.push({ kind: 'goal_state', status: 'blocked', activeTurnId })
+        return this.state('blocked', activeTurnId)
+      }
+      if (this.monitorReadCount === 3) {
+        await this.requireSuccessfulToolCall(
+          this.toolCall(
+            'rh_mission',
+            { operation: 'usage', input: {} },
+            'same-turn-activity-after-blocked',
+          ),
+        )
+        this.monitorEvents.push({
+          kind: 'same_turn_normal_activity',
+          status: 'blocked',
+          activeTurnId,
+        })
+        return this.state('blocked', activeTurnId)
+      }
+    }
     try {
       await this.act()
     } catch (error) {
@@ -8439,6 +8480,48 @@ test('Goal lifecycle diagnostics retain the exact Mission and Executive Epoch bi
       root_turn_terminal_status: null,
       host_turn_interrupt_requested: false,
     })
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('transient blocked live root continues same-turn activity to owner checkpoint without premature containment', async () => {
+  const harness = await createHarness([{
+    kind: 'checkpoint',
+    workerCount: 0,
+    missionContinuation: 'closeout',
+    transientBlockedSameTurnBeforeCheckpoint: true,
+  }])
+  try {
+    const result = await createHost(harness).run()
+    const boundary = harness.boundaryFactory.boundaries[0]
+    assert.ok(boundary)
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.deepEqual(boundary.monitorEvents, [
+      {
+        kind: 'goal_state',
+        status: 'active',
+        activeTurnId: 'turn.thread.0',
+      },
+      {
+        kind: 'goal_state',
+        status: 'blocked',
+        activeTurnId: 'turn.thread.0',
+      },
+      {
+        kind: 'same_turn_normal_activity',
+        status: 'blocked',
+        activeTurnId: 'turn.thread.0',
+      },
+    ])
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.equal(boundary.rootToolResultPayloads[0]?.status, 'ok')
+    assert.deepEqual(boundary.checkpointTerminalHandoffs, ['owner_checkpoint'])
+    assert.deepEqual(boundary.stopCalls, [
+      { threadId: 'thread.0', reason: 'owner_checkpoint' },
+    ])
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
   } finally {
     await cleanup(harness)
   }
