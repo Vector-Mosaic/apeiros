@@ -6348,6 +6348,73 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
         self._assert_checkpoint_rejected(epoch_id)
 
+    def test_reconstruct_selected_readback_recovers_historical_epoch_failure(
+        self,
+    ) -> None:
+        failed_epoch_id = self._authorize()
+        self._bind(failed_epoch_id)
+        failed = self.interface.record_direct_failed_executive_epoch_from_owner(
+            {
+                "executiveEpochId": failed_epoch_id,
+                "reconciliation": {
+                    "stage": "goal_runtime",
+                    "failure_reason": "Goal ended without a checkpoint.",
+                },
+            }
+        )
+        self.assertEqual(failed["state"], "failed_before_checkpoint")
+        failed_chain = self.store.read_executive_epoch_events(
+            executive_epoch_id=failed_epoch_id,
+            mission_id="mission.1",
+        )
+        successor_epoch_id = self._authorize()
+        metadata_before = dict(self.store.read_metadata())
+
+        handle = failed_epoch_id
+        reconstruction = self.interface.reconstruct(
+            selected_readback_handles=[handle]
+        )
+
+        self.assertEqual(
+            reconstruction["latest_executive_epoch"]["executive_epoch_id"],
+            successor_epoch_id,
+        )
+        self.assertEqual(
+            reconstruction["selected_readback"],
+            [
+                {
+                    "retrieval_handle": handle,
+                    "readback_kind": "executive_epoch_summary",
+                    "executive_epoch": {
+                        "executive_epoch_id": failed_epoch_id,
+                        "state": "failed_before_checkpoint",
+                        "goal_thread_id": self.goal_thread_id,
+                        "last_event_project_commit": failed_chain[-1][
+                            "project_commit_no"
+                        ],
+                        "checkpoint_ref": None,
+                        "reconciliation": {
+                            "stage": "goal_runtime",
+                            "failure_reason": "Goal ended without a checkpoint.",
+                        },
+                    },
+                }
+            ],
+        )
+        self.assertEqual(dict(self.store.read_metadata()), metadata_before)
+
+        with self.assertRaisesRegex(
+            MissionInterfaceError,
+            "unversioned event-chain handle",
+        ):
+            self.interface.reconstruct(
+                selected_readback_handles=[f"{handle}@1"]
+            )
+        with self.assertRaises(StaleCommandError):
+            self.interface.reconstruct(
+                selected_readback_handles=[f"epoch:{'f' * 64}"]
+            )
+
     def test_empty_checkpoint_requires_epoch_work_then_accepts_strategy_continue(
         self,
     ) -> None:
