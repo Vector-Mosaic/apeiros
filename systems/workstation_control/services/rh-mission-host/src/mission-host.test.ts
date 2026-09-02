@@ -39,8 +39,10 @@ import {
 } from './mission-bridge.js'
 import {
   HOST_STATE_SCHEMA_VERSION,
+  inspectMissionGoalLaunch,
   JsonMissionHostStateStore,
   MissionHost,
+  prospectiveGoalWorkspacePath,
   type CheckpointStopIntentConsumer,
   type CodexEpochBoundary,
   type CodexEpochBoundaryCallbacks,
@@ -4693,6 +4695,121 @@ async function makeFixtureTreeWritable(root: string): Promise<void> {
   }
   await fs.promises.chmod(root, 0o700)
 }
+
+for (const openingKind of ['initial', 'failed_recovery', 'historical_pause', 'canonical_closeout'] as const) {
+  test(`launch inspection exactly matches the live Host request for ${openingKind} without launching`, async () => {
+    const harness = await createHarness([{ kind: 'semantic_stop' }])
+    if (openingKind === 'failed_recovery') {
+      harness.bridge.seedFailure(null, 'boundary_failure', 'epoch.inspection-predecessor')
+      harness.bridge.recoveryRawCaptures = [{
+        capture_id: 'capture.inspection.retained',
+        capture_kind: 'output',
+        executive_epoch_id: 'epoch.inspection-predecessor',
+        observation_id: 'output.thread.inspection-child',
+        assignment_id: 'assignment.thread.inspection-child',
+        project_commit: 1,
+        retrieval_handle: 'capture:capture.inspection.retained',
+        late_classification: 'at_or_before_terminal',
+        artifacts: [],
+      }]
+    } else if (openingKind === 'historical_pause') {
+      harness.bridge.seedCheckpoint('thread.inspection-predecessor', 'pause', 'epoch.inspection-predecessor')
+    } else if (openingKind === 'canonical_closeout') {
+      harness.bridge.seedCheckpoint('thread.inspection-predecessor', 'continue', 'epoch.inspection-predecessor')
+      harness.bridge.admittedResult = structuredClone(ADMITTED_RESULT)
+    }
+    harness.bridge.missionPurpose.proof_standard = 'Exact Unicode fixture: \u{1f9ed} and \u{1f600}; no proof claim.'
+    const workspaceRoot = prospectiveGoalWorkspacePath(
+      harness.config,
+      'feedface-7c76-4f3e-871a-3ceeb0d2d772',
+    )
+    let allocations = 0
+    harness.allocateWorkspace = async () => {
+      allocations += 1
+      await fs.promises.mkdir(workspaceRoot)
+      harness.allocatedWorkspaces.push(workspaceRoot)
+      return workspaceRoot
+    }
+    try {
+      const reconstruction = await harness.bridge.reconstruct()
+      const inputBefore = structuredClone(reconstruction)
+      const storeBefore = structuredClone(harness.store.state)
+      const filesBefore = fs.readdirSync(harness.root, { recursive: true })
+      const inspection = inspectMissionGoalLaunch(harness.config, reconstruction, workspaceRoot)
+
+      assert.deepEqual(reconstruction, inputBefore)
+      assert.deepEqual(await harness.bridge.reconstruct(), inputBefore)
+      assert.deepEqual(harness.store.state, storeBefore)
+      assert.equal(harness.store.saves.length, 0)
+      assert.deepEqual(harness.bridge.authorizations, [])
+      assert.deepEqual(harness.bridge.bindings, [])
+      assert.deepEqual(harness.bridge.semantics, [])
+      assert.deepEqual(harness.bridge.failures, [])
+      assert.deepEqual(harness.boundaryFactory.requests, [])
+      assert.deepEqual(harness.boundaryFactory.resumeRequests, [])
+      assert.deepEqual(harness.boundaryFactory.boundaries, [])
+      assert.equal(allocations, 0)
+      assert.equal(fs.existsSync(workspaceRoot), false)
+      assert.deepEqual(fs.readdirSync(harness.root, { recursive: true }), filesBefore)
+      assert.equal(inspection.model, harness.config.expectedModel)
+      assert.equal(inspection.construction.request_json, JSON.stringify(inspection.request))
+      assert.deepEqual(JSON.parse(inspection.construction.request_json), inspection.request)
+      assert.equal(inspection.construction.closeout_only, openingKind === 'canonical_closeout')
+
+      const codepoints = Array.from(inspection.request.developerInstructions)
+      assert.ok(codepoints.length < inspection.request.developerInstructions.length)
+      const segments = inspection.construction.instruction_segments
+      assert.equal(segments[0]!.start_char, 0)
+      assert.equal(segments.at(-1)!.end_char, codepoints.length)
+      assert.equal(segments.map(({ start_char, end_char }) =>
+        codepoints.slice(start_char, end_char).join('')).join('\n'), inspection.request.developerInstructions)
+      for (let index = 1; index < segments.length; index += 1) {
+        assert.equal(segments[index]!.start_char, segments[index - 1]!.end_char + 1)
+        assert.equal(codepoints[segments[index - 1]!.end_char], '\n')
+      }
+      const opening = segments.find(({ kind }) => kind === 'strategic_recovery_opening')!
+      const openingText = codepoints.slice(opening.start_char, opening.end_char).join('')
+      assert.ok(openingText.startsWith('Current strategic recovery opening:\n'))
+      assert.doesNotThrow(() => JSON.parse(openingText.slice('Current strategic recovery opening:\n'.length)))
+      if (openingKind === 'failed_recovery') {
+        assert.match(inspection.request.developerInstructions, /Recovery-first task/)
+      } else if (openingKind === 'historical_pause') {
+        assert.match(inspection.request.developerInstructions, /reopens work from a historical Strategy pause/)
+      } else if (openingKind === 'canonical_closeout') {
+        assert.equal(segments.some(({ kind }) => kind === 'owner_orientation'), false)
+      }
+
+      const result = await createHost(harness).run()
+      assert.equal(result.status, 'stopped_semantically')
+      assert.equal(allocations, 1)
+      assert.equal(harness.boundaryFactory.requests.length, 1)
+      assert.deepEqual(harness.boundaryFactory.requests[0], inspection.request)
+    } finally {
+      await cleanup(harness)
+    }
+  })
+}
+
+test('prospective Goal workspace selection is pure and rejects noncanonical identities', async () => {
+  const harness = await createHarness([])
+  try {
+    const identity = 'feedface-7c76-4f3e-871a-3ceeb0d2d772'
+    const workspace = prospectiveGoalWorkspacePath(harness.config, identity)
+    assert.equal(workspace, path.join(harness.config.goalsRoot, `epoch-${identity}`))
+    assert.equal(fs.existsSync(workspace), false)
+    assert.deepEqual(fs.readdirSync(harness.config.goalsRoot), [])
+    for (const invalid of ['', '../escape', identity.toUpperCase(),
+      'feedface-553a-7636-8107-c04eeb3fc52f', 'feedface-bb89-4c0a-0a2d-c099728af6e5']) {
+      assert.throws(() => prospectiveGoalWorkspacePath(harness.config, invalid), /canonical UUIDv4/)
+    }
+    assert.deepEqual(fs.readdirSync(harness.config.goalsRoot), [])
+    assert.deepEqual(harness.allocatedWorkspaces, [])
+    assert.deepEqual(harness.bridge.authorizations, [])
+    assert.deepEqual(harness.store.saves, [])
+  } finally {
+    await cleanup(harness)
+  }
+})
 
 test('productive epoch uses adaptive functional pods and preserves useful worker material', async () => {
   const harness = await createHarness([
