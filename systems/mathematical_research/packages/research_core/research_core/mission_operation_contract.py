@@ -1333,7 +1333,12 @@ _HOST_RECOVERY_FACTS = _closed({
     "terminal_epochs": _array(_closed({"executive_epoch_id": _TEXT, "terminal_kind": _enum("checkpointed", "failed_before_checkpoint"),
         "project_commit": {"type": "integer", "minimum": 0}, "reconciliation": _nullable(_closed({"stage": _TEXT, "failure_reason": _TEXT}))})),
     "failed_output_attention": _closed({"state": _enum("none", "present"), "capture_count": {"type": "integer", "minimum": 0}, "artifact_count": {"type": "integer", "minimum": 0}, "retrieve_call": _nullable(_RETRIEVE_CALL)}),
-})
+    "canonical_authority": _closed({
+        "source_commit": {"type": "string", "pattern": r"^[0-9a-f]{40}(?![\s\S])"},
+        "canonical_state_sha256": _LOWER_SHA256,
+        "canonical_authority_digest": _LOWER_SHA256,
+    }),
+}, required=("checkpoint_project_commit", "observed_project_commit", "terminal_epochs", "failed_output_attention"))
 
 
 def executive_orientation_schema() -> Mapping[str, Any]:

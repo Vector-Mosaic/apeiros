@@ -3027,17 +3027,25 @@ class RhMissionCliTests(unittest.TestCase):
 
     def test_host_snapshot_canonical_source_is_read_only_private_open_dependency(self) -> None:
         calls = []
-        canonical = object()
-        source = {"repo_root": str(REPO_ROOT.resolve()), "source_commit": "a" * 40}
+        source = {"repo_root": str(REPO_ROOT.parent / ("b" * 40)), "release_sha": "b" * 40}
         snapshot = {"schema_version": "mathematical_research.mission_host_snapshot.v1", "reconstruction": {"private": "unchanged"}, "executive_orientation": _orientation_result()["result"]["orientation"], "host_recovery_facts": {"checkpoint_project_commit": None, "observed_project_commit": 1, "terminal_epochs": [], "failed_output_attention": {"state": "none", "capture_count": 0, "artifact_count": 0, "retrieve_call": None}}}
         facade = SimpleNamespace(host_snapshot=lambda: calls.append("snapshot") or snapshot)
-        with patch.object(TOOL, "load_canonical_snapshot", return_value=SimpleNamespace(ok=True, value=canonical)) as loaded, patch.object(TOOL.MissionInterface, "open", return_value=facade) as opened:
+        with patch.object(TOOL, "load_canonical_snapshot") as loaded, patch.object(TOOL.MissionInterface, "open", return_value=facade) as opened:
             result = TOOL._dispatch_host_bridge_attempt(workspace_root="C:\\rh-mission\\workspace", project_id="project.rh", mission_id="mission.1", action="host_snapshot", payload={"canonical_source": source})
         self.assertEqual(result, snapshot)
-        loaded.assert_called_once_with(source["repo_root"], source_commit=source["source_commit"])
-        opened.assert_called_once_with("C:\\rh-mission\\workspace", "project.rh", "mission.1", canonical_snapshot=canonical)
+        loaded.assert_not_called()
+        opened.assert_called_once_with("C:\\rh-mission\\workspace", "project.rh", "mission.1", canonical_repo_root=source["repo_root"])
         self.assertEqual(calls, ["snapshot"])
-        for invalid in ({"repo_root": "relative", "source_commit": "a" * 40}, {**source, "effect": "write"}, {**source, "source_commit": "main"}):
+        for invalid in (
+            {"repo_root": "relative", "release_sha": "b" * 40},
+            {**source, "effect": "write"},
+            {**source, "source_commit": "a" * 40},
+            {**source, "authority_vector": {}},
+            {**source, "state_path": "research_state.json"},
+            {**source, "release_sha": "main"},
+            {**source, "release_sha": "c" * 40},
+            {"repo_root": source["repo_root"], "source_commit": "b" * 40},
+        ):
             with patch.object(TOOL, "load_canonical_snapshot") as not_loaded:
                 exit_code, rejected = self._run_bridge(_bridge_request("host_snapshot", {"canonical_source": invalid}), facade)
                 self.assertEqual(exit_code, 1)
@@ -3080,10 +3088,16 @@ class RhMissionCliTests(unittest.TestCase):
         second = run("execute_semantic_operation", {"request": _request("retrieve", {**query, "cursor": first["result"]["next_cursor"]}), "binding": binding, "root_query_context": {"cursor_mac_key": key}})
         validate_semantic_result("retrieve", second)
         self.assertNotEqual(first["result"]["items"][0]["id"], second["result"]["items"][0]["id"])
-        snapshot = run("host_snapshot", {"canonical_source": {"repo_root": str(REPO_ROOT.resolve()), "source_commit": "a" * 40}})
+        selected_sha = "b" * 40
+        selected_root = (Path(fixture.temporary.name) / "releases" / selected_sha).resolve()
+        selected_bytes = selected_root / "systems/mathematical_research/projects/riemann_hypothesis/research_state.json"
+        selected_bytes.parent.mkdir(parents=True)
+        selected_bytes.write_bytes(fixture.canonical.authorized_path.read_bytes())
+        snapshot = run("host_snapshot", {"canonical_source": {"repo_root": str(selected_root), "release_sha": selected_sha}})
         validate_mission_host_snapshot(snapshot)
         self.assertEqual(snapshot["reconstruction"], deep_thaw(fixture.interface.reconstruct()))
         self.assertEqual(snapshot["executive_orientation"], deep_thaw(fixture.interface.executive_orientation()))
+        self.assertEqual(snapshot["host_recovery_facts"]["canonical_authority"]["source_commit"], "a" * 40)
 
     def test_host_bridge_requires_the_mapped_owner_method_to_be_callable(self) -> None:
         request = _bridge_request("reconstruct", {})

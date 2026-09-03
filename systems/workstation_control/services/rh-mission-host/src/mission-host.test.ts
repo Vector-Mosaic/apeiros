@@ -4915,6 +4915,33 @@ test('historical Mission and Strategy cards remain valid exact one-hop launch gr
   } finally { await cleanup(harness) }
 })
 
+test('private canonical authority facts validate without changing any model launch field', async () => {
+  const harness = await createHarness([])
+  try {
+    const raw = await harness.bridge.hostSnapshot()
+    const workspace = prospectiveGoalWorkspacePath(harness.config, 'feedface-7c76-4f3e-871a-3ceeb0d2d772')
+    const baseline = inspectMissionGoalLaunch(harness.config, raw, workspace)
+    const authority = { source_commit: 'a'.repeat(40), canonical_state_sha256: 'b'.repeat(64), canonical_authority_digest: 'c'.repeat(64) }
+    ;(raw.host_recovery_facts as JsonObject).canonical_authority = authority
+    const snapshot = requireMissionHostSnapshot(raw, harness.config)
+    assert.deepEqual(snapshot.host_recovery_facts.canonical_authority, authority)
+    const enriched = inspectMissionGoalLaunch(harness.config, raw, workspace)
+    assert.deepEqual(enriched, baseline)
+    assert.doesNotMatch(JSON.stringify(enriched.request), /canonical_authority|canonical_state_sha256|source_commit/)
+    for (const malformed of [null, { ...authority, source_commit: 'HEAD' },
+      { ...authority, canonical_state_sha256: 'not-a-digest' },
+      { ...authority, canonical_authority_digest: 'not-a-digest' }, { ...authority, extra: 'private' }]) {
+      ;(raw.host_recovery_facts as JsonObject).canonical_authority = malformed
+      assert.throws(() => requireMissionHostSnapshot(raw, harness.config), /Host canonical authority/)
+    }
+    assert.deepEqual(harness.store.saves, [])
+    assert.deepEqual(harness.bridge.authorizations, [])
+    assert.deepEqual(harness.bridge.semantics, [])
+    assert.deepEqual(harness.boundaryFactory.requests, [])
+    assert.deepEqual(harness.allocatedWorkspaces, [])
+  } finally { await cleanup(harness) }
+})
+
 test('the narrow constructor cannot accept private reconstruction and ignores unrelated private growth', async () => {
   const harness = await createHarness([])
   try {

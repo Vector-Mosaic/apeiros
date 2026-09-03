@@ -1741,16 +1741,18 @@ def _parse_host_bridge_request(
         source = payload["canonical_source"]
         if (
             not isinstance(source, Mapping)
-            or set(source) != {"repo_root", "source_commit"}
+            or set(source) != {"repo_root", "release_sha"}
             or not isinstance(source["repo_root"], str)
             or not source["repo_root"]
             or not Path(source["repo_root"]).is_absolute()
-            or not isinstance(source["source_commit"], str)
-            or _FULL_GIT_COMMIT.fullmatch(source["source_commit"]) is None
+            or not isinstance(source["release_sha"], str)
+            or _FULL_GIT_COMMIT.fullmatch(source["release_sha"]) is None
+            or Path(source["repo_root"]).name != source["release_sha"]
+            or Path(source["repo_root"]) != Path(source["repo_root"]).resolve()
         ):
             raise MissionInterfaceError(
                 "mission_host_bridge_request_invalid",
-                "Private canonical source requires one exact root and source commit.",
+                "Private canonical byte source requires one exact selected release root and identity.",
             )
         payload["canonical_source"] = deep_thaw(source)
     elif action == "reconstruct" and "selected_readback_handles" in payload:
@@ -1809,17 +1811,9 @@ def _dispatch_host_bridge_attempt(
     attempt_payload = deep_thaw(payload)
     if action == "host_snapshot" and "canonical_source" in attempt_payload:
         source = attempt_payload["canonical_source"]
-        loaded = load_canonical_snapshot(
-            source["repo_root"], source_commit=source["source_commit"],
-        )
-        if not loaded.ok or loaded.value is None:
-            raise MissionInterfaceError(
-                "mission_canonical_source_unavailable",
-                "The exact selected canonical source could not be verified.",
-            )
         interface = MissionInterface.open(
             workspace_root, project_id, mission_id,
-            canonical_snapshot=loaded.value,
+            canonical_repo_root=source["repo_root"],
         )
     else:
         interface = MissionInterface.open(workspace_root, project_id, mission_id)

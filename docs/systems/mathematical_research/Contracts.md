@@ -127,6 +127,13 @@ historical specialist's inventory. The private wrapper contains exactly
 assembled under one Store read transaction and adds no durable schema or
 semantic operation. Historical current-Strategy ground retains exact selected
 revision meaning and reports newer-head facts separately.
+The optional closed private `host_recovery_facts.canonical_authority` contains
+only the verified `source_commit`, `canonical_state_sha256` and
+`canonical_authority_digest`. Stopped inspection requires that fact, binding
+selected-release bytes to persisted Workspace authority rather than treating a
+runtime release SHA as the authority commit. Context startup cards have a
+separate explicit field projection; their three historical/source inventories
+remain complete on the existing exact read route, not in Strategy-ground cards.
 
 Collection cursors bind the requested query, page size, Mission, epoch,
 first-page snapshot/checkpoint and transient Host signing generation. Retained

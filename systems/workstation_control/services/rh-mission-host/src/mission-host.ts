@@ -2171,6 +2171,10 @@ export interface ExecutiveOrientation {
 }
 
 export interface HostRecoveryFacts {
+  /** Private verified owner provenance; never part of Executive orientation or Host continuity. */
+  readonly canonical_authority?: Readonly<{
+    source_commit: string; canonical_state_sha256: string; canonical_authority_digest: string
+  }>
   readonly checkpoint_project_commit: number | null
   readonly observed_project_commit: number
   readonly terminal_epochs: readonly Readonly<{
@@ -2274,7 +2278,17 @@ export function requireMissionHostSnapshot(value: unknown, config: MissionHostCo
     stableIdentityJson(orientation.proof_attention.admitted_result) !== stableIdentityJson(recoveryOpening(snapshot.reconstruction).admitted_result)) {
     throw new Error('Executive orientation differs from its exact Strategy or admitted result')
   }
-  const facts = closedRecord(snapshot.host_recovery_facts, ['checkpoint_project_commit', 'observed_project_commit', 'terminal_epochs', 'failed_output_attention'], 'Host recovery facts')
+  const factKeys = ['checkpoint_project_commit', 'observed_project_commit', 'terminal_epochs', 'failed_output_attention']
+  if (isRecord(snapshot.host_recovery_facts) && 'canonical_authority' in snapshot.host_recovery_facts) factKeys.push('canonical_authority')
+  const facts = closedRecord(snapshot.host_recovery_facts, factKeys, 'Host recovery facts')
+  if ('canonical_authority' in facts) {
+    const authority = closedRecord(facts.canonical_authority, ['source_commit', 'canonical_state_sha256', 'canonical_authority_digest'], 'Host canonical authority')
+    if (typeof authority.source_commit !== 'string' || !/^[0-9a-f]{40}$/.test(authority.source_commit) ||
+      typeof authority.canonical_state_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(authority.canonical_state_sha256) ||
+      typeof authority.canonical_authority_digest !== 'string' || !/^[0-9a-f]{64}$/.test(authority.canonical_authority_digest)) {
+      throw new Error('Host canonical authority identities are invalid')
+    }
+  }
   const observed = projectCommit(facts.observed_project_commit, 'Host recovery observed commit')
   if (observed !== snapshot.reconstruction.observed_project_commit) throw new Error('Host snapshot cuts differ')
   const cut = recoveryOpening(snapshot.reconstruction).cut

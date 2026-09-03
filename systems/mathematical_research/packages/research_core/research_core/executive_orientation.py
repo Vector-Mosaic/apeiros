@@ -12,7 +12,11 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .candidate_a1_triage import CandidateA1Ref
-from .canonical_snapshot import load_canonical_snapshot, verify_snapshot_current
+from .canonical_snapshot import (
+    CANONICAL_STATE_REPO_PATH,
+    load_canonical_snapshot,
+    verify_snapshot_current,
+)
 from .complete_claim_admission import (
     AdmissionEvidenceRef,
     admission_case_evidence_id,
@@ -25,10 +29,14 @@ from .formal_session import (
     read_formal_session_revision,
 )
 from .mission_frontier import read_mission_strategy_head, read_strategy_revision
-from .json_support import canonical_json_bytes, loads_strict_json
+from .json_support import canonical_json_bytes
 from .research_model import deep_thaw
 from .workspace_schema import IdentityKind, TypedWorkspaceId
-from .workspace_store import StaleCommandError, WorkspaceIntegrityError
+from .workspace_store import (
+    StaleCommandError,
+    WorkspaceIntegrityError,
+    _validated_current_canonical_authority_json,
+)
 
 
 ORIENTATION_SCHEMA = "mathematical_research.executive_orientation.v1"
@@ -62,7 +70,7 @@ _BRANCH_FIELDS = (
     "nonclaims",
     "owner_refs",
 )
-_CONTEXT_FIELDS = (
+_CONTEXT_READ_FIELDS = (
     "purpose",
     "question",
     "indispensable_ground",
@@ -74,6 +82,17 @@ _CONTEXT_FIELDS = (
     "invalidation_conditions",
     "immutable_historical_references",
     "untrusted_material_locators",
+    "historical_advisory_scope",
+)
+_CONTEXT_STARTUP_FIELDS = (
+    "purpose",
+    "question",
+    "indispensable_ground",
+    "known_omissions",
+    "restricted_uses",
+    "restrictions",
+    "independence_treatment",
+    "invalidation_conditions",
     "historical_advisory_scope",
 )
 _CANDIDATE_FIELDS = (
@@ -207,7 +226,7 @@ def semantic_owner_document(kind: str, document: Mapping[str, Any]) -> dict[str,
             - {"question", "leverage_fingerprint", "target_hook", "nonclaims"},
         )
     elif kind == "context":
-        fields = _CONTEXT_FIELDS
+        fields = _CONTEXT_READ_FIELDS
         refs = {
             "indispensable_ground",
             "invalidation_conditions",
@@ -348,6 +367,18 @@ def semantic_owner_document(kind: str, document: Mapping[str, Any]) -> dict[str,
             else f"capture:{capture['capture_id']}",
         }
     return projected
+
+
+def strategy_ground_document(kind: str, document: Mapping[str, Any]) -> dict[str, Any]:
+    """Project startup meaning without materializing Context read inventories."""
+
+    if kind == "context":
+        document = {
+            field: document[field]
+            for field in _CONTEXT_STARTUP_FIELDS
+            if field in document
+        }
+    return semantic_owner_document(kind, document)
 
 
 def strategy_connections(
@@ -756,25 +787,44 @@ def _safe_failure_reason(value: str) -> str:
 def canonical_snapshot_in_snapshot(service: Any) -> Any:
     """Bind the existing validated live canonical reader to this exact Store cut.
 
-    The caller may inject an already certified snapshot from a different selected
-    release root for candidate inspection. The default reads the executing release;
-    neither path accepts a model-supplied path or relaxes the five-key authority.
+    Candidate inspection supplies only its trusted selected-release byte root.
+    The authority source commit is read from persisted Workspace metadata, never
+    manufactured from the selected runtime or candidate implementation release.
     """
     metadata = service._store.read_metadata()
-    authority = loads_strict_json(str(metadata["canonical_authority_json"]))
+    authority_json = metadata["canonical_authority_json"]
+    authority = _validated_current_canonical_authority_json(authority_json)
+    authority_raw = authority_json.encode("utf-8")
+    if hashlib.sha256(authority_raw).hexdigest() != metadata["canonical_authority_digest"]:
+        raise WorkspaceIntegrityError("executive_orientation_canonical_binding_mismatch")
     snapshot = service._canonical_snapshot
     if snapshot is None:
+        root = service._canonical_repo_root
+        if root is None:
+            root = Path(__file__).resolve().parents[5]
+        path = root / CANONICAL_STATE_REPO_PATH
+        # Do not let path resolution silently follow a substituted canonical file
+        # or directory outside the already selected immutable physical release.
+        if (
+            not root.is_absolute()
+            or root != root.resolve()
+            or path.resolve() != path
+            or any(
+                item.is_symlink() or getattr(item, "is_junction", lambda: False)()
+                for item in (path, *path.parents)
+            )
+            or not path.is_file()
+        ):
+            raise WorkspaceIntegrityError("executive_orientation_canonical_source_invalid")
         loaded = load_canonical_snapshot(
-            Path(__file__).resolve().parents[5],
+            root,
             source_commit=authority["source_commit"],
         )
         if not loaded.ok or loaded.value is None:
             raise WorkspaceIntegrityError("executive_orientation_canonical_unavailable")
         snapshot = loaded.value
     if (
-        snapshot.authority_vector.to_mapping() != authority
-        or hashlib.sha256(canonical_json_bytes(authority)).hexdigest()
-        != metadata["canonical_authority_digest"]
+        canonical_json_bytes(snapshot.authority_vector.to_mapping()) != authority_raw
         or verify_snapshot_current(snapshot) is not None
     ):
         raise WorkspaceIntegrityError(
@@ -901,7 +951,7 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
                 "claim_disposition": a1["claim_disposition"],
             }
             if a1 is not None
-            else semantic_owner_document(kind, owner["document"])
+            else strategy_ground_document(kind, owner["document"])
         )
         if kind == "candidate" and a1 is None:
             for field in ("argument_edges", "argument_steps"):

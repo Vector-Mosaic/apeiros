@@ -970,6 +970,15 @@ Store read scope, without nested scopes, writer acquisition, migration or new
 persisted state. The old reconstruct action retains its v4 response and exact
 optional selected-readback meaning.
 
+For stopped candidate inspection, the physical canonical-byte source is the
+exact selected immutable release root. Canonical authority is instead the
+Workspace's persisted exact five-key `canonical_authority_json`, including its
+own `source_commit`; its persisted digest and the selected bytes must both
+verify under that same read scope. Candidate or selected runtime SHAs do not
+replace the authority commit. The private `host_recovery_facts` may carry the
+verified authority commit, canonical-state hash and authority digest for
+inspection provenance; these facts are not model orientation or write authority.
+
 The closed `mathematical_research.executive_orientation.v1` contains only
 `schema_version`, `target`, `mission`, `current_strategy`, `strategy_ground`,
 `continuity`, `proof_attention`, `formal_attention` and `retrieval`. Root orient
@@ -1002,9 +1011,15 @@ content. Missing heads do not prove retirement. Never substitute a later head,
 select by recency or self-declared importance, or recursively expand references.
 
 Evidence cards preserve statements, role, decision consequence, exact scope,
-rigor, limitations and non-inferences. Context cards preserve purpose/question,
-indispensable ground with reasons, omissions, restrictions, independence,
-invalidation and historical-advisory scope. Branch cards retain questions,
+rigor, limitations and non-inferences. Context startup cards contain exactly
+`purpose`, `question`, `indispensable_ground` with exact digestless selectors and
+reasons, `known_omissions`, `restricted_uses`, `restrictions`,
+`independence_treatment`, `invalidation_conditions`, and
+`historical_advisory_scope` when present. They exclude
+`owner_source_references`, `immutable_historical_references` and
+`untrusted_material_locators`; those inventories retain their complete existing
+exact-readable projection behind deliberate `retrieve(mode="read")`. This is
+field selection, not truncation, and changes no durable Context. Branch cards retain questions,
 leverage, target hooks, genealogy, scoped failures/non-exclusions, residue,
 composition/recombination/revival conditions, nonclaims and selectors. Ordinary
 Candidate cards preserve semantic hypotheses, domain/quantifiers/normalization,

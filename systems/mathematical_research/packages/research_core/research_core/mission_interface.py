@@ -682,6 +682,7 @@ class MissionInterface:
         cas: EvidenceCAS,
         expected_mission_id: str,
         canonical_snapshot: CanonicalStateSnapshot | None = None,
+        canonical_repo_root: str | Path | None = None,
         _clock: _Clock | None = None,
     ) -> None:
         if type(store) is not WorkspaceStore or type(cas) is not EvidenceCAS:
@@ -699,7 +700,14 @@ class MissionInterface:
         self._store = store
         self._cas = cas
         self._mission_id = expected_mission_id
+        if canonical_snapshot is not None and canonical_repo_root is not None:
+            raise TypeError("canonical snapshot and private byte-source root are exclusive")
         self._canonical_snapshot = canonical_snapshot
+        # Only the private stopped-inspection bridge supplies this physical root.
+        # Canonical authority still comes from the held Workspace snapshot.
+        self._canonical_repo_root = (
+            None if canonical_repo_root is None else Path(canonical_repo_root)
+        )
         self._clock = _host_utc_now if _clock is None else _clock
         if not callable(self._clock):
             raise TypeError("MissionInterface clock dependency must be callable")
@@ -713,6 +721,7 @@ class MissionInterface:
         expected_mission_id: str,
         *,
         canonical_snapshot: CanonicalStateSnapshot | None = None,
+        canonical_repo_root: str | Path | None = None,
     ) -> "MissionInterface":
         paths = WorkspacePaths.from_root(workspace_root)
         store = WorkspaceStore.open(
@@ -724,6 +733,7 @@ class MissionInterface:
             cas=EvidenceCAS(store.paths),
             expected_mission_id=expected_mission_id,
             canonical_snapshot=canonical_snapshot,
+            canonical_repo_root=canonical_repo_root,
         )
 
     @classmethod
@@ -6989,7 +6999,15 @@ class MissionInterface:
             reconstruction = self._reconstruct_in_snapshot()
             orientation = executive_orientation_in_snapshot(self)
             facts = recovery_facts_in_snapshot(self)
-            canonical_snapshot_in_snapshot(self)
+            canonical_snapshot = canonical_snapshot_in_snapshot(self)
+            authority = canonical_snapshot.authority_vector.to_mapping()
+            facts["canonical_authority"] = {
+                "source_commit": authority["source_commit"],
+                "canonical_state_sha256": authority["canonical_state_sha256"],
+                "canonical_authority_digest": hashlib.sha256(
+                    canonical_json_bytes(authority)
+                ).hexdigest(),
+            }
             if facts["observed_project_commit"] != reconstruction["observed_project_commit"]:
                 raise WorkspaceIntegrityError("Host snapshot projections disagree on their Store cut")
             result = {

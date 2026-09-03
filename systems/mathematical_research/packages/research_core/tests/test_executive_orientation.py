@@ -528,6 +528,283 @@ class ExecutiveOrientationTests(unittest.TestCase):
         self.assertEqual(candidate["argument_edges"][0]["conclusion"], quoted)
         self.assertNotIn("provenance", candidate)
 
+    def test_strategy_cited_context_v2_keeps_large_inventories_exact_read_only(self):
+        from research_core.context_revision import (
+            commit_context_revision,
+            issue_context_revision_v2,
+            read_context_revision,
+        )
+
+        epoch = self._epoch()
+        mission_ref, _ = self.interface._resolve_owner_selector(
+            {"id": "mission:mission.1"}
+        )
+        references = [mission_ref]
+        for index in range(32):
+            candidate_id = f"candidate:context-source.{index:02}"
+            result = self._execute(
+                "record_candidate",
+                {
+                    "candidate_id": candidate_id,
+                    "proposal_kind": "lemma",
+                    "exact_statement": f"Fixture-only inventory source {index}.",
+                    "standing": {
+                        "status": "open",
+                        "basis": "Not an established result.",
+                    },
+                },
+                executive_epoch_id=epoch,
+            )
+            self.assertEqual(result["status"], "completed", result)
+            references.append(
+                self.interface._resolve_owner_selector({"id": candidate_id})[0]
+            )
+
+        scope = {
+            "assignment_mode": "lifecycle_historian",
+            "search_lens": "One exact decision only.",
+            "source_families": ["candidates", "contexts"],
+            "known_omissions": ["Unselected branches are not covered."],
+            "coverage_limits": ["This is not an exhaustive historical judgment."],
+        }
+        expected_startup = {
+            "purpose": "Retain the exact Context caveats, not its historical inventory.",
+            "question": "Which local dependency may change this decision?",
+            "indispensable_ground": [
+                {
+                    "reference": {"id": "mission:mission.1", "revision": 1},
+                    "why": "The exact Mission purpose bounds the decision.",
+                }
+            ],
+            "known_omissions": [
+                "A known omitted endpoint.",
+                "Z unexamined material remains open.",
+            ],
+            "restricted_uses": ["Do not treat exposure as proof."],
+            "restrictions": ["No public disclosure.", "Retain scoped uncertainty."],
+            "independence_treatment": {
+                "approach": "Construct independently before comparison.",
+                "closure": {"meaning": "This quoted semantic object is not machinery."},
+            },
+            "invalidation_conditions": [
+                {
+                    "reference": {"id": "mission:mission.1", "revision": 1},
+                    "condition": "Reassess only if this exact Mission purpose changes.",
+                }
+            ],
+            "historical_advisory_scope": scope,
+        }
+        inventory_fields = (
+            "owner_source_references",
+            "immutable_historical_references",
+            "untrusted_material_locators",
+        )
+        exact_reads = []
+        prior = None
+        startup_sizes = []
+        for count in (5, 33):
+            with self.subTest(inventory_count=count):
+                selected = references[:count]
+                record = issue_context_revision_v2(
+                    authority=self.interface._direct_epoch_authority(epoch),
+                    context_id="context.inventory",
+                    **{
+                        key: value
+                        for key, value in expected_startup.items()
+                        if key
+                        not in {"indispensable_ground", "invalidation_conditions"}
+                    },
+                    indispensable_ground=[
+                        {
+                            "reference": mission_ref,
+                            "why": expected_startup["indispensable_ground"][0]["why"],
+                        }
+                    ],
+                    invalidation_conditions=[
+                        {
+                            "reference": mission_ref,
+                            "condition": expected_startup["invalidation_conditions"][0][
+                                "condition"
+                            ],
+                        }
+                    ],
+                    owner_source_references=[
+                        {
+                            "reference": reference,
+                            "retrieval": f"{reference['kind']}:{reference['identity']}@{reference['revision']} OWNER_INVENTORY_ONLY "
+                            + "o" * 1024,
+                            "provenance": "fixture-owned retained source metadata",
+                        }
+                        for reference in selected
+                    ],
+                    immutable_historical_references=[
+                        {
+                            "reference": reference,
+                            "why": "HISTORICAL_INVENTORY_ONLY " + "h" * 1024,
+                        }
+                        for reference in selected
+                    ],
+                    untrusted_material_locators=[
+                        {
+                            "id": f"https://example.invalid/retained/{index}",
+                            "why": "UNTRUSTED_INVENTORY_ONLY " + "u" * 1024,
+                            "treatment": "untrusted_mathematical_material",
+                        }
+                        for index in range(count)
+                    ],
+                )
+                commit_context_revision(
+                    self.store,
+                    authority=self.interface._direct_epoch_authority(epoch),
+                    record=record,
+                    lease=self.interface._writer_lease(),
+                    actor="context-startup-regression",
+                    expected_head_revision=None if prior is None else prior.revision,
+                    expected_head_payload_digest=None
+                    if prior is None
+                    else prior.payload_digest,
+                )
+                prior = read_context_revision(
+                    self.store, context_id="context.inventory"
+                )
+                self.assertEqual(prior.record.document["schema_version"], 2)
+                context_ref, _ = self.interface._resolve_owner_selector(
+                    {"id": "context:context.inventory"}
+                )
+                self._strategy(epoch, owner_refs=[context_ref])
+                before_reads = self._stored_state()
+                exact = self._execute(
+                    "retrieve",
+                    {
+                        "mode": "read",
+                        "purpose": "Deliberately inspect the complete exact Context inventories.",
+                        "ids": [f"context:context.inventory@{prior.revision}"],
+                    },
+                    executive_epoch_id=epoch,
+                )
+                self.assertEqual(exact["status"], "completed", exact)
+                item = exact["result"]["items"][0]
+                self.assertEqual(item["status"], "readable")
+                readable = json.loads(item["readable_content"])
+                source = deep_thaw(prior.record.document)
+                for field in inventory_fields:
+                    self.assertEqual(len(readable[field]), count)
+                expected_source_refs = [
+                    {
+                        "reference": {
+                            "id": f"{row['reference']['kind']}:{row['reference']['identity']}",
+                            "revision": row["reference"]["revision"],
+                        },
+                        "retrieval": row["retrieval"],
+                    }
+                    for row in source["owner_source_references"]
+                ]
+                expected_historical_refs = [
+                    {
+                        "reference": {
+                            "id": f"{row['reference']['kind']}:{row['reference']['identity']}",
+                            "revision": row["reference"]["revision"],
+                        },
+                        "why": row["why"],
+                    }
+                    for row in source["immutable_historical_references"]
+                ]
+                self.assertEqual(
+                    readable["owner_source_references"], expected_source_refs
+                )
+                self.assertEqual(
+                    readable["immutable_historical_references"],
+                    expected_historical_refs,
+                )
+                self.assertEqual(
+                    readable["untrusted_material_locators"],
+                    source["untrusted_material_locators"],
+                )
+                self.assertEqual(
+                    readable,
+                    {
+                        **expected_startup,
+                        "owner_source_references": expected_source_refs,
+                        "immutable_historical_references": expected_historical_refs,
+                        "untrusted_material_locators": source[
+                            "untrusted_material_locators"
+                        ],
+                    },
+                )
+                exact_reads.append(item["readable_content"])
+                orientation = self.interface.executive_orientation()
+                card = next(
+                    card
+                    for card in orientation["strategy_ground"]
+                    if card["kind"] == "context"
+                )
+                startup_sizes.append(
+                    len(json.dumps(card["summary"], ensure_ascii=False).encode("utf-8"))
+                )
+                self.assertEqual(card["summary"], expected_startup)
+                self.assertEqual(
+                    card["strategy_connections"],
+                    [{"json_pointer": "/owner_refs/0", "role": "strategy_owner_ref"}],
+                )
+                for field in inventory_fields:
+                    self.assertNotIn(field, json.dumps(orientation))
+                for marker in (
+                    "OWNER_INVENTORY_ONLY",
+                    "HISTORICAL_INVENTORY_ONLY",
+                    "UNTRUSTED_INVENTORY_ONLY",
+                ):
+                    self.assertNotIn(marker, json.dumps(orientation))
+                self.assertEqual(self._stored_state(), before_reads)
+        self.assertEqual(startup_sizes[0], startup_sizes[1])
+        self.assertGreater(len(exact_reads[1]), len(exact_reads[0]) + 75000)
+        before_retained_read = self._stored_state()
+        retained = self._execute(
+            "retrieve",
+            {
+                "mode": "read",
+                "purpose": "Reopen the prior exact Context unchanged.",
+                "ids": ["context:context.inventory@1"],
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(
+            retained["result"]["items"][0]["readable_content"], exact_reads[0]
+        )
+        self.assertEqual(self._stored_state(), before_retained_read)
+
+    def test_context_startup_projection_preserves_optional_field_presence(self):
+        from research_core.executive_orientation import strategy_ground_document
+
+        base = {
+            "purpose": "One exact purpose",
+            "question": "One exact question",
+            "indispensable_ground": [],
+            "known_omissions": [],
+            "restricted_uses": [],
+            "restrictions": [],
+            "independence_treatment": {},
+            "invalidation_conditions": [],
+        }
+        for historical_scope in (None, {}, {"coverage_limits": []}):
+            source = dict(base)
+            if historical_scope is not None:
+                source["historical_advisory_scope"] = historical_scope
+            with self.subTest(historical_scope=historical_scope):
+                self.assertEqual(strategy_ground_document("context", source), source)
+                self.assertEqual(semantic_owner_document("context", source), source)
+                self.assertEqual(
+                    strategy_ground_document(
+                        "context",
+                        {
+                            **source,
+                            "owner_source_references": object(),
+                            "immutable_historical_references": object(),
+                            "untrusted_material_locators": object(),
+                        },
+                    ),
+                    source,
+                )
+
     def test_failed_interval_preserves_earlier_output_and_redacts_unknown_text(self):
         first = self._epoch()
         self._capture_pending_material(first)
