@@ -364,6 +364,14 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
     },
   })
 
+  const cursorKey = 'c'.repeat(64)
+  await bridge.executeSemanticOperation(request, { rootThreadId: 'thread.root', executiveEpochId: 'epoch.root' },
+    undefined, { cursor_mac_key: cursorKey })
+  assert.equal(((capturedRequest as unknown as { payload: { root_query_context: { cursor_mac_key: string } } }).payload.root_query_context).cursor_mac_key, cursorKey)
+  assert.equal('root_query_context' in request, false)
+  assert.throws(() => bridge.executeSemanticOperation(request, { rootThreadId: 'thread.root', executiveEpochId: 'epoch.root' },
+    undefined, { cursor_mac_key: 'SECRET_INVALID_KEY' }), /^Error: Private root query signing context is invalid$/)
+
   const grantRequest = {
     child_thread_id: 'thread.history',
     assignment_mode: 'historical_opportunity_scout',
@@ -722,6 +730,15 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
       project_id: 'project.rh',
       mission_id: 'mission.rh',
     },
+    payload: {},
+  })
+
+  capturedRequest = undefined
+  await bridge.hostSnapshot()
+  assert.deepEqual(capturedRequest, {
+    schema_version: 'mathematical_research.mission_host_bridge_request.v1',
+    action: 'host_snapshot',
+    binding: { project_id: 'project.rh', mission_id: 'mission.rh' },
     payload: {},
   })
 

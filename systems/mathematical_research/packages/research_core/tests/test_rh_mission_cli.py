@@ -92,6 +92,29 @@ def _epoch_projection(
     )
 
 
+def _orientation_result() -> dict[str, object]:
+    """Closed adapter fixture; owner semantics are covered by owner integration."""
+    from research_core.executive_orientation import semantic_owner_document
+    from research_core.mission_operation_contract import validate_semantic_result
+    seed = json.loads((REPO_ROOT / "systems/mathematical_research/contracts/rh_autonomous_mission_seed.v1.json").read_text(encoding="utf-8"))
+    orientation = {
+        "schema_version": "mathematical_research.executive_orientation.v1",
+        "target": {"target": "riemann_hypothesis", "statement": "Every nontrivial zero of the Riemann zeta function has real part one half.", "canonical_status": "open"},
+        "mission": {"handle": "mission:mission.1@1", **semantic_owner_document("mission", seed["mission"])},
+        "current_strategy": {"handle": "strategy:strategy.1@1", **semantic_owner_document("strategy", seed["strategy"]), "formal_requests": []},
+        "strategy_ground": [],
+        "continuity": {"checkpoint": None, "mission_relation_to_checkpoint": "no_checkpoint", "strategy_relation_to_checkpoint": "no_checkpoint",
+            "owner_changes_since_checkpoint": {"state": "no_checkpoint", "counts_by_kind": {}, "retrieve_call": None},
+            "checkpoint_attention": {"unresolved_pointer_count": 0, "retrieve_call": None}},
+        "proof_attention": {"open_candidate_a1": [], "admitted_result": None}, "formal_attention": [],
+        "retrieval": {"usage_call": {"operation": "usage", "input": {"for_operation": "retrieve"}},
+            "available_modes": ["read", "search", "inventory", "checkpoint", "changes_since_checkpoint", "hooks", "captures", "proof_attention"], "recommended_calls": []},
+    }
+    result = {"schema_version": TOOL.MISSION_SEMANTIC_RESULT_SCHEMA_VERSION, "operation": "orient", "status": "completed", "result": {"orientation": orientation}, "error": None}
+    validate_semantic_result("orient", result)
+    return result
+
+
 class RhMissionCliTests(unittest.TestCase):
     def _run(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -218,6 +241,7 @@ class RhMissionCliTests(unittest.TestCase):
                     "owner_method": "formal_attempt_runtime"
                 },
                 "reconstruct": {"owner_method": "reconstruct"},
+                "host_snapshot": {"owner_method": "host_snapshot"},
                 "capture_native_material_observation": {
                     "owner_method": "capture_native_material_observation"
                 },
@@ -1478,25 +1502,7 @@ class RhMissionCliTests(unittest.TestCase):
         opened.assert_not_called()
 
     def test_orient_routes_through_generic_contract_adapter(self) -> None:
-        expected = {
-            "schema_version": TOOL.MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
-            "operation": "orient",
-            "status": "completed",
-            "result": {
-                "panorama": [
-                    {
-                        "id": "context:mission.frontier",
-                        "kind": "frontier",
-                        "title": "RH frontier",
-                        "readable_content": "One exact unresolved bridge remains.",
-                        "completeness": "structured_view",
-                    }
-                ],
-                "retrieval_routes": ["retrieve readable material by id"],
-                "material_uncertainties": [],
-            },
-            "error": None,
-        }
+        expected = _orientation_result()
         request = _request("orient", {})
         facade = SimpleNamespace(execute_semantic_operation=lambda _request: expected)
         with tempfile.TemporaryDirectory() as temporary:
@@ -1614,25 +1620,7 @@ class RhMissionCliTests(unittest.TestCase):
     def test_host_bridge_dispatches_only_exact_owner_arguments(self) -> None:
         epoch, epoch_handle = _epoch_projection()
         calls: list[tuple[str, object]] = []
-        orient_result = {
-            "schema_version": TOOL.MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
-            "operation": "orient",
-            "status": "completed",
-            "result": {
-                "panorama": [
-                    {
-                        "id": "context:mission.frontier",
-                        "kind": "frontier",
-                        "title": "RH frontier",
-                        "readable_content": "One exact unresolved bridge remains.",
-                        "completeness": "structured_view",
-                    }
-                ],
-                "retrieval_routes": ["retrieve the readable frontier by id"],
-                "material_uncertainties": [],
-            },
-            "error": None,
-        }
+        orient_result = _orientation_result()
 
         class Facade:
             @staticmethod
@@ -3009,6 +2997,93 @@ class RhMissionCliTests(unittest.TestCase):
         self.assertEqual(exit_code, 0, result)
         self.assertEqual(observed, [handles])
         self.assertEqual(result["data"]["selected_readback"], handles)
+
+    def test_private_root_query_context_is_forwarded_separately_and_rejected_closed(self) -> None:
+        epoch, epoch_id = _epoch_projection()
+        key = "ab" * 32
+        calls = []
+        def execute(request, **options):
+            calls.append((request, options))
+            return _orientation_result()
+        facade = SimpleNamespace(current_epoch=lambda: epoch, execute_semantic_operation=execute)
+        payload = {"request": _request("orient", {}), "binding": {"rootThreadId": "thread.root", "executiveEpochId": epoch_id}, "root_query_context": {"cursor_mac_key": key}}
+        exit_code, result = self._run_bridge(_bridge_request("execute_semantic_operation", payload), facade)
+        self.assertEqual(exit_code, 0, result)
+        self.assertEqual(calls, [(payload["request"], {"executive_epoch_id": epoch_id, "root_query_context": {"cursor_mac_key": key}})])
+        self.assertNotIn(key, json.dumps(result))
+        self.assertNotIn("root_query_context", payload["request"])
+        for context in ({"cursor_mac_key": key, "root_thread_id": "other"}, {"cursor_mac_key": "not-a-key"}, {"signing_key": key}):
+            with self.subTest(context_keys=tuple(context)):
+                exit_code, rejected = self._run_bridge(_bridge_request("execute_semantic_operation", {**payload, "root_query_context": context}), facade)
+                self.assertEqual(exit_code, 1)
+                self.assertEqual(rejected["errors"][0]["code"], "mission_host_bridge_request_invalid")
+                self.assertNotIn(key, json.dumps(rejected))
+        self.assertEqual(len(calls), 1)
+        model_injection = {**payload, "request": _request("orient", {"root_query_context": {"cursor_mac_key": key}})}
+        exit_code, rejected = self._run_bridge(_bridge_request("execute_semantic_operation", model_injection), facade)
+        self.assertEqual(exit_code, 1)
+        self.assertNotIn(key, json.dumps(rejected))
+        self.assertEqual(len(calls), 1)
+
+    def test_host_snapshot_canonical_source_is_read_only_private_open_dependency(self) -> None:
+        calls = []
+        canonical = object()
+        source = {"repo_root": str(REPO_ROOT.resolve()), "source_commit": "a" * 40}
+        snapshot = {"schema_version": "mathematical_research.mission_host_snapshot.v1", "reconstruction": {"private": "unchanged"}, "executive_orientation": _orientation_result()["result"]["orientation"], "host_recovery_facts": {"checkpoint_project_commit": None, "observed_project_commit": 1, "terminal_epochs": [], "failed_output_attention": {"state": "none", "capture_count": 0, "artifact_count": 0, "retrieve_call": None}}}
+        facade = SimpleNamespace(host_snapshot=lambda: calls.append("snapshot") or snapshot)
+        with patch.object(TOOL, "load_canonical_snapshot", return_value=SimpleNamespace(ok=True, value=canonical)) as loaded, patch.object(TOOL.MissionInterface, "open", return_value=facade) as opened:
+            result = TOOL._dispatch_host_bridge_attempt(workspace_root="C:\\rh-mission\\workspace", project_id="project.rh", mission_id="mission.1", action="host_snapshot", payload={"canonical_source": source})
+        self.assertEqual(result, snapshot)
+        loaded.assert_called_once_with(source["repo_root"], source_commit=source["source_commit"])
+        opened.assert_called_once_with("C:\\rh-mission\\workspace", "project.rh", "mission.1", canonical_snapshot=canonical)
+        self.assertEqual(calls, ["snapshot"])
+        for invalid in ({"repo_root": "relative", "source_commit": "a" * 40}, {**source, "effect": "write"}, {**source, "source_commit": "main"}):
+            with patch.object(TOOL, "load_canonical_snapshot") as not_loaded:
+                exit_code, rejected = self._run_bridge(_bridge_request("host_snapshot", {"canonical_source": invalid}), facade)
+                self.assertEqual(exit_code, 1)
+                self.assertEqual(rejected["errors"][0]["code"], "mission_host_bridge_request_invalid")
+                not_loaded.assert_not_called()
+        exit_code, rejected = self._run_bridge(_bridge_request("reconstruct", {"canonical_source": source}), facade)
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(calls, ["snapshot"])
+
+    def test_root_cursor_survives_two_real_bridge_subprocesses_and_capture_write(self) -> None:
+        import test_mission_interface_direct as fixtures
+        from research_core.mission_operation_contract import validate_semantic_result, validate_mission_host_snapshot
+        from research_core.research_model import deep_thaw
+        fixture = fixtures.DirectMissionInterfaceTests()
+        fixture.setUpClass()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        epoch_id = fixture._authorize()
+        fixture._bind(epoch_id)
+        key = "bc" * 32
+        binding = {"rootThreadId": fixture.goal_thread_id, "executiveEpochId": epoch_id}
+        def run(action, payload):
+            with tempfile.TemporaryDirectory() as temporary:
+                request = Path(temporary) / "request.json"
+                response = Path(temporary) / "response.json"
+                request.write_text(json.dumps(_bridge_request(action, payload)), encoding="utf-8")
+                before = deep_thaw(fixture.store.read_metadata())
+                executed = self._run("host-bridge", "--workspace-root", str(fixture.store.paths.root), "--project-id", "project.rh", "--mission-id", "mission.1", "--request", str(request), "--response", str(response), "--format", "json")
+                self.assertEqual(executed.returncode, 0, executed.stderr)
+                self.assertEqual(executed.stdout, "")
+                value = json.loads(response.read_text(encoding="utf-8"))
+                self.assertNotIn(key, json.dumps(value) + executed.stderr)
+                self.assertEqual(before, deep_thaw(fixture.store.read_metadata()))
+                return value["data"]
+        query = {"mode": "inventory", "purpose": "Select exact current owners.", "page_size": 1}
+        first = run("execute_semantic_operation", {"request": _request("retrieve", query), "binding": binding, "root_query_context": {"cursor_mac_key": key}})
+        validate_semantic_result("retrieve", first)
+        self.assertIsNotNone(first["result"]["next_cursor"])
+        fixture._capture_pending_material(epoch_id)
+        second = run("execute_semantic_operation", {"request": _request("retrieve", {**query, "cursor": first["result"]["next_cursor"]}), "binding": binding, "root_query_context": {"cursor_mac_key": key}})
+        validate_semantic_result("retrieve", second)
+        self.assertNotEqual(first["result"]["items"][0]["id"], second["result"]["items"][0]["id"])
+        snapshot = run("host_snapshot", {"canonical_source": {"repo_root": str(REPO_ROOT.resolve()), "source_commit": "a" * 40}})
+        validate_mission_host_snapshot(snapshot)
+        self.assertEqual(snapshot["reconstruction"], deep_thaw(fixture.interface.reconstruct()))
+        self.assertEqual(snapshot["executive_orientation"], deep_thaw(fixture.interface.executive_orientation()))
 
     def test_host_bridge_requires_the_mapped_owner_method_to_be_callable(self) -> None:
         request = _bridge_request("reconstruct", {})

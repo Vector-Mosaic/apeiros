@@ -11,6 +11,7 @@ import {
   readMissionHostConfigFromEnvironment,
 } from './config.js'
 import { MissionBridgeError, PythonMissionBridge } from './mission-bridge.js'
+import { MissionLaunchCompatibilityError } from './launch-compatibility.js'
 import {
   MissionHost,
   type CodexEpochBoundaryFactory,
@@ -167,6 +168,9 @@ export function serializeErrorForLog(error: unknown): Record<string, unknown> {
       owner_error_count: error.ownerErrors.length,
       owner_error_codes: ownerErrorCodes,
     }
+  }
+  if (error instanceof MissionLaunchCompatibilityError) {
+    return { type: 'MissionLaunchCompatibilityError', code: error.code, compatibility: error.compatibility }
   }
   return {
     type: error instanceof Error ? 'Error' : 'UnknownError',

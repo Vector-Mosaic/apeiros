@@ -62,7 +62,7 @@ The model-visible semantic surface has exactly nine operations:
 
 | Operation | Job |
 |---|---|
-| `orient` | Derive the current panorama and opportunity portfolio without writing. |
+| `orient` | Return the current decision-shaped Executive orientation without writing or enumerating global history. |
 | `retrieve` | Read selected current or historical material without changing meaning, including resolving a native result by its returned child-thread id. |
 | `record_context` | Preserve one purpose-shaped Context revision; one shared question and ground may serve several workers. |
 | `interpret_material` | Attach one independently correctable mathematical meaning to one or several capture scopes, or retain a deliberate complete-artifact no-current-delta judgment. |
@@ -77,6 +77,25 @@ qualification, completed-epoch receipt, worker-attestation inventory, score,
 quota, or progress percentage. Storage commits and Host actions are
 implementation effects beneath these semantic owners, not additional research
 operations.
+
+Root `orient` and startup use the same owner projection: the complete current
+Mission and Strategy meaning, the Strategy's exact one-hop authored ground,
+Context caveats, concise continuity facts, every OPEN A1 and separate admitted
+result, and current Strategy-bound formal-work attention. Exact historical
+Mission/Strategy references remain readable; only exact current revisions
+already represented are omitted from duplicate ground cards. No cap drops a
+mandatory member. Full reconstruction remains a private, lossless forensic
+surface, not a second model opening.
+
+Root `retrieve` supplies `read`, `search`, `inventory`, `checkpoint`,
+`changes_since_checkpoint`, `hooks`, `captures`, and `proof_attention`.
+Discovery returns selected, paged descriptors; exact bodies require deliberate
+reads. A page reports its actual current/as-of scope and never claims wider
+coverage. Unrelated writes do not restart a pinned query; current authority is
+still checked on every call. Artifact-local unreadability is reported per item
+without erasing readable siblings or weakening shared integrity checks. The
+[Research Workspace contract](Subsystems/research_workspace/Architecture.md#executive-orientation-and-deliberate-retrieval)
+owns exact membership and pagination semantics.
 
 The model projection exposes a compact closed front door. Its safe first call
 is zero-effect `usage`, optionally narrowed to one exact operation. `usage`

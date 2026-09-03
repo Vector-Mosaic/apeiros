@@ -171,12 +171,14 @@ export class MissionBridgeCancelledError extends Error {
 export interface MissionOwnerBridge {
   cancelOutstanding(reason?: unknown): Promise<void>
   reconstruct(signal?: AbortSignal): Promise<JsonObject>
+  hostSnapshot(signal?: AbortSignal): Promise<JsonObject>
   authorizeExecutiveEpoch(signal?: AbortSignal): Promise<JsonObject>
   bindExecutiveEpoch(input: BindExecutiveEpochInput, signal?: AbortSignal): Promise<JsonObject>
   executeSemanticOperation(
     request: unknown,
     binding: SemanticOperationBinding,
     signal?: AbortSignal,
+    rootQueryContext?: Readonly<{ cursor_mac_key: string }>,
   ): Promise<JsonObject>
   issueHistoricalReadGrant(
     request: unknown,
@@ -582,6 +584,10 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     return this.invoke('reconstruct', {}, signal)
   }
 
+  hostSnapshot(signal?: AbortSignal): Promise<JsonObject> {
+    return this.invoke('host_snapshot', {}, signal)
+  }
+
   authorizeExecutiveEpoch(signal?: AbortSignal): Promise<JsonObject> {
     return this.invoke('authorize_executive_epoch', {}, signal)
   }
@@ -598,13 +604,18 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     request: unknown,
     binding: SemanticOperationBinding,
     signal?: AbortSignal,
+    rootQueryContext?: Readonly<{ cursor_mac_key: string }>,
   ): Promise<JsonObject> {
+    if (rootQueryContext !== undefined && !/^[0-9a-f]{64}$/.test(rootQueryContext.cursor_mac_key)) {
+      throw new Error('Private root query signing context is invalid')
+    }
     return this.invoke('execute_semantic_operation', {
       request,
       binding: {
         rootThreadId: binding.rootThreadId,
         executiveEpochId: binding.executiveEpochId,
       },
+      ...(rootQueryContext === undefined ? {} : { root_query_context: rootQueryContext }),
     }, signal)
   }
 

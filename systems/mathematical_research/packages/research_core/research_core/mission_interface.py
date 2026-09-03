@@ -681,6 +681,7 @@ class MissionInterface:
         store: WorkspaceStore,
         cas: EvidenceCAS,
         expected_mission_id: str,
+        canonical_snapshot: CanonicalStateSnapshot | None = None,
         _clock: _Clock | None = None,
     ) -> None:
         if type(store) is not WorkspaceStore or type(cas) is not EvidenceCAS:
@@ -698,6 +699,7 @@ class MissionInterface:
         self._store = store
         self._cas = cas
         self._mission_id = expected_mission_id
+        self._canonical_snapshot = canonical_snapshot
         self._clock = _host_utc_now if _clock is None else _clock
         if not callable(self._clock):
             raise TypeError("MissionInterface clock dependency must be callable")
@@ -709,6 +711,8 @@ class MissionInterface:
         workspace_root: str | Path,
         expected_project_id: str,
         expected_mission_id: str,
+        *,
+        canonical_snapshot: CanonicalStateSnapshot | None = None,
     ) -> "MissionInterface":
         paths = WorkspacePaths.from_root(workspace_root)
         store = WorkspaceStore.open(
@@ -719,6 +723,7 @@ class MissionInterface:
             store=store,
             cas=EvidenceCAS(store.paths),
             expected_mission_id=expected_mission_id,
+            canonical_snapshot=canonical_snapshot,
         )
 
     @classmethod
@@ -856,6 +861,7 @@ class MissionInterface:
             store=store,
             cas=EvidenceCAS(store.paths),
             expected_mission_id=mission_id,
+            canonical_snapshot=canonical_snapshot,
         )
 
     @property
@@ -4192,143 +4198,6 @@ class MissionInterface:
             for capture_id, artifact_ordinal in sorted(pending)
         )
 
-    def _direct_frontier_panorama_items(self) -> list[Mapping[str, Any]]:
-        """Read direct current frontier owners and the pure portfolio view."""
-
-        try:
-            strategy = read_mission_strategy_head(
-                self._store, mission_id=self._mission_id
-            )
-        except (StaleCommandError, ValueError):
-            return []
-        branches = list_mission_branch_heads(
-            self._store, mission_id=self._mission_id
-        )
-        candidate_rows = self._store.list_mission_candidate_heads(self._mission_id)
-        items: list[Mapping[str, Any]] = [
-            {
-                "id": self._record_id(
-                    "strategy", strategy.record.document["strategy_id"]
-                ),
-                "kind": "strategy",
-                "title": str(strategy.record.document["strategy_id"]),
-                "readable_content": _strategy_readable_content(strategy),
-                "completeness": "structured_view",
-            }
-        ]
-        items.extend(
-            {
-                "id": self._record_id(
-                    "branch", branch.record.document["branch_id"]
-                ),
-                "kind": "branch",
-                "title": str(branch.record.document["branch_id"]),
-                "readable_content": _readable_content(branch.record.document),
-                "completeness": "structured_view",
-            }
-            for branch in branches
-        )
-        candidate_refs: list[Mapping[str, Any]] = []
-        for row in candidate_rows:
-            document = row["payload"]
-            candidate_refs.append(
-                {
-                    "kind": "candidate",
-                    "identity": row["candidate_id"],
-                    "revision": row["revision"],
-                    "payload_sha256": row["payload_digest"],
-                }
-            )
-            items.append(
-                {
-                    "id": self._record_id("candidate", row["candidate_id"]),
-                    "kind": "candidate",
-                    "title": str(row["candidate_id"]),
-                    "readable_content": _readable_content(document),
-                    "completeness": "structured_view",
-                }
-            )
-        for row in self._store.list_mission_context_heads(self._mission_id):
-            items.append(
-                {
-                    "id": self._record_id("context", str(row["context_id"])),
-                    "kind": "context",
-                    "title": str(row["context_id"]),
-                    "readable_content": _readable_content(row["payload"]),
-                    "completeness": "structured_view",
-                }
-            )
-        for row in self._store.list_mission_evidence_meaning_heads(
-            self._mission_id
-        ):
-            evidence_id = str(row["record"]["evidence_id"])
-            items.append(
-                {
-                    "id": self._record_id("evidence", evidence_id),
-                    "kind": "evidence",
-                    "title": evidence_id,
-                    "readable_content": _readable_content(row["record"]),
-                    "completeness": "structured_view",
-                }
-            )
-        for row in self._store.list_mission_raw_captures(self._mission_id):
-            capture_id = str(row["record"]["capture_id"])
-            readable_capture = deep_thaw(row)
-            native_lineage = self._native_capture_lineage(row["record"])
-            if native_lineage is not None:
-                readable_capture["native_lineage"] = native_lineage
-            items.append(
-                {
-                    "id": self._record_id("capture", capture_id),
-                    "kind": "capture",
-                    "title": capture_id,
-                    "readable_content": _readable_content(readable_capture),
-                    "completeness": "complete",
-                }
-            )
-        for row in self._store.list_mission_capture_scope_annotation_heads(
-            self._mission_id
-        ):
-            if row["lifecycle"] != "active":
-                continue
-            annotation_id = str(row["annotation_id"])
-            items.append(
-                {
-                    "id": self._record_id(
-                        "capture-annotation", annotation_id
-                    ),
-                    "kind": "capture_scope_annotation",
-                    "title": annotation_id,
-                    "readable_content": _readable_content(row),
-                    "completeness": "complete",
-                }
-            )
-        incorporated = {
-            canonical_json_bytes(item)
-            for item in self._exact_references_in(strategy.record.document)
-        }
-        frontier_refs = [branch.to_reference() for branch in branches] + candidate_refs
-        unincorporated = [
-            item
-            for item in frontier_refs
-            if canonical_json_bytes(item) not in incorporated
-        ]
-        portfolio = derive_opportunity_portfolio(
-            strategy=strategy,
-            branch_heads=branches,
-            unincorporated_owner_refs=unincorporated,
-        )
-        items.append(
-            {
-                "id": "view:opportunity-portfolio",
-                "kind": "opportunity_portfolio_view",
-                "title": "Current opportunity portfolio",
-                "readable_content": _readable_content(portfolio),
-                "completeness": "structured_view",
-            }
-        )
-        return sorted(items, key=lambda item: str(item["id"]))
-
     def preview_semantic_operation(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         parsed = deep_thaw(validate_semantic_request(request))
         operation = str(parsed["operation"])
@@ -4353,6 +4222,7 @@ class MissionInterface:
         request: Mapping[str, Any],
         *,
         executive_epoch_id: str,
+        root_query_context: Mapping[str, Any] | None = None,
     ) -> Mapping[str, Any]:
         """Execute one canonical executive judgment with mechanics owner-derived."""
 
@@ -4405,58 +4275,18 @@ class MissionInterface:
                     "No current Executive Epoch authorizes semantic work.",
                 )
             if operation == ORIENT:
-                items = self._direct_frontier_panorama_items()
-                if not items:
-                    raise WorkspaceIntegrityError(
-                        "Owner panorama contains no handled current material"
-                    )
                 return _semantic_result(
                     operation,
-                    result={
-                        "panorama": items,
-                        "retrieval_routes": [
-                            "exact id: retrieve the current owner revision",
-                            "exact id@revision: retrieve one historical owner revision",
-                            (
-                                "capture-artifact:<capture_id>#<ordinal>: retrieve "
-                                "exact committed raw bytes"
-                            ),
-                            (
-                                "search returned child-thread id: resolve its "
-                                "automatically captured native result to capture:<id>"
-                            ),
-                            "search other text: search current readable owner material",
-                        ],
-                        "material_uncertainties": [
-                            "Raw Capture is factual custody until interpreted into an Evidence meaning."
-                        ],
-                    },
+                    result={"orientation": self.executive_orientation()},
                 )
             if operation == RETRIEVE:
-                purpose = str(semantic_input["purpose"])
-                if semantic_input["mode"] == "search":
-                    query = str(semantic_input["query"]).casefold()
-                    items = list(
-                        item
-                        for item in self._direct_frontier_panorama_items()
-                        if query
-                        in (
-                            str(item["title"])
-                            + "\n"
-                            + str(item["readable_content"])
-                        ).casefold()
-                    )
-                else:
-                    items = []
-                    for record_id in semantic_input["ids"]:
-                        direct = self._direct_readable_item(record_id)
-                        if direct is None:
-                            raise ValueError(
-                                f"record {record_id!r} is not a direct Mission owner"
-                            )
-                        items.append(direct)
+                from .mission_retrieval import root_retrieve
                 return _semantic_result(
-                    operation, result={"purpose": purpose, "items": items}
+                    operation,
+                    result=root_retrieve(
+                        self, semantic_input, executive_epoch_id=executive_epoch_id,
+                        root_query_context=root_query_context,
+                    ),
                 )
             if operation == RECORD_CONTEXT:
                 material = list(semantic_input.get("material", ()))
@@ -6688,446 +6518,488 @@ class MissionInterface:
         )
 
         with self._store.direct_recovery_read_scope():
-            admitted_result = self._store.read_admitted_result(self._mission_id)
-            candidate_a1_bindings = (
-                self._store.list_mission_candidate_a1_bindings(self._mission_id)
+            return self._reconstruct_in_snapshot(
+                selection_requested=selection_requested, handles=handles
             )
-            candidate_a1_by_evidence = {
-                (
-                    item.evidence_id,
-                    item.evidence_revision,
-                    item.evidence_payload_digest,
-                ): item
+
+    def _reconstruct_in_snapshot(
+        self, *, selection_requested: bool = False, handles: Any = ()
+    ) -> Mapping[str, Any]:
+        """Original v4 assembler; caller owns the already-held read scope."""
+
+        admitted_result = self._store.read_admitted_result(self._mission_id)
+        candidate_a1_bindings = (
+            self._store.list_mission_candidate_a1_bindings(self._mission_id)
+        )
+        candidate_a1_by_evidence = {
+            (
+                item.evidence_id,
+                item.evidence_revision,
+                item.evidence_payload_digest,
+            ): item
+            for item in candidate_a1_bindings
+        }
+        candidate_a1_by_ref = {
+            (
+                item.candidate_id,
+                item.candidate_revision,
+                item.candidate_digest,
+            ): item
+            for item in candidate_a1_bindings
+        }
+        if (
+            len(candidate_a1_by_evidence) != len(candidate_a1_bindings)
+            or len(candidate_a1_by_ref) != len(candidate_a1_bindings)
+        ):
+            raise WorkspaceIntegrityError(
+                "direct recovery Candidate A1 enumeration is not one-to-one"
+            )
+        open_candidate_a1 = sorted(
+            (
+                self._candidate_a1_projection(item)
                 for item in candidate_a1_bindings
-            }
-            candidate_a1_by_ref = {
-                (
-                    item.candidate_id,
-                    item.candidate_revision,
-                    item.candidate_digest,
-                ): item
-                for item in candidate_a1_bindings
-            }
+                if item.hold_lifecycle == "open"
+            ),
+            key=lambda item: (
+                item["candidate_ref"]["identity"],
+                item["candidate_ref"]["revision"],
+                item["candidate_ref"]["payload_sha256"],
+            ),
+        )
+        checkpoint_row = self._store.read_continuation_checkpoint(
+            latest_mission_id=self._mission_id
+        )
+        cut_project_commit = (
+            None
+            if checkpoint_row is None
+            else int(checkpoint_row["project_commit_no"])
+        )
+        facts = self._store.read_direct_recovery_facts(
+            cut_project_commit=cut_project_commit
+        )
+        observed_project_commit = int(facts["observed_project_commit"])
+        if facts["cut_project_commit"] != cut_project_commit:
+            raise WorkspaceIntegrityError(
+                "direct recovery facts changed their checkpoint cut"
+            )
+
+        checkpoint_cut = None
+        checkpoint_pending: set[tuple[str, int]] = set()
+        checkpoint_unresolved: Any = ()
+        if checkpoint_row is not None:
+            checkpoint_document = checkpoint_row["document"]
             if (
-                len(candidate_a1_by_evidence) != len(candidate_a1_bindings)
-                or len(candidate_a1_by_ref) != len(candidate_a1_bindings)
+                checkpoint_row["mission_id"] != self._mission_id
+                or checkpoint_document.get("project_commit")
+                != cut_project_commit
+                or checkpoint_document.get("checkpoint_id")
+                != checkpoint_row["checkpoint_id"]
+                or checkpoint_document.get("authoring_epoch_id")
+                != checkpoint_row["executive_epoch_id"]
             ):
                 raise WorkspaceIntegrityError(
-                    "direct recovery Candidate A1 enumeration is not one-to-one"
+                    "latest checkpoint identity or factual cut drifted"
                 )
-            open_candidate_a1 = sorted(
+            checkpoint_pending = {
                 (
-                    self._candidate_a1_projection(item)
-                    for item in candidate_a1_bindings
-                    if item.hold_lifecycle == "open"
-                ),
-                key=lambda item: (
-                    item["candidate_ref"]["identity"],
-                    item["candidate_ref"]["revision"],
-                    item["candidate_ref"]["payload_sha256"],
-                ),
-            )
-            checkpoint_row = self._store.read_continuation_checkpoint(
-                latest_mission_id=self._mission_id
-            )
-            cut_project_commit = (
-                None
-                if checkpoint_row is None
-                else int(checkpoint_row["project_commit_no"])
-            )
-            facts = self._store.read_direct_recovery_facts(
-                cut_project_commit=cut_project_commit
-            )
-            observed_project_commit = int(facts["observed_project_commit"])
-            if facts["cut_project_commit"] != cut_project_commit:
-                raise WorkspaceIntegrityError(
-                    "direct recovery facts changed their checkpoint cut"
+                    str(item["capture_id"]),
+                    int(item["artifact_ordinal"]),
                 )
+                for item in checkpoint_document["pending_capture_locators"]
+            }
+            checkpoint_unresolved = checkpoint_document[
+                "unresolved_pointers"
+            ]
+            checkpoint_cut = {
+                "reference": {
+                    "checkpoint_id": str(checkpoint_row["checkpoint_id"]),
+                    "payload_sha256": str(checkpoint_row["payload_digest"]),
+                },
+                "document": deep_thaw(checkpoint_document),
+            }
 
-            checkpoint_cut = None
-            checkpoint_pending: set[tuple[str, int]] = set()
-            checkpoint_unresolved: Any = ()
-            if checkpoint_row is not None:
-                checkpoint_document = checkpoint_row["document"]
+        current_owners: dict[tuple[str, str], Mapping[str, Any]] = {}
+        owner_delta_material: list[
+            tuple[str, str, str, Mapping[str, Any] | None, Mapping[str, Any]]
+        ] = []
+        for history in facts["head_history"]:
+            kind = str(history["kind"])
+            identity = str(history["identity"])
+            current_revision = int(history["current_revision"])
+            current = self._read_recovery_owner_revision(
+                kind=kind,
+                identity=identity,
+                revision=current_revision,
+                candidate_a1_by_evidence=candidate_a1_by_evidence,
+            )
+            if current["mission_id"] != self._mission_id:
+                continue
+            if current.get("recovery_internal") == "candidate_a1_preservation":
+                continue
+            key = (kind, identity)
+            if key in current_owners:
+                raise WorkspaceIntegrityError(
+                    "direct recovery enumerated a duplicate current owner"
+                )
+            current_owners[key] = current
+            revisions = {
+                int(item["revision"]): int(item["project_commit"])
+                for item in history["revisions"]
+            }
+            if current_revision not in revisions:
+                raise WorkspaceIntegrityError(
+                    "direct recovery current owner lacks a journal origin"
+                )
+            at_cut_revision = history["at_cut_revision"]
+            if at_cut_revision is None:
+                before_reference = None
+                relation = (
+                    "no_prior_cut"
+                    if cut_project_commit is None
+                    else "new"
+                )
+            else:
+                at_cut_revision = int(at_cut_revision)
                 if (
-                    checkpoint_row["mission_id"] != self._mission_id
-                    or checkpoint_document.get("project_commit")
-                    != cut_project_commit
-                    or checkpoint_document.get("checkpoint_id")
-                    != checkpoint_row["checkpoint_id"]
-                    or checkpoint_document.get("authoring_epoch_id")
-                    != checkpoint_row["executive_epoch_id"]
+                    at_cut_revision not in revisions
+                    or at_cut_revision > current_revision
                 ):
                     raise WorkspaceIntegrityError(
-                        "latest checkpoint identity or factual cut drifted"
+                        "direct recovery owner cut revision is invalid"
                     )
-                checkpoint_pending = {
-                    (
-                        str(item["capture_id"]),
-                        int(item["artifact_ordinal"]),
-                    )
-                    for item in checkpoint_document["pending_capture_locators"]
-                }
-                checkpoint_unresolved = checkpoint_document[
-                    "unresolved_pointers"
-                ]
-                checkpoint_cut = {
-                    "reference": {
-                        "checkpoint_id": str(checkpoint_row["checkpoint_id"]),
-                        "payload_sha256": str(checkpoint_row["payload_digest"]),
-                    },
-                    "document": deep_thaw(checkpoint_document),
-                }
-
-            current_owners: dict[tuple[str, str], Mapping[str, Any]] = {}
-            owner_delta_material: list[
-                tuple[str, str, str, Mapping[str, Any] | None, Mapping[str, Any]]
-            ] = []
-            for history in facts["head_history"]:
-                kind = str(history["kind"])
-                identity = str(history["identity"])
-                current_revision = int(history["current_revision"])
-                current = self._read_recovery_owner_revision(
+                cut_owner = self._read_recovery_owner_revision(
                     kind=kind,
                     identity=identity,
-                    revision=current_revision,
+                    revision=at_cut_revision,
                     candidate_a1_by_evidence=candidate_a1_by_evidence,
                 )
-                if current["mission_id"] != self._mission_id:
-                    continue
-                if current.get("recovery_internal") == "candidate_a1_preservation":
-                    continue
-                key = (kind, identity)
-                if key in current_owners:
+                if cut_owner["mission_id"] != self._mission_id:
                     raise WorkspaceIntegrityError(
-                        "direct recovery enumerated a duplicate current owner"
+                        "direct recovery owner crossed its Mission boundary"
                     )
-                current_owners[key] = current
-                revisions = {
-                    int(item["revision"]): int(item["project_commit"])
-                    for item in history["revisions"]
-                }
-                if current_revision not in revisions:
-                    raise WorkspaceIntegrityError(
-                        "direct recovery current owner lacks a journal origin"
-                    )
-                at_cut_revision = history["at_cut_revision"]
-                if at_cut_revision is None:
-                    before_reference = None
-                    relation = (
-                        "no_prior_cut"
-                        if cut_project_commit is None
-                        else "new"
-                    )
-                else:
-                    at_cut_revision = int(at_cut_revision)
-                    if (
-                        at_cut_revision not in revisions
-                        or at_cut_revision > current_revision
-                    ):
-                        raise WorkspaceIntegrityError(
-                            "direct recovery owner cut revision is invalid"
-                        )
-                    cut_owner = self._read_recovery_owner_revision(
-                        kind=kind,
-                        identity=identity,
-                        revision=at_cut_revision,
-                        candidate_a1_by_evidence=candidate_a1_by_evidence,
-                    )
-                    if cut_owner["mission_id"] != self._mission_id:
-                        raise WorkspaceIntegrityError(
-                            "direct recovery owner crossed its Mission boundary"
-                        )
-                    before_reference = deep_thaw(cut_owner["reference"])
-                    relation = (
-                        "unchanged"
-                        if at_cut_revision == current_revision
-                        else "advanced"
-                    )
-                owner_delta_material.append(
-                    (
-                        kind,
-                        identity,
-                        relation,
-                        before_reference,
-                        current,
-                    )
+                before_reference = deep_thaw(cut_owner["reference"])
+                relation = (
+                    "unchanged"
+                    if at_cut_revision == current_revision
+                    else "advanced"
                 )
-
-            mission_owner = current_owners.get(("mission", self._mission_id))
-            if mission_owner is None:
-                raise WorkspaceIntegrityError(
-                    "current Mission head disappeared during recovery"
-                )
-
-            strategy = read_mission_strategy_head(
-                self._store, mission_id=self._mission_id
-            )
-            branches = list_mission_branch_heads(
-                self._store, mission_id=self._mission_id
-            )
-            strategy_key = (
-                "strategy",
-                str(strategy.record.document["strategy_id"]),
-            )
-            strategy_owner = current_owners.get(strategy_key)
-            if strategy_owner is None or strategy_owner["reference"] != (
-                strategy.to_reference()
-            ):
-                raise WorkspaceIntegrityError(
-                    "current Strategy differs from direct recovery head history"
-                )
-            for branch in branches:
-                branch_key = (
-                    "branch",
-                    str(branch.record.document["branch_id"]),
-                )
-                branch_owner = current_owners.get(branch_key)
-                if branch_owner is None or branch_owner["reference"] != (
-                    branch.to_reference()
-                ):
-                    raise WorkspaceIntegrityError(
-                        "current Branch differs from direct recovery head history"
-                    )
-
-            incorporated = {
-                canonical_json_bytes(item)
-                for item in self._exact_references_in(strategy.record.document)
-            }
-            frontier_refs = [
-                deep_thaw(branch.to_reference()) for branch in branches
-            ] + [
-                deep_thaw(owner["reference"])
-                for (kind, _identity), owner in current_owners.items()
-                if kind == "candidate"
-            ]
-            unincorporated = [
-                item
-                for item in frontier_refs
-                if canonical_json_bytes(item) not in incorporated
-            ]
-            opportunity_portfolio = deep_thaw(
-                derive_opportunity_portfolio(
-                    strategy=strategy,
-                    branch_heads=branches,
-                    unincorporated_owner_refs=unincorporated,
-                )
-            )
-            decision_connections = self._recovery_decision_connections_by_owner(
-                current_owners
-            )
-            owner_deltas = [
-                {
-                    "before_reference": before_reference,
-                    "current_reference": deep_thaw(current["reference"]),
-                    "relation": relation,
-                    "retrieval_handle": (
-                        f"{kind}:{identity}@{current['reference']['revision']}"
-                    ),
-                    "decision_connections": decision_connections[(kind, identity)],
-                    "summary": self._recovery_owner_summary(
-                        current,
-                        candidate_a1_by_ref=candidate_a1_by_ref,
-                    ),
-                }
-                for (
+            owner_delta_material.append(
+                (
                     kind,
                     identity,
                     relation,
                     before_reference,
                     current,
-                ) in owner_delta_material
-            ]
-
-            current_pending = {
-                (str(item["capture_id"]), int(item["artifact_ordinal"]))
-                for item in self._pending_capture_locators()
-            }
-            capture_rows = tuple(
-                self._store.list_mission_raw_captures(self._mission_id)
-            )
-            capture_origins = {
-                str(item["capture_id"]): item
-                for item in facts["raw_capture_origins"]
-                if item["mission_id"] == self._mission_id
-            }
-            if len(capture_origins) != sum(
-                item["mission_id"] == self._mission_id
-                for item in facts["raw_capture_origins"]
-            ) or set(capture_origins) != {
-                str(item["record"]["capture_id"]) for item in capture_rows
-            }:
-                raise WorkspaceIntegrityError(
-                    "direct recovery raw Capture inventory differs from journal origins"
                 )
+            )
 
-            raw_captures: list[Mapping[str, Any]] = []
-            artifact_keys: set[tuple[str, int]] = set()
-            artifacts_at_cut: set[tuple[str, int]] = set()
-            terminal_by_epoch: dict[str, Mapping[str, Any]] = {}
-            for terminal in facts["terminal_epochs"]:
-                if terminal["mission_id"] != self._mission_id:
-                    continue
-                epoch_id = str(terminal["executive_epoch_id"])
-                if epoch_id in terminal_by_epoch:
-                    raise WorkspaceIntegrityError(
-                        "direct recovery found multiple terminal facts for one epoch"
-                    )
-                terminal_by_epoch[epoch_id] = terminal
-            for capture in capture_rows:
-                record = capture["record"]
-                capture_id = str(record["capture_id"])
-                origin = capture_origins[capture_id]
-                origin_commit = int(origin["project_commit"])
-                if (
-                    record["project_id"] != self._store.project_id
-                    or record["mission_id"] != self._mission_id
-                    or record["executive_epoch_id"]
-                    != origin["executive_epoch_id"]
-                    or record["capture_kind"] != origin["capture_kind"]
-                    or origin_commit > observed_project_commit
-                ):
-                    raise WorkspaceIntegrityError(
-                        "direct recovery raw Capture descriptor drifted from its origin"
-                    )
-                bound_epoch_id = record["executive_epoch_id"]
-                if bound_epoch_id is None:
-                    late_classification = "unbound_to_epoch"
-                else:
-                    terminal = terminal_by_epoch.get(str(bound_epoch_id))
-                    if terminal is None:
-                        late_classification = "epoch_not_terminal"
-                    elif origin_commit <= int(terminal["project_commit"]):
-                        late_classification = "at_or_before_terminal"
-                    elif terminal["terminal_kind"] == "checkpointed":
-                        late_classification = "after_checkpoint_terminal"
-                    elif terminal["terminal_kind"] == "failed_before_checkpoint":
-                        late_classification = "after_failed_terminal"
-                    else:  # pragma: no cover - Store closes the terminal enum
-                        raise WorkspaceIntegrityError(
-                            "direct recovery found an unsupported epoch terminal fact"
-                        )
-                projected_artifacts: list[Mapping[str, Any]] = []
-                for artifact in capture["artifacts"]:
-                    ordinal = int(artifact["ordinal"])
-                    key = (capture_id, ordinal)
-                    if key in artifact_keys:
-                        raise WorkspaceIntegrityError(
-                            "direct recovery raw Capture artifact identity is duplicated"
-                        )
-                    artifact_keys.add(key)
-                    existed_at_cut = (
-                        cut_project_commit is not None
-                        and origin_commit <= cut_project_commit
-                    )
-                    if existed_at_cut:
-                        artifacts_at_cut.add(key)
-                    projected_artifacts.append(
-                        {
-                            "ordinal": ordinal,
-                            "role": str(artifact["role"]),
-                            "logical_name": str(artifact["logical_name"]),
-                            "blob_sha256": str(artifact["blob_sha256"]),
-                            "retrieval_handle": (
-                                f"capture-artifact:{capture_id}#{ordinal}"
-                            ),
-                            "pending_at_cut": (
-                                None
-                                if not existed_at_cut
-                                else key in checkpoint_pending
-                            ),
-                            "pending_current": key in current_pending,
-                        }
-                    )
-                capture_descriptor = {
-                    "capture_id": capture_id,
-                    "capture_kind": str(record["capture_kind"]),
-                    "executive_epoch_id": record["executive_epoch_id"],
-                    "observation_id": str(record["observation_id"]),
-                    "assignment_id": str(record["assignment_id"]),
-                    "project_commit": origin_commit,
-                    "retrieval_handle": f"capture:{capture_id}",
-                    "late_classification": late_classification,
-                    "artifacts": projected_artifacts,
-                }
-                native_lineage = self._native_capture_lineage(record)
-                if native_lineage is not None:
-                    capture_descriptor["native_lineage"] = native_lineage
-                raw_captures.append(capture_descriptor)
-            if (
-                not checkpoint_pending.issubset(artifacts_at_cut)
-                or not current_pending.issubset(artifact_keys)
+        mission_owner = current_owners.get(("mission", self._mission_id))
+        if mission_owner is None:
+            raise WorkspaceIntegrityError(
+                "current Mission head disappeared during recovery"
+            )
+
+        strategy = read_mission_strategy_head(
+            self._store, mission_id=self._mission_id
+        )
+        branches = list_mission_branch_heads(
+            self._store, mission_id=self._mission_id
+        )
+        strategy_key = (
+            "strategy",
+            str(strategy.record.document["strategy_id"]),
+        )
+        strategy_owner = current_owners.get(strategy_key)
+        if strategy_owner is None or strategy_owner["reference"] != (
+            strategy.to_reference()
+        ):
+            raise WorkspaceIntegrityError(
+                "current Strategy differs from direct recovery head history"
+            )
+        for branch in branches:
+            branch_key = (
+                "branch",
+                str(branch.record.document["branch_id"]),
+            )
+            branch_owner = current_owners.get(branch_key)
+            if branch_owner is None or branch_owner["reference"] != (
+                branch.to_reference()
             ):
                 raise WorkspaceIntegrityError(
-                    "direct recovery pending Capture scope is absent from custody"
+                    "current Branch differs from direct recovery head history"
                 )
 
-            post_cut_transitions = [
-                {
-                    "project_commit": int(item["project_commit"]),
-                    "command_kind": str(item["command_kind"]),
-                    "changed_owner_refs": [
-                        deep_thaw(change) for change in item["head_changes"]
-                    ],
-                    "retired_owner_refs": [
-                        {
-                            "kind": str(reference["kind"]),
-                            "identity": str(reference["object_id"]),
-                            "revision": int(reference["revision"]),
-                            "payload_sha256": str(reference["payload_digest"]),
-                        }
-                        for reference in item["retired_heads"]
-                    ],
-                    "evidence_head_advances": [
-                        deep_thaw(change)
-                        for change in item["evidence_head_advances"]
-                    ],
-                    "auxiliary_facts": [
-                        deep_thaw(write) for write in item["auxiliary_writes"]
-                    ],
-                }
-                for item in facts["post_cut_transitions"]
-            ]
-            epoch_chain = self._store.read_latest_executive_epoch_events(
-                self._mission_id
+        incorporated = {
+            canonical_json_bytes(item)
+            for item in self._exact_references_in(strategy.record.document)
+        }
+        frontier_refs = [
+            deep_thaw(branch.to_reference()) for branch in branches
+        ] + [
+            deep_thaw(owner["reference"])
+            for (kind, _identity), owner in current_owners.items()
+            if kind == "candidate"
+        ]
+        unincorporated = [
+            item
+            for item in frontier_refs
+            if canonical_json_bytes(item) not in incorporated
+        ]
+        opportunity_portfolio = deep_thaw(
+            derive_opportunity_portfolio(
+                strategy=strategy,
+                branch_heads=branches,
+                unincorporated_owner_refs=unincorporated,
             )
-
-            reconstruction = {
-                "schema_version": (
-                    "mathematical_research.direct_mission_reconstruction.v4"
+        )
+        decision_connections = self._recovery_decision_connections_by_owner(
+            current_owners
+        )
+        owner_deltas = [
+            {
+                "before_reference": before_reference,
+                "current_reference": deep_thaw(current["reference"]),
+                "relation": relation,
+                "retrieval_handle": (
+                    f"{kind}:{identity}@{current['reference']['revision']}"
                 ),
-                "project_id": self._store.project_id,
-                "mission_id": self._mission_id,
-                "observed_project_commit": observed_project_commit,
-                "recovery_opening": {
-                    "cut": checkpoint_cut,
-                    "owner_deltas": owner_deltas,
-                    "open_candidate_a1": open_candidate_a1,
-                    "hooks": self._recovery_authored_hooks(
-                        current_owners,
-                        checkpoint_unresolved=checkpoint_unresolved,
-                        candidate_a1_by_evidence=candidate_a1_by_evidence,
-                    ),
-                    "opportunity_portfolio": opportunity_portfolio,
-                    "raw_captures": raw_captures,
-                    "post_cut_transitions": post_cut_transitions,
-                    "admitted_result": deep_thaw(admitted_result),
-                },
-                "latest_executive_epoch": (
-                    self._compact_executive_epoch(epoch_chain)
+                "decision_connections": decision_connections[(kind, identity)],
+                "summary": self._recovery_owner_summary(
+                    current,
+                    candidate_a1_by_ref=candidate_a1_by_ref,
                 ),
             }
-            if selection_requested:
-                reconstruction["selected_readback"] = (
-                    self._complete_selected_recovery_readback(
-                        handles=handles,
-                        current_owners=current_owners,
-                        raw_captures=capture_rows,
-                        candidate_a1_by_ref=candidate_a1_by_ref,
-                        candidate_a1_by_evidence=candidate_a1_by_evidence,
-                    )
+            for (
+                kind,
+                identity,
+                relation,
+                before_reference,
+                current,
+            ) in owner_delta_material
+        ]
+
+        current_pending = {
+            (str(item["capture_id"]), int(item["artifact_ordinal"]))
+            for item in self._pending_capture_locators()
+        }
+        capture_rows = tuple(
+            self._store.list_mission_raw_captures(self._mission_id)
+        )
+        capture_origins = {
+            str(item["capture_id"]): item
+            for item in facts["raw_capture_origins"]
+            if item["mission_id"] == self._mission_id
+        }
+        if len(capture_origins) != sum(
+            item["mission_id"] == self._mission_id
+            for item in facts["raw_capture_origins"]
+        ) or set(capture_origins) != {
+            str(item["record"]["capture_id"]) for item in capture_rows
+        }:
+            raise WorkspaceIntegrityError(
+                "direct recovery raw Capture inventory differs from journal origins"
+            )
+
+        raw_captures: list[Mapping[str, Any]] = []
+        artifact_keys: set[tuple[str, int]] = set()
+        artifacts_at_cut: set[tuple[str, int]] = set()
+        terminal_by_epoch: dict[str, Mapping[str, Any]] = {}
+        for terminal in facts["terminal_epochs"]:
+            if terminal["mission_id"] != self._mission_id:
+                continue
+            epoch_id = str(terminal["executive_epoch_id"])
+            if epoch_id in terminal_by_epoch:
+                raise WorkspaceIntegrityError(
+                    "direct recovery found multiple terminal facts for one epoch"
                 )
-            return reconstruction
+            terminal_by_epoch[epoch_id] = terminal
+        for capture in capture_rows:
+            record = capture["record"]
+            capture_id = str(record["capture_id"])
+            origin = capture_origins[capture_id]
+            origin_commit = int(origin["project_commit"])
+            if (
+                record["project_id"] != self._store.project_id
+                or record["mission_id"] != self._mission_id
+                or record["executive_epoch_id"]
+                != origin["executive_epoch_id"]
+                or record["capture_kind"] != origin["capture_kind"]
+                or origin_commit > observed_project_commit
+            ):
+                raise WorkspaceIntegrityError(
+                    "direct recovery raw Capture descriptor drifted from its origin"
+                )
+            bound_epoch_id = record["executive_epoch_id"]
+            if bound_epoch_id is None:
+                late_classification = "unbound_to_epoch"
+            else:
+                terminal = terminal_by_epoch.get(str(bound_epoch_id))
+                if terminal is None:
+                    late_classification = "epoch_not_terminal"
+                elif origin_commit <= int(terminal["project_commit"]):
+                    late_classification = "at_or_before_terminal"
+                elif terminal["terminal_kind"] == "checkpointed":
+                    late_classification = "after_checkpoint_terminal"
+                elif terminal["terminal_kind"] == "failed_before_checkpoint":
+                    late_classification = "after_failed_terminal"
+                else:  # pragma: no cover - Store closes the terminal enum
+                    raise WorkspaceIntegrityError(
+                        "direct recovery found an unsupported epoch terminal fact"
+                    )
+            projected_artifacts: list[Mapping[str, Any]] = []
+            for artifact in capture["artifacts"]:
+                ordinal = int(artifact["ordinal"])
+                key = (capture_id, ordinal)
+                if key in artifact_keys:
+                    raise WorkspaceIntegrityError(
+                        "direct recovery raw Capture artifact identity is duplicated"
+                    )
+                artifact_keys.add(key)
+                existed_at_cut = (
+                    cut_project_commit is not None
+                    and origin_commit <= cut_project_commit
+                )
+                if existed_at_cut:
+                    artifacts_at_cut.add(key)
+                projected_artifacts.append(
+                    {
+                        "ordinal": ordinal,
+                        "role": str(artifact["role"]),
+                        "logical_name": str(artifact["logical_name"]),
+                        "blob_sha256": str(artifact["blob_sha256"]),
+                        "retrieval_handle": (
+                            f"capture-artifact:{capture_id}#{ordinal}"
+                        ),
+                        "pending_at_cut": (
+                            None
+                            if not existed_at_cut
+                            else key in checkpoint_pending
+                        ),
+                        "pending_current": key in current_pending,
+                    }
+                )
+            capture_descriptor = {
+                "capture_id": capture_id,
+                "capture_kind": str(record["capture_kind"]),
+                "executive_epoch_id": record["executive_epoch_id"],
+                "observation_id": str(record["observation_id"]),
+                "assignment_id": str(record["assignment_id"]),
+                "project_commit": origin_commit,
+                "retrieval_handle": f"capture:{capture_id}",
+                "late_classification": late_classification,
+                "artifacts": projected_artifacts,
+            }
+            native_lineage = self._native_capture_lineage(record)
+            if native_lineage is not None:
+                capture_descriptor["native_lineage"] = native_lineage
+            raw_captures.append(capture_descriptor)
+        if (
+            not checkpoint_pending.issubset(artifacts_at_cut)
+            or not current_pending.issubset(artifact_keys)
+        ):
+            raise WorkspaceIntegrityError(
+                "direct recovery pending Capture scope is absent from custody"
+            )
+
+        post_cut_transitions = [
+            {
+                "project_commit": int(item["project_commit"]),
+                "command_kind": str(item["command_kind"]),
+                "changed_owner_refs": [
+                    deep_thaw(change) for change in item["head_changes"]
+                ],
+                "retired_owner_refs": [
+                    {
+                        "kind": str(reference["kind"]),
+                        "identity": str(reference["object_id"]),
+                        "revision": int(reference["revision"]),
+                        "payload_sha256": str(reference["payload_digest"]),
+                    }
+                    for reference in item["retired_heads"]
+                ],
+                "evidence_head_advances": [
+                    deep_thaw(change)
+                    for change in item["evidence_head_advances"]
+                ],
+                "auxiliary_facts": [
+                    deep_thaw(write) for write in item["auxiliary_writes"]
+                ],
+            }
+            for item in facts["post_cut_transitions"]
+        ]
+        epoch_chain = self._store.read_latest_executive_epoch_events(
+            self._mission_id
+        )
+
+        reconstruction = {
+            "schema_version": (
+                "mathematical_research.direct_mission_reconstruction.v4"
+            ),
+            "project_id": self._store.project_id,
+            "mission_id": self._mission_id,
+            "observed_project_commit": observed_project_commit,
+            "recovery_opening": {
+                "cut": checkpoint_cut,
+                "owner_deltas": owner_deltas,
+                "open_candidate_a1": open_candidate_a1,
+                "hooks": self._recovery_authored_hooks(
+                    current_owners,
+                    checkpoint_unresolved=checkpoint_unresolved,
+                    candidate_a1_by_evidence=candidate_a1_by_evidence,
+                ),
+                "opportunity_portfolio": opportunity_portfolio,
+                "raw_captures": raw_captures,
+                "post_cut_transitions": post_cut_transitions,
+                "admitted_result": deep_thaw(admitted_result),
+            },
+            "latest_executive_epoch": (
+                self._compact_executive_epoch(epoch_chain)
+            ),
+        }
+        if selection_requested:
+            reconstruction["selected_readback"] = (
+                self._complete_selected_recovery_readback(
+                    handles=handles,
+                    current_owners=current_owners,
+                    raw_captures=capture_rows,
+                    candidate_a1_by_ref=candidate_a1_by_ref,
+                    candidate_a1_by_evidence=candidate_a1_by_evidence,
+                )
+            )
+        return reconstruction
+
+    def executive_orientation(self) -> Mapping[str, Any]:
+        """Read the closed Executive projection without assembling a panorama."""
+        from .executive_orientation import executive_orientation_in_snapshot
+
+        with self._store.direct_recovery_read_scope():
+            return executive_orientation_in_snapshot(self)
+
+    def host_snapshot(self) -> Mapping[str, Any]:
+        """Private lifecycle and model projections from one immutable Store cut."""
+        from .executive_orientation import (
+            HOST_SNAPSHOT_SCHEMA,
+            canonical_snapshot_in_snapshot,
+            executive_orientation_in_snapshot,
+            recovery_facts_in_snapshot,
+        )
+        from .mission_operation_contract import validate_mission_host_snapshot
+
+        with self._store.direct_recovery_read_scope():
+            reconstruction = self._reconstruct_in_snapshot()
+            orientation = executive_orientation_in_snapshot(self)
+            facts = recovery_facts_in_snapshot(self)
+            canonical_snapshot_in_snapshot(self)
+            if facts["observed_project_commit"] != reconstruction["observed_project_commit"]:
+                raise WorkspaceIntegrityError("Host snapshot projections disagree on their Store cut")
+            result = {
+                "schema_version": HOST_SNAPSHOT_SCHEMA,
+                "reconstruction": reconstruction,
+                "executive_orientation": orientation,
+                "host_recovery_facts": facts,
+            }
+            validate_mission_host_snapshot(result)
+            return result
 
     def authorize_executive_epoch_from_owner(
         self,

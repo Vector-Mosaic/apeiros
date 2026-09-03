@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { TextDecoder } from 'node:util'
@@ -31,6 +31,7 @@ import {
 } from '../../../packages/codex-thread-core/dist/index.js'
 
 import type { MissionHostConfig } from './config.js'
+import { measureMissionLaunchCompatibility, requireMissionLaunchCompatibility } from './launch-compatibility.js'
 import {
   createMissionNotification,
   type AgentCommunicationsNotification,
@@ -199,7 +200,7 @@ export interface MissionHostRunResult {
 }
 
 type Sleep = (milliseconds: number) => Promise<void>
-type GoalWorkspaceAllocator = () => Promise<string>
+type GoalWorkspaceAllocator = (workspaceRoot: string) => Promise<string>
 export type CheckpointStopIntentConsumer = () => Promise<boolean>
 export type SingleEpochCanaryIntentConsumer = () => Promise<boolean>
 export type MissionOwnerBridgeFactory = () => MissionOwnerBridge
@@ -727,7 +728,7 @@ function defaultSleep(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds))
 }
 
-async function allocateEmptyGoalWorkspace(config: MissionHostConfig): Promise<string> {
+async function allocateEmptyGoalWorkspace(config: MissionHostConfig, workspaceRoot: string): Promise<string> {
   await fs.promises.mkdir(config.goalsRoot, { recursive: true, mode: 0o700 })
   const rootStat = await fs.promises.lstat(config.goalsRoot)
   if (
@@ -746,7 +747,9 @@ async function allocateEmptyGoalWorkspace(config: MissionHostConfig): Promise<st
   ) {
     throw new Error('RH Goal root must be separate from the owner workspace')
   }
-  const workspaceRoot = prospectiveGoalWorkspacePath(config, randomUUID())
+  if (pathKey(path.dirname(workspaceRoot)) !== pathKey(config.goalsRoot)) {
+    throw new Error('Prospective Goal workspace differs from the configured Goal root')
+  }
   await fs.promises.mkdir(workspaceRoot, { recursive: false, mode: 0o700 })
   return workspaceRoot
 }
@@ -2153,87 +2156,192 @@ function recoveryOpening(reconstruction: JsonObject): JsonObject {
   return reconstruction.recovery_opening
 }
 
-function incrementCount(counts: Record<string, number>, value: unknown): void {
-  if (typeof value === 'string' && value.length > 0) {
-    counts[value] = (counts[value] ?? 0) + 1
-  }
+declare const validatedOrientation: unique symbol
+export interface ExecutiveOrientation {
+  readonly [validatedOrientation]: true
+  readonly schema_version: 'mathematical_research.executive_orientation.v1'
+  readonly target: Readonly<{ target: string; statement: string; canonical_status: string }>
+  readonly mission: Readonly<{ handle: string; lifecycle: string; effective: boolean; autonomous: boolean; purpose: JsonObject }>
+  readonly current_strategy: Readonly<{ handle: string; mission_continuation: string; integrated_comparison: string; formal_requests: readonly JsonObject[] }>
+  readonly strategy_ground: readonly JsonObject[]
+  readonly continuity: JsonObject
+  readonly proof_attention: Readonly<{ open_candidate_a1: readonly JsonObject[]; admitted_result: JsonObject | null }>
+  readonly formal_attention: readonly JsonObject[]
+  readonly retrieval: Readonly<{ usage_call: JsonObject; available_modes: readonly string[]; recommended_calls: readonly JsonObject[] }>
 }
 
-function sortedCounts(counts: Record<string, number>): JsonObject {
-  return Object.fromEntries(Object.entries(counts).sort(([left], [right]) =>
-    left.localeCompare(right)))
+export interface HostRecoveryFacts {
+  readonly checkpoint_project_commit: number | null
+  readonly observed_project_commit: number
+  readonly terminal_epochs: readonly Readonly<{
+    executive_epoch_id: string
+    terminal_kind: 'checkpointed' | 'failed_before_checkpoint'
+    project_commit: number
+    reconciliation: null | Readonly<{ stage: 'authorization_only' | 'goal_runtime'; failure_reason: string }>
+  }>[]
+  readonly failed_output_attention: Readonly<{
+    state: 'none' | 'present'; capture_count: number; artifact_count: number; retrieve_call: JsonObject | null
+  }>
 }
 
-function strategicRecoveryOpening(reconstruction: JsonObject): JsonObject {
-  const opening = recoveryOpening(reconstruction)
-  const rawCaptures = opening.raw_captures as unknown[]
-  const captureKindCounts: Record<string, number> = {}
-  const lateClassificationCounts: Record<string, number> = {}
-  let artifactCount = 0
-  let pendingAtCutArtifactCount = 0
-  let pendingCurrentArtifactCount = 0
-  for (const capture of rawCaptures) {
-    if (!isRecord(capture)) {
-      continue
-    }
-    incrementCount(captureKindCounts, capture.capture_kind)
-    incrementCount(lateClassificationCounts, capture.late_classification)
-    if (!Array.isArray(capture.artifacts)) {
-      continue
-    }
-    artifactCount += capture.artifacts.length
-    for (const artifact of capture.artifacts) {
-      if (!isRecord(artifact)) {
-        continue
-      }
-      if (artifact.pending_at_cut === true) {
-        pendingAtCutArtifactCount += 1
-      }
-      if (artifact.pending_current === true) {
-        pendingCurrentArtifactCount += 1
-      }
+export interface MissionHostSnapshot {
+  readonly schema_version: 'mathematical_research.mission_host_snapshot.v1'
+  readonly reconstruction: JsonObject
+  readonly executive_orientation: ExecutiveOrientation
+  readonly host_recovery_facts: HostRecoveryFacts
+}
+
+declare const validatedContinuity: unique symbol
+export interface HostContinuity {
+  readonly [validatedContinuity]: true
+  readonly schema_version: 'workstation_control.rh_mission_host_continuity.v1'
+  readonly launch_mode: 'fresh_successor' | 'reopen_historical_pause' | 'resume_suspended_goal' | 'canonical_closeout'
+  readonly operational_effect_on_mathematics: 'none'
+  readonly resumed_goal: null | Readonly<{ executive_epoch_id: string; root_thread_id: string; suspension_reason: string }>
+  readonly failed_epochs_since_checkpoint: Readonly<{ count: number; failure_reason_counts: readonly Readonly<{ reason: string; count: number }>[] }>
+  readonly retained_unintegrated_outputs: HostRecoveryFacts['failed_output_attention']
+  readonly capture_recovery_required: readonly JsonObject[]
+}
+
+function closedRecord(value: unknown, keys: readonly string[], label: string): JsonObject {
+  if (!isRecord(value) || !exactKeys(value, keys)) {
+    throw new Error(`${label} has the wrong closed shape`)
+  }
+  return value
+}
+
+/** Validate the model-facing projection independently of the private owner record. */
+export function requireExecutiveOrientation(value: unknown): ExecutiveOrientation {
+  const orientation = closedRecord(value, ['schema_version', 'target', 'mission', 'current_strategy',
+    'strategy_ground', 'continuity', 'proof_attention', 'formal_attention', 'retrieval'], 'Executive orientation')
+  if (orientation.schema_version !== 'mathematical_research.executive_orientation.v1') {
+    throw new Error('Executive orientation schema is unsupported')
+  }
+  const target = closedRecord(orientation.target, ['target', 'statement', 'canonical_status'], 'Executive target')
+  for (const field of ['target', 'statement', 'canonical_status']) requiredText(target[field], `Executive target ${field}`)
+  const mission = closedRecord(orientation.mission, ['handle', 'lifecycle', 'effective', 'autonomous', 'purpose'], 'Executive Mission')
+  requiredText(mission.handle, 'Executive Mission handle')
+  requiredText(mission.lifecycle, 'Executive Mission lifecycle')
+  if (typeof mission.effective !== 'boolean' || typeof mission.autonomous !== 'boolean') throw new Error('Executive Mission facts are invalid')
+  closedRecord(mission.purpose, ['objective', 'proof_standard', 'non_goals', 'closeout_conditions'], 'Executive Mission purpose')
+  const strategy = closedRecord(orientation.current_strategy, ['handle', 'mission_continuation', 'integrated_comparison',
+    'causal_inputs', 'serious_opportunities', 'selected_bets', 'attention_actions', 'context_treatment', 'creativity_treatment',
+    'reconsideration_conditions', 'reversal_conditions', 'revival_conditions', 'owner_refs', 'formal_requests'], 'Executive Strategy')
+  for (const field of ['handle', 'mission_continuation', 'integrated_comparison']) requiredText(strategy[field], `Executive Strategy ${field}`)
+  for (const field of ['causal_inputs', 'serious_opportunities', 'selected_bets', 'attention_actions', 'context_treatment',
+    'creativity_treatment', 'reconsideration_conditions', 'reversal_conditions', 'revival_conditions', 'owner_refs', 'formal_requests']) {
+    if (!Array.isArray(strategy[field])) throw new Error('Executive Strategy collection is invalid')
+  }
+  if (!Array.isArray(orientation.strategy_ground) || !Array.isArray(orientation.formal_attention)) throw new Error('Executive attention collections are invalid')
+  for (const card of orientation.strategy_ground) {
+    const ground = closedRecord(card, ['kind', 'handle', 'selected_revision_state', 'current_head_handle', 'strategy_connections', 'summary'], 'Executive ground card')
+    if (!['mission', 'strategy', 'branch', 'candidate', 'context', 'evidence', 'session', 'capture-annotation'].includes(String(ground.kind)) ||
+      !['current_head', 'historical_revision', 'retired_revision'].includes(String(ground.selected_revision_state)) ||
+      !Array.isArray(ground.strategy_connections) || !isRecord(ground.summary)) throw new Error('Executive ground card is invalid')
+    requiredText(ground.handle, 'Executive ground handle')
+  }
+  const continuity = closedRecord(orientation.continuity, ['checkpoint', 'mission_relation_to_checkpoint', 'strategy_relation_to_checkpoint',
+    'owner_changes_since_checkpoint', 'checkpoint_attention'], 'Executive continuity')
+  if (continuity.checkpoint !== null) closedRecord(continuity.checkpoint, ['checkpoint_id', 'mission_root_handle',
+    'strategy_root_handle', 'predecessor_checkpoint_id'], 'Executive checkpoint continuity')
+  const proof = closedRecord(orientation.proof_attention, ['open_candidate_a1', 'admitted_result'], 'Executive proof attention')
+  if (!Array.isArray(proof.open_candidate_a1) || (proof.admitted_result !== null && !isRecord(proof.admitted_result))) throw new Error('Executive proof attention is invalid')
+  const retrieval = closedRecord(orientation.retrieval, ['usage_call', 'available_modes', 'recommended_calls'], 'Executive retrieval')
+  if (!isRecord(retrieval.usage_call) || !Array.isArray(retrieval.available_modes) ||
+    retrieval.available_modes.some((mode) => typeof mode !== 'string') || !Array.isArray(retrieval.recommended_calls)) throw new Error('Executive retrieval is invalid')
+  const usage = closedRecord(retrieval.usage_call, ['operation', 'input'], 'Executive retrieval usage')
+  const usageInput = closedRecord(usage.input, ['for_operation'], 'Executive retrieval usage input')
+  if (usage.operation !== 'usage' || !['retrieve', 'checkpoint'].includes(String(usageInput.for_operation))) {
+    throw new Error('Executive retrieval usage route is invalid')
+  }
+  return structuredClone(orientation) as unknown as ExecutiveOrientation
+}
+
+export function requireMissionHostSnapshot(value: unknown, config: MissionHostConfig): MissionHostSnapshot {
+  const snapshot = closedRecord(value, ['schema_version', 'reconstruction', 'executive_orientation', 'host_recovery_facts'], 'Mission Host snapshot')
+  if (snapshot.schema_version !== 'mathematical_research.mission_host_snapshot.v1' || !isRecord(snapshot.reconstruction)) throw new Error('Mission Host snapshot is invalid')
+  requireDirectReconstruction(snapshot.reconstruction, config.projectId, config.missionId)
+  missionLaunchContract(snapshot.reconstruction, config)
+  const orientation = requireExecutiveOrientation(snapshot.executive_orientation)
+  const ownerMission = uniqueOwnerDelta(snapshot.reconstruction, 'mission').summary as JsonObject
+  if (stableIdentityJson(orientation.mission.purpose) !== stableIdentityJson(ownerMission.purpose) ||
+    orientation.mission.handle !== uniqueOwnerDelta(snapshot.reconstruction, 'mission').retrieval_handle ||
+    orientation.mission.effective !== ownerMission.effective || orientation.mission.lifecycle !== ownerMission.lifecycle) {
+    throw new Error('Executive orientation differs from its exact private Mission owner')
+  }
+  if (orientation.current_strategy.handle !== uniqueOwnerDelta(snapshot.reconstruction, 'strategy').retrieval_handle ||
+    orientation.current_strategy.mission_continuation !== missionContinuationFromReconstruction(snapshot.reconstruction) ||
+    stableIdentityJson(orientation.proof_attention.admitted_result) !== stableIdentityJson(recoveryOpening(snapshot.reconstruction).admitted_result)) {
+    throw new Error('Executive orientation differs from its exact Strategy or admitted result')
+  }
+  const facts = closedRecord(snapshot.host_recovery_facts, ['checkpoint_project_commit', 'observed_project_commit', 'terminal_epochs', 'failed_output_attention'], 'Host recovery facts')
+  const observed = projectCommit(facts.observed_project_commit, 'Host recovery observed commit')
+  if (observed !== snapshot.reconstruction.observed_project_commit) throw new Error('Host snapshot cuts differ')
+  const cut = recoveryOpening(snapshot.reconstruction).cut
+  const cutCommit = isRecord(cut) && isRecord(cut.document) ? cut.document.project_commit : null
+  if (facts.checkpoint_project_commit !== cutCommit) throw new Error('Host snapshot checkpoint cuts differ')
+  if (facts.checkpoint_project_commit !== null && projectCommit(facts.checkpoint_project_commit, 'Host recovery checkpoint commit') > observed) throw new Error('Host checkpoint cut is in the future')
+  if (!Array.isArray(facts.terminal_epochs)) throw new Error('Host terminal facts are invalid')
+  const identities = new Set<string>()
+  for (const value of facts.terminal_epochs) {
+    const terminal = closedRecord(value, ['executive_epoch_id', 'terminal_kind', 'project_commit', 'reconciliation'], 'Host terminal fact')
+    const id = requiredText(terminal.executive_epoch_id, 'Host terminal epoch')
+    if (identities.has(id) || projectCommit(terminal.project_commit, 'Host terminal commit') > observed) throw new Error('Host terminal identity/cut is invalid')
+    identities.add(id)
+    if (terminal.terminal_kind === 'checkpointed') {
+      if (terminal.reconciliation !== null) throw new Error('Checkpoint cannot carry failure reconciliation')
+    } else if (terminal.terminal_kind === 'failed_before_checkpoint') {
+      const reconciliation = closedRecord(terminal.reconciliation, ['stage', 'failure_reason'], 'Host failure reconciliation')
+      if (!['authorization_only', 'goal_runtime'].includes(String(reconciliation.stage)) ||
+        !(GOAL_STOP_REASONS.has(String(reconciliation.failure_reason)) ||
+          ['usageLimited', 'host_state_missing', 'unclassified_failure'].includes(String(reconciliation.failure_reason)))) throw new Error('Host failure classification is invalid')
+    } else throw new Error('Host terminal kind is invalid')
+  }
+  const attention = closedRecord(facts.failed_output_attention, ['state', 'capture_count', 'artifact_count', 'retrieve_call'], 'Host output attention')
+  if (!['none', 'present'].includes(String(attention.state)) || !Number.isSafeInteger(attention.capture_count) ||
+    !Number.isSafeInteger(attention.artifact_count) || (attention.capture_count as number) < 0 ||
+    (attention.artifact_count as number) < (attention.capture_count as number) ||
+    (attention.state === 'none' ? attention.capture_count !== 0 || attention.artifact_count !== 0 || attention.retrieve_call !== null
+      : (attention.capture_count as number) < 1 || !isRecord(attention.retrieve_call))) throw new Error('Host output attention is invalid')
+  if (attention.retrieve_call !== null) {
+    const call = closedRecord(attention.retrieve_call, ['operation', 'input'], 'Host output retrieval call')
+    const input = closedRecord(call.input, ['mode', 'purpose', 'view', 'page_size'], 'Host output retrieval input')
+    if (call.operation !== 'retrieve' || input.mode !== 'captures' || input.view !== 'failed_interval_or_late_output' ||
+      input.page_size !== 25 || input.purpose !== 'Inspect retained output relevant to failed-epoch continuity.') {
+      throw new Error('Host output retrieval route is invalid')
     }
   }
+  return { schema_version: 'mathematical_research.mission_host_snapshot.v1', reconstruction: snapshot.reconstruction,
+    executive_orientation: orientation, host_recovery_facts: structuredClone(facts) as unknown as HostRecoveryFacts }
+}
 
-  const sourceCut = opening.cut
-  let cut: JsonObject | null = null
-  if (isRecord(sourceCut) && isRecord(sourceCut.document)) {
-    const document = sourceCut.document
-    cut = {
-      reference: sourceCut.reference,
-      checkpoint_projection: {
-        schema_version: document.schema_version,
-        kind: document.kind,
-        checkpoint_id: document.checkpoint_id,
-        mission_root: document.mission_root,
-        strategy_root: document.strategy_root,
-        transitive_owner_refs: document.transitive_owner_refs,
-        causal_pointers: document.causal_pointers,
-        unresolved_pointers: document.unresolved_pointers,
-        predecessor_checkpoint: document.predecessor_checkpoint,
-        authoring_epoch_id: document.authoring_epoch_id,
-        project_commit: document.project_commit,
-      },
-    }
+export function constructHostContinuity(snapshot: MissionHostSnapshot, hostState: MissionHostState | null): HostContinuity {
+  const orientation = snapshot.executive_orientation
+  const active = hostState?.activeGoal
+  const resumed = active?.phase === 'suspended' ? active : null
+  const facts = snapshot.host_recovery_facts
+  const closeoutOnly = orientation.proof_attention.admitted_result !== null
+  const failures = facts.terminal_epochs.filter((epoch) => epoch.terminal_kind === 'failed_before_checkpoint' &&
+    epoch.project_commit > (facts.checkpoint_project_commit ?? 0))
+  const counts = new Map<string, number>()
+  for (const failure of failures) {
+    const reason = failure.reconciliation!.failure_reason
+    counts.set(reason, (counts.get(reason) ?? 0) + 1)
   }
-
   return {
-    cut,
-    owner_deltas: opening.owner_deltas,
-    open_candidate_a1: opening.open_candidate_a1,
-    admitted_result: opening.admitted_result,
-    hooks: opening.hooks,
-    opportunity_portfolio: opening.opportunity_portfolio,
-    raw_capture_index: {
-      capture_count: rawCaptures.length,
-      artifact_count: artifactCount,
-      capture_kind_counts: sortedCounts(captureKindCounts),
-      late_classification_counts: sortedCounts(lateClassificationCounts),
-      pending_at_cut_artifact_count: pendingAtCutArtifactCount,
-      pending_current_artifact_count: pendingCurrentArtifactCount,
-    },
-    post_cut_transitions: opening.post_cut_transitions,
-  }
+    schema_version: 'workstation_control.rh_mission_host_continuity.v1',
+    launch_mode: closeoutOnly ? 'canonical_closeout'
+      : resumed !== null ? 'resume_suspended_goal'
+        : orientation.current_strategy.mission_continuation === 'pause' ? 'reopen_historical_pause' : 'fresh_successor',
+    operational_effect_on_mathematics: 'none',
+    resumed_goal: resumed === null ? null : { executive_epoch_id: requiredText(resumed.executiveEpochId, 'resumed epoch'),
+      root_thread_id: boundThreadId(resumed), suspension_reason: requiredText(resumed.failureReason, 'suspension reason') },
+    failed_epochs_since_checkpoint: { count: failures.length,
+      failure_reason_counts: [...counts].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([reason, count]) => ({ reason, count })) },
+    retained_unintegrated_outputs: { ...structuredClone(facts.failed_output_attention),
+      retrieve_call: closeoutOnly ? null : structuredClone(facts.failed_output_attention.retrieve_call) },
+    capture_recovery_required: (hostState?.captureRecoveryRequired ?? []).map(modelCaptureRecoveryRequired),
+  } as unknown as HostContinuity
 }
 
 function uniqueOwnerDelta(reconstruction: JsonObject, kind: 'mission' | 'strategy'): JsonObject {
@@ -2663,7 +2771,7 @@ function attentionOperationId(event: string, ...identity: Array<string | number>
 }
 
 interface MissionGoalInstructionPart {
-  kind: 'static_host_instructions' | 'owner_orientation' | 'strategic_recovery_opening'
+  kind: 'static_host_instructions' | 'static_closeout_instructions' | 'owner_orientation' | 'host_continuity'
   text: string
 }
 
@@ -2674,9 +2782,10 @@ interface ConstructedMissionGoalRequest {
 }
 
 /** The one request constructor shared by production launch/resume and inspection. */
-function constructMissionGoalRequest(
+export function constructMissionGoalRequest(
   contract: MissionLaunchContract,
-  reconstruction: JsonObject,
+  orientation: ExecutiveOrientation,
+  continuity: HostContinuity,
   workspaceRoot: string,
   config: MissionHostConfig,
 ): ConstructedMissionGoalRequest {
@@ -2900,14 +3009,11 @@ function constructMissionGoalRequest(
       },
     },
   ]
-  const resumedFromPause = missionContinuationFromReconstruction(reconstruction) === 'pause'
-  const predecessor = epochFromReconstruction(reconstruction)
-  const opening = recoveryOpening(reconstruction)
-  const strategicOpening = strategicRecoveryOpening(reconstruction)
-  const openingInstructions = `Current strategic recovery opening:\n${JSON.stringify({
-    strategic_recovery_opening: strategicOpening,
+  const openingInstructions = `Current Executive orientation:\n${JSON.stringify({
+    executive_orientation: orientation,
   })}`
-  const admittedResult = opening.admitted_result as JsonObject | null
+  const continuityInstructions = `Current Host continuity:\n${JSON.stringify({ host_continuity: continuity })}`
+  const admittedResult = orientation.proof_attention.admitted_result
   const closeoutOnly = admittedResult !== null
   if (admittedResult !== null) {
     const closeoutDynamicTools = dynamicTools
@@ -2927,12 +3033,13 @@ function constructMissionGoalRequest(
       objective: 'Record the final Strategy closeout warranted by the exact canonical admitted result, then commit its Continuation Checkpoint.',
       developerInstructions: [
         'Act as the sole coordinating mathematical executive for this final Strategy closeout epoch.',
-        'Canonical closeout task: the exact project-level admitted_result in the strategic recovery opening was committed before this epoch and is already bound into the current Workspace.',
+        'Canonical closeout task: the exact project-level admitted_result in Executive proof_attention was committed before this epoch and is already bound into the current Workspace.',
         'Admission created this canonical result. The canonical result now warrants Strategy closeout; Strategy closeout and its checkpoint are downstream coordination reactions and must never be used as evidence for Admission, proof validity, or canonical truth.',
         'Do not reopen the predecessor, Candidate A1, Admission review, or Admission Decision. Do not commission mathematical research, proof review, historical advisory work, or worker consensus, and do not revise the admitted mathematics.',
         'Use the root rh_mission console only: begin with zero-effect targeted usage for record_strategy, record the truthful final Strategy closeout, then call checkpoint with its exactly empty input. Do not self-stop; after the closeout checkpoint the Host will stop before admitting another successor.',
         'This internal closeout has no public-disclosure authority and creates no public or other external effect.',
         openingInstructions,
+        continuityInstructions,
       ].join('\n'),
       dynamicTools: closeoutDynamicTools,
       environments: [{ environmentId: 'local', cwd: workspaceRoot }],
@@ -2946,39 +3053,24 @@ function constructMissionGoalRequest(
     return {
       request, closeoutOnly,
       instructionParts: [
-        { kind: 'static_host_instructions', text: request.developerInstructions.slice(0, -openingInstructions.length - 1) },
-        { kind: 'strategic_recovery_opening', text: openingInstructions },
+        { kind: 'static_closeout_instructions', text: request.developerInstructions.slice(0, -openingInstructions.length - continuityInstructions.length - 2) },
+        { kind: 'owner_orientation', text: openingInstructions },
+        { kind: 'host_continuity', text: continuityInstructions },
       ],
     }
   }
-  const retainedPredecessorOutputs = predecessor?.state === 'failed_before_checkpoint'
-    ? (opening.raw_captures as unknown[]).filter((item) =>
-        isRecord(item) &&
-        item.executive_epoch_id === predecessor.executiveEpochId &&
-        item.capture_kind === 'output',
-      )
-    : []
   const ownerOrientation = [
-    'Begin undecided from the purpose-shaped recovery opening below rather than inheriting an earlier epoch conclusion.',
-    ...(retainedPredecessorOutputs.length > 0
-      ? [
-          `Recovery-first task: the exact failed predecessor epoch ${predecessor!.executiveEpochId} retained ${retainedPredecessorOutputs.length} output capture${retainedPredecessorOutputs.length === 1 ? '' : 's'}. Before commissioning mathematically new work, retrieve and synthesize those retained outputs, reconcile exact conflicts, preserve supported claims and scoped failures through ordinary owner operations, record truthful Strategy, and checkpoint. Start with targeted usage for retrieve, then search using that exact predecessor epoch id (or an exact returned child thread id), inspect the returned capture descriptor, and read only the required capture-artifact:<capture_id>#<ordinal> body. Do not repeat a computation or source lookup whose result is already retained. Delegate only for an exact conflict or missing link required to finish this synthesis. As part of this genuine recovery epoch, use one relevant public-source lookup and one useful deterministic shell computation to test an exact retained point and the changed execution boundary; do not turn them into synthetic qualification or repeat already-retained work. Continue productive research after the recovered material is preserved; predecessor failure alone is not a reason to pause the Mission.`,
-        ]
-      : []),
-    ...(resumedFromPause
-      ? [
-          'This explicit operator start reopens work from a historical Strategy pause. Begin undecided from current mathematical owner state, and replace the historical pause with a current continue or closeout decision before checkpoint. Researchers do not control runtime pause or suspension. A prior process, tool-route, provider, sandbox, or formal-Attempt failure is scoped only to that exact operation: it changes neither the mathematical bet nor Strategy. Preserve the operational fact, retry only after a material correction, and continue unaffected research.',
-        ]
-      : []),
-    'Use orient and lossless retrieve routes for any exact owner material needed beyond this compact opening.',
-    'Exercise independent mathematical judgment through ordinary research, Strategy, and Continuation Checkpoint semantics.',
     openingInstructions,
+    continuityInstructions,
   ]
   const request = {
     objective: contract.objective,
     developerInstructions: [
       'Act as the sole coordinating mathematical executive for this noncanonical research epoch.',
-      'Honor the current Mission-owned purpose, proof standard, non-goals, and closeout conditions supplied in the recovery opening.',
+      'Honor the current Mission-owned purpose, proof standard, non-goals, and closeout conditions supplied in the Executive orientation. Begin undecided from current owner mathematics and exercise independent judgment, not an inherited epoch conclusion. The current Strategy remains active direction.',
+      'Host continuity is operational information with no mathematical effect. When retained_unintegrated_outputs is present, inspect the relevant retained output before repeating its work, abandoning its affected line, or relying on it. Use its exact retrieval call and inspect only the needed bodies; preserve supported meaning through ordinary owner operations. Unrelated research remains live. Failure does not mandate global recovery, a public lookup, a shell smoke test, or a checkpoint.',
+      'If launch_mode is reopen_historical_pause, this explicit operator start reopens work from a historical Strategy pause: reach a current mathematical continue or closeout decision before checkpoint. If launch_mode is resume_suspended_goal, continue the exact retained Goal objective and history; the new orientation does not erase earlier thread context. Researchers do not control runtime pause or suspension.',
+      'Use orient and the explicit lossless retrieval routes for backing material needed beyond this compact orientation. Capture-recovery notices name exact custody gaps, not mathematical failures; a predecessor notice does not grant access to plaintext absent from this thread.',
       'This root executive creates branch researchers and remains the sole Mission owner. A branch researcher may create leaf helpers for its assigned branch, receives their results directly, and must synthesize those results before returning its branch conclusion; the root does not relay helper traffic.',
       'Actual capability card: root executive = rh_mission, rh_mission_page, rh_mission_history_grant, rh_mission_a1_review_grant, rh_mission_admission_open, rh_mission_admission_grant, rh_formal_attempt, shell, web search, and native delegation; an exact directly assigned historical opportunity scout or lifecycle historian may receive rh_mission_history and rh_mission_history_page for that live assignment only; one exact independent Candidate A1 reviewer may receive rh_mission_a1_review and rh_mission_a1_review_page for that live frozen-Candidate assignment only; one exact role-disjoint Admission reviewer or admitter may receive rh_mission_admission and rh_mission_admission_page for its frozen Case only; other branch researchers = shell, web search, and native delegation to leaves; leaf helper = shell and web search with no descendants; selected extra capabilities = none.',
       'For a serious research branch, the ordinary shape is one branch researcher plus two leaf helpers it creates: an alternative constructor and a hostile checker. The two-helper shape is a functional default, not a quota: skip, reuse, or explicitly enlarge it whenever the mathematics warrants.',
@@ -3018,13 +3110,12 @@ function constructMissionGoalRequest(
     environments: [{ environmentId: 'local', cwd: workspaceRoot }],
     selectedCapabilities: contract.selectedCapabilities,
   } as BoundedGoalEpochRequest
-  const orientationText = ownerOrientation.slice(0, -1).join('\n')
   return {
     request, closeoutOnly,
     instructionParts: [
       { kind: 'static_host_instructions', text: request.developerInstructions.slice(0, -ownerOrientation.join('\n').length - 1) },
-      { kind: 'owner_orientation', text: orientationText },
-      { kind: 'strategic_recovery_opening', text: openingInstructions },
+      { kind: 'owner_orientation', text: openingInstructions },
+      { kind: 'host_continuity', text: continuityInstructions },
     ],
   }
 }
@@ -3040,11 +3131,15 @@ export function prospectiveGoalWorkspacePath(config: MissionHostConfig, workspac
 /** Read-only construction, not a Goal/epoch launch or a provider wire transcript. */
 export function inspectMissionGoalLaunch(
   config: MissionHostConfig,
-  reconstruction: JsonObject,
+  snapshotInput: unknown,
   workspaceRoot: string,
+  hostState: MissionHostState | null = null,
 ): Readonly<{
   model: string
   request: BoundedGoalEpochRequest
+  executive_orientation: ExecutiveOrientation
+  host_continuity: HostContinuity
+  compatibility: ReturnType<typeof measureMissionLaunchCompatibility>
   construction: {
     closeout_only: boolean
     request_json: string
@@ -3057,8 +3152,22 @@ export function inspectMissionGoalLaunch(
     }>
   }
 }> {
-  const contract = missionLaunchContract(reconstruction, config)
-  const built = constructMissionGoalRequest(contract, reconstruction, workspaceRoot, config)
+  const snapshot = requireMissionHostSnapshot(snapshotInput, config)
+  if (hostState !== null) assertMissionHostState(hostState, config)
+  if (hostState?.activeGoal !== null && hostState?.activeGoal !== undefined) {
+    const active = hostState.activeGoal
+    const epoch = epochFromReconstruction(snapshot.reconstruction)
+    if (active.phase !== 'suspended' || active.workspaceRoot !== workspaceRoot || epoch?.state !== 'bound' ||
+      active.executiveEpochId !== epoch.executiveEpochId || active.threadId !== epoch.epochThreadId) {
+      throw new Error('Launch inspection cannot identify the exact suspended Goal')
+    }
+  }
+  const contract = missionLaunchContract(snapshot.reconstruction, config)
+  const continuity = constructHostContinuity(snapshot, hostState)
+  const built = constructMissionGoalRequest(contract, snapshot.executive_orientation, continuity, workspaceRoot, config)
+  if (hostState?.activeGoal && hostState.activeGoal.objective !== built.request.objective) {
+    throw new Error('current Mission request differs from the suspended Goal objective')
+  }
   if (built.instructionParts.map((part) => part.text).join('\n') !== built.request.developerInstructions) {
     throw new Error('Launch attribution does not partition the canonical instructions')
   }
@@ -3071,10 +3180,10 @@ export function inspectMissionGoalLaunch(
       kind: part.kind,
       start_char: start,
       end_char: offset,
-      source_json_paths: part.kind === 'strategic_recovery_opening'
-        ? ['$.recovery_opening']
+      source_json_paths: part.kind === 'host_continuity'
+        ? ['$.host_continuity']
         : part.kind === 'owner_orientation'
-          ? ['$.latest_executive_epoch', '$.recovery_opening']
+          ? ['$.executive_orientation']
           : [],
     }
     offset += 1 // The unchanged production join separator.
@@ -3083,6 +3192,9 @@ export function inspectMissionGoalLaunch(
   return {
     model: config.expectedModel,
     request: built.request,
+    executive_orientation: snapshot.executive_orientation,
+    host_continuity: continuity,
+    compatibility: measureMissionLaunchCompatibility(config, built.request, continuity.launch_mode),
     construction: {
       closeout_only: built.closeoutOnly,
       request_json: JSON.stringify(built.request),
@@ -3092,6 +3204,7 @@ export function inspectMissionGoalLaunch(
 }
 
 export class MissionHost {
+  private readonly rootQueryCursorKey = randomBytes(32).toString('hex')
   private state: MissionHostState | null = null
   private bridge: MissionOwnerBridge | null = null
   private activeGoal: ActiveGoalState | null = null
@@ -3115,7 +3228,7 @@ export class MissionHost {
     private readonly boundaryFactory: CodexEpochBoundaryFactory,
     private readonly stateStore: MissionHostStateStore = new JsonMissionHostStateStore(config),
     private readonly sleep: Sleep = defaultSleep,
-    private readonly allocateGoalWorkspace: GoalWorkspaceAllocator = () => allocateEmptyGoalWorkspace(config),
+    private readonly allocateGoalWorkspace: GoalWorkspaceAllocator = (workspaceRoot) => allocateEmptyGoalWorkspace(config, workspaceRoot),
     private readonly notificationSink: MissionNotificationSink | null = null,
     private readonly consumeCheckpointStopIntent: CheckpointStopIntentConsumer = async () => false,
     private readonly consumeSingleEpochCanaryIntent: SingleEpochCanaryIntentConsumer = async () => false,
@@ -3458,6 +3571,12 @@ export class MissionHost {
     )
     this.publishOpenCandidateA1(reconstruction)
     return reconstruction
+  }
+
+  private async hostSnapshot(signal?: AbortSignal): Promise<MissionHostSnapshot> {
+    const snapshot = requireMissionHostSnapshot(await this.requireBridge().hostSnapshot(signal), this.config)
+    this.publishOpenCandidateA1(snapshot.reconstruction)
+    return snapshot
   }
 
   private requireActive(): ActiveGoalState {
@@ -4894,7 +5013,7 @@ export class MissionHost {
         const result = await this.requireBridge().executeSemanticOperation(semanticRequest, {
           rootThreadId,
           executiveEpochId,
-        }, operationSignal(this.operatorSignal, context))
+        }, operationSignal(this.operatorSignal, context), { cursor_mac_key: this.rootQueryCursorKey })
         if (result.status !== 'completed') {
           if (!['rejected', 'unavailable'].includes(String(result.status))) {
             throw new Error('Mission owner returned an unsupported semantic result status')
@@ -5650,16 +5769,6 @@ export class MissionHost {
     return { reconstruction: terminalReconstruction, terminalized: true }
   }
 
-  private goalRequest(
-    contract: MissionLaunchContract,
-    reconstruction: JsonObject,
-    workspaceRoot: string,
-  ): BoundedGoalEpochRequest {
-    const built = constructMissionGoalRequest(contract, reconstruction, workspaceRoot, this.config)
-    this.closeoutOnly = built.closeoutOnly
-    return built.request
-  }
-
   private async monitorEpoch(
     identity: BoundedGoalEpochIdentity,
     boundary: CodexEpochBoundary,
@@ -5738,10 +5847,18 @@ export class MissionHost {
     reconstruction: JsonObject,
     signal?: AbortSignal,
   ): Promise<EpochRunResult> {
-    const launchContract = missionLaunchContract(reconstruction, this.config)
-    const objective = launchContract.objective
-    const workspaceRoot = await this.allocateGoalWorkspace()
+    const snapshot = await this.hostSnapshot(signal)
+    const workspaceRoot = prospectiveGoalWorkspacePath(this.config, randomUUID())
+    const launch = inspectMissionGoalLaunch(this.config, snapshot, workspaceRoot, this.requireState())
+    requireMissionLaunchCompatibility(launch.compatibility)
+    if (snapshot.reconstruction.observed_project_commit !== reconstruction.observed_project_commit || this.requireState().activeGoal !== null) {
+      throw new Error('Mission launch changed during pre-effect construction')
+    }
+    const allocated = await this.allocateGoalWorkspace(workspaceRoot)
+    if (allocated !== workspaceRoot) throw new Error('Goal allocator changed the measured prospective workspace')
     await requireFreshGoalWorkspace(this.config, workspaceRoot)
+    const objective = launch.request.objective
+    this.closeoutOnly = launch.construction.closeout_only
     let runExecutiveEpochId: string | null = null
     let runRootThreadId: string | null = null
     const result = await this.withBoundary<EpochMonitorResult>(workspaceRoot, async (boundary) => {
@@ -5751,7 +5868,7 @@ export class MissionHost {
         await this.authorizeEpoch(planned, signal)
         runExecutiveEpochId = planned.executiveEpochId
         identity = await boundary.startBoundedGoalEpoch(
-          this.goalRequest(launchContract, reconstruction, workspaceRoot),
+          launch.request,
           signal,
         )
         runRootThreadId = identity.threadId
@@ -5870,10 +5987,12 @@ export class MissionHost {
     if (!active || active.phase !== 'suspended') {
       throw new Error('suspended Goal resume requires the exact persisted suspension')
     }
-    this.activeGoal = active
     const rootThreadId = boundThreadId(active)
     const executiveEpochId = requiredText(active.executiveEpochId, 'suspended executiveEpochId')
-    this.historicalEpochBindings.set(rootThreadId, executiveEpochId)
+    const snapshot = await this.hostSnapshot(signal)
+    if (snapshot.reconstruction.observed_project_commit !== reconstruction.observed_project_commit) {
+      throw new Error('Suspended Mission changed during pre-effect construction')
+    }
     const epoch = epochFromReconstruction(reconstruction)
     if (
       epoch?.state !== 'bound' ||
@@ -5882,10 +6001,14 @@ export class MissionHost {
     ) {
       throw new Error('owner reconstruction cannot identify the exact suspended epoch')
     }
-    const launchContract = missionLaunchContract(reconstruction, this.config)
-    if (launchContract.objective !== active.objective) {
+    const launch = inspectMissionGoalLaunch(this.config, snapshot, active.workspaceRoot, this.requireState())
+    requireMissionLaunchCompatibility(launch.compatibility)
+    if (launch.request.objective !== active.objective) {
       throw new Error('current Mission request differs from the suspended Goal objective')
     }
+    this.activeGoal = active
+    this.historicalEpochBindings.set(rootThreadId, executiveEpochId)
+    this.closeoutOnly = launch.construction.closeout_only
     return this.withBoundary(active.workspaceRoot, async (boundary) => {
       // `registered` opens only the Host-side callback lane. The boundary still
       // denies tools until the resumed Goal emits its next turn/started event.
@@ -5902,7 +6025,7 @@ export class MissionHost {
       try {
         const identity = await boundary.resumeBoundedGoalEpoch(
           rootThreadId,
-          this.goalRequest(launchContract, reconstruction, active.workspaceRoot),
+          launch.request,
           signal,
         )
         if (identity.threadId !== rootThreadId) {

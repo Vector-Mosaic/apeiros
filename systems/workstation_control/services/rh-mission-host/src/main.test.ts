@@ -14,6 +14,26 @@ import {
   serializeErrorForLog,
 } from './main.js'
 import { MissionBridgeError } from './mission-bridge.js'
+import { MissionLaunchCompatibilityError, measureMissionLaunchCompatibility } from './launch-compatibility.js'
+import { PINNED_MODEL_CATALOG_RELATIVE_PATH, type MissionHostConfig } from './config.js'
+import { fileURLToPath } from 'node:url'
+
+test('compatibility failure logs expose accounted sizes and codes without prompt content', () => {
+  const sourceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../..')
+  const config = { expectedModel: 'gpt-5.6-sol', modelCatalogPath: path.join(sourceRoot, PINNED_MODEL_CATALOG_RELATIVE_PATH) } as MissionHostConfig
+  const report = measureMissionLaunchCompatibility(config, {
+    objective: 'PRIVATE_OBJECTIVE', developerInstructions: 'PRIVATE_PROOF_🧭'.repeat(40000),
+    dynamicTools: [], environments: [{ environmentId: 'local', cwd: '/private/fixture' }],
+    selectedCapabilities: { localRoots: [], mcpServers: [], apps: [], browser: null },
+  }, 'resume_suspended_goal')
+  const serialized = serializeErrorForLog(new MissionLaunchCompatibilityError(report))
+  assert.equal(serialized.code, 'compatibility_not_established')
+  assert.deepEqual(serialized.compatibility, report)
+  assert.equal(report.status, 'compatibility_not_established')
+  assert.ok(report.unmeasured.includes('retained_native_thread_history'))
+  assert.equal(report.history_erasure_claimed, false)
+  assert.doesNotMatch(JSON.stringify(serialized), /PRIVATE_OBJECTIVE|PRIVATE_PROOF|private\/fixture|cursor_mac_key/)
+})
 
 test('Mission Host error logs remove raw bridge and owner content while retaining safe diagnostics', () => {
   const stderrTail = 'SECRET_TOKEN proof: hidden_zero_claim'

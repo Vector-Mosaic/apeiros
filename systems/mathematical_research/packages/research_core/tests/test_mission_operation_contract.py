@@ -61,6 +61,40 @@ def _request(operation: str, input_value: dict[str, object]) -> dict[str, object
 
 
 class MissionOperationContractTests(unittest.TestCase):
+    def test_ground_summary_schema_accepts_known_session_and_annotation_projection_fields(self) -> None:
+        from research_core.executive_orientation import semantic_owner_document
+        from research_core.mission_operation_contract import executive_orientation_schema
+        from research_core.validator import _schema_violations
+
+        schema = deep_thaw(executive_orientation_schema())
+        summary_schema = schema["properties"]["strategy_ground"]["items"]["properties"]["summary"]
+        reference = lambda kind: {"kind": kind, "identity": f"{kind}.1", "revision": 1, "payload_sha256": "a" * 64}
+        documents = {
+            "session": {
+                "lifecycle": "terminal", "mission_ref": reference("mission"),
+                "strategy_ref": reference("strategy"), "selected_bet_sha256": "b" * 64,
+                "selected_bet": {"bet": "Retain this exact selected bet."},
+                "context_ref": reference("context"), "terminal_binding": {
+                    "attempt_result_ref": {"attempt_id": "attempt.1", "attempt_state": "completed"},
+                    "raw_capture_ref": {"capture_id": "capture.1"},
+                },
+            },
+            "capture-annotation": {
+                "annotation_id": "annotation.1", "capture_id": "capture.1",
+                "exact_scope": {"literal": "Keep arbitrary mathematical JSON intact."},
+                "lifecycle": "active", "annotation_kind": "scope_classification",
+            },
+        }
+        for kind, document in documents.items():
+            with self.subTest(kind=kind):
+                projected = semantic_owner_document(kind, document)
+                self.assertEqual(set(projected), set(document))
+                self.assertEqual(_schema_violations(projected, summary_schema, schema, "$.summary"), [])
+                self.assertTrue(_schema_violations(
+                    {**projected, "undeclared_owner_machinery": "must reject"},
+                    summary_schema, schema, "$.summary",
+                ))
+
     def test_complete_claim_admission_plane_is_closed_and_not_a_tenth_operation(self) -> None:
         candidate_ref = {
             "id": "candidate:complete-rh-claim",
@@ -318,7 +352,7 @@ class MissionOperationContractTests(unittest.TestCase):
                 branch["properties"]["mode"]["const"]  # type: ignore[index]
                 for branch in schema["oneOf"]  # type: ignore[union-attr]
             }
-        self.assertEqual(retrieve_modes(root_retrieve), {"search", "read"})
+        self.assertEqual(retrieve_modes(root_retrieve), {"read", "search", "inventory", "checkpoint", "changes_since_checkpoint", "hooks", "captures", "proof_attention"})
         self.assertEqual(
             retrieve_modes(historical_retrieve),
             {
@@ -653,7 +687,7 @@ class MissionOperationContractTests(unittest.TestCase):
         synthesis = operation_input(SYNTHESIZE)
         strategy = operation_input(RECORD_STRATEGY)
         published_id_schemas = {
-            "retrieve.ids": retrieve["oneOf"][1]["properties"]["ids"]["items"],
+            "retrieve.ids": next(branch for branch in retrieve["oneOf"] if branch["properties"]["mode"]["const"] == "read")["properties"]["ids"]["items"],
             "context.context_id": context["properties"]["context_id"],
             "context.material.id": context["properties"]["material"]["items"]["properties"]["id"],
             "context.dependencies.id": context["properties"]["dependencies"]["items"]["properties"]["id"],
@@ -691,7 +725,7 @@ class MissionOperationContractTests(unittest.TestCase):
                 self.assertTrue(schema["description"])
                 self.assertTrue(schema["examples"])
 
-        search_query = retrieve["oneOf"][0]["properties"]["query"]
+        search_query = next(branch for branch in retrieve["oneOf"] if branch["properties"]["mode"]["const"] == "search")["properties"]["query"]
         self.assertIn("Free nonempty substring", search_query["description"])
         self.assertIn(
             "feedface-e926-74fb-810c-7383ab69412c",
@@ -1188,14 +1222,19 @@ class MissionOperationContractTests(unittest.TestCase):
             "operation": RETRIEVE,
             "status": "completed",
             "result": {
+                "mode": "read",
                 "purpose": "Read exact material.",
+                "scope": {"basis": "exact_selection", "checkpoint_id": None, "selection": {"mode": "read", "purpose": "Read exact material.", "ids": ["evidence:evidence.1"]}},
+                "state": "present", "completeness": "exhausted", "next_cursor": None,
                 "items": [
                     {
+                        "requested_id": "evidence:evidence.1", "status": "readable",
                         "id": "evidence:evidence.1",
                         "kind": "worker_output",
                         "title": "Exact obstruction",
                         "readable_content": "The proposed inequality fails at n=3.",
                         "completeness": "complete",
+                        "trust_class": "semantic_owner_projection",
                     }
                 ],
             },
@@ -1209,7 +1248,10 @@ class MissionOperationContractTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, "mission_operation_result_invalid")
 
         empty_search = json.loads(json.dumps(result))
+        empty_search["result"]["mode"] = "search"
         empty_search["result"]["purpose"] = "No authorized material matched."
+        empty_search["result"]["state"] = "none"
+        empty_search["result"]["scope"] = {"basis": "current_at_first_page", "checkpoint_id": None, "selection": {"mode": "search", "purpose": "No authorized material matched.", "query": "absent"}}
         empty_search["result"]["items"] = []
         self.assertEqual(
             deep_thaw(validate_semantic_result(RETRIEVE, empty_search)),

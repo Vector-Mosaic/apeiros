@@ -77,6 +77,13 @@ independent. An unchanged owner does not receive a synthetic revision merely
 because another owner advanced. Read-only panoramas and opportunity portfolios
 are regenerated from current heads and are not persisted as authority.
 
+Executive orientation is likewise an unpersisted read projection, not a new
+owner or index. The private same-snapshot wrapper retains the complete
+`direct_mission_reconstruction.v4` beside narrow model orientation and private
+Host recovery facts. Root collection pages reuse retained revision/journal
+history for an exact first-page cut; transient Host-owned cursor signing keys
+are transport mechanics and are neither Store state nor model authority.
+
 ## Historical advisory Context and fixed-cut reads
 
 The bounded direct-child historical-read data path carried forward by the

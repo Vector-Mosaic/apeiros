@@ -953,7 +953,18 @@ function loadMissionModelProjection(projectionPath: string): Readonly<{
   }
 }
 
-function loadPinnedCodexModelCatalog(catalogPath: string): void {
+export interface PinnedLaunchContextPolicy {
+  catalogPath: string
+  catalogSha256: string
+  contextWindowTokens: number
+  effectiveContextWindowPercent: number
+  effectiveContextAllowanceTokens: number
+  baseInstructions: string
+  baseInstructionsSource: 'model_messages.instructions_template_equals_base_instructions'
+  configuredCompactionThresholdTokens: number | null
+}
+
+export function loadPinnedCodexModelCatalog(catalogPath: string): PinnedLaunchContextPolicy {
   requireRootOwnedImmutablePath(catalogPath, 'file', 'pinned Codex model catalog')
   const value = readJsonFile(catalogPath, 'pinned Codex model catalog')
   if (!isRecord(value)) {
@@ -976,6 +987,34 @@ function loadPinnedCodexModelCatalog(catalogPath: string): void {
     typeof supported[0].description !== 'string'
   ) {
     throw new Error('pinned Codex model catalog differs from the exact Sol/Ultra policy')
+  }
+  const model = models[0]
+  const messages = model.model_messages
+  if (
+    !Number.isSafeInteger(model.context_window) || (model.context_window as number) <= 0 ||
+    !Number.isSafeInteger(model.effective_context_window_percent) ||
+    (model.effective_context_window_percent as number) <= 0 ||
+    (model.effective_context_window_percent as number) > 100 ||
+    typeof model.base_instructions !== 'string' || model.base_instructions.length === 0 ||
+    !isRecord(messages) || messages.instructions_template !== model.base_instructions ||
+    !isRecord(messages.instructions_variables) ||
+    Object.values(messages.instructions_variables).some((value) => value !== '') ||
+    (model.auto_compact_token_limit !== undefined &&
+      (!Number.isSafeInteger(model.auto_compact_token_limit) || (model.auto_compact_token_limit as number) <= 0))
+  ) {
+    throw new Error('pinned Codex launch context accounting is not established')
+  }
+  return {
+    catalogPath,
+    catalogSha256: createHash('sha256').update(fs.readFileSync(catalogPath)).digest('hex'),
+    contextWindowTokens: model.context_window as number,
+    effectiveContextWindowPercent: model.effective_context_window_percent as number,
+    effectiveContextAllowanceTokens: Math.floor(
+      (model.context_window as number) * (model.effective_context_window_percent as number) / 100,
+    ),
+    baseInstructions: model.base_instructions,
+    baseInstructionsSource: 'model_messages.instructions_template_equals_base_instructions',
+    configuredCompactionThresholdTokens: model.auto_compact_token_limit as number | undefined ?? null,
   }
 }
 

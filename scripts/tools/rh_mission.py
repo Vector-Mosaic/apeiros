@@ -147,6 +147,7 @@ _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
     "execute_semantic_operation": {
         "owner_method": "execute_semantic_operation",
         "payload_keys": {"request", "binding"},
+        "optional_payload_keys": {"root_query_context"},
         "binding_keys": {
             "rootThreadId",
             "executiveEpochId",
@@ -261,6 +262,11 @@ _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
         "owner_method": "reconstruct",
         "payload_keys": set(),
         "optional_payload_keys": {"selected_readback_handles"},
+    },
+    "host_snapshot": {
+        "owner_method": "host_snapshot",
+        "payload_keys": set(),
+        "optional_payload_keys": {"canonical_source"},
     },
     "capture_native_material_observation": {
         "owner_method": "capture_native_material_observation",
@@ -1601,6 +1607,19 @@ def _parse_host_bridge_request(
         )
         payload["request"] = deep_thaw(validate_semantic_request(payload["request"]))
         payload["binding"] = deep_thaw(causal)
+        if "root_query_context" in payload:
+            query_context = payload["root_query_context"]
+            if (
+                not isinstance(query_context, Mapping)
+                or set(query_context) != {"cursor_mac_key"}
+                or not isinstance(query_context["cursor_mac_key"], str)
+                or _SHA256.fullmatch(query_context["cursor_mac_key"]) is None
+            ):
+                raise MissionInterfaceError(
+                    "mission_host_bridge_request_invalid",
+                    "Private root query context has an invalid closed shape.",
+                )
+            payload["root_query_context"] = deep_thaw(query_context)
     elif action == "open_complete_claim_admission_case":
         causal = _validate_host_binding(payload["binding"], action=action)
         payload["request"] = deep_thaw(
@@ -1718,6 +1737,22 @@ def _parse_host_bridge_request(
             )
         payload["grant"] = deep_thaw(payload["grant"])
         payload["binding"] = deep_thaw(causal)
+    elif action == "host_snapshot" and "canonical_source" in payload:
+        source = payload["canonical_source"]
+        if (
+            not isinstance(source, Mapping)
+            or set(source) != {"repo_root", "source_commit"}
+            or not isinstance(source["repo_root"], str)
+            or not source["repo_root"]
+            or not Path(source["repo_root"]).is_absolute()
+            or not isinstance(source["source_commit"], str)
+            or _FULL_GIT_COMMIT.fullmatch(source["source_commit"]) is None
+        ):
+            raise MissionInterfaceError(
+                "mission_host_bridge_request_invalid",
+                "Private canonical source requires one exact root and source commit.",
+            )
+        payload["canonical_source"] = deep_thaw(source)
     elif action == "reconstruct" and "selected_readback_handles" in payload:
         handles = payload["selected_readback_handles"]
         if (
@@ -1772,7 +1807,22 @@ def _dispatch_host_bridge_attempt(
     """Run one complete owner operation against a freshly opened facade."""
 
     attempt_payload = deep_thaw(payload)
-    interface = MissionInterface.open(workspace_root, project_id, mission_id)
+    if action == "host_snapshot" and "canonical_source" in attempt_payload:
+        source = attempt_payload["canonical_source"]
+        loaded = load_canonical_snapshot(
+            source["repo_root"], source_commit=source["source_commit"],
+        )
+        if not loaded.ok or loaded.value is None:
+            raise MissionInterfaceError(
+                "mission_canonical_source_unavailable",
+                "The exact selected canonical source could not be verified.",
+            )
+        interface = MissionInterface.open(
+            workspace_root, project_id, mission_id,
+            canonical_snapshot=loaded.value,
+        )
+    else:
+        interface = MissionInterface.open(workspace_root, project_id, mission_id)
     binding = attempt_payload.get("binding")
     if isinstance(binding, Mapping) and action != "capture_native_material_observation":
         _validate_current_epoch_causality(
@@ -1865,10 +1915,12 @@ def _dispatch_host_bridge_attempt(
             missing_owner_primitives=(method_name,),
         )
     if action == "execute_semantic_operation":
-        result = method(
-            attempt_payload["request"],
-            executive_epoch_id=binding["executiveEpochId"],
-        )
+        owner_options: dict[str, Any] = {
+            "executive_epoch_id": binding["executiveEpochId"],
+        }
+        if "root_query_context" in attempt_payload:
+            owner_options["root_query_context"] = attempt_payload["root_query_context"]
+        result = method(attempt_payload["request"], **owner_options)
     elif action == "open_complete_claim_admission_case":
         result = method(
             attempt_payload["request"],
@@ -1980,7 +2032,7 @@ def _dispatch_host_bridge_attempt(
             attempt_payload["context"],
             executive_epoch_id=binding["executiveEpochId"],
         )
-    elif action == "reconstruct":
+    elif action in {"reconstruct", "host_snapshot"}:
         if "selected_readback_handles" in attempt_payload:
             result = method(
                 selected_readback_handles=attempt_payload[

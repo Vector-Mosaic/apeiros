@@ -99,7 +99,7 @@ checkpoint
 
 Each request is a closed object with one `schema_version`, one exact operation,
 and only that operation's readable semantic input. Read operations return
-current projections. Write operations validate their semantic payload, bind it
+explicitly scoped current/as-of projections. Write operations validate their semantic payload, bind it
 to the current Executive Epoch and owner heads, and commit through the sole
 owner facade. The model schema carries a description for every operation.
 Model-facing calls execute immediately and must not be used as probes or
@@ -118,6 +118,26 @@ instead accepts the exact readable handles returned by search or orientation,
 including version-suffixed owner handles and immutable Raw Capture/artifact
 handles. `retrieve.search.query` remains free nonempty substring text; an exact
 returned child-thread ID is one supported query, without an added prefix.
+
+The owner contract also closes the Executive orientation, private same-cut
+Host snapshot, and eight root retrieval variants. Root `orient` is not the
+historical specialist's inventory. The private wrapper contains exactly
+`schema_version`, `reconstruction`, `executive_orientation`, and
+`host_recovery_facts`; its full reconstruction remains version 4. The wrapper is
+assembled under one Store read transaction and adds no durable schema or
+semantic operation. Historical current-Strategy ground retains exact selected
+revision meaning and reports newer-head facts separately.
+
+Collection cursors bind the requested query, page size, Mission, epoch,
+first-page snapshot/checkpoint and transient Host signing generation. Retained
+history supplies as-of membership through unrelated commits; a projection that
+cannot be reconstructed historically uses an exact relevant fingerprint, not
+blanket Store-commit invalidation. Live authorization remains independent.
+Cursor keys cross only the private Host bridge and never enter model schemas,
+owner state or exported launch artifacts. `read` accepts existing exact
+handles and returns item-local readable/unavailable/not-found results;
+ordinary checkpoint IDs are selected through `checkpoint`, not general read.
+See the [owning detailed contract](Subsystems/research_workspace/Architecture.md#executive-orientation-and-deliberate-retrieval).
 
 For `record_context`, `context_id` is exactly `context:<identity>`. Its material
 and dependency references are current-only direct-owner IDs and therefore do

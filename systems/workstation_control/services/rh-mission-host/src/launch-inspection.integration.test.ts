@@ -1,0 +1,179 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { ModuleKind, ScriptTarget, transpileModule } from 'typescript'
+
+import { PINNED_MODEL_CATALOG_RELATIVE_PATH, readMissionHostConfig } from './config.js'
+import { inspectMissionGoalLaunch } from './mission-host.js'
+
+const SOURCE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../..')
+const BASELINE_SHA = '0000000000000000000000000000000000000000'
+const HOST_PACKAGE = 'systems/workstation_control/services/rh-mission-host'
+
+function run(command: string, args: string[], input?: string): string {
+  const result = spawnSync(command, args, { cwd: SOURCE_ROOT, input, encoding: 'utf8', windowsHide: true,
+    maxBuffer: 32 * 1024 * 1024, env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' } })
+  assert.equal(result.status, 0, result.stderr)
+  return result.stdout
+}
+
+function fileDigests(root: string): Record<string, string> {
+  const result: Record<string, string> = {}
+  for (const name of fs.readdirSync(root, { recursive: true })) {
+    const relative = String(name)
+    const candidate = path.join(root, relative)
+    if (fs.lstatSync(candidate).isFile()) result[relative] = createHash('sha256').update(fs.readFileSync(candidate)).digest('hex')
+  }
+  return result
+}
+
+test('real owner snapshot and generated projection pass the compiled stopped inspector without launch effects', {
+  skip: process.platform !== 'win32' && process.getuid?.() !== 0
+    ? 'Immutable fixture releases require root ownership, matching the production config gate.' : false,
+}, async (context) => {
+  const temporaryRoot = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-launch-inspection-'))
+  const releaseSha = 'a'.repeat(40)
+  const releaseRoot = path.join(temporaryRoot, releaseSha)
+  const missionId = 'mission.example.rh.fixture6'
+  const projectId = 'project.riemann_hypothesis'
+  const workspaceRoot = path.join(temporaryRoot, 'mission')
+  const runtimeDir = path.join(temporaryRoot, 'runtime')
+  const codexHome = path.join(temporaryRoot, 'codex-home')
+  const goalsRoot = path.join(temporaryRoot, 'goals')
+  const pythonPath = run('python', ['-c', 'import sys; print(sys.executable)']).trim()
+  try {
+    for (const folder of [releaseRoot, runtimeDir, codexHome, goalsRoot]) await fs.promises.mkdir(folder, { recursive: true })
+    for (const packagePath of [HOST_PACKAGE, 'systems/workstation_control/packages/codex-thread-core',
+      'systems/workstation_control/packages/codex-remote-core']) {
+      await fs.promises.cp(path.join(SOURCE_ROOT, packagePath, 'dist'), path.join(releaseRoot, packagePath, 'dist'), { recursive: true })
+      await fs.promises.copyFile(path.join(SOURCE_ROOT, packagePath, 'package.json'), path.join(releaseRoot, packagePath, 'package.json'))
+    }
+    for (const relative of [PINNED_MODEL_CATALOG_RELATIVE_PATH, 'systems/workstation_control/ops/rh_launch_context_inspection.mjs',
+      'systems/mathematical_research/contracts/rh_autonomous_mission_seed.v1.json', 'scripts/tools/rh_mission.py']) {
+      const destination = path.join(releaseRoot, relative)
+      await fs.promises.mkdir(path.dirname(destination), { recursive: true })
+      await fs.promises.copyFile(path.join(SOURCE_ROOT, relative), destination)
+    }
+    const code = [
+      'import json, sys', 'from pathlib import Path', 'repo=Path(sys.argv[1])', 'workspace=Path(sys.argv[2])',
+      "research=repo/'systems'/'mathematical_research'/'packages'/'research_core'",
+      "sys.path[:0]=[str(research), str(research/'tests'), str(repo/'systems'/'workstation_control'/'packages')]",
+      'from research_core.canonical_snapshot import load_canonical_snapshot',
+      'from research_core.mission_interface import MissionInterface',
+      'from research_core.mission_operation_contract import project_mission_host_model_projection',
+      'from research_core.research_model import deep_thaw',
+      'from test_mission_interface_direct import _direct_genesis_fixture',
+      'canonical=load_canonical_snapshot(repo, source_commit=sys.argv[3])',
+      'assert canonical.ok and canonical.value is not None',
+      "project='project.riemann_hypothesis'; mission='mission.example.rh.fixture6'",
+      'if not workspace.exists():',
+      ' MissionInterface.initialize_from_owner(workspace, project_id=project, mission_id=mission, canonical_snapshot=canonical.value,',
+      "  genesis_seed=_direct_genesis_fixture(project_id=project, mission_id=mission), owner_command_id='launch-inspection-fixture')",
+      'owner=MissionInterface.open(workspace, project, mission, canonical_snapshot=canonical.value)',
+      "print(json.dumps({'host_snapshot':owner.host_snapshot(), 'projection':deep_thaw(project_mission_host_model_projection())}, ensure_ascii=False))",
+    ].join('\n')
+    const source = JSON.parse(run(pythonPath, ['-B', '-c', code, SOURCE_ROOT, workspaceRoot, releaseSha])) as {
+      host_snapshot: Record<string, unknown>; projection: Record<string, unknown>
+    }
+    await fs.promises.writeFile(path.join(releaseRoot, '.vector-mosaic-rh-mission-model-projection.json'), JSON.stringify(source.projection))
+    const configPaths = { repoRoot: releaseRoot, missionWorkspaceRoot: workspaceRoot, runtimeDir, codexHome, goalsRoot,
+      lockPath: path.join(temporaryRoot, 'runtime.lock'), pythonPath, codexCliPath: process.execPath }
+    const config = readMissionHostConfig(missionId, configPaths)
+    const before = fileDigests(workspaceRoot)
+    const releaseBefore = fileDigests(releaseRoot)
+    const input = { mission_id: missionId, candidate_release_sha: releaseSha, selected_release_sha: releaseSha,
+      binding: { mission_id: missionId, release_sha: releaseSha, workspace_root: workspaceRoot, runtime_dir: runtimeDir },
+      config_paths: configPaths, host_snapshot: source.host_snapshot, host_state: null }
+    const emitted = JSON.parse(run(process.execPath, [path.join(releaseRoot, 'systems/workstation_control/ops/rh_launch_context_inspection.mjs')],
+      JSON.stringify(input))) as ReturnType<typeof inspectMissionGoalLaunch> & { workspace_root: string }
+    const direct = inspectMissionGoalLaunch(config, source.host_snapshot, emitted.workspace_root)
+    assert.deepEqual(emitted.request, direct.request)
+    assert.deepEqual(emitted.construction, direct.construction)
+    assert.deepEqual(emitted.compatibility, direct.compatibility)
+    assert.deepEqual(emitted.executive_orientation, source.host_snapshot.executive_orientation)
+    assert.equal(emitted.compatibility.status, 'compatible')
+    assert.equal(emitted.compatibility.context_allowance.tokens, 353400)
+    assert.equal(emitted.host_continuity.launch_mode, 'fresh_successor')
+    assert.equal(fs.existsSync(emitted.workspace_root), false)
+    assert.deepEqual(fs.readdirSync(goalsRoot), [])
+    assert.deepEqual(fs.readdirSync(runtimeDir), [])
+    assert.deepEqual(fileDigests(releaseRoot), releaseBefore)
+    const after = JSON.parse(run(pythonPath, ['-B', '-c', code, SOURCE_ROOT, workspaceRoot, releaseSha])) as typeof source
+    assert.deepEqual(after.host_snapshot, source.host_snapshot)
+    assert.deepEqual(fileDigests(workspaceRoot), before)
+    assert.equal((source.host_snapshot.reconstruction as Record<string, unknown>).latest_executive_epoch, null)
+
+    // Retained historical source is used only inside this disposable comparison.
+    // No baseline fallback is shipped in the production constructor or inspector.
+    const historicalSource = spawnSync('git', ['show', `${BASELINE_SHA}:${HOST_PACKAGE}/src/mission-host.ts`],
+      { cwd: SOURCE_ROOT, encoding: 'utf8', windowsHide: true, maxBuffer: 16 * 1024 * 1024 })
+    if (historicalSource.status !== 0) {
+      context.diagnostic('Local baseline comparison not available: retained Git source is absent; compiled owner/inspector parity and no-effect checks passed.')
+      return
+    }
+    const baselineSource = historicalSource.stdout
+    const baselineJs = transpileModule(baselineSource, { compilerOptions: { module: ModuleKind.ES2022, target: ScriptTarget.ES2022 } }).outputText
+    const baselinePath = path.join(releaseRoot, HOST_PACKAGE, 'dist', 'baseline-comparison.mjs')
+    await fs.promises.writeFile(baselinePath, baselineJs)
+    const baseline = await import(pathToFileURL(baselinePath).href) as { inspectMissionGoalLaunch: (config: typeof configPaths,
+      reconstruction: unknown, path: string) => { construction: { request_json: string }; request: { developerInstructions: string } } }
+    const previous = baseline.inspectMissionGoalLaunch(config, source.host_snapshot.reconstruction, emitted.workspace_root)
+    const metrics = { scope: 'same_state_disposable_genesis_fixture', baseline_sha: BASELINE_SHA,
+      baseline_request_utf8_bytes: Buffer.byteLength(previous.construction.request_json, 'utf8'),
+      current_request_utf8_bytes: Buffer.byteLength(emitted.construction.request_json, 'utf8'),
+      baseline_developer_instructions_utf8_bytes: Buffer.byteLength(previous.request.developerInstructions, 'utf8'),
+      current_developer_instructions_utf8_bytes: Buffer.byteLength(emitted.request.developerInstructions, 'utf8'),
+      production_fit_or_wire_equivalence_claimed: false }
+    const fixtureInput = path.join(temporaryRoot, 'export-input.json')
+    await fs.promises.writeFile(fixtureInput, JSON.stringify({ source, current: emitted, baseline: previous }))
+    const exporter = [
+      'import json, sys, hashlib, socket', 'from pathlib import Path',
+      "sys.path.insert(0, str(Path(sys.argv[1])/'systems'/'workstation_control'/'packages'))",
+      'from rh_mission_host_control.launch_context_inspection import preserve_launch_context, _json_bytes',
+      'from rh_mission_host_control.launch_context_attribution import analyze_launch_context',
+      'def forbid_network(*args, **kwargs): raise AssertionError("Local fixture exporter cannot use the network")',
+      'socket.socket.connect=forbid_network',
+      'data=json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))',
+      'snapshot=data["source"]["host_snapshot"]; reconstruction=snapshot["reconstruction"]',
+      'provenance={"inspection_kind":"local_fixture_no_runtime", "mission_id":reconstruction["mission_id"],',
+      ' "observed_project_commit":reconstruction["observed_project_commit"], "inspection_release_sha":"local_fixture_uncommitted_worktree",',
+      ' "selected_release_sha":"no_selected_runtime_local_fixture", "workspace_identity_allocated":False,',
+      ' "epoch_id":None,"root_thread_id":None,"turn_id":None,',
+      ' "reconstruction_sha256":hashlib.sha256(_json_bytes(reconstruction)).hexdigest()}',
+      'current={**data["current"], "schema_version":"wc.rh_mission_launch_context.v2",',
+      ' "source_reconstruction":reconstruction,"source_host_snapshot":snapshot,"provenance":provenance}',
+      'controller={"scope":"local_fixture_only","git_clean_release_claimed":False,"runtime_control_exercised":False}',
+      'saved=preserve_launch_context(Path(sys.argv[2]),current,controller)',
+      'baseline={**data["baseline"],"model":current["model"],"schema_version":"wc.rh_mission_launch_context.v1"}',
+      'old=analyze_launch_context(baseline); new=analyze_launch_context(current)',
+      'print(json.dumps({"artifact_directory":saved["artifact_directory"], "tokenizer":new["tokenizer"],',
+      ' "baseline_request_estimated_tokens":old["exact_request_json_metrics"]["estimated_tokens"],',
+      ' "current_request_estimated_tokens":new["exact_request_json_metrics"]["estimated_tokens"],',
+      ' "baseline_developer_instructions_estimated_tokens":old["request_fields"]["developerInstructions"]["metrics"]["estimated_tokens"],',
+      ' "current_developer_instructions_estimated_tokens":new["request_fields"]["developerInstructions"]["metrics"]["estimated_tokens"]}))',
+    ].join('\n')
+    const analyzed = JSON.parse(run(pythonPath, ['-B', '-c', exporter, SOURCE_ROOT, temporaryRoot, fixtureInput])) as Record<string, unknown>
+    const exportDirectory = String(analyzed.artifact_directory)
+    assert.equal(fs.readFileSync(path.join(exportDirectory, 'request.json'), 'utf8'), emitted.construction.request_json)
+    const retentionRoot = path.join(SOURCE_ROOT, 'artifacts/workstation_control/rh_mission_host/executive-orientation-20260902/local-fixture')
+    const retained = path.join(retentionRoot, randomUUID())
+    await fs.promises.mkdir(retentionRoot, { recursive: true })
+    await fs.promises.cp(exportDirectory, retained, { recursive: true, errorOnExist: true, force: false })
+    await fs.promises.copyFile(fixtureInput, path.join(retained, 'fixture-input.json'))
+    const receipt = { ...metrics, ...analyzed, artifact_directory: retained,
+      fixture_owner_unchanged: true, release_unchanged_during_inspection: true, no_epoch_thread_or_workspace_created: true }
+    await fs.promises.writeFile(path.join(retained, 'fixture-measurement.json'), JSON.stringify(receipt, null, 2), { flag: 'wx', mode: 0o600 })
+    context.diagnostic(JSON.stringify(receipt))
+  } finally {
+    const resolved = await fs.promises.realpath(temporaryRoot)
+    const tempParent = await fs.promises.realpath(os.tmpdir())
+    assert.equal(path.dirname(resolved).toLowerCase(), tempParent.toLowerCase())
+    assert.ok(path.basename(resolved).startsWith('rh-launch-inspection-'))
+    await fs.promises.rm(resolved, { recursive: true, force: true })
+  }
+})

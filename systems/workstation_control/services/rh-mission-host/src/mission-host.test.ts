@@ -16,7 +16,7 @@ import {
   type GoalEpochStopReason,
 } from '../../../packages/codex-thread-core/dist/index.js'
 
-import type { MissionHostConfig } from './config.js'
+import { PINNED_MODEL_CATALOG_RELATIVE_PATH, type MissionHostConfig } from './config.js'
 import { consumePendingForceStop } from './main.js'
 import {
   MissionBridgeCancelledError,
@@ -40,6 +40,9 @@ import {
 import {
   HOST_STATE_SCHEMA_VERSION,
   inspectMissionGoalLaunch,
+  constructHostContinuity,
+  constructMissionGoalRequest,
+  requireMissionHostSnapshot,
   JsonMissionHostStateStore,
   MissionHost,
   prospectiveGoalWorkspacePath,
@@ -73,6 +76,16 @@ function stableJsonForTest(value: unknown): string {
       .join(',')}}`
   }
   return JSON.stringify(value)
+}
+
+function instructionJson(instructions: string, field: 'executive_orientation' | 'host_continuity'): JsonObject {
+  const marker = field === 'executive_orientation' ? 'Current Executive orientation:\n' : 'Current Host continuity:\n'
+  const offset = instructions.indexOf(marker)
+  assert.notEqual(offset, -1)
+  const encoded = instructions.slice(offset + marker.length).split('\n')[0]!
+  const parsed = JSON.parse(encoded) as JsonObject
+  assert.ok(isRecordForTest(parsed[field]))
+  return parsed[field]
 }
 
 function nativeObservationIdForTest(input: Record<string, unknown>): string {
@@ -508,6 +521,57 @@ class MemoryStateStore implements MissionHostStateStore {
 }
 
 class FakeOwnerBridge implements MissionOwnerBridge {
+  snapshotTransform: ((snapshot: JsonObject) => JsonObject) | null = null
+  readonly rootQueryContexts: Array<Readonly<{ cursor_mac_key: string }> | undefined> = []
+
+  async hostSnapshot(): Promise<JsonObject> {
+    const reconstruction = await this.reconstruct()
+    const opening = reconstruction.recovery_opening as JsonObject
+    const deltas = opening.owner_deltas as JsonObject[]
+    const mission = deltas[0]!.summary as JsonObject
+    const portfolio = opening.opportunity_portfolio as JsonObject | null
+    const currentStrategy: JsonObject = { handle: 'strategy:strategy.current@1', mission_continuation: this.missionContinuation,
+      integrated_comparison: 'Current test Strategy comparison.', formal_requests: [] }
+    for (const field of ['causal_inputs', 'serious_opportunities', 'selected_bets', 'attention_actions', 'context_treatment',
+      'creativity_treatment', 'reconsideration_conditions', 'reversal_conditions', 'revival_conditions', 'owner_refs']) {
+      currentStrategy[field] = portfolio?.[field] ?? []
+    }
+    const checkpointDocument = (opening.cut as JsonObject | null)?.document as JsonObject | undefined
+    const handle = (reference: JsonObject) => `${String(reference.kind)}:${String(reference.identity)}@${String(reference.revision)}`
+    const latest = reconstruction.latest_executive_epoch as JsonObject | null
+    const terminals = latest !== null && ['checkpointed', 'failed_before_checkpoint'].includes(String(latest.state))
+      ? [{ executive_epoch_id: latest.executive_epoch_id, terminal_kind: latest.state,
+        project_commit: latest.last_event_project_commit, reconciliation: latest.reconciliation }] : []
+    const affected = (opening.raw_captures as JsonObject[]).filter((capture) => capture.capture_kind === 'output' &&
+      terminals.some((terminal) => terminal.terminal_kind === 'failed_before_checkpoint' && terminal.executive_epoch_id === capture.executive_epoch_id))
+    const pending = affected.map((capture) => (capture.artifacts as JsonObject[]).filter((artifact) => artifact.pending_current === true))
+    const captureCount = pending.filter((artifacts) => artifacts.length > 0).length
+    const artifactCount = pending.reduce((count, artifacts) => count + artifacts.length, 0)
+    const snapshot = {
+      schema_version: 'mathematical_research.mission_host_snapshot.v1', reconstruction,
+      executive_orientation: {
+        schema_version: 'mathematical_research.executive_orientation.v1',
+        target: { target: 'riemann_hypothesis', statement: 'Every nontrivial zero of the Riemann zeta function has real part one half.', canonical_status: isRecordForTest(this.admittedResult) ? this.admittedResult.disposition : 'open' },
+        mission: { handle: 'mission:mission.example.rh.fixture6@1', lifecycle: mission.lifecycle, effective: mission.effective, autonomous: mission.autonomous, purpose: mission.purpose },
+        current_strategy: currentStrategy, strategy_ground: [],
+        continuity: { checkpoint: checkpointDocument === undefined ? null : { checkpoint_id: checkpointDocument.checkpoint_id,
+          mission_root_handle: handle(checkpointDocument.mission_root as JsonObject), strategy_root_handle: handle(checkpointDocument.strategy_root as JsonObject),
+          predecessor_checkpoint_id: checkpointDocument.predecessor_checkpoint === null ? null : (checkpointDocument.predecessor_checkpoint as JsonObject).checkpoint_id },
+          mission_relation_to_checkpoint: checkpointDocument === undefined ? 'no_checkpoint' : 'same_revision',
+          strategy_relation_to_checkpoint: checkpointDocument === undefined ? 'no_checkpoint' : 'same_revision',
+          owner_changes_since_checkpoint: { state: checkpointDocument === undefined ? 'no_checkpoint' : 'none', counts_by_kind: {}, retrieve_call: null },
+          checkpoint_attention: { unresolved_pointer_count: 0, retrieve_call: null } },
+        proof_attention: { open_candidate_a1: structuredClone(this.openCandidateA1), admitted_result: structuredClone(this.admittedResult) },
+        formal_attention: [], retrieval: { usage_call: { operation: 'usage', input: { for_operation: this.admittedResult === null ? 'retrieve' : 'checkpoint' } },
+          available_modes: this.admittedResult === null ? ['read', 'search', 'inventory', 'checkpoint', 'changes_since_checkpoint', 'hooks', 'captures', 'proof_attention'] : [], recommended_calls: [] },
+      },
+      host_recovery_facts: { checkpoint_project_commit: checkpointDocument?.project_commit ?? null,
+        observed_project_commit: reconstruction.observed_project_commit, terminal_epochs: terminals,
+        failed_output_attention: { state: captureCount === 0 ? 'none' : 'present', capture_count: captureCount, artifact_count: artifactCount,
+          retrieve_call: captureCount === 0 ? null : { operation: 'retrieve', input: { mode: 'captures', purpose: 'Inspect retained output relevant to failed-epoch continuity.', view: 'failed_interval_or_late_output', page_size: 25 } } } },
+    }
+    return this.snapshotTransform?.(snapshot) ?? snapshot
+  }
   readonly authorizations: string[] = []
   readonly bindings: BindExecutiveEpochInput[] = []
   readonly bindingSignals: AbortSignal[] = []
@@ -977,7 +1041,9 @@ class FakeOwnerBridge implements MissionOwnerBridge {
     request: unknown,
     binding: SemanticOperationBinding,
     signal?: AbortSignal,
+    rootQueryContext?: Readonly<{ cursor_mac_key: string }>,
   ): Promise<JsonObject> {
+    this.rootQueryContexts.push(rootQueryContext)
     if (
       isRecordForTest(request) &&
       request.operation === 'record_context' &&
@@ -3141,22 +3207,16 @@ class ScriptedBoundary {
         ),
         this.rootOperationContext(),
       )
-      assert.equal(quarantinedCall.success, false)
+      assert.equal(quarantinedCall.success, true)
       const quarantinedPayload = JSON.parse(
         quarantinedCall.contentItems[0]?.text ?? '{}',
       ) as JsonObject
-      const localDirective = (quarantinedPayload.correction as JsonObject)
-        .owner_directive as JsonObject
-      assert.equal(localDirective.code, 'mission_material_unavailable')
-      assert.equal(localDirective.failure_scope, 'call')
-      assert.equal(
-        localDirective.correction,
-        'continue_other_material_and_report_exact_artifact',
-      )
-      assert.match(
-        String((quarantinedPayload.correction as JsonObject).instruction),
-        /Continue with other accepted readable material/,
-      )
+      const unavailableItems = (quarantinedPayload.result as JsonObject).items as JsonObject[]
+      assert.equal(unavailableItems.length, 1)
+      assert.equal(unavailableItems[0]!.requested_id, `capture-artifact:${captureId}#1`)
+      assert.equal(unavailableItems[0]!.status, 'unavailable')
+      assert.equal(unavailableItems[0]!.reason, 'quarantined')
+      assert.match(String(unavailableItems[0]!.correction), /select other available material deliberately/)
       const interpretation = await this.requireSuccessfulToolCall(
         this.toolCall(
           'rh_mission',
@@ -4228,7 +4288,7 @@ interface Harness {
   bridge: FakeOwnerBridge
   store: MemoryStateStore
   boundaryFactory: ScriptedBoundaryFactory
-  allocateWorkspace: () => Promise<string>
+  allocateWorkspace: (prospectivePath?: string) => Promise<string>
   allocatedWorkspaces: string[]
 }
 
@@ -4616,9 +4676,10 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
     reasoningEffort: 'ultra',
   }
   let workspaceSequence = 0
+  await fs.promises.copyFile(path.join(SOURCE_REPO_ROOT, PINNED_MODEL_CATALOG_RELATIVE_PATH), config.modelCatalogPath)
   const allocatedWorkspaces: string[] = []
-  const allocateWorkspace = async (): Promise<string> => {
-    const workspace = path.join(goalsRoot, `epoch-${workspaceSequence++}`)
+  const allocateWorkspace = async (prospectivePath?: string): Promise<string> => {
+    const workspace = prospectivePath ?? path.join(goalsRoot, `epoch-${workspaceSequence++}`)
     await fs.promises.mkdir(workspace)
     allocatedWorkspaces.push(workspace)
     return workspace
@@ -4724,21 +4785,21 @@ for (const openingKind of ['initial', 'failed_recovery', 'historical_pause', 'ca
       'feedface-7c76-4f3e-871a-3ceeb0d2d772',
     )
     let allocations = 0
-    harness.allocateWorkspace = async () => {
+    harness.allocateWorkspace = async (prospectivePath) => {
       allocations += 1
-      await fs.promises.mkdir(workspaceRoot)
-      harness.allocatedWorkspaces.push(workspaceRoot)
-      return workspaceRoot
+      await fs.promises.mkdir(prospectivePath!)
+      harness.allocatedWorkspaces.push(prospectivePath!)
+      return prospectivePath!
     }
     try {
-      const reconstruction = await harness.bridge.reconstruct()
+      const reconstruction = await harness.bridge.hostSnapshot()
       const inputBefore = structuredClone(reconstruction)
       const storeBefore = structuredClone(harness.store.state)
       const filesBefore = fs.readdirSync(harness.root, { recursive: true })
       const inspection = inspectMissionGoalLaunch(harness.config, reconstruction, workspaceRoot)
 
       assert.deepEqual(reconstruction, inputBefore)
-      assert.deepEqual(await harness.bridge.reconstruct(), inputBefore)
+      assert.deepEqual(await harness.bridge.hostSnapshot(), inputBefore)
       assert.deepEqual(harness.store.state, storeBefore)
       assert.equal(harness.store.saves.length, 0)
       assert.deepEqual(harness.bridge.authorizations, [])
@@ -4755,6 +4816,10 @@ for (const openingKind of ['initial', 'failed_recovery', 'historical_pause', 'ca
       assert.equal(inspection.construction.request_json, JSON.stringify(inspection.request))
       assert.deepEqual(JSON.parse(inspection.construction.request_json), inspection.request)
       assert.equal(inspection.construction.closeout_only, openingKind === 'canonical_closeout')
+      if (openingKind === 'canonical_closeout') {
+        assert.equal(inspection.executive_orientation.target.canonical_status, ADMITTED_RESULT.disposition)
+        assert.equal(inspection.executive_orientation.target.canonical_status, 'proved')
+      }
 
       const codepoints = Array.from(inspection.request.developerInstructions)
       assert.ok(codepoints.length < inspection.request.developerInstructions.length)
@@ -4767,28 +4832,193 @@ for (const openingKind of ['initial', 'failed_recovery', 'historical_pause', 'ca
         assert.equal(segments[index]!.start_char, segments[index - 1]!.end_char + 1)
         assert.equal(codepoints[segments[index - 1]!.end_char], '\n')
       }
-      const opening = segments.find(({ kind }) => kind === 'strategic_recovery_opening')!
+      const opening = segments.find(({ kind }) => kind === 'owner_orientation')!
       const openingText = codepoints.slice(opening.start_char, opening.end_char).join('')
-      assert.ok(openingText.startsWith('Current strategic recovery opening:\n'))
-      assert.doesNotThrow(() => JSON.parse(openingText.slice('Current strategic recovery opening:\n'.length)))
+      assert.ok(openingText.startsWith('Current Executive orientation:\n'))
+      assert.doesNotThrow(() => JSON.parse(openingText.slice('Current Executive orientation:\n'.length)))
       if (openingKind === 'failed_recovery') {
-        assert.match(inspection.request.developerInstructions, /Recovery-first task/)
+        assert.doesNotMatch(inspection.request.developerInstructions, /Recovery-first task/)
       } else if (openingKind === 'historical_pause') {
-        assert.match(inspection.request.developerInstructions, /reopens work from a historical Strategy pause/)
+        assert.equal(inspection.host_continuity.launch_mode, 'reopen_historical_pause')
       } else if (openingKind === 'canonical_closeout') {
-        assert.equal(segments.some(({ kind }) => kind === 'owner_orientation'), false)
+        assert.equal(segments[0]!.kind, 'static_closeout_instructions')
       }
 
       const result = await createHost(harness).run()
       assert.equal(result.status, 'stopped_semantically')
       assert.equal(allocations, 1)
       assert.equal(harness.boundaryFactory.requests.length, 1)
-      assert.deepEqual(harness.boundaryFactory.requests[0], inspection.request)
+      const submitted = harness.boundaryFactory.requests[0]! as typeof inspection.request
+      const exactInspection = inspectMissionGoalLaunch(harness.config, reconstruction, submitted.environments![0]!.cwd)
+      assert.deepEqual(submitted, exactInspection.request)
+      assert.equal(harness.store.saves.find((saved) => saved.activeGoal?.phase === 'planned')!.activeGoal!.objective, submitted.objective)
     } finally {
       await cleanup(harness)
     }
   })
 }
+
+test('Host continuity covers the whole failed interval and separate older late-output attention', async () => {
+  const harness = await createHarness([])
+  try {
+    harness.bridge.seedCheckpoint('thread.cut', 'continue', 'epoch.cut')
+    const raw = await harness.bridge.hostSnapshot()
+    const facts = raw.host_recovery_facts as JsonObject
+    const baseline = facts.checkpoint_project_commit as number
+    ;(raw.reconstruction as JsonObject).observed_project_commit = baseline + 20
+    facts.observed_project_commit = baseline + 20
+    facts.terminal_epochs = [
+      { executive_epoch_id: 'epoch.old-late', terminal_kind: 'failed_before_checkpoint', project_commit: baseline - 1,
+        reconciliation: { stage: 'goal_runtime', failure_reason: 'boundary_failure' } },
+      ...[1, 2, 3].map((offset) => ({ executive_epoch_id: `epoch.failed.${offset}`, terminal_kind: 'failed_before_checkpoint',
+        project_commit: baseline + offset, reconciliation: { stage: 'goal_runtime', failure_reason: offset === 3 ? 'operator_stop' : 'boundary_failure' } })),
+    ]
+    ;(raw.reconstruction as JsonObject).latest_executive_epoch = { executive_epoch_id: 'epoch.failed.3',
+      state: 'failed_before_checkpoint', goal_thread_id: 'thread.failed.3', last_event_project_commit: baseline + 3,
+      checkpoint_ref: null, reconciliation: { stage: 'goal_runtime', failure_reason: 'operator_stop' } }
+    facts.failed_output_attention = { state: 'present', capture_count: 2, artifact_count: 3,
+      retrieve_call: { operation: 'retrieve', input: { mode: 'captures', purpose: 'Inspect retained output relevant to failed-epoch continuity.', view: 'failed_interval_or_late_output', page_size: 25 } } }
+    const snapshot = requireMissionHostSnapshot(raw, harness.config)
+    const continuity = constructHostContinuity(snapshot, harness.store.state)
+    assert.deepEqual(continuity.failed_epochs_since_checkpoint, { count: 3, failure_reason_counts: [
+      { reason: 'boundary_failure', count: 2 }, { reason: 'operator_stop', count: 1 },
+    ] })
+    assert.deepEqual(continuity.retained_unintegrated_outputs, facts.failed_output_attention)
+    assert.equal(continuity.operational_effect_on_mathematics, 'none')
+    assert.deepEqual(harness.store.saves, [])
+    assert.deepEqual(harness.bridge.semantics, [])
+  } finally { await cleanup(harness) }
+})
+
+test('historical Mission and Strategy cards remain valid exact one-hop launch ground', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  try {
+    harness.bridge.snapshotTransform = (snapshot) => {
+      const orientation = snapshot.executive_orientation as JsonObject
+      const mission = { ...(orientation.mission as JsonObject) }
+      delete mission.handle
+      const strategy = { ...(orientation.current_strategy as JsonObject) }
+      delete strategy.handle
+      delete strategy.formal_requests
+      orientation.strategy_ground = [
+        { kind: 'mission', handle: 'mission:mission.example.rh.fixture6@1', selected_revision_state: 'historical_revision',
+          current_head_handle: 'mission:mission.example.rh.fixture6@2', strategy_connections: [{ json_pointer: '/causal_inputs/0/owner_refs/0', role: 'causal_input' }], summary: mission },
+        { kind: 'strategy', handle: 'strategy:strategy.predecessor@1', selected_revision_state: 'historical_revision',
+          current_head_handle: 'strategy:strategy.predecessor@2', strategy_connections: [{ json_pointer: '/owner_refs/0', role: 'strategy_owner_ref' }], summary: strategy },
+      ]
+      return snapshot
+    }
+    const expected = (await harness.bridge.hostSnapshot()).executive_orientation as JsonObject
+    assert.equal((await createHost(harness).run()).status, 'stopped_semantically')
+    const projected = instructionJson(String(harness.boundaryFactory.requests[0]!.developerInstructions), 'executive_orientation')
+    assert.deepEqual(projected.strategy_ground, expected.strategy_ground)
+  } finally { await cleanup(harness) }
+})
+
+test('the narrow constructor cannot accept private reconstruction and ignores unrelated private growth', async () => {
+  const harness = await createHarness([])
+  try {
+    const snapshot = requireMissionHostSnapshot(await harness.bridge.hostSnapshot(), harness.config)
+    const continuity = constructHostContinuity(snapshot, null)
+    const contract = { objective: MISSION_PURPOSE.objective as string,
+      selectedCapabilities: { localRoots: [], mcpServers: [], apps: [], browser: null } }
+    const workspace = prospectiveGoalWorkspacePath(harness.config, 'feedface-7c76-4f3e-871a-3ceeb0d2d772')
+    const before = constructMissionGoalRequest(contract, snapshot.executive_orientation, continuity, workspace, harness.config)
+    snapshot.reconstruction.arbitrary_private_field = 'NEVER_MODEL_VISIBLE'.repeat(100000)
+    const after = constructMissionGoalRequest(contract, snapshot.executive_orientation, continuity, workspace, harness.config)
+    assert.deepEqual(after, before)
+    assert.doesNotMatch(JSON.stringify(after), /NEVER_MODEL_VISIBLE|root_query_context|cursor_mac_key|strategic_recovery_opening/)
+    if (false) {
+      // @ts-expect-error The full private reconstruction is not a validated Executive orientation.
+      constructMissionGoalRequest(contract, snapshot.reconstruction, continuity, workspace, harness.config)
+    }
+  } finally { await cleanup(harness) }
+})
+
+for (const mode of ['fresh', 'resume'] as const) {
+  test(`inconclusive ${mode} launch compatibility fails before any launch effect or mathematical failure`, async () => {
+    const harness = await createHarness(mode === 'resume' ? [{ kind: 'usage_limited' }, { kind: 'semantic_stop' }] : [])
+    try {
+      if (mode === 'resume') assert.equal((await createHost(harness).run()).status, 'usage_limited')
+      const before = structuredClone(harness.store.state)
+      const saves = harness.store.saves.length
+      const allocations = harness.allocatedWorkspaces.length
+      const authorizations = harness.bridge.authorizations.length
+      const boundaries = harness.boundaryFactory.boundaries.length
+      harness.bridge.snapshotTransform = (snapshot) => {
+        const orientation = snapshot.executive_orientation as JsonObject
+        ;(orientation.current_strategy as JsonObject).selected_bets = [{ bet: '🧭PRIVATE_MATH'.repeat(40000), discriminator: 'Exact oversized selected owner field.' }]
+        return snapshot
+      }
+      await assert.rejects(createHost(harness).run(), (error: unknown) => {
+        assert.ok(error instanceof Error)
+        assert.equal((error as Error & { code: string }).code, 'compatibility_not_established')
+        assert.doesNotMatch(error.message, /PRIVATE_MATH/)
+        return true
+      })
+      assert.deepEqual(harness.store.state, before)
+      assert.equal(harness.store.saves.length, saves)
+      assert.equal(harness.allocatedWorkspaces.length, allocations)
+      assert.equal(harness.bridge.authorizations.length, authorizations)
+      assert.equal(harness.boundaryFactory.boundaries.length, boundaries)
+      assert.deepEqual(harness.boundaryFactory.resumeRequests, [])
+      assert.deepEqual(harness.bridge.failures, [])
+      if (mode === 'resume') assert.equal(harness.store.state.activeGoal?.phase, 'suspended')
+    } finally { await cleanup(harness) }
+  })
+}
+
+test('local compatibility uses exact catalog allowance and one resolved base template, not a tokenizer estimate', async () => {
+  const harness = await createHarness([])
+  try {
+    const snapshot = await harness.bridge.hostSnapshot()
+    const workspace = prospectiveGoalWorkspacePath(harness.config, 'feedface-7c76-4f3e-871a-3ceeb0d2d772')
+    const result = inspectMissionGoalLaunch(harness.config, snapshot, workspace)
+    const report = result.compatibility
+    assert.equal(report.status, 'compatible')
+    assert.equal(report.context_allowance.tokens, 353400)
+    assert.equal(report.context_allowance.model_context_window_tokens, 372000)
+    assert.equal(report.context_allowance.effective_context_window_percent, 95)
+    assert.equal(report.compaction_threshold.configured_tokens, null)
+    assert.equal(report.compaction_threshold.effective_tokens, null)
+    assert.equal(report.compaction_threshold.runtime_default_established, false)
+    assert.equal(report.measurement.base_instructions_count, 1)
+    assert.equal(report.measurement.tokenizer_estimate, null)
+    assert.equal(report.measurement.tokenizer_estimate_is_certification, false)
+    assert.equal(report.measurement.method, 'utf8_byte_level_bpe_conservative_upper_bound')
+    assert.equal(report.measurement.accounted_token_upper_bound, Buffer.byteLength(result.construction.request_json, 'utf8') +
+      report.measurement.components.resolved_base_instructions.utf8_bytes)
+    assert.equal(report.measurement.components.request_json.sha256, createHash('sha256').update(result.construction.request_json).digest('hex'))
+    assert.ok(report.unmeasured.includes('provider_message_framing'))
+    assert.ok(report.unmeasured.includes('runtime_builtin_tools'))
+    assert.equal(report.provider_wire_equivalence_claimed, false)
+    assert.doesNotMatch(JSON.stringify(report), /Act as the sole|Current Executive orientation|cursor_mac_key/)
+    const catalog = JSON.parse(await fs.promises.readFile(harness.config.modelCatalogPath, 'utf8')) as { models: JsonObject[] }
+    catalog.models[0]!.effective_context_window_percent = 0
+    await fs.promises.writeFile(harness.config.modelCatalogPath, JSON.stringify(catalog))
+    assert.throws(() => inspectMissionGoalLaunch(harness.config, snapshot, workspace), /accounting is not established/)
+    assert.deepEqual(harness.allocatedWorkspaces, [])
+    assert.deepEqual(harness.bridge.authorizations, [])
+  } finally { await cleanup(harness) }
+})
+
+test('root query signing context is transient Host-private and stable only within one Host instance', async () => {
+  const harness = await createHarness([{ kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' }, { kind: 'semantic_stop' }])
+  try {
+    await createHost(harness).run()
+    const keys = harness.bridge.rootQueryContexts.map((context) => context!.cursor_mac_key)
+    assert.ok(keys.length > 2)
+    assert.match(keys[0]!, /^[0-9a-f]{64}$/)
+    assert.ok(keys.every((key) => key === keys[0]))
+    assert.doesNotMatch(JSON.stringify(harness.boundaryFactory.requests), new RegExp(keys[0]!))
+    assert.doesNotMatch(JSON.stringify(harness.store.state), new RegExp(keys[0]!))
+    const next = await createHarness([{ kind: 'semantic_stop' }])
+    try {
+      await createHost(next).run()
+      assert.notEqual(next.bridge.rootQueryContexts[0]!.cursor_mac_key, keys[0])
+    } finally { await cleanup(next) }
+  } finally { await cleanup(harness) }
+})
 
 test('prospective Goal workspace selection is pure and rejects noncanonical identities', async () => {
   const harness = await createHarness([])
@@ -5116,77 +5346,23 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.match(successorInstructions, /Begin undecided/i)
     assertHistoricalAdvisoryMaterialityContract(successorInstructions)
     assert.doesNotMatch(successorInstructions, /Recovery-first task/)
-    const openingMarker = 'Current strategic recovery opening:\n'
+    const openingMarker = 'Current Executive orientation:\n'
     const openingOffset = successorInstructions.indexOf(openingMarker)
     assert.notEqual(openingOffset, -1)
     const waitGuardOffset = successorInstructions.search(
       /collaboration wait timeout is only a polling wakeup/i,
     )
     assert.ok(waitGuardOffset >= 0 && waitGuardOffset < openingOffset)
-    const injected = JSON.parse(
-      successorInstructions.slice(openingOffset + openingMarker.length),
-    ) as Record<string, unknown>
-    assert.deepEqual(Object.keys(injected), ['strategic_recovery_opening'])
-    assert.ok(isRecordForTest(injected.strategic_recovery_opening))
-    assert.deepEqual(Object.keys(injected.strategic_recovery_opening).sort(), [
-      'admitted_result',
-      'cut',
-      'hooks',
-      'open_candidate_a1',
-      'opportunity_portfolio',
-      'owner_deltas',
-      'post_cut_transitions',
-      'raw_capture_index',
-    ])
-    const strategicOpening = injected.strategic_recovery_opening
-    assert.equal(strategicOpening.admitted_result, null)
-    assert.ok(isRecordForTest(strategicOpening.cut))
-    assert.deepEqual(Object.keys(strategicOpening.cut).sort(), [
-      'checkpoint_projection',
-      'reference',
-    ])
-    assert.ok(isRecordForTest(strategicOpening.cut.checkpoint_projection))
-    assert.deepEqual(Object.keys(strategicOpening.cut.checkpoint_projection).sort(), [
-      'authoring_epoch_id',
-      'causal_pointers',
-      'checkpoint_id',
-      'kind',
-      'mission_root',
-      'predecessor_checkpoint',
-      'project_commit',
-      'schema_version',
-      'strategy_root',
-      'transitive_owner_refs',
-      'unresolved_pointers',
-    ])
-    assert.equal('pending_capture_locators' in strategicOpening.cut.checkpoint_projection, false)
-    assert.ok(isRecordForTest(strategicOpening.raw_capture_index))
-    assert.deepEqual(Object.keys(strategicOpening.raw_capture_index).sort(), [
-      'artifact_count',
-      'capture_count',
-      'capture_kind_counts',
-      'late_classification_counts',
-      'pending_at_cut_artifact_count',
-      'pending_current_artifact_count',
-    ])
-    const ownerDeltas = strategicOpening.owner_deltas
-    assert.ok(Array.isArray(ownerDeltas))
-    assert.equal(
-      ownerDeltas.every((delta) => isRecordForTest(delta) && !('document' in delta)),
-      true,
-    )
-    const missionDelta = ownerDeltas.find((delta) =>
-      isRecordForTest(delta) &&
-      isRecordForTest(delta.current_reference) &&
-      delta.current_reference.kind === 'mission')
-    assert.ok(isRecordForTest(missionDelta) && isRecordForTest(missionDelta.summary))
-    assert.deepEqual(missionDelta.summary.purpose, MISSION_PURPOSE)
-    assert.deepEqual(missionDelta.summary.execution_policy, MISSION_EXECUTION_POLICY)
+    const injected = instructionJson(successorInstructions, 'executive_orientation')
+    assert.deepEqual(Object.keys(injected).sort(), ['schema_version', 'target', 'mission', 'current_strategy',
+      'strategy_ground', 'continuity', 'proof_attention', 'formal_attention', 'retrieval'].sort())
+    assert.deepEqual((injected.mission as JsonObject).purpose, MISSION_PURPOSE)
+    assert.equal('execution_policy' in (injected.mission as JsonObject), false)
     const injectedJson = JSON.stringify(injected)
     assert.match(injectedJson, /cannot be completed/)
     assert.doesNotMatch(
       injectedJson,
-      /owner_panorama|current_mission|current_strategy|latest_checkpoint|latest_executive_epoch|canonical_effect|"events"|receipt|score|quota|transcript|readable_content|pending_capture_locators|raw_captures/i,
+      /owner_panorama|current_mission|latest_checkpoint|latest_executive_epoch|canonical_effect|"events"|receipt|score|quota|transcript|readable_content|pending_capture_locators|raw_captures/i,
     )
     assert.doesNotMatch(
       successorInstructions,
@@ -5520,7 +5696,7 @@ test('semantic closeout and checkpoint-stop retain result precedence while settl
   }
 })
 
-test('strategic recovery opening aggregates large capture inventories without copying descriptors', async () => {
+test('Executive orientation is independent of large private capture inventories', async () => {
   async function projectedOpening(captureCount: number): Promise<JsonObject> {
     const harness = await createHarness([{ kind: 'semantic_stop' }])
     harness.bridge.seedCheckpoint('thread.previous', 'pause', 'epoch.previous')
@@ -5552,12 +5728,7 @@ test('strategic recovery opening aggregates large capture inventories without co
     try {
       await createHost(harness).run()
       const instructions = String(harness.boundaryFactory.requests[0]!.developerInstructions)
-      const marker = 'Current strategic recovery opening:\n'
-      const offset = instructions.indexOf(marker)
-      assert.notEqual(offset, -1)
-      const injected = JSON.parse(instructions.slice(offset + marker.length)) as JsonObject
-      assert.ok(isRecordForTest(injected.strategic_recovery_opening))
-      return injected.strategic_recovery_opening
+      return instructionJson(instructions, 'executive_orientation')
     } finally {
       await cleanup(harness)
     }
@@ -5565,32 +5736,12 @@ test('strategic recovery opening aggregates large capture inventories without co
 
   const one = await projectedOpening(1)
   const many = await projectedOpening(200)
-  for (const [opening, expected] of [[one, 1], [many, 200]] as const) {
-    assert.ok(isRecordForTest(opening.raw_capture_index))
-    assert.deepEqual(opening.raw_capture_index, {
-      capture_count: expected,
-      artifact_count: expected,
-      capture_kind_counts: { output: expected },
-      late_classification_counts: { at_or_before_terminal: expected },
-      pending_at_cut_artifact_count: expected,
-      pending_current_artifact_count: expected,
-    })
+  for (const opening of [one, many]) {
     const serialized = JSON.stringify(opening)
     assert.doesNotMatch(serialized, /capture\.bulk\.|capture-artifact:|"raw_captures"|pending_capture_locators/)
     assert.doesNotMatch(serialized, new RegExp('f'.repeat(64)))
   }
-  const normalizeIndex = (opening: JsonObject): JsonObject => ({
-    ...opening,
-    raw_capture_index: {
-      capture_count: 0,
-      artifact_count: 0,
-      capture_kind_counts: { output: 0 },
-      late_classification_counts: { at_or_before_terminal: 0 },
-      pending_at_cut_artifact_count: 0,
-      pending_current_artifact_count: 0,
-    },
-  })
-  assert.deepEqual(normalizeIndex(many), normalizeIndex(one))
+  assert.deepEqual(many, one)
 })
 
 test('owner validation rejection keeps its exact location and targeted model correction', async () => {
@@ -5656,15 +5807,9 @@ test('a rebound canonical admitted result opens one fresh closeout-only successo
     assert.match(instructions, /no public-disclosure authority/i)
     assert.doesNotMatch(instructions, /Begin undecided/i)
     assert.doesNotMatch(instructions, /branch researcher|ordinary research|active research direction/i)
-    const openingMarker = 'Current strategic recovery opening:\n'
-    const openingOffset = instructions.indexOf(openingMarker)
-    assert.notEqual(openingOffset, -1)
-    const injected = JSON.parse(
-      instructions.slice(openingOffset + openingMarker.length),
-    ) as JsonObject
-    assert.ok(isRecordForTest(injected.strategic_recovery_opening))
+    const injected = instructionJson(instructions, 'executive_orientation')
     assert.deepEqual(
-      injected.strategic_recovery_opening.admitted_result,
+      (injected.proof_attention as JsonObject).admitted_result,
       ADMITTED_RESULT,
     )
     assert.deepEqual(
@@ -6255,20 +6400,13 @@ test('explicit Host start reopens one reconsideration epoch after a failed termi
     )
     const instructions = String(harness.boundaryFactory.requests[0]!.developerInstructions)
     assertHistoricalAdvisoryMaterialityContract(instructions)
-    assert.match(instructions, /Recovery-first task/)
-    assert.match(instructions, /exact failed predecessor epoch epoch\.owner-terminal/)
-    assert.match(instructions, /retained 1 output capture/)
-    assert.match(instructions, /search using that exact predecessor epoch id/)
-    assert.match(instructions, /capture-artifact:<capture_id>#<ordinal>/)
-    assert.match(instructions, /Do not repeat a computation or source lookup/)
-    assert.match(instructions, /Delegate only for an exact conflict or missing link/)
-    assert.match(instructions, /record truthful Strategy, and checkpoint/)
-    assert.match(instructions, /predecessor failure alone is not a reason to pause/)
+    assert.doesNotMatch(instructions, /Recovery-first task|Before commissioning mathematically new work/)
+    assert.match(instructions, /before repeating its work, abandoning its affected line, or relying on it/)
+    assert.match(instructions, /Unrelated research remains live/)
+    assert.match(instructions, /Failure does not mandate global recovery/)
     assert.doesNotMatch(instructions, /checkpoint, and pause/)
-    assert.match(instructions, /one relevant public-source lookup/)
-    assert.match(instructions, /one useful deterministic shell computation/)
-    assert.match(instructions, /do not turn them into synthetic qualification/)
-    assert.match(instructions, /changes neither the mathematical bet nor Strategy/)
+    assert.doesNotMatch(instructions, /one relevant public-source lookup|one useful deterministic shell computation/)
+    assert.equal(instructionJson(instructions, 'host_continuity').operational_effect_on_mathematics, 'none')
     assert.match(instructions, /Researchers do not control runtime pause or suspension/)
   } finally {
     await cleanup(harness)
@@ -8269,6 +8407,15 @@ test('capture recovery notice survives same-root Host restart and clears after e
       'Unrelated useful RH output remains capturable.',
     )
 
+    const inspected = inspectMissionGoalLaunch(harness.config, await harness.bridge.hostSnapshot(),
+      harness.store.state.activeGoal!.workspaceRoot, harness.store.state)
+    assert.equal(inspected.host_continuity.capture_recovery_required.length, 1)
+    const inspectedNotice = inspected.host_continuity.capture_recovery_required[0]!
+    assert.equal(inspectedNotice.observation_id, retained.observationId)
+    assert.equal((inspectedNotice.native_lineage as JsonObject).child_thread_id, retained.nativeLineage.childThreadId)
+    assert.doesNotMatch(JSON.stringify(inspected.host_continuity), /Investigate useful RH route 0|Unrelated useful RH output/)
+    assert.equal(harness.store.state.captureRecoveryRequired.length, 1)
+
     const resumed = await createHost(harness).run()
 
     assert.equal(resumed.status, 'stopped_semantically')
@@ -9034,6 +9181,14 @@ test('a later explicit Host start resumes the same suspended thread and owner ep
 
     assert.equal(first.status, 'usage_limited')
     assert.equal(suspended?.phase, 'suspended')
+    const inspected = inspectMissionGoalLaunch(harness.config, await harness.bridge.hostSnapshot(),
+      suspended!.workspaceRoot, harness.store.state)
+    assert.equal(inspected.host_continuity.launch_mode, 'resume_suspended_goal')
+    assert.deepEqual(inspected.host_continuity.resumed_goal, { executive_epoch_id: suspended!.executiveEpochId,
+      root_thread_id: suspended!.threadId, suspension_reason: 'usageLimited' })
+    assert.equal(inspected.request.objective, suspended!.objective)
+    assert.ok(inspected.compatibility.unmeasured.includes('retained_native_thread_history'))
+    assert.equal(inspected.compatibility.history_erasure_claimed, false)
     const second = await createHost(harness).run()
 
     assert.equal(second.status, 'stopped_semantically')
@@ -9042,6 +9197,7 @@ test('a later explicit Host start resumes the same suspended thread and owner ep
     assert.equal(harness.boundaryFactory.requests.length, 1)
     assert.equal(harness.boundaryFactory.resumeRequests.length, 1)
     assert.equal(harness.boundaryFactory.resumeRequests[0]?.threadId, suspended?.threadId)
+    assert.deepEqual(harness.boundaryFactory.resumeRequests[0]?.request, inspected.request)
     assert.equal(harness.bridge.failures.length, 0)
     const reconstruction = await harness.bridge.reconstruct()
     assert.equal(

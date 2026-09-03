@@ -691,7 +691,7 @@ _SYNTHESIS_CONSEQUENCE = {
         _locally_validated_consequence_schema(_CANDIDATE_CONSEQUENCE),
     ]
 }
-_ROOT_RETRIEVE_INPUT_SCHEMA = {
+_LEGACY_RETRIEVE_INPUT_SCHEMA = {
     "oneOf": [
         _closed(
             {
@@ -709,9 +709,79 @@ _ROOT_RETRIEVE_INPUT_SCHEMA = {
         ),
     ]
 }
+ROOT_RETRIEVE_MODES = (
+    "read", "search", "inventory", "checkpoint", "changes_since_checkpoint",
+    "hooks", "captures", "proof_attention",
+)
+ROOT_RETRIEVAL_KINDS = (
+    "mission", "strategy", "branch", "candidate", "context", "evidence",
+    "session", "capture", "capture-annotation",
+)
+ROOT_HOOK_CLASSES = ("unresolved", "revival", "recombination", "reconsideration", "reversal")
+ROOT_CHECKPOINT_SECTIONS = (
+    "summary", "transitive_owner_refs", "causal_pointers", "unresolved_pointers",
+    "pending_capture_locators",
+)
+_ROOT_RETRIEVAL_RECORD_ID = {
+    **deep_thaw(_RETRIEVAL_RECORD_ID),
+    "pattern": _RETRIEVAL_RECORD_ID["pattern"].replace(
+        "candidate|branch|strategy|context|evidence|capture-annotation",
+        "mission|session|candidate|branch|strategy|context|evidence|capture-annotation",
+    ),
+}
+_ROOT_PAGE_INPUT = {"page_size": _HISTORICAL_PAGE_SIZE, "cursor": _HISTORICAL_CURSOR}
+
+
+def _root_query_schema(mode: str, properties: Mapping[str, Any], *, required: Sequence[str] = ()) -> dict[str, Any]:
+    return _closed(
+        {"mode": {"const": mode}, "purpose": _TEXT, **properties, **_ROOT_PAGE_INPUT},
+        required=("mode", "purpose", *required),
+    )
+
+
+_ROOT_RETRIEVE_INPUT_SCHEMA = {
+    "oneOf": [
+        _closed({"mode": {"const": "read"}, "purpose": _TEXT,
+                 "ids": _array(_ROOT_RETRIEVAL_RECORD_ID, nonempty=True)}),
+        _root_query_schema("search", {
+            "query": _RETRIEVAL_SEARCH_QUERY,
+            "kinds": _array(_enum(*ROOT_RETRIEVAL_KINDS), nonempty=True),
+            "fields": _array(_enum(*HISTORICAL_SEARCH_FIELDS), nonempty=True),
+        }, required=("query",)),
+        _root_query_schema("inventory", {
+            "kinds": _array(_enum(*ROOT_RETRIEVAL_KINDS), nonempty=True),
+        }),
+        _root_query_schema("checkpoint", {
+            "checkpoint_id": _TEXT, "section": _enum(*ROOT_CHECKPOINT_SECTIONS),
+        }, required=("section",)),
+        _root_query_schema("changes_since_checkpoint", {
+            "checkpoint_id": _TEXT,
+            "kinds": _array(_enum(*ROOT_RETRIEVAL_KINDS), nonempty=True),
+            "relations": _array(_enum("new", "advanced", "retired"), nonempty=True),
+        }),
+        _root_query_schema("hooks", {
+            "hook_classes": _array(_enum(*ROOT_HOOK_CLASSES), nonempty=True),
+            "query": _RETRIEVAL_SEARCH_QUERY,
+            "owner_kinds": _array(_enum(*ROOT_RETRIEVAL_KINDS), nonempty=True),
+            "strategy_relation": _enum("any", "directly_referenced", "not_directly_referenced"),
+        }),
+        _root_query_schema("captures", {
+            "query": _RETRIEVAL_SEARCH_QUERY,
+            "view": _enum("all", "failed_interval_or_late_output"),
+            "epoch_ids": _array(_TEXT, nonempty=True),
+            "thread_ids": _array(_TEXT, nonempty=True),
+            "capture_kinds": _array(_enum("assignment", "output"), nonempty=True),
+            "cut_relation": _enum("any", "at_or_before_latest_checkpoint", "after_latest_checkpoint"),
+            "origin_epoch_states": _array(_enum("unbound_to_epoch", "epoch_not_terminal", "checkpointed", "failed_before_checkpoint"), nonempty=True),
+            "pending_state": _enum("any", "current_pending", "fully_covered"),
+            "late_classifications": _array(_enum("unbound_to_epoch", "epoch_not_terminal", "at_or_before_terminal", "after_checkpoint_terminal", "after_failed_terminal"), nonempty=True),
+        }),
+        _root_query_schema("proof_attention", {}),
+    ]
+}
 _HISTORICAL_RETRIEVE_INPUT_SCHEMA = {
     "oneOf": [
-        *deep_thaw(_ROOT_RETRIEVE_INPUT_SCHEMA["oneOf"]),
+        *deep_thaw(_LEGACY_RETRIEVE_INPUT_SCHEMA["oneOf"]),
         _closed(
             {
                 "mode": {"const": "history_inventory"},
@@ -864,7 +934,7 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
 
 _MODEL_INPUT_EXAMPLES: Mapping[str, Sequence[Mapping[str, Any]]] = {
     ORIENT: (
-        {"label": "Read the organized Mission panorama", "input": {}},
+        {"label": "Read the current Executive orientation", "input": {}},
     ),
     RETRIEVE: (
         {
@@ -883,6 +953,12 @@ _MODEL_INPUT_EXAMPLES: Mapping[str, Sequence[Mapping[str, Any]]] = {
                 "ids": ["capture-artifact:raw-capture:" + ("a" * 48) + "#0"],
             },
         },
+        {"label": "Discover current owner handles without loading their bodies", "input": {"mode": "inventory", "purpose": "Select exact current owner material.", "page_size": 25}},
+        {"label": "Read exact checkpoint closure selectors", "input": {"mode": "checkpoint", "purpose": "Select retained checkpoint ground.", "section": "transitive_owner_refs", "page_size": 25}},
+        {"label": "Discover factual owner changes since checkpoint", "input": {"mode": "changes_since_checkpoint", "purpose": "Inspect exact changed identities.", "page_size": 25}},
+        {"label": "Discover authored hooks outside current Strategy selection", "input": {"mode": "hooks", "purpose": "Inspect authored alternative research hooks.", "strategy_relation": "not_directly_referenced", "page_size": 25}},
+        {"label": "Inspect retained failed-interval and late output descriptors", "input": {"mode": "captures", "purpose": "Inspect retained output relevant to failed-epoch continuity.", "view": "failed_interval_or_late_output", "page_size": 25}},
+        {"label": "Refresh exact OPEN A1 attention without specialist authority", "input": {"mode": "proof_attention", "purpose": "Select exact unverified complete-claim attention.", "page_size": 25}},
     ),
     RECORD_CONTEXT: (
         {
@@ -1153,22 +1229,150 @@ _HISTORICAL_READ_RESULT = _closed(
         "next_cursor": _nullable(_HISTORICAL_CURSOR),
     }
 )
+_READ_SELECTOR = _closed({"id": _TEXT, "revision": {"type": "integer", "minimum": 1}})
+_STRATEGY_CONNECTION = _closed({"json_pointer": _TEXT, "role": _enum(
+    "causal_input", "serious_opportunity", "selected_bet_ground", "branch_attention",
+    "context_treatment", "creativity_ground", "reconsideration_ground", "reversal_ground",
+    "revival_ground", "strategy_owner_ref", "formal_context",
+)})
+_RETRIEVE_CALL = _closed({"operation": {"const": "retrieve"}, "input": _ROOT_RETRIEVE_INPUT_SCHEMA})
+_USAGE_CALL = _closed({"operation": {"const": "usage"}, "input": _closed({"for_operation": _enum("retrieve", "checkpoint")})})
+_FORMAL_REQUEST = _closed({"selected_bet_sha256": _LOWER_SHA256, "bet": _TEXT,
+    "discriminator": _TEXT, "purpose": _enum("targeted_falsification", "targeted_verification"), "context_retrieval_handle": _TEXT})
+_FORMAL_TERMINAL = _closed({"attempt_id": _TEXT, "attempt_state": _TEXT, "raw_capture_handle": _nullable(_TEXT)})
+_ADMISSION_READ_REF = _closed({"id": _TEXT, "revision": {"type": "integer", "minimum": 1}, "retrieval_handle": _TEXT})
+_ADMITTED_RESULT = _closed({"target": {"const": "riemann_hypothesis"}, "disposition": _enum("proved", "disproved"),
+    "theorem_or_counterexample_claim": _TEXT,
+    "candidate_ref": _closed({"mission_id": _TEXT, "candidate_id": _TEXT, "revision": {"type": "integer", "minimum": 1}, "digest_sha256": _LOWER_SHA256}),
+    "admission_decision_ref": _closed({"decision_id": _TEXT, "digest_sha256": _LOWER_SHA256})})
+_OPEN_A1_ATTENTION = _closed({
+    "candidate_ref": _closed({"id": _TEXT, "revision": {"type": "integer", "minimum": 1}, "payload_sha256": _LOWER_SHA256}),
+    "retrieval_handle": _TEXT, "claim_disposition": _enum("proof", "disproof", "legacy_unspecified"),
+    "stage": _enum("awaiting_a1_review", "awaiting_admission_case", "awaiting_admission_review", "awaiting_admission_decision", "awaiting_external_canonical_rebind"),
+    "triage": _nullable(_closed({"disposition": _enum("admission_ready"), "evidence_ref": _READ_SELECTOR, "retrieval_handle": _TEXT})),
+    "admission": _nullable(_closed({"case": _ADMISSION_READ_REF,
+        "review": _nullable(_closed({**_ADMISSION_READ_REF["properties"], "disposition": _enum(*ADMISSION_REVIEW_DISPOSITIONS)})),
+        "decision": _nullable(_closed({**_ADMISSION_READ_REF["properties"], "disposition": _enum("authorize_exact_delta")}))})),
+})
+_PROOF_ATTENTION = _closed({"open_candidate_a1": _array(_OPEN_A1_ATTENTION), "admitted_result": _nullable(_ADMITTED_RESULT)})
+_CHECKPOINT_SUMMARY = _closed({"checkpoint_id": _TEXT, "mission_root_handle": _TEXT,
+    "strategy_root_handle": _TEXT, "predecessor_checkpoint_id": _nullable(_TEXT)})
+_COUNTS = _closed({key: {"type": "integer", "minimum": 0} for key in ("new", "advanced", "retired")})
+_PURPOSE_READ = _closed({"objective": _TEXT, "proof_standard": _TEXT, "non_goals": _TEXTS,
+    "closeout_conditions": _closed({"strategy_mission_continuation": _TEXT, "semantic_effect": _TEXT})})
+_STRATEGY_READ_FIELDS = ("mission_continuation", "integrated_comparison", "causal_inputs", "serious_opportunities", "selected_bets", "attention_actions", "context_treatment", "creativity_treatment", "reconsideration_conditions", "reversal_conditions", "revival_conditions", "owner_refs")
+# These values are declared mathematical fields. Arbitrary authored mathematical
+# JSON inside them is not recursively filtered or mistaken for authority.
+_GROUND_FIELDS = (*_STRATEGY_READ_FIELDS, "formal_requests", "question", "leverage_fingerprint", "target_hook", "genealogy", "scoped_failures", "non_exclusions", "retained_residue", "composition_interfaces", "recombination_interfaces", "nonclaims", "purpose", "indispensable_ground", "owner_source_references", "known_omissions", "restricted_uses", "independence_treatment", "restrictions", "invalidation_conditions", "immutable_historical_references", "untrusted_material_locators", "historical_advisory_scope", "proposal_kind", "exact_statement", "standing", "mechanism", "scope_and_reach", "complete_target_claim", "objects", "hypotheses", "domain", "quantifiers", "normalization", "supporting_refs", "obligations", "gaps", "objections", "circularity_risks", "falsifiers", "discriminators", "limitations", "non_inferences", "claim", "statement", "scope", "subtype", "subject", "exact_scope", "rigor", "treatment", "claim_disposition")
+_GROUND_FIELDS += ("lifecycle", "effective", "autonomous", "claimed_scope", "normalizations", "dependencies", "component_evidence_refs", "smallest_falsifier", "full_rh_case")
+_GROUND_FIELDS += ("mission_ref", "strategy_ref", "selected_bet_sha256", "selected_bet", "context_ref", "terminal_binding", "annotation_id", "capture_id", "annotation_kind")
+_EXECUTIVE_ORIENTATION = _closed({
+    "schema_version": {"const": "mathematical_research.executive_orientation.v1"},
+    "target": _closed({"target": {"const": "riemann_hypothesis"}, "statement": {"const": "Every nontrivial zero of the Riemann zeta function has real part one half."}, "canonical_status": _enum("open", "proved", "disproved")}),
+    "mission": _closed({"handle": _TEXT, "lifecycle": _TEXT, "effective": {"type": "boolean"}, "autonomous": {"type": "boolean"}, "purpose": _PURPOSE_READ}),
+    "current_strategy": _closed({"handle": _TEXT, **{field: {} for field in _STRATEGY_READ_FIELDS}, "formal_requests": _array(_FORMAL_REQUEST)}),
+    "strategy_ground": _array(_closed({"kind": _enum(*ROOT_RETRIEVAL_KINDS), "handle": _TEXT,
+        "selected_revision_state": _enum("current_head", "historical_revision", "retired_revision"), "current_head_handle": _nullable(_TEXT),
+        "strategy_connections": _array(_STRATEGY_CONNECTION), "summary": _closed({field: {} for field in _GROUND_FIELDS}, required=())})),
+    "continuity": _closed({"checkpoint": _nullable(_CHECKPOINT_SUMMARY),
+        "mission_relation_to_checkpoint": _enum("no_checkpoint", "same_revision", "advanced_same_identity", "different_lineage"),
+        "strategy_relation_to_checkpoint": _enum("no_checkpoint", "same_revision", "advanced_same_identity", "different_lineage"),
+        "owner_changes_since_checkpoint": _closed({"state": _enum("no_checkpoint", "none", "present"),
+            "counts_by_kind": _closed({kind: _COUNTS for kind in ROOT_RETRIEVAL_KINDS}, required=()), "retrieve_call": _nullable(_RETRIEVE_CALL)}),
+        "checkpoint_attention": _closed({"unresolved_pointer_count": {"type": "integer", "minimum": 0}, "retrieve_call": _nullable(_RETRIEVE_CALL)})}),
+    "proof_attention": _PROOF_ATTENTION,
+    "formal_attention": _array(_closed({**_FORMAL_REQUEST["properties"], "session_state": _enum("not_started", "open", "terminal"), "session_handle": _nullable(_TEXT), "terminal": _nullable(_FORMAL_TERMINAL)})),
+    "retrieval": _closed({"usage_call": _USAGE_CALL, "available_modes": _array(_enum(*ROOT_RETRIEVE_MODES)), "recommended_calls": _array(_RETRIEVE_CALL)}),
+})
+_ROOT_READ_OUTCOME = {"oneOf": [
+    _closed({"requested_id": _TEXT, "status": {"const": "readable"}, "id": _TEXT, "kind": _TEXT, "title": _TEXT,
+        "readable_content": {"type": "string"}, "completeness": _enum("complete", "structured_view", "complete_declared_semantic_projection"),
+        "trust_class": _enum("semantic_owner_projection", "untrusted_raw_material", "custody_descriptor")}),
+    _closed({"requested_id": _TEXT, "status": _enum("not_found", "unavailable"), "reason": _TEXT, "correction": _TEXT}),
+]}
+_DESCRIPTOR = _closed({"id": _TEXT, "kind": _TEXT, "title": _TEXT,
+    "completeness": _enum("descriptor", "preview"), "trust_class": {"const": "semantic_owner_descriptor"},
+    "preview": {"type": "string"}, "match_provenance": _array(_HISTORICAL_MATCH_PROVENANCE)},
+    required=("id", "kind", "title", "completeness", "trust_class"))
+_CAPTURE_DESCRIPTOR = _closed({"id": _TEXT, "kind": {"const": "capture"}, "title": _TEXT,
+    "capture_kind": _enum("assignment", "output"), "origin_epoch_id": _nullable(_TEXT),
+    "origin_epoch_state": _enum("unbound_to_epoch", "epoch_not_terminal", "checkpointed", "failed_before_checkpoint"),
+    "late_classification": _enum("unbound_to_epoch", "epoch_not_terminal", "at_or_before_terminal", "after_checkpoint_terminal", "after_failed_terminal"),
+    "cut_relation": _enum("no_checkpoint", "at_or_before_latest_checkpoint", "after_latest_checkpoint"),
+    "pending_state": _enum("current_pending", "fully_covered"),
+    "native_lineage": _nullable(_closed({key: _TEXT for key in ("parent_thread_id", "child_thread_id", "root_thread_id")}, required=())),
+    "artifacts": _array(_closed({"handle": _TEXT, "ordinal": {"type": "integer", "minimum": 0}, "role": _TEXT, "logical_name": _TEXT, "pending": {"type": "boolean"}})),
+    "failed_interval_or_late_output": {"type": "boolean"}, "trust_class": {"const": "custody_descriptor"}, "completeness": {"const": "descriptor"},
+    "match_provenance": _array(_HISTORICAL_MATCH_PROVENANCE)},
+    required=("id", "kind", "title", "capture_kind", "origin_epoch_id", "origin_epoch_state", "late_classification", "cut_relation", "pending_state", "native_lineage", "artifacts", "failed_interval_or_late_output", "trust_class", "completeness"))
+_ROOT_QUERY_ITEMS = {
+    "read": _ROOT_READ_OUTCOME,
+    "search": {"oneOf": [_DESCRIPTOR, _CAPTURE_DESCRIPTOR]},
+    "inventory": {"oneOf": [_DESCRIPTOR, _CAPTURE_DESCRIPTOR]},
+    "checkpoint": {"oneOf": [
+        _closed({**_CHECKPOINT_SUMMARY["properties"], "counts": _closed({key: {"type": "integer", "minimum": 0} for key in ROOT_CHECKPOINT_SECTIONS if key != "summary"})}),
+        _closed({"id": _TEXT, "revision": {"type": "integer", "minimum": 1}, "handle": _TEXT}),
+        _closed({"owner_handle": _TEXT, "json_pointer": _TEXT}),
+        _closed({"capture_handle": _TEXT, "artifact_handle": _TEXT, "role": _TEXT, "logical_name": _TEXT}),
+    ]},
+    "changes_since_checkpoint": _closed({"kind": _enum(*ROOT_RETRIEVAL_KINDS), "id": _TEXT, "before_handle": _nullable(_TEXT), "current_handle": _nullable(_TEXT), "changes": _array(_enum("new", "advanced", "retired"), nonempty=True)}),
+    "hooks": _closed({"hook_class": _enum(*ROOT_HOOK_CLASSES), "owner_handle": _TEXT, "semantic_field": _TEXT, "json_pointer": _TEXT, "value": {}, "strategy_connections": _array(_STRATEGY_CONNECTION)}),
+    "captures": _CAPTURE_DESCRIPTOR,
+    "proof_attention": _OPEN_A1_ATTENTION,
+}
+_ROOT_RETRIEVAL_RESULT = {"oneOf": [
+    _closed({"mode": {"const": mode}, "purpose": _TEXT,
+        "scope": _closed({"basis": _enum("exact_selection", "immutable_checkpoint", "current_at_first_page", "live_proof_attention"), "checkpoint_id": _nullable(_TEXT), "selection": _ROOT_RETRIEVE_INPUT_SCHEMA}),
+        "completeness": _enum("page", "exhausted"), "state": _enum("no_checkpoint", "none", "present"),
+        "items": _array(_ROOT_QUERY_ITEMS[mode]), "next_cursor": _nullable(_TEXT),
+        **({"admitted_result": _nullable(_ADMITTED_RESULT)} if mode == "proof_attention" else {})})
+    for mode in ROOT_RETRIEVE_MODES
+]}
+_HOST_RECOVERY_FACTS = _closed({
+    "checkpoint_project_commit": _nullable({"type": "integer", "minimum": 0}), "observed_project_commit": {"type": "integer", "minimum": 0},
+    "terminal_epochs": _array(_closed({"executive_epoch_id": _TEXT, "terminal_kind": _enum("checkpointed", "failed_before_checkpoint"),
+        "project_commit": {"type": "integer", "minimum": 0}, "reconciliation": _nullable(_closed({"stage": _TEXT, "failure_reason": _TEXT}))})),
+    "failed_output_attention": _closed({"state": _enum("none", "present"), "capture_count": {"type": "integer", "minimum": 0}, "artifact_count": {"type": "integer", "minimum": 0}, "retrieve_call": _nullable(_RETRIEVE_CALL)}),
+})
+
+
+def executive_orientation_schema() -> Mapping[str, Any]:
+    return deep_freeze(deep_thaw(_EXECUTIVE_ORIENTATION))
+
+
+def mission_host_snapshot_schema() -> Mapping[str, Any]:
+    return deep_freeze(_closed({"schema_version": {"const": "mathematical_research.mission_host_snapshot.v1"},
+        "reconstruction": {"type": "object"}, "executive_orientation": _EXECUTIVE_ORIENTATION, "host_recovery_facts": _HOST_RECOVERY_FACTS}))
+
+
+def validate_executive_orientation(value: Mapping[str, Any]) -> Mapping[str, Any]:
+    schema = deep_thaw(executive_orientation_schema())
+    violations = _schema_violations(value, schema, schema, "$")
+    if violations:
+        location, message = violations[0]
+        raise MissionOperationContractError("executive_orientation_invalid", location, message)
+    return deep_freeze(deep_thaw(value))
+
+
+def validate_mission_host_snapshot(value: Mapping[str, Any]) -> Mapping[str, Any]:
+    schema = deep_thaw(mission_host_snapshot_schema())
+    violations = _schema_violations(value, schema, schema, "$")
+    if violations:
+        location, message = violations[0]
+        raise MissionOperationContractError("mission_host_snapshot_invalid", location, message)
+    return deep_freeze(deep_thaw(value))
+
+
 _READ_RESULTS: Mapping[str, Mapping[str, Any]] = {
     ORIENT: {
         "oneOf": [
-            _closed(
-                {
-                    "panorama": _array(_READABLE_ITEM, nonempty=True),
-                    "retrieval_routes": _array(_TEXT),
-                    "material_uncertainties": _TEXTS,
-                }
-            ),
+            _closed({"orientation": _EXECUTIVE_ORIENTATION}),
             _HISTORICAL_READ_RESULT,
         ]
     },
     RETRIEVE: {
         "oneOf": [
-            _closed({"purpose": _TEXT, "items": _array(_READABLE_ITEM)}),
+            _ROOT_RETRIEVAL_RESULT,
             _HISTORICAL_READ_RESULT,
         ]
     },
@@ -1365,7 +1569,7 @@ _OPERATIONS = (
     _operation(
         ORIENT,
         "orient",
-        "Receive or refresh the readable organized Mission panorama.",
+        "Receive or refresh the current decision-relevant Executive orientation.",
         "read_only",
         True,
         ("bound_mission", "readable_mission_state"),
@@ -1395,6 +1599,11 @@ _OPERATIONS = (
                 "failure_scope": "call",
                 "correction": "continue_other_material_and_report_exact_artifact",
             },
+            *({"code": code, "property": "root_retrieval_selection", "failure_scope": "call", "correction": "refresh_exact_query_without_changing_research_state"} for code in (
+                "mission_retrieval_cursor_invalid", "mission_retrieval_context_invalid",
+                "mission_retrieval_context_required", "mission_retrieval_wrong_mission",
+                "mission_retrieval_not_found",
+            )),
         ),
     ),
     _operation(
@@ -2607,6 +2816,12 @@ def validate_semantic_result(operation: str, value: Mapping[str, Any]) -> Mappin
         raise MissionOperationContractError(
             "mission_operation_result_invalid", location, message
         )
+    if operation in {ORIENT, RETRIEVE} and value.get("status") == "completed" and value.get("result", {}).get("view") != "historical":
+        # Closed read-side schemas own the exact effectful A1/Admission/formal
+        # selectors and explicit semantic projections. Do not recursively treat
+        # authored mathematical JSON as model-authored authority. Request/write
+        # validation and the separate delegated history lane remain unchanged.
+        return deep_freeze(deep_thaw(value))
     owner_fact_view = deep_thaw(value)
     if operation == RECORD_STRATEGY and owner_fact_view.get("status") == "completed":
         # This one digest is an owner-derived selector for the separate formal

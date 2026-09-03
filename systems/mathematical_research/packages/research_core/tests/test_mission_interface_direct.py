@@ -3148,18 +3148,12 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             executive_epoch_id=epoch_id,
         )
 
-        self.assertEqual(result["status"], "unavailable", result)
-        self.assertEqual(result["error"]["code"], "mission_material_unavailable")
-        self.assertEqual(
-            result["error"]["property"], "selected_material_availability"
-        )
-        self.assertEqual(result["error"]["failure_scope"], "call")
-        self.assertEqual(
-            result["error"]["correction"],
-            "continue_other_material_and_report_exact_artifact",
-        )
-        self.assertIn(artifact_id, result["error"]["message"])
-        self.assertIn("continue with other retained material", result["error"]["message"])
+        self.assertEqual(result["status"], "completed", result)
+        unavailable_item = result["result"]["items"][0]
+        self.assertEqual(unavailable_item["requested_id"], artifact_id)
+        self.assertEqual(unavailable_item["status"], "unavailable")
+        self.assertEqual(unavailable_item["reason"], "quarantined")
+        self.assertIn("other available material", unavailable_item["correction"])
         self.assertEqual(before, dict(self.store.read_metadata()))
 
     def test_corrupt_integrity_is_systemic_even_with_local_unavailability_labels(
@@ -4204,13 +4198,9 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
 
         oriented = self._execute(ORIENT, {}, executive_epoch_id=epoch_id)
-        oriented_strategy = next(
-            item
-            for item in oriented["result"]["panorama"]
-            if item["kind"] == "strategy"
-        )
+        oriented_strategy = oriented["result"]["orientation"]["current_strategy"]
         self.assertEqual(
-            json.loads(oriented_strategy["readable_content"])["formal_requests"],
+            oriented_strategy["formal_requests"],
             first_rows,
         )
         searched = self._execute(
@@ -4225,8 +4215,15 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         searched_strategy = next(
             item for item in searched["result"]["items"] if item["kind"] == "strategy"
         )
+        self.assertNotIn("readable_content", searched_strategy)
+        selected_strategy = self._execute(
+            RETRIEVE,
+            {"mode": "read", "purpose": "Read the exact discovered formal selector.",
+             "ids": [searched_strategy["id"]]},
+            executive_epoch_id=epoch_id,
+        )["result"]["items"][0]
         self.assertEqual(
-            json.loads(searched_strategy["readable_content"])["formal_requests"],
+            json.loads(selected_strategy["readable_content"])["formal_requests"],
             first_rows,
         )
 
@@ -4638,11 +4635,10 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             executive_epoch_id=epoch_id,
         )
         self.assertEqual(oriented["status"], "completed", oriented)
-        panorama = oriented["result"]["panorama"]
-        self.assertIn("strategy", {item["kind"] for item in panorama})
-        self.assertIn(
-            "opportunity_portfolio_view", {item["kind"] for item in panorama}
-        )
+        orientation = oriented["result"]["orientation"]
+        self.assertTrue(orientation["current_strategy"]["handle"].startswith("strategy:"))
+        self.assertIn("branch", {item["kind"] for item in orientation["strategy_ground"]})
+        self.assertNotIn("opportunity_portfolio", orientation)
 
         pending_capture_id = self._capture_pending_material(epoch_id)
         checkpointed = self.interface.execute_semantic_operation(
@@ -4900,8 +4896,8 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         ]
         self.assertEqual(len(capture_items), 1, capture_items)
         self.assertEqual(
-            json.loads(capture_items[0]["readable_content"])["native_lineage"],
-            lineage,
+            capture_items[0]["native_lineage"],
+            {**lineage, "root_thread_id": self.goal_thread_id},
         )
 
         exact = self._execute(
