@@ -192,7 +192,7 @@ historical revisions needed to interpret them, and the complete factual
 post-checkpoint interval. Captured-but-uninterpreted material remains pending;
 interpreted-but-unsynthesized relations remain unresolved; process death
 invents no mathematical or Strategy meaning. A fresh successor receives new
-authority, opens undecided, and reconstructs through a purpose-shaped panorama
+authority, opens undecided, and reconstructs through a decision-shaped Executive orientation
 plus lossless exact retrieval without requiring or initially importing the
 predecessor transcript. It may continue, revise, collide, synthesize, or stop
 through ordinary owner operations; no mandatory opening disposition gates
@@ -912,16 +912,17 @@ truth versus Strategy status, invalidity and circularity risk, and possible
 anchoring. No reference-count, token-count, minimum-packet objective, or
 exhaustive per-record partition replaces that judgment.
 
-Each epoch begins with a purpose-shaped Mission panorama: objective and proof
-standard; exact definitions and obligations; the active, available, dormant,
-superseded, and mathematically scope-excluded frontier; every relied-on
-Evidence meaning, objection, counterexample, Candidate, and dependency; serious
-alternatives and opportunity costs; current Strategy, disputes, material
-uncertainty and omissions; and decision-relevant capability or hold state. It
-also provides a clear lossless map to complete Evidence, historical revisions,
-derivations, sources, computations, worker material, route history,
-checkpoints, and provenance. Full bodies remain active whenever their detail
-improves judgment.
+Each epoch begins with the complete current causal Strategy and Mission purpose,
+exact one-hop Strategy-authored ground with its caveats, independent OPEN-A1
+attention, current selected formal requests, and compact factual continuity.
+The [Research Workspace orientation contract](Subsystems/research_workspace/Architecture.md#executive-orientation-and-deliberate-retrieval)
+defines the closed projection and exact retrieval routes. It does not inject
+the entire current/historical frontier, global hooks, portfolio, capture
+inventory or checkpoint closure. All durable material remains preserved and
+deliberately retrievable, and full selected bodies remain available whenever
+their detail improves judgment. Current relevance bounds membership, not the
+number of research objects or a token quota. Historical Mission/Strategy ground
+is exact and nonrecursive. Paging must make progress through unrelated writes.
 
 Process identities, hashes, encodings, routine timestamps, retry journals,
 host receipts, and other procedural exhaust remain preserved outside default
@@ -983,7 +984,8 @@ staged reasoning rather than silent truncation or a false completeness label.
 Temporary isolation is limited to a named independence or anti-anchoring purpose
 and is followed by full-context collision. A fresh successor excludes the
 predecessor transcript from its initial reconstruction while receiving the
-complete durable semantic frontier and underlying Evidence. This is not a
+current Executive orientation and exact access to the complete durable semantic
+frontier and underlying Evidence. This is not a
 first-call gate; authorized research material remains retrievable when useful.
 
 Definitions, normalizations, candidate hypotheses, program structure,

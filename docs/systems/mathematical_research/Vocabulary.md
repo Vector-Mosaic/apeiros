@@ -819,13 +819,15 @@ summary the Mission's brain.
 
 [Private operational or separate-project material omitted.]
 
-Each epoch begins from a purpose-shaped Mission panorama spanning the exact
-mathematical frontier, derived opportunity portfolio, causal Strategy,
-decision-relied-on Evidence and objections, serious alternatives, pending
-relations and material, factual capability posture, holds, and uncertainty,
-with lossless access to complete current and historical owner revisions. The
-panorama is a regenerable orientation layer, not a minimum packet or archive
-dump.
+Each epoch begins from a decision-shaped Executive orientation: complete current
+causal Strategy and Mission purpose, directly authored exact ground with its
+caveats, independent OPEN-A1 attention, current selected formal requests, and
+compact factual continuity. Complete current and historical owner material
+remains losslessly addressable through deliberate retrieval; the global private
+reconstruction is not the startup payload. Orientation is a regenerable read
+projection, not a new owner, a numerical research quota or a replacement summary.
+The [Research Workspace contract](Subsystems/research_workspace/Architecture.md#executive-orientation-and-deliberate-retrieval)
+owns its fields and exact-reference boundaries.
 
 At every ordinary successor orientation the executive performs a lightweight
 historical-relevance evaluation. A successor boundary alone creates no

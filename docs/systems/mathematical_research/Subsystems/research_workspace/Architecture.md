@@ -710,11 +710,12 @@ mathematics.
 These owner interactions follow mathematical need rather than a required stage
 sequence:
 
-1. The coordinating Codex begins from a purpose-shaped panorama of the Mission,
-   proof standard, exact frontier, current owner heads, derived opportunity
-   portfolio, causal Strategy, predecessor checkpoint, pending material,
-   serious alternatives, and factual capability posture. It may retrieve any
-   current or historical authorized material losslessly.
+1. The coordinating Codex begins from the decision-shaped Executive orientation
+   defined below: Mission purpose, complete current causal Strategy, exact
+   directly authored ground, mandatory proof attention, current formal requests
+   and compact continuity. It may deliberately retrieve complete authorized
+   current or historical material; the global private recovery view is not its
+   opening payload.
 2. Exercising Strategy, it selects one or more decision-relevant opportunities
    and deliberately different research bets. A bet makes clear its exact
    question or mechanism, Branch/Candidate/program/synthesis connection,
@@ -936,20 +937,17 @@ failed-before-checkpoint. It infers no relevance, importance, invalidity,
 mathematical success or failure, No-Result, progress, stagnation, retry,
 Strategy change, or next action.
 
-The owner-delta panorama is a deletable read-only projection of the last cut,
-every current owner head, and the factual post-cut interval. Its purpose-shaped
-initial view may show the Mission objective, proof standard and effect bounds;
-current Strategy and serious alternatives; decision-relied meanings,
-objections, gaps, and uncertainty; exact cut-to-current deltas; pending and late
-captures; explicit unresolved relations; the opportunity portfolio; and factual
-capability or hold state with lossless retrieval. Each delta exposes exact
-before/current references, its factual relation, any existing owner-authored
-decision connection, and a retrieval handle. It does not semantically diff
-prose, rank, score, infer importance or invalidation, create a task, or persist
-Panorama, Delta, PendingMaterial, Recovery, or SynthesisQuestion state.
+The complete owner-delta panorama remains a private read-only reconstruction of
+the last cut, every current head and the factual post-cut interval. It supports
+reconciliation and operator forensics, not default model attention. Deliberate
+root queries expose selected change descriptors, checkpoint membership, hooks
+and capture descriptors through the contract below. Neither projection
+semantically diffs prose, ranks, scores, infers importance or invalidation,
+creates a task, or persists Panorama, Delta, PendingMaterial, Recovery or
+SynthesisQuestion state.
 
 A fresh successor receives a new Executive Epoch identity and semantic
-authority, always opens undecided, and receives the purpose-shaped panorama plus
+authority, always opens undecided, and receives the Executive orientation plus
 exact retrieval. It inherits no predecessor authority, transcript, hidden
 reasoning, disposition, or summary treated as Mission truth. Consequential
 mathematics found only in a transcript must enter normal capture and
@@ -959,6 +957,145 @@ adopt/revise/redirect/stop opening gate. Under an already-authorized running
 Host, current Mission and control state may mechanically permit rollover after
 reconciliation. If the Host process is down, only an explicit operator start
 launches it; recovery itself never dispatches.
+
+### Executive orientation and deliberate retrieval
+
+The [orientation decision](../../../../adr/20260902_mathematical_research_executive_orientation.md)
+preserves every existing owner and the complete
+`mathematical_research.direct_mission_reconstruction.v4` result. A private
+`mathematical_research.mission_host_snapshot.v1` wrapper contains exactly
+`schema_version`, `reconstruction`, `executive_orientation` and
+`host_recovery_facts`. Its components are assembled under one held immutable
+Store read scope, without nested scopes, writer acquisition, migration or new
+persisted state. The old reconstruct action retains its v4 response and exact
+optional selected-readback meaning.
+
+The closed `mathematical_research.executive_orientation.v1` contains only
+`schema_version`, `target`, `mission`, `current_strategy`, `strategy_ground`,
+`continuity`, `proof_attention`, `formal_attention` and `retrieval`. Root orient
+returns exactly `{ "orientation": ... }` inside the semantic envelope and uses
+this same owner projection without building the complete panorama. Host
+continuity is private operational input outside owner orientation.
+
+Target includes the exact RH statement and actual canonical open/proved/disproved
+status, consistent with an admitted result, never inferred from missing fields.
+Mission includes its exact handle, lifecycle/effective/autonomous facts and all
+purpose fields: objective, proof standard, non-goals and closeout conditions.
+Execution policy, credentials, authority and storage machinery stay private.
+
+Current Strategy preserves every semantic field and persisted array order:
+mission continuation, integrated comparison, causal inputs, serious
+opportunities, selected bets, attention actions, Context/creativity treatment,
+reconsideration/reversal/revival conditions, owner references and owner-derived
+formal requests. Preserve structural field names for authoritative JSON
+pointers. Ordinary references become exact digestless `{id, revision}` read
+selectors, not write authority. Formal requests retain their owner-issued
+selected-bet digest required by the existing Attempt tool.
+
+Ground membership is the unique exact reference set directly authored in those
+Strategy fields, including selected formal Contexts. Exclude only the exact
+current Mission/current Strategy revisions already represented. Historical
+revisions of those same identities remain included. Every card retains its
+exact handle, factual current/historical/verified-retired state, distinct current
+head handle, all authored Strategy connection pointers/roles and semantic
+content. Missing heads do not prove retirement. Never substitute a later head,
+select by recency or self-declared importance, or recursively expand references.
+
+Evidence cards preserve statements, role, decision consequence, exact scope,
+rigor, limitations and non-inferences. Context cards preserve purpose/question,
+indispensable ground with reasons, omissions, restrictions, independence,
+invalidation and historical-advisory scope. Branch cards retain questions,
+leverage, target hooks, genealogy, scoped failures/non-exclusions, residue,
+composition/recombination/revival conditions, nonclaims and selectors. Ordinary
+Candidate cards preserve semantic hypotheses, domain/quantifiers/normalization,
+mechanism/reach, support, obligations/gaps/objections, circularity/falsifiers,
+limitations, genealogy and complete-target markers; full argument/proof bodies
+remain exact-retrievable. Historical Mission cards preserve the selected
+revision's full semantic Mission projection; historical Strategy cards preserve
+its full semantic Strategy without recursively expanding that Strategy's ground.
+Absent optional facts remain absent. Mathematical strings are never recursively
+parsed and scrubbed because they contain an internal-sounding word.
+
+Independent proof attention includes every OPEN A1, including uncited or older
+Candidate revisions and truthful legacy-unspecified direction. Each includes
+the exact effectful Candidate reference, handle, direction, triage/Admission
+references and one factual stage: awaiting A1 review, Admission Case, Admission
+Review, Admission Decision, or external canonical rebind. Persisted rejection or
+invalidation resolves its exact A1; an authorizing Decision alone is not
+canonical. The matching canonically admitted result is separate, with exact
+target/direction/claim/Candidate/Decision. A cited OPEN A1 ground card points to
+proof attention instead of duplicating the proof. No projection grants a role,
+opens a Case, or requires unrelated OPEN claims to disappear.
+
+Formal attention derives only current Strategy requests using the existing exact
+Mission/Strategy/Context revisions and selected-bet identity. It reports
+not-started/open/terminal Session facts, exact Session handles and terminal
+Attempt/capture references. Historical open Sessions remain deliberately
+discoverable, not implicitly current formal work. No read dispatches an Attempt.
+
+Continuity contains only checkpoint identity and roots/predecessor; factual
+Mission/Strategy revision relations; per-kind new/advanced/retired identity
+counts; and bounded calls for actual nonempty change/unresolved-pointer
+attention. Created-then-retired identities remain represented. Counts may
+overlap and are not productivity. Genesis is explicit, never a fake checkpoint.
+Global owner deltas, hooks, portfolios, closure/pointer lists, capture inventories
+and transition rows never enter default orientation. There is no numerical cap
+on required Strategy, selected ground or OPEN A1; physical incompatibility is an
+operational outcome, not permission to truncate or weaken mathematics.
+
+The same nine semantic operations remain in the same order. Retrieve retains old
+read/search request acceptance and adds closed, deliberately selected modes:
+
+- `read`: exact current/historical Mission, Strategy, Branch, Candidate, Context,
+  Evidence, Session and capture-annotation revisions; immutable Capture/artifact
+  handles. Return one ordered readable/not-found/unavailable outcome per input.
+  Local artifact unavailability preserves readable siblings; shared Store/CAS
+  integrity failure remains operation-level. Raw available artifact bytes remain
+  lossless, while owner content is explicitly a semantic read projection.
+- `search`: current-head semantic id/title/content or relationship fields and
+  capture metadata, with labeled previews, exact handles and match provenance.
+  No general capture-body search, score, all-panorama construction or aggregate
+  full-body materialization before selecting a page. Exact child-thread lookup
+  still resolves its capture lineage. An on-demand streamed scan is allowed.
+- `inventory`: compact current owner descriptors including Mission/Session and
+  optional Captures, never all owner bodies.
+- `checkpoint`: an exact Mission-scoped checkpoint ID, or latest pinned at the
+  first page, with summary/transitive-owner-ref/causal-pointer/unresolved-pointer/
+  pending-capture-locator sections. Checkpoints are selectors, not general read
+  handles. Pointers lead to exact owners and authoritative JSON pointers.
+- `changes_since_checkpoint`: validated new/advanced/retired per-identity facts
+  including created-then-retired owners; no raw journal or unchanged owners.
+- `hooks`: current authored unresolved/revival/recombination/reconsideration/
+  reversal values, owner selectors, exact field/pointer and Strategy connection;
+  never inferred relevance or a new research obligation.
+- `captures`: descriptors filtered by query, epoch/thread, assignment/output,
+  checkpoint relation, origin state, pending coverage and exact late categories.
+  OR within filter arrays and AND between filters. The named
+  `failed_interval_or_late_output` view means output AND current-pending AND
+  failed-origin AND (failure terminal after baseline OR capture origin after
+  baseline); genesis is explicit. Other filters only narrow it.
+- `proof_attention`: paged refresh of the same OPEN-A1/admitted-result projection,
+  with no grant or mathematical effect.
+
+Collection pages default to 25 and allow 1–100 records as transport batches, not
+research limits. A selected oversized record uses existing lossless Host byte
+paging. Successful null continuation exhausts only the declared query scope,
+not all relevant mathematics. Current collections pin an explicit first-page
+cut where retained facts support exact reconstruction. Where a mutable
+projection lacks that history, bind its exact query-relevant fingerprint and
+invalidate only a relevant change. Unrelated captures must not cause repeated
+restart. Each later page still validates live root/epoch authority, normalized
+filters, page size and transient Host signing generation. Immutable checkpoint
+pages bind the checkpoint, not the latest Store commit. No cursor itself is
+authority. Reuse private MAC serialization with one transient Host-instance key
+passed only in the private bridge envelope; no persisted session/table/index,
+model-visible key, proof body, arbitrary path or child-grant substitution.
+
+Recommended calls arise only from specific nonempty attention. Pending capture
+coverage is custody, not mathematical uncertainty or mandatory review debt.
+Canonical closeout advertises no inaccessible research modes and points usage
+to its actually allowed operations. The Host separately preserves all existing
+closeout, suspension, cancellation, checkpoint and operator-control boundaries.
 
 Lost operation responses reconcile by stable command identity before any retry.
 A formal operational retry uses the Workstation owner; changed mathematical
