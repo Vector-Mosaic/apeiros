@@ -92,7 +92,7 @@ def _owner(service: Any, kind: str, identity: str, revision: int | None) -> Mapp
         return None
     if kind == "evidence":
         row = service._store.read_evidence_meaning_revision(identity, revision=revision)
-        revision = int(row["revision"])
+        revision = int(row["record"]["revision"])
     else:
         object_id = TypedWorkspaceId(IdentityKind(kind), identity)
         stored = service._store.get_head(object_id) if revision is None else service._store.get_revision(RevisionRef(object_id, revision))

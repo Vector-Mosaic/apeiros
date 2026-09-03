@@ -186,9 +186,10 @@ _CURRENT_OWNER_RECORD_ID = _prefixed_record_id(
     "context",
     "evidence",
     description=(
-        "One exact unsuffixed current direct-owner id copied from orient in "
-        "<kind>:<identity> form. Do not substitute the id@revision handle "
-        "returned by retrieve."
+        "One exact unsuffixed current direct-owner id in <kind>:<identity> form. "
+        "Select its identity from the current Executive orientation, a successful "
+        "owner-write result, or bounded retrieve discovery; the selected owner "
+        "must still be current. Do not put an id@revision handle in this id field."
     ),
     examples=("evidence:current-obstruction", "strategy:mission-wide"),
 )
@@ -200,8 +201,9 @@ _OWNER_SELECTOR_RECORD_ID = _prefixed_record_id(
     "context",
     "evidence",
     description=(
-        "One direct-owner id copied from orient in <kind>:<identity> form. "
-        "Keep id unsuffixed; an adjacent positive revision selects that exact "
+        "One direct-owner id in <kind>:<identity> form. Select its identity from "
+        "the current Executive orientation, a successful owner-write result, or "
+        "bounded retrieve discovery. Keep id unsuffixed; an adjacent positive revision selects that exact "
         "meaning and is dependency-bound when still current, otherwise historical. "
         "Do not copy id@revision from retrieve into id."
     ),
@@ -213,7 +215,8 @@ _INTERPRETED_OWNER_SELECTOR_RECORD_ID = _prefixed_record_id(
     "branch",
     "candidate",
     description=(
-        "One interpreted-owner id copied from orient. Keep id unsuffixed and use "
+        "One interpreted-owner id selected from the current Executive orientation, "
+        "a successful owner-write result, or bounded retrieve discovery. Keep id unsuffixed and use "
         "the adjacent revision field for exact meaning; it is dependency-bound "
         "when still current and historical otherwise."
     ),
@@ -223,7 +226,8 @@ _SYNTHESIS_INPUT_RECORD_ID = _prefixed_record_id(
     "evidence",
     "candidate",
     description=(
-        "One Evidence or Candidate id copied from orient. Keep id unsuffixed and "
+        "One Evidence or Candidate id selected from the current Executive orientation, "
+        "a successful owner-write result, or bounded retrieve discovery. Keep id unsuffixed and "
         "use the adjacent revision field for exact meaning; it is dependency-bound "
         "when still current and historical otherwise."
     ),
@@ -265,8 +269,8 @@ _CAPTURE_RECORD_ID = {
     "type": "string",
     "pattern": r"^capture:raw-capture:[0-9a-f]{48}(?![\s\S])",
     "description": (
-        "One immutable Raw Capture id copied exactly from orient or retrieve "
-        "search in capture:<capture_id> form."
+        "One immutable Raw Capture id copied exactly from authorized retrieve "
+        "search or captures descriptors in capture:<capture_id> form."
     ),
     "examples": ["capture:raw-capture:" + ("a" * 48)],
 }
@@ -287,7 +291,9 @@ _RETRIEVAL_RECORD_ID = {
         r"(?![\s\S])"
     ),
     "description": (
-        "Copy one exact readable id returned by orient or retrieve search. "
+        "Use one exact readable handle selected from the current Executive "
+        "orientation, a successful owner-write result, or authorized bounded "
+        "retrieve discovery. "
         "Versioned semantic-owner handles may end in @revision; immutable Raw "
         "Capture artifacts use capture-artifact:<capture_id>#<ordinal>."
     ),
@@ -320,8 +326,9 @@ def _existing_owner_id(
     return _prefixed_record_id(
         kind,
         description=(
-            f"Copy one existing {label} id from orient in {kind}:<identity> "
-            "form. Keep id unsuffixed; an adjacent revision selects exact meaning "
+            f"Use one existing {label} id in {kind}:<identity> form, selected from "
+            "the current Executive orientation, a successful owner-write result, "
+            "or bounded retrieve discovery. Keep id unsuffixed; an adjacent revision selects exact meaning "
             "and is dependency-bound when still current, otherwise historical."
         ),
         examples=(example,),
@@ -1261,19 +1268,94 @@ _COUNTS = _closed({key: {"type": "integer", "minimum": 0} for key in ("new", "ad
 _PURPOSE_READ = _closed({"objective": _TEXT, "proof_standard": _TEXT, "non_goals": _TEXTS,
     "closeout_conditions": _closed({"strategy_mission_continuation": _TEXT, "semantic_effect": _TEXT})})
 _STRATEGY_READ_FIELDS = ("mission_continuation", "integrated_comparison", "causal_inputs", "serious_opportunities", "selected_bets", "attention_actions", "context_treatment", "creativity_treatment", "reconsideration_conditions", "reversal_conditions", "revival_conditions", "owner_refs")
-# These values are declared mathematical fields. Arbitrary authored mathematical
-# JSON inside them is not recursively filtered or mistaken for authority.
-_GROUND_FIELDS = (*_STRATEGY_READ_FIELDS, "formal_requests", "question", "leverage_fingerprint", "target_hook", "genealogy", "scoped_failures", "non_exclusions", "retained_residue", "composition_interfaces", "recombination_interfaces", "nonclaims", "purpose", "indispensable_ground", "owner_source_references", "known_omissions", "restricted_uses", "independence_treatment", "restrictions", "invalidation_conditions", "immutable_historical_references", "untrusted_material_locators", "historical_advisory_scope", "proposal_kind", "exact_statement", "standing", "mechanism", "scope_and_reach", "complete_target_claim", "objects", "hypotheses", "domain", "quantifiers", "normalization", "supporting_refs", "obligations", "gaps", "objections", "circularity_risks", "falsifiers", "discriminators", "limitations", "non_inferences", "claim", "statement", "scope", "subtype", "subject", "exact_scope", "rigor", "treatment", "claim_disposition")
-_GROUND_FIELDS += ("lifecycle", "effective", "autonomous", "claimed_scope", "normalizations", "dependencies", "component_evidence_refs", "smallest_falsifier", "full_rh_case")
-_GROUND_FIELDS += ("mission_ref", "strategy_ref", "selected_bet_sha256", "selected_bet", "context_ref", "terminal_binding", "annotation_id", "capture_id", "annotation_kind")
+# Startup and exact read have different jobs. Each startup kind owns its closed
+# field set; an exact-read field or a field from another kind cannot expand it.
+# Authored mathematics inside a declared field remains literal, not scrubbed.
+_EVIDENCE_STARTUP_SUBJECTS = {
+    "evidence_meaning": _closed(
+        {"statement": _TEXT, "semantic_role": _TEXT, "decision_consequence": _TEXT},
+        required=("statement", "semantic_role"),
+    ),
+    "candidate_a1_triage": _closed({field: {} for field in (
+        "candidate_ref", "disposition", "review_finding", "cited_basis",
+        "concrete_defects", "no_remaining_material_objection", "limitations",
+        "non_inferences",
+    )}, required=()),
+    "complete_claim_admission_case": _closed({field: {} for field in (
+        "candidate_ref", "triage_ref", "candidate_disposition", "exact_claim",
+        "source_closure",
+    )}, required=()),
+    "complete_claim_admission_review": _closed({field: {} for field in (
+        "candidate_ref", "case_ref", "disposition", "review_finding",
+        "objections", "cited_basis",
+    )}, required=()),
+    "complete_claim_admission_decision": _closed({field: {} for field in (
+        "candidate_ref", "case_ref", "review_ref", "disposition",
+        "decision_basis", "objections", "cited_basis",
+    )}, required=()),
+    "purported_complete_route": _closed({field: {} for field in (
+        "kind", "candidate_id", "claimed_scope",
+    )}, required=()),
+}
+_GROUND_SUMMARY_SCHEMAS = {
+    "mission": _closed({field: {} for field in (
+        "lifecycle", "effective", "autonomous", "purpose",
+    )}, required=()),
+    "strategy": _closed({
+        **{field: {} for field in _STRATEGY_READ_FIELDS},
+        "formal_requests": _array(_FORMAL_REQUEST),
+    }, required=()),
+    "branch": _closed({field: {} for field in (
+        "question", "leverage_fingerprint", "target_hook", "genealogy",
+        "scoped_failures", "non_exclusions", "retained_residue",
+        "composition_interfaces", "recombination_interfaces",
+        "revival_conditions", "nonclaims", "owner_refs",
+    )}, required=()),
+    "context": _closed({field: {} for field in (
+        "purpose", "question", "indispensable_ground", "known_omissions",
+        "restricted_uses", "restrictions", "independence_treatment",
+        "invalidation_conditions", "historical_advisory_scope",
+    )}, required=()),
+    "candidate": {"oneOf": [
+        _closed({field: {} for field in (
+            "proposal_kind", "exact_statement", "standing", "mechanism",
+            "scope_and_reach", "complete_target_claim", "objects", "hypotheses",
+            "domain", "quantifiers", "normalization", "supporting_refs",
+            "obligations", "gaps", "objections", "circularity_risks", "falsifiers",
+            "discriminators", "limitations", "non_inferences", "genealogy",
+            "lifecycle", "claimed_scope", "normalizations", "dependencies",
+            "component_evidence_refs", "smallest_falsifier", "full_rh_case",
+        )}, required=()),
+        _closed({"treatment": {"const": "see_proof_attention"},
+                 "claim_disposition": _enum("proof", "disproof", "legacy_unspecified")}),
+    ]},
+    "evidence": {"oneOf": [
+        _closed({"subtype": {"const": subtype}, "subject": subject,
+                 "exact_scope": {}, "rigor": {}, "limitations": {},
+                 "non_inferences": {}})
+        for subtype, subject in _EVIDENCE_STARTUP_SUBJECTS.items()
+    ]},
+    "session": _closed({field: {} for field in (
+        "lifecycle", "mission_ref", "strategy_ref", "selected_bet_sha256",
+        "selected_bet", "context_ref", "terminal_binding",
+    )}, required=()),
+    "capture-annotation": _closed({field: {} for field in (
+        "annotation_id", "capture_id", "exact_scope", "lifecycle", "annotation_kind",
+    )}, required=()),
+}
+_STRATEGY_GROUND_CARD = {"oneOf": [
+    _closed({"kind": {"const": kind}, "handle": _TEXT,
+             "selected_revision_state": _enum("current_head", "historical_revision", "retired_revision"),
+             "current_head_handle": _nullable(_TEXT),
+             "strategy_connections": _array(_STRATEGY_CONNECTION), "summary": summary})
+    for kind, summary in _GROUND_SUMMARY_SCHEMAS.items()
+]}
 _EXECUTIVE_ORIENTATION = _closed({
     "schema_version": {"const": "mathematical_research.executive_orientation.v1"},
     "target": _closed({"target": {"const": "riemann_hypothesis"}, "statement": {"const": "Every nontrivial zero of the Riemann zeta function has real part one half."}, "canonical_status": _enum("open", "proved", "disproved")}),
     "mission": _closed({"handle": _TEXT, "lifecycle": _TEXT, "effective": {"type": "boolean"}, "autonomous": {"type": "boolean"}, "purpose": _PURPOSE_READ}),
     "current_strategy": _closed({"handle": _TEXT, **{field: {} for field in _STRATEGY_READ_FIELDS}, "formal_requests": _array(_FORMAL_REQUEST)}),
-    "strategy_ground": _array(_closed({"kind": _enum(*ROOT_RETRIEVAL_KINDS), "handle": _TEXT,
-        "selected_revision_state": _enum("current_head", "historical_revision", "retired_revision"), "current_head_handle": _nullable(_TEXT),
-        "strategy_connections": _array(_STRATEGY_CONNECTION), "summary": _closed({field: {} for field in _GROUND_FIELDS}, required=())})),
+    "strategy_ground": _array(_STRATEGY_GROUND_CARD),
     "continuity": _closed({"checkpoint": _nullable(_CHECKPOINT_SUMMARY),
         "mission_relation_to_checkpoint": _enum("no_checkpoint", "same_revision", "advanced_same_identity", "different_lineage"),
         "strategy_relation_to_checkpoint": _enum("no_checkpoint", "same_revision", "advanced_same_identity", "different_lineage"),
@@ -1574,7 +1656,9 @@ _OPERATIONS = (
     _operation(
         ORIENT,
         "orient",
-        "Receive or refresh the current decision-relevant Executive orientation.",
+        "Receive or refresh the current decision-relevant Executive orientation. "
+        "Root orient supplies the Mission, current Strategy, direct Strategy ground, "
+        "proof attention and formal attention, not a capture or all-owner inventory.",
         "read_only",
         True,
         ("bound_mission", "readable_mission_state"),
@@ -1586,7 +1670,11 @@ _OPERATIONS = (
         (
             "Search or read authorized exact research material losslessly. Search by "
             "an exact returned child-thread id to resolve its automatically captured "
-            "native result to capture:<id> and its artifact handle."
+            "native result to capture:<id> and its artifact handle. For the root console, "
+            "bounded inventory, checkpoint, changes_since_checkpoint, hooks and captures "
+            "provide additional handles and descriptors; proof_attention selects proof attention. "
+            "Use captures with exact thread_ids filters and page_size/cursor paging when "
+            "selecting several capture descriptors. Read consumes only exact selected handles."
         ),
         "read_only",
         True,
@@ -2712,20 +2800,78 @@ _FORBIDDEN_OWNER_KEYS = frozenset(
 )
 
 
-def _owner_fact_violation(value: Any, location: str = "$") -> tuple[str, str] | None:
+def _candidate_argument_authority_paths(
+    request: Mapping[str, Any],
+) -> frozenset[tuple[str | int, ...]]:
+    """Locate only the two typed mathematical containers in a root request.
+
+    Shape validation remains with the existing Candidate schema, including its
+    synthesis consequence-local selector handling. This is not a schema bypass
+    or a recursive exemption for the contents of mathematical authority.
+    """
+    semantic_input = request.get("input")
+    if not isinstance(semantic_input, Mapping):
+        return frozenset()
+    candidates: list[tuple[tuple[str | int, ...], Mapping[str, Any]]] = []
+    if request.get("operation") == RECORD_CANDIDATE:
+        candidates.append((("input",), semantic_input))
+    elif request.get("operation") == SYNTHESIZE:
+        consequences = semantic_input.get("consequences")
+        if isinstance(consequences, (list, tuple)):
+            for index, consequence in enumerate(consequences):
+                if (
+                    isinstance(consequence, Mapping)
+                    and consequence.get("kind") == "candidate"
+                    and isinstance(consequence.get("candidate"), Mapping)
+                ):
+                    candidates.append((
+                        ("input", "consequences", index, "candidate"),
+                        consequence["candidate"],
+                    ))
+    paths: set[tuple[str | int, ...]] = set()
+    for parent, candidate in candidates:
+        edges = candidate.get("argument_edges")
+        if isinstance(edges, (list, tuple)):
+            for index, edge in enumerate(edges):
+                if isinstance(edge, Mapping):
+                    paths.add((*parent, "argument_edges", index, "authority"))
+    return frozenset(paths)
+
+
+def _owner_fact_violation(
+    value: Any,
+    location: str = "$",
+    *,
+    mathematical_authority_paths: frozenset[tuple[str | int, ...]] = frozenset(),
+    _path: tuple[str | int, ...] = (),
+) -> tuple[str, str] | None:
     if isinstance(value, Mapping):
         for key, item in value.items():
             normalized = str(key).lower().lstrip("_")
-            if normalized in _FORBIDDEN_OWNER_KEYS or normalized.endswith(
+            path = (*_path, key)
+            typed_mathematical_authority = (
+                key == "authority" and path in mathematical_authority_paths
+            )
+            if (
+                normalized in _FORBIDDEN_OWNER_KEYS and not typed_mathematical_authority
+            ) or normalized.endswith(
                 ("_sha256", "_base64", "_byte_length", "_bytes")
             ):
                 return f"{location}.{key}", f"{key} is owner-derived"
-            nested = _owner_fact_violation(item, f"{location}.{key}")
+            nested = _owner_fact_violation(
+                item, f"{location}.{key}",
+                mathematical_authority_paths=mathematical_authority_paths,
+                _path=path,
+            )
             if nested is not None:
                 return nested
     elif isinstance(value, (list, tuple)):
         for index, item in enumerate(value):
-            nested = _owner_fact_violation(item, f"{location}[{index}]")
+            nested = _owner_fact_violation(
+                item, f"{location}[{index}]",
+                mathematical_authority_paths=mathematical_authority_paths,
+                _path=(*_path, index),
+            )
             if nested is not None:
                 return nested
     return None
@@ -2741,7 +2887,9 @@ def _validate_semantic_request(
         raise MissionOperationContractError(
             "mission_operation_request_invalid", "$", "Request must be one object."
         )
-    forbidden = _owner_fact_violation(value)
+    forbidden = _owner_fact_violation(
+        value, mathematical_authority_paths=_candidate_argument_authority_paths(value)
+    )
     if forbidden:
         raise MissionOperationContractError(
             "mission_operation_owner_fact_forbidden", forbidden[0], forbidden[1]

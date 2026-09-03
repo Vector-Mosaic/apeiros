@@ -1010,8 +1010,23 @@ head handle, all authored Strategy connection pointers/roles and semantic
 content. Missing heads do not prove retirement. Never substitute a later head,
 select by recency or self-declared importance, or recursively expand references.
 
-Evidence cards preserve statements, role, decision consequence, exact scope,
-rigor, limitations and non-inferences. Context startup cards contain exactly
+Ground-card schemas are discriminated by exact owner kind, with a closed field
+set for each kind rather than a cross-kind union. Ordinary `evidence_meaning`
+cards contain only `subtype`, `subject`, `exact_scope`, `rigor`, `limitations`
+and `non_inferences`; their subject contains exactly `statement`,
+`semantic_role`, and `decision_consequence` when present. Dependencies,
+authority basis, interpreted inputs, objects/hypotheses/domain/normalization,
+quantifiers, parent-bet outcome, standing and future undeclared subject fields
+stay behind the unchanged exact Evidence read. Excluded values are selected out
+before recursive copying, not materialized and discarded afterward. Candidate
+A1 triage and the three Admission Evidence subtypes retain their explicit
+subtype-owned semantic field sets. Historical `purported_complete_route`
+startup subject retains only `kind`, `candidate_id` and `claimed_scope`, not
+its routing/digest facts or separate proof artifact. An unrecognized Evidence
+subtype has no implicit startup fallback. None of this modifies Evidence or its
+exact current/historical reads, and reserved cards do not duplicate proof bodies.
+
+Context startup cards contain exactly
 `purpose`, `question`, `indispensable_ground` with exact digestless selectors and
 reasons, `known_omissions`, `restricted_uses`, `restrictions`,
 `independence_treatment`, `invalidation_conditions`, and
@@ -1025,7 +1040,9 @@ composition/recombination/revival conditions, nonclaims and selectors. Ordinary
 Candidate cards preserve semantic hypotheses, domain/quantifiers/normalization,
 mechanism/reach, support, obligations/gaps/objections, circularity/falsifiers,
 limitations, genealogy and complete-target markers; full argument/proof bodies
-remain exact-retrievable. Historical Mission cards preserve the selected
+remain exact-retrievable and are excluded before recursive startup copying.
+The metadata-only OPEN-A1 Candidate exception is closed separately and cannot
+carry an argument graph or duplicate the claim body. Historical Mission cards preserve the selected
 revision's full semantic Mission projection; historical Strategy cards preserve
 its full semantic Strategy without recursively expanding that Strategy's ground.
 Absent optional facts remain absent. Mathematical strings are never recursively

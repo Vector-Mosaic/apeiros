@@ -5301,9 +5301,205 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                         metadata_reads.call_args_list[before_metadata:],
                     )
 
+    @staticmethod
+    def _argument_authority_candidate(candidate_id, authority_class, refs=None):
+        authority = {"class": authority_class}
+        if refs is not None:
+            authority["refs"] = refs
+        return {
+            "candidate_id": f"candidate:{candidate_id}",
+            "proposal_kind": "lemma",
+            "exact_statement": "A fixture-only bounded implication remains unproved.",
+            "standing": {"status": "open", "basis": "Requires independent checking."},
+            "argument_edges": [{
+                "edge_id": "edge.fixture",
+                "edge_kind": "argument",
+                "premises": ["The exact fixture hypothesis holds."],
+                "conclusion": "The bounded fixture implication follows.",
+                "authority": authority,
+            }],
+        }
+
+    def test_argument_authority_classes_bind_dependencies_and_read_losslessly(self):
+        from research_core import mission_interface as owner
+
+        epoch = self._authorize()
+        self._bind(epoch)
+        capture_id = self._capture_pending_material(epoch)
+        evidence_id = "evidence:evidence.argument-authority"
+        evidence = self._execute(INTERPRET_MATERIAL, {
+            "evidence_id": evidence_id,
+            "capture_scopes": [{"captured_material_id": f"capture:{capture_id}",
+                "artifact_ordinal": 0, "exact_scope": "The complete fixture artifact.",
+                "coverage": "complete_artifact"}],
+            "interpretation": "One fixture-only premise is available.",
+            "scope": "The fixture only.", "strength": "heuristic",
+            "limitations": ["No mathematical generalization."],
+            "significance": "An exact interpreted reference for this regression.",
+        }, executive_epoch_id=epoch)
+        self.assertEqual(evidence["status"], "completed", evidence)
+        exact_evidence, dependency = self.interface._resolve_owner_selector(
+            {"id": evidence_id, "revision": 1}
+        )
+        candidate_inputs = []
+        first_read = None
+        for authority_class in (
+            "candidate_only", "evidence_interpretation",
+            "canonical_mathematics", "formal_verification",
+        ):
+            with self.subTest(authority_class=authority_class):
+                refs = None if authority_class == "candidate_only" else [
+                    {"id": evidence_id, "revision": 1}
+                ]
+                candidate = self._argument_authority_candidate(
+                    f"candidate.argument-{authority_class}", authority_class, refs
+                )
+                second_edge = deep_thaw(candidate["argument_edges"][0])
+                second_edge["edge_id"] = "edge.fixture.second"
+                candidate["argument_edges"].append(second_edge)
+                with mock.patch.object(owner, "commit_candidate_revision",
+                        wraps=owner.commit_candidate_revision) as committed:
+                    result = self._execute(RECORD_CANDIDATE, candidate,
+                        executive_epoch_id=epoch)
+                self.assertEqual(result["status"], "completed", result)
+                self.assertIsNone(result["result"]["open_candidate_a1"])
+                self.assertEqual(committed.call_count, 1)
+                self.assertEqual(committed.call_args.kwargs["expected_dependency_heads"],
+                    {} if refs is None else {dependency[0]: dependency[1]})
+                stored = self.store.read_candidate_revision(mission_id="mission.1",
+                    candidate_id=candidate["candidate_id"].split(":", 1)[1])
+                edge = deep_thaw(stored["payload"]["argument_edges"])[0]
+                if refs is not None:
+                    self.assertEqual(edge["authority"]["refs"], [{
+                        "kind": "evidence", "id": exact_evidence["identity"],
+                        "revision": 1, "digest_sha256": exact_evidence["payload_sha256"],
+                    }])
+                else:
+                    self.assertEqual(edge, candidate["argument_edges"][0])
+                read = self._execute(RETRIEVE, {"mode": "read",
+                    "purpose": "Read the exact retained argument edge.",
+                    "ids": [candidate["candidate_id"] + "@1"]}, executive_epoch_id=epoch)
+                self.assertEqual(read["status"], "completed", read)
+                readable = read["result"]["items"][0]["readable_content"]
+                self.assertEqual(json.loads(readable)["argument_edges"], candidate["argument_edges"])
+                candidate_inputs.append(candidate)
+                if first_read is None:
+                    first_read = readable
+
+        self.assertEqual(len(candidate_inputs), 4)
+        revised = {**candidate_inputs[0], "gaps": ["A later precise gap."]}
+        revision = self._execute(RECORD_CANDIDATE, revised, executive_epoch_id=epoch)
+        self.assertEqual(revision["result"]["revision"], 2)
+        retained = self._execute(RETRIEVE, {"mode": "read",
+            "purpose": "Confirm historical argument meaning is immutable.",
+            "ids": [revised["candidate_id"] + "@1"]}, executive_epoch_id=epoch)
+        self.assertEqual(retained["result"]["items"][0]["readable_content"], first_read)
+        strategy = self._execute(RECORD_STRATEGY, {
+            "mission_continuation": "continue", "integrated_comparison": "Compare exact fixture arguments.",
+            "reconsideration_conditions": [{"condition": "When a fixture implication is checked.", "owner_refs": []}],
+            "owner_refs": [{"id": item["candidate_id"]} for item in candidate_inputs],
+        }, executive_epoch_id=epoch)
+        self.assertEqual(strategy["status"], "completed", strategy)
+        cards = self.interface.executive_orientation()["strategy_ground"]
+        self.assertEqual(len(cards), 4)
+        for card in cards:
+            self.assertEqual(card["kind"], "candidate")
+            self.assertNotIn("argument_edges", card["summary"])
+
+    def test_argument_authority_exception_rejects_nested_owner_facts_and_extra_fields(self):
+        epoch = self._authorize()
+        self._bind(epoch)
+        base = self._argument_authority_candidate("candidate.argument-rejected", "candidate_only")
+        cases = []
+        for key in ("authority", "_authority", "Authority"):
+            cases.append(({**base, key: {}}, "mission_operation_owner_fact_forbidden"))
+            bad = deep_thaw(base)
+            bad["standing"][key] = {}
+            cases.append((bad, "mission_operation_owner_fact_forbidden"))
+            bad = deep_thaw(base)
+            bad["argument_edges"][0]["authority"][key] = {}
+            cases.append((bad, "mission_operation_owner_fact_forbidden"))
+        for key in ("actor", "principal", "command_id", "lease", "writer_lease",
+                    "project_commit", "provider", "canonical_authority_digest", "payload_sha256"):
+            bad = deep_thaw(base)
+            bad["argument_edges"][0]["authority"][key] = "forged"
+            cases.append((bad, "mission_operation_owner_fact_forbidden"))
+        for key in ("source_commit", "payload_digest", "canonical_authority", "extra"):
+            bad = deep_thaw(base)
+            bad["argument_edges"][0]["authority"][key] = {}
+            cases.append((bad, "mission_operation_request_invalid"))
+        for key in ("authority", "canonical_authority", "actor", "payload_sha256"):
+            bad = deep_thaw(base)
+            bad["argument_edges"][0]["authority"]["refs"] = [
+                {"id": "branch:branch.theta", key: {}}
+            ]
+            cases.append((bad, "mission_operation_request_invalid" if key == "canonical_authority"
+                          else "mission_operation_owner_fact_forbidden"))
+        for key in ("_authority", "Authority"):
+            bad = deep_thaw(base)
+            bad["argument_edges"][0][key] = bad["argument_edges"][0].pop("authority")
+            cases.append((bad, "mission_operation_owner_fact_forbidden"))
+        duplicate = deep_thaw(base)
+        duplicate["argument_edges"].append(deep_thaw(duplicate["argument_edges"][0]))
+        cases.append((duplicate, "mission_operation_request_invalid"))
+        before = (deep_thaw(self.store.read_metadata()), self.store.paths.database.read_bytes())
+        for semantic_input, code in cases:
+            synthesis_input = {
+                "relation_question": "Reject malformed consequences before any owner effect.",
+                "inputs": [{"id": "candidate:unused-one", "role": "first"},
+                           {"id": "candidate:unused-two", "role": "second"}],
+                "compatibility_analysis": "Fixture-only validation.",
+                "derivation_or_incompatibility": "No valid consequence is requested.",
+                "scope": "The fixture only.", "strength": "heuristic",
+                "edge_survival": "Not evaluated.",
+                "consequences": [{"kind": "candidate", "candidate": semantic_input}],
+            }
+            for operation, payload in ((RECORD_CANDIDATE, semantic_input), (SYNTHESIZE, synthesis_input)):
+                with self.subTest(operation=operation, semantic_input=semantic_input):
+                    result = self._execute(operation, payload, executive_epoch_id=epoch)
+                    self.assertEqual(result["status"], "rejected", result)
+                    self.assertEqual(result["error"]["code"], code, result)
+        unrelated = self._request(ORIENT, {"argument_edges": base["argument_edges"]})
+        top = {**self._request(RECORD_CANDIDATE, base), "authority": {}}
+        for request in (unrelated, top):
+            result = self.interface.execute_semantic_operation(request, executive_epoch_id=epoch)
+            self.assertEqual(result["error"]["code"], "mission_operation_owner_fact_forbidden", result)
+        self.assertEqual((deep_thaw(self.store.read_metadata()), self.store.paths.database.read_bytes()), before)
+
+    def test_argument_authority_complete_claim_a1_is_symmetric_and_revision_bound(self):
+        epoch = self._authorize()
+        self._bind(epoch)
+        canonical_before = self.canonical.authorized_path.read_bytes()
+        for disposition in ("proof", "disproof"):
+            with self.subTest(disposition=disposition):
+                candidate_id = f"candidate.argument-complete-{disposition}"
+                candidate = self._argument_authority_candidate(candidate_id, "candidate_only")
+                candidate["complete_target_claim"] = {"target": "riemann_hypothesis", "disposition": disposition}
+                result = self._execute(RECORD_CANDIDATE, candidate, executive_epoch_id=epoch)
+                self.assertEqual(result["status"], "completed", result)
+                stored = self.store.read_candidate_revision(mission_id="mission.1", candidate_id=candidate_id)
+                a1 = result["result"]["open_candidate_a1"]
+                self.assertEqual(a1["disposition"], disposition)
+                self.assertEqual(a1["hold_lifecycle"], "open")
+                self.assertEqual(a1["candidate_ref"]["revision"], stored["revision"])
+                self.assertEqual(a1["candidate_ref"]["payload_sha256"], stored["payload_digest"])
+                binding = self.store.read_candidate_a1_binding(candidate_id=candidate_id,
+                    candidate_revision=stored["revision"], candidate_digest=stored["payload_digest"])
+                binding.verify_issued()
+                self.assertEqual(binding.hold_lifecycle, "open")
+                self.assertEqual(binding.canonical_effect, "none")
+                self.assertEqual(binding.mathematical_effect, "none")
+                self.assertEqual(self._execute(RECORD_CANDIDATE, candidate, executive_epoch_id=epoch), result)
+                self.assertEqual(deep_thaw(stored["payload"]["argument_edges"]), candidate["argument_edges"])
+        self.assertEqual(len(self.interface.reconstruct()["recovery_opening"]["open_candidate_a1"]), 2)
+        self.assertEqual(self.canonical.authorized_path.read_bytes(), canonical_before)
+
     def test_historical_revision_reads_and_synthesis_rejections_are_local(self) -> None:
         epoch_id = self._authorize()
         self._bind(epoch_id)
+        argument_edges = self._argument_authority_candidate(
+            "candidate.synthesis-fixture", "candidate_only"
+        )["argument_edges"]
         candidate_a_input = {
             "candidate_id": "candidate:candidate.direct-history.a",
             "proposal_kind": "lemma",
@@ -5400,6 +5596,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                                 "status": "open",
                                 "basis": "It proves consequence-local rejection.",
                             },
+                            "argument_edges": argument_edges,
                         },
                     },
                     {
@@ -5416,7 +5613,16 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                                 "basis": "The bounded target remains to be tested.",
                             },
                             "non_inferences": ["Do not infer RH."],
+                            "argument_edges": argument_edges,
                         },
+                    },
+                    {
+                        "kind": "candidate",
+                        "candidate": self._argument_authority_candidate(
+                            "candidate.synthesis-bad-edge-selector",
+                            "evidence_interpretation",
+                            [{"id": "not-a-typed-owner"}],
+                        ),
                     },
                 ],
             },
@@ -5424,11 +5630,12 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
         self.assertEqual(synthesis["status"], "completed", synthesis)
         self.assertEqual(len(synthesis["result"]["records"]), 2)
-        self.assertEqual(len(synthesis["result"]["rejections"]), 1)
+        self.assertEqual(len(synthesis["result"]["rejections"]), 2)
         self.assertEqual(
             synthesis["result"]["rejections"][0]["consequence_index"],
             1,
         )
+        self.assertEqual(synthesis["result"]["rejections"][1]["consequence_index"], 3)
         self.assertEqual(
             synthesis["result"]["records"][0]["record_id"],
             "evidence:evidence.direct-local-consequence",
@@ -5451,6 +5658,13 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             candidate_id="derived-local-consequence",
         )
         supporting_refs = derived_candidate["payload"]["supporting_refs"]
+        self.assertEqual(deep_thaw(derived_candidate["payload"]["argument_edges"]), argument_edges)
+        consequence_read = self._execute(RETRIEVE, {
+            "mode": "read", "purpose": "Read the exact successful synthesis argument.",
+            "ids": ["candidate:derived-local-consequence@1"],
+        }, executive_epoch_id=epoch_id)
+        self.assertEqual(consequence_read["status"], "completed", consequence_read)
+        self.assertEqual(json.loads(consequence_read["result"]["items"][0]["readable_content"])["argument_edges"], argument_edges)
         self.assertTrue(
             any(
                 item["kind"] == "branch"

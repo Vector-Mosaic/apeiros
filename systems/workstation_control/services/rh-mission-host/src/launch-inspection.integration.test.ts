@@ -112,6 +112,32 @@ test('real owner snapshot and generated projection pass the compiled stopped ins
     assert.deepEqual(emitted.construction, direct.construction)
     assert.deepEqual(emitted.compatibility, direct.compatibility)
     assert.deepEqual(emitted.executive_orientation, source.host_snapshot.executive_orientation)
+    assert.match(emitted.request.developerInstructions, /orient refreshes the current Executive orientation/)
+    assert.match(emitted.request.developerInstructions, /not a capture or all-owner inventory/)
+    assert.match(emitted.request.developerInstructions, /retrieve mode=captures with exact thread_ids filters and page_size\/cursor paging/)
+    assert.match(emitted.request.developerInstructions, /retrieve mode=read for only the exact selected capture artifacts/)
+    assert.match(emitted.request.developerInstructions, /When host_continuity\.retained_unintegrated_outputs\.state is "present"/)
+    assert.match(emitted.request.developerInstructions, /Follow host_continuity\.retained_unintegrated_outputs\.retrieve_call only when it is nonnull/)
+    assert.doesNotMatch(emitted.request.developerInstructions, /one intentional orient refresh can expose several capture descriptors|When retained_unintegrated_outputs is present/)
+    const missionTool = emitted.request.dynamicTools!.find(({ name }) => name === 'rh_mission')!
+    assert.deepEqual(missionTool.inputSchema, config.missionModelProjection.inputSchema)
+    assert.match(missionTool.description, /orient refreshes the current Executive orientation/)
+    assert.match(missionTool.description, /search, inventory, checkpoint, changes_since_checkpoint, hooks, captures, and proof_attention/)
+    assert.match(missionTool.description, /read consumes an exact selected handle/)
+    assert.deepEqual(emitted.request.dynamicTools!.map(({ name }) => name), [
+      'rh_mission', 'rh_mission_history_grant', 'rh_mission_history', 'rh_mission_a1_review_grant',
+      'rh_mission_a1_review', 'rh_mission_admission_open', 'rh_mission_admission_grant', 'rh_mission_admission',
+      'rh_formal_attempt', 'rh_mission_page', 'rh_mission_history_page', 'rh_mission_a1_review_page', 'rh_mission_admission_page',
+    ])
+    const operationNames = ['orient', 'retrieve', 'record_context', 'interpret_material', 'record_candidate',
+      'record_branch', 'synthesize', 'record_strategy', 'checkpoint']
+    assert.deepEqual(Object.keys(config.missionModelProjection.operationGuides), operationNames)
+    assert.deepEqual((missionTool.inputSchema.properties as { operation: { enum: string[] } }).operation.enum,
+      ['usage', ...operationNames])
+    const generatedGuides = JSON.stringify(config.missionModelProjection.operationGuides)
+    assert.doesNotMatch(generatedGuides, /copied from orient|id from orient|from orient or retrieve search/)
+    assert.match(generatedGuides, /successful owner-write result/)
+    assert.match(generatedGuides, /bounded retrieve/)
     assert.equal(emitted.compatibility.status, 'compatible')
     assert.equal(emitted.compatibility.context_allowance.tokens, 353400)
     assert.equal(emitted.host_continuity.launch_mode, 'fresh_successor')

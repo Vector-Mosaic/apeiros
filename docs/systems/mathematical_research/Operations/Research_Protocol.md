@@ -211,9 +211,16 @@ correctness, completeness, independence, relevance, or mathematical strength.
 
 Resolve a returned native result by searching `retrieve` with its exact returned
 child-thread id; the matching capture descriptor supplies `capture:<id>` and
-artifact handles. One intentional `orient` refresh may expose several capture
-descriptors when several results are being compared. These are ordinary owner
-reads, not schema probes.
+artifact handles. To select several descriptors, use bounded
+`retrieve(mode="captures")` with the exact thread filters and page continuation,
+then read only the exact selected artifacts. `orient` refreshes current
+Executive orientation; it is neither a Capture nor an all-owner inventory.
+These are ordinary owner reads, not schema probes or a mandatory refresh ritual.
+
+When `host_continuity.retained_unintegrated_outputs.state` is `"present"`, follow
+its accompanying `retrieve_call` only when nonnull, and inspect the relevant
+retained output before repeating, abandoning or relying on that work. A `"none"`
+state or the container's mere existence does not call for retained-output work.
 
 Then use `interpret_material` to state exact scope, meaning, strength,
 limitations, and significance. Group by independently correctable mathematical

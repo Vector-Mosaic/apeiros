@@ -108,8 +108,13 @@ previews.
 Every owner, selector, Capture, and retrieval-handle field publishes its actual
 Store/parser grammar and a valid example. Target IDs use the exact owner-kind
 prefix and a Store-safe identity. Ordinary owner selectors are exactly
-`{id, revision?}`: `id` is an unsuffixed `kind:<identity>` copied from `orient`,
-and a positive adjacent `revision` selects that immutable exact meaning. If the
+`{id, revision?}`: `id` is an unsuffixed `kind:<identity>` selected from current
+Executive orientation, a successful owner-write result, or bounded retrieval
+discovery. Orientation supplies the Mission, current Strategy, direct Strategy
+ground, proof attention and formal attention, not every owner or Capture.
+Search, inventory, checkpoint, changes, hooks and captures supply additional
+bounded handles/descriptors. A positive adjacent `revision` selects that
+immutable exact meaning. If the
 selected revision is still the current head, the same write dependency-binds
 it; after a later head exists, the same selector is historical and unbound.
 Only `synthesize.inputs[]` additionally requires `role`, because synthesis
@@ -118,6 +123,9 @@ instead accepts the exact readable handles returned by search or orientation,
 including version-suffixed owner handles and immutable Raw Capture/artifact
 handles. `retrieve.search.query` remains free nonempty substring text; an exact
 returned child-thread ID is one supported query, without an added prefix.
+Selecting several Capture descriptors uses bounded `retrieve(mode="captures")`
+with exact thread filters and paging, followed by reads of only selected
+artifacts. None of these operations requires a ceremonial orient refresh.
 
 The owner contract also closes the Executive orientation, private same-cut
 Host snapshot, and eight root retrieval variants. Root `orient` is not the
@@ -134,6 +142,11 @@ selected-release bytes to persisted Workspace authority rather than treating a
 runtime release SHA as the authority commit. Context startup cards have a
 separate explicit field projection; their three historical/source inventories
 remain complete on the existing exact read route, not in Strategy-ground cards.
+Every Strategy-ground kind has its own closed summary schema. Ordinary Evidence
+startup subject accepts only statement, semantic role and optional decision
+consequence; its remaining exact subject is retained behind deliberate read.
+Reserved Evidence uses explicit subtype-owned allowlists. Cross-kind fields,
+Context inventories and Candidate argument graphs fail startup validation.
 
 Collection cursors bind the requested query, page size, Mission, epoch,
 first-page snapshot/checkpoint and transient Host signing generation. Retained
@@ -232,6 +245,20 @@ its statement, claim scope, hypotheses, objects, argument edges, obligations,
 dependencies, evidence references, objections, nonclaims, limitations,
 genealogy, and current status. References are exact owner identities and
 revisions; dependency and argument graphs must remain coherent.
+
+The semantic request's mathematical `argument_edges[*].authority` is the closed
+`{class, refs}` container. Its classes remain `candidate_only`,
+`evidence_interpretation`, `canonical_mathematics` and `formal_verification`;
+refs are ordinary digestless interpreted-owner selectors. The owner-fact scanner
+permits the literal key only at `record_candidate` input
+`argument_edges[*].authority`, or `synthesize` input
+`consequences[*].candidate.argument_edges[*].authority`. It still scans the
+contents recursively. All other authority paths, normalized spelling variants,
+owner-generated facts and extra container fields remain forbidden or invalid.
+This is mathematical edge classification, not writer/canonical authority.
+Malformed synthesis Candidate consequences remain independently correctable;
+complete-target A1 detection and exact Candidate revision preservation do not
+change.
 
 Candidate v2 retains its historical wording-based A1 interpretation only for
 existing v2 revisions. Every new Candidate revision uses v3. Its optional

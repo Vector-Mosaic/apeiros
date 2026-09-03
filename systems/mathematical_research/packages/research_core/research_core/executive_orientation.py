@@ -128,6 +128,61 @@ _CANDIDATE_FIELDS = (
     "smallest_falsifier",
     "full_rh_case",
 )
+_CANDIDATE_STARTUP_FIELDS = tuple(
+    field
+    for field in _CANDIDATE_FIELDS
+    if field not in {"argument_edges", "argument_steps"}
+)
+_EVIDENCE_FIELDS = (
+    "subtype",
+    "subject",
+    "exact_scope",
+    "rigor",
+    "limitations",
+    "non_inferences",
+)
+_RESERVED_EVIDENCE_SUBJECT_FIELDS = {
+    "candidate_a1_triage": (
+        "candidate_ref",
+        "disposition",
+        "review_finding",
+        "cited_basis",
+        "concrete_defects",
+        "no_remaining_material_objection",
+        "limitations",
+        "non_inferences",
+    ),
+    "complete_claim_admission_case": (
+        "candidate_ref",
+        "triage_ref",
+        "candidate_disposition",
+        "exact_claim",
+        "source_closure",
+    ),
+    "complete_claim_admission_review": (
+        "candidate_ref",
+        "case_ref",
+        "disposition",
+        "review_finding",
+        "objections",
+        "cited_basis",
+    ),
+    "complete_claim_admission_decision": (
+        "candidate_ref",
+        "case_ref",
+        "review_ref",
+        "disposition",
+        "decision_basis",
+        "objections",
+        "cited_basis",
+    ),
+}
+_EVIDENCE_STARTUP_SUBJECT_FIELDS = {
+    "evidence_meaning": ("statement", "semantic_role", "decision_consequence"),
+    # The unverified artifact remains in CAS; routing and digest facts are private.
+    "purported_complete_route": ("kind", "candidate_id", "claimed_scope"),
+    **_RESERVED_EVIDENCE_SUBJECT_FIELDS,
+}
 _ROLES = {
     "causal_inputs": "causal_input",
     "serious_opportunities": "serious_opportunity",
@@ -245,14 +300,7 @@ def semantic_owner_document(kind: str, document: Mapping[str, Any]) -> dict[str,
             },
         )
     elif kind == "evidence":
-        fields = (
-            "subtype",
-            "subject",
-            "exact_scope",
-            "rigor",
-            "limitations",
-            "non_inferences",
-        )
+        fields = _EVIDENCE_FIELDS
         refs = set()
     elif kind == "session":
         fields = (
@@ -297,42 +345,9 @@ def semantic_owner_document(kind: str, document: Mapping[str, Any]) -> dict[str,
         # Subject mathematical prose/objects remain literal; these are the
         # explicit Mission Evidence envelope fields, not recursive deny-keys.
         subject = document["subject"]
-        reserved_fields = {
-            "candidate_a1_triage": {
-                "candidate_ref",
-                "disposition",
-                "review_finding",
-                "cited_basis",
-                "concrete_defects",
-                "no_remaining_material_objection",
-                "limitations",
-                "non_inferences",
-            },
-            "complete_claim_admission_case": {
-                "candidate_ref",
-                "triage_ref",
-                "candidate_disposition",
-                "exact_claim",
-                "source_closure",
-            },
-            "complete_claim_admission_review": {
-                "candidate_ref",
-                "case_ref",
-                "disposition",
-                "review_finding",
-                "objections",
-                "cited_basis",
-            },
-            "complete_claim_admission_decision": {
-                "candidate_ref",
-                "case_ref",
-                "review_ref",
-                "disposition",
-                "decision_basis",
-                "objections",
-                "cited_basis",
-            },
-        }.get(str(document.get("subtype")))
+        reserved_fields = _RESERVED_EVIDENCE_SUBJECT_FIELDS.get(
+            str(document.get("subtype"))
+        )
         typed_refs = {
             "dependencies",
             "owner_refs",
@@ -370,12 +385,34 @@ def semantic_owner_document(kind: str, document: Mapping[str, Any]) -> dict[str,
 
 
 def strategy_ground_document(kind: str, document: Mapping[str, Any]) -> dict[str, Any]:
-    """Project startup meaning without materializing Context read inventories."""
+    """Select startup fields before copying excluded exact-readable material."""
 
     if kind == "context":
         document = {
             field: document[field]
             for field in _CONTEXT_STARTUP_FIELDS
+            if field in document
+        }
+    elif kind == "candidate":
+        document = {
+            field: document[field]
+            for field in _CANDIDATE_STARTUP_FIELDS
+            if field in document
+        }
+    elif kind == "evidence":
+        fields = _EVIDENCE_STARTUP_SUBJECT_FIELDS.get(str(document.get("subtype")))
+        subject = document.get("subject")
+        if fields is None or not isinstance(subject, Mapping):
+            raise WorkspaceIntegrityError(
+                "executive_orientation_evidence_subtype_invalid"
+            )
+        document = {
+            field: (
+                {key: subject[key] for key in fields if key in subject}
+                if field == "subject"
+                else document[field]
+            )
+            for field in _EVIDENCE_FIELDS
             if field in document
         }
     return semantic_owner_document(kind, document)
@@ -953,9 +990,6 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
             if a1 is not None
             else strategy_ground_document(kind, owner["document"])
         )
-        if kind == "candidate" and a1 is None:
-            for field in ("argument_edges", "argument_steps"):
-                summary.pop(field, None)
         if kind == "strategy":
             selected_strategy = read_strategy_revision(
                 service._store,

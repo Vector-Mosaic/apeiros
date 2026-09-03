@@ -28,6 +28,7 @@ from research_core.mission_operation_contract import (  # noqa: E402
     RETRIEVE,
     SYNTHESIZE,
     admission_child_request_schema,
+    executive_orientation_schema,
     mission_operation,
     mission_operation_contract,
     parse_semantic_request_bytes,
@@ -44,6 +45,7 @@ from research_core.mission_operation_contract import (  # noqa: E402
     validate_admission_review_request,
     validate_candidate_a1_review_grant_request,
     validate_candidate_a1_review_request,
+    validate_executive_orientation,
     validate_historical_read_grant_request,
     validate_historical_read_request,
     validate_semantic_request,
@@ -60,14 +62,60 @@ def _request(operation: str, input_value: dict[str, object]) -> dict[str, object
     }
 
 
+def _orientation_with_ground(kind: str, summary: dict[str, object]) -> dict[str, object]:
+    """Disposable contract input, never a production mathematical body."""
+    return {
+        "schema_version": "mathematical_research.executive_orientation.v1",
+        "target": {
+            "target": "riemann_hypothesis",
+            "statement": "Every nontrivial zero of the Riemann zeta function has real part one half.",
+            "canonical_status": "open",
+        },
+        "mission": {
+            "handle": "mission:mission.fixture@1", "lifecycle": "active",
+            "effective": True, "autonomous": True,
+            "purpose": {"objective": "Fixture objective", "proof_standard": "Exact proof",
+                        "non_goals": [], "closeout_conditions": {
+                            "strategy_mission_continuation": "closeout",
+                            "semantic_effect": "none",
+                        }},
+        },
+        "current_strategy": {
+            "handle": "strategy:strategy.fixture@1", "mission_continuation": "continue",
+            "integrated_comparison": "Fixture comparison", "causal_inputs": [],
+            "serious_opportunities": [], "selected_bets": [], "attention_actions": [],
+            "context_treatment": [], "creativity_treatment": [],
+            "reconsideration_conditions": [], "reversal_conditions": [],
+            "revival_conditions": [], "owner_refs": [], "formal_requests": [],
+        },
+        "strategy_ground": [{
+            "kind": kind, "handle": f"{kind}:fixture@1",
+            "selected_revision_state": "current_head",
+            "current_head_handle": f"{kind}:fixture@1",
+            "strategy_connections": [{"json_pointer": "/causal_inputs/0", "role": "causal_input"}],
+            "summary": summary,
+        }],
+        "continuity": {
+            "checkpoint": None, "mission_relation_to_checkpoint": "no_checkpoint",
+            "strategy_relation_to_checkpoint": "no_checkpoint",
+            "owner_changes_since_checkpoint": {"state": "no_checkpoint", "counts_by_kind": {}, "retrieve_call": None},
+            "checkpoint_attention": {"unresolved_pointer_count": 0, "retrieve_call": None},
+        },
+        "proof_attention": {"open_candidate_a1": [], "admitted_result": None},
+        "formal_attention": [],
+        "retrieval": {"usage_call": {"operation": "usage", "input": {"for_operation": "retrieve"}},
+                      "available_modes": ["read", "search", "inventory", "checkpoint", "changes_since_checkpoint", "hooks", "captures", "proof_attention"],
+                      "recommended_calls": []},
+    }
+
+
 class MissionOperationContractTests(unittest.TestCase):
     def test_ground_summary_schema_accepts_known_session_and_annotation_projection_fields(self) -> None:
         from research_core.executive_orientation import semantic_owner_document
-        from research_core.mission_operation_contract import executive_orientation_schema
         from research_core.validator import _schema_violations
 
         schema = deep_thaw(executive_orientation_schema())
-        summary_schema = schema["properties"]["strategy_ground"]["items"]["properties"]["summary"]
+        card_schema = schema["properties"]["strategy_ground"]["items"]
         reference = lambda kind: {"kind": kind, "identity": f"{kind}.1", "revision": 1, "payload_sha256": "a" * 64}
         documents = {
             "session": {
@@ -89,11 +137,86 @@ class MissionOperationContractTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 projected = semantic_owner_document(kind, document)
                 self.assertEqual(set(projected), set(document))
-                self.assertEqual(_schema_violations(projected, summary_schema, schema, "$.summary"), [])
+                orientation = _orientation_with_ground(kind, projected)
+                self.assertEqual(deep_thaw(validate_executive_orientation(orientation)), orientation)
+                card = orientation["strategy_ground"][0]
+                self.assertEqual(_schema_violations(card, card_schema, schema, "$.card"), [])
                 self.assertTrue(_schema_violations(
-                    {**projected, "undeclared_owner_machinery": "must reject"},
-                    summary_schema, schema, "$.summary",
+                    {**card, "summary": {**projected, "undeclared_owner_machinery": "must reject"}},
+                    card_schema, schema, "$.card",
                 ))
+
+    def test_ground_schema_is_closed_and_discriminated_by_exact_kind(self) -> None:
+        from research_core.executive_orientation import strategy_ground_document
+
+        schema = deep_thaw(executive_orientation_schema())
+        variants = schema["properties"]["strategy_ground"]["items"]["oneOf"]
+        self.assertEqual(
+            {item["properties"]["kind"]["const"] for item in variants},
+            {"mission", "strategy", "branch", "context", "candidate", "evidence", "session", "capture-annotation"},
+        )
+        documents_and_cross_kind_fields = {
+            "mission": ({"lifecycle": "active", "effective": True, "autonomous": True, "purpose": {"literal": "Mission purpose"}}, "selected_bets"),
+            "strategy": ({"mission_continuation": "continue", "integrated_comparison": "Exact comparison", "owner_refs": []}, "question"),
+            "branch": ({"question": "Fixture branch question", "revival_conditions": [], "nonclaims": ["Not a theorem"]}, "purpose"),
+            "context": ({"purpose": "Fixture context", "question": "Fixture question", "known_omissions": ["One boundary"]}, "objects"),
+            "candidate": ({"exact_statement": "Fixture Candidate", "limitations": ["Conditional"]}, "known_omissions"),
+            "evidence": ({"subtype": "evidence_meaning", "subject": {"statement": "Fixture result", "semantic_role": "conditional_result"}, "exact_scope": "Fixture scope", "rigor": "conditional_theorem", "limitations": ["Conditional"], "non_inferences": ["Not RH"]}, "standing"),
+            "session": ({"lifecycle": "open", "selected_bet": {"literal": "Fixture bet"}}, "exact_statement"),
+            "capture-annotation": ({"annotation_id": "fixture", "capture_id": "fixture", "exact_scope": "Fixture scope", "lifecycle": "active", "annotation_kind": "scope_classification"}, "question"),
+        }
+        for kind, (document, foreign_field) in documents_and_cross_kind_fields.items():
+            with self.subTest(kind=kind):
+                summary = strategy_ground_document(kind, document)
+                orientation = _orientation_with_ground(kind, summary)
+                self.assertEqual(deep_thaw(validate_executive_orientation(orientation)), orientation)
+                for field in (foreign_field, "arbitrary_future_field"):
+                    faulty = _orientation_with_ground(kind, {**summary, field: []})
+                    with self.assertRaises(MissionOperationContractError) as caught:
+                        validate_executive_orientation(faulty)
+                    self.assertEqual(caught.exception.code, "executive_orientation_invalid")
+        with self.assertRaises(MissionOperationContractError):
+            validate_executive_orientation(_orientation_with_ground("capture", {}))
+
+    def test_faulty_context_projector_cannot_inject_startup_inventories(self) -> None:
+        summary = {"purpose": "Fixture purpose", "question": "Fixture question"}
+        validate_executive_orientation(_orientation_with_ground("context", summary))
+        for field in ("owner_source_references", "immutable_historical_references", "untrusted_material_locators"):
+            with self.subTest(field=field), self.assertRaises(MissionOperationContractError) as caught:
+                validate_executive_orientation(_orientation_with_ground("context", {**summary, field: []}))
+            self.assertEqual(caught.exception.code, "executive_orientation_invalid")
+
+    def test_ordinary_evidence_subject_schema_rejects_nonstartup_and_future_fields(self) -> None:
+        summary = {"subtype": "evidence_meaning", "subject": {
+            "statement": "Keep this exact statement.", "semantic_role": "conditional_result",
+        }, "exact_scope": "Exact scope", "rigor": "conditional_theorem",
+            "limitations": ["Required hypothesis"], "non_inferences": ["No complete claim"]}
+        for consequence in (None, "This exact decision consequence remains optional."):
+            subject = dict(summary["subject"])
+            if consequence is not None:
+                subject["decision_consequence"] = consequence
+            orientation = _orientation_with_ground("evidence", {**summary, "subject": subject})
+            self.assertEqual(deep_thaw(validate_executive_orientation(orientation)), orientation)
+        for field in ("authority_basis", "dependencies", "interpreted_owner_inputs", "objects", "hypotheses", "domain", "normalization", "quantifiers", "parent_bet_outcome", "standing", "future_subject_field"):
+            with self.subTest(field=field), self.assertRaises(MissionOperationContractError):
+                validate_executive_orientation(_orientation_with_ground("evidence", {
+                    **summary, "subject": {**summary["subject"], field: []},
+                }))
+
+    def test_candidate_ground_excludes_graph_and_keeps_exact_open_a1_exception(self) -> None:
+        ordinary = {"exact_statement": "Fixture statement", "complete_target_claim": {"disposition": "proof"}}
+        validate_executive_orientation(_orientation_with_ground("candidate", ordinary))
+        for field in ("argument_edges", "argument_steps", "proof_body"):
+            with self.subTest(field=field), self.assertRaises(MissionOperationContractError):
+                validate_executive_orientation(_orientation_with_ground("candidate", {**ordinary, field: []}))
+        for disposition in ("proof", "disproof", "legacy_unspecified"):
+            metadata = {"treatment": "see_proof_attention", "claim_disposition": disposition}
+            self.assertEqual(
+                deep_thaw(validate_executive_orientation(_orientation_with_ground("candidate", metadata)))["strategy_ground"][0]["summary"],
+                metadata,
+            )
+            with self.assertRaises(MissionOperationContractError):
+                validate_executive_orientation(_orientation_with_ground("candidate", {**metadata, "exact_statement": "Must not duplicate proof attention"}))
 
     def test_complete_claim_admission_plane_is_closed_and_not_a_tenth_operation(self) -> None:
         candidate_ref = {
@@ -503,6 +626,55 @@ class MissionOperationContractTests(unittest.TestCase):
             mission_operation(RECORD_STRATEGY)["purpose"],
         )
 
+    def test_generated_owner_selectors_describe_bounded_discovery_not_all_owner_orient(self) -> None:
+        projection = deep_thaw(project_mission_host_model_projection())["root_tool"]["model_projection"]
+        guides = projection["usage"]["operation_guides"]
+        properties = {name: guide["input_schema"].get("properties", {}) for name, guide in guides.items()}
+        selectors = {
+            "current_owner": properties[RECORD_CONTEXT]["material"]["items"]["properties"]["id"],
+            "owner_selector": properties[RECORD_BRANCH]["owner_refs"]["items"]["properties"]["id"],
+            "interpreted_owner": properties[RECORD_CANDIDATE]["supporting_refs"]["items"]["properties"]["id"],
+            "synthesis_input": properties[SYNTHESIZE]["inputs"]["items"]["properties"]["id"],
+            "existing_context": properties[RECORD_STRATEGY]["context_treatment"]["items"]["properties"]["context"]["properties"]["id"],
+            "existing_candidate": properties[RECORD_CANDIDATE]["predecessor"]["properties"]["id"],
+            "existing_branch": properties[RECORD_STRATEGY]["attention_actions"]["items"]["properties"]["branch"]["properties"]["id"],
+        }
+        for name, selector in selectors.items():
+            with self.subTest(selector=name):
+                description = selector["description"]
+                self.assertIn("current Executive orientation", description)
+                self.assertIn("successful owner-write result", description)
+                self.assertIn("bounded retrieve", description)
+                self.assertNotIn("from orient", description)
+
+        capture = guides[INTERPRET_MATERIAL]["input_schema"]["oneOf"][0]["properties"]["capture_scopes"]["items"]["oneOf"][0]["properties"]["captured_material_id"]
+        self.assertIn("retrieve search or captures", capture["description"])
+        self.assertNotIn("orient", capture["description"])
+        retrieval = guides[RETRIEVE]["input_schema"]["oneOf"][0]["properties"]["ids"]["items"]
+        self.assertIn("selected", retrieval["description"])
+        self.assertIn("bounded retrieve", retrieval["description"])
+        self.assertIn("@revision", retrieval["description"])
+        self.assertEqual(projection["allowed_operations"], list(MISSION_OPERATION_ORDER))
+        self.assertEqual(
+            [variant["properties"]["mode"]["const"] for variant in guides[RETRIEVE]["input_schema"]["oneOf"]],
+            ["read", "search", "inventory", "checkpoint", "changes_since_checkpoint", "hooks", "captures", "proof_attention"],
+        )
+
+        def descriptions(value):
+            if isinstance(value, dict):
+                if isinstance(value.get("description"), str):
+                    yield value["description"]
+                for child in value.values():
+                    yield from descriptions(child)
+            elif isinstance(value, list):
+                for child in value:
+                    yield from descriptions(child)
+
+        for description in descriptions(projection):
+            self.assertNotIn("copied from orient", description)
+            self.assertNotIn("id from orient", description)
+            self.assertNotIn("from orient or retrieve search", description)
+
     def test_record_context_teaches_and_enforces_current_owner_id_grammar(self) -> None:
         guide = deep_thaw(project_model_usage(for_operation=RECORD_CONTEXT))
         properties = guide["input_schema"]["properties"]
@@ -515,7 +687,9 @@ class MissionOperationContractTests(unittest.TestCase):
             properties["material"]["items"]["properties"]["id"],
             properties["dependencies"]["items"]["properties"]["id"],
         ):
-            self.assertIn("copied from orient", selector["description"])
+            self.assertIn("current Executive orientation", selector["description"])
+            self.assertIn("successful owner-write result", selector["description"])
+            self.assertIn("bounded retrieve", selector["description"])
             self.assertIn("id@revision", selector["description"])
             self.assertIn("evidence:current-obstruction", selector["examples"])
 

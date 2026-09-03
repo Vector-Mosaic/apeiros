@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sys
 import unittest
+from collections.abc import Mapping
 from pathlib import Path
 from unittest import mock
 
@@ -17,6 +18,7 @@ from research_core.executive_orientation import (
     _canonical_status,
     failed_output_is_relevant,
     semantic_owner_document,
+    strategy_ground_document,
 )
 from research_core.mission_frontier import (
     read_mission_strategy_head,
@@ -25,6 +27,19 @@ from research_core.mission_frontier import (
 )
 from research_core.research_model import deep_thaw
 from research_core.workspace_store import WorkspaceIntegrityError
+
+
+class _ExcludedBody(Mapping):
+    """An excluded subtree must never be inspected, even before discarding it."""
+
+    def __getitem__(self, key):
+        raise AssertionError("excluded body was read")
+
+    def __iter__(self):
+        raise AssertionError("excluded body was traversed")
+
+    def __len__(self):
+        raise AssertionError("excluded body was measured")
 
 
 class ExecutiveOrientationTests(unittest.TestCase):
@@ -80,6 +95,461 @@ class ExecutiveOrientationTests(unittest.TestCase):
             self.store.paths.database.read_bytes(),
             self.canonical.authorized_path.read_bytes(),
         )
+
+    def _evidence(self, epoch, capture_id, *, identity="evidence.startup", **changes):
+        from research_core.mission_evidence import (
+            CaptureScope,
+            commit_evidence_meaning,
+            prepare_evidence_meaning,
+            read_evidence_meaning,
+        )
+
+        parameters = {
+            "statement": "  Synthetic θ statement\nwith exact whitespace.  ",
+            "semantic_role": "conditional fixture implication",
+            "authority_basis": "Fixture capture only; not established mathematics.",
+            "exact_scope": "The exact finite synthetic fixture, no further case.",
+            "strength": "conditional",
+            "limitations": ["Endpoint remains unresolved.", "No uniform extension."],
+            "non_inferences": ["No complete RH result follows."],
+        }
+        parameters.update(changes)
+        record = prepare_evidence_meaning(
+            authority=self.interface._direct_epoch_authority(epoch),
+            evidence_id=identity,
+            sources=[CaptureScope(capture_id, 0, "Complete synthetic capture.")],
+            **parameters,
+        )
+        commit_evidence_meaning(
+            self.store,
+            record=record,
+            lease=self.interface._writer_lease(),
+            actor="evidence-startup-fixture",
+        )
+        return read_evidence_meaning(self.store, evidence_id=identity)
+
+    @staticmethod
+    def _expected_evidence_startup(document):
+        return {
+            "subtype": document["subtype"],
+            "subject": {
+                key: deep_thaw(document["subject"][key])
+                for key in ("statement", "semantic_role", "decision_consequence")
+                if key in document["subject"]
+            },
+            **{
+                key: deep_thaw(document[key])
+                for key in ("exact_scope", "rigor", "limitations", "non_inferences")
+            },
+        }
+
+    def test_evidence_startup_filters_before_copy_and_preserves_optional_presence(self):
+        excluded = (
+            "authority_basis",
+            "dependencies",
+            "interpreted_owner_inputs",
+            "objects",
+            "hypotheses",
+            "domain",
+            "normalization",
+            "quantifiers",
+            "parent_bet_outcome",
+            "standing",
+            "future_subject_field",
+        )
+        base = {
+            "subtype": "evidence_meaning",
+            "subject": {
+                "statement": '  θ {"closure":"literal"}\n  ',
+                "semantic_role": "Exact fixture role.",
+            },
+            "exact_scope": "Only this scoped fixture.",
+            "rigor": "conditional",
+            "limitations": ["Unresolved case remains."],
+            "non_inferences": ["No wider conclusion."],
+        }
+        for present, value in (
+            (False, None),
+            (True, ""),
+            (True, "  Exact consequence.\n"),
+        ):
+            expected = deep_thaw(base)
+            if present:
+                expected["subject"]["decision_consequence"] = value
+            source = {
+                **expected,
+                "subject": {
+                    **expected["subject"],
+                    **{key: _ExcludedBody() for key in excluded},
+                },
+                "private_envelope": _ExcludedBody(),
+            }
+            with self.subTest(decision_consequence_present=present, value=value):
+                self.assertEqual(strategy_ground_document("evidence", source), expected)
+
+    def test_candidate_argument_bodies_are_excluded_before_copying(self):
+        expected = {
+            "proposal_kind": "lemma",
+            "exact_statement": "Synthetic conditional lemma.",
+            "standing": {"status": "open", "basis": "Unverified."},
+            "limitations": ["No uniform extension."],
+            "non_inferences": ["No complete result."],
+        }
+        self.assertEqual(
+            strategy_ground_document(
+                "candidate",
+                {
+                    **expected,
+                    "argument_edges": _ExcludedBody(),
+                    "argument_steps": _ExcludedBody(),
+                    "future_field": _ExcludedBody(),
+                },
+            ),
+            expected,
+        )
+
+    def test_huge_evidence_dependencies_stay_lossless_current_and_historical_read(self):
+        epoch = self._epoch()
+        capture_id = self._capture_pending_material(epoch)
+        dependencies = [
+            {
+                "fixture_index": index,
+                "exact_body": "δ😀" + "x" * 4096,
+                "nested": {"closure": ["literal", index]},
+            }
+            for index in range(2048)
+        ]
+        self.assertGreater(len(json.dumps(dependencies)), 8_000_000)
+        prior = None
+        startup = None
+        first_read = None
+        huge_read = None
+        for revision, selected in (
+            (1, dependencies[:1]),
+            (2, dependencies),
+            (3, dependencies[:2]),
+        ):
+            record = self._evidence(
+                epoch,
+                capture_id,
+                dependencies=selected,
+                decision_consequence="  Retain the exact conditional consequence.\n",
+                objects=["synthetic object"],
+                hypotheses=["synthetic hypothesis"],
+                domain="finite fixture",
+                normalization="fixture normalization",
+                quantifiers="for each fixture member",
+                parent_bet_outcome="unresolved",
+                standing="unverified",
+                expected_head_revision=None if prior is None else prior.revision,
+                expected_head_payload_digest=None
+                if prior is None
+                else prior.payload_digest,
+            )
+            reference, _ = self.interface._resolve_owner_selector(
+                {"id": "evidence:evidence.startup"}
+            )
+            self._strategy(epoch, owner_refs=[reference])
+            before_read = self._stored_state()
+            orientation = self.interface.executive_orientation()
+            card = next(
+                item
+                for item in orientation["strategy_ground"]
+                if item["handle"] == f"evidence:evidence.startup@{revision}"
+            )
+            document = record.evidence.to_payload()
+            expected = self._expected_evidence_startup(document)
+            self.assertEqual(card["summary"], expected)
+            if startup is not None:
+                self.assertEqual(card["summary"], startup)
+            startup = card["summary"]
+            self.assertLess(len(json.dumps(startup)), 1000)
+            exact = self._execute(
+                "retrieve",
+                {
+                    "mode": "read",
+                    "purpose": "Read complete synthetic Evidence deliberately.",
+                    "ids": ["evidence:evidence.startup"],
+                },
+                executive_epoch_id=epoch,
+            )
+            self.assertEqual(exact["status"], "completed")
+            text = exact["result"]["items"][0]["readable_content"]
+            readable = json.loads(text)
+            self.assertTrue(readable["subject"]["dependencies"] == selected)
+            self.assertTrue(readable == semantic_owner_document("evidence", document))
+            self.assertEqual(self._stored_state(), before_read)
+            if first_read is None:
+                first_read = text
+            if revision == 2:
+                huge_read = text
+            prior = record
+        before_read = self._stored_state()
+        historical = self._execute(
+            "retrieve",
+            {
+                "mode": "read",
+                "purpose": "Read the retained exact prior revision.",
+                "ids": ["evidence:evidence.startup@1", "evidence:evidence.startup@2"],
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(historical["status"], "completed")
+        items = historical["result"]["items"]
+        self.assertTrue(items[0]["readable_content"] == first_read)
+        self.assertTrue(items[1]["readable_content"] == huge_read)
+        self.assertTrue(
+            json.loads(items[1]["readable_content"])["subject"]["dependencies"]
+            == dependencies
+        )
+        self.assertEqual(self._stored_state(), before_read)
+
+    def test_disposable_four_evidence_one_context_orientation_is_complete_and_one_hop(
+        self,
+    ):
+        epoch = self._epoch()
+        capture_id = self._capture_pending_material(epoch)
+        context = self._execute(
+            "record_context",
+            {
+                "context_id": "context:context.five-card-fixture",
+                "subject": "Synthetic Context for the five-card contract fixture.",
+                "question": "Which exact finite hypotheses apply?",
+                "material": [{"id": "mission:mission.1", "why": "Mission scope only."}],
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(context["status"], "completed")
+        context_ref, _ = self.interface._resolve_owner_selector(
+            {"id": "context:context.five-card-fixture"}
+        )
+        records = [
+            self._evidence(
+                epoch,
+                capture_id,
+                identity=f"evidence.five-card.{index}",
+                statement=f"Synthetic finite fixture statement {index}; no production mathematics.",
+                decision_consequence=None
+                if index % 2 == 0
+                else f"Preserve fixture consequence {index}.",
+                dependencies=[{"fixture_only_synthesis": "not startup " * 1000}],
+            )
+            for index in range(4)
+        ]
+        references = [
+            self.interface._resolve_owner_selector(
+                {"id": f"evidence:evidence.five-card.{index}"}
+            )[0]
+            for index in range(4)
+        ] + [context_ref]
+        self._strategy(
+            epoch,
+            **{
+                field: []
+                for field in (
+                    "causal_inputs",
+                    "serious_opportunities",
+                    "selected_bets",
+                    "attention_actions",
+                    "context_treatment",
+                    "creativity_treatment",
+                    "reconsideration_conditions",
+                    "reversal_conditions",
+                    "revival_conditions",
+                )
+            },
+            owner_refs=references,
+        )
+        before = self._stored_state()
+        snapshot = self.interface.host_snapshot()
+        orientation = snapshot["executive_orientation"]
+        cards = orientation["strategy_ground"]
+        self.assertCountEqual(
+            [card["kind"] for card in cards], ["evidence"] * 4 + ["context"]
+        )
+        self.assertTrue(
+            all(card["selected_revision_state"] == "current_head" for card in cards)
+        )
+        for record in records:
+            card = next(
+                card
+                for card in cards
+                if card["handle"] == f"evidence:{record.evidence_id}@1"
+            )
+            self.assertEqual(
+                card["summary"],
+                self._expected_evidence_startup(record.evidence.to_payload()),
+            )
+        context_card = next(card for card in cards if card["kind"] == "context")
+        self.assertNotIn("owner_source_references", context_card["summary"])
+        self.assertNotIn("immutable_historical_references", context_card["summary"])
+        self.assertNotIn("untrusted_material_locators", context_card["summary"])
+        context_owner = self.interface._read_recovery_owner_revision(
+            kind="context",
+            identity="context.five-card-fixture",
+            revision=1,
+        )
+        expected_context = semantic_owner_document("context", context_owner["document"])
+        for field in (
+            "owner_source_references",
+            "immutable_historical_references",
+            "untrusted_material_locators",
+        ):
+            expected_context.pop(field, None)
+        self.assertEqual(context_card["summary"], expected_context)
+        self.assertEqual(orientation["proof_attention"]["open_candidate_a1"], [])
+        self.assertEqual(orientation["formal_attention"], [])
+        self.assertEqual(
+            snapshot["reconstruction"]["schema_version"],
+            "mathematical_research.direct_mission_reconstruction.v4",
+        )
+        self.assertEqual(self._stored_state(), before)
+
+    def test_reserved_evidence_startup_is_explicit_without_traversing_extra_fields(
+        self,
+    ):
+        subjects = {
+            "candidate_a1_triage": {
+                "candidate_ref": {
+                    "candidate_id": "candidate.synthetic",
+                    "revision": 1,
+                    "digest_sha256": "a" * 64,
+                },
+                "disposition": "admission_ready",
+                "review_finding": "Scoped review finding.",
+                "cited_basis": [],
+                "concrete_defects": [],
+                "no_remaining_material_objection": True,
+                "limitations": ["Only this claim."],
+                "non_inferences": ["No canonical effect."],
+            },
+            "complete_claim_admission_case": {
+                "candidate_ref": {
+                    "candidate_id": "candidate.synthetic",
+                    "revision": 1,
+                    "digest_sha256": "a" * 64,
+                },
+                "triage_ref": {
+                    "evidence_id": "evidence.triage",
+                    "revision": 1,
+                    "payload_sha256": "b" * 64,
+                },
+                "candidate_disposition": "proof",
+                "exact_claim": "Synthetic exact claim.",
+                "source_closure": [],
+            },
+            "complete_claim_admission_review": {
+                "candidate_ref": {
+                    "candidate_id": "candidate.synthetic",
+                    "revision": 1,
+                    "digest_sha256": "a" * 64,
+                },
+                "case_ref": {
+                    "evidence_id": "evidence.case",
+                    "revision": 1,
+                    "payload_sha256": "b" * 64,
+                },
+                "disposition": "material_objection",
+                "review_finding": "One unresolved case.",
+                "objections": [{"exact_objection": "Synthetic boundary."}],
+                "cited_basis": [],
+            },
+            "complete_claim_admission_decision": {
+                "candidate_ref": {
+                    "candidate_id": "candidate.synthetic",
+                    "revision": 1,
+                    "digest_sha256": "a" * 64,
+                },
+                "case_ref": {
+                    "evidence_id": "evidence.case",
+                    "revision": 1,
+                    "payload_sha256": "b" * 64,
+                },
+                "review_ref": {
+                    "evidence_id": "evidence.review",
+                    "revision": 1,
+                    "payload_sha256": "c" * 64,
+                },
+                "disposition": "reject",
+                "decision_basis": "The synthetic case is incomplete.",
+                "objections": [{"exact_objection": "Synthetic boundary."}],
+                "cited_basis": [],
+            },
+        }
+        common = {
+            "exact_scope": "Frozen synthetic claim only.",
+            "rigor": "unverified_claim",
+            "limitations": ["Not independently admitted."],
+            "non_inferences": ["No canonical or complete result."],
+        }
+        for subtype, subject in subjects.items():
+            with self.subTest(subtype=subtype):
+                clean = {"subtype": subtype, "subject": subject, **common}
+                projected = strategy_ground_document(
+                    "evidence",
+                    {
+                        **clean,
+                        "subject": {
+                            **subject,
+                            "future_proof_body": _ExcludedBody(),
+                            "grant_machinery": _ExcludedBody(),
+                        },
+                    },
+                )
+                self.assertEqual(projected, semantic_owner_document("evidence", clean))
+                self.assertEqual(set(projected["subject"]), set(subject))
+        subject = {
+            "kind": "purported_complete_route",
+            "candidate_id": "candidate.synthetic",
+            "claimed_scope": ["claim.rh.complete"],
+        }
+        projected = strategy_ground_document(
+            "evidence",
+            {
+                "subtype": "purported_complete_route",
+                **common,
+                "subject": {
+                    **subject,
+                    **{
+                        key: _ExcludedBody()
+                        for key in (
+                            "package_digest",
+                            "intake_id",
+                            "artifact_digest",
+                            "expected_alert_id",
+                            "future_proof_body",
+                        )
+                    },
+                },
+            },
+        )
+        self.assertEqual(
+            projected,
+            {"subtype": "purported_complete_route", "subject": subject, **common},
+        )
+        exact_source = {
+            "subtype": "purported_complete_route",
+            **common,
+            "subject": {
+                **subject,
+                "package_digest": "d" * 64,
+                "artifact_digest": "e" * 64,
+            },
+        }
+        self.assertEqual(
+            semantic_owner_document("evidence", exact_source), exact_source
+        )
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError, "evidence_subtype_invalid"
+        ):
+            strategy_ground_document(
+                "evidence",
+                {
+                    "subtype": "future_reserved_subtype",
+                    "subject": _ExcludedBody(),
+                    **common,
+                },
+            )
 
     def test_wrapper_is_same_snapshot_v4_preserving_and_effect_free(self):
         before = self._stored_state()

@@ -5247,7 +5247,14 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.match(prompt, /forbids a leaf helper from spawning/)
     assert.match(prompt, /readable assignments and attributable returned plaintext output from both worker levels/)
     assert.match(prompt, /exact returned child thread id/)
-    assert.match(prompt, /one intentional orient refresh can expose several capture descriptors/)
+    assert.doesNotMatch(prompt, /one intentional orient refresh can expose several capture descriptors/)
+    assert.match(prompt, /retrieve mode=captures with exact thread_ids filters and page_size\/cursor paging/)
+    assert.match(prompt, /retrieve mode=read for only the exact selected capture artifacts/)
+    assert.match(prompt, /orient refreshes the current Executive orientation/)
+    assert.match(prompt, /not a capture or all-owner inventory/)
+    assert.match(prompt, /When host_continuity\.retained_unintegrated_outputs\.state is "present"/)
+    assert.match(prompt, /Follow host_continuity\.retained_unintegrated_outputs\.retrieve_call only when it is nonnull/)
+    assert.doesNotMatch(prompt, /When retained_unintegrated_outputs is present/)
     assert.match(prompt, /one capture artifact is unavailable or quarantined/)
     assert.match(prompt, /continue with the other accepted readable outputs/)
     assert.match(prompt, /Do not repeat completed worker work/)
@@ -5336,6 +5343,10 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.match(missionTool.description, /other nine operations execute immediately/)
     assert.match(missionTool.description, /current Strategy is active direction/)
     assert.match(missionTool.description, /checkpoint is a terminal owner handoff/i)
+    assert.match(missionTool.description, /orient refreshes the current Executive orientation/)
+    assert.match(missionTool.description, /not a capture or all-owner inventory/)
+    assert.match(missionTool.description, /search, inventory, checkpoint, changes_since_checkpoint, hooks, captures, and proof_attention/)
+    assert.match(missionTool.description, /read consumes an exact selected handle/)
     const supportTools = successorRequest.dynamicTools as Array<{
       name: string
       description: string
