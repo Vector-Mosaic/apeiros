@@ -301,7 +301,11 @@ the executing release SHA, and creates no writer lease or Mission, lifecycle,
 Host, or provider effect. A separate portable verifier may verify an exact
 read-only moved copy; it relaxes only materialized-root equality, retains the
 manifest-to-SQLite source-root provenance check, and returns scalar facts with
-no recovery or writer capability.
+no recovery or writer capability. Before reading payloads, portable verification
+requires a plain root and tree: no symlinks or junctions, only directories and
+single-link regular files. Its exact closure includes directory entries as well
+as files, rejecting unbound directories and case-folded path collisions. These
+portable independence checks do not change ordinary source-bound verification.
 
 Restore is side-by-side and read-only until an explicit takeover. It never
 auto-starts a Host, relaunches an Attempt, fabricates a checkpoint, or changes

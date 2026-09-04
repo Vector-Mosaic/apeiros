@@ -928,6 +928,166 @@ class WorkspaceRecoveryTests(unittest.TestCase):
 
         self.assertEqual(captured.exception.code, "backup_store_binding_invalid")
 
+    def test_portable_verifier_rejects_external_hardlinks_for_every_file_class(
+        self,
+    ) -> None:
+        backup = self.create_backup("portable-hardlinks")
+        cases = {
+            "manifest": "manifest.json",
+            "database": "workspace.sqlite3",
+            "cas": backup.manifest.evidence_inventory[0].logical_path,
+        }
+        for label, relative in cases.items():
+            with self.subTest(file_class=label):
+                target = backup.path / relative
+                external = self.root / f"external-{label}"
+                self.unlock_fixture_tree(backup.path)
+                _remove_windows_write_deny(backup.path, recursive=True)
+                os.chmod(target, stat.S_IMODE(target.stat().st_mode) | stat.S_IWUSR)
+                os.link(target, external)
+                try:
+                    _protect_closed_tree(backup.path, deny_delete=False)
+                    self.assertEqual(target.stat().st_nlink, 2)
+                    # Ordinary location-bound verification retains its existing
+                    # contract; independent physical files are portable-only.
+                    self.assertEqual(
+                        verify_backup_set(backup.path).manifest.manifest_sha256,
+                        backup.manifest.manifest_sha256,
+                    )
+                    with patch.object(
+                        Path,
+                        "open",
+                        side_effect=AssertionError("unsafe portable tree was opened"),
+                    ) as opened:
+                        with self.assertRaises(RecoveryError) as captured:
+                            verify_portable_backup_set(backup.path)
+                    opened.assert_not_called()
+                    self.assertEqual(captured.exception.code, "backup_manifest_invalid")
+                finally:
+                    self.unlock_fixture_tree(backup.path)
+                    _remove_windows_write_deny(backup.path, recursive=True)
+                    os.chmod(target, stat.S_IMODE(target.stat().st_mode) | stat.S_IWUSR)
+                    external.unlink()
+                    _protect_closed_tree(backup.path, deny_delete=False)
+
+    @unittest.skipUnless(os.name == "nt", "requires a native Windows junction")
+    def test_portable_verifier_rejects_native_junction_root(self) -> None:
+        backup = self.create_backup("portable-junction")
+        moved = self.portable_copy(backup, "portable-junction-target")
+        junction = self.root / "portable-junction-root"
+        created = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "New-Item -ItemType Junction -Path '"
+                + str(junction).replace("'", "''")
+                + "' -Target '"
+                + str(moved).replace("'", "''")
+                + "' | Out-Null",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(created.returncode, 0, created.stderr)
+        try:
+            self.assertTrue(
+                junction.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            )
+            self.assertEqual(junction.resolve(), moved.resolve())
+            with patch.object(
+                Path,
+                "open",
+                side_effect=AssertionError("junction target was opened"),
+            ) as opened:
+                with self.assertRaises(RecoveryError) as captured:
+                    verify_portable_backup_set(junction)
+            opened.assert_not_called()
+            self.assertEqual(captured.exception.code, "backup_manifest_invalid")
+        finally:
+            # Remove only the junction entry, never recursively its target.
+            junction.rmdir()
+        self.assertTrue((moved / "manifest.json").is_file())
+
+    def test_portable_verifier_rejects_special_entries_before_any_payload_read(
+        self,
+    ) -> None:
+        backup = self.create_backup("portable-special-adapter")
+        moved = self.portable_copy(backup, "portable-special-adapter-copy")
+        target = moved / "manifest.json"
+        original_lstat = Path.lstat
+        target_identity = os.path.normcase(os.path.abspath(target))
+        for special_type in (stat.S_IFIFO, stat.S_IFSOCK, stat.S_IFCHR, stat.S_IFBLK):
+            with self.subTest(file_type=special_type):
+                def adapted_lstat(path, *args, **kwargs):
+                    metadata = original_lstat(path, *args, **kwargs)
+                    if os.path.normcase(os.path.abspath(path)) == target_identity:
+                        values = list(metadata)
+                        values[0] = special_type | 0o400
+                        return os.stat_result(
+                            values,
+                            {
+                                "st_file_attributes": getattr(
+                                    metadata, "st_file_attributes", 0
+                                ),
+                                "st_reparse_tag": getattr(metadata, "st_reparse_tag", 0),
+                            },
+                        )
+                    return metadata
+
+                with patch.object(Path, "lstat", adapted_lstat), patch.object(
+                    Path,
+                    "open",
+                    side_effect=AssertionError("special-file payload was opened"),
+                ) as opened:
+                    with self.assertRaises(RecoveryError) as captured:
+                        verify_portable_backup_set(moved)
+                opened.assert_not_called()
+                self.assertEqual(captured.exception.code, "backup_manifest_invalid")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires native POSIX FIFO support")
+    def test_portable_verifier_rejects_native_fifo_before_open(self) -> None:
+        backup = self.create_backup("portable-fifo")
+        moved = self.portable_copy(backup, "portable-fifo-copy")
+        self.unlock_fixture_tree(moved)
+        fifo = moved / "unbound-fifo"
+        os.mkfifo(fifo, 0o400)
+        try:
+            _protect_closed_tree(moved, deny_delete=False)
+            with patch.object(
+                Path,
+                "open",
+                side_effect=AssertionError("FIFO tree payload was opened"),
+            ) as opened:
+                with self.assertRaises(RecoveryError) as captured:
+                    verify_portable_backup_set(moved)
+            opened.assert_not_called()
+            self.assertEqual(captured.exception.code, "backup_manifest_invalid")
+        finally:
+            self.unlock_fixture_tree(moved)
+            fifo.unlink()
+
+    def test_portable_verifier_rejects_unbound_and_casefold_colliding_directories(
+        self,
+    ) -> None:
+        backup = self.create_backup("portable-directory-closure")
+        cases = {
+            "unbound": (("unbound-empty",), "backup_closure_unexpected"),
+            "casefold": (("Straße", "STRASSE"), "backup_path_collision"),
+        }
+        for label, (names, expected_code) in cases.items():
+            with self.subTest(directory_class=label):
+                moved = self.portable_copy(backup, f"portable-directories-{label}")
+                self.unlock_fixture_tree(moved)
+                for name in names:
+                    (moved / name).mkdir()
+                _protect_closed_tree(moved, deny_delete=False)
+                with self.assertRaises(RecoveryError) as captured:
+                    verify_portable_backup_set(moved)
+                self.assertEqual(captured.exception.code, expected_code)
+
     def test_portable_verifier_rejects_every_writable_tree_class(self) -> None:
         backup = self.create_backup("portable-protection")
         cas_relative = backup.manifest.evidence_inventory[0].logical_path

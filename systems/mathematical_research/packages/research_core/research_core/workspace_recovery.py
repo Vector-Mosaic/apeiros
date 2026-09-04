@@ -256,7 +256,9 @@ def _is_reparse_point(path: Path) -> bool:
         return False
 
 
-def _assert_plain_tree(root: Path, *, code: str) -> None:
+def _assert_plain_tree(
+    root: Path, *, code: str, require_independent_files: bool = False
+) -> None:
     if _is_reparse_point(root) or not root.is_dir():
         raise RecoveryError(
             code, f"recovery-owned root is not a plain directory: {root}"
@@ -266,6 +268,15 @@ def _assert_plain_tree(root: Path, *, code: str) -> None:
             raise RecoveryError(
                 code, f"recovery-owned tree contains a reparse point: {item}"
             )
+        if require_independent_files:
+            entry = item.lstat()
+            if stat.S_ISDIR(entry.st_mode):
+                continue
+            if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+                raise RecoveryError(
+                    code,
+                    f"recovery-owned tree contains a non-independent regular file: {item}",
+                )
 
 
 def _workspace_paths_for_backup(
@@ -4988,6 +4999,13 @@ def _verify_backup_tree_contents(
     enforce_source_location: bool,
 ) -> BackupSet:
     provided = Path(backup_directory)
+    if not enforce_source_location:
+        # Inspect the supplied root before resolution, and the complete tree
+        # before opening even the manifest. Resolution hides junction roots;
+        # opening a special file can block before later closure validation.
+        _assert_plain_tree(
+            provided, code="backup_manifest_invalid", require_independent_files=True
+        )
     if provided.is_symlink():
         raise RecoveryError("backup_incomplete", "backup root may not be a symlink")
     root = provided.resolve()
@@ -5013,7 +5031,11 @@ def _verify_backup_tree_contents(
             raise RecoveryError(
                 "backup_store_binding_invalid", "backup moved to another workspace root"
             )
-    _assert_plain_tree(root, code="backup_manifest_invalid")
+    _assert_plain_tree(
+        root,
+        code="backup_manifest_invalid",
+        require_independent_files=not enforce_source_location,
+    )
     if (
         not manifest.complete
         or manifest.canonical_effect != "none"
@@ -5161,23 +5183,32 @@ def _verify_backup_tree_contents(
                 "backup_evidence_mutable", "backup CAS object is owner-writable"
             )
         expected_files.add(blob_path.resolve())
-    actual_files: set[Path] = set()
+    expected_entries = set(expected_files)
+    if not enforce_source_location:
+        for file in expected_files:
+            parent = file.parent
+            while parent != root:
+                expected_entries.add(parent)
+                parent = parent.parent
+    actual_entries: set[Path] = set()
     relative_paths: list[str] = []
     for item in root.rglob("*"):
         if item.is_symlink():
             raise RecoveryError(
                 "backup_manifest_invalid", "backup closure contains a symlink"
             )
-        if item.is_file():
-            actual_files.add(item.resolve())
+        if item.is_file() or (not enforce_source_location and item.is_dir()):
+            actual_entries.add(item.resolve())
             relative_paths.append(item.relative_to(root).as_posix())
     _validate_backup_relative_paths(relative_paths)
-    if actual_files != expected_files:
+    if actual_entries != expected_entries:
         unexpected = sorted(
-            path.relative_to(root).as_posix() for path in actual_files - expected_files
+            path.relative_to(root).as_posix()
+            for path in actual_entries - expected_entries
         )
         missing = sorted(
-            path.relative_to(root).as_posix() for path in expected_files - actual_files
+            path.relative_to(root).as_posix()
+            for path in expected_entries - actual_entries
         )
         raise RecoveryError(
             "backup_closure_unexpected",
