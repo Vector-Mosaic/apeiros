@@ -20,7 +20,7 @@ import { fileURLToPath } from 'node:url'
 
 test('compatibility failure logs expose accounted sizes and codes without prompt content', () => {
   const sourceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../..')
-  const config = { expectedModel: 'gpt-5.6-sol', modelCatalogPath: path.join(sourceRoot, PINNED_MODEL_CATALOG_RELATIVE_PATH) } as MissionHostConfig
+  const config = { expectedModel: 'gpt-6-astra', modelCatalogPath: path.join(sourceRoot, PINNED_MODEL_CATALOG_RELATIVE_PATH) } as MissionHostConfig
   const report = measureMissionLaunchCompatibility(config, {
     objective: 'PRIVATE_OBJECTIVE', developerInstructions: 'PRIVATE_PROOF_🧭'.repeat(40000),
     dynamicTools: [], environments: [{ environmentId: 'local', cwd: '/private/fixture' }],

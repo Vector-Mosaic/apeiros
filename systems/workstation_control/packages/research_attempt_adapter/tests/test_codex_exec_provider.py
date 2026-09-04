@@ -30,7 +30,9 @@ from systems.workstation_control.packages.research_attempt_adapter import (
     sha256_bytes,
 )
 from systems.workstation_control.packages.research_attempt_adapter.codex_attempt_worker import (
+    _RpcFailure,
     _TopLevelFacts,
+    run_worker,
 )
 from systems.workstation_control.packages.research_attempt_adapter.durable_supervisor import (
     collect_complete_artifacts,
@@ -226,7 +228,7 @@ class CodexExecProviderTests(unittest.TestCase):
         thread_params = {
             "cwd": str(self.scratch),
             "approvalPolicy": "never",
-            "model": "gpt-5.6-sol",
+            "model": self.spec.model_profile,
             "modelProvider": "openai",
             "allowProviderModelFallback": False,
             "config": {"agents.max_depth": 2},
@@ -342,6 +344,70 @@ class CodexExecProviderTests(unittest.TestCase):
                 "CODEX_HOME": str(self.codex_home),
             },
         )
+
+    def test_each_supported_model_remains_exact_in_argv_thread_and_observations(self) -> None:
+        provider = self._provider()
+        for model in ("gpt-5.6-sol", "gpt-6-astra"):
+            with self.subTest(model=model):
+                spec = replace(self.spec, model_profile=model)
+                argv = provider.build_argv(self._launch_request(spec))
+                self.assertIn(f'model="{model}"', argv)
+                self.assertIn('model_reasoning_effort="ultra"', argv)
+                self.assertIn(f'agents.default_subagent_model="{model}"', argv)
+                self.assertIn('agents.default_subagent_reasoning_effort="ultra"', argv)
+                params = provider._thread_start_params(spec, ())
+                self.assertEqual(params["model"], model)
+                self.assertEqual(params["modelProvider"], "openai")
+                self.assertIs(params["allowProviderModelFallback"], False)
+                self.assertEqual(params["config"]["agents.default_subagent_model"], model)
+                self.assertEqual(params["config"]["agents.default_subagent_reasoning_effort"], "ultra")
+                facts = _TopLevelFacts(2, model=model, reasoning_effort="ultra")
+                facts.register_root_thread("root")
+                facts.observe({"method": "thread/settings/updated", "params": {
+                    "threadId": "root", "threadSettings": {
+                        "model": model, "modelProvider": "openai", "reasoningEffort": "ultra",
+                    },
+                }})
+                self.assertIsNone(facts.failure_detail)
+                other = "gpt-6-astra" if model == "gpt-5.6-sol" else "gpt-5.6-sol"
+                facts.observe({"method": "thread/settings/updated", "params": {
+                    "threadId": "root", "threadSettings": {"model": other},
+                }})
+                self.assertEqual(facts.failure_detail, "codex_model_reroute_forbidden")
+                rerouted = _TopLevelFacts(2, model=model, reasoning_effort="ultra")
+                rerouted.observe({"method": "model/rerouted", "params": {}})
+                self.assertEqual(rerouted.failure_detail, "codex_model_reroute_forbidden")
+
+    def test_unknown_model_and_non_ultra_are_rejected_before_launch(self) -> None:
+        for changes in ({"model_profile": "latest"}, {"model_profile": "gpt-other"},
+                        {"reasoning_effort": "high"}):
+            with self.subTest(changes=changes):
+                with self.assertRaises(ProviderRejectedError) as rejected:
+                    self._provider().launch(self._launch_request(replace(self.spec, **changes)))
+                self.assertEqual(rejected.exception.code, "codex_cognitive_policy_mismatch")
+        self.assertEqual(self.launch_calls, [])
+        self.assertFalse((self.state / "attempt-1").exists())
+
+    def test_worker_rejects_model_request_differing_from_bound_spec_before_process(self) -> None:
+        state = self._write_real_worker_state([sys.executable, "unused.py"])
+        request_path = state / "worker-request.json"
+        launch_path = state / "launch.json"
+        request = json.loads(request_path.read_text(encoding="utf-8"))
+        request["thread_start_params"]["model"] = "gpt-6-astra"
+        request_path.write_bytes(canonical_json_bytes(request))
+        launch = json.loads(launch_path.read_text(encoding="utf-8"))
+        launch["worker_request_sha256"] = sha256_bytes(request_path.read_bytes())
+        launch_path.write_bytes(canonical_json_bytes(launch))
+        worker_module = "systems.workstation_control.packages.research_attempt_adapter.codex_attempt_worker"
+        identity = {"platform": "test", "pid": os.getpid(), "process_group": os.getpid()}
+        with (
+            patch(f"{worker_module}.process_identity", return_value=identity),
+            patch(f"{worker_module}._AppServer") as app_server,
+            self.assertRaisesRegex(_RpcFailure, "immutable execution specification"),
+        ):
+            run_worker(state)
+        app_server.assert_not_called()
+        self.assertFalse((state / "app-server-owner.json").exists())
 
     def test_model_catalog_constructor_rejects_non_absolute_or_unsafe_files(
         self,
@@ -490,6 +556,12 @@ class CodexExecProviderTests(unittest.TestCase):
             artifacts=artifacts,
         )
         self._write_completion(terminal)
+        retained_paths = [self.state / "attempt-1" / name for name in (
+            "launch.json", "worker-request.json", "completion.json",
+        )]
+        retained_bytes = [path.read_bytes() for path in retained_paths]
+        # A new release's catalog must not rewrite or redispatch the old Attempt.
+        self.model_catalog.write_text('{"models":[{"slug":"gpt-6-astra"}]}', encoding="utf-8")
         restarted = self._provider(
             identity_matcher=lambda _value: self.fail(
                 "terminal reconciliation must not need a live PID"
@@ -497,6 +569,11 @@ class CodexExecProviderTests(unittest.TestCase):
         )
         observed = restarted.reconcile(self._provider_request())
         self.assertEqual(observed, terminal)
+        self.assertEqual(restarted.launch(self.launch_request), terminal)
+        with self.assertRaises(ProviderEffectUnknownError):
+            restarted.launch(self._launch_request(replace(self.spec, model_profile="gpt-6-astra")))
+        self.assertEqual(len(self.launch_calls), 1)
+        self.assertEqual([path.read_bytes() for path in retained_paths], retained_bytes)
 
     def test_cancel_and_force_are_distinct_durable_requests_after_restart(self) -> None:
         self._provider().launch(self.launch_request)
@@ -595,7 +672,7 @@ class CodexExecProviderTests(unittest.TestCase):
             collect_complete_artifacts(self.output, self.scratch)
 
     def test_only_top_level_terminal_envelopes_classify_attempt_failure(self) -> None:
-        facts = _TopLevelFacts(2)
+        facts = _TopLevelFacts(2, model="gpt-5.6-sol", reasoning_effort="ultra")
         facts.observe(
             {
                 "method": "item/completed",
@@ -619,14 +696,14 @@ class CodexExecProviderTests(unittest.TestCase):
             }
         )
         self.assertEqual(facts.turn_status, "failed")
-        separate = _TopLevelFacts(2)
+        separate = _TopLevelFacts(2, model="gpt-5.6-sol", reasoning_effort="ultra")
         separate.observe({"method": "error", "params": {"message": "provider failed"}})
         self.assertEqual(separate.failure_detail, "codex_top_level_error")
 
     def test_formal_delegation_preserves_direct_parentage_and_rejects_depth_three(
         self,
     ) -> None:
-        facts = _TopLevelFacts(2)
+        facts = _TopLevelFacts(2, model="gpt-5.6-sol", reasoning_effort="ultra")
         facts.register_root_thread("formal-root")
         facts.observe(
             {
@@ -721,7 +798,7 @@ class CodexExecProviderTests(unittest.TestCase):
     ) -> None:
         for tool in ("spawnAgent", "sendInput", "wait"):
             with self.subTest(tool=tool):
-                facts = _TopLevelFacts(2)
+                facts = _TopLevelFacts(2, model="gpt-5.6-sol", reasoning_effort="ultra")
                 facts.register_root_thread("formal-root")
                 facts.observe(
                     {
@@ -744,7 +821,7 @@ class CodexExecProviderTests(unittest.TestCase):
 
         for receivers in ([], ["first", "second"], ["same", "same"]):
             with self.subTest(receivers=receivers):
-                malformed = _TopLevelFacts(2)
+                malformed = _TopLevelFacts(2, model="gpt-5.6-sol", reasoning_effort="ultra")
                 malformed.register_root_thread("formal-root")
                 malformed.observe(
                     {
@@ -765,7 +842,7 @@ class CodexExecProviderTests(unittest.TestCase):
                     "codex_delegation_parentage_malformed",
                 )
 
-        self_parent = _TopLevelFacts(2)
+        self_parent = _TopLevelFacts(2, model="gpt-5.6-sol", reasoning_effort="ultra")
         self_parent.register_root_thread("formal-root")
         self_parent.observe(
             {
@@ -786,7 +863,7 @@ class CodexExecProviderTests(unittest.TestCase):
             "codex_delegation_parentage_conflict",
         )
 
-        conflicting = _TopLevelFacts(2)
+        conflicting = _TopLevelFacts(2, model="gpt-5.6-sol", reasoning_effort="ultra")
         conflicting.register_root_thread("formal-root")
         conflicting.observe(
             {
@@ -819,7 +896,7 @@ class CodexExecProviderTests(unittest.TestCase):
         )
 
     def test_formal_delegation_defers_final_until_late_parentage_resolves(self) -> None:
-        facts = _TopLevelFacts(2)
+        facts = _TopLevelFacts(2, model="gpt-5.6-sol", reasoning_effort="ultra")
         facts.register_root_thread("formal-root")
         facts.observe(
             {
@@ -872,7 +949,7 @@ class CodexExecProviderTests(unittest.TestCase):
     def test_formal_delegation_classifies_still_unresolved_final_at_terminal(
         self,
     ) -> None:
-        facts = _TopLevelFacts(2)
+        facts = _TopLevelFacts(2, model="gpt-5.6-sol", reasoning_effort="ultra")
         facts.register_root_thread("formal-root")
         facts.observe(
             {
@@ -895,6 +972,13 @@ class CodexExecProviderTests(unittest.TestCase):
         )
 
     def test_real_detached_worker_runs_fake_app_server_and_retains_nested_error(self) -> None:
+        self._assert_real_worker_model("gpt-5.6-sol")
+
+    def test_real_astra_worker_uses_bound_model_for_thread_and_turn(self) -> None:
+        self._assert_real_worker_model("gpt-6-astra")
+
+    def _assert_real_worker_model(self, model: str) -> None:
+        self.spec = replace(self.spec, model_profile=model)
         fake_server = self.root / "fake_app_server.py"
         fake_server.write_text(
             """
@@ -909,8 +993,12 @@ for line in sys.stdin:
         result = {"codexHome": "protected", "platformFamily": "test", "platformOs": "test", "userAgent": "fake"}
         print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
     elif method == "thread/start":
+        assert request["params"]["model"] == sys.argv[1]
+        assert request["params"]["allowProviderModelFallback"] is False
         print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {"thread": {"id": "thread-1"}}}), flush=True)
     elif method == "turn/start":
+        assert request["params"]["model"] == sys.argv[1]
+        assert request["params"]["effort"] == "ultra"
         bootstrap = json.loads(request["params"]["input"][0]["text"])
         output = pathlib.Path(bootstrap["output_root"]) / "worker" / "result.txt"
         scratch = pathlib.Path(bootstrap["scratch_root"]) / "worker" / "trace.txt"
@@ -932,7 +1020,7 @@ for line in sys.stdin:
 """.lstrip(),
             encoding="utf-8",
         )
-        state = self._write_real_worker_state([sys.executable, str(fake_server)])
+        state = self._write_real_worker_state([sys.executable, str(fake_server), model])
         completed = self._run_real_worker(state)
         self.assertEqual(completed.returncode, 0, completed.stderr)
         terminal = json.loads((state / "completion.json").read_text(encoding="utf-8"))

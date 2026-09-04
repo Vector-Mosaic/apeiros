@@ -178,6 +178,7 @@ class RhMissionCliTests(unittest.TestCase):
                 "usage",
                 "capabilities",
                 "owner-genesis",
+                "owner-migrate-model-policy",
                 "owner-prepare-dot6-backup",
                 "owner-upgrade-dot6-status",
                 "owner-upgrade-dot6-successor",
@@ -1250,6 +1251,56 @@ class RhMissionCliTests(unittest.TestCase):
             calls,
             [{"context": context, "executive_epoch_id": epoch_id}],
         )
+
+    def test_owner_model_migration_validates_closed_request_before_owner_call(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            request_path = root / "migration.json"
+            request = {
+                "schema_version": "mathematical_research.mission_model_policy_migration_request.v1",
+                "project_id": "project.rh", "mission_id": "mission.1",
+                "workspace_root": str(root), "target_release_sha": "a" * 40,
+                "expected_mission_revision": 2,
+                "expected_mission_payload_sha256": "b" * 64,
+                "expected_canonical_authority_digest": "c" * 64,
+            }
+            calls = []
+            def migrate(**kwargs):
+                calls.append(kwargs)
+                return {"schema_version": "mathematical_research.mission_model_policy_migration_result.v1", "model": "gpt-6-astra"}
+            facade = SimpleNamespace(migrate_model_policy_from_owner=migrate)
+            argv = ["owner-migrate-model-policy", "--workspace-root", str(root),
+                    "--project-id", "project.rh", "--mission-id", "mission.1",
+                    "--request", str(request_path), "--format", "json"]
+            mutations = [None, {"extra": True}, {"project_id": "other"},
+                         {"mission_id": "other"}, {"workspace_root": "relative"},
+                         {"target_release_sha": "d" * 40}, {"expected_mission_revision": True},
+                         {"expected_mission_revision": 0}, {"expected_mission_payload_sha256": "x" * 64},
+                         {"expected_canonical_authority_digest": "c" * 64 + "\n"}]
+            for mutation in mutations:
+                with self.subTest(mutation=mutation):
+                    request_path.write_text(json.dumps({**request, **(mutation or {})}), encoding="utf-8")
+                    output = io.StringIO()
+                    with patch.object(TOOL, "_read_owner_release_commit", return_value="a" * 40), \
+                         patch.object(TOOL.MissionInterface, "open", autospec=True, return_value=facade) as opened, \
+                         patch.object(TOOL, "load_canonical_snapshot") as canonical_load, \
+                         redirect_stdout(output):
+                        code = TOOL.main(argv)
+                    result = json.loads(output.getvalue())
+                    canonical_load.assert_not_called()
+                    if mutation is None:
+                        self.assertEqual(code, 0, result)
+                        self.assertEqual(result["verb"], "owner-migrate-model-policy")
+                        opened.assert_called_once_with(root, expected_project_id="project.rh", expected_mission_id="mission.1")
+                    else:
+                        self.assertNotEqual(code, 0, result)
+                        opened.assert_not_called()
+            self.assertEqual(calls, [{
+                "expected_mission_revision": 2,
+                "expected_mission_payload_sha256": "b" * 64,
+                "expected_canonical_authority_digest": "c" * 64,
+            }])
+            self.assertNotIn("owner-migrate-model-policy", TOOL._HOST_BRIDGE_ACTIONS)
 
     def test_owner_genesis_accepts_one_valid_productive_seed(self) -> None:
         source_commit = "a" * 40

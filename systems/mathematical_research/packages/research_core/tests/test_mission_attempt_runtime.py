@@ -86,8 +86,7 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def _authority() -> Any:
-    mission_digest = "1" * 64
+def _authority(mission_digest: str = "1" * 64) -> Any:
     authorized = prepare_direct_executive_epoch_authorized_event(
         executive_epoch_id=EPOCH_ID,
         mission_root=OwnerRevisionRef(
@@ -649,7 +648,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             patch.object(
                 runtime,
                 "_mission_policy_and_capabilities",
-                return_value=((), SelectedCapabilities()),
+                return_value=("gpt-5.6-sol", "ultra", (), SelectedCapabilities()),
             ),
         ):
             return execute_formal_attempt_operation(
@@ -727,6 +726,8 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
                 runtime,
                 "_mission_policy_and_capabilities",
                 return_value=(
+                    "gpt-6-astra",
+                    "ultra",
                     ("shell", "web_search", "native_delegation"),
                     SelectedCapabilities(),
                 ),
@@ -779,7 +780,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
         self.assertEqual(intent.working_directory, str(facts.release_root))
         self.assertEqual(intent.source_attachments, (attachment,))
         self.assertEqual(intent.provider_id, "codex_exec")
-        self.assertEqual(intent.model_profile, "gpt-5.6-sol")
+        self.assertEqual(intent.model_profile, "gpt-6-astra")
         self.assertEqual(intent.reasoning_effort, "ultra")
         self.assertEqual(
             intent.baseline_capabilities,
@@ -807,6 +808,34 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
                 "output_limit",
             }.isdisjoint(intent_keys)
         )
+
+    def test_formal_model_comes_from_exact_mission_authority_revision(self) -> None:
+        facts = self._controller_runtime()
+        for model in ("gpt-5.6-sol", "gpt-6-astra"):
+            with self.subTest(model=model):
+                mission = deep_thaw(runtime.successor_mission_contract())
+                mission["execution_policy"]["model"] = model
+                digest = _digest(mission)
+                authority = _authority(digest)
+                read_refs = []
+
+                def read_exact(reference):
+                    read_refs.append(reference)
+                    return SimpleNamespace(payload_digest=digest, payload=mission)
+
+                store = SimpleNamespace(get_revision=read_exact)
+                selected_model, effort, baseline, capabilities = runtime._mission_policy_and_capabilities(
+                    store, authority=authority, runtime=facts,
+                )
+                self.assertEqual((selected_model, effort), (model, "ultra"))
+                self.assertEqual(baseline, ("shell", "web_search", "native_delegation"))
+                self.assertEqual(capabilities, SelectedCapabilities())
+                self.assertEqual(len(read_refs), 1)
+                self.assertEqual(read_refs[0].revision, authority.mission_root["revision"])
+                with self.assertRaises(runtime.StaleCommandError):
+                    runtime._mission_policy_and_capabilities(
+                        store, authority=_authority("e" * 64), runtime=facts,
+                    )
 
     def test_controller_unknown_nonsettlement_and_explicit_control_are_distinct(
         self,
@@ -851,7 +880,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
                 patch.object(
                     runtime,
                     "_mission_policy_and_capabilities",
-                    return_value=((), SelectedCapabilities()),
+                    return_value=("gpt-5.6-sol", "ultra", (), SelectedCapabilities()),
                 ),
                 patch.object(
                     runtime,
@@ -932,7 +961,10 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
         self,
     ) -> None:
         facts = self._controller_runtime()
-        replay_intent = self._intent("attempt.formal.controller-replay")
+        replay_intent = replace(
+            self._intent("attempt.formal.controller-replay"), model_profile="gpt-5.6-sol"
+        )
+        original_intent_bytes = canonical_json_bytes(replay_intent.as_dict())
         self.adapter.prepare(
             self.binding,
             replay_intent,
@@ -1009,6 +1041,7 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             patch.object(runtime, "_stage_formal_context_package") as staged,
             patch.object(runtime, "prepare_formal_attempt") as prepared,
             patch.object(runtime, "dispatch_formal_attempt") as dispatched,
+            patch.object(runtime, "_mission_policy_and_capabilities") as policy,
         ):
             result = execute_formal_attempt_operation(
                 self.store,
@@ -1027,8 +1060,13 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
         staged.assert_not_called()
         prepared.assert_not_called()
         dispatched.assert_not_called()
+        policy.assert_not_called()
         self.assertEqual(len(self.adapter.journal.list_attempts()), 1)
         self.assertEqual(self.backend.launch_calls, 0)
+        self.assertEqual(
+            canonical_json_bytes(self.adapter.journal.get_attempt(replay_intent.attempt_id).intent.as_dict()),
+            original_intent_bytes,
+        )
 
     def test_controller_retryable_outcomes_require_explicit_corrected_successor(
         self,

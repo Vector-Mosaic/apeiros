@@ -16,6 +16,7 @@ import threading
 from pathlib import Path
 from typing import Mapping
 
+from .codex_exec_provider import _require_execution_spec_cognitive_policy
 from .durable_supervisor import (
     collect_complete_artifacts,
     process_identity,
@@ -43,7 +44,9 @@ class _RpcFailure(RuntimeError):
 
 
 class _TopLevelFacts:
-    def __init__(self, delegation_max_depth: int) -> None:
+    def __init__(
+        self, delegation_max_depth: int, *, model: str, reasoning_effort: str
+    ) -> None:
         if (
             not isinstance(delegation_max_depth, int)
             or isinstance(delegation_max_depth, bool)
@@ -51,6 +54,8 @@ class _TopLevelFacts:
         ):
             raise ValueError("Formal delegation depth must be one positive integer")
         self.delegation_max_depth = delegation_max_depth
+        self.model = model
+        self.reasoning_effort = reasoning_effort
         self.thread_id: str | None = None
         self.turn_id: str | None = None
         self.turn_status: str | None = None
@@ -381,9 +386,9 @@ class _TopLevelFacts:
                 provider = settings.get("modelProvider")
                 effort = settings.get("reasoningEffort")
                 if (
-                    (model is not None and model != "gpt-5.6-sol")
+                    (model is not None and model != self.model)
                     or (provider is not None and provider != "openai")
-                    or (effort is not None and effort != "ultra")
+                    or (effort is not None and effort != self.reasoning_effort)
                 ):
                     self._mark_failure("codex_model_reroute_forbidden")
             return
@@ -461,6 +466,8 @@ class _AppServer:
         scratch_root: Path,
         polling_cadence_seconds: float,
         delegation_max_depth: int,
+        model: str,
+        reasoning_effort: str,
         state_directory: Path,
         launch_binding_sha256: str,
         attempt_id: str,
@@ -471,7 +478,9 @@ class _AppServer:
         self.attempt_id = attempt_id
         self.messages: queue.Queue[dict[str, object] | None] = queue.Queue()
         self.stdin_lock = threading.Lock()
-        self.facts = _TopLevelFacts(delegation_max_depth)
+        self.facts = _TopLevelFacts(
+            delegation_max_depth, model=model, reasoning_effort=reasoning_effort
+        )
         self.next_request_id = 1
         self.force_requested = threading.Event()
         self.cancel_requested = threading.Event()
@@ -1011,6 +1020,7 @@ def run_worker(state_directory: Path) -> None:
     spec = ProviderExecutionSpec.from_dict(spec_raw)
     if spec.digest != request.get("execution_spec_sha256"):
         raise _RpcFailure("Worker execution specification digest drifted")
+    _require_execution_spec_cognitive_policy(spec)
     _verify_staged_inputs(spec)
     try:
         bootstrap = base64.b64decode(str(request["bootstrap_base64"]), validate=True)
@@ -1032,6 +1042,14 @@ def run_worker(state_directory: Path) -> None:
         or cadence <= 0
     ):
         raise _RpcFailure("Worker operational request is invalid")
+    if (
+        thread_params.get("model") != spec.model_profile
+        or thread_params.get("modelProvider") != "openai"
+        or thread_params.get("allowProviderModelFallback") is not False
+    ):
+        raise _RpcFailure(
+            "Worker model request differs from its immutable execution specification"
+        )
     config = thread_params.get("config")
     delegation_max_depth = (
         config.get("agents.max_depth") if isinstance(config, dict) else None
@@ -1051,6 +1069,8 @@ def run_worker(state_directory: Path) -> None:
             scratch_root=scratch_root,
             polling_cadence_seconds=float(cadence),
             delegation_max_depth=delegation_max_depth,
+            model=spec.model_profile,
+            reasoning_effort=spec.reasoning_effort,
             state_directory=state_directory,
             launch_binding_sha256=launch_sha256,
             attempt_id=attempt_id,
@@ -1107,8 +1127,8 @@ def run_worker(state_directory: Path) -> None:
                     "threadId": thread_id,
                     "cwd": spec.scratch_directory,
                     "approvalPolicy": "never",
-                    "effort": "ultra",
-                    "model": "gpt-5.6-sol",
+                    "effort": spec.reasoning_effort,
+                    "model": spec.model_profile,
                     "permissions": _PERMISSION_ID,
                     "runtimeWorkspaceRoots": list(
                         thread_params["runtimeWorkspaceRoots"]

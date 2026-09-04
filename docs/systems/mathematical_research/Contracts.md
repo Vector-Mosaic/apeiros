@@ -534,8 +534,15 @@ authorizes public effect.
 
 ## Execution-policy contract
 
-The fixed provider is `gpt-5.6-sol` with reasoning effort `ultra` and no model
-fallback. The repository supplies no research token budget or hidden stop rule.
+New execution selects OpenAI `gpt-6-astra` with reasoning effort `ultra` and no
+model fallback. Historical Sol/ultra contracts retain their exact bytes and
+meaning. An operator-only same-Mission model-policy revision uses the existing
+writer, exact expected Mission head, canonical-authority binding and command
+idempotency. It derives only Sol-to-Astra plus the control-revision increment;
+the operator cannot replace purpose, capabilities, authorization or mathematics.
+No authorized or bound epoch may remain at this transaction boundary. Existing
+formal Attempt intents/results remain their originally bound model on replay.
+The repository supplies no research token budget or hidden stop rule.
 Native delegation uses a depth-two V1 hierarchy. The root creates branch
 researchers; each researcher may create and directly synthesize whatever
 depth-two leaf-helper portfolio its branch needs. Leaf helpers cannot spawn, the

@@ -716,6 +716,15 @@ function dynamicToolRequest(
   }
 }
 
+test('goalConfigArgs binds Astra root and native child defaults to the same ultra policy', () => {
+  const args = goalConfigArgs({ ...GOAL_POLICY, expectedModel: 'gpt-6-astra' }, WORKSPACE)
+  assert.ok(args.includes('model="gpt-6-astra"'))
+  assert.ok(args.includes('model_reasoning_effort="ultra"'))
+  assert.ok(args.includes('agents.default_subagent_model="gpt-6-astra"'))
+  assert.ok(args.includes('agents.default_subagent_reasoning_effort="ultra"'))
+  assert.equal(args.some((value) => value.includes('gpt-5.6-sol')), false)
+})
+
 test('goalConfigArgs selects launch preferences and enforces process containment', () => {
   const args = goalConfigArgs(GOAL_POLICY, WORKSPACE)
   const joined = args.join('\n')

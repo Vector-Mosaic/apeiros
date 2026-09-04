@@ -12,6 +12,7 @@ if str(PACKAGE_ROOT) not in sys.path:
 from research_core.mission_owner import (  # noqa: E402
     MissionFenceReason,
     MissionOwnerError,
+    direct_mission_astra_successor,
     direct_mission_fence_successor,
     successor_mission_contract,
 )
@@ -22,7 +23,7 @@ class MissionOwnerTests(unittest.TestCase):
     def test_contract_has_fixed_model_and_no_repository_research_ceiling(self) -> None:
         contract = deep_thaw(successor_mission_contract())
 
-        self.assertEqual(contract["execution_policy"]["model"], "gpt-5.6-sol")
+        self.assertEqual(contract["execution_policy"]["model"], "gpt-6-astra")
         self.assertEqual(contract["execution_policy"]["reasoning_effort"], "ultra")
         self.assertFalse(contract["execution_policy"]["model_fallback"])
         self.assertEqual(
@@ -70,6 +71,52 @@ class MissionOwnerTests(unittest.TestCase):
                     "apps": [],
                     "browser": "signed_in_personal_profile",
                 }
+            )
+
+    def test_historical_contract_is_validated_without_rewriting_it(self) -> None:
+        historical = deep_thaw(successor_mission_contract())
+        historical["execution_policy"]["model"] = "gpt-5.6-sol"
+        self.assertEqual(deep_thaw(successor_mission_contract(historical)), historical)
+        for field, value in (
+            ("model", "latest"),
+            ("reasoning_effort", "high"),
+            ("model_fallback", True),
+            ("automatic_installation", True),
+        ):
+            with self.subTest(field=field):
+                invalid = deep_thaw(historical)
+                invalid["execution_policy"][field] = value
+                with self.assertRaises(MissionOwnerError):
+                    successor_mission_contract(invalid)
+
+    def test_astra_successor_changes_only_model_and_control_revision(self) -> None:
+        mission = {
+            "mission_id": "mission.rh",
+            "revision": 1,
+            "project_id": "project.rh",
+            "coordination_epoch": "epoch.rh",
+            "authorization_id": "authorization.rh",
+            "control_revision": 3,
+            "lifecycle": "active",
+            "fence_reason": None,
+            "fenced_at": None,
+            "autonomous": True,
+            "effective": True,
+            "strategy_ids": ["strategy.rh"],
+            **deep_thaw(successor_mission_contract()),
+        }
+        mission["execution_policy"]["model"] = "gpt-5.6-sol"
+        migrated = deep_thaw(direct_mission_astra_successor(mission))
+        expected = deep_thaw(mission)
+        expected["execution_policy"]["model"] = "gpt-6-astra"
+        expected["control_revision"] += 1
+        self.assertEqual(migrated, expected)
+        self.assertEqual(mission["execution_policy"]["model"], "gpt-5.6-sol")
+        with self.assertRaises(MissionOwnerError):
+            direct_mission_astra_successor(migrated)
+        with self.assertRaises(MissionOwnerError):
+            direct_mission_astra_successor(
+                direct_mission_fence_successor(mission, fenced_at="2026-09-04T12:00:00Z")
             )
 
     def test_fence_is_one_field_only_direct_successor(self) -> None:

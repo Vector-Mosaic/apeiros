@@ -2549,6 +2549,66 @@ class MissionInterface:
     def _writer_lease(self) -> Any:
         return self._store.reissue_writer_lease(attest_current_principal())
 
+    def migrate_model_policy_from_owner(
+        self,
+        *,
+        expected_mission_revision: int,
+        expected_mission_payload_sha256: str,
+        expected_canonical_authority_digest: str,
+    ) -> Mapping[str, Any]:
+        """Apply the explicit stopped-owner migration, never a model operation.
+
+        Exact preimage-derived identity permits replay without using a later
+        Mission head. Writer custody and active-Epoch exclusion remain Store
+        responsibilities; this operation cannot claim a quiesced writer.
+        """
+        command_basis = {
+            "project_id": self._store.project_id,
+            "mission_id": self._mission_id,
+            "expected_mission_revision": expected_mission_revision,
+            "expected_mission_payload_sha256": expected_mission_payload_sha256,
+            "expected_canonical_authority_digest": expected_canonical_authority_digest,
+            "model": "gpt-6-astra",
+            "reasoning_effort": "ultra",
+        }
+        command_id = "owner-model-migration:" + hashlib.sha256(
+            canonical_json_bytes(command_basis)
+        ).hexdigest()
+        outcome = self._store.migrate_mission_model_policy(
+            mission_id=self._mission_id,
+            expected_head_revision=expected_mission_revision,
+            expected_head_payload_digest=expected_mission_payload_sha256,
+            expected_canonical_authority_digest=expected_canonical_authority_digest,
+            lease=self._writer_lease(),
+            command_id=command_id,
+            actor="rh-mission-owner-model-migration",
+        )
+        # Read the immutable committed result, not the possibly advanced head.
+        target = self._store.get_revision(outcome.changed_heads[0])
+        if target is None:
+            raise WorkspaceIntegrityError("Committed model migration revision is absent")
+        return {
+            "schema_version": "mathematical_research.mission_model_policy_migration_result.v1",
+            "project_id": self._store.project_id,
+            "mission_id": self._mission_id,
+            "idempotent": outcome.replayed,
+            "source_mission_ref": {
+                "revision": expected_mission_revision,
+                "payload_sha256": expected_mission_payload_sha256,
+            },
+            "target_mission_ref": {
+                "revision": target.reference.revision,
+                "payload_sha256": target.payload_digest,
+            },
+            "model": target.payload["execution_policy"]["model"],
+            "reasoning_effort": target.payload["execution_policy"]["reasoning_effort"],
+            "project_commit": outcome.project_commit,
+            "canonical_authority_digest": expected_canonical_authority_digest,
+            "canonical_effect": "none",
+            "mathematical_effect": "none",
+            "provider_effect": "none",
+        }
+
     def _writer_lease_for_epoch_authorization(self, *, creation_basis: str) -> Any:
         """Resume one cleanly quiesced Mission only at explicit epoch start.
 

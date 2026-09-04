@@ -96,8 +96,8 @@ Mathematical Research owns:
 
 [Private operational or separate-project material omitted.]
 
-The Mission Host selects OpenAI `gpt-5.6-sol` with Codex reasoning effort
-`ultra` for every model-bearing executive and native descendant, with no model
+The current Mission Host policy selects OpenAI `gpt-6-astra` with Codex reasoning
+effort `ultra` for every model-bearing executive and native descendant, with no model
 fallback. This is a launch contract, not a post-launch attestation product.
 Native delegation remains owned by the Goal-mode root executive. It creates
 depth-one branch researchers; each researcher may create and directly
@@ -107,7 +107,10 @@ researcher may skip, reuse, or enlarge that portfolio according to the
 mathematical frontier. Helpers cannot spawn, and the Mission boundary
 independently contains any depth-three spawn/thread event.
 The conditional formal-Attempt lane binds its deliberately selected execution
-contract without becoming a prerequisite for native multi-agent research.
+contract from the exact authorized Mission revision without becoming a
+prerequisite for native multi-agent research. Its immutable Attempt intent
+also fixes native child model/effort defaults. Retained Sol/ultra Mission and
+Attempt records preserve their original policy on read or reconciliation.
 Deterministic controllers, recovery code, and numerical compute workers do not
 receive a model designation.
 
@@ -399,6 +402,18 @@ A Mission revision binds at least:
   public network, and filesystem policy; and
 - no repository token, time, epoch, worker, attempt, Branch, Context-size,
   objective-length, tool-count, payload, RPC, or shutdown research ceiling.
+
+The [model-policy revision decision](../../../../adr/20260904_mathematical_research_model_policy_revision.md)
+permits one explicit owner-only Sol/ultra-to-Astra/ultra successor under the
+same Mission identity. The existing writer lease, exact predecessor
+compare-and-swap, immutable Mission revision and idempotent command journal
+carry the change; only model and control revision change. Purpose, authority,
+capabilities, containment, Strategy and mathematical/canonical state do not.
+The Host must be inactive and disabled and the Store must have no authorized
+or bound Executive Epoch. A dead process with an unreconciled epoch does not
+qualify, and migration never fabricates a checkpoint or failure to proceed.
+Exact replay returns the original committed revision. No model operation,
+new lifecycle state, schema, receipt ledger or generic policy editor is added.
 
 An Executive Epoch binds at least:
 

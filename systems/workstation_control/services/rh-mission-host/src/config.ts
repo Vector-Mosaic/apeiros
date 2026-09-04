@@ -4,7 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 export const PINNED_MODEL_PROVIDER = 'openai' as const
-export const PINNED_MODEL = 'gpt-5.6-sol' as const
+export const PINNED_MODEL = 'gpt-6-astra' as const
 export const PINNED_REASONING_EFFORT = 'ultra' as const
 export const PINNED_CODEX_CLI_VERSION = '0.149.1' as const
 export const RH_PROJECT_ID = 'project.riemann_hypothesis' as const
@@ -986,7 +986,7 @@ export function loadPinnedCodexModelCatalog(catalogPath: string): PinnedLaunchCo
     supported[0].effort !== PINNED_REASONING_EFFORT ||
     typeof supported[0].description !== 'string'
   ) {
-    throw new Error('pinned Codex model catalog differs from the exact Sol/Ultra policy')
+    throw new Error('pinned Codex model catalog differs from the exact Astra/Ultra policy')
   }
   const model = models[0]
   const messages = model.model_messages

@@ -1366,6 +1366,8 @@ export function goalConfigArgs(config: GoalProcessConfig | undefined, workspaceR
     'model=' + JSON.stringify(policy.expectedModel),
     'model_provider="openai"',
     'model_reasoning_effort=' + JSON.stringify(policy.reasoningEffort),
+    'agents.default_subagent_model=' + JSON.stringify(policy.expectedModel),
+    'agents.default_subagent_reasoning_effort=' + JSON.stringify(policy.reasoningEffort),
     'model_catalog_json=' + JSON.stringify(policy.modelCatalogPath),
     'web_search=' + JSON.stringify(policy.networkAccess ? 'live' : 'disabled'),
     'apps._default.enabled=false',

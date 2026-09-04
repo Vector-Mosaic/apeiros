@@ -64,7 +64,7 @@ _ENV_ALLOWLIST = {
 }
 _CODEX_PROVIDER_PROFILE = "codex-provider.v2"
 _CODEX_MODEL_PROVIDER = "openai"
-_CODEX_MODEL = "gpt-5.6-sol"
+_CODEX_MODELS = frozenset({"gpt-5.6-sol", "gpt-6-astra"})
 _CODEX_REASONING_EFFORT = "ultra"
 _BASELINE_CAPABILITIES = frozenset({"shell", "web_search", "native_delegation"})
 _PERMISSION_ID = "wc_formal_attempt"
@@ -75,6 +75,19 @@ _LOCAL_ENVIRONMENT_ID = "local"
 # structural parentage boundary rather than a worker-count quota.
 _UNBOUNDED_V1_THREAD_CAPACITY = "9223372036854775807"
 _FORMAL_DELEGATION_MAX_DEPTH = 2
+
+
+def _require_execution_spec_cognitive_policy(spec: ProviderExecutionSpec) -> None:
+    if (
+        spec.provider_id != "codex_exec"
+        or spec.provider_profile != _CODEX_PROVIDER_PROFILE
+        or spec.model_profile not in _CODEX_MODELS
+        or spec.reasoning_effort != _CODEX_REASONING_EFFORT
+    ):
+        raise ProviderRejectedError(
+            "codex_cognitive_policy_mismatch",
+            "Codex requires the exact bound Sol or Astra model with ultra and no fallback.",
+        )
 
 
 class CodexExecProvider:
@@ -173,9 +186,9 @@ class CodexExecProvider:
         overrides: list[str] = [
             f"permissions.{_PERMISSION_ID}={profile}",
             f"default_permissions={json.dumps(_PERMISSION_ID)}",
-            f"model={json.dumps(_CODEX_MODEL)}",
+            f"model={json.dumps(spec.model_profile)}",
             f"model_provider={json.dumps(_CODEX_MODEL_PROVIDER)}",
-            f"model_reasoning_effort={json.dumps(_CODEX_REASONING_EFFORT)}",
+            f"model_reasoning_effort={json.dumps(spec.reasoning_effort)}",
             (
                 "model_catalog_json="
                 + json.dumps(self._forward(self.model_catalog_path))
@@ -201,6 +214,8 @@ class CodexExecProvider:
             "features.in_app_browser=false",
             "features.multi_agent=true",
             "features.multi_agent_v2.enabled=false",
+            f"agents.default_subagent_model={json.dumps(spec.model_profile)}",
+            f"agents.default_subagent_reasoning_effort={json.dumps(spec.reasoning_effort)}",
             f"agents.max_depth={_FORMAL_DELEGATION_MAX_DEPTH}",
             "agents.max_threads=" + _UNBOUNDED_V1_THREAD_CAPACITY,
             "features.plugin_sharing=false",
@@ -438,6 +453,8 @@ class CodexExecProvider:
             "features.in_app_browser": False,
             "features.multi_agent": "native_delegation" in spec.baseline_capabilities,
             "features.multi_agent_v2.enabled": False,
+            "agents.default_subagent_model": spec.model_profile,
+            "agents.default_subagent_reasoning_effort": spec.reasoning_effort,
             "agents.max_depth": _FORMAL_DELEGATION_MAX_DEPTH,
             "features.plugin_sharing": False,
             "features.remote_plugin": False,
@@ -529,7 +546,7 @@ class CodexExecProvider:
                 + capability_guidance
                 + delegation_guidance
             ),
-            "model": _CODEX_MODEL,
+            "model": spec.model_profile,
             "modelProvider": _CODEX_MODEL_PROVIDER,
             "allowProviderModelFallback": False,
             "config": config,
@@ -556,16 +573,7 @@ class CodexExecProvider:
     def _require_execution_spec_policy(
         self, spec: ProviderExecutionSpec
     ) -> tuple[str, ...]:
-        if (
-            spec.provider_id != self.provider_id
-            or spec.provider_profile != _CODEX_PROVIDER_PROFILE
-            or spec.model_profile != _CODEX_MODEL
-            or spec.reasoning_effort != _CODEX_REASONING_EFFORT
-        ):
-            raise ProviderRejectedError(
-                "codex_cognitive_policy_mismatch",
-                "Codex requires exact openai/gpt-5.6-sol/ultra with no fallback.",
-            )
+        _require_execution_spec_cognitive_policy(spec)
         if not set(spec.baseline_capabilities).issubset(_BASELINE_CAPABILITIES):
             raise ProviderRejectedError(
                 "codex_baseline_capability_unsupported",

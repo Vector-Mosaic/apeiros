@@ -124,8 +124,6 @@ _RELEASE_RECORD_KEYS = frozenset(
 _RELEASE_SERVICE_PACKAGE = "@workstation-control/rh-mission-host"
 _FORMAL_PROVIDER_ID = "codex_exec"
 _FORMAL_PROVIDER_PROFILE = "codex-provider.v2"
-_FORMAL_MODEL_PROFILE = "gpt-5.6-sol"
-_FORMAL_REASONING_EFFORT = "ultra"
 _FORMAL_MODEL_CATALOG_RELEASE_RELATIVE_PATH = Path(
     "systems/workstation_control/services/rh-mission-host/assets/"
     "codex-model-catalog.0.149.1.json"
@@ -729,7 +727,7 @@ def _mission_policy_and_capabilities(
     *,
     authority: DirectExecutiveEpochAuthority,
     runtime: FormalAttemptRuntimeFacts,
-) -> tuple[tuple[str, ...], SelectedCapabilities]:
+) -> tuple[str, str, tuple[str, ...], SelectedCapabilities]:
     mission_ref = authority.mission_root
     stored = store.get_revision(
         RevisionRef(
@@ -794,7 +792,7 @@ def _mission_policy_and_capabilities(
             else BrowserCapabilityMode.ISOLATED_EPHEMERAL_UNAUTHENTICATED
         ),
     )
-    return baseline, capabilities
+    return str(policy["model"]), str(policy["reasoning_effort"]), baseline, capabilities
 
 
 def build_formal_attempt_adapter(
@@ -933,6 +931,8 @@ def _attempt_intent(
     runtime: FormalAttemptRuntimeFacts,
     source_digest: str,
     attachments: tuple[SourceAttachment, ...],
+    model_profile: str,
+    reasoning_effort: str,
     baseline_capabilities: tuple[str, ...],
     selected_capabilities: SelectedCapabilities,
     attempt_id: str,
@@ -972,8 +972,8 @@ def _attempt_intent(
         source_digest=source_digest,
         provider_id=_FORMAL_PROVIDER_ID,
         provider_profile=_FORMAL_PROVIDER_PROFILE,
-        model_profile=_FORMAL_MODEL_PROFILE,
-        reasoning_effort=_FORMAL_REASONING_EFFORT,
+        model_profile=model_profile,
+        reasoning_effort=reasoning_effort,
         resource_request=ResourceRequest(),
         baseline_capabilities=baseline_capabilities,
         network_policy=NetworkPolicy.PUBLIC,
@@ -1119,10 +1119,12 @@ def execute_formal_attempt_operation(
         session=genesis,
         package_root=package_root,
     )
-    baseline, selected_capabilities = _mission_policy_and_capabilities(
-        store,
-        authority=authority,
-        runtime=runtime,
+    model_profile, reasoning_effort, baseline, selected_capabilities = (
+        _mission_policy_and_capabilities(
+            store,
+            authority=authority,
+            runtime=runtime,
+        )
     )
     source_digest = installed_release_source_digest(
         runtime.release_root, runtime.release_commit
@@ -1140,6 +1142,8 @@ def execute_formal_attempt_operation(
         runtime=runtime,
         source_digest=source_digest,
         attachments=attachments,
+        model_profile=model_profile,
+        reasoning_effort=reasoning_effort,
         baseline_capabilities=baseline,
         selected_capabilities=selected_capabilities,
         attempt_id=attempt_id,

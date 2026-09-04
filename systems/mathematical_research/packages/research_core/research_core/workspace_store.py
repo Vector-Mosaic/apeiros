@@ -91,7 +91,11 @@ from .research_model import (
     deep_freeze,
     deep_thaw,
 )
-from .mission_owner import direct_mission_fence_successor, successor_mission_contract
+from .mission_owner import (
+    direct_mission_astra_successor,
+    direct_mission_fence_successor,
+    successor_mission_contract,
+)
 from .workspace_paths import (
     PrincipalAttestation,
     WorkspacePaths,
@@ -779,6 +783,7 @@ _SUCCESSOR_STORAGE_COMMAND_KINDS = frozenset(
         "commit_context_revision",
         "commit_formal_session_revision",
         "initialize_direct_mission_genesis",
+        "migrate_mission_model_policy",
         "fence_mission_revision",
         "commit_candidate_revision",
         "commit_branch_revision",
@@ -1103,10 +1108,13 @@ class _SuccessorStorageCommandSource:
         if self.command_kind == "commit_raw_capture":
             if self.executive_epoch_id is not None:
                 _require_text(self.executive_epoch_id, "executive_epoch_id")
-        elif self.command_kind == "initialize_direct_mission_genesis":
+        elif self.command_kind in {
+            "initialize_direct_mission_genesis",
+            "migrate_mission_model_policy",
+        }:
             if self.executive_epoch_id is not None:
                 raise ValueError(
-                    "successor genesis cannot belong to an Executive Epoch"
+                    "operator-owned Mission command cannot belong to an Executive Epoch"
                 )
         else:
             _require_text(self.executive_epoch_id, "executive_epoch_id")
@@ -2088,7 +2096,11 @@ _FAMILY_COMMAND_KINDS: Mapping[RevisionCommandFamily, frozenset[str]] = (
     MappingProxyType(
         {
             RevisionCommandFamily.MISSION: frozenset(
-                {"fence_mission_revision", "initialize_direct_mission_genesis"}
+                {
+                    "fence_mission_revision",
+                    "initialize_direct_mission_genesis",
+                    "migrate_mission_model_policy",
+                }
             ),
             RevisionCommandFamily.CAPTURE: frozenset(
                 {
@@ -3767,6 +3779,48 @@ def _validate_successor_epoch_transaction(
 ) -> None:
     """Gate successor writes on one exact live Epoch inside the sole transaction."""
 
+    if source.command_kind == "migrate_mission_model_policy":
+        after = source.semantic_payload
+        mission_id = _require_text(after.get("mission_id"), "mission_id")
+        mission_key = TypedWorkspaceId(IdentityKind.MISSION, mission_id).key
+        if (
+            source.executive_epoch_id is not None
+            or source.dependency_heads
+            or prepared_auxiliary
+            or source.target_head_key != mission_key
+            or source.expected_target_revision is None
+        ):
+            raise WorkspaceIntegrityError(
+                "model migration must bind only one exact Mission predecessor"
+            )
+        if _active_executive_epoch_chains_from_connection(connection, mission_id):
+            raise StaleCommandError(
+                "model migration requires no authorized or bound Executive Epoch"
+            )
+        predecessor = connection.execute(
+            "SELECT payload_json, payload_digest FROM mission_revision "
+            "WHERE object_id = ? AND revision = ?",
+            (mission_id, source.expected_target_revision),
+        ).fetchone()
+        if (
+            predecessor is None
+            or str(predecessor["payload_digest"])
+            != source.expected_target_payload_digest
+        ):
+            raise StaleCommandError("model migration predecessor is absent or changed")
+        if _successor_head_from_connection(connection, mission_key) != (
+            source.expected_target_revision,
+            source.expected_target_payload_digest,
+        ):
+            raise StaleCommandError("model migration Mission head is stale")
+        before = loads_strict_json_object(str(predecessor["payload_json"]))
+        expected = direct_mission_astra_successor(before)
+        if canonical_payload(expected).sha256 != canonical_payload(after).sha256:
+            raise WorkspaceIntegrityError(
+                "model migration payload is not the exact authorized successor"
+            )
+        return
+
     if source.command_kind == "initialize_direct_mission_genesis":
         semantic = source.semantic_payload
         if set(semantic) != {
@@ -4577,6 +4631,7 @@ def _resolve_successor_auxiliary_semantics(
             "commit_context_revision",
             "commit_formal_session_revision",
             "fence_mission_revision",
+            "migrate_mission_model_policy",
             "commit_candidate_revision",
             "commit_branch_revision",
             "commit_strategy_revision",
@@ -6229,7 +6284,11 @@ def _validate_family_scope(
     }:
         expected = {
             RevisionCommandFamily.MISSION: (
-                "fence_mission_revision",
+                (
+                    "migrate_mission_model_policy"
+                    if command_kind == "migrate_mission_model_policy"
+                    else "fence_mission_revision"
+                ),
                 IdentityKind.MISSION,
             ),
             RevisionCommandFamily.SESSION: (
@@ -15629,6 +15688,66 @@ class WorkspaceStore:
             ),
         )
 
+    def migrate_mission_model_policy(
+        self,
+        *,
+        mission_id: str,
+        expected_head_revision: int,
+        expected_head_payload_digest: str,
+        lease: WriterLease,
+        command_id: str,
+        actor: str,
+        expected_canonical_authority_digest: str,
+    ) -> CommandOutcome:
+        """Append the sole stopped-owner Sol/ultra to Astra/ultra revision.
+
+        Read the supplied immutable predecessor, not the current head, so an
+        exact command replay reconstructs its original envelope even after
+        later owner or Epoch work. Currentness and absence of an active Epoch
+        are checked atomically by the existing writer transaction.
+        """
+
+        mission_id = _require_text(mission_id, "mission_id")
+        if (
+            isinstance(expected_head_revision, bool)
+            or not isinstance(expected_head_revision, int)
+            or expected_head_revision < 1
+        ):
+            raise ValueError("model migration requires one positive predecessor revision")
+        object_id = TypedWorkspaceId(IdentityKind.MISSION, mission_id)
+        before = self.get_revision(RevisionRef(object_id, expected_head_revision))
+        if (
+            before is None
+            or before.payload_digest != expected_head_payload_digest
+            or before.payload.get("mission_id") != mission_id
+        ):
+            raise StaleCommandError("model migration predecessor is absent or changed")
+        payload = direct_mission_astra_successor(before.payload)
+        return self._apply_successor_storage_command(
+            family=RevisionCommandFamily.MISSION,
+            lease=lease,
+            command_id=command_id,
+            actor=actor,
+            command_kind="migrate_mission_model_policy",
+            executive_epoch_id=None,
+            request={
+                "mission_id": mission_id,
+                "semantic_payload_digest": canonical_payload(payload).sha256,
+            },
+            semantic_payload=payload,
+            writes=(
+                RevisionWrite(
+                    object_id=object_id,
+                    payload=payload,
+                    expected_revision=expected_head_revision,
+                ),
+            ),
+            target_head_key=object_id.key,
+            expected_target_revision=expected_head_revision,
+            expected_target_payload_digest=expected_head_payload_digest,
+            expected_canonical_authority_digest=expected_canonical_authority_digest,
+        )
+
     def fence_mission_revision(
         self,
         *,
@@ -16467,6 +16586,7 @@ class WorkspaceStore:
                         "commit_context_revision",
                         "commit_formal_session_revision",
                         "fence_mission_revision",
+                        "migrate_mission_model_policy",
                         "commit_candidate_revision",
                         "commit_branch_revision",
                         "commit_strategy_revision",

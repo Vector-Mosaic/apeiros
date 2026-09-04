@@ -139,7 +139,7 @@ test('real owner snapshot and generated projection pass the compiled stopped ins
     assert.match(generatedGuides, /successful owner-write result/)
     assert.match(generatedGuides, /bounded retrieve/)
     assert.equal(emitted.compatibility.status, 'compatible')
-    assert.equal(emitted.compatibility.context_allowance.tokens, 353400)
+    assert.equal(emitted.compatibility.context_allowance.tokens, 258400)
     assert.equal(emitted.host_continuity.launch_mode, 'fresh_successor')
     assert.equal(fs.existsSync(emitted.workspace_root), false)
     assert.deepEqual(fs.readdirSync(goalsRoot), [])

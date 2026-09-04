@@ -70,6 +70,8 @@ _MCP_SERVER_KEYS = {"server_id", "enabled_tools"}
 _APP_KEYS = {"app_id", "enabled_tools"}
 _LOCAL_ROOT_KINDS = frozenset({"skill", "plugin"})
 _BROWSER_SELECTION = "isolated_ephemeral_unauthenticated"
+_CURRENT_MODEL = "gpt-6-astra"
+_HISTORICAL_MODEL = "gpt-5.6-sol"
 
 
 class MissionOwnerError(ValueError):
@@ -169,6 +171,7 @@ def successor_mission_contract(
     """Build or validate the one direct successor Mission-owned contract."""
 
     if contract is None:
+        model = _CURRENT_MODEL
         selections_input: Any = (
             selected_capabilities
             if selected_capabilities is not None
@@ -209,6 +212,13 @@ def successor_mission_contract(
             _EXECUTION_POLICY_KEYS,
             "successor_mission_contract.execution_policy",
         )
+        model = policy["model"]
+        if model not in (_HISTORICAL_MODEL, _CURRENT_MODEL):
+            raise _error(
+                "successor_mission_contract_invalid",
+                "successor_mission_contract.execution_policy.model",
+                "model must be an exact supported historical or current selection",
+            )
         network = _mapping(
             policy["network"],
             "successor_mission_contract.execution_policy.network",
@@ -409,7 +419,7 @@ def successor_mission_contract(
         },
         "execution_policy": {
             "provider": "openai",
-            "model": "gpt-5.6-sol",
+            "model": model,
             "reasoning_effort": "ultra",
             "model_fallback": False,
             "baseline_capabilities": [
@@ -452,6 +462,46 @@ def successor_mission_contract(
             "persisted purpose or execution policy differs from the successor Mission contract",
         )
     return deep_freeze(expected)
+
+
+def direct_mission_astra_successor(
+    mission: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    """Derive only the owner-authorized Sol/ultra to Astra/ultra revision."""
+
+    record = _mapping(mission, "mission")
+    _exact(record, _DIRECT_MISSION_KEYS, "mission")
+    successor_mission_contract(
+        {
+            "purpose": record["purpose"],
+            "execution_policy": record["execution_policy"],
+        }
+    )
+    _text(record["mission_id"], "mission.mission_id")
+    if (
+        record["lifecycle"] != "active"
+        or record["effective"] is not True
+        or record["fence_reason"] is not None
+        or record["fenced_at"] is not None
+    ):
+        raise _error(
+            "mission_lifecycle_invalid",
+            "mission",
+            "model migration requires one current effective unfenced Mission",
+        )
+    if record["execution_policy"]["model"] != _HISTORICAL_MODEL:
+        raise _error(
+            "mission_model_migration_invalid",
+            "mission.execution_policy.model",
+            "only the exact Sol to Astra model migration is supported",
+        )
+    control_revision = _positive_int(
+        record["control_revision"], "mission.control_revision"
+    )
+    successor = deep_thaw(record)
+    successor["execution_policy"]["model"] = _CURRENT_MODEL
+    successor["control_revision"] = control_revision + 1
+    return deep_freeze(successor)
 
 
 def direct_mission_fence_successor(
@@ -502,6 +552,7 @@ __all__ = [
     "MissionFenceReason",
     "MissionOwnerError",
     "SUCCESSOR_MISSION_OBJECTIVE",
+    "direct_mission_astra_successor",
     "direct_mission_fence_successor",
     "successor_mission_contract",
 ]

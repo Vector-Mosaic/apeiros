@@ -22,7 +22,7 @@ const PINNED_MODEL_CATALOG_SOURCE = path.resolve(
   'assets',
   `codex-model-catalog.${PINNED_CODEX_CLI_VERSION}.json`,
 )
-const PINNED_MODEL_CATALOG_SHA256 = 'afc476350aee69efab63a9c5560c534e358f341e9dd6b0b4b45a00fdc0de91f1'
+const PINNED_MODEL_CATALOG_SHA256 = '8da3bb6b3f58af0194290a9b5226ce70d006e274c30531481d2a20bdf5960a61'
 
 function oneToolProjection(tool: string, operations: string[]): Record<string, unknown> {
   const inputSchema = {
@@ -405,7 +405,7 @@ test('config owns only fixed transport identity and model launch facts', () => {
   assert.equal('maxConcurrentSubagents' in config, false)
   assert.equal(config.expectedCliVersion, '0.149.1')
   assert.equal(config.expectedModelProvider, 'openai')
-  assert.equal(config.expectedModel, 'gpt-5.6-sol')
+  assert.equal(config.expectedModel, 'gpt-6-astra')
   assert.equal(config.reasoningEffort, 'ultra')
   assert.equal(config.modelCatalogPath, built.modelCatalogPath)
   assert.equal(config.codexHome, built.overrides.codexHome)
@@ -466,7 +466,7 @@ test('config applies no repository length ceiling to a path-safe Mission identit
   assert.equal(config.missionId, missionId)
 })
 
-test('pinned model catalog preserves Sol/Ultra and removes finite internal result truncation', () => {
+test('pinned model catalog preserves Astra/Ultra and removes finite internal result truncation', () => {
   const bytes = fs.readFileSync(PINNED_MODEL_CATALOG_SOURCE)
   const source = bytes.toString('utf8')
   assert.equal(PINNED_CODEX_CLI_VERSION, '0.149.1')
@@ -478,8 +478,11 @@ test('pinned model catalog preserves Sol/Ultra and removes finite internal resul
   assert.deepEqual(Object.keys(catalog), ['models'])
   assert.equal(catalog.models.length, 1)
   const model = catalog.models[0]!
-  assert.equal(Object.keys(model).length, 35)
-  assert.equal(model.slug, 'gpt-5.6-sol')
+  assert.equal(model.context_window, 272000)
+  assert.equal(model.effective_context_window_percent, 95)
+  assert.equal(model.tool_mode, 'code_mode_only')
+  assert.deepEqual(model.experimental_supported_tools, [])
+  assert.equal(model.slug, 'gpt-6-astra')
   assert.equal(model.default_reasoning_level, 'ultra')
   assert.equal(model.multi_agent_version, 'v1')
   assert.deepEqual(model.supported_reasoning_levels, [
@@ -561,7 +564,7 @@ test('config rejects model-catalog policy drift before starting Codex', () => {
   fs.writeFileSync(built.modelCatalogPath, JSON.stringify(catalog))
   assert.throws(
     () => readMissionHostConfig('mission.rh', built.overrides),
-    /exact Sol\/Ultra policy/,
+    /exact Astra\/Ultra policy/,
   )
 })
 
@@ -574,7 +577,7 @@ test('config rejects a model catalog that switches static V1 to Multi-Agent V2',
   fs.writeFileSync(built.modelCatalogPath, JSON.stringify(catalog))
   assert.throws(
     () => readMissionHostConfig('mission.rh', built.overrides),
-    /exact Sol\/Ultra policy/,
+    /exact Astra\/Ultra policy/,
   )
 })
 

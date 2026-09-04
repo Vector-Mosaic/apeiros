@@ -340,7 +340,7 @@ const MISSION_PURPOSE: JsonObject = {
 }
 const MISSION_EXECUTION_POLICY: JsonObject = {
   provider: 'openai',
-  model: 'gpt-5.6-sol',
+  model: 'gpt-6-astra',
   reasoning_effort: 'ultra',
   model_fallback: false,
   baseline_capabilities: ['rh_mission', 'shell', 'web_search', 'native_delegation'],
@@ -4672,7 +4672,7 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
     trustedAppIds: [],
     expectedCliVersion: '0.149.1',
     expectedModelProvider: 'openai',
-    expectedModel: 'gpt-5.6-sol',
+    expectedModel: 'gpt-6-astra',
     reasoningEffort: 'ultra',
   }
   let workspaceSequence = 0
@@ -5003,8 +5003,8 @@ test('local compatibility uses exact catalog allowance and one resolved base tem
     const result = inspectMissionGoalLaunch(harness.config, snapshot, workspace)
     const report = result.compatibility
     assert.equal(report.status, 'compatible')
-    assert.equal(report.context_allowance.tokens, 353400)
-    assert.equal(report.context_allowance.model_context_window_tokens, 372000)
+    assert.equal(report.context_allowance.tokens, 258400)
+    assert.equal(report.context_allowance.model_context_window_tokens, 272000)
     assert.equal(report.context_allowance.effective_context_window_percent, 95)
     assert.equal(report.compaction_threshold.configured_tokens, null)
     assert.equal(report.compaction_threshold.effective_tokens, null)
