@@ -286,6 +286,8 @@ def _recovery_scope_tree_digest(
 class _RecoveryBackupIntegrityScope:
     database: Path
     cas_root: Path
+    source_root_identity: str
+    portable_materialization: bool
     closure: ClosureManifest
     inventory: tuple[BlobRecord, ...]
     source_backup_manifest_sha256: str
@@ -323,6 +325,8 @@ class _RecoveryBackupIntegrityScope:
                 and re.fullmatch(r"[0-9a-f]{64}", self.migration_result_sha256) is None
             )
             or re.fullmatch(r"[0-9a-f]{64}", self.database_sha256) is None
+            or re.fullmatch(r"[0-9a-f]{64}", self.source_root_identity) is None
+            or type(self.portable_materialization) is not bool
             or type(self.database_length) is not int
             or self.database_length < 0
             or re.fullmatch(r"[0-9a-f]{64}", self.snapshot_tree_sha256) is None
@@ -344,6 +348,8 @@ class _RecoveryBackupIntegrityScope:
             _recovery_backup_integrity_scope_seal(
                 database=self.database,
                 cas_root=self.cas_root,
+                source_root_identity=self.source_root_identity,
+                portable_materialization=self.portable_materialization,
                 closure=self.closure,
                 inventory=self.inventory,
                 source_backup_manifest_sha256=self.source_backup_manifest_sha256,
@@ -368,6 +374,8 @@ class _RecoveryBackupIntegrityScope:
                 _recovery_backup_integrity_scope_seal(
                     database=self.database,
                     cas_root=self.cas_root,
+                    source_root_identity=self.source_root_identity,
+                    portable_materialization=self.portable_materialization,
                     closure=self.closure,
                     inventory=self.inventory,
                     source_backup_manifest_sha256=(self.source_backup_manifest_sha256),
@@ -389,6 +397,8 @@ def _recovery_backup_integrity_scope_payload(
     *,
     database: Path,
     cas_root: Path,
+    source_root_identity: str,
+    portable_materialization: bool,
     closure: ClosureManifest,
     inventory: tuple[BlobRecord, ...],
     source_backup_manifest_sha256: str,
@@ -404,6 +414,8 @@ def _recovery_backup_integrity_scope_payload(
     return {
         "database": str(database),
         "cas_root": str(cas_root),
+        "source_root_identity": source_root_identity,
+        "portable_materialization": portable_materialization,
         "closure": closure.to_payload(),
         "inventory": [item.to_payload() for item in inventory],
         "source_backup_manifest_sha256": source_backup_manifest_sha256,
@@ -422,6 +434,8 @@ def _recovery_backup_integrity_scope_seal(
     *,
     database: Path,
     cas_root: Path,
+    source_root_identity: str,
+    portable_materialization: bool,
     closure: ClosureManifest,
     inventory: tuple[BlobRecord, ...],
     source_backup_manifest_sha256: str,
@@ -442,6 +456,8 @@ def _recovery_backup_integrity_scope_seal(
                 "scope": _recovery_backup_integrity_scope_payload(
                     database=database,
                     cas_root=cas_root,
+                    source_root_identity=source_root_identity,
+                    portable_materialization=portable_materialization,
                     closure=closure,
                     inventory=inventory,
                     source_backup_manifest_sha256=source_backup_manifest_sha256,
@@ -476,6 +492,10 @@ def _issue_recovery_backup_integrity_scope(
     seal = _recovery_backup_integrity_scope_seal(
         database=database,
         cas_root=cas_root,
+        source_root_identity=verified_backup_authority.source_root_identity,
+        portable_materialization=(
+            verified_backup_authority.portable_materialization
+        ),
         closure=verified_backup_authority.closure,
         inventory=verified_backup_authority.inventory,
         source_backup_manifest_sha256=(
@@ -493,6 +513,10 @@ def _issue_recovery_backup_integrity_scope(
     return _RecoveryBackupIntegrityScope(
         database=database,
         cas_root=cas_root,
+        source_root_identity=verified_backup_authority.source_root_identity,
+        portable_materialization=(
+            verified_backup_authority.portable_materialization
+        ),
         closure=verified_backup_authority.closure,
         inventory=verified_backup_authority.inventory,
         source_backup_manifest_sha256=(
@@ -19310,10 +19334,24 @@ class WorkspaceStore:
                 or not set(_backup_scope_override.closure.blob_sha256s).issubset(
                     inventory_digests
                 )
-                or _backup_scope_override.database
-                == self.paths.database.resolve(strict=False)
-                or _backup_scope_override.cas_root
-                == self.paths.root.resolve(strict=True)
+                or (
+                    _backup_scope_override.portable_materialization
+                    and (
+                        _backup_scope_override.database
+                        != self.paths.database.resolve(strict=True)
+                        or _backup_scope_override.cas_root
+                        != self.paths.root.resolve(strict=True)
+                    )
+                )
+                or (
+                    not _backup_scope_override.portable_materialization
+                    and (
+                        _backup_scope_override.database
+                        == self.paths.database.resolve(strict=False)
+                        or _backup_scope_override.cas_root
+                        == self.paths.root.resolve(strict=True)
+                    )
+                )
             ):
                 raise WorkspaceIntegrityError(
                     "immutable backup scope differs from its database, CAS, or closure"
@@ -19405,7 +19443,12 @@ class WorkspaceStore:
                 metadata = self._metadata(connection)
                 if str(metadata["project_id"]) != self.project_id:
                     raise WorkspaceIntegrityError("workspace project identity changed")
-                if str(metadata["root_identity"]) != self.paths.root_identity:
+                expected_root_identity = (
+                    _backup_scope_override.source_root_identity
+                    if scoped_backup
+                    else self.paths.root_identity
+                )
+                if str(metadata["root_identity"]) != expected_root_identity:
                     raise WorkspaceIntegrityError("workspace root identity changed")
                 authority_json = str(metadata["canonical_authority_json"])
                 if historical_schema6 or historical_schema7 or historical_schema8:

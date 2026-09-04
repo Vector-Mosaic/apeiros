@@ -183,6 +183,7 @@ class RhMissionCliTests(unittest.TestCase):
                 "owner-prepare-dot6-backup",
                 "owner-upgrade-dot6-status",
                 "owner-upgrade-dot6-successor",
+                "owner-create-asr0a-backup",
                 "host-bridge",
                 "orient",
                 "retrieve",
@@ -306,6 +307,115 @@ class RhMissionCliTests(unittest.TestCase):
             TOOL.deep_thaw(TOOL.project_operation_capabilities()),
         )
         self.assertEqual(result["data"]["canonical_effect"], "none")
+
+    def test_asr0a_owner_derives_fixed_paths_release_and_backup_identity(self) -> None:
+        self.assertNotIn("owner-create-asr0a-backup", TOOL._DOMAIN_COMMANDS)
+        with tempfile.TemporaryDirectory() as temporary:
+            state_root = Path(temporary) / "state"
+            workspace = state_root / "projects" / TOOL.DOT6_MISSION_ID
+            workspace.mkdir(parents=True)
+            request_path = Path(temporary) / "request.json"
+            request_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": TOOL.ASR0A_BACKUP_OWNER_REQUEST_SCHEMA_VERSION,
+                        "mission_id": TOOL.DOT6_MISSION_ID,
+                        "generation_id": "generation-0123456789abcdef",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            backup = SimpleNamespace(path=workspace / "backups" / "result")
+            report = object()
+            sealed_report = {
+                "schema_version": "mathematical_research.installed_current_backup.v1",
+                "manifest_sha256": "a" * 64,
+            }
+            with (
+                patch.object(TOOL, "MISSION_STATE_ROOT", state_root),
+                patch.object(
+                    TOOL,
+                    "_read_owner_release_commit",
+                    return_value="b" * 40,
+                ),
+                patch.object(
+                    TOOL,
+                    "create_installed_current_backup",
+                    return_value=(backup, report),
+                ) as create,
+                patch.object(TOOL, "asdict", return_value=sealed_report),
+            ):
+                stream = io.StringIO()
+                with redirect_stdout(stream):
+                    exit_code = TOOL.main(
+                        [
+                            "owner-create-asr0a-backup",
+                            "--request",
+                            str(request_path.resolve()),
+                            "--format",
+                            "json",
+                        ]
+                    )
+            self.assertEqual(exit_code, 0, stream.getvalue())
+            payload = json.loads(stream.getvalue())
+            self.assertEqual(payload["data"]["generation_id"], "generation-0123456789abcdef")
+            call = create.call_args.kwargs
+            self.assertEqual(call["backup_id"], "asr0a.generation-0123456789abcdef")
+            self.assertEqual(call["mission_id"], TOOL.DOT6_MISSION_ID)
+            self.assertEqual(call["project_id"], TOOL.DOT6_PROJECT_ID)
+            self.assertEqual(call["installed_release_root"], TOOL.REPO_ROOT)
+            self.assertEqual(call["executing_release_sha"], "b" * 40)
+            self.assertEqual(call["store"].paths.root, workspace.resolve())
+            self.assertEqual(call["cas"].root, workspace.resolve())
+
+    def test_asr0a_owner_rejects_caller_paths_and_open_request_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            request_path = Path(temporary) / "request.json"
+            base = {
+                "schema_version": TOOL.ASR0A_BACKUP_OWNER_REQUEST_SCHEMA_VERSION,
+                "mission_id": TOOL.DOT6_MISSION_ID,
+                "generation_id": "generation-0123456789abcdef",
+            }
+            request_path.write_text(json.dumps(base), encoding="utf-8")
+            stream = io.StringIO()
+            with redirect_stdout(stream):
+                exit_code = TOOL.main(
+                    [
+                        "owner-create-asr0a-backup",
+                        "--workspace-root",
+                        str(Path(temporary).resolve()),
+                        "--request",
+                        str(request_path.resolve()),
+                        "--format",
+                        "json",
+                    ]
+                )
+            self.assertEqual(exit_code, 2)
+            self.assertEqual(
+                json.loads(stream.getvalue())["errors"][0]["code"],
+                "invalid_invocation",
+            )
+
+            request_path.write_text(
+                json.dumps({**base, "closure_id": "caller-selected"}),
+                encoding="utf-8",
+            )
+            stream = io.StringIO()
+            with redirect_stdout(stream):
+                exit_code = TOOL.main(
+                    [
+                        "owner-create-asr0a-backup",
+                        "--request",
+                        str(request_path.resolve()),
+                        "--format",
+                        "json",
+                    ]
+                )
+            self.assertEqual(exit_code, 2)
+            self.assertIn(
+                "wrong closed shape",
+                json.loads(stream.getvalue())["errors"][0]["message"],
+            )
 
     def test_hidden_dot6_predecessor_backup_owner_forwards_one_closed_request(
         self,

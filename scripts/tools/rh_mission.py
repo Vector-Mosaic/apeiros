@@ -11,6 +11,7 @@ import signal
 import sqlite3
 import sys
 from contextlib import closing
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -42,7 +43,7 @@ from research_core.dot6_successor_upgrade import (  # noqa: E402
 from research_core.json_support import (  # noqa: E402
     loads_strict_json_object,
 )
-from research_core.evidence_store import IntegrityFreeze  # noqa: E402
+from research_core.evidence_store import EvidenceCAS, IntegrityFreeze  # noqa: E402
 from research_core.mission_operation_contract import (  # noqa: E402
     HISTORICAL_READ_OPERATIONS,
     MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
@@ -81,6 +82,7 @@ from research_core.workspace_recovery import (  # noqa: E402
     BACKUP_ID_RE,
     RecoveryError,
     RecoveryLifecycle,
+    create_installed_current_backup,
     verify_backup_set,
 )
 from research_core.workspace_store import (  # noqa: E402
@@ -118,9 +120,13 @@ DOT6_PREDECESSOR_BACKUP_PREPARE_REQUEST_SCHEMA_VERSION = (
 DOT6_SUCCESSOR_OWNER_REQUEST_SCHEMA_VERSION = (
     "mathematical_research.dot6_successor_owner_request.v1"
 )
+ASR0A_BACKUP_OWNER_REQUEST_SCHEMA_VERSION = (
+    "mathematical_research.asr0a_backup_owner_request.v1"
+)
 MISSION_RELEASE_RECORD_SCHEMA_VERSION = "wc.rh_mission_host_release.v1"
 MISSION_RELEASE_RECORD_RELATIVE_PATH = Path(".vector-mosaic-rh-mission-release.json")
 MISSION_RELEASE_RECORD_PATH = REPO_ROOT / MISSION_RELEASE_RECORD_RELATIVE_PATH
+MISSION_STATE_ROOT = Path("/example/research-state/rh-mission")
 MISSION_SEED_RELATIVE_PATH = Path(
     "systems/mathematical_research/contracts/rh_autonomous_mission_seed.v1.json"
 )
@@ -376,6 +382,13 @@ def _usage_contract() -> dict[str, Any]:
                 ),
             },
             {
+                "name": "owner-create-asr0a-backup",
+                "side_effects": (
+                    "publish one dormant current-schema full-CAS BackupSet under "
+                    "the fixed installed Mission root"
+                ),
+            },
+            {
                 "name": "host-bridge",
                 "side_effects": (
                     "Mission Host actions through the current Mission owner only"
@@ -414,10 +427,10 @@ def _usage_contract() -> dict[str, Any]:
             },
             {
                 "name": "--request",
-                "required": "all canonical semantic operations and host-bridge",
+                "required": "all canonical semantic, Host bridge, and owner operations",
                 "summary": (
-                    "Strict JSON file using the semantic request or trusted "
-                    "Host bridge schema for the selected verb."
+                    "Strict JSON file using the selected semantic, trusted Host "
+                    "bridge, or private owner schema."
                 ),
             },
             {
@@ -434,7 +447,10 @@ def _usage_contract() -> dict[str, Any]:
         "output_formats": ["text", "json"],
         "side_effects": {
             "writes_repo": False,
-            "writes_paths": ["caller-selected owner-authorized Mission workspace only"],
+            "writes_paths": [
+                "caller-selected owner-authorized Mission workspace only",
+                "fixed installed Mission BackupSet root for owner-create-asr0a-backup",
+            ],
             "network_access": "none",
             "canonical_effect": "none",
             "public_effect": "none",
@@ -578,6 +594,8 @@ def _parser() -> argparse.ArgumentParser:
     upgrade_status.add_argument("--request", required=True)
     upgrade = subparsers.add_parser("owner-upgrade-dot6-successor")
     upgrade.add_argument("--request", required=True)
+    asr0a_backup = subparsers.add_parser("owner-create-asr0a-backup")
+    asr0a_backup.add_argument("--request", required=True)
     bridge = subparsers.add_parser("host-bridge")
     bridge.add_argument("--request", required=True)
     bridge.add_argument("--response", required=True)
@@ -783,6 +801,63 @@ def _read_release_commit(release_root: Path) -> str:
 
 def _read_owner_release_commit() -> str:
     return _read_release_record_commit(MISSION_RELEASE_RECORD_PATH)
+
+
+def _run_owner_create_asr0a_backup(
+    arguments: argparse.Namespace,
+    options: Mapping[str, str | None],
+) -> Mapping[str, Any]:
+    if any(
+        options[name] is not None
+        for name in ("workspace_root", "project_id", "mission_id")
+    ):
+        raise ValueError(
+            "owner-create-asr0a-backup derives all workspace and project selectors"
+        )
+    request = _read_request(arguments.request)
+    if set(request) != {"schema_version", "mission_id", "generation_id"}:
+        raise ValueError("ASR-0A backup owner request has the wrong closed shape")
+    if request["schema_version"] != ASR0A_BACKUP_OWNER_REQUEST_SCHEMA_VERSION:
+        raise ValueError("ASR-0A backup owner request schema is not current")
+    mission_id = _require_exact_text(
+        request["mission_id"],
+        location="request.mission_id",
+    )
+    generation_id = _require_exact_text(
+        request["generation_id"],
+        location="request.generation_id",
+    )
+    if mission_id != DOT6_MISSION_ID:
+        raise ValueError("ASR-0A backup owner accepts only the fixed Mission")
+    if (
+        len(generation_id) > 128
+        or BACKUP_ID_RE.fullmatch(generation_id) is None
+    ):
+        raise ValueError("request.generation_id is not one portable opaque identity")
+
+    release_sha = _read_owner_release_commit()
+    workspace_root = MISSION_STATE_ROOT / "projects" / DOT6_MISSION_ID
+    paths = WorkspacePaths.from_root(workspace_root)
+    store = WorkspaceStore(paths, DOT6_PROJECT_ID)
+    cas = EvidenceCAS(paths)
+    backup_id = f"asr0a.{generation_id}"
+    try:
+        backup, report = create_installed_current_backup(
+            store=store,
+            cas=cas,
+            backup_id=backup_id,
+            mission_id=DOT6_MISSION_ID,
+            project_id=DOT6_PROJECT_ID,
+            installed_release_root=REPO_ROOT,
+            executing_release_sha=release_sha,
+        )
+    except RecoveryError as exc:
+        raise MissionInterfaceError(exc.code, str(exc)) from exc
+    return {
+        **asdict(report),
+        "generation_id": generation_id,
+        "backup_path": str(backup.path),
+    }
 
 
 def _run_owner_genesis(
@@ -2332,6 +2407,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             data = _run_owner_upgrade_dot6_status(arguments, options)
         elif verb == "owner-upgrade-dot6-successor":
             data = _run_owner_upgrade_dot6_successor(arguments, options)
+        elif verb == "owner-create-asr0a-backup":
+            data = _run_owner_create_asr0a_backup(arguments, options)
         elif verb == "host-bridge":
             data = _run_host_bridge(arguments, options)
         else:

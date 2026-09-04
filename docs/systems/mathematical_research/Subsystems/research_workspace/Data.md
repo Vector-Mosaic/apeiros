@@ -145,6 +145,12 @@ that snapshot, schema/migration history, source workspace, canonical authority,
 and external reconciliation facts. Rebackup after a crash retains the same
 operation owner and exact abandoned lease chain.
 
+For the dormant ASR-0A foundation, the installed current-schema owner selects
+the checkpoint and qualifying closure only from that copied database and emits
+the existing ordinary BackupSet. Portable verification of a moved read-only
+copy preserves the original source-root identity as provenance and returns no
+store, lease, takeover, or mutation capability.
+
 A restore is side-by-side and read-only until explicit takeover. Recovery
 reissues authority only from verified current successor facts and reconciles
 in-flight Attempts without relaunch. It cannot fabricate semantic content or a

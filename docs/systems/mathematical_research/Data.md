@@ -292,6 +292,17 @@ exact source workspace, and external reconciliation facts. A repeated rebackup
 after a crash retains one stable operation-owner identity and exact abandoned
 lease history.
 
+The dormant ASR-0A current-backup owner can create that same ordinary,
+root-bound BackupSet from an active schema-9 Mission in an authenticated
+installed release that has no Git metadata. It derives the latest completed
+checkpoint and one unambiguous current-head journaled closure from the same
+copied SQLite image, keeps the persisted canonical source commit distinct from
+the executing release SHA, and creates no writer lease or Mission, lifecycle,
+Host, or provider effect. A separate portable verifier may verify an exact
+read-only moved copy; it relaxes only materialized-root equality, retains the
+manifest-to-SQLite source-root provenance check, and returns scalar facts with
+no recovery or writer capability.
+
 Restore is side-by-side and read-only until an explicit takeover. It never
 auto-starts a Host, relaunches an Attempt, fabricates a checkpoint, or changes
 canonical state. Recovery reads current successor owner heads and exact

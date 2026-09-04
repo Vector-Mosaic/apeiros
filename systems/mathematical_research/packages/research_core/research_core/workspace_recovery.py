@@ -73,6 +73,7 @@ from .workspace_store import (
     _HISTORICAL_SCHEMA7_IMMUTABLE_SNAPSHOT_AUTHORITY,
     _HISTORICAL_SCHEMA8_IMMUTABLE_SNAPSHOT_AUTHORITY,
     _issue_recovery_backup_integrity_scope,
+    _latest_mission_checkpoint_from_connection,
     _validated_persisted_closure_authority_at_write,
 )
 
@@ -368,30 +369,39 @@ def _remove_windows_write_deny(root: Path, *, recursive: bool = False) -> None:
 def _verify_windows_write_denied(root: Path, *, deny_delete: bool = True) -> None:
     if os.name != "nt":
         return
-    probe = root / f".read-only-probe-{uuid.uuid4().hex}"
-    descriptor: int | None = None
-    try:
-        descriptor = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except PermissionError:
-        return
-    except OSError as exc:
+    directories = (root, *(item for item in root.rglob("*") if item.is_dir()))
+    for directory in directories:
+        probe = directory / f".read-only-probe-{uuid.uuid4().hex}"
+        descriptor: int | None = None
+        try:
+            descriptor = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except PermissionError:
+            continue
+        except OSError as exc:
+            raise RecoveryError(
+                "restore_not_physically_read_only",
+                f"unable to verify the recovery ACL: {exc}",
+            ) from exc
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+        try:
+            _remove_windows_write_deny(root, recursive=True)
+            probe.unlink(missing_ok=True)
+            _apply_windows_write_deny(root, deny_delete=deny_delete)
+        finally:
+            _force_owner_read_only_tree(root, apply_windows_acl=False)
         raise RecoveryError(
             "restore_not_physically_read_only",
-            f"unable to verify the recovery ACL: {exc}",
-        ) from exc
-    finally:
-        if descriptor is not None:
-            os.close(descriptor)
-    try:
-        _remove_windows_write_deny(root)
-        probe.unlink(missing_ok=True)
-        _apply_windows_write_deny(root, deny_delete=deny_delete)
-    finally:
-        _force_owner_read_only_tree(root, apply_windows_acl=False)
-    raise RecoveryError(
-        "restore_not_physically_read_only",
-        "recovery-owned Windows root still permits file creation",
-    )
+            "recovery-owned Windows tree still permits directory file creation",
+        )
+
+
+def _write_bit_present(modes: Iterable[int]) -> bool:
+    """Platform-neutral adapter for POSIX closed-tree mode verification."""
+
+    writable = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+    return any(stat.S_IMODE(mode) & writable for mode in modes)
 
 
 def _force_owner_read_only_tree(root: Path, *, apply_windows_acl: bool = True) -> None:
@@ -439,10 +449,8 @@ def _protect_closed_tree(root: Path, *, deny_delete: bool = True) -> None:
 
 
 def _verify_closed_tree_protection(root: Path, *, deny_delete: bool = True) -> None:
-    if any(
-        stat.S_IMODE(item.stat().st_mode) & stat.S_IWUSR
-        for item in root.rglob("*")
-        if item.is_file()
+    if _write_bit_present(
+        item.stat().st_mode for item in root.rglob("*") if item.is_file()
     ):
         raise RecoveryError(
             "recovery_tree_mutable",
@@ -450,9 +458,7 @@ def _verify_closed_tree_protection(root: Path, *, deny_delete: bool = True) -> N
         )
     if os.name != "nt":
         directories = (root, *(item for item in root.rglob("*") if item.is_dir()))
-        if any(
-            stat.S_IMODE(path.stat().st_mode) & stat.S_IWUSR for path in directories
-        ):
+        if _write_bit_present(path.stat().st_mode for path in directories):
             raise RecoveryError(
                 "recovery_tree_mutable",
                 "recovery-owned closed tree contains an owner-writable directory",
@@ -1230,6 +1236,68 @@ class BackupSet:
     manifest: BackupManifest
 
 
+@dataclass(frozen=True, slots=True)
+class PortableBackupVerificationReport:
+    """Closed facts from full semantic verification of one moved BackupSet."""
+
+    schema_version: str
+    backup_schema_version: int
+    backup_id: str
+    manifest_sha256: str
+    database_sha256: str
+    database_length: int
+    source_root_identity: str
+    project_id: str
+    project_commit: int
+    project_root_digest: str
+    transition_head: str | None
+    canonical_path: str
+    canonical_sha256: str
+    canonical_source_commit: str
+    closure_id: str
+    closure_sha256: str
+    cas_object_count: int
+    cas_total_bytes: int
+    checkpoint_id: str | None
+    checkpoint_sha256: str | None
+    checkpoint_project_commit: int | None
+    structural_verification_passed: bool
+    semantic_verification_passed: bool
+    read_only_tree_verified: bool
+    capability_bearing_values_returned: bool
+
+
+@dataclass(frozen=True, slots=True)
+class InstalledCurrentBackupReport:
+    """Closed facts from the installed current-schema BackupSet owner."""
+
+    schema_version: str
+    backup_id: str
+    manifest_sha256: str
+    mission_id: str
+    project_id: str
+    executing_release_sha: str
+    installed_release_record_sha256: str
+    installed_release_bundle_sha256: str
+    canonical_source_commit: str
+    database_project_commit: int
+    database_root_digest: str
+    database_transition_head: str | None
+    checkpoint_id: str
+    checkpoint_sha256: str
+    checkpoint_project_commit: int
+    closure_id: str
+    closure_sha256: str
+    cas_inventory_contract: str
+    cas_object_count: int
+    cas_total_bytes: int
+    writer_leases_created: int
+    mission_mutations: int
+    lifecycle_mutations: int
+    host_effects: int
+    provider_effects: int
+
+
 def _is_current_takeover_contract(manifest: BackupManifest) -> bool:
     store = manifest.store
     return (
@@ -1252,6 +1320,8 @@ class _VerifiedBackupIntegrityAuthority:
     backup_path: Path
     database: Path
     cas_root: Path
+    source_root_identity: str
+    portable_materialization: bool
     closure: ClosureManifest
     inventory: tuple[BlobRecord, ...]
     source_backup_manifest_sha256: str
@@ -1280,6 +1350,8 @@ class _VerifiedBackupIntegrityAuthority:
             or not set(self.closure.blob_sha256s).issubset(
                 {item.sha256 for item in self.inventory}
             )
+            or SHA256_RE.fullmatch(self.source_root_identity) is None
+            or type(self.portable_materialization) is not bool
         ):
             raise ValueError("verified backup integrity authority is malformed")
         _require_digest(
@@ -1316,6 +1388,8 @@ class _VerifiedBackupIntegrityAuthority:
                 backup_path=self.backup_path,
                 database=self.database,
                 cas_root=self.cas_root,
+                source_root_identity=self.source_root_identity,
+                portable_materialization=self.portable_materialization,
                 closure=self.closure,
                 inventory=self.inventory,
                 source_backup_manifest_sha256=self.source_backup_manifest_sha256,
@@ -1341,6 +1415,8 @@ class _VerifiedBackupIntegrityAuthority:
                     backup_path=self.backup_path,
                     database=self.database,
                     cas_root=self.cas_root,
+                    source_root_identity=self.source_root_identity,
+                    portable_materialization=self.portable_materialization,
                     closure=self.closure,
                     inventory=self.inventory,
                     source_backup_manifest_sha256=(self.source_backup_manifest_sha256),
@@ -1366,6 +1442,8 @@ def _verified_backup_integrity_authority_payload(
     backup_path: Path,
     database: Path,
     cas_root: Path,
+    source_root_identity: str,
+    portable_materialization: bool,
     closure: ClosureManifest,
     inventory: tuple[BlobRecord, ...],
     source_backup_manifest_sha256: str,
@@ -1382,6 +1460,8 @@ def _verified_backup_integrity_authority_payload(
         "backup_path": str(backup_path),
         "database": str(database),
         "cas_root": str(cas_root),
+        "source_root_identity": source_root_identity,
+        "portable_materialization": portable_materialization,
         "closure": closure.to_payload(),
         "inventory": [item.to_payload() for item in inventory],
         "source_backup_manifest_sha256": source_backup_manifest_sha256,
@@ -1401,6 +1481,8 @@ def _verified_backup_integrity_authority_seal(
     backup_path: Path,
     database: Path,
     cas_root: Path,
+    source_root_identity: str,
+    portable_materialization: bool,
     closure: ClosureManifest,
     inventory: tuple[BlobRecord, ...],
     source_backup_manifest_sha256: str,
@@ -1422,6 +1504,8 @@ def _verified_backup_integrity_authority_seal(
                     backup_path=backup_path,
                     database=database,
                     cas_root=cas_root,
+                    source_root_identity=source_root_identity,
+                    portable_materialization=portable_materialization,
                     closure=closure,
                     inventory=inventory,
                     source_backup_manifest_sha256=source_backup_manifest_sha256,
@@ -1840,6 +1924,46 @@ def _canonical_binding_from_database(
             raise RecoveryError(
                 "workspace_canonical_binding_invalid",
                 "copied WorkspaceStore metadata is absent",
+            )
+        return _canonical_binding_from_metadata(
+            metadata,
+            source_commit=source_commit,
+        )
+    finally:
+        connection.close()
+
+
+def _canonical_binding_from_installed_snapshot(database: Path) -> CanonicalBinding:
+    """Read the canonical source commit from copied schema-9 authority."""
+
+    connection = open_snapshot_connection(database)
+    try:
+        metadata = connection.execute(
+            "SELECT * FROM workspace_metadata WHERE singleton = 1"
+        ).fetchone()
+        if metadata is None:
+            raise RecoveryError(
+                "workspace_canonical_binding_invalid",
+                "copied WorkspaceStore metadata is absent",
+            )
+        try:
+            authority_raw = str(metadata["canonical_authority_json"]).encode("utf-8")
+            authority = loads_strict_json_object(authority_raw)
+            source_commit = authority["source_commit"]
+        except (KeyError, TypeError, ValueError, UnicodeDecodeError) as exc:
+            raise RecoveryError(
+                "workspace_canonical_binding_invalid",
+                "copied schema-9 authority has no exact source commit",
+            ) from exc
+        if (
+            authority.get("binding_version") != 2
+            or canonical_json_bytes(authority) != authority_raw
+            or not isinstance(source_commit, str)
+            or re.fullmatch(r"[0-9a-f]{40}", source_commit) is None
+        ):
+            raise RecoveryError(
+                "workspace_canonical_binding_invalid",
+                "copied schema-9 authority source commit is invalid",
             )
         return _canonical_binding_from_metadata(
             metadata,
@@ -3619,6 +3743,173 @@ def _existing_rebackup_stage(
     return expected_stage, "partial"
 
 
+@dataclass(frozen=True, slots=True)
+class _SelectedJournaledClosure:
+    closure: ClosureManifest
+    project_commit: int
+
+
+def _select_newest_journaled_closure(
+    candidates: Sequence[_SelectedJournaledClosure],
+) -> _SelectedJournaledClosure:
+    if not candidates:
+        raise RecoveryError(
+            "qualifying_closure_absent",
+            "copied schema-9 snapshot has no current-head journaled closure",
+        )
+    ordered = sorted(
+        candidates,
+        key=lambda item: (-item.project_commit, item.closure.closure_id),
+    )
+    newest = ordered[0]
+    if sum(item.project_commit == newest.project_commit for item in ordered) != 1:
+        raise RecoveryError(
+            "closure_order_ambiguous",
+            "newest qualifying closures share one authoritative project commit",
+        )
+    return newest
+
+
+def _closure_root_matches_current_head(
+    connection: sqlite3.Connection,
+    closure: ClosureManifest,
+) -> bool:
+    root = closure.root
+    if root.target_revision is None:
+        return False
+    root_members = tuple(
+        member
+        for member in closure.members
+        if member.kind == root.target_kind
+        and member.member_id == root.target_id
+        and member.revision == root.target_revision
+    )
+    if len(root_members) != 1:
+        return False
+    table_binding = {
+        "mission": ("mission_head", "object_id"),
+        "context": ("context_head", "object_id"),
+        "session": ("session_head", "object_id"),
+        "candidate": ("candidate_head", "object_id"),
+        "evidence": ("evidence_item_head", "evidence_id"),
+    }.get(root.target_kind)
+    if table_binding is None:
+        return False
+    table, identity_column = table_binding
+    row = connection.execute(
+        f"SELECT revision, payload_digest FROM {table} WHERE {identity_column} = ?",
+        (root.target_id,),
+    ).fetchone()
+    return bool(
+        row is not None
+        and int(row["revision"]) == root.target_revision
+        and str(row["payload_digest"]) == root_members[0].payload_sha256
+    )
+
+
+def _newest_journaled_closure_from_snapshot(
+    database: Path,
+) -> _SelectedJournaledClosure:
+    """Select one newest current-head closure from an immutable schema-9 cut."""
+
+    connection = open_snapshot_connection(database)
+    try:
+        candidates: list[_SelectedJournaledClosure] = []
+        for row in connection.execute(
+            "SELECT * FROM closure_manifest ORDER BY closure_id"
+        ):
+            closure_id = str(row["closure_id"])
+            try:
+                closure = _closure_from_persisted_row(row)
+                origin = _validated_persisted_closure_authority_at_write(
+                    connection,
+                    closure_id=closure_id,
+                )
+            except (EvidenceStoreError, RecoveryError, WorkspaceIntegrityError):
+                continue
+            if (
+                origin.closure_digest == closure.manifest_sha256
+                and origin.canonical_effect == "none"
+                and _closure_root_matches_current_head(connection, closure)
+            ):
+                candidates.append(
+                    _SelectedJournaledClosure(
+                        closure=closure,
+                        project_commit=origin.project_commit_no,
+                    )
+                )
+        return _select_newest_journaled_closure(candidates)
+    finally:
+        connection.close()
+
+
+def _installed_current_snapshot_facts(
+    database: Path,
+    *,
+    mission_id: str,
+    project_id: str,
+) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
+    connection = open_snapshot_connection(database)
+    try:
+        version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        metadata = connection.execute(
+            "SELECT * FROM workspace_metadata WHERE singleton = 1"
+        ).fetchone()
+        if (
+            version != 9
+            or metadata is None
+            or int(metadata["schema_version"]) != 9
+            or str(metadata["operating_mode"]) != "mission_runtime"
+            or str(metadata["project_id"]) != project_id
+            or str(metadata["lifecycle"]) != RecoveryLifecycle.ACTIVE.value
+            or metadata["current_writer_epoch"] is None
+        ):
+            raise RecoveryError(
+                "installed_backup_source_inactive",
+                "installed current backup requires one active schema-9 Mission store",
+            )
+        mission = connection.execute(
+            "SELECT r.payload_json FROM mission_head AS h "
+            "JOIN mission_revision AS r ON r.object_id = h.object_id "
+            "AND r.revision = h.revision WHERE h.object_id = ?",
+            (mission_id,),
+        ).fetchone()
+        if mission is None:
+            raise RecoveryError(
+                "installed_backup_mission_absent",
+                "requested fixed Mission is absent from the copied snapshot",
+            )
+        try:
+            mission_payload = loads_strict_json_object(str(mission["payload_json"]))
+        except (TypeError, ValueError, UnicodeDecodeError) as exc:
+            raise RecoveryError(
+                "installed_backup_mission_invalid",
+                "copied Mission head is not strict JSON",
+            ) from exc
+        if (
+            mission_payload.get("mission_id") != mission_id
+            or mission_payload.get("project_id") != project_id
+        ):
+            raise RecoveryError(
+                "installed_backup_mission_invalid",
+                "copied Mission head has another Mission or project identity",
+            )
+        checkpoint = _latest_mission_checkpoint_from_connection(
+            connection,
+            mission_id,
+        )
+        if checkpoint is None:
+            raise RecoveryError(
+                "checkpoint_absent",
+                "active Mission snapshot has no completed continuation checkpoint",
+            )
+        return dict(metadata), checkpoint
+    except WorkspaceIntegrityError as exc:
+        raise RecoveryError("checkpoint_invalid", str(exc)) from exc
+    finally:
+        connection.close()
+
+
 def create_bound_backup(
     *,
     store: WorkspaceStore,
@@ -3713,6 +4004,224 @@ def create_bound_backup(
         )
     except Exception:
         _remove_tree(stage, owned_parent=root, ignore_errors=True)
+        _remove_tree(
+            restore_test_root,
+            owned_parent=recovery_root,
+            ignore_errors=True,
+        )
+        raise
+
+
+def create_installed_current_backup(
+    *,
+    store: WorkspaceStore,
+    cas: EvidenceCAS,
+    backup_id: str,
+    mission_id: str,
+    project_id: str,
+    installed_release_root: Path | str,
+    executing_release_sha: str,
+    fault_hook: Any | None = None,
+) -> tuple[BackupSet, InstalledCurrentBackupReport]:
+    """Create one current BackupSet under authenticated installed-release authority."""
+
+    if not isinstance(store, WorkspaceStore):
+        raise RecoveryError(
+            "workspace_store_required",
+            "installed backup requires the owning WorkspaceStore",
+        )
+    if cas.root != store.paths.root:
+        raise RecoveryError(
+            "workspace_root_mismatch",
+            "CAS and WorkspaceStore roots differ",
+        )
+    if store.project_id != project_id:
+        raise RecoveryError(
+            "workspace_project_mismatch",
+            "WorkspaceStore belongs to another project",
+        )
+    if not isinstance(mission_id, str) or not mission_id:
+        raise RecoveryError("invalid_mission_id", "Mission identity is required")
+    if not BACKUP_ID_RE.fullmatch(backup_id):
+        raise RecoveryError("invalid_backup_id", "backup ID is not portable")
+    if (
+        not isinstance(executing_release_sha, str)
+        or re.fullmatch(r"[0-9a-f]{40}", executing_release_sha) is None
+    ):
+        raise RecoveryError(
+            "installed_release_invalid",
+            "executing installed-release SHA is invalid",
+        )
+
+    from .mission_attempt_runtime import (
+        FormalAttemptBridgeError,
+        installed_release_source_digest,
+    )
+
+    release_root = Path(installed_release_root).resolve(strict=True)
+    release_record = release_root / ".vector-mosaic-rh-mission-release.json"
+
+    def authenticate_release() -> tuple[str, str]:
+        try:
+            record_sha256_before, record_length_before = _sha256_file(release_record)
+            bundle_sha256 = installed_release_source_digest(
+                release_root,
+                executing_release_sha,
+            )
+            record_sha256, record_length = _sha256_file(release_record)
+        except (FormalAttemptBridgeError, OSError) as exc:
+            raise RecoveryError("installed_release_invalid", str(exc)) from exc
+        if (record_sha256_before, record_length_before) != (
+            record_sha256,
+            record_length,
+        ):
+            raise RecoveryError(
+                "installed_release_changed",
+                "installed release record changed during authentication",
+            )
+        return bundle_sha256, record_sha256
+
+    bundle_sha256, record_sha256 = authenticate_release()
+    store.paths.revalidate_physical(require_root=True, require_database=True)
+    backup_root = store.paths.backups
+    recovery_root = store.paths.recovery
+    final = _contained(backup_root, backup_root / backup_id)
+    if final.exists():
+        raise RecoveryError("backup_exists", "backup set already exists")
+    stage = _contained(
+        backup_root,
+        backup_root / f".stage-{backup_id}-{uuid.uuid4().hex}",
+    )
+    restore_test_root = _contained(
+        recovery_root,
+        recovery_root / f".restore-test-{backup_id}-{uuid.uuid4().hex}",
+    )
+    stage.mkdir(mode=0o700)
+    try:
+        database = stage / "workspace.sqlite3"
+        backup_report = store.export_verified_backup(database)
+        if backup_report.target.resolve() != database.resolve():
+            raise RecoveryError(
+                "workspace_store_changed",
+                "WorkspaceStore backup report names another target",
+            )
+        _sqlite_integrity(database)
+        sqlite_sha256, sqlite_length = _sha256_file(database)
+        if (sqlite_sha256, sqlite_length) != (
+            backup_report.backup_sha256,
+            backup_report.byte_length,
+        ):
+            raise RecoveryError(
+                "workspace_store_changed",
+                "WorkspaceStore backup report differs from exported bytes",
+            )
+        if fault_hook is not None:
+            fault_hook("after_sqlite_snapshot", stage, backup_report)
+
+        metadata, checkpoint = _installed_current_snapshot_facts(
+            database,
+            mission_id=mission_id,
+            project_id=project_id,
+        )
+        selected = _newest_journaled_closure_from_snapshot(database)
+        canonical = _canonical_binding_from_installed_snapshot(database)
+        _verify_installed_release_canonical_binding(
+            canonical,
+            release_root,
+            exact_source_commit=canonical.source_commit,
+        )
+        persisted = _load_persisted_backup_evidence(
+            database,
+            closure_id=selected.closure.closure_id,
+            cas=cas,
+            cas_inventory_contract=_COMMITTED_BLOB_CAS_INVENTORY,
+        )
+        if persisted.closure != selected.closure:
+            raise RecoveryError(
+                "backup_closure_invalid",
+                "selected closure changed within the immutable copied snapshot",
+            )
+        store_binding = _store_binding(store, backup_report, database)
+        for record in persisted.inventory:
+            source = cas.path_for_digest(record.sha256)
+            target = _contained(stage, stage / record.logical_path)
+            _copy_verified(source, target, record.sha256, record.length, read_only=True)
+
+        final_bundle_sha256, final_record_sha256 = authenticate_release()
+        if (final_bundle_sha256, final_record_sha256) != (
+            bundle_sha256,
+            record_sha256,
+        ):
+            raise RecoveryError(
+                "installed_release_changed",
+                "installed release identity changed during backup construction",
+            )
+        _verify_installed_release_canonical_binding(
+            canonical,
+            release_root,
+            exact_source_commit=canonical.source_commit,
+        )
+        backup = _publish_bound_backup_stage(
+            stage=stage,
+            final=final,
+            backup_root=backup_root,
+            recovery_root=recovery_root,
+            restore_test_root=restore_test_root,
+            backup_id=backup_id,
+            store_binding=store_binding,
+            canonical=canonical,
+            persisted=persisted,
+            sqlite_sha256=sqlite_sha256,
+            sqlite_length=sqlite_length,
+            fault_hook=fault_hook,
+        )
+        post_bundle_sha256, post_record_sha256 = authenticate_release()
+        if (post_bundle_sha256, post_record_sha256) != (
+            bundle_sha256,
+            record_sha256,
+        ):
+            raise RecoveryError(
+                "installed_release_changed",
+                "installed release identity changed before result sealing",
+            )
+        _verify_installed_release_canonical_binding(
+            canonical,
+            release_root,
+            exact_source_commit=canonical.source_commit,
+        )
+        return backup, InstalledCurrentBackupReport(
+            schema_version="mathematical_research.installed_current_backup.v1",
+            backup_id=backup.manifest.backup_id,
+            manifest_sha256=backup.manifest.manifest_sha256,
+            mission_id=mission_id,
+            project_id=project_id,
+            executing_release_sha=executing_release_sha,
+            installed_release_record_sha256=record_sha256,
+            installed_release_bundle_sha256=bundle_sha256,
+            canonical_source_commit=canonical.source_commit,
+            database_project_commit=int(metadata["current_project_commit"]),
+            database_root_digest=str(metadata["current_root_digest"]),
+            database_transition_head=(
+                str(metadata["transition_head_digest"])
+                if metadata["transition_head_digest"] is not None
+                else None
+            ),
+            checkpoint_id=str(checkpoint["checkpoint_id"]),
+            checkpoint_sha256=str(checkpoint["payload_digest"]),
+            checkpoint_project_commit=int(checkpoint["project_commit_no"]),
+            closure_id=selected.closure.closure_id,
+            closure_sha256=selected.closure.manifest_sha256,
+            cas_inventory_contract=persisted.cas_inventory_contract,
+            cas_object_count=len(persisted.inventory),
+            cas_total_bytes=sum(item.length for item in persisted.inventory),
+            writer_leases_created=0,
+            mission_mutations=0,
+            lifecycle_mutations=0,
+            host_effects=0,
+            provider_effects=0,
+        )
+    except Exception:
+        _remove_tree(stage, owned_parent=backup_root, ignore_errors=True)
         _remove_tree(
             restore_test_root,
             owned_parent=recovery_root,
@@ -4446,7 +4955,38 @@ def _manifest_from_payload(payload: Mapping[str, Any]) -> BackupManifest:
     )
 
 
-def verify_backup_set(backup_directory: Path | str) -> BackupSet:
+def _validate_backup_relative_paths(relative_paths: Iterable[str]) -> None:
+    """Reject ambiguous path spellings before comparing a closed file set."""
+
+    exact: set[str] = set()
+    folded: dict[str, str] = {}
+    for raw in relative_paths:
+        if not isinstance(raw, str) or not raw or "\\" in raw:
+            raise RecoveryError(
+                "backup_path_collision",
+                "backup closure contains a non-canonical relative path",
+            )
+        normalized = Path(raw).as_posix()
+        if normalized != raw or any(part in {"", ".", ".."} for part in raw.split("/")):
+            raise RecoveryError(
+                "backup_path_collision",
+                "backup closure contains a non-canonical relative path",
+            )
+        key = raw.casefold()
+        if raw in exact or (key in folded and folded[key] != raw):
+            raise RecoveryError(
+                "backup_path_collision",
+                "backup closure contains duplicate or case-colliding paths",
+            )
+        exact.add(raw)
+        folded[key] = raw
+
+
+def _verify_backup_tree_contents(
+    backup_directory: Path | str,
+    *,
+    enforce_source_location: bool,
+) -> BackupSet:
     provided = Path(backup_directory)
     if provided.is_symlink():
         raise RecoveryError("backup_incomplete", "backup root may not be a symlink")
@@ -4467,11 +5007,12 @@ def verify_backup_set(backup_directory: Path | str) -> BackupSet:
         raise RecoveryError(
             "backup_manifest_invalid", f"manifest parse failed: {exc}"
         ) from exc
-    owning_paths = _workspace_paths_for_backup(root, manifest.backup_id)
-    if owning_paths.root_identity != manifest.store.root_identity:
-        raise RecoveryError(
-            "backup_store_binding_invalid", "backup moved to another workspace root"
-        )
+    if enforce_source_location:
+        owning_paths = _workspace_paths_for_backup(root, manifest.backup_id)
+        if owning_paths.root_identity != manifest.store.root_identity:
+            raise RecoveryError(
+                "backup_store_binding_invalid", "backup moved to another workspace root"
+            )
     _assert_plain_tree(root, code="backup_manifest_invalid")
     if (
         not manifest.complete
@@ -4621,6 +5162,7 @@ def verify_backup_set(backup_directory: Path | str) -> BackupSet:
             )
         expected_files.add(blob_path.resolve())
     actual_files: set[Path] = set()
+    relative_paths: list[str] = []
     for item in root.rglob("*"):
         if item.is_symlink():
             raise RecoveryError(
@@ -4628,6 +5170,8 @@ def verify_backup_set(backup_directory: Path | str) -> BackupSet:
             )
         if item.is_file():
             actual_files.add(item.resolve())
+            relative_paths.append(item.relative_to(root).as_posix())
+    _validate_backup_relative_paths(relative_paths)
     if actual_files != expected_files:
         unexpected = sorted(
             path.relative_to(root).as_posix() for path in actual_files - expected_files
@@ -4643,9 +5187,19 @@ def verify_backup_set(backup_directory: Path | str) -> BackupSet:
     return BackupSet(path=root, manifest=manifest)
 
 
+def verify_backup_set(backup_directory: Path | str) -> BackupSet:
+    """Verify one BackupSet at its original source-root-bound location."""
+
+    return _verify_backup_tree_contents(
+        backup_directory,
+        enforce_source_location=True,
+    )
+
+
 def _issue_verified_backup_integrity_authority(
     backup: BackupSet,
     *,
+    portable_materialization: bool = False,
     migration_result: object | None = None,
     migration_plan: OfflineMigrationPlan | None = None,
     snapshot_root: Path | None = None,
@@ -4660,7 +5214,20 @@ def _issue_verified_backup_integrity_authority(
             "verified_backup_required",
             "backup integrity authority requires an exact BackupSet",
         )
-    verified = verify_backup_set(backup.path)
+    if type(portable_materialization) is not bool:
+        raise RecoveryError(
+            "verified_backup_required",
+            "portable materialization selector must be a boolean",
+        )
+    if portable_materialization and migration_result is not None:
+        raise RecoveryError(
+            "migration_result_invalid",
+            "portable verification cannot issue migration authority",
+        )
+    verified = _verify_backup_tree_contents(
+        backup.path,
+        enforce_source_location=not portable_materialization,
+    )
     if verified != backup:
         raise RecoveryError(
             "stale_backup",
@@ -4823,6 +5390,8 @@ def _issue_verified_backup_integrity_authority(
         backup_path=backup_path,
         database=database,
         cas_root=cas_root,
+        source_root_identity=verified.manifest.store.root_identity,
+        portable_materialization=portable_materialization,
         closure=verified.manifest.closure,
         inventory=inventory,
         source_backup_manifest_sha256=verified.manifest.manifest_sha256,
@@ -4839,6 +5408,8 @@ def _issue_verified_backup_integrity_authority(
         backup_path=backup_path,
         database=database,
         cas_root=cas_root,
+        source_root_identity=verified.manifest.store.root_identity,
+        portable_materialization=portable_materialization,
         closure=verified.manifest.closure,
         inventory=inventory,
         source_backup_manifest_sha256=verified.manifest.manifest_sha256,
@@ -4883,7 +5454,10 @@ def _verify_recovery_snapshot_semantics(
             "backup_integrity_authority_stale",
             "backup snapshot changed after integrity authority issuance",
         )
-    source = verify_backup_set(authority.backup_path)
+    source = _verify_backup_tree_contents(
+        authority.backup_path,
+        enforce_source_location=not authority.portable_materialization,
+    )
     if (
         source.manifest.manifest_sha256 != authority.source_backup_manifest_sha256
         or source.manifest.closure != authority.closure
@@ -4928,9 +5502,13 @@ def _verify_recovery_snapshot_semantics(
             "migration_result_invalid",
             "ordinary BackupSet verification cannot consume migration leases",
         )
-    owning_paths = _workspace_paths_for_backup(
-        source.path,
-        source.manifest.backup_id,
+    owning_paths = (
+        WorkspacePaths.from_root(source.path)
+        if authority.portable_materialization
+        else _workspace_paths_for_backup(
+            source.path,
+            source.manifest.backup_id,
+        )
     )
     store = WorkspaceStore(
         owning_paths,
@@ -4996,7 +5574,13 @@ def _verify_recovery_snapshot_semantics(
                 "backup snapshot changed during semantic verification",
             )
         return binding
-    except WorkspaceIntegrityError as exc:
+    except (
+        EvidenceStoreError,
+        KeyError,
+        TypeError,
+        ValueError,
+        WorkspaceIntegrityError,
+    ) as exc:
         raise RecoveryError("backup_semantic_integrity_failed", str(exc)) from exc
     finally:
         connection.close()
@@ -5053,6 +5637,115 @@ def _verify_backup_set_semantic(backup: BackupSet) -> BackupSet:
             "full Store integrity report differs from the BackupSet binding",
         )
     return verified
+
+
+def _latest_checkpoint_identity_from_snapshot(
+    database: Path,
+) -> tuple[str, str, int] | None:
+    """Return the newest validated checkpoint identity from one immutable cut."""
+
+    connection = open_snapshot_connection(database)
+    try:
+        row = connection.execute(
+            "SELECT mission_id FROM continuation_checkpoint "
+            "ORDER BY project_commit_no DESC, checkpoint_id DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None
+        checkpoint = _latest_mission_checkpoint_from_connection(
+            connection,
+            str(row["mission_id"]),
+        )
+        if checkpoint is None:
+            raise RecoveryError(
+                "checkpoint_absent",
+                "checkpoint selection changed within an immutable snapshot",
+            )
+        return (
+            str(checkpoint["checkpoint_id"]),
+            str(checkpoint["payload_digest"]),
+            int(checkpoint["project_commit_no"]),
+        )
+    except WorkspaceIntegrityError as exc:
+        raise RecoveryError("checkpoint_invalid", str(exc)) from exc
+    finally:
+        connection.close()
+
+
+def verify_portable_backup_set(
+    backup_directory: Path | str,
+) -> PortableBackupVerificationReport:
+    """Fully verify one read-only BackupSet independently of its materialized root."""
+
+    try:
+        backup = _verify_backup_tree_contents(
+            backup_directory,
+            enforce_source_location=False,
+        )
+        authority = _issue_verified_backup_integrity_authority(
+            backup,
+            portable_materialization=True,
+        )
+        binding = _verify_recovery_snapshot_semantics(authority)
+        reread = _verify_backup_tree_contents(
+            backup.path,
+            enforce_source_location=False,
+        )
+    except RecoveryError as exc:
+        if exc.code in {
+            "backup_evidence_mutable",
+            "recovery_tree_mutable",
+            "restore_not_physically_read_only",
+        }:
+            raise RecoveryError(
+                "backup_tree_protection_invalid",
+                "portable BackupSet is not a complete read-only tree",
+            ) from exc
+        if exc.code in {
+            "backup_closure_invalid",
+            "backup_evidence_metadata_invalid",
+            "checkpoint_invalid",
+            "persisted_deletion_invalid",
+        }:
+            raise RecoveryError(
+                "backup_semantic_integrity_failed",
+                "portable BackupSet semantic state is invalid",
+            ) from exc
+        raise
+    if binding != reread.manifest.store:
+        raise RecoveryError(
+            "backup_store_binding_invalid",
+            "full Store integrity report differs from the portable BackupSet binding",
+        )
+    checkpoint = _latest_checkpoint_identity_from_snapshot(authority.database)
+    manifest = reread.manifest
+    return PortableBackupVerificationReport(
+        schema_version="mathematical_research.portable_backup_verification.v1",
+        backup_schema_version=manifest.store.schema_version,
+        backup_id=manifest.backup_id,
+        manifest_sha256=manifest.manifest_sha256,
+        database_sha256=manifest.sqlite_sha256,
+        database_length=manifest.sqlite_length,
+        source_root_identity=manifest.store.root_identity,
+        project_id=manifest.store.project_id,
+        project_commit=manifest.store.project_commit_id,
+        project_root_digest=manifest.store.project_root_digest,
+        transition_head=manifest.store.transition_head,
+        canonical_path=manifest.canonical.path,
+        canonical_sha256=manifest.canonical.sha256,
+        canonical_source_commit=manifest.canonical.source_commit,
+        closure_id=manifest.closure.closure_id,
+        closure_sha256=manifest.closure.manifest_sha256,
+        cas_object_count=len(manifest.evidence_inventory),
+        cas_total_bytes=sum(item.length for item in manifest.evidence_inventory),
+        checkpoint_id=checkpoint[0] if checkpoint is not None else None,
+        checkpoint_sha256=checkpoint[1] if checkpoint is not None else None,
+        checkpoint_project_commit=(checkpoint[2] if checkpoint is not None else None),
+        structural_verification_passed=True,
+        semantic_verification_passed=True,
+        read_only_tree_verified=True,
+        capability_bearing_values_returned=False,
+    )
 
 
 def _verify_backup_for_trust_transition(backup: BackupSet) -> BackupSet:

@@ -10,15 +10,18 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from dataclasses import replace
+from dataclasses import FrozenInstanceError, fields, replace
 from pathlib import Path
 from unittest.mock import patch
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = Path(__file__).resolve().parents[5]
+WORKSTATION_PACKAGES_ROOT = REPO_ROOT / "systems" / "workstation_control" / "packages"
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
+if str(WORKSTATION_PACKAGES_ROOT) not in sys.path:
+    sys.path.insert(0, str(WORKSTATION_PACKAGES_ROOT))
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -31,8 +34,11 @@ from research_core.evidence_store import EvidenceCAS  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.mission_executive import (  # noqa: E402
     OwnerRevisionRef,
+    ResolvedOwnerRevision,
+    prepare_direct_continuation_checkpoint,
     prepare_direct_executive_epoch_authorized_event,
     prepare_direct_executive_epoch_bound_event,
+    prepare_direct_executive_epoch_checkpointed_event,
     reissue_direct_executive_epoch_authority,
 )
 from research_core.observability import (  # noqa: E402
@@ -45,6 +51,7 @@ from research_core.workspace_paths import WorkspacePaths  # noqa: E402
 from research_core.workspace_recovery import (  # noqa: E402
     BACKUP_ID_RE,
     CanonicalBinding,
+    PortableBackupVerificationReport,
     RecoveryError,
     RecoveryLifecycle,
     WriterFenceProof,
@@ -52,6 +59,10 @@ from research_core.workspace_recovery import (  # noqa: E402
     _COMMITTED_BLOB_CAS_INVENTORY,
     _acquire_rebackup_lease,
     _canonical_binding_from_metadata,
+    _deletion_fence_payload,
+    _newest_journaled_closure_from_snapshot,
+    _write_bit_present,
+    _SelectedJournaledClosure,
     _execute_restore_copy,
     _existing_rebackup_stage,
     _issue_verified_backup_integrity_authority,
@@ -65,18 +76,29 @@ from research_core.workspace_recovery import (  # noqa: E402
     _sqlite_integrity,
     _store_mode_binding_from_metadata,
     _verify_installed_release_canonical_binding,
+    _select_newest_journaled_closure,
+    _verify_backup_tree_contents,
     _verify_recovery_snapshot_semantics,
     begin_recovery,
     create_bound_backup,
+    create_installed_current_backup,
     prepare_offline_migration,
     prepare_side_by_side_restore,
     prepare_takeover,
     transition_recovery,
     verify_backup_set,
+    verify_portable_backup_set,
     verify_live_canonical_binding,
 )
-from research_core.workspace_schema import IdentityKind, TypedWorkspaceId  # noqa: E402
-from research_core.workspace_store import WorkspaceStore  # noqa: E402
+from research_core.workspace_schema import (  # noqa: E402
+    IdentityKind,
+    TypedWorkspaceId,
+    open_snapshot_connection,
+)
+from research_core.workspace_store import (  # noqa: E402
+    WorkspaceIntegrityError,
+    WorkspaceStore,
+)
 from research_core_test_support import resolve_verified_test_source_commit  # noqa: E402
 
 
@@ -408,6 +430,8 @@ class WorkspaceRecoveryTests(unittest.TestCase):
         self.canonical_bytes = self.canonical_path.read_bytes()
         project_id = "riemann_hypothesis"
         mission_id = "mission.recovery"
+        self.project_id = project_id
+        self.mission_id = mission_id
         self.store = WorkspaceStore.initialize_direct_mission_workspace(
             self.paths,
             project_id=project_id,
@@ -418,6 +442,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
         self.cas = EvidenceCAS(self.paths)
         metadata = self.store.read_metadata()
         authority_digest = str(metadata["canonical_authority_digest"])
+        self.authority_digest = authority_digest
         lease = self.store.claim_writer(
             owner="source-writer",
             creation_basis="persist direct recovery fixture",
@@ -439,6 +464,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
         self.assertIsNotNone(mission)
         assert mission is not None
         epoch_id = "epoch.recovery.fixture"
+        self.epoch_id = epoch_id
         authorized = prepare_direct_executive_epoch_authorized_event(
             executive_epoch_id=epoch_id,
             mission_root=OwnerRevisionRef(
@@ -484,6 +510,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             root_identity=self.paths.root_identity,
             canonical_authority_digest=authority_digest,
         )
+        self.epoch_authority = authority
         candidate_id = "candidate.recovery-closure"
         candidate = {
             "schema_version": 3,
@@ -513,6 +540,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             "authority_class": "candidate_only",
             "canonical_effect": "none",
         }
+        self.candidate_payload = candidate
         requirement = candidate_a1_requirement(candidate)
         self.assertIsNotNone(requirement)
         self.store.commit_candidate_revision(
@@ -566,6 +594,805 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             authority_repo_root=REPO_ROOT,
             closure_id=self.closure.closure_id,
         )
+
+    def portable_copy(self, backup, name: str) -> Path:
+        target = self.root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(backup.path, target)
+        _protect_closed_tree(target, deny_delete=False)
+        self.addCleanup(
+            _remove_tree,
+            target,
+            owned_parent=target.parent,
+            ignore_errors=True,
+        )
+        return target
+
+    def complete_checkpoint_and_keep_writer(self):
+        metadata = self.store.read_metadata()
+        lease = self.store.claim_writer(
+            owner="asr0a-source-writer",
+            creation_basis="retain active writer while testing current backup",
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=self.authority_digest,
+        )
+        mission = self.store.get_head(
+            TypedWorkspaceId(IdentityKind.MISSION, self.mission_id)
+        )
+        strategy = self.store.get_head(
+            TypedWorkspaceId(IdentityKind.STRATEGY, "strategy.recovery")
+        )
+        branch = self.store.get_head(
+            TypedWorkspaceId(IdentityKind.BRANCH, "branch.recovery")
+        )
+        assert mission is not None and strategy is not None and branch is not None
+        mission_root = OwnerRevisionRef(
+            "mission",
+            self.mission_id,
+            mission.reference.revision,
+            mission.payload_digest,
+        )
+        strategy_root = OwnerRevisionRef(
+            "strategy",
+            "strategy.recovery",
+            strategy.reference.revision,
+            strategy.payload_digest,
+        )
+        branch_root = OwnerRevisionRef(
+            "branch",
+            "branch.recovery",
+            branch.reference.revision,
+            branch.payload_digest,
+        )
+        resolved = {
+            mission_root.revision_identity: ResolvedOwnerRevision(
+                reference=mission_root,
+                mission_id=self.mission_id,
+                validated_document=mission.payload,
+                is_current_head=True,
+            ),
+            strategy_root.revision_identity: ResolvedOwnerRevision(
+                reference=strategy_root,
+                mission_id=self.mission_id,
+                validated_document=strategy.payload,
+                outgoing_refs=(branch_root,),
+                is_current_head=True,
+            ),
+            branch_root.revision_identity: ResolvedOwnerRevision(
+                reference=branch_root,
+                mission_id=self.mission_id,
+                validated_document=branch.payload,
+                is_current_head=True,
+            ),
+        }
+        current = self.store.read_metadata()
+        checkpoint = prepare_direct_continuation_checkpoint(
+            mission_root=mission_root,
+            strategy_root=strategy_root,
+            resolver=lambda reference: resolved.get(reference.revision_identity),
+            predecessor_checkpoint=None,
+            authoring_epoch_id=self.epoch_id,
+            project_commit=int(current["current_project_commit"]) + 1,
+        )
+        chain = self.store.read_executive_epoch_events(
+            executive_epoch_id=self.epoch_id,
+            mission_id=self.mission_id,
+        )
+        event = prepare_direct_executive_epoch_checkpointed_event(checkpoint)
+        with self.store.direct_checkpoint_write_scope():
+            self.store.commit_direct_continuation_checkpoint(
+                mission_id=self.mission_id,
+                executive_epoch_id=self.epoch_id,
+                checkpoint_document=checkpoint,
+                event=event,
+                expected_event_ordinal=int(chain[-1]["event_ordinal"]),
+                expected_event_digest=str(chain[-1]["event_digest"]),
+                lease=lease,
+                command_id="asr0a.fixture.checkpoint",
+                actor="test.fixture",
+                expected_canonical_authority_digest=self.authority_digest,
+            )
+        return lease, checkpoint
+
+    def start_successor_epoch(self, lease, checkpoint) -> str:
+        epoch_id = "epoch.recovery.after-checkpoint"
+        mission = self.store.get_head(
+            TypedWorkspaceId(IdentityKind.MISSION, self.mission_id)
+        )
+        assert mission is not None
+        authorized = prepare_direct_executive_epoch_authorized_event(
+            executive_epoch_id=epoch_id,
+            mission_root=OwnerRevisionRef(
+                "mission",
+                self.mission_id,
+                mission.reference.revision,
+                mission.payload_digest,
+            ),
+            predecessor_checkpoint=checkpoint.to_reference(),
+        )
+        self.store.authorize_executive_epoch(
+            mission_id=self.mission_id,
+            executive_epoch_id=epoch_id,
+            event=authorized,
+            lease=lease,
+            command_id="asr0a.successor.authorize",
+            actor="test.fixture",
+            expected_canonical_authority_digest=self.authority_digest,
+        )
+        bound = prepare_direct_executive_epoch_bound_event(
+            executive_epoch_id=epoch_id,
+            mission_id=self.mission_id,
+            goal_thread_id="thread:asr0a-active-goal",
+            workspace_root=str(self.paths.root),
+        )
+        self.store.bind_executive_epoch(
+            mission_id=self.mission_id,
+            executive_epoch_id=epoch_id,
+            event=bound,
+            expected_event_ordinal=1,
+            expected_event_digest=authorized.digest_sha256,
+            lease=lease,
+            command_id="asr0a.successor.bind",
+            actor="test.fixture",
+            expected_canonical_authority_digest=self.authority_digest,
+        )
+        return epoch_id
+
+    def advance_live_branch(self, lease, epoch_id: str) -> int:
+        branch = self.store.get_head(
+            TypedWorkspaceId(IdentityKind.BRANCH, "branch.recovery")
+        )
+        assert branch is not None
+        payload = deep_thaw(branch.payload)
+        payload["question"] = "What changed after the immutable ASR-0A cut?"
+        outcome = self.store.commit_branch_revision(
+            executive_epoch_id=epoch_id,
+            mission_id=self.mission_id,
+            branch_id="branch.recovery",
+            payload=payload,
+            expected_head_revision=branch.reference.revision,
+            expected_head_payload_digest=branch.payload_digest,
+            lease=lease,
+            command_id="asr0a.live.advance",
+            actor="test.fixture",
+            expected_canonical_authority_digest=self.authority_digest,
+        )
+        return outcome.project_commit
+
+    def release_writer(self, lease) -> None:
+        metadata = self.store.read_metadata()
+        if metadata["current_writer_epoch"] == lease.epoch:
+            self.store.release_writer(
+                lease,
+                expected_project_commit=int(metadata["current_project_commit"]),
+                expected_root_digest=str(metadata["current_root_digest"]),
+                expected_canonical_authority_digest=self.authority_digest,
+            )
+
+    def installed_release_fixture(self) -> tuple[Path, str]:
+        release_sha = "f" * 40
+        root = self.root / "installed" / release_sha
+        canonical = root / self.snapshot.authority_vector.canonical_state_path
+        canonical.parent.mkdir(parents=True)
+        canonical.write_bytes(self.canonical_bytes)
+        record = {
+            "schema_version": "wc.rh_mission_host_release.v1",
+            "release_sha": release_sha,
+            "bundle_sha256": digest("installed-bundle"),
+            "bundle_size": 1,
+            "node_version": "test-node",
+            "pnpm_version": "test-pnpm",
+            "codex_version": "test-codex",
+            "service_package": "@workstation-control/rh-mission-host",
+        }
+        (root / ".vector-mosaic-rh-mission-release.json").write_bytes(
+            canonical_json_bytes(record)
+        )
+        return root, release_sha
+
+    def rebind_manifest_to_database(self, root: Path) -> None:
+        database = root / "workspace.sqlite3"
+        sqlite_raw = database.read_bytes()
+        sqlite_sha256 = digest(sqlite_raw)
+        sqlite_length = len(sqlite_raw)
+
+        def bind(payload: dict) -> None:
+            self.assertEqual(payload["deletion_directives"], [])
+            self.assertEqual(payload["tombstones"], [])
+            payload["sqlite_sha256"] = sqlite_sha256
+            payload["sqlite_length"] = sqlite_length
+            fence_raw = canonical_json_bytes(_deletion_fence_payload((), ()))
+            entries = [
+                {
+                    "path": "workspace.sqlite3",
+                    "sha256": sqlite_sha256,
+                    "length": sqlite_length,
+                },
+                {
+                    "path": "deletion_fence.json",
+                    "sha256": digest(fence_raw),
+                    "length": len(fence_raw),
+                },
+                *(
+                    {
+                        "path": item["logical_path"],
+                        "sha256": item["sha256"],
+                        "length": item["length"],
+                    }
+                    for item in payload["evidence_inventory"]
+                ),
+            ]
+            restored_root = digest(
+                canonical_json_bytes(
+                    sorted(entries, key=lambda item: str(item["path"]))
+                )
+            )
+            protected = sorted(
+                [
+                    "workspace.sqlite3",
+                    "deletion_fence.json",
+                    *(item["logical_path"] for item in payload["evidence_inventory"]),
+                ]
+            )
+            receipt = payload["restore_test"]
+            receipt["restored_root_sha256"] = restored_root
+            receipt["read_only_seal_sha256"] = digest(
+                canonical_json_bytes(
+                    {
+                        "format": "research-workspace-read-only-v1",
+                        "lifecycle": "verified_read_only",
+                        "protected_files": protected,
+                        "protected_root_sha256": restored_root,
+                        "writable": False,
+                        "mission_auto_resume": False,
+                        "canonical_effect": "none",
+                    }
+                )
+            )
+            receipt["receipt_sha256"] = digest(
+                canonical_json_bytes(
+                    {
+                        key: value
+                        for key, value in receipt.items()
+                        if key != "receipt_sha256"
+                    }
+                )
+            )
+
+        self.rewrite_manifest(root, bind)
+        _protect_closed_tree(root, deny_delete=False)
+
+    def test_portable_verifier_moves_only_location_and_returns_closed_facts(self) -> None:
+        backup = self.create_backup("portable-moved")
+        moved = self.portable_copy(backup, "operator-root/portable-moved")
+
+        def identities(root: Path) -> tuple[tuple[str, str, int], ...]:
+            return tuple(
+                sorted(
+                    (
+                        item.relative_to(root).as_posix(),
+                        digest(item.read_bytes()),
+                        item.stat().st_size,
+                    )
+                    for item in root.rglob("*")
+                    if item.is_file()
+                )
+            )
+
+        before = identities(moved)
+        with self.assertRaises(RecoveryError) as strict:
+            verify_backup_set(moved)
+        self.assertIn(
+            strict.exception.code,
+            {"backup_path_invalid", "backup_store_binding_invalid"},
+        )
+
+        report = verify_portable_backup_set(moved)
+
+        self.assertIs(type(report), PortableBackupVerificationReport)
+        self.assertEqual(identities(moved), before)
+        self.assertEqual(report.manifest_sha256, backup.manifest.manifest_sha256)
+        self.assertEqual(report.source_root_identity, self.paths.root_identity)
+        self.assertTrue(report.structural_verification_passed)
+        self.assertTrue(report.semantic_verification_passed)
+        self.assertTrue(report.read_only_tree_verified)
+        self.assertFalse(report.capability_bearing_values_returned)
+        for name in (
+            "claim_writer",
+            "prepare_takeover",
+            "transition_recovery",
+            "verify_integrity",
+        ):
+            self.assertFalse(hasattr(report, name))
+        self.assertTrue(
+            all(
+                isinstance(getattr(report, item.name), (str, int, bool, type(None)))
+                for item in fields(report)
+            )
+        )
+        with self.assertRaises(FrozenInstanceError):
+            report.backup_id = "changed"  # type: ignore[misc]
+
+    def test_portable_verifier_rejects_source_provenance_substitution(self) -> None:
+        backup = self.create_backup("portable-provenance")
+        moved = self.portable_copy(backup, "portable-provenance-copy")
+        self.rewrite_manifest(
+            moved,
+            lambda payload: payload["store"].update(root_identity="a" * 64),
+        )
+        _protect_closed_tree(moved, deny_delete=False)
+
+        with self.assertRaises(RecoveryError) as captured:
+            verify_portable_backup_set(moved)
+
+        self.assertEqual(captured.exception.code, "backup_store_binding_invalid")
+
+    def test_portable_verifier_rejects_every_writable_tree_class(self) -> None:
+        backup = self.create_backup("portable-protection")
+        cas_relative = backup.manifest.evidence_inventory[0].logical_path
+        cases = {
+            "manifest": "manifest.json",
+            "database": "workspace.sqlite3",
+            "cas": cas_relative,
+            "directory": None,
+        }
+        for label, relative in cases.items():
+            with self.subTest(protected_class=label):
+                moved = self.portable_copy(
+                    backup,
+                    f"portable-writable-{label}",
+                )
+                self.unlock_fixture_tree(moved)
+                target = moved if relative is None else moved / relative
+                os.chmod(
+                    target,
+                    stat.S_IMODE(target.stat().st_mode) | stat.S_IWUSR,
+                )
+                with self.assertRaises(RecoveryError) as captured:
+                    verify_portable_backup_set(moved)
+                self.assertEqual(
+                    captured.exception.code,
+                    "backup_tree_protection_invalid",
+                )
+
+    def test_portable_verifier_rejects_manifest_database_and_cas_corruption(self) -> None:
+        backup = self.create_backup("portable-corruption-source")
+
+        wrong_hash = self.portable_copy(backup, "portable-wrong-database-hash")
+        self.unlock_fixture_tree(wrong_hash)
+        database = wrong_hash / "workspace.sqlite3"
+        os.chmod(database, stat.S_IMODE(database.stat().st_mode) | stat.S_IWUSR)
+        database.write_bytes(database.read_bytes() + b"changed")
+        _protect_closed_tree(wrong_hash, deny_delete=False)
+        with self.assertRaises(RecoveryError) as captured:
+            verify_portable_backup_set(wrong_hash)
+        self.assertEqual(captured.exception.code, "backup_sqlite_corrupt")
+
+        malformed = self.portable_copy(backup, "portable-malformed-database")
+        self.unlock_fixture_tree(malformed)
+        database = malformed / "workspace.sqlite3"
+        os.chmod(database, stat.S_IMODE(database.stat().st_mode) | stat.S_IWUSR)
+        database.write_bytes(b"not sqlite")
+        self.rebind_manifest_to_database(malformed)
+        with self.assertRaises(RecoveryError) as captured:
+            verify_portable_backup_set(malformed)
+        self.assertEqual(captured.exception.code, "backup_sqlite_invalid")
+
+        missing = self.portable_copy(backup, "portable-missing-cas")
+        self.unlock_fixture_tree(missing)
+        blob = missing / backup.manifest.evidence_inventory[0].logical_path
+        os.chmod(blob, stat.S_IMODE(blob.stat().st_mode) | stat.S_IWUSR)
+        blob.unlink()
+        _protect_closed_tree(missing, deny_delete=False)
+        with self.assertRaises(RecoveryError) as captured:
+            verify_portable_backup_set(missing)
+        self.assertIn(
+            captured.exception.code,
+            {"backup_cas_invalid", "backup_closure_unexpected"},
+        )
+
+        extra = self.portable_copy(backup, "portable-extra-cas")
+        self.unlock_fixture_tree(extra)
+        extra_path = extra / "cas" / "sha256" / "ff" / ("0" * 62)
+        extra_path.parent.mkdir(parents=True, exist_ok=True)
+        extra_path.write_bytes(b"extra")
+        _protect_closed_tree(extra, deny_delete=False)
+        with self.assertRaises(RecoveryError) as captured:
+            verify_portable_backup_set(extra)
+        self.assertEqual(captured.exception.code, "backup_closure_unexpected")
+
+        manifest = self.portable_copy(backup, "portable-manifest-mismatch")
+        self.unlock_fixture_tree(manifest)
+        manifest_path = manifest / "manifest.json"
+        os.chmod(
+            manifest_path,
+            stat.S_IMODE(manifest_path.stat().st_mode) | stat.S_IWUSR,
+        )
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+        payload["created_at"] = "changed-without-rebinding"
+        manifest_path.write_bytes(canonical_json_bytes(payload))
+        _protect_closed_tree(manifest, deny_delete=False)
+        with self.assertRaises(RecoveryError) as captured:
+            verify_portable_backup_set(manifest)
+        self.assertEqual(captured.exception.code, "backup_manifest_corrupt")
+
+    def test_portable_verifier_runs_full_semantic_integrity_for_all_row_classes(
+        self,
+    ) -> None:
+        lease, _checkpoint = self.complete_checkpoint_and_keep_writer()
+        try:
+            source = self.create_backup("portable-semantic-source")
+        finally:
+            self.release_writer(lease)
+
+        def journal(connection) -> None:
+            connection.execute(
+                "UPDATE transition_journal SET predecessor_digest = ? "
+                "WHERE sequence_no = (SELECT MAX(sequence_no) FROM transition_journal)",
+                ("f" * 64,),
+            )
+
+        def revision(connection) -> None:
+            connection.execute(
+                "UPDATE branch_revision SET payload_digest = ? "
+                "WHERE object_id = 'branch.recovery' AND revision = 1",
+                ("f" * 64,),
+            )
+
+        def head(connection) -> None:
+            connection.execute(
+                "UPDATE branch_head SET payload_digest = ? "
+                "WHERE object_id = 'branch.recovery'",
+                ("f" * 64,),
+            )
+
+        def command_result(connection) -> None:
+            connection.execute(
+                "UPDATE command_result SET result_digest = ? WHERE command_id = "
+                "(SELECT command_id FROM command_result ORDER BY command_id LIMIT 1)",
+                ("f" * 64,),
+            )
+
+        def checkpoint(connection) -> None:
+            connection.execute(
+                "UPDATE continuation_checkpoint SET payload_digest = ?",
+                ("f" * 64,),
+            )
+
+        def canonical(connection) -> None:
+            connection.execute(
+                "UPDATE project_commit SET canonical_authority_digest = ? WHERE commit_no = "
+                "(SELECT MIN(commit_no) FROM project_commit)",
+                ("f" * 64,),
+            )
+
+        def closure(connection) -> None:
+            connection.execute(
+                "INSERT INTO closure_manifest VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    "closure.invalid-portable",
+                    "candidate",
+                    "f" * 64,
+                    "[]",
+                    "{}",
+                    "2026-09-04T00:00:00Z",
+                ),
+            )
+
+        def deletion_directive(connection) -> None:
+            connection.execute(
+                "INSERT INTO deletion_directive VALUES (?, ?, ?, ?, ?)",
+                (
+                    "directive.invalid-portable",
+                    "{}",
+                    "{}",
+                    "active",
+                    "2026-09-04T00:00:00Z",
+                ),
+            )
+
+        def tombstone(connection) -> None:
+            evidence = connection.execute(
+                "SELECT evidence_id, revision FROM evidence_item_revision "
+                "ORDER BY evidence_id, revision LIMIT 1"
+            ).fetchone()
+            assert evidence is not None
+            directive_id = "directive.for-invalid-tombstone"
+            connection.execute(
+                "INSERT INTO deletion_directive VALUES (?, ?, ?, ?, ?)",
+                (
+                    directive_id,
+                    json.dumps({"authorization_sha256": "a" * 64}),
+                    json.dumps(
+                        {
+                            "reason": "fixture",
+                            "blob_sha256s": [],
+                            "evidence_references": [],
+                        }
+                    ),
+                    "active",
+                    "2026-09-04T00:00:00Z",
+                ),
+            )
+            connection.execute(
+                "INSERT INTO evidence_tombstone VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    "tombstone.invalid-portable",
+                    str(evidence[0]),
+                    int(evidence[1]),
+                    directive_id,
+                    json.dumps({"reason_sha256": "b" * 64}),
+                    "2026-09-04T00:00:00Z",
+                ),
+            )
+
+        corruptions = {
+            "journal": journal,
+            "revision": revision,
+            "head": head,
+            "command_result": command_result,
+            "checkpoint": checkpoint,
+            "canonical": canonical,
+            "closure": closure,
+            "deletion_directive": deletion_directive,
+            "tombstone": tombstone,
+        }
+        for label, corrupt in corruptions.items():
+            with self.subTest(row_class=label):
+                moved = self.portable_copy(source, f"portable-semantic-{label}")
+                self.unlock_fixture_tree(moved)
+                database = moved / "workspace.sqlite3"
+                os.chmod(
+                    database,
+                    stat.S_IMODE(database.stat().st_mode) | stat.S_IWUSR,
+                )
+                connection = sqlite3.connect(database)
+                try:
+                    corrupt(connection)
+                    connection.commit()
+                finally:
+                    connection.close()
+                self.rebind_manifest_to_database(moved)
+                with self.assertRaises(RecoveryError) as captured:
+                    verify_portable_backup_set(moved)
+                self.assertEqual(
+                    captured.exception.code,
+                    "backup_semantic_integrity_failed",
+                )
+
+    def test_portable_mode_and_path_adapters_cover_cross_platform_ambiguity(self) -> None:
+        self.assertFalse(_write_bit_present((0o400, 0o500, 0o440)))
+        self.assertTrue(_write_bit_present((0o400, 0o700)))
+        self.assertTrue(_write_bit_present((0o402, 0o500)))
+        backup = self.create_backup("portable-posix-adapter")
+        moved = self.portable_copy(backup, "portable-posix-adapter-copy")
+        self.assertFalse(
+            _write_bit_present(
+                item.stat().st_mode for item in moved.rglob("*") if item.is_file()
+            )
+        )
+        self.assertFalse(
+            _write_bit_present(
+                path.stat().st_mode
+                for path in (moved, *(item for item in moved.rglob("*") if item.is_dir()))
+            )
+        )
+        from research_core.workspace_recovery import _validate_backup_relative_paths
+
+        _validate_backup_relative_paths(("manifest.json", "cas/sha256/aa/value"))
+        with self.assertRaises(RecoveryError) as captured:
+            _validate_backup_relative_paths(("CAS/item", "cas/item"))
+        self.assertEqual(captured.exception.code, "backup_path_collision")
+        with self.assertRaises(RecoveryError) as captured:
+            _validate_backup_relative_paths(("cas/Straße", "cas/STRASSE"))
+        self.assertEqual(captured.exception.code, "backup_path_collision")
+
+    def test_portable_scope_is_sealed_and_unscoped_live_rules_stay_strict(self) -> None:
+        backup = self.create_backup("portable-scope")
+        moved = self.portable_copy(backup, "portable-scope-copy")
+        portable = _verify_backup_tree_contents(
+            moved,
+            enforce_source_location=False,
+        )
+        authority = _issue_verified_backup_integrity_authority(
+            portable,
+            portable_materialization=True,
+        )
+        with self.assertRaises(ValueError):
+            replace(authority, source_root_identity="b" * 64)
+        with self.assertRaises(ValueError):
+            replace(authority, portable_materialization=False)
+        other = self.portable_copy(backup, "portable-scope-foreign-copy")
+        with self.assertRaises(ValueError):
+            replace(
+                authority,
+                database=other / "workspace.sqlite3",
+                cas_root=other,
+            )
+
+        verifier = WorkspaceStore(
+            WorkspacePaths.from_root(moved),
+            self.project_id,
+        )
+        connection = open_snapshot_connection(moved / "workspace.sqlite3")
+        try:
+            with self.assertRaisesRegex(
+                WorkspaceIntegrityError,
+                "workspace root identity changed",
+            ):
+                verifier.verify_integrity(
+                    _connection_override=connection,
+                    _allow_sealed_delete=True,
+                )
+        finally:
+            connection.close()
+
+    def test_closure_selector_rejects_absence_and_authoritative_ties(self) -> None:
+        with self.assertRaises(RecoveryError) as absent:
+            _select_newest_journaled_closure(())
+        self.assertEqual(absent.exception.code, "qualifying_closure_absent")
+        tied = (
+            _SelectedJournaledClosure(self.closure, 12),
+            _SelectedJournaledClosure(self.closure, 12),
+        )
+        with self.assertRaises(RecoveryError) as ambiguous:
+            _select_newest_journaled_closure(tied)
+        self.assertEqual(ambiguous.exception.code, "closure_order_ambiguous")
+
+    def test_closure_selector_skips_stale_newest_then_fails_when_none_qualify(
+        self,
+    ) -> None:
+        metadata = self.store.read_metadata()
+        lease = self.store.claim_writer(
+            owner="closure-selection-writer",
+            creation_basis="create a later independently rooted closure",
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=self.authority_digest,
+        )
+        try:
+            candidate = deep_thaw(self.candidate_payload)
+            candidate["candidate_id"] = "candidate.recovery-newest"
+            candidate["standing"]["basis"] = "later closure selection fixture"
+            requirement = candidate_a1_requirement(candidate)
+            self.assertIsNotNone(requirement)
+            self.store.commit_candidate_revision(
+                executive_epoch_id=self.epoch_id,
+                mission_id=self.mission_id,
+                candidate_id=candidate["candidate_id"],
+                payload=candidate,
+                expected_head_revision=None,
+                expected_head_payload_digest=None,
+                a1_requirement=requirement,
+                lease=lease,
+                command_id="asr0a.closure.newest",
+                actor="test.fixture",
+                expected_canonical_authority_digest=self.authority_digest,
+            )
+            database = self.root / "closure-selection.sqlite3"
+            self.store.export_verified_backup(database)
+        finally:
+            self.release_writer(lease)
+
+        newest = _newest_journaled_closure_from_snapshot(database)
+        self.assertNotEqual(newest.closure.closure_id, self.closure.closure_id)
+
+        def invalidate_root(closure) -> None:
+            binding = {
+                "mission": ("mission_head", "object_id"),
+                "context": ("context_head", "object_id"),
+                "session": ("session_head", "object_id"),
+                "candidate": ("candidate_head", "object_id"),
+                "evidence": ("evidence_item_head", "evidence_id"),
+            }[closure.root.target_kind]
+            connection = sqlite3.connect(database)
+            try:
+                connection.execute(
+                    f"UPDATE {binding[0]} SET payload_digest = ? "
+                    f"WHERE {binding[1]} = ?",
+                    ("0" * 64, closure.root.target_id),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+
+        invalidate_root(newest.closure)
+        selected = _newest_journaled_closure_from_snapshot(database)
+        self.assertEqual(selected.closure.closure_id, self.closure.closure_id)
+
+        invalidate_root(selected.closure)
+        with self.assertRaises(RecoveryError) as absent:
+            _newest_journaled_closure_from_snapshot(database)
+        self.assertEqual(absent.exception.code, "qualifying_closure_absent")
+
+    def test_installed_current_backup_rejects_mismatched_canonical_bytes(self) -> None:
+        lease, _checkpoint = self.complete_checkpoint_and_keep_writer()
+        release_root, release_sha = self.installed_release_fixture()
+        canonical = release_root / self.snapshot.authority_vector.canonical_state_path
+        canonical.write_bytes(self.canonical_bytes + b"changed")
+        try:
+            with self.assertRaises(RecoveryError) as captured:
+                create_installed_current_backup(
+                    store=self.store,
+                    cas=self.cas,
+                    backup_id="asr0a.canonical-mismatch",
+                    mission_id=self.mission_id,
+                    project_id=self.project_id,
+                    installed_release_root=release_root,
+                    executing_release_sha=release_sha,
+                )
+            self.assertEqual(captured.exception.code, "canonical_binding_stale")
+            self.assertFalse(
+                (self.paths.backups / "asr0a.canonical-mismatch").exists()
+            )
+        finally:
+            self.release_writer(lease)
+
+    def test_installed_current_backup_uses_one_copied_cut_while_live_mission_advances(
+        self,
+    ) -> None:
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        epoch_id = self.start_successor_epoch(lease, checkpoint)
+        release_root, release_sha = self.installed_release_fixture()
+        self.assertFalse((release_root / ".git").exists())
+        active_goal_marker = self.root / "active-goal.marker"
+        active_goal_marker.write_text("must remain irrelevant", encoding="utf-8")
+        cut_commit = int(self.store.read_metadata()["current_project_commit"])
+        live_commit: list[int] = []
+
+        def advance_after_cut(event, _path, _value) -> None:
+            if event == "after_sqlite_snapshot" and not live_commit:
+                live_commit.append(self.advance_live_branch(lease, epoch_id))
+
+        try:
+            with patch(
+                "research_core.workspace_recovery._git_head",
+                side_effect=AssertionError("installed backup must not read Git HEAD"),
+            ):
+                backup, report = create_installed_current_backup(
+                    store=self.store,
+                    cas=self.cas,
+                    backup_id="asr0a.generation-current-cut",
+                    mission_id=self.mission_id,
+                    project_id=self.project_id,
+                    installed_release_root=release_root,
+                    executing_release_sha=release_sha,
+                    fault_hook=advance_after_cut,
+                )
+            self.assertEqual(report.database_project_commit, cut_commit)
+            self.assertEqual(backup.manifest.store.project_commit_id, cut_commit)
+            self.assertEqual(len(live_commit), 1)
+            self.assertGreater(live_commit[0], report.database_project_commit)
+            self.assertEqual(
+                self.store.read_metadata()["current_writer_epoch"],
+                lease.epoch,
+            )
+            self.assertEqual(report.checkpoint_id, checkpoint.document["checkpoint_id"])
+            self.assertEqual(report.checkpoint_sha256, checkpoint.digest_sha256)
+            self.assertEqual(report.closure_id, self.closure.closure_id)
+            self.assertNotEqual(report.canonical_source_commit, release_sha)
+            self.assertEqual(report.cas_inventory_contract, _COMMITTED_BLOB_CAS_INVENTORY)
+            self.assertEqual(
+                (
+                    report.writer_leases_created,
+                    report.mission_mutations,
+                    report.lifecycle_mutations,
+                    report.host_effects,
+                    report.provider_effects,
+                ),
+                (0, 0, 0, 0, 0),
+            )
+            self.assertEqual(
+                active_goal_marker.read_text(encoding="utf-8"),
+                "must remain irrelevant",
+            )
+            self.assertEqual(
+                verify_backup_set(backup.path).manifest.manifest_sha256,
+                report.manifest_sha256,
+            )
+        finally:
+            self.release_writer(lease)
 
     def test_backup_binds_direct_mission_mode_and_root_digest_version(self) -> None:
         backup = self.create_backup("mode-binding")
