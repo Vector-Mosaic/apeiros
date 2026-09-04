@@ -415,6 +415,17 @@ qualify, and migration never fabricates a checkpoint or failure to proceed.
 Exact replay returns the original committed revision. No model operation,
 new lifecycle state, schema, receipt ledger or generic policy editor is added.
 
+The [reauthorization decision](../../../../adr/20260904_rh_mission_reauthorization.md)
+uses that same Mission revision and command journal for a separate explicit
+grant after an exact fatal fence and failed terminal. The Store proves the
+current revoked revision is the incident epoch's exact fence successor and
+excludes an open epoch in the writer transaction. Only lifecycle, effective
+state, current fence fields and control revision change. Prior revoked bytes,
+terminal, genesis-authorization provenance and all other owners remain intact.
+Replay returns the original committed revision even after later head changes;
+it cannot grant twice. A future epoch binds the new revision, while old roots,
+grants, formal Sessions and Attempts retain their original authority bindings.
+
 An Executive Epoch binds at least:
 
 - one stable epoch id and coordinating Codex thread/Goal identity;

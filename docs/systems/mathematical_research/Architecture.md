@@ -76,6 +76,18 @@ One epoch holds semantic executive authority at a time.
 
 [Private operational or separate-project material omitted.]
 
+After an exact fatal fence and failed-before-checkpoint terminal, a separate
+explicit owner grant may append one active, effective Mission revision under
+the same identity. The revoked predecessor, incident epoch and terminal remain
+immutable. The existing Store proves their exact relationship transactionally;
+neither recovery nor model migration implicitly supplies this grant. Original
+authorization identity remains genesis provenance, while the new command and
+revision authorize future epochs. Old roots, child grants, formal Sessions and
+Attempts retain their original bindings. See the
+[reauthorization contract](Contracts.md#mission-reauthorization-contract).
+
+[Private operational or separate-project material omitted.]
+
 The coordinating task embodies the autonomous Strategy function. It reads
 current canonical, Mission, Strategy, Context, Session, Candidate, and Evidence
 state; authors or revises non-authoritative Strategy and Context judgments;

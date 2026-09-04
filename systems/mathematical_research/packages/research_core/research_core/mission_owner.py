@@ -504,6 +504,49 @@ def direct_mission_astra_successor(
     return deep_freeze(successor)
 
 
+def direct_mission_reauthorization_successor(
+    mission: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    """Derive a fresh owner grant while retaining the revoked revision as history.
+
+    The original authorization_id remains genesis provenance. The immutable
+    reauthorization command and new Mission revision carry the renewed grant;
+    the Store separately verifies the exact incident fence and terminal.
+    """
+
+    record = _mapping(mission, "mission")
+    _exact(record, _DIRECT_MISSION_KEYS, "mission")
+    successor_mission_contract(
+        {"purpose": record["purpose"], "execution_policy": record["execution_policy"]}
+    )
+    _text(record["mission_id"], "mission.mission_id")
+    if (
+        record["lifecycle"] != "held"
+        or record["effective"] is not False
+        or record["fence_reason"] != MissionFenceReason.REVOKED.value
+    ):
+        raise _error(
+            "mission_lifecycle_invalid",
+            "mission",
+            "reauthorization requires one exact revoked Mission",
+        )
+    _iso(record["fenced_at"], "mission.fenced_at")
+    control_revision = _positive_int(
+        record["control_revision"], "mission.control_revision"
+    )
+    successor = deep_thaw(record)
+    successor.update(
+        {
+            "lifecycle": "active",
+            "effective": True,
+            "fence_reason": None,
+            "fenced_at": None,
+            "control_revision": control_revision + 1,
+        }
+    )
+    return deep_freeze(successor)
+
+
 def direct_mission_fence_successor(
     mission: Mapping[str, Any],
     *,
@@ -554,5 +597,6 @@ __all__ = [
     "SUCCESSOR_MISSION_OBJECTIVE",
     "direct_mission_astra_successor",
     "direct_mission_fence_successor",
+    "direct_mission_reauthorization_successor",
     "successor_mission_contract",
 ]

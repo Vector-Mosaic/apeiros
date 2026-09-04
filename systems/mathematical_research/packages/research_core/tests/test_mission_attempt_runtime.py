@@ -86,19 +86,24 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def _authority(mission_digest: str = "1" * 64) -> Any:
+def _authority(
+    mission_digest: str = "1" * 64,
+    *,
+    mission_revision: int = 1,
+    executive_epoch_id: str = EPOCH_ID,
+) -> Any:
     authorized = prepare_direct_executive_epoch_authorized_event(
-        executive_epoch_id=EPOCH_ID,
+        executive_epoch_id=executive_epoch_id,
         mission_root=OwnerRevisionRef(
             "mission",
             MISSION_ID,
-            1,
+            mission_revision,
             mission_digest,
         ),
         predecessor_checkpoint=None,
     )
     bound = prepare_direct_executive_epoch_bound_event(
-        executive_epoch_id=EPOCH_ID,
+        executive_epoch_id=executive_epoch_id,
         mission_id=MISSION_ID,
         goal_thread_id="thread:formal-bridge",
         workspace_root="C:/work/rh",
@@ -1816,6 +1821,59 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
             terminal["raw_capture_ref"]["capture_id"],
             outcome.raw_capture.capture_id,
         )
+
+    def test_later_mission_authority_cannot_prepare_or_dispatch_old_session(self) -> None:
+        intent = self._intent("attempt.formal.before-reauthorization")
+        prepared = prepare_formal_attempt(
+            self.store,
+            authority=self.authority,
+            adapter=self.adapter,
+            session_id=self.binding.session_id,
+            intent=intent,
+            fence_id=self.fence.fence_id,
+        )
+        self.assertEqual(prepared.state, AttemptState.PREPARED)
+        attempts = self.journal.list_attempts()
+        events = self.journal.list_events(intent.attempt_id)
+        genesis_bytes = canonical_json_bytes(self.genesis.record.document)
+        fence = self.journal.get_fence(self.fence.fence_id)
+        later_authority = _authority(
+            "e" * 64,
+            mission_revision=3,
+            executive_epoch_id="epoch.formal.after-reauthorization",
+        )
+        self.assertNotEqual(later_authority.mission_root, self.authority.mission_root)
+        with patch.object(
+            runtime, "_assert_active_authority", return_value=later_authority.mission_root,
+        ):
+            with self.assertRaises(FormalAttemptBridgeError) as prepare_error:
+                prepare_formal_attempt(
+                    self.store,
+                    authority=later_authority,
+                    adapter=self.adapter,
+                    session_id=self.binding.session_id,
+                    intent=self._intent("attempt.formal.silent-session-adoption"),
+                    fence_id=self.fence.fence_id,
+                )
+            self.assertEqual(prepare_error.exception.code, "formal_session_mission_root_stale")
+            with self.assertRaises(FormalAttemptBridgeError) as dispatch_error:
+                dispatch_formal_attempt(
+                    self.store,
+                    authority=later_authority,
+                    adapter=self.adapter,
+                    session_id=self.binding.session_id,
+                    attempt_id=intent.attempt_id,
+                )
+            self.assertEqual(dispatch_error.exception.code, "formal_session_mission_root_stale")
+        self.assertEqual(self.journal.list_attempts(), attempts)
+        self.assertEqual(self.journal.list_events(intent.attempt_id), events)
+        self.assertEqual(self.journal.get_fence(self.fence.fence_id), fence)
+        self.assertEqual(canonical_json_bytes(self.genesis.record.document), genesis_bytes)
+        self.assertIs(self.current, self.genesis)
+        self.assertEqual(self.backend.launch_calls, 0)
+        self.assertEqual(self.backend.reconcile_calls, 0)
+        self.assertEqual(self.capture_preparations, [])
+        self.assertEqual(self.terminal_calls, [])
 
     def test_attempt_intent_binding_mismatch_is_rejected_before_journal_write(
         self,

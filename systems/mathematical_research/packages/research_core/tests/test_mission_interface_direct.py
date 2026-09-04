@@ -6605,6 +6605,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                         "last_event_project_commit": failed_chain[-1][
                             "project_commit_no"
                         ],
+                        "terminal_event_sha256": failed_chain[-1]["row_digest"],
                         "checkpoint_ref": None,
                         "reconciliation": {
                             "stage": "goal_runtime",

@@ -179,6 +179,7 @@ class RhMissionCliTests(unittest.TestCase):
                 "capabilities",
                 "owner-genesis",
                 "owner-migrate-model-policy",
+                "owner-reauthorize-mission",
                 "owner-prepare-dot6-backup",
                 "owner-upgrade-dot6-status",
                 "owner-upgrade-dot6-successor",
@@ -1393,6 +1394,84 @@ class RhMissionCliTests(unittest.TestCase):
                 "expected_canonical_authority_digest": "c" * 64,
             }])
             self.assertNotIn("owner-migrate-model-policy", TOOL._HOST_BRIDGE_ACTIONS)
+
+    def test_owner_reauthorization_validates_closed_incident_request_before_owner_call(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            other_root = root / "other"
+            other_root.mkdir()
+            request_path = root / "reauthorization.json"
+            request = {
+                "schema_version": "mathematical_research.mission_reauthorization_request.v1",
+                "project_id": "project.rh", "mission_id": "mission.1",
+                "workspace_root": str(root), "target_release_sha": "a" * 40,
+                "expected_mission_revision": 2,
+                "expected_mission_payload_sha256": "b" * 64,
+                "executive_epoch_id": "epoch.incident", "root_thread_id": "thread.incident",
+                "expected_terminal_event_sha256": "d" * 64,
+                "expected_canonical_authority_digest": "c" * 64,
+            }
+            owner_result = {
+                "schema_version": "mathematical_research.mission_reauthorization_result.v1",
+                "idempotent": True,
+                "source_mission_ref": {"revision": 2, "payload_sha256": "b" * 64},
+                "target_mission_ref": {"revision": 3, "payload_sha256": "e" * 64},
+            }
+            reauthorize = unittest.mock.Mock(return_value=owner_result)
+            facade = SimpleNamespace(reauthorize_mission_from_owner=reauthorize)
+            argv = ["owner-reauthorize-mission", "--workspace-root", str(root),
+                    "--project-id", "project.rh", "--mission-id", "mission.1",
+                    "--request", str(request_path), "--format", "json"]
+            mutations = [
+                {"extra": True}, {"schema_version": "unrecognized.v1"},
+                {"project_id": "other"}, {"mission_id": "other"},
+                {"workspace_root": "relative"}, {"workspace_root": str(other_root)},
+                {"target_release_sha": "f" * 40}, {"target_release_sha": "A" * 40},
+                {"expected_mission_revision": True}, {"expected_mission_revision": 0},
+                {"expected_mission_revision": "2"},
+                {"expected_mission_payload_sha256": "x" * 64},
+                {"executive_epoch_id": ""}, {"executive_epoch_id": " epoch.incident"},
+                {"root_thread_id": None}, {"root_thread_id": "thread.incident\n"},
+                {"expected_terminal_event_sha256": "D" * 64},
+                {"expected_terminal_event_sha256": 7},
+                {"expected_canonical_authority_digest": "c" * 64 + "\n"},
+            ]
+            cases = [("valid", request)]
+            cases.extend((str(mutation), {**request, **mutation}) for mutation in mutations)
+            cases.extend(
+                (f"missing {name}", {key: value for key, value in request.items() if key != name})
+                for name in request
+            )
+            for label, payload in cases:
+                with self.subTest(case=label):
+                    request_path.write_text(json.dumps(payload), encoding="utf-8")
+                    output = io.StringIO()
+                    with patch.object(TOOL, "_read_owner_release_commit", return_value="a" * 40), \
+                         patch.object(TOOL.MissionInterface, "open", autospec=True, return_value=facade) as opened, \
+                         patch.object(TOOL, "load_canonical_snapshot") as canonical_load, \
+                         redirect_stdout(output):
+                        code = TOOL.main(argv)
+                    result = json.loads(output.getvalue())
+                    canonical_load.assert_not_called()
+                    if label == "valid":
+                        self.assertEqual(code, 0, result)
+                        self.assertEqual(result["verb"], "owner-reauthorize-mission")
+                        self.assertEqual(result["data"], owner_result)
+                        opened.assert_called_once_with(root, expected_project_id="project.rh", expected_mission_id="mission.1")
+                    else:
+                        self.assertEqual(code, 2, result)
+                        self.assertEqual([item["code"] for item in result["errors"]], ["invalid_invocation"])
+                        opened.assert_not_called()
+            reauthorize.assert_called_once_with(
+                expected_mission_revision=2,
+                expected_mission_payload_sha256="b" * 64,
+                executive_epoch_id="epoch.incident",
+                root_thread_id="thread.incident",
+                expected_terminal_event_sha256="d" * 64,
+                expected_canonical_authority_digest="c" * 64,
+            )
+            self.assertNotIn("owner-reauthorize-mission", TOOL._HOST_BRIDGE_ACTIONS)
+            self.assertNotIn("owner-reauthorize-mission", [item["verb"] for item in TOOL._CLI_PROJECTION["verbs"]])
 
     def test_owner_genesis_accepts_one_valid_productive_seed(self) -> None:
         source_commit = "a" * 40

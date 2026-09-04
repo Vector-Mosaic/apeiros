@@ -532,6 +532,46 @@ operation, MCP call, Candidate/A1 fact, review consensus, verification target,
 remote receipt, formal Attempt, operator checkpoint, closeout, or rebind
 authorizes public effect.
 
+## Mission reauthorization contract
+
+The [explicit reauthorization decision](../../adr/20260904_rh_mission_reauthorization.md)
+permits one operator-only new grant on the same Mission after an exact fatal
+fence and the incident epoch's truthful `failed_before_checkpoint` terminal.
+The request names the expected revoked Mission revision/digest, epoch, root,
+terminal digest and canonical-authority digest. The sole writer transaction
+checks the current Mission is exactly the fence successor of that epoch's
+authorized Mission root, verifies the fence command's exact epoch provenance,
+matches its terminal and admits no authorized/bound
+epoch. Writer custody and head/canonical compare-and-swap remain mandatory.
+Exact selected epoch readback exposes `terminal_event_sha256` as the immutable
+stored terminal row digest, not a hash of a compact display or event body alone.
+
+The derived successor changes only lifecycle to active, effective to true,
+fence reason/timestamp to null and control revision by one. All other Mission
+fields remain exact. `authorization_id` records originating genesis authority;
+the new immutable operator command and Mission revision carry the fresh grant.
+The grant preserves the original rights envelope and genesis validity record.
+Genesis expiry remains a creation-time check; reauthorization adds no recurring
+expiry gate on an already-created Mission. There is no replacement payload,
+model-facing operation, new Mission,
+schema migration, or mathematical, Strategy, canonical, epoch or provider write.
+
+Command identity binds the exact immutable semantic request; private release
+and workspace routing are separately validated. Exact replay returns the
+original committed result without another grant, including after migration, a
+fresh epoch or a later fence; it makes no claim about current eligibility.
+Existing current readback supplies current truth separately. The controller
+requires an exact supporting selected/bound release and complete stopped
+quiescence; it never recovers, activates or starts implicitly.
+
+Migration and explicit start retain their separate owners. Future epoch authority
+binds the new Mission revision; old epoch/root/grant use remains rejected. Old
+formal Sessions remain bound to their original Mission reference and cannot be
+adopted silently. Existing explicit current-Strategy assignment may create a
+new Session. Attempts keep their original intent, result and execution fences;
+replay cannot relaunch them or settle UNKNOWN. Mission and execution fencing
+remain distinct effects.
+
 ## Execution-policy contract
 
 New execution selects OpenAI `gpt-6-astra` with reasoning effort `ultra` and no

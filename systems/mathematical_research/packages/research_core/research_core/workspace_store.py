@@ -94,6 +94,7 @@ from .research_model import (
 from .mission_owner import (
     direct_mission_astra_successor,
     direct_mission_fence_successor,
+    direct_mission_reauthorization_successor,
     successor_mission_contract,
 )
 from .workspace_paths import (
@@ -827,6 +828,7 @@ _SUCCESSOR_STORAGE_COMMAND_KINDS = frozenset(
         "commit_formal_session_revision",
         "initialize_direct_mission_genesis",
         "migrate_mission_model_policy",
+        "reauthorize_mission_revision",
         "fence_mission_revision",
         "commit_candidate_revision",
         "commit_branch_revision",
@@ -1154,6 +1156,7 @@ class _SuccessorStorageCommandSource:
         elif self.command_kind in {
             "initialize_direct_mission_genesis",
             "migrate_mission_model_policy",
+            "reauthorize_mission_revision",
         }:
             if self.executive_epoch_id is not None:
                 raise ValueError(
@@ -2143,6 +2146,7 @@ _FAMILY_COMMAND_KINDS: Mapping[RevisionCommandFamily, frozenset[str]] = (
                     "fence_mission_revision",
                     "initialize_direct_mission_genesis",
                     "migrate_mission_model_policy",
+                    "reauthorize_mission_revision",
                 }
             ),
             RevisionCommandFamily.CAPTURE: frozenset(
@@ -3813,14 +3817,172 @@ def _validate_direct_checkpoint_projection(
             )
 
 
+def _require_reauthorization_fence_origin(
+    connection: sqlite3.Connection,
+    *,
+    source: _SuccessorStorageCommandSource,
+    authorized_root: Mapping[str, Any],
+    fenced_mission: Mapping[str, Any],
+    root_identity: str,
+) -> None:
+    """Bind the current revoked revision to the incident that actually fenced it.
+
+    Several terminal Epochs can share one unchanged Mission root. Reconstruct
+    the original writer envelope, whose typed source binds the exact Epoch,
+    against its immutable journal digest; matching only the Mission root or
+    fence payload cannot establish this provenance. No historical row changes.
+    """
+    mission_id = str(fenced_mission["mission_id"])
+    journal = connection.execute(
+        "SELECT j.*, p.canonical_authority_digest FROM mission_head h "
+        "JOIN transition_journal j ON j.project_commit_no = h.project_commit_no "
+        "JOIN project_commit p ON p.commit_no = j.project_commit_no "
+        "WHERE h.object_id = ? AND h.revision = ?",
+        (mission_id, source.expected_target_revision),
+    ).fetchone()
+    if journal is None or journal["command_kind"] != "fence_mission_revision":
+        raise StaleCommandError("Mission reauthorization originating fence is absent")
+    object_id = TypedWorkspaceId(IdentityKind.MISSION, mission_id)
+    write = RevisionWrite(
+        object_id=object_id,
+        payload=fenced_mission,
+        expected_revision=int(authorized_root["revision"]),
+    )
+    request = {
+        "mission_id": mission_id,
+        "semantic_payload_digest": canonical_payload(fenced_mission).sha256,
+    }
+    historical_source = _SuccessorStorageCommandSource(
+        family=RevisionCommandFamily.MISSION,
+        command_kind="fence_mission_revision",
+        request_digest=canonical_payload(request).sha256,
+        projection_digest=_successor_projection_digest((write,), (), ()),
+        semantic_payload=fenced_mission,
+        executive_epoch_id=str(source.semantic_payload["executive_epoch_id"]),
+        target_head_key=object_id.key,
+        expected_target_revision=int(authorized_root["revision"]),
+        expected_target_payload_digest=str(authorized_root["payload_sha256"]),
+        dependency_heads=(),
+    )
+    result = {
+        "accepted": True,
+        "stage": "fence_mission_revision",
+        "canonical_effect": "none",
+        "mathematical_effect": "none",
+        "strategy_effect": "none",
+    }
+    common = {
+        "project_id": str(journal["project_id"]),
+        "root_identity": root_identity,
+        "command_id": str(journal["command_id"]),
+        "command_kind": "fence_mission_revision",
+        "actor": str(journal["actor"]),
+        "request": request,
+        "expected_project_commit": _SUCCESSOR_LOCAL_PROJECT_COMMIT_SENTINEL,
+        "expected_root_digest": _SUCCESSOR_LOCAL_ROOT_DIGEST_SENTINEL,
+        "expected_canonical_authority_digest": str(journal["canonical_authority_digest"]),
+    }
+    authority = _issue_successor_command_authority(
+        **common, source=historical_source, writes=(write,), result=result,
+    )
+    expected = _successor_bound_request_payload(
+        **common,
+        prepared=((write, canonical_payload(write.payload),
+                   canonical_payload(write.authorization),
+                   canonical_payload(write.terminal_history)),),
+        frozen_auxiliary=(),
+        evidence_head_advances=(),
+        frozen_result=result,
+        command_authority=authority,
+        canonical_effect="none",
+    )
+    if expected.sha256 != str(journal["request_digest"]):
+        raise StaleCommandError(
+            "Mission reauthorization incident differs from the originating fence"
+        )
+
+
 def _validate_successor_epoch_transaction(
     connection: sqlite3.Connection,
     *,
     source: _SuccessorStorageCommandSource,
     prepared_auxiliary: Sequence[_PreparedAuxiliary],
     commit_no: int,
+    root_identity: str,
 ) -> None:
     """Gate successor writes on one exact live Epoch inside the sole transaction."""
+
+    if source.command_kind == "reauthorize_mission_revision":
+        semantic = source.semantic_payload
+        if set(semantic) != {
+            "mission", "executive_epoch_id", "root_thread_id", "terminal_event_sha256"
+        }:
+            raise WorkspaceIntegrityError(
+                "Mission reauthorization source has the wrong closed shape"
+            )
+        after = semantic["mission"]
+        mission_id = _require_text(after.get("mission_id"), "mission_id")
+        mission_key = TypedWorkspaceId(IdentityKind.MISSION, mission_id).key
+        if (
+            source.executive_epoch_id is not None
+            or source.dependency_heads
+            or prepared_auxiliary
+            or source.target_head_key != mission_key
+            or source.expected_target_revision is None
+        ):
+            raise WorkspaceIntegrityError(
+                "Mission reauthorization must bind only its exact predecessor"
+            )
+        if _active_executive_epoch_chains_from_connection(connection, mission_id):
+            raise StaleCommandError(
+                "Mission reauthorization requires no authorized or bound Executive Epoch"
+            )
+        chain = _read_executive_epoch_events_from_connection(
+            connection,
+            executive_epoch_id=semantic["executive_epoch_id"],
+            mission_id=mission_id,
+        )
+        if tuple(item["event_kind"] for item in chain) != (
+            "authorized", "bound", "failed_before_checkpoint"
+        ):
+            raise StaleCommandError(
+                "Mission reauthorization requires the exact failed bound Executive Epoch"
+            )
+        if (
+            chain[1]["event"]["goal_thread_id"] != semantic["root_thread_id"]
+            or chain[-1]["row_digest"] != semantic["terminal_event_sha256"]
+        ):
+            raise StaleCommandError(
+                "Mission reauthorization incident root or terminal differs"
+            )
+        authorized_root = _authorized_mission_root(connection, chain)
+        if not _current_mission_is_exact_fence_successor(connection, authorized_root):
+            raise StaleCommandError(
+                "Mission reauthorization requires the incident's exact fence successor"
+            )
+        if _successor_head_from_connection(connection, mission_key) != (
+            source.expected_target_revision, source.expected_target_payload_digest
+        ):
+            raise StaleCommandError("Mission reauthorization predecessor is stale")
+        predecessor = connection.execute(
+            "SELECT payload_json FROM mission_revision "
+            "WHERE object_id = ? AND revision = ?",
+            (mission_id, source.expected_target_revision),
+        ).fetchone()
+        before = loads_strict_json_object(str(predecessor["payload_json"]))
+        _require_reauthorization_fence_origin(
+            connection,
+            source=source,
+            authorized_root=authorized_root,
+            fenced_mission=before,
+            root_identity=root_identity,
+        )
+        expected = direct_mission_reauthorization_successor(before)
+        if canonical_payload(expected).sha256 != canonical_payload(after).sha256:
+            raise WorkspaceIntegrityError(
+                "Mission reauthorization payload is not the exact new grant"
+            )
+        return
 
     if source.command_kind == "migrate_mission_model_policy":
         after = source.semantic_payload
@@ -4689,6 +4851,7 @@ def _resolve_successor_auxiliary_semantics(
             "commit_formal_session_revision",
             "fence_mission_revision",
             "migrate_mission_model_policy",
+            "reauthorize_mission_revision",
             "commit_candidate_revision",
             "commit_branch_revision",
             "commit_strategy_revision",
@@ -6342,8 +6505,10 @@ def _validate_family_scope(
         expected = {
             RevisionCommandFamily.MISSION: (
                 (
-                    "migrate_mission_model_policy"
-                    if command_kind == "migrate_mission_model_policy"
+                    command_kind
+                    if command_kind in {
+                        "migrate_mission_model_policy", "reauthorize_mission_revision"
+                    }
                     else "fence_mission_revision"
                 ),
                 IdentityKind.MISSION,
@@ -7964,6 +8129,14 @@ def _validate_source_to_writes(
         raise ValueError(
             "successor storage rows differ from their exact typed projection"
         )
+    if source.command_kind == "reauthorize_mission_revision" and (
+        len(writes) != 1
+        or canonical_payload(writes[0].payload).sha256
+        != canonical_payload(source.semantic_payload.get("mission")).sha256
+    ):
+        raise ValueError(
+            "Mission reauthorization write differs from its exact new grant"
+        )
     if source.command_kind == "initialize_direct_mission_genesis":
         projected_heads = source.semantic_payload.get("heads")
         actual_heads = tuple(
@@ -8540,6 +8713,80 @@ def _revision_command_envelope_digest(
         "canonical_effect": _command_canonical_effect(command_kind),
     }
     return _digest(canonical_json_bytes(material))
+
+
+def _successor_bound_request_payload(
+    *,
+    project_id: str,
+    root_identity: str,
+    command_id: str,
+    command_kind: str,
+    actor: str,
+    request: Mapping[str, Any],
+    prepared: Sequence[tuple[Any, Any, Any, Any]],
+    frozen_auxiliary: Sequence[AuxiliaryWrite],
+    evidence_head_advances: Sequence[EvidenceHeadAdvance],
+    frozen_result: Mapping[str, Any],
+    command_authority: RevisionCommandAuthority,
+    expected_project_commit: int,
+    expected_root_digest: str,
+    expected_canonical_authority_digest: str,
+    canonical_effect: str,
+) -> Any:
+    """Preserve the immutable writer envelope for writes and historical binding."""
+    return canonical_payload(
+        {
+            "project_id": project_id,
+            "root_identity": root_identity,
+            "command_id": command_id,
+            "command_kind": command_kind,
+            "actor": actor,
+            "request": request,
+            "writes": [
+                {
+                    "object": write.object_id.key,
+                    "expected_revision": write.expected_revision,
+                    "payload_digest": payload.sha256,
+                    "authorization_digest": authorization_payload.sha256,
+                    "terminal_history_digest": terminal_payload.sha256,
+                    "created_session_id": write.created_session_id,
+                    "created_evidence_id": write.created_evidence_id,
+                }
+                for write, payload, authorization_payload, terminal_payload in prepared
+            ],
+            "auxiliary_writes": [
+                {"table": write.table.value, "values": write.values}
+                for write in frozen_auxiliary
+            ],
+            "evidence_head_advances": [
+                {
+                    "evidence_id": item.evidence_id,
+                    "target_revision": item.target_revision,
+                    "target_payload_digest": item.target_payload_digest,
+                    "expected_revision": item.expected_revision,
+                    "expected_payload_digest": item.expected_payload_digest,
+                }
+                for item in evidence_head_advances
+            ],
+            "result": frozen_result,
+            "authorization": {},
+            "command_authority": {
+                "family": command_authority.family.value,
+                "source_kind": command_authority.source_kind,
+                "source_digest": command_authority.source_digest,
+                "envelope_digest": command_authority.envelope_digest,
+                "bound_root_identity": (command_authority.bound_root_identity),
+                # Preserve the historical command-envelope shape so replay
+                # digests for ordinary persisted commands remain stable.
+                "card11_capability_digest": None,
+                "card11_capability_nonce": None,
+            },
+            "expected_project_commit": expected_project_commit,
+            "expected_root_digest": expected_root_digest,
+            "expected_canonical_authority_digest": expected_canonical_authority_digest,
+            "canonical_effect": canonical_effect,
+        }
+    )
 
 
 def _issue_successor_command_authority(
@@ -15805,6 +16052,86 @@ class WorkspaceStore:
             expected_canonical_authority_digest=expected_canonical_authority_digest,
         )
 
+    def reauthorize_mission(
+        self,
+        *,
+        mission_id: str,
+        expected_head_revision: int,
+        expected_head_payload_digest: str,
+        executive_epoch_id: str,
+        root_thread_id: str,
+        expected_terminal_event_sha256: str,
+        lease: WriterLease,
+        command_id: str,
+        actor: str,
+        expected_canonical_authority_digest: str,
+    ) -> CommandOutcome:
+        """Append one explicit new grant after the exact incident fence and terminal.
+
+        Reconstruct from immutable inputs so an exact replay returns its original
+        result even after later migration, Epoch work, or another revocation.
+        Eligibility and current writer authority are checked by the transaction.
+        """
+        mission_id = _require_text(mission_id, "mission_id")
+        executive_epoch_id = _require_text(executive_epoch_id, "executive_epoch_id")
+        root_thread_id = _require_text(root_thread_id, "root_thread_id")
+        if (
+            isinstance(expected_head_revision, bool)
+            or not isinstance(expected_head_revision, int)
+            or expected_head_revision < 1
+        ):
+            raise ValueError(
+                "Mission reauthorization requires a positive predecessor revision"
+            )
+        if (
+            not isinstance(expected_terminal_event_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", expected_terminal_event_sha256) is None
+        ):
+            raise ValueError(
+                "Mission reauthorization terminal digest must be lowercase SHA-256"
+            )
+        object_id = TypedWorkspaceId(IdentityKind.MISSION, mission_id)
+        before = self.get_revision(RevisionRef(object_id, expected_head_revision))
+        if (
+            before is None
+            or before.payload_digest != expected_head_payload_digest
+            or before.payload.get("mission_id") != mission_id
+        ):
+            raise StaleCommandError(
+                "Mission reauthorization predecessor is absent or changed"
+            )
+        payload = direct_mission_reauthorization_successor(before.payload)
+        semantic = {
+            "mission": payload,
+            "executive_epoch_id": executive_epoch_id,
+            "root_thread_id": root_thread_id,
+            "terminal_event_sha256": expected_terminal_event_sha256,
+        }
+        return self._apply_successor_storage_command(
+            family=RevisionCommandFamily.MISSION,
+            lease=lease,
+            command_id=command_id,
+            actor=actor,
+            command_kind="reauthorize_mission_revision",
+            executive_epoch_id=None,
+            request={
+                "mission_id": mission_id,
+                "semantic_payload_digest": canonical_payload(semantic).sha256,
+            },
+            semantic_payload=semantic,
+            writes=(
+                RevisionWrite(
+                    object_id=object_id,
+                    payload=payload,
+                    expected_revision=expected_head_revision,
+                ),
+            ),
+            target_head_key=object_id.key,
+            expected_target_revision=expected_head_revision,
+            expected_target_payload_digest=expected_head_payload_digest,
+            expected_canonical_authority_digest=expected_canonical_authority_digest,
+        )
+
     def fence_mission_revision(
         self,
         *,
@@ -16473,58 +16800,22 @@ class WorkspaceStore:
         )
         frozen_result = _object_from_json(canonical_payload(result).text)
         authorization_payload = canonical_payload({})
-        bound_request = canonical_payload(
-            {
-                "project_id": self.project_id,
-                "root_identity": self.paths.root_identity,
-                "command_id": command_id,
-                "command_kind": command_kind,
-                "actor": actor,
-                "request": request,
-                "writes": [
-                    {
-                        "object": write.object_id.key,
-                        "expected_revision": write.expected_revision,
-                        "payload_digest": payload.sha256,
-                        "authorization_digest": authorization_payload.sha256,
-                        "terminal_history_digest": terminal_payload.sha256,
-                        "created_session_id": write.created_session_id,
-                        "created_evidence_id": write.created_evidence_id,
-                    }
-                    for write, payload, authorization_payload, terminal_payload in prepared
-                ],
-                "auxiliary_writes": [
-                    {"table": write.table.value, "values": write.values}
-                    for write in frozen_auxiliary
-                ],
-                "evidence_head_advances": [
-                    {
-                        "evidence_id": item.evidence_id,
-                        "target_revision": item.target_revision,
-                        "target_payload_digest": item.target_payload_digest,
-                        "expected_revision": item.expected_revision,
-                        "expected_payload_digest": item.expected_payload_digest,
-                    }
-                    for item in evidence_head_advances
-                ],
-                "result": frozen_result,
-                "authorization": {},
-                "command_authority": {
-                    "family": command_authority.family.value,
-                    "source_kind": command_authority.source_kind,
-                    "source_digest": command_authority.source_digest,
-                    "envelope_digest": command_authority.envelope_digest,
-                    "bound_root_identity": (command_authority.bound_root_identity),
-                    # Preserve the historical command-envelope shape so replay
-                    # digests for ordinary persisted commands remain stable.
-                    "card11_capability_digest": None,
-                    "card11_capability_nonce": None,
-                },
-                "expected_project_commit": expected_project_commit,
-                "expected_root_digest": expected_root_digest,
-                "expected_canonical_authority_digest": expected_canonical_authority_digest,
-                "canonical_effect": canonical_effect,
-            }
+        bound_request = _successor_bound_request_payload(
+            project_id=self.project_id,
+            root_identity=self.paths.root_identity,
+            command_id=command_id,
+            command_kind=command_kind,
+            actor=actor,
+            request=request,
+            prepared=prepared,
+            frozen_auxiliary=frozen_auxiliary,
+            evidence_head_advances=evidence_head_advances,
+            frozen_result=frozen_result,
+            command_authority=command_authority,
+            expected_project_commit=expected_project_commit,
+            expected_root_digest=expected_root_digest,
+            expected_canonical_authority_digest=expected_canonical_authority_digest,
+            canonical_effect=canonical_effect,
         )
         now = self._clock()
 
@@ -16644,6 +16935,7 @@ class WorkspaceStore:
                         "commit_formal_session_revision",
                         "fence_mission_revision",
                         "migrate_mission_model_policy",
+                        "reauthorize_mission_revision",
                         "commit_candidate_revision",
                         "commit_branch_revision",
                         "commit_strategy_revision",
@@ -16704,6 +16996,7 @@ class WorkspaceStore:
                     source=successor_source,
                     prepared_auxiliary=prepared_auxiliary,
                     commit_no=commit_no,
+                    root_identity=self.paths.root_identity,
                 )
                 successor_semantic_noop = (
                     successor_semantic_noop or auxiliary_semantic_noop

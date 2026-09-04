@@ -349,6 +349,13 @@ def _usage_contract() -> dict[str, Any]:
                 ),
             },
             {
+                "name": "owner-reauthorize-mission",
+                "side_effects": (
+                    "append one explicit new Mission grant after its exact fatal "
+                    "fence and failed terminal; no Goal, provider, or mathematical effect"
+                ),
+            },
+            {
                 "name": "owner-prepare-dot6-backup",
                 "side_effects": (
                     "quiesce the exact same-principal .6 predecessor when active "
@@ -563,6 +570,8 @@ def _parser() -> argparse.ArgumentParser:
     genesis.add_argument("--request", required=True)
     migration = subparsers.add_parser("owner-migrate-model-policy")
     migration.add_argument("--request", required=True)
+    reauthorization = subparsers.add_parser("owner-reauthorize-mission")
+    reauthorization.add_argument("--request", required=True)
     prepare_backup = subparsers.add_parser("owner-prepare-dot6-backup")
     prepare_backup.add_argument("--request", required=True)
     upgrade_status = subparsers.add_parser("owner-upgrade-dot6-status")
@@ -889,6 +898,58 @@ def _run_owner_model_migration(
     return interface.migrate_model_policy_from_owner(
         expected_mission_revision=revision,
         expected_mission_payload_sha256=request["expected_mission_payload_sha256"],
+        expected_canonical_authority_digest=request["expected_canonical_authority_digest"],
+    )
+
+
+def _run_owner_mission_reauthorization(
+    arguments: argparse.Namespace,
+    options: Mapping[str, str | None],
+) -> Mapping[str, Any]:
+    workspace_root, project_id, mission_id = _require_workspace_options(options)
+    request = _read_request(arguments.request)
+    if set(request) != {
+        "schema_version", "project_id", "mission_id", "workspace_root",
+        "target_release_sha", "expected_mission_revision",
+        "expected_mission_payload_sha256", "executive_epoch_id", "root_thread_id",
+        "expected_terminal_event_sha256", "expected_canonical_authority_digest",
+    }:
+        raise ValueError("owner Mission reauthorization request has the wrong closed shape")
+    if request["schema_version"] != "mathematical_research.mission_reauthorization_request.v1":
+        raise ValueError("owner Mission reauthorization request schema is not current")
+    for name, selected in (("project_id", project_id), ("mission_id", mission_id)):
+        if _require_exact_text(request[name], location=f"request.{name}") != selected:
+            raise ValueError(f"owner Mission reauthorization differs from the {name} selector")
+    requested_root = Path(_require_exact_text(request["workspace_root"], location="request.workspace_root"))
+    selected_root = Path(workspace_root)
+    if not requested_root.is_absolute() or not selected_root.is_absolute():
+        raise ValueError("owner Mission reauthorization workspace root must be absolute")
+    if requested_root.resolve(strict=True) != selected_root.resolve(strict=True):
+        raise ValueError("owner Mission reauthorization differs from the workspace selector")
+    release = _require_exact_text(request["target_release_sha"], location="request.target_release_sha")
+    if _FULL_GIT_COMMIT.fullmatch(release) is None or _read_owner_release_commit() != release:
+        raise ValueError("owner Mission reauthorization target differs from the installed release")
+    revision = request["expected_mission_revision"]
+    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
+        raise ValueError("owner Mission reauthorization requires a positive exact Mission revision")
+    for name in (
+        "expected_mission_payload_sha256", "expected_terminal_event_sha256",
+        "expected_canonical_authority_digest",
+    ):
+        value = request[name]
+        if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+            raise ValueError(f"request.{name} must be one lowercase SHA-256")
+    for name in ("executive_epoch_id", "root_thread_id"):
+        _require_exact_text(request[name], location=f"request.{name}")
+    interface = MissionInterface.open(
+        selected_root, expected_project_id=project_id, expected_mission_id=mission_id,
+    )
+    return interface.reauthorize_mission_from_owner(
+        expected_mission_revision=revision,
+        expected_mission_payload_sha256=request["expected_mission_payload_sha256"],
+        executive_epoch_id=request["executive_epoch_id"],
+        root_thread_id=request["root_thread_id"],
+        expected_terminal_event_sha256=request["expected_terminal_event_sha256"],
         expected_canonical_authority_digest=request["expected_canonical_authority_digest"],
     )
 
@@ -2263,6 +2324,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             data = _run_owner_genesis(arguments, options)
         elif verb == "owner-migrate-model-policy":
             data = _run_owner_model_migration(arguments, options)
+        elif verb == "owner-reauthorize-mission":
+            data = _run_owner_mission_reauthorization(arguments, options)
         elif verb == "owner-prepare-dot6-backup":
             data = _run_owner_prepare_dot6_backup(arguments, options)
         elif verb == "owner-upgrade-dot6-status":

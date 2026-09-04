@@ -111,6 +111,7 @@ function initializeRealMissionWorkspace(
   projectId: string,
   missionId: string,
   releaseSha: string,
+  model?: 'gpt-5.6-sol',
 ): void {
   const code = [
     'import sys',
@@ -120,6 +121,7 @@ function initializeRealMissionWorkspace(
     'project_id=sys.argv[3]',
     'mission_id=sys.argv[4]',
     'release_sha=sys.argv[5]',
+    'model=sys.argv[6]',
     "research_root=repo/'systems'/'mathematical_research'/'packages'/'research_core'",
     "test_root=research_root/'tests'",
     "wc_packages=repo/'systems'/'workstation_control'/'packages'",
@@ -129,16 +131,18 @@ function initializeRealMissionWorkspace(
     'from test_mission_interface_direct import _direct_genesis_fixture',
     'loaded=load_canonical_snapshot(repo, source_commit=release_sha)',
     'assert loaded.ok and loaded.value is not None, loaded.failure',
+    'seed=_direct_genesis_fixture(project_id=project_id, mission_id=mission_id)',
+    "if model: seed['mission']['execution_policy']['model']=model",
     'MissionInterface.initialize_from_owner(',
     ' workspace, project_id=project_id, mission_id=mission_id,',
     ' canonical_snapshot=loaded.value,',
-    ' genesis_seed=_direct_genesis_fixture(project_id=project_id, mission_id=mission_id),',
+    ' genesis_seed=seed,',
     " owner_command_id='mission-host-cross-language.bootstrap',",
     ')',
   ].join('\n')
   const completed = spawnSync(
     pythonPath,
-    ['-c', code, SOURCE_REPO_ROOT, workspaceRoot, projectId, missionId, releaseSha],
+    ['-c', code, SOURCE_REPO_ROOT, workspaceRoot, projectId, missionId, releaseSha, model ?? ''],
     {
       cwd: SOURCE_REPO_ROOT,
       encoding: 'utf8',
@@ -9478,20 +9482,62 @@ async function seedStoppedBoundEpoch(harness: Harness): Promise<{
   return { executiveEpochId, rootThreadId }
 }
 
-test('stopped reconciliation accepts the real Python owner held-revoked fence projection', async () => {
-  const harness = await createHarness([{ kind: 'recovery', stoppedStatus: 'paused', goalAbsent: true }])
+test('real Python owner and Host preserve fatal history through explicit reauthorization and a fresh Astra epoch', async () => {
+  const harness = await createHarness([
+    { kind: 'recovery', stoppedStatus: 'paused', goalAbsent: true },
+    { kind: 'usage_limited' },
+  ])
   try {
     const pythonPath = resolvePythonExecutable()
     await fs.promises.rmdir(harness.config.missionWorkspaceRoot)
     initializeRealMissionWorkspace(
       pythonPath, harness.config.missionWorkspaceRoot, harness.config.projectId,
-      harness.config.missionId, harness.config.releaseSha,
+      harness.config.missionId, harness.config.releaseSha, 'gpt-5.6-sol',
     )
     const config: MissionHostConfig = {
       ...harness.config,
       pythonPath,
       missionScriptPath: path.join(SOURCE_REPO_ROOT, 'scripts', 'tools', 'rh_mission.py'),
     }
+    // Test setup and exact Store readback use the same real owner as the bridge.
+    // Only the native Goal boundary is scripted; no provider is launched.
+    const ownerFixture = (body: string[], input: JsonObject = {}): JsonObject => {
+      const code = [
+        'import hashlib, json, sqlite3, sys',
+        'from contextlib import closing',
+        'from pathlib import Path',
+        'repo=Path(sys.argv[1])',
+        "sys.path[:0]=[str(repo/'systems'/'mathematical_research'/'packages'/'research_core'),str(repo/'systems'/'workstation_control'/'packages')]",
+        'from research_core.mission_interface import MissionInterface',
+        'from research_core.research_model import deep_thaw',
+        'from research_core.workspace_schema import IdentityKind, TypedWorkspaceId',
+        'interface=MissionInterface.open(sys.argv[2],sys.argv[3],sys.argv[4],canonical_repo_root=repo)',
+        'store=interface._store',
+        'mission_id=TypedWorkspaceId(IdentityKind.MISSION,sys.argv[4])',
+        'input=json.loads(sys.argv[5])',
+        ...body,
+      ].join('\n')
+      const completed = spawnSync(pythonPath, [
+        '-c', code, SOURCE_REPO_ROOT, config.missionWorkspaceRoot,
+        config.projectId, config.missionId, JSON.stringify(input),
+      ], {
+        cwd: SOURCE_REPO_ROOT, encoding: 'utf8', windowsHide: true,
+        env: { ...process.env, PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' },
+      })
+      assert.equal(completed.status, 0, completed.stderr)
+      return JSON.parse(completed.stdout) as JsonObject
+    }
+    const predecessorWorkspace = await harness.allocateWorkspace()
+    const predecessor = ownerFixture([
+      "epoch=interface.authorize_executive_epoch_from_owner({})['executive_epoch_id']",
+      "interface.bind_executive_epoch_from_owner({'executiveEpochId':epoch,'rootThreadId':'thread.real-predecessor','workspaceRoot':input['workspace']})",
+      "candidate=interface.execute_semantic_operation({'schema_version':'mathematical_research.mission_semantic_request.v1','operation':'record_candidate','input':{'candidate_id':'candidate:candidate.reauthorization-predecessor','proposal_kind':'lemma','exact_statement':'A synthetic retained predecessor has unchanged standing.','standing':{'status':'open','basis':'This provider-free fixture makes no proof claim.'}}},executive_epoch_id=epoch)",
+      "assert candidate['status']=='completed', candidate",
+      "result=interface.execute_semantic_operation({'schema_version':'mathematical_research.mission_semantic_request.v1','operation':'checkpoint','input':{}},executive_epoch_id=epoch)",
+      "assert result['status']=='completed', result",
+      'print(json.dumps(deep_thaw(store.read_continuation_checkpoint(executive_epoch_id=epoch))))',
+    ], { workspace: predecessorWorkspace })
+    assert.equal(typeof predecessor.checkpoint_id, 'string')
     const bridge = new PythonMissionBridge(config)
     let authorizations = 0
     let fences = 0
@@ -9516,6 +9562,37 @@ test('stopped reconciliation accepts the real Python owner held-revoked fence pr
     const authorization = await bridge.authorizeExecutiveEpoch()
     const executiveEpochId = String(authorization.executive_epoch_id)
     await bridge.bindExecutiveEpoch({ executiveEpochId, rootThreadId, workspaceRoot })
+    const semanticRequest = (operation: string, input: JsonObject = {}): JsonObject => ({
+      schema_version: 'mathematical_research.mission_semantic_request.v1', operation, input,
+    })
+    const binding = { rootThreadId, executiveEpochId }
+    const recordedContext = await bridge.executeSemanticOperation(semanticRequest('record_context', {
+      context_id: 'context:context.reauthorization-history',
+      subject: 'Preserved incident history', question: 'Which retained branches remain relevant?',
+      material: [{ id: 'branch:branch.theta', why: 'Preserve the original opening branch.' }],
+      known_omissions: ['external literature'], restricted_uses: ['No proof claim.'],
+      restrictions: ['Read retained Mission history only.'], dependencies: [],
+      historical_advisory: {
+        assignment_mode: 'historical_opportunity_scout', search_lens: 'Review retained branches.',
+        source_families: ['branches'], historical_references: [], untrusted_material_locators: [],
+        known_omissions: ['external literature'], coverage_limits: ['retained Mission history'],
+      },
+    }), binding)
+    assert.equal(recordedContext.status, 'completed')
+    const childThreadId = `${rootThreadId}.history`
+    const oldGrant = await bridge.issueHistoricalReadGrant({
+      child_thread_id: childThreadId, assignment_mode: 'historical_opportunity_scout',
+      assignment: 'Review retained branches.',
+      context: { id: 'context:context.reauthorization-history', revision: 1 },
+      source_families: ['branches'], raw_body_policy: 'metadata_only',
+    }, { ...binding, childThreadId, parentThreadId: rootThreadId, depth: 1 })
+    const childBinding = {
+      ...binding, callerThreadId: childThreadId, parentThreadId: rootThreadId,
+      depth: 1 as const, turnId: 'turn.real-incident-history',
+    }
+    assert.equal((await bridge.executeDelegatedRead(
+      semanticRequest('orient'), oldGrant, childBinding,
+    )).status, 'completed')
     harness.store.state = {
       ...freshState(config),
       activeGoal: {
@@ -9561,6 +9638,124 @@ test('stopped reconciliation accepts the real Python owner held-revoked fence pr
     assert.equal(authorizations, 1)
     assert.equal(fences, 1)
     assert.equal(failedTerminals, 1)
+
+    const snapshot = (): JsonObject => ownerFixture([
+      'head=store.get_head(mission_id)',
+      "chain=store.read_executive_epoch_events(executive_epoch_id=input['epoch'])",
+      'with closing(sqlite3.connect(store.paths.database)) as connection:',
+      ' tables=[row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type=\'table\' ORDER BY name")]',
+      ' table_hashes={name:hashlib.sha256(repr(tuple(connection.execute(f\'SELECT * FROM "{name}"\'))).encode()).hexdigest() for name in tables}',
+      'store.verify_integrity()',
+      "print(json.dumps(deep_thaw({'mission':head.payload,'revision':head.reference.revision,'payload_sha256':head.payload_digest,'canonical':store.read_metadata()['canonical_authority_digest'],'incident':chain,'checkpoint':store.read_continuation_checkpoint(latest_mission_id=interface.mission_id),'tables':table_hashes})))",
+    ], { epoch: executiveEpochId })
+    const beforeGrant = snapshot()
+    assert.deepEqual(beforeGrant.checkpoint, predecessor)
+    const terminal = (beforeGrant.incident as JsonObject[]).at(-1)!
+    assert.equal(terminal.event_kind, 'failed_before_checkpoint')
+    const grantInput = {
+      expected_mission_revision: beforeGrant.revision,
+      expected_mission_payload_sha256: beforeGrant.payload_sha256,
+      executive_epoch_id: executiveEpochId, root_thread_id: rootThreadId,
+      expected_terminal_event_sha256: terminal.row_digest,
+      expected_canonical_authority_digest: beforeGrant.canonical,
+    }
+    const grantBody = ['print(json.dumps(deep_thaw(interface.reauthorize_mission_from_owner(**input))))']
+    const grantResult = ownerFixture(grantBody, grantInput)
+    assert.equal(grantResult.idempotent, false)
+    const reauthorized = snapshot()
+    const expectedGrant = structuredClone(beforeGrant.mission as JsonObject)
+    Object.assign(expectedGrant, {
+      lifecycle: 'active', effective: true, fence_reason: null, fenced_at: null,
+      control_revision: Number(expectedGrant.control_revision) + 1,
+    })
+    assert.deepEqual(reauthorized.mission, expectedGrant)
+    assert.equal(reauthorized.revision, Number(beforeGrant.revision) + 1)
+    const migration = ownerFixture([
+      'print(json.dumps(deep_thaw(interface.migrate_model_policy_from_owner(**input))))',
+    ], {
+      expected_mission_revision: reauthorized.revision,
+      expected_mission_payload_sha256: reauthorized.payload_sha256,
+      expected_canonical_authority_digest: reauthorized.canonical,
+    })
+    assert.equal(migration.model, 'gpt-6-astra')
+    const migrated = snapshot()
+    const expectedMigration = structuredClone(expectedGrant)
+    ;(expectedMigration.execution_policy as JsonObject).model = 'gpt-6-astra'
+    expectedMigration.control_revision = Number(expectedMigration.control_revision) + 1
+    assert.deepEqual(migrated.mission, expectedMigration)
+    assert.equal(migrated.revision, Number(reauthorized.revision) + 1)
+    const changedTables = Object.keys(beforeGrant.tables as JsonObject).filter((name) =>
+      (beforeGrant.tables as JsonObject)[name] !== (migrated.tables as JsonObject)[name])
+    assert.deepEqual(changedTables.sort(), [
+      'mission_revision', 'mission_head', 'project_commit', 'transition_journal',
+      'command_result', 'workspace_metadata',
+    ].sort())
+    assert.deepEqual(migrated.incident, beforeGrant.incident)
+    assert.deepEqual(migrated.checkpoint, predecessor)
+    assert.equal(migrated.canonical, beforeGrant.canonical)
+    assert.equal(authorizations, 1)
+    assert.deepEqual(harness.boundaryFactory.requests, [])
+    assert.equal(harness.store.state.activeGoal, null)
+
+    const fresh = await host.run()
+    assert.equal(fresh.status, 'usage_limited')
+    const active = harness.store.state.activeGoal!
+    assert.ok(active.threadId)
+    assert.ok(active.executiveEpochId)
+    assert.notEqual(active.executiveEpochId, executiveEpochId)
+    assert.notEqual(active.threadId, rootThreadId)
+    assert.notEqual(active.workspaceRoot, workspaceRoot)
+    assert.equal(authorizations, 2)
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.deepEqual(harness.boundaryFactory.resumeRequests, [])
+    assert.equal(inspectMissionGoalLaunch(
+      config, await bridge.hostSnapshot(), active.workspaceRoot, harness.store.state,
+    ).model, 'gpt-6-astra')
+    const current = ownerFixture(['print(json.dumps(deep_thaw(interface.current_epoch()["entry"])))'])
+    assert.equal(current.state, 'bound')
+    assert.equal((current.mission_root as JsonObject).revision, migrated.revision)
+    assert.deepEqual(current.predecessor_checkpoint, {
+      checkpoint_id: predecessor.checkpoint_id, payload_sha256: predecessor.payload_digest,
+    })
+    const freshChild = `${active.threadId}.history`
+    const freshBinding = { rootThreadId: active.threadId, executiveEpochId: active.executiveEpochId }
+    const freshGrant = await bridge.issueHistoricalReadGrant({
+      child_thread_id: freshChild, assignment_mode: 'historical_opportunity_scout',
+      assignment: 'Review retained branches.',
+      context: { id: 'context:context.reauthorization-history', revision: 1 },
+      source_families: ['branches'], raw_body_policy: 'metadata_only',
+    }, { ...freshBinding, childThreadId: freshChild, parentThreadId: active.threadId, depth: 1 })
+    assert.notEqual(freshGrant.grant_id, oldGrant.grant_id)
+    assert.equal((await bridge.executeDelegatedRead(semanticRequest('orient'), freshGrant, {
+      ...freshBinding, callerThreadId: freshChild, parentThreadId: active.threadId,
+      depth: 1, turnId: 'turn.real-successor-history',
+    })).status, 'completed')
+    const historical = snapshot()
+    assert.deepEqual(historical.incident, beforeGrant.incident)
+    assert.deepEqual(historical.checkpoint, predecessor)
+    for (const name of Object.keys(migrated.tables as JsonObject)) {
+      if (/^(branch|strategy|context|session|attempt|candidate|evidence|admission|continuation_checkpoint)/.test(name)) {
+        assert.equal((historical.tables as JsonObject)[name], (migrated.tables as JsonObject)[name], name)
+      }
+    }
+    const originalRevoked = ownerFixture([
+      "from research_core.workspace_schema import RevisionRef",
+      "reference=RevisionRef(mission_id,input['revision'])",
+      'print(json.dumps(deep_thaw(store.get_revision(reference).payload)))',
+    ], { revision: beforeGrant.revision })
+    assert.deepEqual(originalRevoked, beforeGrant.mission)
+    const beforeReplay = snapshot()
+    assert.deepEqual(ownerFixture(grantBody, grantInput), { ...grantResult, idempotent: true })
+    assert.deepEqual(snapshot(), beforeReplay)
+    await assert.rejects(bridge.executeSemanticOperation(semanticRequest('orient'), binding), MissionBridgeError)
+    await assert.rejects(bridge.executeSemanticOperation(semanticRequest('orient'), {
+      rootThreadId, executiveEpochId: active.executiveEpochId,
+    }), MissionBridgeError)
+    await assert.rejects(bridge.executeDelegatedRead(
+      semanticRequest('orient'), oldGrant, childBinding,
+    ), MissionBridgeError)
+    await assert.rejects(bridge.bindExecutiveEpoch({ executiveEpochId, rootThreadId, workspaceRoot }), MissionBridgeError)
+    assert.deepEqual(snapshot(), beforeReplay)
   } finally {
     await cleanup(harness)
   }

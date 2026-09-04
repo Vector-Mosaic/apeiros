@@ -2611,6 +2611,75 @@ class MissionInterface:
             "provider_effect": "none",
         }
 
+    def reauthorize_mission_from_owner(
+        self,
+        *,
+        expected_mission_revision: int,
+        expected_mission_payload_sha256: str,
+        executive_epoch_id: str,
+        root_thread_id: str,
+        expected_terminal_event_sha256: str,
+        expected_canonical_authority_digest: str,
+    ) -> Mapping[str, Any]:
+        """Issue the explicit new owner grant, without migration or Epoch start.
+
+        The result names the immutable committed revision. On replay it is
+        historical evidence, not a statement that the current Mission is active.
+        """
+        command_basis = {
+            "schema_version": "mathematical_research.mission_reauthorization_request.v1",
+            "project_id": self._store.project_id,
+            "mission_id": self._mission_id,
+            "expected_mission_revision": expected_mission_revision,
+            "expected_mission_payload_sha256": expected_mission_payload_sha256,
+            "executive_epoch_id": executive_epoch_id,
+            "root_thread_id": root_thread_id,
+            "expected_terminal_event_sha256": expected_terminal_event_sha256,
+            "expected_canonical_authority_digest": expected_canonical_authority_digest,
+        }
+        command_id = "owner-mission-reauthorization:" + hashlib.sha256(
+            canonical_json_bytes(command_basis)
+        ).hexdigest()
+        outcome = self._store.reauthorize_mission(
+            mission_id=self._mission_id,
+            expected_head_revision=expected_mission_revision,
+            expected_head_payload_digest=expected_mission_payload_sha256,
+            executive_epoch_id=executive_epoch_id,
+            root_thread_id=root_thread_id,
+            expected_terminal_event_sha256=expected_terminal_event_sha256,
+            expected_canonical_authority_digest=expected_canonical_authority_digest,
+            lease=self._writer_lease(),
+            command_id=command_id,
+            actor="rh-mission-owner-reauthorization",
+        )
+        target = self._store.get_revision(outcome.changed_heads[0])
+        if target is None:
+            raise WorkspaceIntegrityError(
+                "Committed Mission reauthorization revision is absent"
+            )
+        return {
+            "schema_version": "mathematical_research.mission_reauthorization_result.v1",
+            "project_id": self._store.project_id,
+            "mission_id": self._mission_id,
+            "idempotent": outcome.replayed,
+            "source_mission_ref": {
+                "revision": expected_mission_revision,
+                "payload_sha256": expected_mission_payload_sha256,
+            },
+            "target_mission_ref": {
+                "revision": target.reference.revision,
+                "payload_sha256": target.payload_digest,
+            },
+            "executive_epoch_id": executive_epoch_id,
+            "root_thread_id": root_thread_id,
+            "terminal_event_sha256": expected_terminal_event_sha256,
+            "project_commit": outcome.project_commit,
+            "canonical_authority_digest": expected_canonical_authority_digest,
+            "canonical_effect": "none",
+            "mathematical_effect": "none",
+            "provider_effect": "none",
+        }
+
     def _writer_lease_for_epoch_authorization(self, *, creation_basis: str) -> Any:
         """Resume one cleanly quiesced Mission only at explicit epoch start.
 
@@ -6335,6 +6404,18 @@ class MissionInterface:
                     raise WorkspaceIntegrityError(
                         "selected Executive Epoch readback identity drifted"
                     )
+                # Exact selected readback exposes immutable terminal identity for
+                # the operator grant. Ordinary startup reconstruction stays compact.
+                epoch_summary = {
+                    **epoch_summary,
+                    "terminal_event_sha256": (
+                        str(epoch_chain[-1]["row_digest"])
+                        if epoch_summary["state"] in {
+                            "failed_before_checkpoint", "checkpointed"
+                        }
+                        else None
+                    ),
+                }
                 selected.append(
                     {
                         "retrieval_handle": handle,
