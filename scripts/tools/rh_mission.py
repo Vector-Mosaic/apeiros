@@ -85,11 +85,16 @@ from research_core.workspace_recovery import (  # noqa: E402
 )
 from research_core.workspace_store import (  # noqa: E402
     CommandConflictError,
+    MISSION_FENCE_DIAGNOSTIC_STAGES,
+    MissionFenceStaleCommandError,
     StaleCommandError,
+    StaleWriterError,
     WorkspaceIntegrityError,  # noqa: F401 - exported through this loaded tool module in tests
     WorkspaceStore,
     WorkspaceStoreError,
+    mission_fence_diagnostic_stage,
 )
+from research_core.mission_owner import MissionOwnerError  # noqa: E402
 from research_attempt_adapter import ResearchAttemptAdapterError  # noqa: E402
 
 
@@ -619,6 +624,46 @@ def _result(
         "warnings": [],
         "errors": errors or [],
     }
+
+
+def _mission_fence_error_details(exc: Exception) -> list[dict[str, str]]:
+    """Preserve fixed diagnostic facts in the existing error-code projection."""
+
+    stage = getattr(exc, "_mission_fence_stage", None)
+    if not isinstance(stage, str) or stage not in MISSION_FENCE_DIAGNOSTIC_STAGES:
+        return []
+    codes = [f"mission_fence_stage_{stage}"]
+    for error_type, category in (
+        (MissionOwnerError, "mission_owner"),
+        (MissionInterfaceError, "mission_interface"),
+        (StaleCommandError, "stale_command"),
+        (CommandConflictError, "command_conflict"),
+        (StaleWriterError, "stale_writer"),
+        (WorkspaceIntegrityError, "workspace_integrity"),
+        (WorkspaceStoreError, "workspace_store"),
+        (TypeError, "type"),
+        (ValueError, "value"),
+        (OSError, "os"),
+    ):
+        if isinstance(exc, error_type):
+            codes.append(f"mission_fence_error_{category}")
+            break
+    if isinstance(exc, MissionFenceStaleCommandError):
+        if (
+            isinstance(exc.diagnostic_code, str)
+            and exc.diagnostic_code in MissionFenceStaleCommandError.CODES
+        ):
+            codes.append(exc.diagnostic_code)
+    if isinstance(exc, MissionOwnerError) and isinstance(exc.code, str) and exc.code in {
+        "mission_contract_invalid",
+        "successor_mission_contract_invalid",
+        "mission_lifecycle_invalid",
+    }:
+        codes.append(f"mission_fence_{exc.code}")
+    return [
+        {"code": code, "message": "Safe Mission fence failure diagnostic."}
+        for code in codes
+    ]
 
 
 def _bridge_response_path(request_value: str, response_value: str) -> Path:
@@ -1868,19 +1913,25 @@ def _dispatch_host_bridge_attempt(
             canonical_repo_root=source["repo_root"],
         )
     else:
-        interface = MissionInterface.open(workspace_root, project_id, mission_id)
+        with mission_fence_diagnostic_stage(
+            "owner_open" if action == "fence_mission" else None
+        ):
+            interface = MissionInterface.open(workspace_root, project_id, mission_id)
     binding = attempt_payload.get("binding")
     if isinstance(binding, Mapping) and action != "capture_native_material_observation":
-        _validate_current_epoch_causality(
-            interface,
-            action=action,
-            binding=binding,
-            semantic_operation=(
-                attempt_payload["request"]["operation"]
-                if action == "execute_semantic_operation"
-                else None
-            ),
-        )
+        with mission_fence_diagnostic_stage(
+            "host_binding" if action == "fence_mission" else None
+        ):
+            _validate_current_epoch_causality(
+                interface,
+                action=action,
+                binding=binding,
+                semantic_operation=(
+                    attempt_payload["request"]["operation"]
+                    if action == "execute_semantic_operation"
+                    else None
+                ),
+            )
     elif action in {
         "bind_executive_epoch",
         "record_direct_failed_executive_epoch",
@@ -2074,10 +2125,11 @@ def _dispatch_host_bridge_attempt(
                 "Native material capture detected shared Store/CAS integrity loss.",
             ) from exc
     elif action == "fence_mission":
-        result = method(
-            attempt_payload["context"],
-            executive_epoch_id=binding["executiveEpochId"],
-        )
+        with mission_fence_diagnostic_stage("owner"):
+            result = method(
+                attempt_payload["context"],
+                executive_epoch_id=binding["executiveEpochId"],
+            )
     elif action in {"reconstruct", "host_snapshot"}:
         if "selected_readback_handles" in attempt_payload:
             result = method(
@@ -2253,7 +2305,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "or run the CLI usage handshake before retrying."
                     ),
                 }
-            ],
+            ] + _mission_fence_error_details(exc),
         )
         emit(payload)
         return 1
@@ -2269,7 +2321,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "message": str(exc),
                     "retry_hint": f"Run `{ENTRYPOINT} usage --format json`.",
                 }
-            ],
+            ] + _mission_fence_error_details(exc),
         )
         emit(payload)
         return 2
@@ -2284,7 +2336,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "code": "workspace_error",
                     "message": str(exc),
                 }
-            ],
+            ] + _mission_fence_error_details(exc),
         )
         emit(payload)
         return 2

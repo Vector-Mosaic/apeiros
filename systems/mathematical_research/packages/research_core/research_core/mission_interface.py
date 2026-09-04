@@ -145,11 +145,13 @@ from .workspace_paths import (
 )
 from .workspace_store import (
     CandidateA1StoreBinding,
+    MissionFenceStaleCommandError,
     RawCaptureArtifactUnavailableError,
     StaleCommandError,
     StaleWriterError,
     WorkspaceIntegrityError,
     WorkspaceStore,
+    mission_fence_diagnostic_stage,
 )
 from .workspace_schema import IdentityKind, RevisionRef, TypedWorkspaceId
 
@@ -7442,11 +7444,15 @@ class MissionInterface:
         if (
             len(bound) != 1
             or bound[0]["event"].get("goal_thread_id") != goal_thread_id
-            or not chain
-            or chain[-1]["event_kind"] not in {"bound", "failed_before_checkpoint"}
         ):
-            raise StaleCommandError(
-                "Mission fence Goal thread differs from the durable Executive Epoch binding"
+            raise MissionFenceStaleCommandError(
+                "Mission fence Goal thread differs from the durable Executive Epoch binding",
+                diagnostic_code="mission_fence_owner_epoch_binding_stale",
+            )
+        if chain[-1]["event_kind"] not in {"bound", "failed_before_checkpoint"}:
+            raise MissionFenceStaleCommandError(
+                "Mission fence Goal thread differs from the durable Executive Epoch binding",
+                diagnostic_code="mission_fence_owner_epoch_state_stale",
             )
         current = self._store.get_head(
             TypedWorkspaceId(IdentityKind.MISSION, self._mission_id)
@@ -7473,19 +7479,22 @@ class MissionInterface:
             fenced_at=effective_at,
         )
         metadata = self._store.read_metadata()
-        self._store.fence_mission_revision(
-            executive_epoch_id=epoch_id,
-            mission_id=self._mission_id,
-            payload=fenced_mission,
-            expected_head_revision=current.reference.revision,
-            expected_head_payload_digest=current.payload_digest,
-            lease=self._writer_lease(),
-            command_id=command_id,
-            actor=_ACTOR,
-            expected_canonical_authority_digest=str(
-                metadata["canonical_authority_digest"]
-            ),
-        )
+        with mission_fence_diagnostic_stage("writer"):
+            lease = self._writer_lease()
+        with mission_fence_diagnostic_stage("store"):
+            self._store.fence_mission_revision(
+                executive_epoch_id=epoch_id,
+                mission_id=self._mission_id,
+                payload=fenced_mission,
+                expected_head_revision=current.reference.revision,
+                expected_head_payload_digest=current.payload_digest,
+                lease=lease,
+                command_id=command_id,
+                actor=_ACTOR,
+                expected_canonical_authority_digest=str(
+                    metadata["canonical_authority_digest"]
+                ),
+            )
         return {
             "mission_id": self._mission_id,
             "state": "fenced",

@@ -1252,6 +1252,98 @@ class RhMissionCliTests(unittest.TestCase):
             [{"context": context, "executive_epoch_id": epoch_id}],
         )
 
+    def test_mission_fence_preserves_fixed_failure_details_without_error_text(self) -> None:
+        epoch, epoch_id = _epoch_projection()
+        private_text = "UNRESTRICTED_ERROR_TEXT_MUST_NOT_ENTER_SAFE_CODES"
+        cases = (
+            (TOOL.StaleCommandError(private_text), "owner", "stale_command", None),
+            (TOOL.CommandConflictError(private_text), "store", "command_conflict", None),
+            (TypeError(private_text), "owner", "type", None),
+            (ValueError(private_text), "store", "value", None),
+            (
+                TOOL.MissionOwnerError("mission_contract_invalid", private_text, private_text),
+                "owner", "mission_owner", "mission_fence_mission_contract_invalid",
+            ),
+            (
+                TOOL.MissionOwnerError(private_text, private_text, private_text),
+                "owner", "mission_owner", None,
+            ),
+            (
+                TOOL.MissionFenceStaleCommandError(
+                    private_text,
+                    diagnostic_code="mission_fence_store_authorized_root_stale",
+                ),
+                "store", "stale_command", "mission_fence_store_authorized_root_stale",
+            ),
+        )
+        for error, stage, category, condition in cases:
+            with self.subTest(stage=stage, category=category, condition=condition):
+                def fence(*_args: object, **_kwargs: object) -> object:
+                    with TOOL.mission_fence_diagnostic_stage(stage):
+                        raise error
+
+                facade = SimpleNamespace(
+                    current_epoch=lambda: epoch, fence_mission_from_owner=fence
+                )
+                exit_code, result = self._run_bridge(
+                    _bridge_request("fence_mission", {
+                        "context": {
+                            "threadId": "thread.root", "reason": "mission_consistency_failure",
+                            "containmentScope": "mission_fence",
+                        },
+                        "binding": {"executiveEpochId": epoch_id},
+                    }),
+                    facade,
+                )
+                self.assertEqual(exit_code, 2, result)
+                codes = [item["code"] for item in result["errors"]]
+                expected = [
+                    "invalid_invocation", f"mission_fence_stage_{stage}",
+                    f"mission_fence_error_{category}",
+                ]
+                if condition is not None:
+                    expected.append(condition)
+                self.assertEqual(codes, expected)
+                self.assertNotIn(private_text, json.dumps(result["errors"][1:]))
+                self.assertNotIn(private_text, json.dumps(codes))
+                # The original protected tool response and exception are unchanged.
+                self.assertEqual(result["errors"][0]["message"], private_text)
+                self.assertEqual(str(error), private_text)
+
+        with self.assertRaises(ValueError):
+            TOOL.MissionFenceStaleCommandError(private_text, diagnostic_code=private_text)
+
+    def test_mission_fence_host_binding_stage_remains_fail_closed(self) -> None:
+        epoch, epoch_id = _epoch_projection(state="closed")
+        fence = unittest.mock.Mock()
+        exit_code, result = self._run_bridge(
+            _bridge_request("fence_mission", {
+                "context": {
+                    "threadId": "thread.root", "reason": "mission_consistency_failure",
+                    "containmentScope": "mission_fence",
+                },
+                "binding": {"executiveEpochId": epoch_id},
+            }),
+            SimpleNamespace(current_epoch=lambda: epoch, fence_mission_from_owner=fence),
+        )
+        self.assertEqual(exit_code, 1, result)
+        self.assertEqual([item["code"] for item in result["errors"]], [
+            "mission_host_bridge_binding_mismatch",
+            "mission_fence_stage_host_binding", "mission_fence_error_mission_interface",
+        ])
+        fence.assert_not_called()
+
+    def test_non_fence_failure_has_no_fence_diagnostic_codes(self) -> None:
+        def fail_reconstruct() -> object:
+            raise ValueError("ordinary diagnostic")
+
+        exit_code, result = self._run_bridge(
+            _bridge_request("reconstruct", {}),
+            SimpleNamespace(reconstruct=fail_reconstruct),
+        )
+        self.assertEqual(exit_code, 2, result)
+        self.assertEqual([item["code"] for item in result["errors"]], ["invalid_invocation"])
+
     def test_owner_model_migration_validates_closed_request_before_owner_call(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()

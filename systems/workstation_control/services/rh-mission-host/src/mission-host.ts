@@ -88,6 +88,9 @@ const ADMISSION_REVIEWER_ROLE = 'independent_complete_claim_admission_reviewer'
 const ADMISSION_ADMITTER_ROLE = 'independent_complete_claim_admitter'
 const USAGE_LIMITED_REASON = 'usageLimited'
 const USAGE_LIMITED_STOP = 'usage_limited' as GoalEpochStopReason
+const MISSION_FENCE_REASONS = new Set<string>([
+  'shared_authority_loss', 'unknown_effect', 'mission_consistency_failure',
+])
 const GOAL_STOP_REASONS = new Set<string>([
   'owner_checkpoint',
   'usage_limited',
@@ -106,6 +109,7 @@ const GOAL_STOP_REASONS = new Set<string>([
 export interface CodexEpochBoundary {
   start(signal?: AbortSignal): Promise<void>
   stop(): Promise<void>
+  waitForFatalBoundaryFence(): Promise<void>
   findMaterializedGoalEpoch(signal?: AbortSignal): Promise<BoundedGoalEpochIdentity | null>
   startBoundedGoalEpoch(
     request: BoundedGoalEpochRequest,
@@ -197,6 +201,14 @@ export interface MissionHostRunResult {
     | 'operator_stopped'
     | 'operator_stopped_after_checkpoint'
     | 'operator_stopped_after_single_epoch'
+}
+
+export interface StoppedEpochReconciliationResult {
+  executiveEpochId: string
+  rootThreadId: string
+  state: 'checkpointed' | 'failed_before_checkpoint'
+  checkpointId: string | null
+  failureReason: string | null
 }
 
 type Sleep = (milliseconds: number) => Promise<void>
@@ -2385,6 +2397,12 @@ function missionIsEffective(reconstruction: JsonObject): boolean {
   return summary.lifecycle === 'active' && summary.effective
 }
 
+function missionIsFenced(reconstruction: JsonObject): boolean {
+  const summary = uniqueOwnerDelta(reconstruction, 'mission').summary
+  return isRecord(summary) && summary.lifecycle === 'held' &&
+    summary.effective === false && summary.fence_reason === 'revoked'
+}
+
 function missionLaunchContract(
   reconstruction: JsonObject,
   config: MissionHostConfig,
@@ -3349,6 +3367,55 @@ export class MissionHost {
 
   async requestExplicitForceStop(): Promise<void> {
     await this.beginExplicitForceStop()
+  }
+
+  /** Operator-only recovery. This entry has no path into the research loop. */
+  async reconcileStoppedEpoch(expected: Readonly<{
+    executiveEpochId: string
+    rootThreadId: string
+  }>): Promise<StoppedEpochReconciliationResult> {
+    requiredText(expected.executiveEpochId, 'recovery Executive Epoch id')
+    requiredText(expected.rootThreadId, 'recovery root thread id')
+    this.state = await this.stateStore.load()
+    this.activeGoal = this.state.activeGoal
+    this.bridge = this.bridgeFactory()
+    let reconstruction = await this.reconstruct()
+    const requireExactEpoch = (value: JsonObject): ReconstructedEpoch => {
+      const epoch = epochFromReconstruction(value)
+      if (epoch?.executiveEpochId !== expected.executiveEpochId ||
+          epoch.epochThreadId !== expected.rootThreadId) {
+        throw new Error('stopped reconciliation differs from the exact owner epoch and root')
+      }
+      return epoch
+    }
+    const initialEpoch = requireExactEpoch(reconstruction)
+    const active = this.activeGoal
+    if (active !== null) {
+      if (active.executiveEpochId !== expected.executiveEpochId ||
+          active.threadId !== expected.rootThreadId ||
+          (initialEpoch.state !== 'checkpointed' &&
+            (!['pending', 'registered', 'checkpointed'].includes(active.phase) ||
+             [USAGE_LIMITED_REASON, 'operator_stop'].includes(String(active.failureReason))))) {
+        throw new Error('stopped reconciliation requires the exact interrupted nonsuspended Goal')
+      }
+      const recovered = await this.recoverActiveGoal(reconstruction)
+      reconstruction = recovered.reconstruction
+      if (recovered.suspension !== null) {
+        throw new Error('stopped reconciliation preserved a resumable Goal suspension')
+      }
+    }
+    const terminal = requireExactEpoch(reconstruction)
+    if (this.requireState().activeGoal !== null ||
+        !['checkpointed', 'failed_before_checkpoint'].includes(terminal.state)) {
+      throw new Error('stopped reconciliation did not establish the exact durable terminal')
+    }
+    return {
+      executiveEpochId: terminal.executiveEpochId,
+      rootThreadId: expected.rootThreadId,
+      state: terminal.state as StoppedEpochReconciliationResult['state'],
+      checkpointId: terminal.checkpointId,
+      failureReason: terminal.failureReason,
+    }
   }
 
   async reconcilePendingExplicitForceStop(): Promise<void> {
@@ -4525,6 +4592,17 @@ export class MissionHost {
       failed = true
       failure = error
     }
+    // Background Core containment owns an observed completion promise. Await
+    // it before returning to the Host loop so its failure cannot become a
+    // successor authorization or an unhandled process-level rejection.
+    try {
+      await boundary.waitForFatalBoundaryFence()
+    } catch (error) {
+      failure = failed && failure !== error
+        ? new AggregateError([failure, error], 'RH Mission operation and fatal containment failed')
+        : error
+      failed = true
+    }
     try {
       await boundary.stop()
     } catch (error) {
@@ -5565,6 +5643,14 @@ export class MissionHost {
     const validatedOwnerCheckpoint =
       stopReason === 'owner_checkpoint' ||
       active.phase === 'checkpointed'
+    // A cached local terminal is not proof that an earlier fence callback
+    // succeeded. Do not terminalize and admit successors through that gap.
+    if (epoch?.state !== 'checkpointed' &&
+        MISSION_FENCE_REASONS.has(String(active.failureReason))) {
+      if (!missionIsFenced(reconstruction)) {
+        throw new Error('local containment did not establish the required durable Mission fence')
+      }
+    }
     const exactTerminal =
       epoch !== null &&
       (
@@ -6093,6 +6179,12 @@ export class MissionHost {
     boundary: CodexEpochBoundary,
     active: ActiveGoalState,
   ): Promise<GoalEpochSuspensionReason | null> {
+    // Terminal containment itself may pause a Goal. A retained failure must
+    // not be overwritten by interpreting that pause as an operator request.
+    if (active.failureReason !== null &&
+        ![USAGE_LIMITED_REASON, 'operator_stop'].includes(active.failureReason)) {
+      return null
+    }
     const threadId = boundThreadId(active)
     const goal = await boundary.getThreadGoal(threadId)
     if (goal === null) {
@@ -6256,6 +6348,16 @@ export class MissionHost {
       throw new Error('owner reconstruction cannot identify the persisted active Goal')
     }
     return this.withBoundary(active.workspaceRoot, async (boundary) => {
+      if (MISSION_FENCE_REASONS.has(String(active.failureReason)) && !missionIsFenced(reconstruction)) {
+        // Explicit recovery re-establishes the original required owner fence;
+        // dead-runner cleanup below also handles an already archived root.
+        await this.onMissionFence({
+          threadId: rootThreadId,
+          turnId: null,
+          reason: active.failureReason as GoalEpochStopReason,
+          containmentScope: 'mission_fence',
+        })
+      }
       const suspension = await this.durableGoalSuspensionReason(boundary, active)
       if (suspension !== null) {
         const suspended = await this.suspendActive(boundary, {

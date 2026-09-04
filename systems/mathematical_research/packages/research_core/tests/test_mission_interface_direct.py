@@ -77,6 +77,7 @@ from research_core.mission_interface import (  # noqa: E402
 from research_core.mission_frontier import read_mission_strategy_head  # noqa: E402
 from research_core.mission_owner import (  # noqa: E402
     SUCCESSOR_MISSION_OBJECTIVE,
+    direct_mission_fence_successor,
     successor_mission_contract,
 )
 from research_core.research_model import deep_thaw  # noqa: E402
@@ -103,6 +104,8 @@ from research_core.workspace_schema import (  # noqa: E402
     canonical_payload,
 )
 from research_core.workspace_store import (  # noqa: E402
+    CommandConflictError,
+    MissionFenceStaleCommandError,
     RevisionCommandFamily,
     RevisionWrite,
     StaleCommandError,
@@ -7237,7 +7240,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             TypedWorkspaceId(IdentityKind.MISSION, "mission.1")
         )
         self.assertIsNotNone(before)
-        with self.assertRaises(StaleCommandError):
+        with self.assertRaises(StaleCommandError) as rejected:
             self.interface.fence_mission_from_owner(
                 {
                     "threadId": "goal-thread:another-runtime",
@@ -7246,10 +7249,100 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 },
                 executive_epoch_id=epoch_id,
             )
+        self.assertEqual(
+            rejected.exception.diagnostic_code,
+            "mission_fence_owner_epoch_binding_stale",
+        )
         after = self.store.get_head(
             TypedWorkspaceId(IdentityKind.MISSION, "mission.1")
         )
         self.assertEqual(after, before)
+
+    def test_mission_fence_stale_root_and_conflict_keep_original_rejections(self) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        before = self.store.get_head(TypedWorkspaceId(IdentityKind.MISSION, "mission.1"))
+        assert before is not None
+        arguments = {
+            "executive_epoch_id": epoch_id,
+            "mission_id": "mission.1",
+            "payload": direct_mission_fence_successor(
+                before.payload, fenced_at="2026-09-04T00:00:00Z"
+            ),
+            "expected_head_revision": before.reference.revision,
+            "expected_head_payload_digest": before.payload_digest,
+            "lease": self.interface._writer_lease(),
+            "command_id": "test.exact-fence",
+            "actor": "test-fence-owner",
+            "expected_canonical_authority_digest": str(
+                self.store.read_metadata()["canonical_authority_digest"]
+            ),
+        }
+        self.store.fence_mission_revision(**arguments)
+        contained = self.store.read_metadata()
+        fenced_head = self.store.get_head(before.reference.object_id)
+        with self.assertRaises(MissionFenceStaleCommandError) as stale:
+            self.store.fence_mission_revision(
+                **{**arguments, "command_id": "test.other-fence"}
+            )
+        self.assertIsInstance(stale.exception, StaleCommandError)
+        self.assertEqual(
+            stale.exception.diagnostic_code,
+            "mission_fence_store_authorized_root_stale",
+        )
+        with self.assertRaises(CommandConflictError):
+            self.store.fence_mission_revision(
+                **{
+                    **arguments,
+                    "payload": direct_mission_fence_successor(
+                        before.payload, fenced_at="2026-09-04T00:00:01Z"
+                    ),
+                }
+            )
+        self.assertEqual(self.store.read_metadata(), contained)
+        self.assertEqual(self.store.get_head(before.reference.object_id), fenced_head)
+        self.assertEqual(self.interface.current_epoch()["state"], "mission_fenced")
+        self.assertEqual(
+            tuple(item["event_kind"] for item in self.store.read_executive_epoch_events(
+                executive_epoch_id=epoch_id, mission_id="mission.1"
+            )),
+            ("authorized", "bound"),
+        )
+
+    def test_mission_fence_diagnostics_follow_real_owner_writer_store_boundaries(self) -> None:
+        import test_rh_mission_cli as cli
+
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        request = cli._bridge_request("fence_mission", {
+            "context": {
+                "threadId": self.goal_thread_id,
+                "reason": "mission_consistency_failure",
+                "containmentScope": "mission_fence",
+            },
+            "binding": {"executiveEpochId": epoch_id},
+        })
+        before = self.store.read_metadata()
+        cases = (
+            (
+                self.interface, "_writer_lease", StaleWriterError("private writer detail"),
+                "workspace_error", "writer", "stale_writer",
+            ),
+            (
+                self.store, "fence_mission_revision", ValueError("private Store detail"),
+                "invalid_invocation", "store", "value",
+            ),
+        )
+        for owner, method, error, primary, stage, category in cases:
+            with self.subTest(stage=stage), mock.patch.object(owner, method, side_effect=error):
+                exit_code, result = cli.RhMissionCliTests()._run_bridge(request, self.interface)
+                self.assertEqual(exit_code, 2, result)
+                self.assertEqual([item["code"] for item in result["errors"]], [
+                    primary, f"mission_fence_stage_{stage}", f"mission_fence_error_{category}",
+                ])
+                self.assertIsInstance(error, (StaleWriterError, ValueError))
+            self.assertEqual(self.store.read_metadata(), before)
+            self.assertEqual(self.interface.current_epoch()["state"], "open")
 
 
 if __name__ == "__main__":

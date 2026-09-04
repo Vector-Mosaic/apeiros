@@ -1822,6 +1822,8 @@ export class CodexAppServerBoundary
   private stopped = false
   private intentionalTerminationReason: string | null = null
   private fatalBoundaryError: string | null = null
+  // Background containment can settle before its owner starts waiting. Keep the
+  // completion barrier fulfilled and deliver retained failures through the API.
   private fatalFencePromise: Promise<void> = Promise.resolve()
   private fatalFenceError: Error | null = null
   private restartTimer: NodeJS.Timeout | null = null
@@ -1964,7 +1966,6 @@ export class CodexAppServerBoundary
       this.fatalBoundaryError = this.readyReason
       this.fatalFencePromise = this.containAfterProcessExit().catch((error) => {
         this.fatalFenceError = error instanceof Error ? error : new Error(String(error))
-        throw error
       })
       return
     }
@@ -3216,6 +3217,10 @@ export class CodexAppServerBoundary
     }
     const message = error instanceof Error ? error.message : String(error)
     const goals = [...this.activeGoals.keys()]
+    this.logger.error('bridge.boundary.fatal_condition', {
+      reason,
+      ...boundaryErrorLogFields(error),
+    })
     this.fatalFencePromise = (async () => {
       for (const threadId of goals) {
         await this.stopBoundedGoalEpoch(threadId, reason)
@@ -3224,12 +3229,13 @@ export class CodexAppServerBoundary
       this.readyReason = this.fatalBoundaryError
       this.ready = false
     })().catch((containmentError) => {
-      this.fatalFenceError =
-        containmentError instanceof Error ? containmentError : new Error(String(containmentError))
-      this.fatalBoundaryError = 'Goal fatal containment failed: ' + this.fatalFenceError.message
+      this.fatalFenceError = new AggregateError(
+        [error, containmentError],
+        'Goal fatal containment failed after an original boundary failure',
+      )
+      this.fatalBoundaryError = this.fatalFenceError.message
       this.readyReason = this.fatalBoundaryError
       this.ready = false
-      throw containmentError
     })
   }
 

@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url'
 
 import {
   GoalEpochCancelledError,
+  GoalEpochMissionConsistencyError,
   type GoalEpochDescendantToolGrantBinding,
   type GoalEpochDescendantToolGrantInput,
   type GoalEpochDiagnosticEvent,
@@ -266,7 +267,7 @@ type EpochScenario =
   | Readonly<{ kind: 'resume_usage_limited' }>
   | Readonly<{
       kind: 'recovery'
-      stoppedStatus?: 'complete' | 'usageLimited'
+      stoppedStatus?: 'complete' | 'usageLimited' | 'paused'
       discoverMaterializedStart?: boolean
       goalAbsent?: boolean
     }>
@@ -694,6 +695,8 @@ class FakeOwnerBridge implements MissionOwnerBridge {
   private missionContinuation: 'continue' | 'pause' | 'closeout' = 'continue'
   private missionEffective = true
   private missionLifecycle = 'active'
+  private missionFenceReason: 'revoked' | null = null
+  private missionFencedAt: string | null = null
   private strategyAvailable = true
   private pendingOwnerOperation: Promise<void> | null = null
   private rejectPendingOwnerOperation: ((error: Error) => void) | null = null
@@ -702,9 +705,11 @@ class FakeOwnerBridge implements MissionOwnerBridge {
     this.missionContinuation = value
   }
 
-  setMissionState(lifecycle: string, effective: boolean): void {
+  setMissionState(lifecycle: string, effective: boolean, fenceReason: 'revoked' | null = null): void {
     this.missionLifecycle = lifecycle
     this.missionEffective = effective
+    this.missionFenceReason = fenceReason
+    this.missionFencedAt = fenceReason === null ? null : '2026-09-04T00:00:00Z'
   }
 
   setStrategyAvailable(value: boolean): void {
@@ -889,8 +894,8 @@ class FakeOwnerBridge implements MissionOwnerBridge {
         summary: {
           lifecycle: this.missionLifecycle,
           effective: this.missionEffective,
-          fence_reason: null,
-          fenced_at: null,
+          fence_reason: this.missionFenceReason,
+          fenced_at: this.missionFencedAt,
           autonomous: true,
           strategy_ids: this.strategyAvailable ? ['strategy.current'] : [],
           purpose: structuredClone(this.missionPurpose),
@@ -1757,8 +1762,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
 
   async fenceMission(context: GoalStopContext): Promise<JsonObject> {
     this.fences.push(structuredClone(context))
-    this.missionLifecycle = 'fenced'
-    this.missionEffective = false
+    this.setMissionState('held', false, 'revoked')
     return { mission_id: 'mission.example.rh.fixture6', state: 'fenced' }
   }
 
@@ -1825,6 +1829,8 @@ class ScriptedBoundary {
   ) {}
 
   async start(): Promise<void> {}
+
+  async waitForFatalBoundaryFence(): Promise<void> {}
 
   async stop(): Promise<void> {
     if (this.scenario.kind === 'pre_identity_start_failure' && this.scenario.stopFailure) {
@@ -3996,6 +4002,7 @@ class ScriptedBoundary {
     reason: GoalEpochStopReason = 'operator_stop',
     recovery?: { phase: 'pending' | 'registered'; expectedObjective: string },
   ): Promise<any> {
+    this.threadId = threadId
     this.stopCalls.push({ threadId, reason })
     if (recovery) {
       this.recoveryCalls.push({ threadId, reason, recovery: structuredClone(recovery) })
@@ -4152,6 +4159,8 @@ class SignalBlockingBoundary implements CodexEpochBoundary {
   async stop(): Promise<void> {
     this.stopCount += 1
   }
+
+  async waitForFatalBoundaryFence(): Promise<void> {}
 
   async findMaterializedGoalEpoch(): Promise<null> {
     return null
@@ -6549,7 +6558,7 @@ test('lost Host workspace refuses to launch over an already-bound owner epoch', 
 
 test('inactive fenced Mission stops before Host plans or authorizes another epoch', async () => {
   const harness = await createHarness([])
-  harness.bridge.setMissionState('fenced', false)
+  harness.bridge.setMissionState('held', false, 'revoked')
   harness.bridge.setStrategyAvailable(false)
   try {
     const result = await createHost(harness).run()
@@ -6566,7 +6575,7 @@ test('inactive fenced Mission stops before Host plans or authorizes another epoc
 test('inactive Mission still terminalizes an authorization orphan before stopping', async () => {
   const harness = await createHarness([])
   await harness.bridge.authorizeExecutiveEpoch()
-  harness.bridge.setMissionState('fenced', false)
+  harness.bridge.setMissionState('held', false, 'revoked')
   try {
     const result = await createHost(harness).run()
 
@@ -9441,6 +9450,332 @@ test('Mission fence still permits the exact direct failed-before-checkpoint term
       harness.bridge.failures.map(({ reconciliation }) => reconciliation.failure_reason),
       ['mission_consistency_failure'],
     )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+async function seedStoppedBoundEpoch(harness: Harness): Promise<{
+  executiveEpochId: string
+  rootThreadId: string
+}> {
+  const rootThreadId = 'thread.stopped-fatal-root'
+  const workspaceRoot = await harness.allocateWorkspace()
+  const authorized = await harness.bridge.authorizeExecutiveEpoch()
+  const executiveEpochId = String(authorized.executive_epoch_id)
+  await harness.bridge.bindExecutiveEpoch({ executiveEpochId, rootThreadId, workspaceRoot })
+  harness.store.state = {
+    ...freshState(harness.config),
+    activeGoal: {
+      phase: 'registered',
+      threadId: rootThreadId,
+      objective: MISSION_OBJECTIVE,
+      workspaceRoot,
+      executiveEpochId,
+      failureReason: 'mission_consistency_failure',
+    },
+  }
+  return { executiveEpochId, rootThreadId }
+}
+
+test('stopped reconciliation accepts the real Python owner held-revoked fence projection', async () => {
+  const harness = await createHarness([{ kind: 'recovery', stoppedStatus: 'paused', goalAbsent: true }])
+  try {
+    const pythonPath = resolvePythonExecutable()
+    await fs.promises.rmdir(harness.config.missionWorkspaceRoot)
+    initializeRealMissionWorkspace(
+      pythonPath, harness.config.missionWorkspaceRoot, harness.config.projectId,
+      harness.config.missionId, harness.config.releaseSha,
+    )
+    const config: MissionHostConfig = {
+      ...harness.config,
+      pythonPath,
+      missionScriptPath: path.join(SOURCE_REPO_ROOT, 'scripts', 'tools', 'rh_mission.py'),
+    }
+    const bridge = new PythonMissionBridge(config)
+    let authorizations = 0
+    let fences = 0
+    let failedTerminals = 0
+    const authorize = bridge.authorizeExecutiveEpoch.bind(bridge)
+    bridge.authorizeExecutiveEpoch = async (signal) => {
+      authorizations += 1
+      return authorize(signal)
+    }
+    const fence = bridge.fenceMission.bind(bridge)
+    bridge.fenceMission = async (context, binding, signal) => {
+      fences += 1
+      return fence(context, binding, signal)
+    }
+    const recordFailed = bridge.recordDirectFailedExecutiveEpoch.bind(bridge)
+    bridge.recordDirectFailedExecutiveEpoch = async (input, signal) => {
+      failedTerminals += 1
+      return recordFailed(input, signal)
+    }
+    const rootThreadId = 'thread.real-held-revoked-root'
+    const workspaceRoot = await harness.allocateWorkspace()
+    const authorization = await bridge.authorizeExecutiveEpoch()
+    const executiveEpochId = String(authorization.executive_epoch_id)
+    await bridge.bindExecutiveEpoch({ executiveEpochId, rootThreadId, workspaceRoot })
+    harness.store.state = {
+      ...freshState(config),
+      activeGoal: {
+        phase: 'registered', threadId: rootThreadId, objective: MISSION_OBJECTIVE,
+        workspaceRoot, executiveEpochId, failureReason: 'mission_consistency_failure',
+      },
+    }
+    await bridge.fenceMission({
+      threadId: rootThreadId, reason: 'mission_consistency_failure', containmentScope: 'mission_fence',
+    }, { rootThreadId, executiveEpochId })
+    const fenced = await bridge.reconstruct()
+    const missionDelta = (reconstruction: JsonObject): JsonObject => {
+      const deltas = (reconstruction.recovery_opening as JsonObject).owner_deltas as JsonObject[]
+      return deltas.find((delta) => (delta.current_reference as JsonObject).kind === 'mission')!
+    }
+    const fencedMission = missionDelta(fenced)
+    const summary = fencedMission.summary as JsonObject
+    assert.equal(summary.lifecycle, 'held')
+    assert.equal(summary.effective, false)
+    assert.equal(summary.fence_reason, 'revoked')
+    assert.equal(typeof summary.fenced_at, 'string')
+    assert.equal((fenced.latest_executive_epoch as JsonObject).state, 'bound')
+
+    const host = new MissionHost(config, () => bridge, harness.boundaryFactory, harness.store,
+      async () => {}, harness.allocateWorkspace)
+    const expected = { executiveEpochId, rootThreadId }
+    const result = await host.reconcileStoppedEpoch(expected)
+    assert.deepEqual(result, {
+      ...expected, state: 'failed_before_checkpoint', checkpointId: null,
+      failureReason: 'mission_consistency_failure',
+    })
+    assert.equal(harness.store.state.activeGoal, null)
+    const after = await bridge.reconstruct()
+    assert.deepEqual(missionDelta(after), fencedMission)
+    assert.equal((after.latest_executive_epoch as JsonObject).state, 'failed_before_checkpoint')
+    assert.equal(authorizations, 1)
+    assert.equal(fences, 1)
+    assert.equal(failedTerminals, 1)
+    assert.deepEqual(harness.boundaryFactory.requests, [])
+    assert.deepEqual(harness.boundaryFactory.resumeRequests, [])
+    assert.deepEqual(await host.reconcileStoppedEpoch(expected), result)
+    assert.deepEqual(await bridge.reconstruct(), after)
+    assert.equal(authorizations, 1)
+    assert.equal(fences, 1)
+    assert.equal(failedTerminals, 1)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+for (const goalAbsent of [false, true]) {
+  test(`stopped reconciliation preserves fatal failure over ${goalAbsent ? 'archived null Goal' : 'containment pause'} without research start`, async () => {
+    const harness = await createHarness([{ kind: 'recovery', stoppedStatus: 'paused', goalAbsent }])
+    try {
+      const expected = await seedStoppedBoundEpoch(harness)
+      const host = createHost(harness)
+      const result = await host.reconcileStoppedEpoch(expected)
+
+      assert.deepEqual(result, {
+        ...expected,
+        state: 'failed_before_checkpoint',
+        checkpointId: null,
+        failureReason: 'mission_consistency_failure',
+      })
+      assert.equal(harness.store.state.activeGoal, null)
+      assert.deepEqual(harness.bridge.failures, [{
+        executiveEpochId: expected.executiveEpochId,
+        reconciliation: { stage: 'goal_runtime', failure_reason: 'mission_consistency_failure' },
+      }])
+      assert.deepEqual(harness.bridge.fences, [{
+        threadId: expected.rootThreadId,
+        reason: 'mission_consistency_failure',
+        containmentScope: 'mission_fence',
+      }])
+      assert.deepEqual(harness.boundaryFactory.boundaries[0]?.recoveryCalls, [{
+        threadId: expected.rootThreadId,
+        reason: 'dead_runner_recovery',
+        recovery: { phase: 'registered', expectedObjective: MISSION_OBJECTIVE },
+      }])
+      assert.equal(harness.bridge.authorizations.length, 1)
+      assert.equal(harness.bridge.bindings.length, 1)
+      assert.deepEqual(harness.boundaryFactory.requests, [])
+      assert.deepEqual(harness.boundaryFactory.resumeRequests, [])
+      assert.deepEqual(harness.bridge.semantics, [])
+
+      const saves = harness.store.saves.length
+      const reconstruction = await harness.bridge.reconstruct()
+      assert.deepEqual(await createHost(harness).reconcileStoppedEpoch(expected), result)
+      assert.deepEqual(await harness.bridge.reconstruct(), reconstruction)
+      assert.equal(harness.store.saves.length, saves)
+      assert.equal(harness.boundaryFactory.boundaries.length, 1)
+      assert.equal(harness.bridge.fences.length, 1)
+      assert.equal(harness.bridge.failures.length, 1)
+      assert.equal(harness.bridge.authorizations.length, 1)
+    } finally {
+      await cleanup(harness)
+    }
+  })
+}
+
+for (const priorFailure of ['mission_consistency_failure', 'usageLimited', 'operator_stop']) {
+  test(`stopped reconciliation gives an exact owner checkpoint precedence over retained ${priorFailure}`, async () => {
+    const harness = await createHarness([{ kind: 'recovery', stoppedStatus: 'paused', goalAbsent: true }])
+    try {
+      const expected = await seedStoppedBoundEpoch(harness)
+      harness.store.state.activeGoal!.failureReason = priorFailure
+      if (priorFailure !== 'mission_consistency_failure') {
+        harness.store.state.activeGoal!.phase = 'suspended'
+      }
+      const checkpoint = harness.bridge.seedCheckpoint(expected.rootThreadId, 'continue', expected.executiveEpochId)
+      const result = await createHost(harness).reconcileStoppedEpoch(expected)
+
+      assert.deepEqual(result, {
+        ...expected,
+        state: 'checkpointed',
+        checkpointId: checkpoint.ownerId,
+        failureReason: null,
+      })
+      assert.equal(harness.store.state.activeGoal, null)
+      assert.deepEqual(harness.bridge.failures, [])
+      assert.deepEqual(harness.bridge.fences, [])
+      assert.deepEqual(harness.bridge.semantics, [])
+      assert.equal(harness.bridge.authorizations.length, 1)
+      assert.deepEqual(harness.boundaryFactory.requests, [])
+      assert.deepEqual(harness.boundaryFactory.resumeRequests, [])
+      assert.deepEqual(harness.boundaryFactory.boundaries[0]?.stopCalls, [{
+        threadId: expected.rootThreadId, reason: 'owner_checkpoint',
+      }])
+    } finally {
+      await cleanup(harness)
+    }
+  })
+}
+
+for (const wrongIdentity of ['executiveEpochId', 'rootThreadId', 'persistedRoot'] as const) {
+  test(`stopped reconciliation rejects mismatched ${wrongIdentity} before effects`, async () => {
+    const harness = await createHarness([])
+    try {
+      const expected = await seedStoppedBoundEpoch(harness)
+      if (wrongIdentity === 'persistedRoot') {
+        harness.store.state.activeGoal!.threadId = 'thread.wrong-persisted-root'
+      } else {
+        expected[wrongIdentity] += '.wrong'
+      }
+      const before = structuredClone(harness.store.state)
+      const ownerBefore = await harness.bridge.reconstruct()
+      await assert.rejects(createHost(harness).reconcileStoppedEpoch(expected), /exact/)
+      assert.deepEqual(harness.store.state, before)
+      assert.deepEqual(await harness.bridge.reconstruct(), ownerBefore)
+      assert.deepEqual(harness.store.saves, [])
+      assert.deepEqual(harness.bridge.fences, [])
+      assert.deepEqual(harness.bridge.failures, [])
+      assert.deepEqual(harness.bridge.cancellations, [])
+      assert.deepEqual(harness.bridge.semantics, [])
+      assert.deepEqual(harness.boundaryFactory.boundaries, [])
+      assert.equal(harness.bridge.authorizations.length, 1)
+    } finally {
+      await cleanup(harness)
+    }
+  })
+}
+
+for (const failureReason of ['usageLimited', 'operator_stop']) {
+  test(`stopped reconciliation preserves intentionally suspended ${failureReason} without effects`, async () => {
+    const harness = await createHarness([])
+    try {
+      const expected = await seedStoppedBoundEpoch(harness)
+      harness.store.state.activeGoal!.phase = 'suspended'
+      harness.store.state.activeGoal!.failureReason = failureReason
+      const before = structuredClone(harness.store.state)
+      const ownerBefore = await harness.bridge.reconstruct()
+      await assert.rejects(createHost(harness).reconcileStoppedEpoch(expected), /nonsuspended/)
+      assert.deepEqual(harness.store.state, before)
+      assert.deepEqual(await harness.bridge.reconstruct(), ownerBefore)
+      assert.deepEqual(harness.store.saves, [])
+      assert.deepEqual(harness.bridge.fences, [])
+      assert.deepEqual(harness.bridge.failures, [])
+      assert.deepEqual(harness.boundaryFactory.boundaries, [])
+      assert.equal(harness.bridge.authorizations.length, 1)
+    } finally {
+      await cleanup(harness)
+    }
+  })
+}
+
+test('stopped reconciliation preserves a genuine Codex pause discovered without a retained failure', async () => {
+  const harness = await createHarness([{ kind: 'recovery', stoppedStatus: 'paused' }])
+  try {
+    const expected = await seedStoppedBoundEpoch(harness)
+    harness.store.state.activeGoal!.failureReason = null
+    const before = structuredClone(harness.store.state.activeGoal)
+    const ownerBefore = await harness.bridge.reconstruct()
+    await assert.rejects(createHost(harness).reconcileStoppedEpoch(expected), /preserved a resumable Goal suspension/)
+    assert.deepEqual(harness.store.state.activeGoal, {
+      ...before, phase: 'suspended', failureReason: 'operator_stop',
+    })
+    assert.deepEqual(await harness.bridge.reconstruct(), ownerBefore)
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.deepEqual(harness.bridge.fences, [])
+    assert.deepEqual(harness.boundaryFactory.requests, [])
+    assert.deepEqual(harness.boundaryFactory.resumeRequests, [])
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]?.stopCalls, [])
+    assert.equal(harness.bridge.authorizations.length, 1)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+for (const fenceFailure of ['reject', 'false_success'] as const) {
+  test(`stopped reconciliation retains the exact pointer when the durable fence ${fenceFailure === 'reject' ? 'rejects' : 'is not present after local cleanup'}`, async () => {
+    const harness = await createHarness([{ kind: 'recovery', stoppedStatus: 'paused', goalAbsent: true }])
+    try {
+      const expected = await seedStoppedBoundEpoch(harness)
+      const before = structuredClone(harness.store.state.activeGoal)
+      const ownerBefore = await harness.bridge.reconstruct()
+      harness.bridge.fenceMission = async (context) => {
+        harness.bridge.fences.push(structuredClone(context))
+        if (fenceFailure === 'reject') throw new Error('injected durable fence rejection')
+        return { mission_id: 'mission.example.rh.fixture6', state: 'fenced' }
+      }
+      await assert.rejects(createHost(harness).reconcileStoppedEpoch(expected),
+        fenceFailure === 'reject' ? /durable fence rejection/ : /required durable Mission fence/)
+      assert.deepEqual(harness.store.state.activeGoal, before)
+      assert.deepEqual(await harness.bridge.reconstruct(), ownerBefore)
+      assert.deepEqual(harness.bridge.failures, [])
+      assert.deepEqual(harness.bridge.semantics, [])
+      assert.equal(harness.bridge.fences.length, 1)
+      assert.equal(harness.bridge.authorizations.length, 1)
+      assert.equal(harness.bridge.bindings.length, 1)
+      assert.deepEqual(harness.boundaryFactory.requests, [])
+      assert.deepEqual(harness.boundaryFactory.resumeRequests, [])
+      assert.equal(harness.boundaryFactory.boundaries[0]?.stopCalls.length,
+        fenceFailure === 'reject' ? 0 : 1)
+    } finally {
+      await cleanup(harness)
+    }
+  })
+}
+
+test('Host delivers the retained Core fatal aggregate even after its boundary operation returns', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  try {
+    const originalError = new GoalEpochMissionConsistencyError('PRIVATE_ORIGINAL_CORE_ERROR')
+    const callbackError = new Error('PRIVATE_OWNER_CALLBACK_ERROR')
+    const retainedFatal = new AggregateError([originalError, new AggregateError([callbackError])])
+    let waits = 0
+    const originalCreate = harness.boundaryFactory.create.bind(harness.boundaryFactory)
+    harness.boundaryFactory.create = (workspaceRoot, callbacks) => {
+      const boundary = originalCreate(workspaceRoot, callbacks)
+      boundary.waitForFatalBoundaryFence = async () => {
+        waits += 1
+        throw retainedFatal
+      }
+      return boundary
+    }
+    await assert.rejects(createHost(harness).run(), (error) => error === retainedFatal)
+    assert.equal(waits, 1)
+    assert.equal(harness.bridge.authorizations.length, 1)
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.deepEqual(harness.boundaryFactory.resumeRequests, [])
   } finally {
     await cleanup(harness)
   }

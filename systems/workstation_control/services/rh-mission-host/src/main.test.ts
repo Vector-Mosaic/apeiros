@@ -4,6 +4,10 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import {
+  GoalEpochMissionConsistencyError,
+  GoalEpochSharedAuthorityLossError,
+} from '../../../packages/codex-thread-core/dist/index.js'
 
 import {
   consumePendingCheckpointStop,
@@ -11,12 +15,100 @@ import {
   consumePendingSingleEpochCanary,
   errorClassForLog,
   jsonRpcErrorFieldsForLog,
+  parseMissionHostInvocation,
+  reconcileStoppedEpochAndReleaseLock,
   serializeErrorForLog,
 } from './main.js'
 import { MissionBridgeError } from './mission-bridge.js'
 import { MissionLaunchCompatibilityError, measureMissionLaunchCompatibility } from './launch-compatibility.js'
 import { PINNED_MODEL_CATALOG_RELATIVE_PATH, type MissionHostConfig } from './config.js'
 import { fileURLToPath } from 'node:url'
+
+test('stopped reconciliation invocation admits only exact owner epoch and root identities', () => {
+  const executiveEpochId = `epoch:${'a'.repeat(64)}`
+  const rootThreadId = 'feedface-a381-7d82-88c1-5e3efff4d96f'
+  assert.equal(parseMissionHostInvocation([]), null)
+  assert.deepEqual(parseMissionHostInvocation(['--reconcile-stopped', executiveEpochId, rootThreadId]), {
+    executiveEpochId, rootThreadId,
+  })
+  for (const argv of [
+    ['--reconcile-stopped'],
+    ['--reconcile-stopped', executiveEpochId],
+    ['--reconcile-stopped', executiveEpochId, rootThreadId, '--start'],
+    ['--start'],
+    ['--reconcile-stopped', 'epoch:wrong', rootThreadId],
+    ['--reconcile-stopped', executiveEpochId, 'thread.other'],
+    ['--reconcile-stopped', executiveEpochId, 'feedface-0045-4ec3-8fe9-2173679d3dda'],
+  ]) {
+    assert.throws(() => parseMissionHostInvocation(argv))
+  }
+})
+
+for (const operationFails of [false, true]) {
+  for (const releaseFails of [false, true]) {
+    test(`stopped reconciliation preserves operation failure=${operationFails} and lock-release failure=${releaseFails}`, async () => {
+      const expected = { executiveEpochId: `epoch:${'a'.repeat(64)}`, rootThreadId: 'feedface-a381-7d82-88c1-5e3efff4d96f' }
+      const result = { ...expected, state: 'failed_before_checkpoint' as const,
+        checkpointId: null, failureReason: 'mission_consistency_failure' }
+      const operationError = new GoalEpochMissionConsistencyError('PRIVATE_RECONCILIATION_FAILURE')
+      const releaseError = new Error('PRIVATE_LOCK_RELEASE_FAILURE')
+      const calls: string[] = []
+      const operation = reconcileStoppedEpochAndReleaseLock({
+        async reconcileStoppedEpoch(actual) {
+          calls.push('reconcile')
+          assert.deepEqual(actual, expected)
+          if (operationFails) throw operationError
+          return result
+        },
+      }, expected, {
+        async release() {
+          calls.push('release')
+          if (releaseFails) throw releaseError
+        },
+      })
+      if (!operationFails && !releaseFails) {
+        assert.equal(await operation, result)
+      } else {
+        await assert.rejects(operation, (error) => {
+          if (operationFails && releaseFails) {
+            assert.ok(error instanceof AggregateError)
+            assert.deepEqual(error.errors, [operationError, releaseError])
+            assert.doesNotMatch(JSON.stringify(serializeErrorForLog(error)), /PRIVATE_/)
+          } else {
+            assert.equal(error, operationFails ? operationError : releaseError)
+          }
+          return true
+        })
+      }
+      assert.deepEqual(calls, ['reconcile', 'release'])
+    })
+  }
+}
+
+test('fatal containment aggregate logs retain original typed failure and safe owner code without private content', () => {
+  for (const original of [
+    new GoalEpochMissionConsistencyError('PRIVATE_ORIGINAL_CONSISTENCY_FACTS'),
+    new GoalEpochSharedAuthorityLossError('PRIVATE_ORIGINAL_CUSTODY_FACTS'),
+  ]) {
+    const callback = new MissionBridgeError('PRIVATE_CALLBACK_MESSAGE', 1, [{
+      code: 'workspace_error', message: 'PRIVATE_OWNER_DETAIL',
+    }])
+    const error = new AggregateError([
+      original,
+      new AggregateError([callback], 'PRIVATE_CONTAINMENT_MESSAGE'),
+    ], 'PRIVATE_OUTER_MESSAGE')
+    const serialized = serializeErrorForLog(error)
+    const causes = serialized.causes as Record<string, unknown>[]
+    assert.equal(serialized.type, 'AggregateError')
+    assert.equal(serialized.cause_count, 2)
+    assert.deepEqual(causes[0], { type: 'Error', error_class: original.constructor.name })
+    assert.equal(causes[1]?.type, 'AggregateError')
+    const nested = causes[1]?.causes as Record<string, unknown>[]
+    assert.equal(nested[0]?.type, 'MissionBridgeError')
+    assert.deepEqual(nested[0]?.owner_error_codes, ['workspace_error'])
+    assert.doesNotMatch(JSON.stringify(serialized), /PRIVATE_/)
+  }
+})
 
 test('compatibility failure logs expose accounted sizes and codes without prompt content', () => {
   const sourceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../..')

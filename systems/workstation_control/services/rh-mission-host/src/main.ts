@@ -31,6 +31,8 @@ const SAFE_ERROR_CLASSES = new Set([
   'GoalDelegationParentError',
   'GoalEpochCancelledError',
   'GoalEpochStartEffectUnknownError',
+  'GoalEpochMissionConsistencyError',
+  'GoalEpochSharedAuthorityLossError',
   'JsonRpcResponseError',
   'UnknownError',
 ])
@@ -174,6 +176,9 @@ export function serializeErrorForLog(error: unknown): Record<string, unknown> {
   }
   return {
     type: error instanceof Error ? 'Error' : 'UnknownError',
+    ...(error instanceof Error && errorClassForLog(error) !== 'Error'
+      ? { error_class: errorClassForLog(error), ...jsonRpcErrorFieldsForLog(error) }
+      : {}),
   }
 }
 
@@ -218,10 +223,47 @@ function isDirectEntryPoint(): boolean {
   }
 }
 
-export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env): Promise<void> {
-  if (process.argv.length !== 2) {
+export function parseMissionHostInvocation(argv: readonly string[]): null | Readonly<{
+  executiveEpochId: string
+  rootThreadId: string
+}> {
+  if (argv.length === 0) return null
+  if (argv.length !== 3 || argv[0] !== '--reconcile-stopped' ||
+      !/^epoch:[0-9a-f]{64}$/.test(argv[1]!) ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(argv[2]!)) {
     throw new Error('RH Mission Host accepts no free-form argv; the dispatcher supplies constrained environment bindings')
   }
+  return { executiveEpochId: argv[1]!, rootThreadId: argv[2]! }
+}
+
+export async function reconcileStoppedEpochAndReleaseLock(
+  host: Pick<MissionHost, 'reconcileStoppedEpoch'>,
+  expected: Parameters<MissionHost['reconcileStoppedEpoch']>[0],
+  lock: Readonly<{ release(): Promise<void> }>,
+): ReturnType<MissionHost['reconcileStoppedEpoch']> {
+  let failed = false
+  let failure: unknown
+  let result!: Awaited<ReturnType<MissionHost['reconcileStoppedEpoch']>>
+  try {
+    result = await host.reconcileStoppedEpoch(expected)
+  } catch (error) {
+    failed = true
+    failure = error
+  }
+  try {
+    await lock.release()
+  } catch (error) {
+    failure = failed
+      ? new AggregateError([failure, error], 'RH stopped reconciliation failed and its runtime lock did not release')
+      : error
+    failed = true
+  }
+  if (failed) throw failure
+  return result
+}
+
+export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  const recovery = parseMissionHostInvocation(process.argv.slice(2))
   const notificationConfiguration = readAgentCommunicationsNotificationConfig(env)
   const config = readMissionHostConfigFromEnvironment(env)
   clearAgentCommunicationsEnvironmentForChildren(process.env)
@@ -278,6 +320,13 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
     () => consumePendingCheckpointStop(config.runtimeDir),
     () => consumePendingSingleEpochCanary(config.runtimeDir),
   )
+  if (recovery !== null) {
+    // No marker consumption, signal-to-resume handling, or host.run invocation
+    // is reachable from this closed operator-only entry.
+    const result = await reconcileStoppedEpochAndReleaseLock(createHost(), recovery, lock)
+    process.stdout.write(`${JSON.stringify({ status: 'ok', mission_id: config.missionId, result })}\n`)
+    return
+  }
   await consumePendingForceStop(config.runtimeDir, createHost)
   const host = createHost()
   const abortController = new AbortController()

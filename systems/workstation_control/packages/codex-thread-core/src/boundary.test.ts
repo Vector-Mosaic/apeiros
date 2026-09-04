@@ -5088,6 +5088,116 @@ test('local containment completes even when the owner stop callback fails', asyn
   )
 })
 
+test('asynchronous fatal owner rejection remains observable without an unattended rejection', async () => {
+  const originalError = new GoalEpochMissionConsistencyError('SECRET_ORIGINAL_FATAL_DETAIL')
+  const ownerError = new Error('SECRET_OWNER_CALLBACK_DETAIL')
+  const contexts: GoalEpochStopContext[] = []
+  let releaseOwner!: () => void
+  const ownerReleased = new Promise<void>((resolve) => {
+    releaseOwner = resolve
+  })
+  const boundary = new FakeGoalBoundary({
+    onNativeMaterialObserved: async () => {
+      throw originalError
+    },
+    onMissionFence: async (context) => {
+      contexts.push(context)
+      await ownerReleased
+      throw ownerError
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+
+  const output = await captureProcessOutput(process.stderr, async () => {
+    await assert.rejects(
+      boundary.deliver(spawnItem('fatal-owner-rejection-child')),
+      (error) => error === originalError,
+    )
+    releaseOwner()
+    // Do not attach a fence waiter until Node has had an opportunity to emit
+    // unhandledRejection. node:test fails this test if the background rejects.
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    await new Promise<void>((resolve) => setImmediate(resolve))
+  })
+
+  assert.deepEqual(contexts, [{
+    threadId: ROOT_THREAD_ID,
+    turnId: ROOT_TURN_ID,
+    reason: 'mission_consistency_failure',
+    containmentScope: 'mission_fence',
+  }])
+  const state = await boundary.readGoalEpochState(ROOT_THREAD_ID)
+  assert.equal(state.activeTurnId, null)
+  assert.equal(state.goal?.status, 'paused')
+  assert.equal(boundary.isReady(), false)
+  assert.match(boundary.getReadyReason() ?? '', /fatal containment failed/)
+  assert.equal(boundary.requests.some((entry) =>
+    entry.method === 'thread/archive' && entry.params.threadId === ROOT_THREAD_ID), true)
+  assert.doesNotMatch(output, /SECRET_ORIGINAL_FATAL_DETAIL|SECRET_OWNER_CALLBACK_DETAIL/)
+  const fatalEvent = output.trim().split('\n')
+    .map((line) => JSON.parse(line) as Record<string, unknown>)
+    .find((event) => event.event === 'bridge.boundary.fatal_condition')
+  assert.ok(fatalEvent)
+  assert.equal(fatalEvent.reason, 'mission_consistency_failure')
+  assert.equal(fatalEvent.error_class, 'GoalEpochMissionConsistencyError')
+  assert.equal('message' in fatalEvent, false)
+
+  let retainedError: unknown
+  await assert.rejects(boundary.waitForFatalBoundaryFence(), (error) => {
+    assert.ok(error instanceof AggregateError)
+    assert.equal(error.errors[0], originalError)
+    const containmentError = error.errors[1]
+    assert.ok(containmentError instanceof AggregateError)
+    assert.deepEqual(containmentError.errors, [ownerError])
+    retainedError = error
+    return true
+  })
+  await boundary.stop()
+  assert.equal(contexts.length, 1)
+  await assert.rejects(boundary.waitForFatalBoundaryFence(), (error) => error === retainedError)
+})
+
+test('process-exit owner rejection remains observable without an unattended rejection', async () => {
+  const ownerError = new Error('SECRET_PROCESS_EXIT_OWNER_DETAIL')
+  const contexts: GoalEpochStopContext[] = []
+  const boundary = new FakeGoalBoundary({
+    onGoalTermination: async (context) => {
+      contexts.push(context)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      throw ownerError
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  const internals = boundary as unknown as {
+    onProcessClose: (code: number | null) => Promise<void>
+  }
+  await internals.onProcessClose(1)
+  // The callback is deliberately asynchronous and there is no API fence waiter
+  // while the background failure settles, matching the child close event path.
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  await new Promise<void>((resolve) => setImmediate(resolve))
+
+  assert.deepEqual(contexts, [{
+    threadId: ROOT_THREAD_ID,
+    turnId: ROOT_TURN_ID,
+    reason: 'boundary_failure',
+    containmentScope: 'goal_local',
+  }])
+  assert.equal(boundary.isReady(), false)
+  assert.equal(boundary.getReadyReason(), 'boundary exited with code 1')
+  let retainedError: unknown
+  await assert.rejects(boundary.waitForFatalBoundaryFence(), (error) => {
+    assert.ok(error instanceof AggregateError)
+    assert.deepEqual(error.errors, [ownerError])
+    retainedError = error
+    return true
+  })
+  await boundary.stop()
+  assert.equal(contexts.length, 1)
+  await assert.rejects(boundary.waitForFatalBoundaryFence(), (error) => error === retainedError)
+})
+
 test('generic thread mutation APIs stay disabled inside the dedicated Goal boundary', async () => {
   const boundary = new FakeGoalBoundary()
   await assert.rejects(boundary.resumeThread('any'), /disabled inside a bounded Goal boundary/)

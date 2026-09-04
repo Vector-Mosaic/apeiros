@@ -177,6 +177,49 @@ class StaleCommandError(WorkspaceStoreError):
     pass
 
 
+class MissionFenceStaleCommandError(StaleCommandError):
+    """An unchanged fence rejection with one safe source-owned diagnostic."""
+
+    CODES = frozenset({
+        "mission_fence_owner_epoch_binding_stale",
+        "mission_fence_owner_epoch_state_stale",
+        "mission_fence_store_epoch_state_stale",
+        "mission_fence_store_authorized_root_stale",
+        "mission_fence_store_target_stale",
+        "mission_fence_store_predecessor_absent",
+        "mission_fence_store_payload_mission_stale",
+    })
+
+    def __init__(self, message: str, *, diagnostic_code: str) -> None:
+        if diagnostic_code not in self.CODES:
+            raise ValueError("unsupported Mission fence diagnostic code")
+        super().__init__(message)
+        self.diagnostic_code = diagnostic_code
+
+
+MISSION_FENCE_DIAGNOSTIC_STAGES = frozenset(
+    {"owner_open", "host_binding", "owner", "writer", "store"}
+)
+
+
+@contextmanager
+def mission_fence_diagnostic_stage(stage: str | None) -> Iterator[None]:
+    """Attach only the innermost known fence stage; never change the exception."""
+
+    if stage is not None and stage not in MISSION_FENCE_DIAGNOSTIC_STAGES:
+        raise ValueError("unsupported Mission fence diagnostic stage")
+    try:
+        yield
+    except Exception as exc:
+        prior_stage = getattr(exc, "_mission_fence_stage", None)
+        if stage is not None and (
+            not isinstance(prior_stage, str)
+            or prior_stage not in MISSION_FENCE_DIAGNOSTIC_STAGES
+        ):
+            setattr(exc, "_mission_fence_stage", stage)
+        raise
+
+
 class CommandConflictError(WorkspaceStoreError):
     pass
 
@@ -4142,16 +4185,23 @@ def _validate_successor_epoch_transaction(
             ("authorized", "bound"),
             ("authorized", "bound", "failed_before_checkpoint"),
         }:
-            raise StaleCommandError(
-                "Mission fence requires the exact bound or reconciled Executive Epoch"
+            raise MissionFenceStaleCommandError(
+                "Mission fence requires the exact bound or reconciled Executive Epoch",
+                diagnostic_code="mission_fence_store_epoch_state_stale",
             )
         mission_id = str(chain[0]["mission_id"])
         authorized_root = _authorized_mission_root(connection, chain)
-        _require_current_owner_ref(
-            connection,
-            authorized_root,
-            expected_kind=IdentityKind.MISSION,
-        )
+        try:
+            _require_current_owner_ref(
+                connection,
+                authorized_root,
+                expected_kind=IdentityKind.MISSION,
+            )
+        except StaleCommandError as exc:
+            raise MissionFenceStaleCommandError(
+                str(exc),
+                diagnostic_code="mission_fence_store_authorized_root_stale",
+            ) from exc
         mission_key = TypedWorkspaceId(IdentityKind.MISSION, mission_id).key
         if (
             source.target_head_key != mission_key
@@ -4159,8 +4209,9 @@ def _validate_successor_epoch_transaction(
             or source.expected_target_payload_digest
             != str(authorized_root["payload_sha256"])
         ):
-            raise StaleCommandError(
-                "Mission fence target differs from the authorized Mission root"
+            raise MissionFenceStaleCommandError(
+                "Mission fence target differs from the authorized Mission root",
+                diagnostic_code="mission_fence_store_target_stale",
             )
         predecessor = connection.execute(
             "SELECT payload_json FROM mission_revision "
@@ -4168,11 +4219,17 @@ def _validate_successor_epoch_transaction(
             (mission_id, int(authorized_root["revision"])),
         ).fetchone()
         if predecessor is None:
-            raise StaleCommandError("authorized Mission fence predecessor is absent")
+            raise MissionFenceStaleCommandError(
+                "authorized Mission fence predecessor is absent",
+                diagnostic_code="mission_fence_store_predecessor_absent",
+            )
         before = loads_strict_json_object(str(predecessor["payload_json"]))
         after = source.semantic_payload
         if after.get("mission_id") != mission_id:
-            raise StaleCommandError("Mission fence payload belongs to another Mission")
+            raise MissionFenceStaleCommandError(
+                "Mission fence payload belongs to another Mission",
+                diagnostic_code="mission_fence_store_payload_mission_stale",
+            )
         expected = direct_mission_fence_successor(
             before,
             fenced_at=after.get("fenced_at"),
