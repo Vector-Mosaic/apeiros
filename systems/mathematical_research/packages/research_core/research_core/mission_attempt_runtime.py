@@ -126,7 +126,7 @@ _FORMAL_PROVIDER_ID = "codex_exec"
 _FORMAL_PROVIDER_PROFILE = "codex-provider.v2"
 _FORMAL_MODEL_CATALOG_RELEASE_RELATIVE_PATH = Path(
     "systems/workstation_control/services/rh-mission-host/assets/"
-    "codex-model-catalog.0.149.1.json"
+    "codex-model-catalog.0.153.4.json"
 )
 _FORMAL_ACTOR = "rh-mission-formal-operation"
 _LEGACY_PROVIDER_OPERATIONAL_OUTPUT_PATHS = frozenset(

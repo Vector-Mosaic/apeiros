@@ -86,6 +86,48 @@ const list = (value: unknown): unknown[] => Array.isArray(value) ? value : []
 const number = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) ? value : null
 const status = (value: unknown): string => string(value) ?? 'unknown'
 
+interface NativeTextContent {
+  parts: { part: string; text: string }[]
+  unavailable: number
+}
+
+/** Exact 0.153.4 function-output text variants, shared by live and historical readers. */
+export function nativeFunctionOutputContent(value: unknown): NativeTextContent {
+  if (typeof value === 'string') return { parts: [{ part: '', text: value }], unavailable: 0 }
+  const result: NativeTextContent = { parts: [], unavailable: 0 }
+  if (!Array.isArray(value)) return { ...result, unavailable: 1 }
+  for (let index = 0; index < value.length; index++) {
+    const entry = object(value[index])
+    if (entry.type === 'input_text' && typeof entry.text === 'string') {
+      result.parts.push({ part: `content:${index}`, text: entry.text })
+    } else {
+      // Media and encrypted bytes remain outside the text projection.
+      result.unavailable++
+    }
+  }
+  return result
+}
+
+/** Assistant question titles/options are visible content; unrelated item fields are never read. */
+export function nativeAgentQuestionContent(value: unknown): NativeTextContent {
+  const result: NativeTextContent = { parts: [], unavailable: 0 }
+  if (value == null) return result
+  if (!Array.isArray(value)) return { ...result, unavailable: 1 }
+  for (let index = 0; index < value.length; index++) {
+    const question = object(value[index])
+    if (typeof question.title === 'string') result.parts.push({ part: `question:${index}:title`, text: question.title })
+    else result.unavailable++
+    if (question.options == null) continue
+    if (!Array.isArray(question.options)) { result.unavailable++; continue }
+    for (let option = 0; option < question.options.length; option++) {
+      const text = question.options[option]
+      if (typeof text === 'string') result.parts.push({ part: `question:${index}:option:${option}`, text })
+      else result.unavailable++
+    }
+  }
+  return result
+}
+
 /** Exact supported envelope fields only; an item sender is not its outer thread. */
 export function nativeObservationThreadId(message: unknown): string | null {
   const envelope = object(message)
@@ -102,7 +144,7 @@ function timestamp(value: unknown, seconds = false): string | null {
 }
 
 /**
- * Projects decoded 0.149.1 public notifications at the existing owner seam.
+ * Projects supported public notifications at the existing owner seam.
  * It has no I/O, subscription, state, native-history read or owner effect.
  * Scope membership is established by the caller before any content is published.
  */
@@ -251,6 +293,9 @@ export function projectNativeObservation(message: unknown, scope: CoreObservatio
         const text = string(item.text)
         const messageContents = complete && text === null
           ? content('message', '', true, '', 'append') : content('message', item.text, complete)
+        const questions = nativeAgentQuestionContent(item.questions)
+        for (const part of questions.parts) messageContents.push(...content('message', part.text, complete, part.part))
+        if (questions.unavailable > 0) coverage('native_agent_question_content_unavailable', questions.unavailable)
         emit('message', 'Assistant message', { role: 'assistant', phase }, messageContents)
         if (complete && text === null) coverage('native_agent_message_completion_text_unavailable')
         break
@@ -291,6 +336,14 @@ export function projectNativeObservation(message: unknown, scope: CoreObservatio
         if (Array.isArray(item.contentItems)) contents.push(...toolContentEntries(item.contentItems, complete, true))
         else if (complete) coverage('native_tool_result_unavailable')
         emit('tool', 'Dynamic tool execution', { tool_name: status(item.tool), server: string(item.namespace), status: status(item.status), success: typeof item.success === 'boolean' ? item.success : null, duration_ms: number(item.durationMs), output_mode: 'completion_only' }, contents)
+        break
+      }
+      case 'functionCallOutput': {
+        const output = nativeFunctionOutputContent(item.output)
+        emit('tool', 'Function call output', { tool_name: status(item.name), server: string(item.namespace),
+          output_mode: 'completion_only' },
+        output.parts.flatMap((part) => content('result', part.text, complete, part.part)))
+        if (output.unavailable > 0) coverage('native_function_output_content_unavailable', output.unavailable)
         break
       }
       case 'mcpToolCall': {

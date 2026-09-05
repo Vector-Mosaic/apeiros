@@ -859,7 +859,7 @@ test('real TypeScript-to-Python formal bridge accepts an install-shaped release 
     'services',
     'rh-mission-host',
     'assets',
-    'codex-model-catalog.0.149.1.json',
+    'codex-model-catalog.0.153.4.json',
   )
   const modelCatalogPath = path.join(releaseRoot, modelCatalogRelative)
   fs.mkdirSync(path.dirname(modelCatalogPath), { recursive: true })
@@ -873,7 +873,7 @@ test('real TypeScript-to-Python formal bridge accepts an install-shaped release 
       bundle_size: 4096,
       node_version: process.version,
       pnpm_version: '10.16.1',
-      codex_version: 'codex-cli 0.149.1',
+      codex_version: 'codex-cli 0.153.4',
       service_package: '@workstation-control/rh-mission-host',
     }),
   )

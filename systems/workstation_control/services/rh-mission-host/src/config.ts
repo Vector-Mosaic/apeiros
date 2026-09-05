@@ -7,7 +7,7 @@ import type { RhObservationStoreLimits } from './observation-store.js'
 export const PINNED_MODEL_PROVIDER = 'openai' as const
 export const PINNED_MODEL = 'gpt-6-astra' as const
 export const PINNED_REASONING_EFFORT = 'ultra' as const
-export const PINNED_CODEX_CLI_VERSION = '0.149.1' as const
+export const PINNED_CODEX_CLI_VERSION = '0.153.4' as const
 export const RH_PROJECT_ID = 'project.riemann_hypothesis' as const
 export const RH_MISSION_POLL_INTERVAL_MS = 2000 as const
 export const RH_MISSION_TRUSTED_MCP_SERVER_IDS: readonly string[] = []
@@ -977,6 +977,18 @@ export function loadPinnedCodexModelCatalog(catalogPath: string): PinnedLaunchCo
   const models = value.models
   if (!Array.isArray(models) || models.length !== 1 || !isRecord(models[0])) {
     throw new Error('pinned Codex model catalog must contain exactly one complete model record')
+  }
+  const minimumClientVersion = models[0].minimal_client_version
+  const minimumVersionParts = typeof minimumClientVersion === 'string'
+    ? /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(minimumClientVersion)?.slice(1).map(Number)
+    : undefined
+  if (!minimumVersionParts || !minimumVersionParts.every(Number.isSafeInteger)) {
+    throw new Error('pinned Codex model catalog must declare a valid minimal_client_version')
+  }
+  const pinnedVersionParts = PINNED_CODEX_CLI_VERSION.split('.').map(Number)
+  const differingPart = minimumVersionParts.findIndex((part, index) => part !== pinnedVersionParts[index])
+  if (differingPart !== -1 && minimumVersionParts[differingPart]! > pinnedVersionParts[differingPart]!) {
+    throw new Error('pinned Codex version is below the model catalog minimal_client_version')
   }
   const supported = models[0].supported_reasoning_levels
   if (

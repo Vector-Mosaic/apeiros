@@ -120,10 +120,11 @@ capability guidance rather than a wrapper or a second tool manual.
 
 There is no three-tool semantic ceiling: any number of exact tools can be
 selected across the MCP/app allowlists, and local roots can expose their
-selected capabilities. The fixed model remains `openai` /
-`gpt-5.6-sol` / `ultra` with provider fallback disabled.
-Codex 0.149.1 has no null/unbounded V1 delegation-capacity value, so the process
-uses the runtime's signed-integer representational maximum to remove its default
+selected capabilities. Each Attempt fixes its Mission-selected OpenAI model
+and `ultra` effort with provider fallback disabled. Current policy selects
+`gpt-6-astra`; historical `gpt-5.6-sol` intents retain their original model.
+The Codex 0.153.4 configuration retains the runtime's signed-integer
+representational maximum to remove its default
 thread backpressure while retaining the depth-two parentage boundary. This does
 not allocate workers or impose a repository quota; provider and physical
 capacity remain observed facts. The formal provider
@@ -131,9 +132,12 @@ also requires the exact pinned model catalog file from inside the Host-selected
 immutable release and passes it explicitly to App Server. The provider rejects a
 relative, linked, multiply linked, non-regular, missing, or out-of-release catalog,
 so Formal Attempts cannot fall back to Codex's bundled finite internal result
-truncation. The pinned release uses the same signed-integer maximum as the
-0.149.1 compatibility representation; remove that override when a pinned Codex
-release supports a genuinely disabled or unbounded policy.
+truncation. The pinned release retains the same signed-integer maximum for
+internal result truncation; remove that override when native disabled or
+unbounded values are qualified for the pinned release. The model-policy and
+custody owners remain in
+[Workstation Control Architecture](../../../../docs/systems/workstation_control/Architecture.md)
+and [Mathematical Research Architecture](../../../../docs/systems/mathematical_research/Architecture.md).
 
 ## Public networking and credentials
 

@@ -4476,7 +4476,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     "bundle_size": 4096,
                     "node_version": "v24.8.0",
                     "pnpm_version": "10.16.1",
-                    "codex_version": "codex-cli 0.149.1",
+                    "codex_version": "codex-cli 0.153.4",
                     "service_package": "@workstation-control/rh-mission-host",
                 }
             )

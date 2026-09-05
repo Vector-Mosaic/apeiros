@@ -74,7 +74,7 @@ class CodexExecProviderTests(unittest.TestCase):
             self.codex_home,
         ):
             path.mkdir(parents=True)
-        self.model_catalog = self.source / "codex-model-catalog.0.149.1.json"
+        self.model_catalog = self.source / "codex-model-catalog.0.153.4.json"
         self.model_catalog.write_text(
             json.dumps(
                 {

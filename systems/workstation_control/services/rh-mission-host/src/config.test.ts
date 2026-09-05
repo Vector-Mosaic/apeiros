@@ -22,7 +22,7 @@ const PINNED_MODEL_CATALOG_SOURCE = path.resolve(
   'assets',
   `codex-model-catalog.${PINNED_CODEX_CLI_VERSION}.json`,
 )
-const PINNED_MODEL_CATALOG_SHA256 = '8da3bb6b3f58af0194290a9b5226ce70d006e274c30531481d2a20bdf5960a61'
+const PINNED_MODEL_CATALOG_SHA256 = 'ac33740559c2aa760251c1ca597c16c279236fe61a4476891f0c21b2b98246b1'
 
 function oneToolProjection(tool: string, operations: string[]): Record<string, unknown> {
   const inputSchema = {
@@ -403,7 +403,7 @@ test('config owns only fixed transport identity and model launch facts', () => {
   assert.equal('bridgeTimeoutMs' in config, false)
   assert.equal('wallClockMs' in config, false)
   assert.equal('maxConcurrentSubagents' in config, false)
-  assert.equal(config.expectedCliVersion, '0.149.1')
+  assert.equal(config.expectedCliVersion, '0.153.4')
   assert.equal(config.expectedModelProvider, 'openai')
   assert.equal(config.expectedModel, 'gpt-6-astra')
   assert.equal(config.reasoningEffort, 'ultra')
@@ -469,7 +469,7 @@ test('config applies no repository length ceiling to a path-safe Mission identit
 test('pinned model catalog preserves Astra/Ultra and removes finite internal result truncation', () => {
   const bytes = fs.readFileSync(PINNED_MODEL_CATALOG_SOURCE)
   const source = bytes.toString('utf8')
-  assert.equal(PINNED_CODEX_CLI_VERSION, '0.149.1')
+  assert.equal(PINNED_CODEX_CLI_VERSION, '0.153.4')
   assert.equal(createHash('sha256').update(bytes).digest('hex'), PINNED_MODEL_CATALOG_SHA256)
   assert.ok(source.includes('"limit": 9223372036854775807'))
   const catalog = JSON.parse(source) as {
@@ -483,6 +483,7 @@ test('pinned model catalog preserves Astra/Ultra and removes finite internal res
   assert.equal(model.tool_mode, 'code_mode_only')
   assert.deepEqual(model.experimental_supported_tools, [])
   assert.equal(model.slug, 'gpt-6-astra')
+  assert.equal(model.minimal_client_version, '0.153.0')
   assert.equal(model.default_reasoning_level, 'ultra')
   assert.equal(model.multi_agent_version, 'v1')
   assert.deepEqual(model.supported_reasoning_levels, [
@@ -566,6 +567,32 @@ test('config rejects model-catalog policy drift before starting Codex', () => {
     () => readMissionHostConfig('mission.rh', built.overrides),
     /exact Astra\/Ultra policy/,
   )
+})
+
+test('config rejects a catalog that requires a newer Codex client before launch', () => {
+  for (const version of ['0.153.5', '0.154.0', '1.0.0']) {
+    const built = fixture()
+    const catalog = JSON.parse(fs.readFileSync(built.modelCatalogPath, 'utf8'))
+    catalog.models[0].minimal_client_version = version
+    fs.writeFileSync(built.modelCatalogPath, JSON.stringify(catalog))
+    assert.throws(
+      () => readMissionHostConfig('mission.rh', built.overrides),
+      /below the model catalog minimal_client_version/,
+    )
+  }
+})
+
+test('config requires an exact stable model minimum client version', () => {
+  for (const version of [undefined, null, '0.153', '0.153.0-alpha.1', '00.153.0', '0.153.0 ', '9007199254740992.0.0']) {
+    const built = fixture()
+    const catalog = JSON.parse(fs.readFileSync(built.modelCatalogPath, 'utf8'))
+    catalog.models[0].minimal_client_version = version
+    fs.writeFileSync(built.modelCatalogPath, JSON.stringify(catalog))
+    assert.throws(
+      () => readMissionHostConfig('mission.rh', built.overrides),
+      /must declare a valid minimal_client_version/,
+    )
+  }
 })
 
 test('config rejects a model catalog that switches static V1 to Multi-Agent V2', () => {

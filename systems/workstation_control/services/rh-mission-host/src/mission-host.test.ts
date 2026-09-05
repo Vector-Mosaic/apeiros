@@ -4396,7 +4396,7 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
     lockPath: path.join(runtimeDir, 'host.lock'),
     pythonPath: '/usr/bin/python3',
     codexCliPath: '/usr/bin/codex',
-    modelCatalogPath: path.join(repoRoot, 'codex-model-catalog.0.149.1.json'),
+    modelCatalogPath: path.join(repoRoot, 'codex-model-catalog.0.153.4.json'),
     missionScriptPath: path.join(repoRoot, 'scripts', 'rh_mission.py'),
     missionModelProjectionPath: path.join(repoRoot, '.vector-mosaic-rh-mission-model-projection.json'),
     missionModelProjection: {
@@ -4699,7 +4699,7 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
     permissionProfileId: 'rh_mission_host',
     trustedMcpServerIds: [],
     trustedAppIds: [],
-    expectedCliVersion: '0.149.1',
+    expectedCliVersion: '0.153.4',
     expectedModelProvider: 'openai',
     expectedModel: 'gpt-6-astra',
     reasoningEffort: 'ultra',
@@ -6039,7 +6039,7 @@ test('real TypeScript Host completes Python formal reconciliation before checkpo
       'services',
       'rh-mission-host',
       'assets',
-      'codex-model-catalog.0.149.1.json',
+      'codex-model-catalog.0.153.4.json',
     )
     const modelCatalogPath = path.join(harness.config.repoRoot, modelCatalogRelative)
     await fs.promises.mkdir(path.dirname(modelCatalogPath), { recursive: true })
@@ -6053,7 +6053,7 @@ test('real TypeScript Host completes Python formal reconciliation before checkpo
         bundle_size: 4096,
         node_version: process.version,
         pnpm_version: '10.16.1',
-        codex_version: 'codex-cli 0.149.1',
+        codex_version: 'codex-cli 0.153.4',
         service_package: '@workstation-control/rh-mission-host',
       }),
     )
