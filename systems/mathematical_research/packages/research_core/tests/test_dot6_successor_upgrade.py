@@ -32,6 +32,8 @@ from research_core.dot6_successor_conversion import (  # noqa: E402
 from research_core.evidence_store import BlobRecord, cas_relative_path  # noqa: E402
 from research_core.mission_interface import MissionInterface  # noqa: E402
 from research_core.mission_frontier import StrategyRevision  # noqa: E402
+from research_core.mission_owner import successor_mission_contract  # noqa: E402
+from research_core.research_model import deep_thaw  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.workspace_paths import (  # noqa: E402
     WorkspacePaths,
@@ -40,6 +42,8 @@ from research_core.workspace_paths import (  # noqa: E402
 )
 from research_core.workspace_recovery import BackupSet  # noqa: E402
 from research_core.workspace_schema import (  # noqa: E402
+    IdentityKind,
+    TypedWorkspaceId,
     LEGACY_MISSION_RUNTIME_APPLICATION_VERSION,
     _OfflineMigrationExecution,
     _apply_offline_migration_plan,
@@ -56,6 +60,7 @@ from research_core.workspace_store import (  # noqa: E402
     _verify_historical_schema8_snapshot,
     _workspace_root_digest_for_connection,
     WorkspaceStore,
+    StaleCommandError,
 )
 
 
@@ -251,6 +256,7 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
                     "autonomous": True,
                     "effective": True,
                     "strategy_ids": [DOT6_OBSOLETE_STRATEGY_ID],
+                    "unresolved_decision_bundle_ceiling": 16,
                 },
             )
             self._insert_owner_revision(
@@ -1299,6 +1305,93 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
             )
         finally:
             backup_connection.close()
+
+    def test_retained_mission_history_survives_fence_terminal_grant_and_astra(self) -> None:
+        historical_contract = deep_thaw(successor_mission_contract())
+        historical_contract["execution_policy"]["model"] = "gpt-5.6-sol"
+        # Construct the historical Sol conversion through its existing owner
+        # route; never patch a stored revision or embed the live Mission body.
+        with patch.object(
+            upgrade_module._successor_conversion,
+            "successor_mission_contract",
+            return_value=historical_contract,
+        ):
+            self._upgrade()
+        interface = MissionInterface.open(self.paths.root, DOT6_PROJECT_ID, DOT6_MISSION_ID)
+        store = interface._store
+        mission_id = TypedWorkspaceId(IdentityKind.MISSION, DOT6_MISSION_ID)
+        strategy_id = TypedWorkspaceId(IdentityKind.STRATEGY, DOT6_SUCCESSOR_STRATEGY_ID)
+        original = store.get_head(mission_id)
+        strategy = store.get_head(strategy_id)
+        authority = store.read_metadata()["canonical_authority_digest"]
+        self.assertEqual(original.payload["unresolved_decision_bundle_ceiling"], 16)
+        epoch_id = interface.authorize_executive_epoch_from_owner({})["executive_epoch_id"]
+        root_thread_id = "goal-thread:retained-mission-history"
+        goal_workspace = Path(self.temporary.name) / "retained-history-goal"
+        goal_workspace.mkdir()
+        interface.bind_executive_epoch_from_owner({
+            "executiveEpochId": epoch_id,
+            "rootThreadId": root_thread_id,
+            "workspaceRoot": str(goal_workspace.resolve()),
+        })
+        interface.fence_mission_from_owner({
+            "threadId": root_thread_id,
+            "reason": "mission_consistency_failure",
+            "containmentScope": "mission_fence",
+        }, executive_epoch_id=epoch_id)
+        fenced = store.get_head(mission_id)
+        terminal = interface.record_direct_failed_executive_epoch_from_owner({
+            "executiveEpochId": epoch_id,
+            "reconciliation": {
+                "stage": "goal_runtime",
+                "failure_reason": "mission_consistency_failure",
+            },
+        })
+        self.assertEqual(terminal["state"], "failed_before_checkpoint")
+        events = store.read_executive_epoch_events(executive_epoch_id=epoch_id)
+        request = {
+            "expected_mission_revision": fenced.reference.revision,
+            "expected_mission_payload_sha256": fenced.payload_digest,
+            "executive_epoch_id": epoch_id,
+            "root_thread_id": root_thread_id,
+            "expected_terminal_event_sha256": events[-1]["row_digest"],
+            "expected_canonical_authority_digest": authority,
+        }
+        before_rejection = store.read_metadata()
+        for change in (
+            {"expected_mission_payload_sha256": "f" * 64},
+            {"expected_terminal_event_sha256": "f" * 64},
+        ):
+            with self.subTest(change=tuple(change)), self.assertRaises(StaleCommandError):
+                interface.reauthorize_mission_from_owner(**{**request, **change})
+            self.assertEqual(store.read_metadata(), before_rejection)
+        grant = interface.reauthorize_mission_from_owner(**request)
+        granted = store.get_head(mission_id)
+        migration = interface.migrate_model_policy_from_owner(
+            expected_mission_revision=granted.reference.revision,
+            expected_mission_payload_sha256=granted.payload_digest,
+            expected_canonical_authority_digest=authority,
+        )
+        migrated = store.get_head(mission_id)
+        self.assertEqual(migration["target_mission_ref"]["revision"], migrated.reference.revision)
+        self.assertEqual(migrated.reference.revision, original.reference.revision + 3)
+        expected = deep_thaw(original.payload)
+        expected["execution_policy"]["model"] = "gpt-6-astra"
+        expected["control_revision"] += 3
+        self.assertEqual(deep_thaw(migrated.payload), expected)
+        for record in (original, fenced, granted, migrated):
+            self.assertEqual(record.payload["unresolved_decision_bundle_ceiling"], 16)
+            self.assertEqual(store.get_revision(record.reference), record)
+        before_replay = store.read_metadata()
+        self.assertEqual(
+            interface.reauthorize_mission_from_owner(**request),
+            {**grant, "idempotent": True},
+        )
+        self.assertEqual(store.read_metadata(), before_replay)
+        self.assertEqual(store.read_executive_epoch_events(executive_epoch_id=epoch_id), events)
+        self.assertEqual(store.get_head(strategy_id), strategy)
+        self.assertEqual(store.read_metadata()["canonical_authority_digest"], authority)
+        store.verify_integrity()
 
     def test_first_explicit_epoch_authorization_reactivates_upgraded_workspace(
         self,

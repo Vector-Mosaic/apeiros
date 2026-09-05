@@ -34,6 +34,7 @@ _DIRECT_MISSION_KEYS = {
     "purpose",
     "execution_policy",
 }
+_RETAINED_MISSION_HISTORY_KEYS = {"unresolved_decision_bundle_ceiling"}
 _CONTRACT_KEYS = {"purpose", "execution_policy"}
 _PURPOSE_KEYS = {
     "objective",
@@ -464,13 +465,16 @@ def successor_mission_contract(
     return deep_freeze(expected)
 
 
-def direct_mission_astra_successor(
-    mission: Mapping[str, Any],
-) -> Mapping[str, Any]:
-    """Derive only the owner-authorized Sol/ultra to Astra/ultra revision."""
-
+def _direct_mission_lifecycle_source(mission: Mapping[str, Any]) -> Mapping[str, Any]:
     record = _mapping(mission, "mission")
-    _exact(record, _DIRECT_MISSION_KEYS, "mission")
+    # Converted predecessors may retain this obsolete field as immutable
+    # history. Lifecycle successors carry it unchanged, never as Goal policy.
+    # Fresh genesis has its own closed seed shape and cannot create it.
+    _exact(
+        record,
+        _DIRECT_MISSION_KEYS | (_RETAINED_MISSION_HISTORY_KEYS & set(record)),
+        "mission",
+    )
     successor_mission_contract(
         {
             "purpose": record["purpose"],
@@ -478,6 +482,15 @@ def direct_mission_astra_successor(
         }
     )
     _text(record["mission_id"], "mission.mission_id")
+    return record
+
+
+def direct_mission_astra_successor(
+    mission: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    """Derive only the owner-authorized Sol/ultra to Astra/ultra revision."""
+
+    record = _direct_mission_lifecycle_source(mission)
     if (
         record["lifecycle"] != "active"
         or record["effective"] is not True
@@ -514,12 +527,7 @@ def direct_mission_reauthorization_successor(
     the Store separately verifies the exact incident fence and terminal.
     """
 
-    record = _mapping(mission, "mission")
-    _exact(record, _DIRECT_MISSION_KEYS, "mission")
-    successor_mission_contract(
-        {"purpose": record["purpose"], "execution_policy": record["execution_policy"]}
-    )
-    _text(record["mission_id"], "mission.mission_id")
+    record = _direct_mission_lifecycle_source(mission)
     if (
         record["lifecycle"] != "held"
         or record["effective"] is not False
@@ -554,15 +562,7 @@ def direct_mission_fence_successor(
 ) -> Mapping[str, Any]:
     """Derive the sole revoked successor of one exact direct Mission owner."""
 
-    record = _mapping(mission, "mission")
-    _exact(record, _DIRECT_MISSION_KEYS, "mission")
-    successor_mission_contract(
-        {
-            "purpose": record["purpose"],
-            "execution_policy": record["execution_policy"],
-        }
-    )
-    _text(record["mission_id"], "mission.mission_id")
+    record = _direct_mission_lifecycle_source(mission)
     if (
         record["lifecycle"] != "active"
         or record["effective"] is not True

@@ -551,6 +551,15 @@ fence reason/timestamp to null and control revision by one. All other Mission
 fields remain exact. `authorization_id` records originating genesis authority;
 the new immutable operator command and Mission revision carry the fresh grant.
 The grant preserves the original rights envelope and genesis validity record.
+Converted `.6` Mission heads may retain `unresolved_decision_bundle_ceiling`
+from the predecessor as immutable historical data, as allowed by the
+[Host decision](../../adr/20260818_mathematical_research_remote-host_mission_host.md).
+The existing fence, reauthorization and model-policy successors preserve that
+known field's exact value when present. It is absent from the purpose/execution
+contract and is never consulted as a native Goal quota or admission condition.
+New direct Mission genesis remains closed and rejects that obsolete field;
+unknown extra fields remain invalid. This preserves history through the sole
+owner lifecycle without restoring a retired research gate.
 Genesis expiry remains a creation-time check; reauthorization adds no recurring
 expiry gate on an already-created Mission. There is no replacement payload,
 model-facing operation, new Mission,

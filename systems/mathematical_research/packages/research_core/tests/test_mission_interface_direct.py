@@ -1408,6 +1408,12 @@ class DirectMissionInterfaceTests(unittest.TestCase):
     def test_fresh_genesis_rejects_malformed_or_cross_bound_direct_seed(self) -> None:
         for label, mutate in (
             (
+                "obsolete Mission ceiling",
+                lambda seed: seed["mission"].update(
+                    {"unresolved_decision_bundle_ceiling": 16}
+                ),
+            ),
+            (
                 "extra field",
                 lambda seed: seed.update({"aggregate": {}}),
             ),

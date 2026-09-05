@@ -14,6 +14,7 @@ from research_core.mission_owner import (  # noqa: E402
     MissionOwnerError,
     direct_mission_astra_successor,
     direct_mission_fence_successor,
+    direct_mission_reauthorization_successor,
     successor_mission_contract,
 )
 from research_core.research_model import deep_thaw  # noqa: E402
@@ -149,11 +150,28 @@ class MissionOwnerTests(unittest.TestCase):
         self.assertEqual(fenced["purpose"], mission["purpose"])
         self.assertEqual(fenced["execution_policy"], mission["execution_policy"])
 
-        legacy_ceiling = {**mission, "unresolved_decision_bundle_ceiling": 7}
-        with self.assertRaises(MissionOwnerError):
-            direct_mission_fence_successor(
-                legacy_ceiling, fenced_at="2026-08-24T12:00:00+00:00"
-            )
+        historical = {**mission, "unresolved_decision_bundle_ceiling": 16}
+        historical["execution_policy"] = {
+            **historical["execution_policy"], "model": "gpt-5.6-sol"
+        }
+        historical_fence = direct_mission_fence_successor(
+            historical, fenced_at="2026-08-24T12:00:00+00:00"
+        )
+        reauthorized = direct_mission_reauthorization_successor(historical_fence)
+        migrated = direct_mission_astra_successor(reauthorized)
+        for successor in (historical_fence, reauthorized, migrated):
+            self.assertEqual(successor["unresolved_decision_bundle_ceiling"], 16)
+            self.assertNotIn("unresolved_decision_bundle_ceiling", successor["execution_policy"])
+            self.assertNotIn("unresolved_decision_bundle_ceiling", successor["purpose"])
+        self.assertEqual(historical["execution_policy"]["model"], "gpt-5.6-sol")
+
+        for derive, source in (
+            (lambda value: direct_mission_fence_successor(value, fenced_at="2026-08-24T12:00:00Z"), historical),
+            (direct_mission_reauthorization_successor, historical_fence),
+            (direct_mission_astra_successor, reauthorized),
+        ):
+            with self.subTest(derive=derive.__name__), self.assertRaises(MissionOwnerError):
+                derive({**source, "unrecognized_history": 16})
 
 
 if __name__ == "__main__":
