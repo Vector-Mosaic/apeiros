@@ -12,6 +12,8 @@ import {
 } from './config.js'
 import { MissionBridgeError, PythonMissionBridge } from './mission-bridge.js'
 import { MissionLaunchCompatibilityError } from './launch-compatibility.js'
+import { MissionExecutionObserver, observeMissionProcessSource } from './execution-observer.js'
+import { createLogger } from '../../../packages/codex-thread-core/dist/logger.js'
 import {
   MissionHost,
   type CodexEpochBoundaryFactory,
@@ -296,6 +298,7 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
         trustedAppIds: config.trustedAppIds,
         dynamicToolHandler: callbacks.onDynamicToolCall,
         onGoalEpochDiagnostic: callbacks.onGoalEpochDiagnostic,
+        onExecutionObservation: callbacks.onExecutionObservation,
         onNativeMaterialObserved: callbacks.onNativeMaterialObserved,
         onGoalTermination: callbacks.onGoalTermination,
         onMissionFence: callbacks.onMissionFence,
@@ -309,6 +312,7 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
     : new LocalAgentCommunicationsNotificationOutbox(
         notificationConfiguration.config,
       )
+  let executionObserver: MissionExecutionObserver | null = null
   const createHost = () => new MissionHost(
     config,
     bridgeFactory,
@@ -319,6 +323,7 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
     notificationSink,
     () => consumePendingCheckpointStop(config.runtimeDir),
     () => consumePendingSingleEpochCanary(config.runtimeDir),
+    executionObserver,
   )
   if (recovery !== null) {
     // No marker consumption, signal-to-resume handling, or host.run invocation
@@ -326,6 +331,15 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
     const result = await reconcileStoppedEpochAndReleaseLock(createHost(), recovery, lock)
     process.stdout.write(`${JSON.stringify({ status: 'ok', mission_id: config.missionId, result })}\n`)
     return
+  }
+  try {
+    executionObserver = new MissionExecutionObserver(config, {
+      limits: config.observationLimits, source: await observeMissionProcessSource(config),
+    })
+  } catch {
+    createLogger('rh_mission_host').error('rh_mission.observation_health', {
+      mission_id: config.missionId, state: 'degraded', error_code: 'initialization_failed',
+    })
   }
   await consumePendingForceStop(config.runtimeDir, createHost)
   const host = createHost()
@@ -363,6 +377,14 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
   process.off('SIGINT', requestStop)
   process.off('SIGTERM', requestStop)
   process.off('SIGUSR2', requestForceStop)
+  // Research and required containment have finished; diagnostic drain is bounded
+  // independently and cannot turn their outcome into a Mission failure.
+  let observationDrainTimer: NodeJS.Timeout | undefined
+  await Promise.race([
+    executionObserver?.close().catch(() => undefined) ?? Promise.resolve(),
+    new Promise<void>((resolve) => { observationDrainTimer = setTimeout(resolve, 2000) }),
+  ])
+  if (observationDrainTimer) clearTimeout(observationDrainTimer)
   try {
     await lock.release()
   } catch (error) {

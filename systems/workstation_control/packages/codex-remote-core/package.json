@@ -8,7 +8,20 @@
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
+      "browser": "./dist/browser.js",
       "default": "./dist/index.js"
+    },
+    "./rh-controller": {
+      "types": "./dist/rh-controller.d.ts",
+      "node": "./dist/rh-controller.js"
+    },
+    "./rh-observation": {
+      "types": "./dist/rh-observation.d.ts",
+      "default": "./dist/rh-observation.js"
+    },
+    "./browser": {
+      "types": "./dist/browser.d.ts",
+      "default": "./dist/browser.js"
     }
   },
   "scripts": {
@@ -17,6 +30,9 @@
     "lint": "eslint .",
     "test": "pnpm run build && node ../../ops/run_node_tests.mjs run",
     "lint:fix": "eslint . --fix"
+  },
+  "dependencies": {
+    "ajv": "^6.12.6"
   },
   "devDependencies": {
     "@eslint/js": "^9.32.0",

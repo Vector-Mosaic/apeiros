@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import type { RhObservationStoreLimits } from './observation-store.js'
 
 export const PINNED_MODEL_PROVIDER = 'openai' as const
 export const PINNED_MODEL = 'gpt-6-astra' as const
@@ -85,6 +86,8 @@ export interface MissionModelProjection {
 }
 
 export interface MissionHostConfig {
+  /** Optional source/test override; production uses the bounded observation-store defaults. */
+  observationLimits?: Partial<RhObservationStoreLimits>
   repoRoot: string
   releaseSha: string
   serviceEntrypointPath: string

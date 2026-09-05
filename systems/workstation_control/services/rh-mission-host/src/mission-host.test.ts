@@ -19,6 +19,8 @@ import {
 
 import { PINNED_MODEL_CATALOG_RELATIVE_PATH, type MissionHostConfig } from './config.js'
 import { consumePendingForceStop } from './main.js'
+import { MissionExecutionObserver } from './execution-observer.js'
+import { readRhObservationRows } from './observation-store.js'
 import {
   MissionBridgeCancelledError,
   MissionBridgeError,
@@ -4715,6 +4717,7 @@ function createHost(
   notificationSink: MissionNotificationSink | null = null,
   consumeCheckpointStopIntent: CheckpointStopIntentConsumer = async () => false,
   consumeSingleEpochCanaryIntent: SingleEpochCanaryIntentConsumer = async () => false,
+  executionObserver: MissionExecutionObserver | null = null,
 ): MissionHost {
   return new MissionHost(
     harness.config,
@@ -4726,6 +4729,7 @@ function createHost(
     notificationSink,
     consumeCheckpointStopIntent,
     consumeSingleEpochCanaryIntent,
+    executionObserver,
   )
 }
 
@@ -9008,6 +9012,33 @@ test('Strategy continue at a blocked idle Goal starts a fresh successor', async 
     assert.equal(harness.boundaryFactory.requests.length, 2)
     assert.equal(harness.bridge.failures.length, 0)
   } finally {
+    await cleanup(harness)
+  }
+})
+
+test('execution observations retain the exact Host epoch after native ownership is released', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  const observer = new MissionExecutionObserver(harness.config, { limits: { diskReserveBytes: 0 } })
+  try {
+    const host = createHost(harness, null, async () => false, async () => false, observer)
+    const result = await host.run()
+    assert.equal(result.status, 'stopped_semantically')
+    const callbacks = harness.boundaryFactory.callbackSets[0]!
+    callbacks.onExecutionObservation({
+      identity: { root_thread_id: 'thread.0', thread_id: 'thread.0', parent_thread_id: null, turn_id: 'turn.thread.0', item_id: null, operation_id: null },
+      source_method: 'core/worker/ownership', received_at: new Date().toISOString(), source_time: null,
+      phase: 'processed', caused_by: null, kind: 'lifecycle', summary: 'Fixture lifecycle observed',
+      details: { stage: 'removed' }, contents: [],
+    })
+    await observer.close()
+    const { observations: rows } = await readRhObservationRows(harness.config.runtimeDir, observer.incarnation)
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0]!.identity.mission_id, harness.config.missionId)
+    assert.equal(rows[0]!.identity.epoch_id, 'epoch.0')
+    assert.equal(rows[0]!.identity.root_thread_id, 'thread.0')
+    assert.equal(harness.bridge.failures.length, 0)
+  } finally {
+    await observer.close()
     await cleanup(harness)
   }
 })

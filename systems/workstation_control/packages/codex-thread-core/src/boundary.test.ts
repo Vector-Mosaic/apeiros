@@ -15,6 +15,7 @@ import {
   goalConfigArgs,
   type BoundedGoalEpochRequest,
   type CodexAppServerBoundaryOptions,
+  type CodexExecutionObservation,
   type DynamicToolCallResult,
   type GoalEpochCapabilitySelections,
   type GoalEpochDiagnosticEvent,
@@ -35,6 +36,13 @@ const SELECTED_CAPABILITY_ROOT = path.join(READ_ROOT, 'src')
 const MODEL_CATALOG_PATH = path.join(READ_ROOT, 'codex-model-catalog.0.144.1.json')
 const ROOT_THREAD_ID = 'root-thread'
 const ROOT_TURN_ID = 'root-turn'
+
+function observationRecorder(events: CodexExecutionObservation[]) {
+  return (event: CodexExecutionObservation) => {
+    events.push(event)
+    return { incarnation: 'test-source', sequence: events.length }
+  }
+}
 
 const GOAL_POLICY: GoalProcessConfig = {
   permissionProfileId: 'rh-mission-test',
@@ -524,8 +532,8 @@ class FakeAppServerProcess extends EventEmitter {
 }
 
 class RpcLifecycleBoundary extends CodexAppServerBoundary {
-  constructor(readonly fakeProcess: FakeAppServerProcess) {
-    super('codex', WORKSPACE)
+  constructor(readonly fakeProcess: FakeAppServerProcess, options: CodexAppServerBoundaryOptions = {}) {
+    super('codex', WORKSPACE, options)
     const internals = this as unknown as {
       child: FakeAppServerProcess
       childClosed: boolean
@@ -1121,7 +1129,9 @@ test('boundary accepts the pinned version from CLI and Desktop App Server user a
       fs.mkdirSync(directory)
     }
     const cliPath = createVersionCanaryCodexCli(root, userAgent)
+    const observations: CodexExecutionObservation[] = []
     const boundary = new CodexAppServerBoundary(cliPath, workspaceRoot, {
+      onExecutionObservation: observationRecorder(observations),
       restartOnUnexpectedExit: false,
       goalPolicy: {
         ...GOAL_POLICY,
@@ -1134,6 +1144,9 @@ test('boundary accepts the pinned version from CLI and Desktop App Server user a
 
     await boundary.start()
     assert.equal(boundary.isReady(), true)
+    assert.deepEqual(observations.filter((event) => event.source_facts).map((event) => event.source_facts), [
+      { codex_version: '0.144.1' },
+    ])
     await boundary.stop()
   }
 })
@@ -5232,7 +5245,9 @@ test('asynchronous fatal owner rejection remains observable without an unattende
 test('process-exit owner rejection remains observable without an unattended rejection', async () => {
   const ownerError = new Error('SECRET_PROCESS_EXIT_OWNER_DETAIL')
   const contexts: GoalEpochStopContext[] = []
+  const observations: CodexExecutionObservation[] = []
   const boundary = new FakeGoalBoundary({
+    onExecutionObservation: observationRecorder(observations),
     onGoalTermination: async (context) => {
       contexts.push(context)
       await new Promise<void>((resolve) => setImmediate(resolve))
@@ -5258,6 +5273,11 @@ test('process-exit owner rejection remains observable without an unattended reje
   }])
   assert.equal(boundary.isReady(), false)
   assert.equal(boundary.getReadyReason(), 'boundary exited with code 1')
+  const processExit = observations.find((event) => event.kind === 'error' && event.details.code === 'native_process_exit')!
+  const containmentFailure = observations.find((event) => event.kind === 'error' && event.details.code === 'containment_failed')!
+  assert.equal(processExit.kind === 'error' && processExit.details.actual, 1)
+  assert.deepEqual(containmentFailure.caused_by, processExit.caused_by)
+  assert.ok(observations.indexOf(processExit) < observations.indexOf(containmentFailure))
   let retainedError: unknown
   await assert.rejects(boundary.waitForFatalBoundaryFence(), (error) => {
     assert.ok(error instanceof AggregateError)
@@ -5495,6 +5515,112 @@ test('explicit force-stop escalates TERM to KILL and releases a hung control RPC
   await forceTerminate
   await gracefulStop
   await rejected
+})
+
+test('execution observation publishes source-supplied output while native material handling is pending', async () => {
+  const events: CodexExecutionObservation[] = []
+  let release!: () => void
+  const blocked = new Promise<void>((resolve) => { release = resolve })
+  const boundary = new FakeGoalBoundary({
+    onExecutionObservation: observationRecorder(events),
+    onNativeMaterialObserved: async () => blocked,
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  const assignment = boundary.deliver(spawnItem('observed-child'))
+  await waitUntil(() => events.some((event) => event.kind === 'work' && event.details.child_thread_id === 'observed-child' && event.phase === 'processed'), 'child registration')
+  let outputHandled = false
+  const output = boundary.deliver({ method: 'item/commandExecution/outputDelta', params: {
+    threadId: 'observed-child', turnId: 'child-turn', itemId: 'command-running', delta: 'first line\n',
+  } }).then(() => { outputHandled = true })
+  assert.equal(outputHandled, false)
+  assert.equal(events.some((event) => event.kind === 'command' && event.contents.some((part) => part.text === 'first line\n')), true)
+  release()
+  await assignment
+  await output
+  assert.equal(outputHandled, true)
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('execution observation preserves rejected spawn receipt and original error before failed containment', async () => {
+  const events: CodexExecutionObservation[] = []
+  const boundary = new FakeGoalBoundary({ onExecutionObservation: observationRecorder(events),
+    onMissionFence: async () => { throw new Error('fixture containment failure') },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  await boundary.deliver(spawnItem('observed-parent'))
+  await boundary.deliver(nestedSpawnItem('observed-parent', 'observed-leaf'))
+  await boundary.deliver(nestedSpawnItem('observed-leaf', 'rejected-child'))
+  await waitUntil(() => events.some((event) => event.kind === 'error' && event.details.code === 'containment_failed'), 'failed containment observation')
+  const rejected = events.find((event) => event.kind === 'error' && event.details.code === 'delegation_spawn_depth')!
+  assert.equal(rejected.phase, 'rejected')
+  assert.ok(rejected.caused_by)
+  assert.equal(events[rejected.caused_by!.sequence - 1]?.phase, 'received')
+  assert.equal(events.some((event) => event.kind === 'work' && event.phase === 'processed' && event.details.child_thread_id === 'rejected-child'), false)
+  const failed = events.find((event) => event.kind === 'error' && event.details.code === 'containment_failed')!
+  assert.ok(events.indexOf(rejected) < events.indexOf(failed))
+  assert.deepEqual(failed.caused_by, rejected.caused_by)
+  await assert.rejects(boundary.waitForFatalBoundaryFence(), /containment|fixture/)
+  await boundary.stop()
+})
+
+test('execution observation callback failure cannot reject native work or turn into custody failure', async () => {
+  const captured: string[] = []
+  const boundary = new FakeGoalBoundary({
+    onExecutionObservation: () => { throw new Error('observer sink failure') },
+    onNativeMaterialObserved: async (material) => { captured.push(material.childThreadId) },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  await boundary.deliver(spawnItem('unaffected-child'))
+  assert.deepEqual(captured, ['unaffected-child'])
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('execution observation does not project another thread outside the owned lineage', async () => {
+  const events: CodexExecutionObservation[] = []
+  const boundary = new FakeGoalBoundary({ onExecutionObservation: observationRecorder(events) })
+  await boundary.startBoundedGoalEpoch(request())
+  await boundary.deliver({ method: 'item/agentMessage/delta', params: {
+    threadId: 'foreign-thread', turnId: 'foreign-turn', itemId: 'foreign-item', delta: 'foreign body',
+  } })
+  assert.equal(JSON.stringify(events).includes('foreign body'), false)
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('execution observation links request errors and owner capture references to their receipts', async () => {
+  const requests: CodexExecutionObservation[] = []
+  const processFixture = new FakeAppServerProcess()
+  const rpc = new RpcLifecycleBoundary(processFixture, { onExecutionObservation: observationRecorder(requests) })
+  const pending = rpc.rpc('thread/goal/get', { threadId: ROOT_THREAD_ID })
+  const rejected = assert.rejects(pending, /fixture request failure/)
+  rpc.deliverError('req-1', { code: -32601, message: 'fixture request failure' })
+  await rejected
+  const outcome = requests.find((event) => event.kind === 'error' && event.details.code === 'native_request_failed')!
+  assert.equal(outcome.kind === 'error' && outcome.details.actual, -32601)
+  assert.equal(outcome.identity.operation_id, 'req-1')
+  assert.deepEqual(outcome.caused_by, { incarnation: 'test-source', sequence: 1 })
+  const stop = rpc.stop()
+  processFixture.exit(0)
+  processFixture.close(0)
+  await stop
+
+  const events: CodexExecutionObservation[] = []
+  const boundary = new FakeGoalBoundary({ onExecutionObservation: observationRecorder(events),
+    onNativeMaterialObserved: async (material) => ({ status: 'captured', observationId: material.observationId,
+      captureRef: { materialId: 'capture:fixture-owned', revision: 3 } }),
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  await boundary.deliver(spawnItem('captured-observed-child'))
+  const registration = events.find((event) => event.kind === 'work' && event.details.action === 'registered' && event.identity.thread_id === 'captured-observed-child')!
+  assert.equal(registration.identity.turn_id, null)
+  const reference = events.find((event) => event.kind === 'artifact' && event.details.owner_handle === 'capture:fixture-owned')!
+  assert.equal(reference.phase, 'processed')
+  assert.deepEqual(JSON.parse(reference.contents[0]!.text), { materialId: 'capture:fixture-owned', revision: 3 })
+  assert.equal(events[reference.caused_by!.sequence - 1]!.phase, 'received')
+  await boundary.deliver({ method: 'turn/started', params: { threadId: ROOT_THREAD_ID, turn: { id: 'observed-turn', status: 'inProgress' } } })
+  await boundary.deliver({ method: 'turn/completed', params: { threadId: ROOT_THREAD_ID, turn: { id: 'observed-turn', status: 'completed' } } })
+  const states = events.filter((event) => event.kind === 'work' && event.details.action === 'status' && event.identity.thread_id === ROOT_THREAD_ID)
+  assert.deepEqual(states.map((event) => event.kind === 'work' ? event.details.status : null).slice(-2), ['active', 'complete'])
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
 
 test('graceful stop tolerates a false TERM return followed by authoritative process close', async () => {

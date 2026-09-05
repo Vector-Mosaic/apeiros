@@ -6,6 +6,7 @@ import { TextDecoder } from 'node:util'
 import type {
   BoundedGoalEpochIdentity,
   BoundedGoalEpochRequest,
+  CodexExecutionObservation,
   DynamicToolCall,
   DynamicToolCallResult,
   GoalEpochMaterializedIdentity,
@@ -31,6 +32,8 @@ import {
 } from '../../../packages/codex-thread-core/dist/index.js'
 
 import type { MissionHostConfig } from './config.js'
+import type { MissionExecutionObserver } from './execution-observer.js'
+import type { RhObservationPosition } from '../../../packages/codex-remote-core/dist/rh-observation.js'
 import { measureMissionLaunchCompatibility, requireMissionLaunchCompatibility } from './launch-compatibility.js'
 import {
   createMissionNotification,
@@ -149,6 +152,7 @@ export interface CodexEpochBoundary {
 
 export interface CodexEpochBoundaryCallbacks {
   onGoalEpochDiagnostic(event: GoalEpochDiagnosticEvent): void
+  onExecutionObservation(event: CodexExecutionObservation): RhObservationPosition | void
   onDynamicToolCall(
     call: DynamicToolCall,
     context: GoalEpochOperationContext,
@@ -3269,6 +3273,7 @@ export class MissionHost {
     private readonly notificationSink: MissionNotificationSink | null = null,
     private readonly consumeCheckpointStopIntent: CheckpointStopIntentConsumer = async () => false,
     private readonly consumeSingleEpochCanaryIntent: SingleEpochCanaryIntentConsumer = async () => false,
+    private readonly executionObserver: MissionExecutionObserver | null = null,
   ) {}
 
   private async stopAfterCheckpointIfRequested(
@@ -4458,6 +4463,14 @@ export class MissionHost {
   private callbacks(): CodexEpochBoundaryCallbacks {
     return {
       onGoalEpochDiagnostic: (event) => this.onGoalEpochDiagnostic(event),
+      onExecutionObservation: (event) => {
+        if (!this.executionObserver) return
+        const active = this.activeGoal
+        const root = event.identity.root_thread_id
+        const epoch = root !== null && active?.threadId === root ? active.executiveEpochId :
+          root !== null ? this.historicalEpochBindings.get(root) ?? null : null
+        return this.executionObserver.observe(event, epoch)
+      },
       onDynamicToolCall: (call, context) => this.onDynamicToolCall(call, context),
       onNativeMaterialObserved: (observation, context) =>
         this.onNativeMaterialObserved(observation, context),

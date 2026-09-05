@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -13,9 +13,38 @@ import type {
 } from '../../codex-remote-core/dist/index.js'
 
 import { createLogger } from './logger.js'
+import {
+  nativeObservationThreadId,
+  projectNativeObservation,
+  type CoreObservationDraft,
+  type CoreObservationScope,
+} from './native-observation.js'
+import type {
+  RhObservationDetails,
+  RhObservationPosition,
+} from '../../codex-remote-core/dist/rh-observation.js'
+
+export type CodexExecutionObservation = CoreObservationDraft & {
+  phase: 'received' | 'processed' | 'rejected'
+  caused_by: RhObservationPosition | null
+  /** Actual handshake evidence for Host source provenance, never an expectation. */
+  source_facts?: { codex_version: string }
+}
+
+type RuntimeObservationContext = {
+  scope: CoreObservationScope
+  message: unknown
+  receipt: RhObservationPosition | null
+  projected: boolean
+  rejected: boolean
+  identity: CoreObservationDraft['identity'] | null
+}
+
+export type GoalFailureDiagnostic = RhObservationDetails['error']
 
 type PendingRequest = {
   method: string
+  observation?: { identity: CoreObservationDraft['identity']; receipt: RhObservationPosition | null }
   resolve: (value: any) => void
   reject: (error: Error) => void
   cleanup: () => void
@@ -236,7 +265,7 @@ export class GoalEpochStartEffectUnknownError extends Error {
 }
 
 export class GoalEpochMissionConsistencyError extends Error {
-  constructor(message: string, options?: ErrorOptions) {
+  constructor(message: string, options?: ErrorOptions, readonly diagnostic?: GoalFailureDiagnostic) {
     super(message, options)
     this.name = 'GoalEpochMissionConsistencyError'
   }
@@ -466,6 +495,8 @@ export type CodexAppServerBoundaryOptions = {
   ) => Promise<GoalEpochNativeMaterialCustodyOutcome | void>
   onGoalEpochIdentityMaterialized?: (identity: GoalEpochMaterializedIdentity) => Promise<void>
   onGoalEpochDiagnostic?: (event: GoalEpochDiagnosticEvent) => void
+  /** Observer admission is synchronous and best effort; it never owns research effects. */
+  onExecutionObservation?: (event: CodexExecutionObservation) => RhObservationPosition | void
   onDescendantToolGrantRevoked?: (
     event: GoalEpochDescendantToolGrantRevocation,
   ) => Promise<void>
@@ -1449,13 +1480,18 @@ function codexCliInvocation(cliPath: string): CodexCliInvocation {
   return { executable: cliPath, prefixArgs: [], shell: process.platform === 'win32' }
 }
 
-function assertInitializedCodexVersion(response: any, expectedVersion: string): void {
+function initializedCodexVersion(response: any): string | undefined {
   const userAgent = extractResult(response)?.userAgent
   // Codex 0.144.1 derives this leading originator from the client surface, not the server build.
-  const version =
+  return (
     typeof userAgent === 'string'
       ? /^[^/\r\n]+\/(\d+\.\d+\.\d+)(?:\s|$)/.exec(userAgent)?.[1]
       : undefined
+  )
+}
+
+function assertInitializedCodexVersion(response: any, expectedVersion: string): void {
+  const version = initializedCodexVersion(response)
   if (version !== expectedVersion) {
     throw new Error(`Codex App Server must be the pinned ${expectedVersion} runtime`)
   }
@@ -1656,14 +1692,14 @@ class JsonRpcResponseError extends Error {
 }
 
 class GoalDelegationDepthError extends Error {
-  constructor() {
+  constructor(readonly diagnostic: GoalFailureDiagnostic = { code: 'delegation_depth' }) {
     super('Goal delegation rejected a descendant beyond maximum depth 2')
     this.name = 'GoalDelegationDepthError'
   }
 }
 
 class GoalDelegationParentError extends Error {
-  constructor() {
+  constructor(readonly diagnostic: GoalFailureDiagnostic = { code: 'delegation_parent' }) {
     super('Goal delegation rejected cross-parent descendant traffic')
     this.name = 'GoalDelegationParentError'
   }
@@ -1845,6 +1881,10 @@ export class CodexAppServerBoundary
   private fatalFenceError: Error | null = null
   private restartTimer: NodeJS.Timeout | null = null
   private messageQueue: Promise<void> = Promise.resolve()
+  private readonly observationSourceId = randomUUID()
+  private observationReceiptSequence = 0
+  private observationNativeProcessSequence = 0
+  private observationStderrSeen = false
 
   constructor(
     private readonly cliPath: string,
@@ -1872,6 +1912,9 @@ export class CodexAppServerBoundary
   }
 
   private async doStart(signal?: AbortSignal): Promise<void> {
+    this.observationNativeProcessSequence += 1
+    this.observationStderrSeen = false
+    this.observeBoundaryLifecycle('native_startup', 'starting')
     this.stopped = false
     this.intentionalTerminationReason = null
     this.ready = false
@@ -1899,13 +1942,14 @@ export class CodexAppServerBoundary
     this.childClosed = false
     child.stderr.setEncoding('utf8')
     child.stderr.on('data', (chunk) => {
+      this.observeNativeStderr(String(chunk), false)
       this.logger.warn('bridge.boundary.stderr', stderrLogFields(chunk))
     })
     child.once('exit', (code) => {
       this.markProcessExited(code)
     })
-    child.once('close', (code) => {
-      void this.onProcessClose(code)
+    child.once('close', (code, signal) => {
+      void this.onProcessClose(code, signal)
     })
     this.lineReader = readline.createInterface({ input: child.stdout, crlfDelay: Infinity })
     this.lineReader.on('line', (line) => {
@@ -1933,6 +1977,13 @@ export class CodexAppServerBoundary
         signal,
         'boundary startup',
       )
+      const observedVersion = initializedCodexVersion(initialized)
+      if (observedVersion) this.emitExecutionObservation({
+        identity: { root_thread_id: null, thread_id: null, parent_thread_id: null, turn_id: null, item_id: null, operation_id: null },
+        received_at: new Date().toISOString(), source_time: null, source_method: 'initialize', phase: 'processed', caused_by: null,
+        kind: 'lifecycle', summary: 'Native source identity observed', details: { stage: 'native_handshake' }, contents: [],
+        source_facts: { codex_version: observedVersion },
+      })
       if (normalizedGoalPolicy) {
         try {
           assertInitializedCodexVersion(initialized, normalizedGoalPolicy.expectedCliVersion)
@@ -1945,7 +1996,9 @@ export class CodexAppServerBoundary
       throwIfCancelled(signal, 'boundary startup')
       this.ready = true
       this.readyReason = null
+      this.observeBoundaryLifecycle('native_startup', 'ready')
     } catch (error) {
+      this.observeBoundaryLifecycle('native_startup_failed', 'failed', null, null, error)
       if (signal?.aborted) {
         this.intentionalTerminationReason = 'boundary startup explicitly cancelled'
         this.ready = false
@@ -1967,12 +2020,28 @@ export class CodexAppServerBoundary
   private cancelPendingRequests(reason: string): void {
     for (const pending of this.pending.values()) {
       pending.cleanup()
-      pending.reject(new Error(reason))
+      const error = new Error(reason)
+      this.observeRequestOutcome(pending, 'rejected', error)
+      pending.reject(error)
     }
     this.pending.clear()
   }
 
-  private async onProcessClose(code: number | null): Promise<void> {
+  private async onProcessClose(code: number | null, signal: NodeJS.Signals | null = null): Promise<void> {
+    this.observeNativeStderr('', true)
+    const intentional = this.stopped || this.intentionalTerminationReason !== null
+    const identity = { root_thread_id: null, thread_id: null, parent_thread_id: null, turn_id: null, item_id: null, operation_id: null }
+    const exitReceipt = this.emitExecutionObservation({
+      identity, received_at: new Date().toISOString(), source_time: null, source_method: 'core/native_process/close',
+      phase: 'received', caused_by: null, kind: 'lifecycle', summary: 'Native process exit observed',
+      details: { stage: 'native_process_exit', state: intentional ? 'terminated' : code === 0 ? 'exited' : 'failed',
+        reason: JSON.stringify({ exit_code: code, signal, intentional }) }, contents: [],
+    })
+    if (!intentional && code !== 0) this.emitExecutionObservation({
+      identity, received_at: new Date().toISOString(), source_time: null, source_method: 'core/native_process/close',
+      phase: 'rejected', caused_by: exitReceipt, kind: 'error', summary: 'Native process exited unexpectedly',
+      details: { code: 'native_process_exit', actual: code ?? signal ?? 'unknown', expected: 0, containment: true }, contents: [],
+    })
     this.childClosed = true
     this.markProcessExited(code)
     this.cancelPendingRequests(this.readyReason ?? 'Codex App Server process closed')
@@ -1981,7 +2050,11 @@ export class CodexAppServerBoundary
     }
     if (this.options.restartOnUnexpectedExit === false || this.activeGoals.size > 0) {
       this.fatalBoundaryError = this.readyReason
-      this.fatalFencePromise = this.containAfterProcessExit().catch((error) => {
+      this.observeBoundaryLifecycle('process_exit_containment', 'started', null, exitReceipt)
+      this.fatalFencePromise = this.containAfterProcessExit().then(() => {
+        this.observeBoundaryLifecycle('process_exit_containment', 'completed', null, exitReceipt)
+      }).catch((error) => {
+        this.observeBoundaryLifecycle('containment_failed', 'failed', null, exitReceipt, error)
         this.fatalFenceError = error instanceof Error ? error : new Error(String(error))
       })
       return
@@ -2029,8 +2102,10 @@ export class CodexAppServerBoundary
       this.pending.delete(requestId)
       pending.cleanup()
       if (message.error) {
+        this.observeRequestOutcome(pending, 'rejected', message.error)
         pending.reject(new JsonRpcResponseError(pending.method, message.error))
       } else {
+        this.observeRequestOutcome(pending, 'processed')
         pending.resolve(message)
       }
       return
@@ -2039,27 +2114,255 @@ export class CodexAppServerBoundary
   }
 
   protected enqueueRuntimeMessage(message: any): Promise<void> {
+    const observation = this.receiveRuntimeObservation(message)
     const next = this.messageQueue.then(async () => {
-      if (message?.id !== undefined && typeof message?.method === 'string') {
-        await this.handleServerRequest(message)
-        return
+      this.projectRuntimeObservation(observation)
+      try {
+        if (message?.id !== undefined && typeof message?.method === 'string') {
+          await this.handleServerRequest(message, observation)
+        } else {
+          await this.handleNotification(message, observation)
+          this.emit('notification', message)
+        }
+        if (observation && !observation.rejected) {
+          this.emitRuntimeObservationOutcome(observation, 'processed')
+        }
+      } catch (error) {
+        this.rejectRuntimeObservation(observation, error)
+        throw error
       }
-      await this.handleNotification(message)
-      this.emit('notification', message)
     })
     this.messageQueue = next.catch((error) => {
       this.logger.error('bridge.boundary.message_failed', boundaryErrorLogFields(error))
       if (error instanceof GoalEpochSharedAuthorityLossError) {
-        this.triggerFatalContainment('shared_authority_loss', error)
+        this.triggerFatalContainment('shared_authority_loss', error, observation)
       } else if (
         error instanceof GoalDelegationDepthError ||
         error instanceof GoalDelegationParentError ||
         error instanceof GoalEpochMissionConsistencyError
       ) {
-        this.triggerFatalContainment('mission_consistency_failure', error)
+        this.triggerFatalContainment('mission_consistency_failure', error, observation)
       }
     })
     return next
+  }
+
+  private emitExecutionObservation(event: CodexExecutionObservation): RhObservationPosition | null {
+    try {
+      const admitted = this.options.onExecutionObservation?.(event)
+      // A mistakenly async consumer must not leak rejection into the native queue.
+      if (admitted && typeof (admitted as unknown as Promise<unknown>).then === 'function') {
+        void Promise.resolve(admitted).catch(() => undefined)
+        return null
+      }
+      return admitted && typeof admitted.incarnation === 'string' &&
+        Number.isSafeInteger(admitted.sequence) && admitted.sequence >= 1 ? admitted : null
+    } catch {
+      return null
+    }
+  }
+
+  private receiveRuntimeObservation(message: unknown): RuntimeObservationContext | null {
+    if (!this.options.onExecutionObservation) return null
+    const observation: RuntimeObservationContext = {
+      scope: {
+        rootThreadId: null,
+        parentThreadId: null,
+        depth: null,
+        receiptId: `${this.observationSourceId}:${++this.observationReceiptSequence}`,
+        receivedAt: new Date().toISOString(),
+      },
+      message,
+      receipt: null,
+      projected: false,
+      rejected: false,
+      identity: null,
+    }
+    this.projectRuntimeObservation(observation)
+    return observation
+  }
+
+  private projectRuntimeObservation(observation: RuntimeObservationContext | null): void {
+    if (!observation || observation.projected) return
+    try {
+      const threadId = nativeObservationThreadId(observation.message)
+      const message = observation.message as any
+      const parentId = message?.params?.thread?.parentThreadId ??
+        message?.params?.thread?.source?.subAgent?.thread_spawn?.parent_thread_id
+      const binding = threadId ? this.findBinding(threadId) : null
+      const parent = !binding && typeof parentId === 'string' ? this.findBinding(parentId) : null
+      const source = binding ?? parent
+      if (!source) return
+      observation.scope.rootThreadId = source.rootThreadId
+      observation.scope.parentThreadId = binding?.descendant?.parentThreadId ??
+        (parent ? parentId : null)
+      observation.scope.depth = binding ? binding.descendant?.depth ?? 0 :
+        (parent?.descendant?.depth ?? 0) + 1
+      observation.projected = true
+      const identity = {
+        root_thread_id: source.rootThreadId,
+        thread_id: threadId,
+        parent_thread_id: observation.scope.parentThreadId,
+        turn_id: extractTurnId(message?.params),
+        item_id: typeof message?.params?.item?.id === 'string' ? message.params.item.id :
+          typeof message?.params?.itemId === 'string' ? message.params.itemId : null,
+        operation_id: typeof message?.params?.callId === 'string' ? message.params.callId : null,
+      }
+      observation.identity = identity
+      observation.receipt = this.emitExecutionObservation({
+        kind: 'lifecycle',
+        phase: 'received',
+        source_method: typeof message?.method === 'string' ? message.method : 'unknown',
+        received_at: observation.scope.receivedAt,
+        source_time: null,
+        identity,
+        summary: 'Native activity received',
+        details: { stage: 'native_receipt' },
+        contents: [],
+        caused_by: null,
+      })
+      for (const projected of projectNativeObservation(observation.message, observation.scope)) {
+        this.emitExecutionObservation({ ...projected, phase: 'received', caused_by: observation.receipt })
+      }
+    } catch {
+      // Projection is independent of native parsing, authorization and custody.
+    }
+  }
+
+  private emitRuntimeObservationOutcome(
+    observation: RuntimeObservationContext,
+    phase: 'processed' | 'rejected',
+    error?: unknown,
+    diagnostic?: GoalFailureDiagnostic,
+  ): void {
+    if (!observation.projected) return
+    try {
+      const message = observation.message as any
+      const identity = observation.identity ?? {
+        root_thread_id: observation.scope.rootThreadId,
+        thread_id: nativeObservationThreadId(observation.message),
+        parent_thread_id: observation.scope.parentThreadId,
+        turn_id: extractTurnId(message?.params),
+        item_id: null,
+        operation_id: null,
+      }
+      const common = {
+        phase,
+        received_at: new Date().toISOString(),
+        source_time: null,
+        source_method: typeof message?.method === 'string' ? message.method : 'unknown',
+        identity,
+        caused_by: observation.receipt,
+      }
+      if (phase === 'processed') {
+        this.emitExecutionObservation({
+          ...common, kind: 'lifecycle', summary: 'Native activity processed',
+          details: { stage: 'native_processing' }, contents: [],
+        })
+      } else {
+        const details = diagnostic ?? (
+          error instanceof GoalDelegationDepthError || error instanceof GoalDelegationParentError ||
+          error instanceof GoalEpochMissionConsistencyError ? error.diagnostic : undefined
+        ) ?? { code: 'native_processing_failed' }
+        this.emitExecutionObservation({
+          ...common, kind: 'error', summary: 'Native activity rejected', details,
+          contents: error instanceof Error ? [{
+            content_key: `${observation.scope.receiptId}:error`, field: 'error',
+            text: error.message, update_mode: 'snapshot', complete: true,
+          }] : [],
+        })
+      }
+    } catch {
+      // A malformed diagnostic may not replace the original research outcome.
+    }
+  }
+
+  private rejectRuntimeObservation(
+    observation: RuntimeObservationContext | null,
+    error: unknown,
+    diagnostic?: GoalFailureDiagnostic,
+  ): void {
+    if (!observation || observation.rejected) return
+    observation.rejected = true
+    this.emitRuntimeObservationOutcome(observation, 'rejected', error, diagnostic)
+  }
+
+  private observeWorkerState(binding: ThreadBinding, action: 'registered' | 'status', statusOverride?: string): void {
+    if (!this.options.onExecutionObservation) return
+    const descendant = binding.descendant
+    this.emitExecutionObservation({
+      phase: 'processed', kind: 'work', source_method: 'core/worker/ownership',
+      received_at: new Date().toISOString(), source_time: null,
+      identity: {
+        root_thread_id: binding.rootThreadId,
+        thread_id: descendant?.threadId ?? binding.rootThreadId,
+        parent_thread_id: descendant?.parentThreadId ?? null,
+        turn_id: descendant ? descendant.activeTurnId : binding.runtime.activeTurnId,
+        item_id: null, operation_id: null,
+      },
+      summary: action === 'registered' ? 'Native worker registered' : 'Native worker status observed',
+      details: {
+        action, child_thread_id: descendant?.threadId ?? binding.rootThreadId,
+        sender_thread_id: descendant?.parentThreadId ?? null,
+        depth: descendant?.depth ?? 0,
+        status: statusOverride ?? descendant?.status ?? (binding.runtime.activeTurnId === null ? 'pending' : 'active'),
+      },
+      contents: [], caused_by: null,
+    })
+  }
+
+  private observeNativeStderr(text: string, complete: boolean): void {
+    if (!this.options.onExecutionObservation) return
+    if (!this.observationStderrSeen && text.length === 0) return
+    this.observationStderrSeen = true
+    this.emitExecutionObservation({
+      identity: { root_thread_id: null, thread_id: null, parent_thread_id: null, turn_id: null, item_id: null, operation_id: null },
+      received_at: new Date().toISOString(), source_time: null, source_method: 'core/native_process/stderr',
+      phase: 'received', caused_by: null, kind: 'error', summary: 'Native process diagnostic output',
+      details: { code: 'native_stderr' }, contents: [{ content_key: `${this.observationSourceId}:${this.observationNativeProcessSequence}:stderr`,
+        field: 'error', text, update_mode: 'append', complete }],
+    })
+  }
+
+  private observeRequestOutcome(pending: PendingRequest, phase: 'processed' | 'rejected', error?: unknown): void {
+    if (!pending.observation) return
+    const common = { identity: pending.observation.identity, caused_by: pending.observation.receipt,
+      received_at: new Date().toISOString(), source_time: null, source_method: pending.method, phase }
+    if (phase === 'processed') {
+      this.emitExecutionObservation({ ...common, kind: 'lifecycle', summary: 'Native request completed',
+        details: { stage: 'request_response' }, contents: [] })
+    } else {
+      const native = error as { code?: unknown; message?: unknown } | null
+      this.emitExecutionObservation({ ...common, kind: 'error', summary: 'Native request failed',
+        details: { code: 'native_request_failed', ...(typeof native?.code === 'number' ? { actual: native.code } : {}) },
+        contents: typeof native?.message === 'string' ? [{ content_key: `${this.observationSourceId}:${common.identity.operation_id}:error`,
+          field: 'error', text: native.message, update_mode: 'snapshot', complete: true }] : [] })
+    }
+  }
+
+  private observeBoundaryLifecycle(
+    stage: string,
+    state: string,
+    rootThreadId: string | null = null,
+    causedBy: RhObservationPosition | null = null,
+    error?: unknown,
+  ): void {
+    if (!this.options.onExecutionObservation) return
+    const identity = { root_thread_id: rootThreadId, thread_id: rootThreadId,
+      parent_thread_id: null, turn_id: null, item_id: null, operation_id: null }
+    const common = { identity, received_at: new Date().toISOString(), source_time: null,
+      phase: 'processed' as const, source_method: 'core/boundary/lifecycle', caused_by: causedBy }
+    if (error === undefined) {
+      this.emitExecutionObservation({ ...common, kind: 'lifecycle',
+        summary: 'Native boundary lifecycle observed', details: { stage, state }, contents: [] })
+    } else {
+      this.emitExecutionObservation({ ...common, kind: 'error', phase: 'rejected',
+        summary: 'Native boundary operation failed',
+        details: { code: stage, containment: stage.startsWith('containment') },
+        contents: error instanceof Error ? [{ content_key: `${this.observationSourceId}:${stage}:${++this.observationReceiptSequence}`,
+          field: 'error', text: error.message, update_mode: 'snapshot', complete: true }] : [],
+      })
+    }
   }
 
   protected async ensureReady(signal?: AbortSignal): Promise<void> {
@@ -2098,6 +2401,20 @@ export class CodexAppServerBoundary
         }
       }
       const pending: PendingRequest = { method, resolve, reject, cleanup }
+      if (this.options.onExecutionObservation) {
+        const sourceParams = params as { threadId?: unknown; turnId?: unknown } | null
+        const threadId = typeof sourceParams?.threadId === 'string' ? sourceParams.threadId : null
+        const binding = threadId ? this.findBinding(threadId) : null
+        const identity = { root_thread_id: binding?.rootThreadId ?? null, thread_id: threadId,
+          parent_thread_id: binding?.descendant?.parentThreadId ?? null,
+          turn_id: typeof sourceParams?.turnId === 'string' ? sourceParams.turnId : null,
+          item_id: null, operation_id: id }
+        pending.observation = { identity, receipt: this.emitExecutionObservation({
+          identity, caused_by: null, received_at: new Date().toISOString(), source_time: null,
+          source_method: method, phase: 'received', kind: 'lifecycle', summary: 'Native request sent',
+          details: { stage: 'request_dispatch' }, contents: [],
+        }) }
+      }
       if (signal) {
         abortListener = () => {
           if (this.pending.get(id) !== pending) {
@@ -2105,7 +2422,9 @@ export class CodexAppServerBoundary
           }
           this.pending.delete(id)
           cleanup()
-          reject(cancellationError(signal, cancellationPhase))
+          const error = cancellationError(signal, cancellationPhase)
+          this.observeRequestOutcome(pending, 'rejected', error)
+          reject(error)
         }
         signal.addEventListener('abort', abortListener, { once: true })
       }
@@ -2115,6 +2434,7 @@ export class CodexAppServerBoundary
       } catch (error) {
         this.pending.delete(id)
         cleanup()
+        this.observeRequestOutcome(pending, 'rejected', error)
         reject(error instanceof Error ? error : new Error(String(error)))
       }
     })
@@ -2157,6 +2477,10 @@ export class CodexAppServerBoundary
       if (!existing.descendant || existing.descendant.parentThreadId !== parentThreadId) {
         throw new GoalEpochMissionConsistencyError(
           'native child identity changed its Goal parent',
+          undefined,
+          { code: 'child_parent_identity', actual: parentThreadId,
+            expected: existing.descendant?.parentThreadId ?? null,
+            source_location: 'codex-thread-core/registerDescendant', containment: true },
         )
       }
       return existing
@@ -2167,7 +2491,9 @@ export class CodexAppServerBoundary
     }
     const depth = (parent.descendant?.depth ?? 0) + 1
     if (depth > GOAL_DELEGATION_MAX_DEPTH) {
-      throw new GoalDelegationDepthError()
+      throw new GoalDelegationDepthError({ code: 'child_registration_depth', actual: depth,
+        expected: GOAL_DELEGATION_MAX_DEPTH,
+        source_location: 'codex-thread-core/registerDescendant', containment: true })
     }
     const descendant: DescendantRuntime = {
       threadId,
@@ -2180,6 +2506,7 @@ export class CodexAppServerBoundary
       toolGrant: null,
     }
     parent.runtime.descendants.set(threadId, descendant)
+    this.observeWorkerState({ rootThreadId: parent.rootThreadId, runtime: parent.runtime, descendant }, 'registered')
     return { rootThreadId: parent.rootThreadId, runtime: parent.runtime, descendant }
   }
 
@@ -2362,13 +2689,24 @@ export class CodexAppServerBoundary
     if (existing) {
       if (stableJson(existing) !== stableJson({ observationId, ...input })) {
         return Promise.reject(
-          new GoalEpochMissionConsistencyError('native material identity changed on replay'),
+          new GoalEpochMissionConsistencyError('native material identity changed on replay', undefined, {
+            code: 'native_material_replay_identity', actual: observationId,
+            source_location: 'codex-thread-core/observeMaterial', containment: true,
+          }),
         )
       }
       return runtime.pendingMaterials.get(observationId) ?? Promise.resolve()
     }
     const observation = { observationId, ...input }
     runtime.materials.set(observationId, observation)
+    const custodyIdentity = { root_thread_id: input.rootThreadId, thread_id: input.childThreadId,
+      parent_thread_id: input.parentThreadId, turn_id: null, item_id: null, operation_id: observationId }
+    const custodyReceipt = this.options.onExecutionObservation ? this.emitExecutionObservation({
+      identity: custodyIdentity, received_at: new Date().toISOString(), source_time: null,
+      source_method: 'core/native_material/custody', phase: 'received', caused_by: null,
+      kind: 'lifecycle', summary: 'Native material custody requested',
+      details: { stage: 'native_material_custody', state: 'requested' }, contents: [],
+    }) : null
     const operationSignal = runtime.materialOperationController.signal
     const materialBinding = this.findBinding(input.childThreadId) ?? this.findBinding(runtime.threadId)
     const delivery = this.options.onNativeMaterialObserved
@@ -2395,10 +2733,33 @@ export class CodexAppServerBoundary
           if (outcome && outcome.observationId !== observationId) {
             throw new GoalEpochMissionConsistencyError(
               'native material custody outcome differs from its observation identity',
+              undefined,
+              { code: 'native_material_custody_identity', actual: outcome.observationId,
+                expected: observationId, source_location: 'codex-thread-core/observeMaterial',
+                containment: true },
             )
           }
+          this.emitExecutionObservation({ identity: custodyIdentity, received_at: new Date().toISOString(),
+            source_time: null, source_method: 'core/native_material/custody', phase: 'processed', caused_by: custodyReceipt,
+            kind: 'lifecycle', summary: 'Native material custody returned',
+            details: { stage: 'native_material_custody', state: outcome?.status ?? 'acknowledged',
+              ...(outcome?.status === 'capture_recovery_required' ? { reason: outcome.ownerCode } : {}) }, contents: [] })
+          if (outcome?.status === 'captured') this.emitExecutionObservation({
+            identity: custodyIdentity, received_at: new Date().toISOString(), source_time: null,
+            source_method: 'core/native_material/custody', phase: 'processed', caused_by: custodyReceipt,
+            kind: 'artifact', summary: 'Owner capture reference received',
+            details: { owner_handle: outcome.captureRef.materialId, media_type: 'application/json' },
+            contents: [{ content_key: `${this.observationSourceId}:${observationId}:capture`, field: 'artifact',
+              text: JSON.stringify(outcome.captureRef), update_mode: 'snapshot', complete: true }],
+          })
           return outcome
         }).catch((error) => {
+          this.emitExecutionObservation({ identity: custodyIdentity, received_at: new Date().toISOString(),
+            source_time: null, source_method: 'core/native_material/custody', phase: 'rejected', caused_by: custodyReceipt,
+            kind: 'error', summary: 'Native material custody failed', details: { code: 'native_material_custody_failed' },
+            contents: error instanceof Error ? [{ content_key: `${this.observationSourceId}:${observationId}:error`, field: 'error',
+              text: error.message, update_mode: 'snapshot', complete: true }] : [],
+          })
           if (runtime.materials.get(observationId) === observation) {
             runtime.materials.delete(observationId)
           }
@@ -2582,7 +2943,7 @@ export class CodexAppServerBoundary
     }
   }
 
-  private async handleCollaborationItem(message: any, binding: ThreadBinding): Promise<void> {
+  private async handleCollaborationItem(message: any, binding: ThreadBinding, observation: RuntimeObservationContext | null = null): Promise<void> {
     const item = message?.params?.item
     if (await this.handleSubAgentActivityItem(message, binding)) {
       return
@@ -2610,9 +2971,18 @@ export class CodexAppServerBoundary
           (sender.descendant?.depth ?? 0) >= GOAL_DELEGATION_MAX_DEPTH
         )
       ) {
+        const error = new GoalDelegationDepthError({
+          code: 'delegation_spawn_depth',
+          actual: Math.max(binding.descendant?.depth ?? 0, sender?.descendant?.depth ?? 0),
+          expected: GOAL_DELEGATION_MAX_DEPTH - 1,
+          source_location: 'codex-thread-core/handleCollaborationItem:spawnAgent',
+          containment: true,
+        })
+        this.rejectRuntimeObservation(observation, error)
         this.triggerFatalContainment(
           'mission_consistency_failure',
-          new GoalDelegationDepthError(),
+          error,
+          observation,
         )
         return
       }
@@ -2652,9 +3022,18 @@ export class CodexAppServerBoundary
           senderThreadId !== message?.params?.threadId ||
           child.descendant.parentThreadId !== senderThreadId
         ) {
+          const error = new GoalDelegationParentError({
+            code: 'delegation_send_input_parent',
+            actual: [senderThreadId, String(message?.params?.threadId)],
+            expected: child.descendant.parentThreadId,
+            source_location: 'codex-thread-core/handleCollaborationItem:sendInput',
+            containment: true,
+          })
+          this.rejectRuntimeObservation(observation, error)
           this.triggerFatalContainment(
             'mission_consistency_failure',
-            new GoalDelegationParentError(),
+            error,
+            observation,
           )
           return
         }
@@ -2679,9 +3058,18 @@ export class CodexAppServerBoundary
           senderThreadId !== message?.params?.threadId ||
           child.descendant.parentThreadId !== senderThreadId
         ) {
+          const error = new GoalDelegationParentError({
+            code: 'delegation_wait_parent',
+            actual: [senderThreadId, String(message?.params?.threadId)],
+            expected: child.descendant.parentThreadId,
+            source_location: 'codex-thread-core/handleCollaborationItem:wait',
+            containment: true,
+          })
+          this.rejectRuntimeObservation(observation, error)
           this.triggerFatalContainment(
             'mission_consistency_failure',
-            new GoalDelegationParentError(),
+            error,
+            observation,
           )
           return
         }
@@ -2909,7 +3297,7 @@ export class CodexAppServerBoundary
     })
   }
 
-  protected async handleNotification(message: any): Promise<void> {
+  protected async handleNotification(message: any, observation: RuntimeObservationContext | null = null): Promise<void> {
     const method = typeof message?.method === 'string' ? message.method : null
     if (!method || this.activeGoals.size === 0) {
       return
@@ -2963,6 +3351,7 @@ export class CodexAppServerBoundary
         }
         binding.runtime.resolveFirstTurn(turnId)
       }
+      this.observeWorkerState(binding, 'status', 'active')
       return
     }
     if (method === 'turn/completed') {
@@ -2995,6 +3384,7 @@ export class CodexAppServerBoundary
         binding.runtime.activeTurnId = null
         binding.runtime.acceptingTools = false
       }
+      this.observeWorkerState(binding, 'status', status === 'failed' ? 'failed' : status === 'interrupted' ? 'interrupted' : 'complete')
       return
     }
     if (method === 'thread/goal/updated') {
@@ -3005,7 +3395,12 @@ export class CodexAppServerBoundary
       }
       const goal = coerceThreadGoal(message?.params?.goal)
       if (goal.threadId !== runtime.threadId || goal.objective !== runtime.expectedObjective) {
-        throw new GoalEpochMissionConsistencyError('Goal update changed the bounded objective')
+        throw new GoalEpochMissionConsistencyError('Goal update changed the bounded objective', undefined, {
+          code: goal.threadId !== runtime.threadId ? 'goal_update_thread_binding' : 'goal_update_objective_binding',
+          actual: goal.threadId !== runtime.threadId ? goal.threadId : 'changed',
+          expected: goal.threadId !== runtime.threadId ? runtime.threadId : 'unchanged',
+          source_location: 'codex-thread-core/handleNotification:thread/goal/updated', containment: true,
+        })
       }
       this.observeGoalStatus(
         runtime,
@@ -3029,7 +3424,7 @@ export class CodexAppServerBoundary
       if (!binding) {
         return
       }
-      await this.handleCollaborationItem(message, binding)
+      await this.handleCollaborationItem(message, binding, observation)
       return
     }
     if (method === 'rawResponseItem/completed') {
@@ -3079,13 +3474,18 @@ export class CodexAppServerBoundary
       } else {
         binding.runtime.threadStatus = message?.params?.status ?? null
       }
+      const observedStatus = method === 'thread/archived' ? 'archived' :
+        typeof message?.params?.status === 'string' ? message.params.status : message?.params?.status?.type
+      this.observeWorkerState(binding, 'status', typeof observedStatus === 'string' ? observedStatus : 'unknown')
       return
     }
   }
 
-  protected async handleServerRequest(message: any): Promise<void> {
+  protected async handleServerRequest(message: any, observation: RuntimeObservationContext | null = null): Promise<void> {
     if (message?.method !== 'item/tool/call') {
-      this.triggerFatalContainment('unknown_effect', new Error('unsupported server request'))
+      const error = new Error('unsupported server request')
+      this.rejectRuntimeObservation(observation, error, { code: 'unsupported_server_request', containment: true })
+      this.triggerFatalContainment('unknown_effect', error, observation)
       this.respondToServerRequest(message.id, {
         success: false,
         contentItems: [{ type: 'inputText', text: 'unsupported server request' }],
@@ -3096,6 +3496,9 @@ export class CodexAppServerBoundary
     try {
       call = coerceDynamicToolCall(message?.params)
     } catch {
+      this.rejectRuntimeObservation(observation, new Error('invalid dynamic tool request'), {
+        code: 'dynamic_tool_request_shape', containment: false,
+      })
       this.respondToServerRequest(message.id, {
         success: false,
         contentItems: [{ type: 'inputText', text: 'invalid dynamic tool request' }],
@@ -3130,6 +3533,9 @@ export class CodexAppServerBoundary
       dynamicToolHandler,
     )
     if (!binding || (!rootAuthorized && !descendantAuthorized)) {
+      this.rejectRuntimeObservation(observation, new Error('dynamic tool call is outside the active Goal authority'), {
+        code: 'dynamic_tool_authority', containment: false,
+      })
       this.respondToServerRequest(message.id, {
         success: false,
         contentItems: [{ type: 'inputText', text: 'dynamic tool call is outside the active Goal authority' }],
@@ -3147,10 +3553,14 @@ export class CodexAppServerBoundary
     })
     const cached = this.dynamicToolCalls.get(key)
     if (cached && cached.fingerprint !== fingerprint) {
+      this.rejectRuntimeObservation(observation, new Error('dynamic tool call id changed on replay'), {
+        code: 'dynamic_tool_replay_identity', actual: call.callId, containment: !descendant,
+      })
       if (!descendant) {
         this.triggerFatalContainment(
           'unknown_effect',
           new Error('dynamic tool call id changed after an effect may have occurred'),
+          observation,
         )
       }
       this.respondToServerRequest(message.id, {
@@ -3170,7 +3580,8 @@ export class CodexAppServerBoundary
         .then(coerceDynamicToolResult)
         .catch((error): DynamicToolCallResult => {
           if (!descendant && !operationSignal.aborted) {
-            this.triggerFatalContainment('unknown_effect', error)
+            this.rejectRuntimeObservation(observation, error, { code: 'dynamic_tool_handler_failed', containment: true })
+            this.triggerFatalContainment('unknown_effect', error, observation)
           }
           return {
             success: false,
@@ -3216,6 +3627,17 @@ export class CodexAppServerBoundary
       await this.closeAdmission(terminalRuntime, 'root_checkpoint')
     }
     try {
+      this.emitExecutionObservation({ phase: 'processed', kind: 'tool', source_method: 'core/dynamic_tool/response',
+        received_at: new Date().toISOString(), source_time: null, caused_by: observation?.receipt ?? null,
+        identity: { root_thread_id: binding.rootThreadId, thread_id: call.threadId,
+          parent_thread_id: descendant?.parentThreadId ?? null, turn_id: call.turnId, item_id: null, operation_id: call.callId },
+        summary: 'Owner tool response supplied',
+        details: { tool_name: call.tool, server: call.namespace ?? null, status: 'returned', success: result.success, output_mode: 'completion_only' },
+        contents: result.contentItems.flatMap((content, index) => content.type === 'inputText' ? [{
+          content_key: `${this.observationSourceId}:${call.threadId}:${call.callId}:result:${index}`,
+          field: 'result' as const, text: content.text, update_mode: 'snapshot' as const, complete: true,
+        }] : []),
+      })
       this.respondToServerRequest(message.id, {
         success: result.success,
         contentItems: result.contentItems,
@@ -3228,12 +3650,13 @@ export class CodexAppServerBoundary
     }
   }
 
-  private triggerFatalContainment(reason: GoalEpochStopReason, error: unknown): void {
+  private triggerFatalContainment(reason: GoalEpochStopReason, error: unknown, observation: RuntimeObservationContext | null = null): void {
     if (this.fatalBoundaryError) {
       return
     }
     const message = error instanceof Error ? error.message : String(error)
     const goals = [...this.activeGoals.keys()]
+    this.observeBoundaryLifecycle('containment', 'started', observation?.scope.rootThreadId ?? null, observation?.receipt ?? null)
     this.logger.error('bridge.boundary.fatal_condition', {
       reason,
       ...boundaryErrorLogFields(error),
@@ -3245,7 +3668,9 @@ export class CodexAppServerBoundary
       this.fatalBoundaryError = 'Goal boundary contained a fatal condition: ' + message
       this.readyReason = this.fatalBoundaryError
       this.ready = false
+      this.observeBoundaryLifecycle('containment', 'completed', observation?.scope.rootThreadId ?? null, observation?.receipt ?? null)
     })().catch((containmentError) => {
+      this.observeBoundaryLifecycle('containment_failed', 'failed', observation?.scope.rootThreadId ?? null, observation?.receipt ?? null, containmentError)
       this.fatalFenceError = new AggregateError(
         [error, containmentError],
         'Goal fatal containment failed after an original boundary failure',
@@ -3437,6 +3862,7 @@ export class CodexAppServerBoundary
     this.suspendedObjectives.delete(threadId)
     this.suspensionErrors.delete(threadId)
     this.activeGoals.set(threadId, runtime)
+    this.observeWorkerState({ rootThreadId: threadId, runtime, descendant: null }, 'registered')
     try {
       await this.containCancelledGoal(threadId, signal)
     } catch (error) {
@@ -3550,6 +3976,7 @@ export class CodexAppServerBoundary
       null,
     )
     this.activeGoals.set(threadId, runtime)
+    this.observeWorkerState({ rootThreadId: threadId, runtime, descendant: null }, 'registered')
     let signalStopPromise: Promise<GoalEpochStopResult> | null = null
     try {
       if (this.options.onGoalEpochIdentityMaterialized) {
@@ -3756,6 +4183,7 @@ export class CodexAppServerBoundary
     this.suspendedObjectives.delete(threadId)
     this.suspensionErrors.delete(threadId)
     this.activeGoals.set(threadId, runtime)
+    this.observeWorkerState({ rootThreadId: threadId, runtime, descendant: null }, 'registered')
     let signalStopPromise: Promise<GoalEpochStopResult> | null = null
     try {
       const activatedResponse = await this.request('thread/goal/set', { threadId, status: 'active' })
@@ -4171,6 +4599,7 @@ export class CodexAppServerBoundary
       },
     }
     this.activeGoals.set(threadId, runtime)
+    this.observeWorkerState({ rootThreadId: threadId, runtime, descendant: null }, 'registered')
     return runtime
   }
 
@@ -4732,6 +5161,10 @@ export class CodexAppServerBoundary
       runtime.acceptingTools = false
       runtime.stopping = true
       await this.revokeAllDescendantToolGrants(runtime, 'runtime_removed')
+      this.observeWorkerState({ rootThreadId: threadId, runtime, descendant: null }, 'status', 'removed')
+      for (const descendant of runtime.descendants.values()) {
+        this.observeWorkerState({ rootThreadId: threadId, runtime, descendant }, 'status', 'removed')
+      }
       this.activeGoals.delete(threadId)
     }
     const prefix = threadId + '\u0000'
