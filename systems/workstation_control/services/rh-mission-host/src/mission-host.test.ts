@@ -3747,6 +3747,20 @@ class ScriptedBoundary {
         parentThreadId: this.threadId,
         childThreadId,
       } as const
+      this.callbacks.onExecutionObservation({
+        identity: {
+          root_thread_id: this.threadId, thread_id: childThreadId,
+          parent_thread_id: this.threadId, turn_id: `turn.${childThreadId}`,
+          item_id: `output.${childThreadId}`, operation_id: null,
+        },
+        source_method: 'item/completed', received_at: new Date().toISOString(),
+        source_time: null, phase: 'received', caused_by: null,
+        kind: 'message', summary: 'Fixture worker returned output', details: {},
+        contents: [{
+          content_key: `output.${childThreadId}`, field: 'message', text: output.content,
+          update_mode: 'snapshot', complete: true,
+        }],
+      })
       const outputOutcome = await this.callbacks.onNativeMaterialObserved({
         observationId: nativeObservationIdForTest(output),
         ...output,
@@ -9012,6 +9026,56 @@ test('Strategy continue at a blocked idle Goal starts a fresh successor', async 
     assert.equal(harness.boundaryFactory.requests.length, 2)
     assert.equal(harness.bridge.failures.length, 0)
   } finally {
+    await cleanup(harness)
+  }
+})
+
+test('unavailable observation publication preserves Host material custody and checkpoint completion', async () => {
+  const harness = await createHarness([
+    { kind: 'checkpoint', workerCount: 1, missionContinuation: 'closeout' },
+  ])
+  // A real file at the publisher's directory prevents initialization without
+  // changing the Host state store or mathematical owner fixture.
+  const obstruction = path.join(harness.config.runtimeDir, 'observations')
+  await fs.promises.writeFile(obstruction, 'fixture observation root obstruction', { flag: 'wx' })
+  const observer = new MissionExecutionObserver(harness.config, { limits: { diskReserveBytes: 0 } })
+  try {
+    await observer.flush()
+    assert.equal(observer.store.health().error_code, 'unsafe_path')
+
+    const host = createHost(harness, null, async () => false, async () => false, observer)
+    assert.equal((await host.run()).status, 'stopped_semantically')
+    await observer.flush()
+
+    assert.equal(observer.store.health().observed_sequence, 1)
+    assert.equal(observer.store.health().committed_sequence, 0)
+    assert.equal(observer.store.health().dropped_observations, 1)
+    assert.equal(observer.store.health().error_code, 'unsafe_path')
+    assert.equal(await fs.promises.readFile(obstruction, 'utf8'), 'fixture observation root obstruction')
+    assert.deepEqual(harness.bridge.nativeMaterial, [
+      { materialKind: 'assignment', content: 'Investigate useful RH route 0' },
+      { materialKind: 'output', content: 'Mathematically useful result 0' },
+    ].map((material) => {
+      const observation = {
+        ...material, rootThreadId: 'thread.0', parentThreadId: 'thread.0', childThreadId: 'thread.0.child.0',
+      }
+      return { observationId: nativeObservationIdForTest(observation), ...observation }
+    }))
+    assert.deepEqual(harness.bridge.nativeBindings, [
+      { rootThreadId: 'thread.0', executiveEpochId: 'epoch.0' },
+      { rootThreadId: 'thread.0', executiveEpochId: 'epoch.0' },
+    ])
+    assert.deepEqual(
+      harness.boundaryFactory.boundaries[0]!.nativeMaterialCustodyOutcomes.map(({ status }) => status),
+      ['captured', 'captured'],
+    )
+    assert.equal((harness.bridge.semantics.at(-1)?.request as JsonObject).operation, 'checkpoint')
+    assert.deepEqual(harness.store.state.captureRecoveryRequired, [])
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.deepEqual(harness.bridge.fences, [])
+    assert.equal(harness.store.state.activeGoal, null)
+  } finally {
+    await observer.close()
     await cleanup(harness)
   }
 })

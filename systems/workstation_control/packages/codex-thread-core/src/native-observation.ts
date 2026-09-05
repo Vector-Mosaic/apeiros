@@ -15,6 +15,43 @@ export interface CoreObservationScope {
   /** Opaque, unique receipt identity supplied by the owning Core. */
   receiptId: string
   receivedAt: string
+  /** Core-authenticated ownership facts; communication never establishes these. */
+  collaborationPromptField?: 'assignment' | 'message'
+  nativeAgentMessage?: {
+    message: DecodedNativeAgentMessage
+    senderThreadId: string
+    receiverThreadId: string
+  }
+}
+
+export function classifyCollaborationPrompt(
+  tool: unknown,
+  senderId: string | null | undefined,
+  receiverParentIds: readonly (string | null | undefined)[],
+): 'assignment' | 'message' {
+  if (tool === 'spawnAgent') return 'assignment'
+  return tool === 'sendInput' && Boolean(senderId) && receiverParentIds.length > 0 &&
+    receiverParentIds.every((parentId) => parentId === senderId) ? 'assignment' : 'message'
+}
+
+export interface DecodedNativeAgentMessage {
+  kind: 'MESSAGE' | 'FINAL_ANSWER'
+  author: string
+  recipient: string
+  content: string
+}
+
+/** Decode only the established plaintext envelope; Core must resolve its participants. */
+export function decodeNativeAgentMessage(value: unknown): DecodedNativeAgentMessage | null {
+  const item = object(value)
+  if (item.type !== 'agent_message' || !identifier(item.author) || !identifier(item.recipient) ||
+    !Array.isArray(item.content) || item.content.length === 0 ||
+    item.content.some((part) => object(part).type !== 'input_text' || typeof object(part).text !== 'string')) return null
+  const envelope = item.content.map((part) => object(part).text).join('\n')
+  const decoded = /^Message Type: (MESSAGE|FINAL_ANSWER)\nTask name: ([^\n]+)\nSender: ([^\n]+)\nPayload:\n([\s\S]*)$/.exec(envelope)
+  if (!decoded || decoded[2] !== item.recipient || decoded[3] !== item.author || !decoded[4]) return null
+  return { kind: decoded[1] as DecodedNativeAgentMessage['kind'], author: item.author as string,
+    recipient: item.recipient as string, content: decoded[4] }
 }
 
 /** Internal content only. The Host must sanitize streaming text before publication. */
@@ -268,7 +305,8 @@ export function projectNativeObservation(message: unknown, scope: CoreObservatio
       }
       case 'collabAgentToolCall': {
         const receivers = list(item.receiverThreadIds).filter((value): value is string => typeof value === 'string')
-        const contents = typeof item.prompt === 'string' ? content('assignment', item.prompt, true) : []
+        const field = item.tool === 'spawnAgent' ? 'assignment' : scope.collaborationPromptField ?? 'message'
+        const contents = typeof item.prompt === 'string' ? content(field, item.prompt, true) : []
         emit('work', 'Worker collaboration operation', { action: status(item.tool), status: status(item.status),
           sender_thread_id: identifier(item.senderThreadId), receiver_thread_ids: receivers,
           child_thread_id: null, requested_model: string(item.model), requested_reasoning_effort: string(item.reasoningEffort),
@@ -313,6 +351,15 @@ export function projectNativeObservation(message: unknown, scope: CoreObservatio
         break
       default:
         coverage('unsupported_native_item_type')
+    }
+  } else if (method === 'rawResponseItem/completed') {
+    const resolved = scope.nativeAgentMessage
+    if (resolved) {
+      emit('work', 'Native worker message', { action: resolved.message.kind === 'FINAL_ANSWER' ? 'final_answer' : 'message',
+        sender_thread_id: resolved.senderThreadId, receiver_thread_ids: [resolved.receiverThreadId] },
+      content('message', resolved.message.content, true))
+    } else {
+      coverage(item.type === 'agent_message' ? 'native_agent_message_unresolved_or_unsupported' : 'unsupported_native_raw_item')
     }
   } else if (method === 'turn/started' || method === 'turn/completed') {
     emit('lifecycle', 'Turn lifecycle', { state: status(turn.status), stage: method === 'turn/started' ? 'turn_started' : 'turn_completed' })

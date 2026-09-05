@@ -14,10 +14,13 @@ import type {
 
 import { createLogger } from './logger.js'
 import {
+  classifyCollaborationPrompt,
+  decodeNativeAgentMessage,
   nativeObservationThreadId,
   projectNativeObservation,
   type CoreObservationDraft,
   type CoreObservationScope,
+  type DecodedNativeAgentMessage,
 } from './native-observation.js'
 import type {
   RhObservationDetails,
@@ -32,6 +35,7 @@ export type CodexExecutionObservation = CoreObservationDraft & {
 }
 
 type RuntimeObservationContext = {
+  rawAgentMessage: DecodedNativeAgentMessage | null
   scope: CoreObservationScope
   message: unknown
   receipt: RhObservationPosition | null
@@ -545,10 +549,9 @@ type DescendantToolGrantRuntime = {
 }
 
 type PendingNativeAgentMessage = Readonly<{
-  author: string
-  recipient: string
+  decoded: DecodedNativeAgentMessage
   receiverThreadId: string
-  content: string
+  observation: RuntimeObservationContext | null
 }>
 
 type GoalRuntime = {
@@ -1700,7 +1703,7 @@ class GoalDelegationDepthError extends Error {
 
 class GoalDelegationParentError extends Error {
   constructor(readonly diagnostic: GoalFailureDiagnostic = { code: 'delegation_parent' }) {
-    super('Goal delegation rejected cross-parent descendant traffic')
+    super('Goal delegation rejected an inconsistent communication sender')
     this.name = 'GoalDelegationParentError'
   }
 }
@@ -2165,6 +2168,8 @@ export class CodexAppServerBoundary
   private receiveRuntimeObservation(message: unknown): RuntimeObservationContext | null {
     if (!this.options.onExecutionObservation) return null
     const observation: RuntimeObservationContext = {
+      rawAgentMessage: (message as any)?.method === 'rawResponseItem/completed'
+        ? decodeNativeAgentMessage((message as any)?.params?.item) : null,
       scope: {
         rootThreadId: null,
         parentThreadId: null,
@@ -2198,6 +2203,20 @@ export class CodexAppServerBoundary
         (parent ? parentId : null)
       observation.scope.depth = binding ? binding.descendant?.depth ?? 0 :
         (parent?.descendant?.depth ?? 0) + 1
+      const item = message?.params?.item
+      if (item?.type === 'collabAgentToolCall') {
+        const sender = typeof item.senderThreadId === 'string' ? this.findBinding(item.senderThreadId) : null
+        const senderId = sender?.rootThreadId === source.rootThreadId && item.senderThreadId === threadId
+          ? item.senderThreadId as string : null
+        const parents = Array.isArray(item.receiverThreadIds) ? item.receiverThreadIds.map((id: unknown) => {
+          const target = typeof id === 'string' ? this.findBinding(id) : null
+          return target?.rootThreadId === source.rootThreadId ? target.descendant?.parentThreadId : null
+        }) : []
+        observation.scope.collaborationPromptField = classifyCollaborationPrompt(item.tool, senderId, parents)
+      }
+      if (observation.rawAgentMessage && threadId) {
+        observation.scope.nativeAgentMessage = this.resolveNativeAgentMessage(source.runtime, observation.rawAgentMessage, threadId) ?? undefined
+      }
       observation.projected = true
       const identity = {
         root_thread_id: source.rootThreadId,
@@ -2801,29 +2820,46 @@ export class CodexAppServerBoundary
     runtime: GoalRuntime,
     message: PendingNativeAgentMessage,
   ): Promise<boolean> {
-    const author = this.descendantByAgentPath(runtime, message.author)
-    const recipientThreadId = this.threadIdForAgentPath(runtime, message.recipient)
-    if (!author || !recipientThreadId) {
+    const authorThreadId = this.threadIdForAgentPath(runtime, message.decoded.author)
+    const recipientThreadId = this.threadIdForAgentPath(runtime, message.decoded.recipient)
+    if (!authorThreadId || !recipientThreadId) {
       return false
     }
-    if (!author.admittedForMaterial) {
-      return true
+    const resolved = this.resolveNativeAgentMessage(runtime, message.decoded, message.receiverThreadId)
+    if (!resolved) return true
+    const observation = message.observation
+    if (observation && !observation.scope.nativeAgentMessage) {
+      observation.scope.nativeAgentMessage = resolved
+      // Delayed registration uses the original native receipt, never the activity item's identity.
+      try {
+        for (const projected of projectNativeObservation(observation.message, observation.scope)) {
+          this.emitExecutionObservation({ ...projected, phase: 'received', caused_by: observation.receipt })
+        }
+      } catch { /* Observation remains independent of final-output custody. */ }
     }
-    if (
-      this.directParentAgentPath(message.author) !== message.recipient ||
-      message.receiverThreadId !== recipientThreadId ||
-      author.parentThreadId !== recipientThreadId
-    ) {
+    const author = runtime.descendants.get(authorThreadId)
+    if (message.decoded.kind !== 'FINAL_ANSWER' || !author?.admittedForMaterial) {
       return true
     }
     await this.observeMaterial(runtime, {
       materialKind: 'output',
-      content: message.content,
+      content: message.decoded.content,
       rootThreadId: runtime.threadId,
       parentThreadId: author.parentThreadId,
       childThreadId: author.threadId,
     })
     return true
+  }
+
+  private resolveNativeAgentMessage(
+    runtime: GoalRuntime,
+    message: DecodedNativeAgentMessage,
+    receiverThreadId: string,
+  ): CoreObservationScope['nativeAgentMessage'] | null {
+    const senderThreadId = this.threadIdForAgentPath(runtime, message.author)
+    const recipientThreadId = this.threadIdForAgentPath(runtime, message.recipient)
+    if (!senderThreadId || !recipientThreadId || receiverThreadId !== recipientThreadId) return null
+    return { message, senderThreadId, receiverThreadId: recipientThreadId }
   }
 
   private async drainPendingNativeAgentMessages(runtime: GoalRuntime): Promise<void> {
@@ -2881,7 +2917,7 @@ export class CodexAppServerBoundary
     return true
   }
 
-  private async handleRawAgentMessage(message: any, binding: ThreadBinding): Promise<void> {
+  private async handleRawAgentMessage(message: any, binding: ThreadBinding, observation: RuntimeObservationContext | null): Promise<void> {
     const item = message?.params?.item
     if (
       binding.descendant &&
@@ -2907,38 +2943,14 @@ export class CodexAppServerBoundary
       }
       return
     }
-    if (
-      !item ||
-      item.type !== 'agent_message' ||
-      typeof item.author !== 'string' ||
-      !item.author ||
-      typeof item.recipient !== 'string' ||
-      !item.recipient ||
-      !Array.isArray(item.content) ||
-      item.content.length === 0 ||
-      item.content.some(
-        (part: any) => !part || part.type !== 'input_text' || typeof part.text !== 'string',
-      )
-    ) {
-      return
-    }
-    const envelope = item.content.map((part: { text: string }) => part.text).join('\n')
-    const completion = /^Message Type: FINAL_ANSWER\nTask name: ([^\n]+)\nSender: ([^\n]+)\nPayload:\n([\s\S]*)$/.exec(envelope)
-    if (
-      !completion ||
-      completion[1] !== item.recipient ||
-      completion[2] !== item.author ||
-      !completion[3]
-    ) {
-      return
-    }
+    const decoded = observation ? observation.rawAgentMessage : decodeNativeAgentMessage(item)
+    if (!decoded) return
     const agentMessage = {
-      author: item.author,
-      recipient: item.recipient,
+      decoded,
       receiverThreadId: message.params.threadId,
-      content: completion[3],
+      observation,
     }
-    if (!(await this.preserveNativeAgentMessage(binding.runtime, agentMessage))) {
+    if (!(await this.preserveNativeAgentMessage(binding.runtime, agentMessage)) && decoded.kind === 'FINAL_ANSWER') {
       binding.runtime.pendingAgentMessages.push(agentMessage)
     }
   }
@@ -3019,13 +3031,12 @@ export class CodexAppServerBoundary
           continue
         }
         if (
-          senderThreadId !== message?.params?.threadId ||
-          child.descendant.parentThreadId !== senderThreadId
+          senderThreadId !== message?.params?.threadId
         ) {
           const error = new GoalDelegationParentError({
             code: 'delegation_send_input_parent',
             actual: [senderThreadId, String(message?.params?.threadId)],
-            expected: child.descendant.parentThreadId,
+            expected: String(message?.params?.threadId),
             source_location: 'codex-thread-core/handleCollaborationItem:sendInput',
             containment: true,
           })
@@ -3037,6 +3048,7 @@ export class CodexAppServerBoundary
           )
           return
         }
+        if (child.descendant.parentThreadId !== senderThreadId) continue
         await this.observeMaterial(binding.runtime, {
           materialKind: 'assignment',
           content: item.prompt,
@@ -3055,13 +3067,12 @@ export class CodexAppServerBoundary
           continue
         }
         if (
-          senderThreadId !== message?.params?.threadId ||
-          child.descendant.parentThreadId !== senderThreadId
+          senderThreadId !== message?.params?.threadId
         ) {
           const error = new GoalDelegationParentError({
             code: 'delegation_wait_parent',
             actual: [senderThreadId, String(message?.params?.threadId)],
-            expected: child.descendant.parentThreadId,
+            expected: String(message?.params?.threadId),
             source_location: 'codex-thread-core/handleCollaborationItem:wait',
             containment: true,
           })
@@ -3076,24 +3087,9 @@ export class CodexAppServerBoundary
         if (!child.descendant.admittedForMaterial) {
           continue
         }
-        if (typeof state?.message !== 'string') {
+        if (state?.status !== 'completed' || typeof state.message !== 'string' || !state.message) {
           continue
         }
-        child.descendant.status =
-          state.status === 'failed'
-            ? 'failed'
-            : state.status === 'interrupted'
-              ? 'interrupted'
-              : 'complete'
-        child.descendant.activeTurnId = null
-        await this.revokeDescendantToolGrant(
-          child,
-          child.descendant.status === 'failed'
-            ? 'child_turn_failed'
-            : child.descendant.status === 'interrupted'
-              ? 'child_turn_interrupted'
-              : 'child_turn_completed',
-        )
         await this.observeMaterial(binding.runtime, {
           materialKind: 'output',
           content: state.message,
@@ -3433,7 +3429,7 @@ export class CodexAppServerBoundary
       if (!binding) {
         return
       }
-      await this.handleRawAgentMessage(message, binding)
+      await this.handleRawAgentMessage(message, binding, observation)
       return
     }
     if (method === 'thread/status/changed' || method === 'thread/archived') {

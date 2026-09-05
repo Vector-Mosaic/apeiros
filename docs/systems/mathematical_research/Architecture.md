@@ -147,9 +147,10 @@ Workstation Control remains the subordinate owner of concrete Attempt effects,
 journaling, cancellation, retry mechanics, reconciliation, and recovery.
 Providers supply compute only. Neither the executive, its workers, nor either
 controller acquires canonical mathematical authority. Purpose-shaped Context
-preserves the relied-on native question and ground. Exact plaintext native
-collaboration exposed by the runtime, including returned output, is preserved
-through the existing Mathematical Research raw-capture/CAS path before semantic
+preserves the relied-on native question and ground. Exact plaintext assignments
+authored by a worker's direct parent and attributable descendant output exposed
+by the runtime are preserved through the existing Mathematical Research
+raw-capture/CAS path before semantic
 classification or destructive cleanup. A deliberately selected formal Attempt remains in Workstation
 Control's journal, effect, telemetry, and sealed-artifact custody; Mathematical
 Research may bind an authorized result only after verifying its result envelope
@@ -157,12 +158,41 @@ and artifact identity. Raw captured material remains
 an untrusted, uninterpreted proposal until the executive assigns mathematical
 subject, scope, strength, limitations, non-inferences, and Mission significance.
 The captured assignment preserves the exact question authored by its direct
-parent. The pinned depth-two V1 planner/handler permits a branch researcher to
+parent, including an actual parent's follow-up to its child. A sender or waiter
+is a communication participant; neither becomes the receiver's parent or gains
+mathematical authority through that interaction. Same-Goal sibling, ancestor,
+descendant and cross-branch communication keeps the registered delegation tree
+unchanged. A peer message is operational content, not a parent-authored
+assignment.
+
+An attributable returned output belongs to its actual descendant author under
+that author's registered direct parent, independently of its recipient or
+waiter. A completed target's nonempty plaintext wait result and a validated
+native `FINAL_ANSWER` addressed to another same-Goal worker use that same
+lineage. Repeated identical returns through multiple waiters or the actual
+worker's final-output route reuse the existing material identity and owner
+capture; their distinct operational observations remain available. Ordinary
+`MESSAGE` traffic, root-authored final messages and waits for the root are
+operational observations only; they cannot acquire descendant-material custody
+by inventing parentage. A noncompleted, absent or empty wait result supplies no
+completed output. Wait reports do not own target turn lifecycle or capability
+grant changes.
+
+This distinction reuses the existing native-material callback, capture schema
+and root/parent/child identity; it requires no historical-data migration. The
+[worker communication and delegation ownership ADR](../../adr/20260905_rh_worker_communication_and_delegation_ownership.md)
+records the cross-system decision. Workstation Control owns participant
+validation, live/replay observation and lifecycle enforcement; Mathematical
+Research retains capture and semantic authority. Source implementation and
+inactive deployment remain separate from live research proof, as recorded in
+[Status](Status.md).
+
+The pinned depth-two V1 planner/handler permits a branch researcher to
 create leaf helpers while denying those helpers another generation. The Mission boundary independently
 rejects any depth-three thread. It preserves readable assignments and
 attributable returned plaintext responses from both worker levels, including
 the direct researcher/helper parentage needed to recover branch ownership.
-owner-computed digests, encodings, handles, and routine custody detail remain
+Owner-computed digests, encodings, handles, and routine custody detail remain
 available on demand rather than occupying ordinary creative attention. Hidden
 reasoning, internal chain of thought, routine tool logs, and indiscriminate
 transcript content are not captured as research material.

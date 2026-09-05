@@ -584,6 +584,10 @@ function spawnItem(
         type: 'collabAgentToolCall',
         id: 'spawn-call-' + childThreadId,
         tool: 'spawnAgent',
+        status: 'completed',
+        agentsStates: {},
+        model: null,
+        reasoningEffort: null,
         senderThreadId: ROOT_THREAD_ID,
         receiverThreadIds: [childThreadId],
         prompt: 'Investigate the assigned mathematical route.',
@@ -603,6 +607,10 @@ function nestedSpawnItem(parentThreadId: string, childThreadId: string): Record<
         type: 'collabAgentToolCall',
         id: 'nested-spawn-call-' + childThreadId,
         tool: 'spawnAgent',
+        status: 'completed',
+        agentsStates: {},
+        model: null,
+        reasoningEffort: null,
         senderThreadId: parentThreadId,
         receiverThreadIds: [childThreadId],
         prompt: 'Investigate one helper route for the parent research branch.',
@@ -626,6 +634,10 @@ function waitItem(
         type: 'collabAgentToolCall',
         id: 'wait-call-' + childThreadId,
         tool: 'wait',
+        status: 'completed',
+        prompt: null,
+        model: null,
+        reasoningEffort: null,
         senderThreadId: parentThreadId,
         receiverThreadIds: [childThreadId],
         agentsStates: {
@@ -651,6 +663,10 @@ function sendInputItem(
         type: 'collabAgentToolCall',
         id: 'send-input-call-' + childThreadId,
         tool: 'sendInput',
+        status: 'completed',
+        agentsStates: {},
+        model: null,
+        reasoningEffort: null,
         senderThreadId: parentThreadId,
         receiverThreadIds: [childThreadId],
         prompt,
@@ -2136,11 +2152,17 @@ test('native assignments and completed outputs are preserved once as readable ma
     ],
   )
   assert.equal(active.descendants[0]?.threadId, 'child-a')
-  assert.equal(active.descendants[0]?.status, 'complete')
+  assert.equal(active.descendants[0]?.status, 'active')
+  assert.equal(active.descendants[0]?.activeTurnId, 'child-turn-a')
   assert.equal(active.nativeMaterialObservations.length, 2)
   assert.equal('sha256' in active.nativeMaterialObservations[0], false)
   assert.equal('eventOrdinal' in active.nativeMaterialObservations[0], false)
   assert.equal('custodyStatus' in active.nativeMaterialObservations[0], false)
+
+  await boundary.deliver({ method: 'turn/completed', params: {
+    threadId: 'child-a', turn: { id: 'child-turn-a', status: 'completed' },
+  } })
+  assert.equal((await boundary.readGoalEpochState(ROOT_THREAD_ID)).descendants[0]?.status, 'complete')
 
   const completeGoal = boundary.setGoalStatus(ROOT_THREAD_ID, 'complete')
   await boundary.deliver({
@@ -2577,15 +2599,17 @@ test('a leaf helper spawn request triggers exact Mission containment before regi
   assert.match(boundary.getReadyReason() ?? '', /maximum depth 2/)
 })
 
-test('cross-parent helper traffic fences instead of recording false branch lineage', async () => {
+test('same-Goal cross-parent communication preserves branch ownership and continued work', async () => {
   const cases = [
     {
-      content: 'Root bypasses the researcher with a direct helper assignment.',
+      content: 'Root shares a useful observation with the helper.',
       event: (content: string) => sendInputItem('leaf-helper', content),
+      capturesOutput: false,
     },
     {
-      content: 'Root bypasses the researcher by consuming its helper output.',
+      content: 'The helper returned useful output.',
       event: (content: string) => waitItem('leaf-helper', content),
+      capturesOutput: true,
     },
   ]
   for (const item of cases) {
@@ -2606,9 +2630,231 @@ test('cross-parent helper traffic fences instead of recording false branch linea
     await boundary.deliver(item.event(item.content))
     await boundary.waitForFatalBoundaryFence()
 
-    assert.equal(stopContexts[0]?.reason, 'mission_consistency_failure')
-    assert.equal(observed.some(({ content }) => content === item.content), false)
-    assert.match(boundary.getReadyReason() ?? '', /cross-parent descendant traffic/)
+    assert.deepEqual(stopContexts, [])
+    assert.deepEqual(observed.filter(({ content }) => content === item.content).map((material) => ({
+      kind: material.materialKind, parent: material.parentThreadId, child: material.childThreadId,
+    })), item.capturesOutput ? [{ kind: 'output', parent: 'branch-researcher', child: 'leaf-helper' }] : [])
+    await boundary.deliver(sendInputItem('leaf-helper', 'The researcher continues its own branch.', 'branch-researcher'))
+    assert.equal(observed.at(-1)?.parentThreadId, 'branch-researcher')
+    assert.equal(observed.at(-1)?.materialKind, 'assignment')
+  }
+})
+
+test('incident sibling communication continues and captures one actual-author output across recipients', async () => {
+  const sender = 'feedface-aefd-72cd-b6b5-7a0a8d4cb14e'
+  const receiver = 'feedface-3a6e-70a1-be8c-dd4e1674a7d6'
+  const materials: GoalEpochNativeMaterialObservation[] = []
+  const events: CodexExecutionObservation[] = []
+  const stops: GoalEpochStopContext[] = []
+  const boundary = new FakeGoalBoundary({
+    onNativeMaterialObserved: async (material) => { materials.push(material) },
+    onExecutionObservation: observationRecorder(events),
+    onMissionFence: async (context) => { stops.push(context) },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  await boundary.deliver(spawnItem(sender))
+  await boundary.deliver(spawnItem(receiver))
+  await boundary.deliver(subAgentActivity(sender, '/root/sender'))
+  await boundary.deliver(subAgentActivity(receiver, '/root/receiver'))
+  await boundary.deliver(sendInputItem(receiver, 'Compare this synthetic bound.', sender))
+  await boundary.waitForFatalBoundaryFence()
+  assert.deepEqual(stops, [])
+  assert.equal(materials.some((entry) => entry.content === 'Compare this synthetic bound.'), false)
+  assert.equal(events.find((event) => event.contents.some((part) => part.text === 'Compare this synthetic bound.'))?.contents[0]?.field, 'message')
+  const output = 'Synthetic completed bound.'
+  await boundary.deliver(rawAgentMessage('/root/receiver', '/root/sender', [{
+    type: 'input_text', text: `Message Type: FINAL_ANSWER\nTask name: /root/sender\nSender: /root/receiver\nPayload:\n${output}`,
+  }], sender))
+  await boundary.deliver(waitItem(receiver, output, sender))
+  await boundary.deliver(waitItem(receiver, output))
+  await boundary.deliver(rawAgentMessage('/root/receiver', '/root', [{
+    type: 'input_text', text: `Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/receiver\nPayload:\n${output}`,
+  }]))
+  assert.deepEqual(materials.filter((entry) => entry.materialKind === 'output').map((entry) => ({
+    content: entry.content, parent: entry.parentThreadId, child: entry.childThreadId,
+  })), [{ content: output, parent: ROOT_THREAD_ID, child: receiver }])
+  assert.equal(events.filter((event) => event.source_method === 'rawResponseItem/completed' && event.contents.some((part) => part.text === output)).length, 2)
+  await boundary.deliver(sendInputItem(receiver, 'Continue the assigned route.'))
+  assert.equal(materials.at(-1)?.materialKind, 'assignment')
+  assert.deepEqual(boundary.resolveDirectChildToolGrantTarget({ rootThreadId: ROOT_THREAD_ID, childThreadId: receiver }), {
+    rootThreadId: ROOT_THREAD_ID, childThreadId: receiver, parentThreadId: ROOT_THREAD_ID,
+    depth: 1, status: 'pending', activeTurnId: null,
+  })
+})
+
+test('wait reports cannot retire a newer target turn or revoke its exact live grant', async () => {
+  const revocations: GoalEpochDescendantToolGrantRevocation[] = []
+  const materials: GoalEpochNativeMaterialObservation[] = []
+  const boundary = new FakeGoalBoundary({
+    onDescendantToolGrantRevoked: async (event) => { revocations.push(event) },
+    onNativeMaterialObserved: async (material) => { materials.push(material) },
+    dynamicToolHandler: async () => ({ success: true, contentItems: [{ type: 'inputText', text: 'read' }] }),
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: HISTORY_DYNAMIC_TOOLS }))
+  await boundary.deliver(spawnItem('history-child'))
+  await boundary.deliver(spawnItem('sibling'))
+  await boundary.deliver({ method: 'turn/started', params: { threadId: 'history-child', turn: { id: 'turn.new' } } })
+  boundary.installDescendantToolGrant({ rootThreadId: ROOT_THREAD_ID, childThreadId: 'history-child',
+    grantId: 'grant.new', assignmentId: 'assignment.new', allowedToolNames: [HISTORY_TOOL_NAME, HISTORY_PAGE_TOOL_NAME] })
+  for (const waiter of [ROOT_THREAD_ID, 'sibling']) {
+    for (const state of ['completed', 'pendingInit', 'running', 'interrupted', 'errored', 'shutdown', 'notFound']) {
+      const event = waitItem('history-child', `Reported ${state}`, waiter)
+      const item = paramsOf(paramsOf(event.params).item)
+      item.status = 'completed'
+      item.agentsStates = { 'history-child': { status: state, message: `Reported ${state}` } }
+      await boundary.deliver(event)
+    }
+  }
+  await boundary.deliver(waitItem('history-child', '', 'sibling'))
+  assert.deepEqual(revocations, [])
+  assert.equal(boundary.resolveDirectChildToolGrantTarget({ rootThreadId: ROOT_THREAD_ID, childThreadId: 'history-child' }).activeTurnId, 'turn.new')
+  await boundary.deliver(dynamicToolRequest('new-turn-read', 'history-child', 'new-read', 'query', HISTORY_TOOL_NAME, 'turn.new'))
+  assert.equal(boundary.responses.at(-1)?.result.success, true)
+  assert.deepEqual(materials.filter((entry) => entry.materialKind === 'output').map((entry) => entry.content), ['Reported completed'])
+  await boundary.deliver({ method: 'turn/completed', params: { threadId: 'history-child', turn: { id: 'turn.new', status: 'completed' } } })
+  assert.equal(revocations.length, 1)
+  assert.throws(() => boundary.resolveDirectChildToolGrantTarget({ rootThreadId: ROOT_THREAD_ID, childThreadId: 'history-child' }), /not one exact live direct child/)
+})
+
+test('validated peer raw messages are visible before owner capture and preserve native receipt identity', async () => {
+  const events: CodexExecutionObservation[] = []
+  const materials: GoalEpochNativeMaterialObservation[] = []
+  let release!: () => void
+  const blocked = new Promise<void>((resolve) => { release = resolve })
+  let captureStarted = false
+  const boundary = new FakeGoalBoundary({
+    onExecutionObservation: observationRecorder(events),
+    onNativeMaterialObserved: async (material) => {
+      materials.push(material)
+      if (material.materialKind === 'output') { captureStarted = true; await blocked }
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  await boundary.deliver(subAgentActivity('a', '/root/a'))
+  await boundary.deliver(subAgentActivity('b', '/root/b'))
+  const envelope = (kind: string, body: string, author = '/root/b', recipient = '/root/a', outer = 'a') => rawAgentMessage(author, recipient, [{
+    type: 'input_text', text: `Message Type: ${kind}\nTask name: ${recipient}\nSender: ${author}\nPayload:\n${body}`,
+  }], outer)
+  await boundary.deliver(envelope('MESSAGE', 'Peer progress.'))
+  assert.equal(materials.length, 0)
+  const delivery = boundary.deliver(envelope('FINAL_ANSWER', 'Peer final.'))
+  await waitUntil(() => captureStarted, 'blocked peer output capture')
+  const contentEvent = events.find((event) => event.contents.some((part) => part.text === 'Peer final.'))!
+  assert.ok(contentEvent)
+  assert.equal(contentEvent.identity.thread_id, 'a')
+  assert.equal(contentEvent.identity.parent_thread_id, ROOT_THREAD_ID)
+  assert.equal(contentEvent.kind === 'work' && contentEvent.details.sender_thread_id, 'b')
+  assert.deepEqual(contentEvent.kind === 'work' && contentEvent.details.receiver_thread_ids, ['a'])
+  assert.equal(contentEvent.phase, 'received')
+  assert.ok(contentEvent.caused_by)
+  assert.equal(events.some((event) => event.phase === 'processed' && event.caused_by?.sequence === contentEvent.caused_by?.sequence), false)
+  release()
+  await delivery
+  await boundary.deliver(envelope('FINAL_ANSWER', 'Peer final.'))
+  const duplicateReceipts = events.filter((event) => event.contents.some((part) => part.text === 'Peer final.'))
+  assert.equal(duplicateReceipts.length, 2)
+  assert.notDeepEqual(duplicateReceipts[0].caused_by, duplicateReceipts[1].caused_by)
+  assert.equal(duplicateReceipts[0].contents[0].content_key, duplicateReceipts[1].contents[0].content_key)
+  assert.equal(materials.length, 1)
+  assert.equal(materials[0].parentThreadId, ROOT_THREAD_ID)
+  assert.equal(materials[0].childThreadId, 'b')
+  await boundary.deliver(envelope('FINAL_ANSWER', 'Root communication only.', '/root', '/root/a'))
+  assert.equal(materials.length, 1)
+  assert.ok(events.some((event) => event.contents.some((part) => part.text === 'Root communication only.')))
+  await boundary.deliver(envelope('FINAL_ANSWER', 'Wrong outer receiver.', '/root/b', '/root/a', 'b'))
+  await boundary.deliver(envelope('FINAL_ANSWER', 'Unknown author.', '/root/unknown', '/root/a'))
+  await boundary.deliver(envelope('MESSAGE', 'Unknown ordinary sender.', '/root/unmapped', '/root/a'))
+  assert.equal(materials.length, 1)
+  assert.equal(events.some((event) => event.contents.some((part) => /Wrong outer|Unknown author|Unknown ordinary/.test(part.text))), false)
+  assert.ok(events.some((event) => event.kind === 'coverage' && event.details.reason === 'native_agent_message_unresolved_or_unsupported'))
+})
+
+test('late path resolution publishes final content against its original receipt before capture', async () => {
+  const events: CodexExecutionObservation[] = []
+  const materials: GoalEpochNativeMaterialObservation[] = []
+  const boundary = new FakeGoalBoundary({
+    onExecutionObservation: observationRecorder(events),
+    onNativeMaterialObserved: async (material) => {
+      assert.ok(events.some((event) => event.contents.some((part) => part.text === material.content)))
+      materials.push(material)
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request())
+  // An unresolved ordinary message must not block the existing pending final-output route.
+  await boundary.deliver(rawAgentMessage('/root/unknown', '/root', [{ type: 'input_text',
+    text: 'Message Type: MESSAGE\nTask name: /root\nSender: /root/unknown\nPayload:\nUnmapped message.' }]))
+  const raw = rawAgentMessage('/root/late', '/root', [{ type: 'input_text',
+    text: 'Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/late\nPayload:\nLate mapped output.' }])
+  await boundary.deliver(raw)
+  const receiptIndex = events.findIndex((event) => event.kind === 'lifecycle' && event.phase === 'received' && event.identity.item_id === 'agent-message-/root/late-/root')
+  assert.ok(receiptIndex >= 0)
+  assert.equal(materials.length, 0)
+  await boundary.deliver(subAgentActivity('late', '/root/late'))
+  const projected = events.find((event) => event.contents.some((part) => part.text === 'Late mapped output.'))!
+  assert.deepEqual(projected.caused_by, { incarnation: 'test-source', sequence: receiptIndex + 1 })
+  assert.equal(projected.identity.item_id, 'agent-message-/root/late-/root')
+  assert.equal(projected.source_method, 'rawResponseItem/completed')
+  assert.equal(materials.length, 1)
+})
+
+test('peer-addressed leaf final custody is independent of observer availability', async () => {
+  for (const onExecutionObservation of [undefined, () => { throw new Error('observer unavailable') }]) {
+    const materials: GoalEpochNativeMaterialObservation[] = []
+    const boundary = new FakeGoalBoundary({ onExecutionObservation,
+      onNativeMaterialObserved: async (material) => { materials.push(material) } })
+    await boundary.startBoundedGoalEpoch(request())
+    await boundary.deliver(subAgentActivity('a', '/root/a'))
+    await boundary.deliver(subAgentActivity('b', '/root/b'))
+    await boundary.deliver(subAgentActivity('leaf', '/root/b/leaf', 'b'))
+    await boundary.deliver(rawAgentMessage('/root/b/leaf', '/root/a', [{ type: 'input_text',
+      text: 'Message Type: FINAL_ANSWER\nTask name: /root/a\nSender: /root/b/leaf\nPayload:\nLeaf final.' }], 'a'))
+    await boundary.deliver(waitItem('leaf', 'Leaf final.', 'a'))
+    await boundary.deliver(waitItem('leaf', 'Leaf final.', 'b'))
+    assert.deepEqual(materials.map((entry) => ({ kind: entry.materialKind, parent: entry.parentThreadId, child: entry.childThreadId })), [
+      { kind: 'output', parent: 'b', child: 'leaf' },
+    ])
+    assert.equal((await boundary.readGoalEpochState(ROOT_THREAD_ID)).descendants.find((entry) => entry.threadId === 'leaf')?.parentThreadId, 'b')
+  }
+})
+
+test('same-Goal mixed and root-target communication cannot manufacture assignments or membership', async () => {
+  const events: CodexExecutionObservation[] = []
+  const materials: GoalEpochNativeMaterialObservation[] = []
+  const boundary = new FakeGoalBoundary({ onExecutionObservation: observationRecorder(events),
+    onNativeMaterialObserved: async (material) => { materials.push(material) } })
+  await boundary.startBoundedGoalEpoch(request())
+  await boundary.deliver(spawnItem('a'))
+  await boundary.deliver(spawnItem('b'))
+  await boundary.deliver(nestedSpawnItem('a', 'leaf'))
+  const mixed = sendInputItem('leaf', 'Shared branch input.', 'a')
+  paramsOf(paramsOf(mixed.params).item).receiverThreadIds = ['leaf', 'b', 'unknown', ROOT_THREAD_ID]
+  await boundary.deliver(mixed)
+  await boundary.deliver(sendInputItem(ROOT_THREAD_ID, 'Upward update.', 'leaf'))
+  await boundary.deliver(waitItem(ROOT_THREAD_ID, 'Root report.', 'b'))
+  assert.deepEqual(materials.filter((entry) => ['Shared branch input.', 'Upward update.', 'Root report.'].includes(entry.content)).map((entry) => ({
+    kind: entry.materialKind, parent: entry.parentThreadId, child: entry.childThreadId,
+  })), [{ kind: 'assignment', parent: 'a', child: 'leaf' }])
+  const shared = events.find((event) => event.contents.some((part) => part.text === 'Shared branch input.'))!
+  assert.equal(shared.contents[0].field, 'message')
+  assert.deepEqual(shared.kind === 'work' && shared.details.receiver_thread_ids, ['leaf', 'b', 'unknown', ROOT_THREAD_ID])
+  const state = await boundary.readGoalEpochState(ROOT_THREAD_ID)
+  assert.deepEqual(state.descendants.map((entry) => [entry.threadId, entry.parentThreadId]).sort(), [['a', ROOT_THREAD_ID], ['b', ROOT_THREAD_ID], ['leaf', 'a']])
+})
+
+test('communication sender mismatch still fences without false custody', async () => {
+  for (const operation of [sendInputItem('b', 'Spoofed input.', 'a'), waitItem('b', 'Spoofed return.', 'a')]) {
+    const stops: GoalEpochStopContext[] = []
+    const materials: GoalEpochNativeMaterialObservation[] = []
+    const boundary = new FakeGoalBoundary({ onMissionFence: async (context) => { stops.push(context) },
+      onNativeMaterialObserved: async (material) => { materials.push(material) } })
+    await boundary.startBoundedGoalEpoch(request())
+    await boundary.deliver(spawnItem('a'))
+    await boundary.deliver(spawnItem('b'))
+    paramsOf(operation.params).threadId = ROOT_THREAD_ID
+    await boundary.deliver(operation)
+    await boundary.waitForFatalBoundaryFence()
+    assert.equal(stops[0]?.reason, 'mission_consistency_failure')
+    assert.equal(materials.some((entry) => entry.content.startsWith('Spoofed')), false)
   }
 })
 
