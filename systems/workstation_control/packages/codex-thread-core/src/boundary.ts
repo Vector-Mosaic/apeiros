@@ -1400,11 +1400,28 @@ function assertConfigIsolatedDirectory(root: string, label: string): void {
   if (!stat.isDirectory() || stat.isSymbolicLink()) {
     throw new Error(label + ' must be one existing non-symlink directory')
   }
-  if (
-    fs.existsSync(path.join(root, '.codex')) ||
-    fs.existsSync(path.join(root, '.agents'))
-  ) {
-    throw new Error(label + ' must not contain ambient Codex configuration, plugin, or skill material')
+  for (const name of ['.codex', '.agents']) {
+    const entry = path.join(root, name)
+    const message = label + ' must not contain ambient Codex configuration, plugin, or skill material'
+    let metadata: fs.Stats
+    try {
+      metadata = fs.lstatSync(entry)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+      throw new Error(message, { cause: error })
+    }
+    if (!metadata.isDirectory() || metadata.isSymbolicLink()) {
+      throw new Error(message)
+    }
+    // An empty reserved directory contains no ambient configuration. Keep it
+    // intact; pinned Codex still owns protection of these metadata paths.
+    let entries: string[]
+    try {
+      entries = fs.readdirSync(entry)
+    } catch (error) {
+      throw new Error(message, { cause: error })
+    }
+    if (entries.length !== 0) throw new Error(message)
   }
 }
 

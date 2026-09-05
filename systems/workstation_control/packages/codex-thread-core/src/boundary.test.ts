@@ -969,36 +969,107 @@ test('goalConfigArgs rejects a protected root that overlaps any readable or writ
 
 test('boundary rejects ambient Goal metadata before App Server spawn', async (t) => {
   for (const metadataEntry of ['.agents', '.codex']) {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-goal-metadata-boundary-'))
-    t.after(() => fs.rmSync(root, { recursive: true, force: true }))
-    const workspaceRoot = path.join(root, 'workspace')
-    const readOnlyRoot = path.join(root, 'release')
-    const appServerCwd = path.join(root, 'runtime')
-    const protectedRoot = path.join(root, 'codex-home')
-    for (const directory of [workspaceRoot, readOnlyRoot, appServerCwd, protectedRoot]) {
-      fs.mkdirSync(directory)
+    for (const kind of ['populated', 'file', 'symlink', 'dangling symlink', 'unreadable']) {
+      await t.test(metadataEntry + ' ' + kind, async (t) => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-goal-metadata-boundary-'))
+        t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+        const workspaceRoot = path.join(root, 'workspace')
+        const readOnlyRoot = path.join(root, 'release')
+        const appServerCwd = path.join(root, 'runtime')
+        const protectedRoot = path.join(root, 'codex-home')
+        for (const directory of [workspaceRoot, readOnlyRoot, appServerCwd, protectedRoot]) {
+          fs.mkdirSync(directory)
+        }
+        const metadataPath = path.join(workspaceRoot, metadataEntry)
+        if (kind === 'file') {
+          fs.writeFileSync(metadataPath, 'ambient material')
+        } else if (kind === 'symlink' || kind === 'dangling symlink') {
+          const target = path.join(root, 'metadata-link-target')
+          if (kind === 'symlink') fs.mkdirSync(target)
+          fs.symlinkSync(target, metadataPath, process.platform === 'win32' ? 'junction' : 'dir')
+        } else {
+          fs.mkdirSync(metadataPath)
+          if (kind === 'populated') {
+            fs.writeFileSync(path.join(metadataPath, 'config.toml'), 'model = "ambient-model"\n')
+          } else {
+            // A deterministic filesystem denial also covers Windows, where
+            // chmod cannot faithfully make this directory unreadable.
+            const readdirSync = fs.readdirSync
+            t.mock.method(fs, 'readdirSync', (entry: fs.PathLike, ...options: unknown[]) => {
+              if (entry === metadataPath) {
+                throw Object.assign(new Error('fixture permission denied'), { code: 'EACCES' })
+              }
+              return Reflect.apply(readdirSync, fs, [entry, ...options])
+            })
+          }
+        }
+
+        const boundary = new CodexAppServerBoundary(
+          path.join(root, 'must-not-spawn-codex'),
+          workspaceRoot,
+          {
+            restartOnUnexpectedExit: false,
+            goalPolicy: {
+              ...GOAL_POLICY,
+              modelCatalogPath: path.join(readOnlyRoot, 'catalog.json'),
+              appServerCwd,
+              protectedRoot,
+              readOnlyRoots: [readOnlyRoot],
+            },
+          },
+        )
+
+        await assert.rejects(
+          () => boundary.start(),
+          /Goal workspace root must not contain ambient Codex configuration, plugin, or skill material/,
+        )
+      })
     }
-    fs.mkdirSync(path.join(workspaceRoot, metadataEntry))
+  }
+})
 
-    const boundary = new CodexAppServerBoundary(
-      path.join(root, 'must-not-spawn-codex'),
-      workspaceRoot,
-      {
-        restartOnUnexpectedExit: false,
-        goalPolicy: {
-          ...GOAL_POLICY,
-          modelCatalogPath: path.join(readOnlyRoot, 'catalog.json'),
-          appServerCwd,
-          protectedRoot,
-          readOnlyRoots: [readOnlyRoot],
-        },
-      },
-    )
+test('boundary initializes with empty reserved metadata directories and preserves them', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-goal-metadata-boundary-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const workspaceRoot = path.join(root, 'workspace')
+  const readOnlyRoot = path.join(root, 'release')
+  const appServerCwd = path.join(root, 'runtime')
+  const protectedRoot = path.join(root, 'codex-home')
+  for (const directory of [workspaceRoot, readOnlyRoot, appServerCwd, protectedRoot]) {
+    fs.mkdirSync(directory)
+  }
+  const metadataPaths = [workspaceRoot, appServerCwd].flatMap((directory) =>
+    ['.codex', '.agents'].map((name) => path.join(directory, name)),
+  )
+  for (const directory of metadataPaths) fs.mkdirSync(directory)
+  const originalMetadata = metadataPaths.map((directory) => fs.lstatSync(directory))
+  const cliPath = createVersionCanaryCodexCli(
+    root,
+    'workstation-control-bridge/0.144.1 (test; x86_64)',
+  )
+  const boundary = new CodexAppServerBoundary(cliPath, workspaceRoot, {
+    restartOnUnexpectedExit: false,
+    goalPolicy: {
+      ...GOAL_POLICY,
+      modelCatalogPath: path.join(readOnlyRoot, 'catalog.json'),
+      appServerCwd,
+      protectedRoot,
+      readOnlyRoots: [readOnlyRoot],
+    },
+  })
 
-    await assert.rejects(
-      () => boundary.start(),
-      /Goal workspace root must not contain ambient Codex configuration, plugin, or skill material/,
-    )
+  try {
+    await boundary.start()
+    assert.equal(boundary.isReady(), true)
+    for (const [index, directory] of metadataPaths.entries()) {
+      const stat = fs.lstatSync(directory)
+      assert.equal(stat.isDirectory(), true)
+      assert.equal(stat.isSymbolicLink(), false)
+      assert.equal(stat.ino, originalMetadata[index].ino)
+      assert.deepEqual(fs.readdirSync(directory), [])
+    }
+  } finally {
+    await boundary.stop()
   }
 })
 
@@ -1016,6 +1087,7 @@ test('boundary rejects the actual App Server when initialize reports a different
     for (const directory of [workspaceRoot, readOnlyRoot, appServerCwd, protectedRoot]) {
       fs.mkdirSync(directory)
     }
+    for (const name of ['.codex', '.agents']) fs.mkdirSync(path.join(workspaceRoot, name))
     const cliPath = createVersionCanaryCodexCli(root, userAgent)
     const boundary = new CodexAppServerBoundary(cliPath, workspaceRoot, {
       restartOnUnexpectedExit: false,
