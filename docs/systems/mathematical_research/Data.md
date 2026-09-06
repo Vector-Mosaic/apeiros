@@ -292,7 +292,7 @@ exact source workspace, and external reconciliation facts. A repeated rebackup
 after a crash retains one stable operation-owner identity and exact abandoned
 lease history.
 
-The dormant ASR-0A current-backup owner can create that same ordinary,
+The ASR-0A current-backup owner can create that same ordinary,
 root-bound BackupSet from an active schema-9 Mission in an authenticated
 installed release that has no Git metadata. It derives the latest completed
 checkpoint and one unambiguous current-head journaled closure from the same
@@ -314,6 +314,24 @@ Copied current-runtime histories retain their original source-root-bound
 journal and command provenance through fencing, failed epochs, explicit
 reauthorization, and model-policy migration. A portable move does not rewrite
 those historical identities.
+
+The operational controller candidate adds `inspect_installed_current_backup`
+to verify an existing exact source-bound cut without creation, overwrite or a
+writer claim. Its source/release facts do not establish operational provenance;
+Workstation Control must separately prove the prior pending identity. The
+unchanged `owner-create-asr0a-backup` request/response remains compatible;
+`owner-inspect-asr0a-backup` is a separate fixed-path private read seam.
+
+`protect_portable_backup_materialization` validates one plain independent
+direct-child tree before setting its read-only protection. On Windows this
+explicitly denies writes on each extracted entry because private-directory
+explicit grants can precede inherited denies. The portable verifier remains
+observation-only. `dispose_portable_backup_materialization` relaxes protection
+only inside the exact owned disposable child during cleanup. These seams grant
+no takeover or source-backup deletion authority. The
+[operational custody ADR](../../adr/20260906_rh_asr0a_operational_backup.md)
+and Workstation Control runbook own encryption/publication/retention and the
+separate production qualification boundary.
 
 Restore is side-by-side and read-only until an explicit takeover. It never
 auto-starts a Host, relaunches an Attempt, fabricates a checkpoint, or changes

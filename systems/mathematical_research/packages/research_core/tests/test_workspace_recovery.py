@@ -82,6 +82,9 @@ from research_core.workspace_recovery import (  # noqa: E402
     begin_recovery,
     create_bound_backup,
     create_installed_current_backup,
+    inspect_installed_current_backup,
+    protect_portable_backup_materialization,
+    dispose_portable_backup_materialization,
     prepare_offline_migration,
     prepare_side_by_side_restore,
     prepare_takeover,
@@ -428,8 +431,8 @@ class WorkspaceRecoveryTests(unittest.TestCase):
         assert self.snapshot is not None
         self.canonical_path = self.snapshot.authorized_path
         self.canonical_bytes = self.canonical_path.read_bytes()
-        project_id = "riemann_hypothesis"
-        mission_id = "mission.recovery"
+        project_id = getattr(self, "fixture_project_id", "riemann_hypothesis")
+        mission_id = getattr(self, "fixture_mission_id", "mission.recovery")
         self.project_id = project_id
         self.mission_id = mission_id
         self.store = WorkspaceStore.initialize_direct_mission_workspace(
@@ -1521,6 +1524,29 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                     fault_hook=advance_after_cut,
                 )
             self.assertEqual(report.database_project_commit, cut_commit)
+            before_read = self.store.read_metadata()
+            existing, recovered = inspect_installed_current_backup(
+                store=self.store, backup_id=backup.manifest.backup_id,
+                mission_id=self.mission_id, project_id=self.project_id,
+                installed_release_root=release_root, executing_release_sha=release_sha,
+            )
+            self.assertEqual(recovered, report)
+            self.assertEqual(existing, backup)
+            self.assertEqual(self.store.read_metadata(), before_read)
+            disposable_parent = self.root / "operational-disposable"
+            disposable_parent.mkdir()
+            materialized = disposable_parent / backup.path.name
+            shutil.copytree(backup.path, materialized)
+            protect_portable_backup_materialization(materialized, owned_parent=disposable_parent)
+            self.assertEqual(verify_portable_backup_set(materialized).manifest_sha256, report.manifest_sha256)
+            dispose_portable_backup_materialization(materialized, owned_parent=disposable_parent)
+            self.assertFalse(materialized.exists())
+            with self.assertRaises(RecoveryError):
+                inspect_installed_current_backup(
+                    store=self.store, backup_id=backup.manifest.backup_id,
+                    mission_id="mission.wrong", project_id=self.project_id,
+                    installed_release_root=release_root, executing_release_sha=release_sha,
+                )
             self.assertEqual(backup.manifest.store.project_commit_id, cut_commit)
             self.assertEqual(len(live_commit), 1)
             self.assertGreater(live_commit[0], report.database_project_commit)

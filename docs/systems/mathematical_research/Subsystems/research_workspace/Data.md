@@ -145,7 +145,7 @@ that snapshot, schema/migration history, source workspace, canonical authority,
 and external reconciliation facts. Rebackup after a crash retains the same
 operation owner and exact abandoned lease chain.
 
-For the dormant ASR-0A foundation, the installed current-schema owner selects
+For the ASR-0A installed-current backup foundation, the installed current-schema owner selects
 the checkpoint and qualifying closure only from that copied database and emits
 the existing ordinary BackupSet. Portable verification of a moved read-only
 copy preserves the original source-root identity as provenance and returns no

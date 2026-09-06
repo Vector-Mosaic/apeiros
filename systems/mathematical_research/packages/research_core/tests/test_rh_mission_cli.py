@@ -184,6 +184,7 @@ class RhMissionCliTests(unittest.TestCase):
                 "owner-upgrade-dot6-status",
                 "owner-upgrade-dot6-successor",
                 "owner-create-asr0a-backup",
+                "owner-inspect-asr0a-backup",
                 "host-bridge",
                 "orient",
                 "retrieve",

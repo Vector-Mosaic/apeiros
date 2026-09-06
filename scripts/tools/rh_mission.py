@@ -83,6 +83,8 @@ from research_core.workspace_recovery import (  # noqa: E402
     RecoveryError,
     RecoveryLifecycle,
     create_installed_current_backup,
+    inspect_installed_current_backup,
+    verify_portable_backup_set,
     verify_backup_set,
 )
 from research_core.workspace_store import (  # noqa: E402
@@ -389,6 +391,10 @@ def _usage_contract() -> dict[str, Any]:
                 ),
             },
             {
+                "name": "owner-inspect-asr0a-backup",
+                "side_effects": "none; verify one existing installed source-bound BackupSet",
+            },
+            {
                 "name": "host-bridge",
                 "side_effects": (
                     "Mission Host actions through the current Mission owner only"
@@ -596,6 +602,8 @@ def _parser() -> argparse.ArgumentParser:
     upgrade.add_argument("--request", required=True)
     asr0a_backup = subparsers.add_parser("owner-create-asr0a-backup")
     asr0a_backup.add_argument("--request", required=True)
+    asr0a_inspect = subparsers.add_parser("owner-inspect-asr0a-backup")
+    asr0a_inspect.add_argument("--request", required=True)
     bridge = subparsers.add_parser("host-bridge")
     bridge.add_argument("--request", required=True)
     bridge.add_argument("--response", required=True)
@@ -806,6 +814,7 @@ def _read_owner_release_commit() -> str:
 def _run_owner_create_asr0a_backup(
     arguments: argparse.Namespace,
     options: Mapping[str, str | None],
+    *, inspect_existing: bool = False,
 ) -> Mapping[str, Any]:
     if any(
         options[name] is not None
@@ -842,9 +851,10 @@ def _run_owner_create_asr0a_backup(
     cas = EvidenceCAS(paths)
     backup_id = f"asr0a.{generation_id}"
     try:
-        backup, report = create_installed_current_backup(
+        owner = inspect_installed_current_backup if inspect_existing else create_installed_current_backup
+        backup, report = owner(
             store=store,
-            cas=cas,
+            **({} if inspect_existing else {"cas": cas}),
             backup_id=backup_id,
             mission_id=DOT6_MISSION_ID,
             project_id=DOT6_PROJECT_ID,
@@ -857,6 +867,7 @@ def _run_owner_create_asr0a_backup(
         **asdict(report),
         "generation_id": generation_id,
         "backup_path": str(backup.path),
+        **({"portable": asdict(verify_portable_backup_set(backup.path))} if inspect_existing else {}),
     }
 
 
@@ -2409,6 +2420,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             data = _run_owner_upgrade_dot6_successor(arguments, options)
         elif verb == "owner-create-asr0a-backup":
             data = _run_owner_create_asr0a_backup(arguments, options)
+        elif verb == "owner-inspect-asr0a-backup":
+            data = _run_owner_create_asr0a_backup(arguments, options, inspect_existing=True)
         elif verb == "host-bridge":
             data = _run_host_bridge(arguments, options)
         else:

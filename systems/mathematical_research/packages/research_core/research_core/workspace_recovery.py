@@ -540,7 +540,8 @@ def _force_owner_read_only_tree(root: Path, *, apply_windows_acl: bool = True) -
             pass
 
 
-def _protect_closed_tree(root: Path, *, deny_delete: bool = True) -> None:
+def _protect_closed_tree(root: Path, *, deny_delete: bool = True,
+                         explicit_windows_acl: bool = False) -> None:
     for item in root.rglob("*"):
         if item.is_file():
             _make_owner_read_only(item)
@@ -552,6 +553,12 @@ def _protect_closed_tree(root: Path, *, deny_delete: bool = True) -> None:
         _make_owner_read_only(directory)
     _make_owner_read_only(root)
     _apply_windows_write_deny(root, deny_delete=deny_delete)
+    if explicit_windows_acl and os.name == "nt":
+        # Private extracted directories may carry explicit grants, which precede
+        # inherited denies in Windows access checks. Materialization therefore
+        # installs the deny at each independently validated ordinary entry.
+        for item in root.rglob("*"):
+            _apply_windows_write_deny(item, deny_delete=deny_delete)
     _verify_closed_tree_protection(root, deny_delete=deny_delete)
 
 
@@ -4335,6 +4342,90 @@ def create_installed_current_backup(
             ignore_errors=True,
         )
         raise
+
+
+def inspect_installed_current_backup(
+    *, store: WorkspaceStore, backup_id: str, mission_id: str, project_id: str,
+    installed_release_root: Path | str, executing_release_sha: str,
+) -> tuple[BackupSet, InstalledCurrentBackupReport]:
+    """Read an existing source-bound cut; never create, overwrite or claim a writer.
+
+    The operational owner must separately prove its journaled pre-effect identity.
+    This seam establishes content/source authority, not operational provenance.
+    """
+    from .mission_attempt_runtime import installed_release_source_digest
+
+    if not isinstance(store, WorkspaceStore) or store.project_id != project_id:
+        raise RecoveryError("workspace_project_mismatch", "wrong installed backup Store")
+    if not BACKUP_ID_RE.fullmatch(backup_id):
+        raise RecoveryError("invalid_backup_id", "backup ID is not portable")
+    store.paths.revalidate_physical(require_root=True, require_database=True)
+    release = Path(installed_release_root).resolve(strict=True)
+    record = release / ".vector-mosaic-rh-mission-release.json"
+    record_before = _sha256_file(record)
+    bundle = installed_release_source_digest(release, executing_release_sha)
+    backup = _verify_backup_set_semantic(
+        verify_backup_set(store.paths.backups / backup_id)
+    )
+    manifest = backup.manifest
+    metadata, checkpoint = _installed_current_snapshot_facts(
+        backup.path / manifest.sqlite_relative_path,
+        mission_id=mission_id, project_id=project_id,
+    )
+    if manifest.store.root_identity != store.paths.root_identity:
+        raise RecoveryError("backup_store_binding_invalid", "backup source root differs")
+    _verify_installed_release_canonical_binding(
+        manifest.canonical, release, exact_source_commit=manifest.canonical.source_commit,
+    )
+    if (installed_release_source_digest(release, executing_release_sha) != bundle
+            or _sha256_file(record) != record_before):
+        raise RecoveryError("installed_release_changed", "installed release changed")
+    return backup, InstalledCurrentBackupReport(
+        schema_version="mathematical_research.installed_current_backup.v1",
+        backup_id=backup_id, manifest_sha256=manifest.manifest_sha256,
+        mission_id=mission_id, project_id=project_id,
+        executing_release_sha=executing_release_sha,
+        installed_release_record_sha256=record_before[0],
+        installed_release_bundle_sha256=bundle,
+        canonical_source_commit=manifest.canonical.source_commit,
+        database_project_commit=int(metadata["current_project_commit"]),
+        database_root_digest=str(metadata["current_root_digest"]),
+        database_transition_head=metadata["transition_head_digest"],
+        checkpoint_id=str(checkpoint["checkpoint_id"]),
+        checkpoint_sha256=str(checkpoint["payload_digest"]),
+        checkpoint_project_commit=int(checkpoint["project_commit_no"]),
+        closure_id=manifest.closure.closure_id,
+        closure_sha256=manifest.closure.manifest_sha256,
+        cas_inventory_contract=manifest.cas_inventory_contract,
+        cas_object_count=len(manifest.evidence_inventory),
+        cas_total_bytes=sum(item.length for item in manifest.evidence_inventory),
+        writer_leases_created=0, mission_mutations=0, lifecycle_mutations=0,
+        host_effects=0, provider_effects=0,
+    )
+
+
+def protect_portable_backup_materialization(
+    backup_directory: Path | str, *, owned_parent: Path,
+) -> None:
+    """Protect one safely extracted disposable direct child before observation.
+
+    This is a materialization effect, deliberately separate from the unchanged
+    observation-only portable verifier. Reject links before changing permissions.
+    """
+    target = Path(os.path.abspath(backup_directory))
+    parent = Path(os.path.abspath(owned_parent))
+    if (_is_reparse_point(parent) or not parent.is_dir()
+            or target.parent != parent):
+        raise RecoveryError("backup_path_invalid", "materialization must be an owned direct child")
+    _assert_plain_tree(target, code="backup_tree_invalid", require_independent_files=True)
+    _protect_closed_tree(target, deny_delete=False, explicit_windows_acl=True)
+
+
+def dispose_portable_backup_materialization(
+    backup_directory: Path | str, *, owned_parent: Path,
+) -> None:
+    """Relax protection only for disposal of the exact owned materialization."""
+    _remove_tree(Path(backup_directory), owned_parent=owned_parent)
 
 
 def _reconcile_existing_migrated_backup(
