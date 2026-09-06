@@ -380,32 +380,128 @@ def _remove_windows_write_deny(root: Path, *, recursive: bool = False) -> None:
 def _verify_windows_write_denied(root: Path, *, deny_delete: bool = True) -> None:
     if os.name != "nt":
         return
-    directories = (root, *(item for item in root.rglob("*") if item.is_dir()))
-    for directory in directories:
-        probe = directory / f".read-only-probe-{uuid.uuid4().hex}"
-        descriptor: int | None = None
-        try:
-            descriptor = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except PermissionError:
-            continue
-        except OSError as exc:
-            raise RecoveryError(
-                "restore_not_physically_read_only",
-                f"unable to verify the recovery ACL: {exc}",
-            ) from exc
-        finally:
-            if descriptor is not None:
-                os.close(descriptor)
-        try:
-            _remove_windows_write_deny(root, recursive=True)
-            probe.unlink(missing_ok=True)
-            _apply_windows_write_deny(root, deny_delete=deny_delete)
-        finally:
-            _force_owner_read_only_tree(root, apply_windows_acl=False)
+    # Query the effective token against each security descriptor. A create/delete
+    # probe can repair the very ACL it rejects, violating observation-only use.
+    import ctypes
+    from ctypes import wintypes
+
+    class GenericMapping(ctypes.Structure):
+        _fields_ = [
+            (name, wintypes.DWORD) for name in ("read", "write", "execute", "all")
+        ]
+
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    pointer = ctypes.c_void_p
+    handle_pointer = ctypes.POINTER(wintypes.HANDLE)
+    dword_pointer = ctypes.POINTER(wintypes.DWORD)
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.GetCurrentThread.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    advapi.OpenThreadToken.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.BOOL,
+        handle_pointer,
+    ]
+    advapi.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, handle_pointer]
+    advapi.DuplicateToken.argtypes = [wintypes.HANDLE, ctypes.c_int, handle_pointer]
+    advapi.GetFileSecurityW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        pointer,
+        wintypes.DWORD,
+        dword_pointer,
+    ]
+    advapi.AccessCheck.argtypes = [
+        pointer,
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.POINTER(GenericMapping),
+        pointer,
+        dword_pointer,
+        dword_pointer,
+        ctypes.POINTER(wintypes.BOOL),
+    ]
+    token = wintypes.HANDLE()
+    effective = wintypes.HANDLE()
+    try:
+        # Respect an existing thread impersonation identity; use the process
+        # identity only for ERROR_NO_TOKEN, never for another lookup failure.
+        if not advapi.OpenThreadToken(
+            kernel.GetCurrentThread(), 0x000A, True, ctypes.byref(token)
+        ):
+            if ctypes.get_last_error() != 1008:
+                raise ctypes.WinError(ctypes.get_last_error())
+            if not advapi.OpenProcessToken(
+                kernel.GetCurrentProcess(), 0x000A, ctypes.byref(token)
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+        if not advapi.DuplicateToken(token, 2, ctypes.byref(effective)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        mapping = GenericMapping(0x120089, 0x120116, 0x1200A0, 0x1F01FF)
+        for path in (root, *root.rglob("*")):
+            size = wintypes.DWORD()
+            # OWNER | GROUP | DACL; AccessCheck requires all three.
+            if (
+                advapi.GetFileSecurityW(str(path), 7, None, 0, ctypes.byref(size))
+                or ctypes.get_last_error() != 122
+            ):
+                raise OSError("unable to size recovery security descriptor")
+            descriptor = ctypes.create_string_buffer(size.value)
+            if not advapi.GetFileSecurityW(
+                str(path), 7, descriptor, size, ctypes.byref(size)
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            privilege_size = wintypes.DWORD(0)
+            granted = wintypes.DWORD()
+            allowed = wintypes.BOOL()
+            # MAXIMUM_ALLOWED reveals individual write rights; checking one
+            # combined mask would miss a tree granting only some write rights.
+            if not advapi.AccessCheck(
+                descriptor,
+                effective,
+                0x02000000,
+                ctypes.byref(mapping),
+                None,
+                ctypes.byref(privilege_size),
+                ctypes.byref(granted),
+                ctypes.byref(allowed),
+            ):
+                if ctypes.get_last_error() != 122:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                privileges = ctypes.create_string_buffer(privilege_size.value)
+                if not advapi.AccessCheck(
+                    descriptor,
+                    effective,
+                    0x02000000,
+                    ctypes.byref(mapping),
+                    privileges,
+                    ctypes.byref(privilege_size),
+                    ctypes.byref(granted),
+                    ctypes.byref(allowed),
+                ):
+                    raise ctypes.WinError(ctypes.get_last_error())
+            forbidden = (
+                0x0002 | 0x0004 | 0x0010 | 0x0100
+            )  # data, append, EA, attributes
+            if deny_delete:
+                forbidden |= 0x00010000 | (0x0040 if path.is_dir() else 0)
+            if granted.value & forbidden:
+                raise RecoveryError(
+                    "restore_not_physically_read_only",
+                    "recovery-owned Windows tree still grants write access",
+                )
+    except OSError as exc:
         raise RecoveryError(
             "restore_not_physically_read_only",
-            "recovery-owned Windows tree still permits directory file creation",
-        )
+            "unable to verify the recovery Windows access rights",
+        ) from exc
+    finally:
+        if effective.value:
+            kernel.CloseHandle(effective)
+        if token.value:
+            kernel.CloseHandle(token)
 
 
 def _write_bit_present(modes: Iterable[int]) -> bool:

@@ -306,6 +306,14 @@ requires a plain root and tree: no symlinks or junctions, only directories and
 single-link regular files. Its exact closure includes directory entries as well
 as files, rejecting unbound directories and case-folded path collisions. These
 portable independence checks do not change ordinary source-bound verification.
+Verification observes protection without creating probe files or changing ACLs,
+payloads, or membership, including when it rejects a writable tree. Windows
+protection uses effective-token access checks on every directory and file;
+fixture preparation and recovery protection remain separate write operations.
+Copied current-runtime histories retain their original source-root-bound
+journal and command provenance through fencing, failed epochs, explicit
+reauthorization, and model-policy migration. A portable move does not rewrite
+those historical identities.
 
 Restore is side-by-side and read-only until an explicit takeover. It never
 auto-starts a Host, relaunches an Attempt, fabricates a checkpoint, or changes
