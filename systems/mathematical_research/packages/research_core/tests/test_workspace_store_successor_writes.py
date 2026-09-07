@@ -5,6 +5,8 @@ import tempfile
 import unittest
 import hashlib
 import json
+import sqlite3
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 
@@ -35,7 +37,10 @@ from research_core.workspace_store import (  # noqa: E402
     WorkspaceStore,
     canonical_raw_capture_id,
 )
-from research_core.workspace_schema import IdentityKind, TypedWorkspaceId  # noqa: E402
+from research_core.workspace_schema import (  # noqa: E402
+    IdentityKind,
+    TypedWorkspaceId,
+)
 from research_core.json_support import canonical_json_bytes  # noqa: E402
 
 
@@ -452,6 +457,31 @@ class SuccessorWorkspaceWriterTests(unittest.TestCase):
             ),
             (),
         )
+
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            connection.execute("PRAGMA user_version = 9")
+            connection.execute(
+                "UPDATE workspace_metadata SET schema_version = 9, "
+                "root_digest_version = 5"
+            )
+            connection.commit()
+        with self.assertRaises(WorkspaceIntegrityError):
+            self.store.bind_executive_epoch(
+                mission_id=self.mission_id,
+                executive_epoch_id=self.executive_epoch_id,
+                event=prepare_direct_executive_epoch_bound_event(
+                    executive_epoch_id=self.executive_epoch_id,
+                    mission_id=self.mission_id,
+                    goal_thread_id="goal-thread:successor-writer",
+                    workspace_root=str(self.store.paths.root),
+                ),
+                expected_event_ordinal=1,
+                expected_event_digest=str(chain[0]["event_digest"]),
+                lease=self.lease,
+                command_id=f"{self.executive_epoch_id}.bind",
+                actor="successor-writer-test",
+                expected_canonical_authority_digest=self.authority_digest,
+            )
 
     def test_goal_thread_identity_cannot_cross_executive_epochs(self) -> None:
         chain = self.store.read_executive_epoch_events(

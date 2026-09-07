@@ -2661,9 +2661,13 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
             # Remove only migration0010's named indexes. Some disappeared with
             # rebuilt tables; surviving legacy owner tables retain their rows.
             schema10_indexes = tuple(
-                line.split()[2]
+                (
+                    line.split()[3]
+                    if line.startswith("CREATE UNIQUE INDEX ")
+                    else line.split()[2]
+                )
                 for line in load_migrations()[9].sql.splitlines()
-                if line.startswith("CREATE INDEX ")
+                if line.startswith(("CREATE INDEX ", "CREATE UNIQUE INDEX "))
             )
             for index_name in schema10_indexes:
                 connection.execute(f"DROP INDEX IF EXISTS {index_name}")
@@ -2679,6 +2683,7 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
             ):
                 connection.execute(historical_admission_table_ddl[table_name])
             for table_name in (
+                "workspace_root_transition_retained_head",
                 "workspace_root_contract_transition",
                 "prepared_attempt_receipt",
                 "session_attempt_disposition_transition",

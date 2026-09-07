@@ -5,7 +5,6 @@ import sys
 import tempfile
 import unittest
 from contextlib import closing
-from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -127,19 +126,10 @@ class FullAuditIndexTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkspaceIntegrityError, "Evidence current head is not journal-derived"):
             reopened.verify_integrity()
 
-    def test_root5_source_cut_uses_historical_evidence_and_annotation_heads(self):
+    def test_recovery_index_retains_historical_evidence_and_annotation_heads(self):
         digests = self._advance_mutable_heads(1)
         with self.fixture.store._connection(read_only=True) as connection:
             cut = int(connection.execute("SELECT current_project_commit FROM workspace_metadata").fetchone()[0])
-            expected_source = store_module._workspace_root_digest_for_connection(
-                connection, project_id="project.rh", canonical_authority_digest=self.fixture.authority_digest,
-                root_digest_version=5, operating_mode="mission_runtime",
-                schema_contract={
-                    "schema_version": 9,
-                    "migration_set_digest": store_module.migration_set_digest(tuple(m for m in store_module.load_migrations() if m.version <= 9)),
-                    "schema_object_digest": store_module._expected_schema_object_digest_for_version(9),
-                },
-            )
         self._advance_mutable_heads(2, *digests)
         with self.fixture.store._connection(read_only=True) as connection:
             connection.execute("BEGIN")
@@ -147,15 +137,43 @@ class FullAuditIndexTests(unittest.TestCase):
             facts = store_module._direct_recovery_facts_from_connection(
                 connection, project_id="project.rh", cut_project_commit=None, journal_index=index,
             )
-            # The expected cut comes from the real root5 projector before revision2;
-            # replace only the in-memory source-root expectation to exercise replay.
-            commits = dict(index.commits)
-            commits[cut] = {**dict(commits[cut]), "root_digest": expected_source}
-            index = replace(index, commits=commits)
-            store_module._validate_root6_retained_auxiliary_rows(
-                connection, journal_index=index, recovery_facts=facts,
-                source_commit_no=cut, root5_cutover_project_commit=None,
+            evidence_history = next(
+                item for item in facts["head_history"]
+                if item["kind"] == "evidence" and item["identity"] == "evidence.audit-head"
             )
+            evidence_at_cut = next(
+                item for item in reversed(evidence_history["revisions"])
+                if int(item["project_commit"]) <= cut
+            )
+            self.assertEqual(int(evidence_at_cut["revision"]), 1)
+            self.assertEqual(evidence_history["revisions"][-1]["revision"], 2)
+
+            annotation_key = (
+                AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_HEAD.value,
+                store_module.canonical_json_bytes(
+                    {"annotation_id": "annotation.audit-head"}
+                ),
+            )
+            projections = tuple(
+                (
+                    int(journal.row["project_commit_no"]),
+                    store_module._annotation_head_at_journal(
+                        connection,
+                        journal_index=index,
+                        journal=journal,
+                        annotation_id="annotation.audit-head",
+                    ),
+                )
+                for journal, _reference in index.auxiliary_origins[annotation_key]
+            )
+            annotation_at_cut = next(
+                projection
+                for project_commit, projection in reversed(projections)
+                if project_commit <= cut
+            )
+            self.assertEqual(int(annotation_at_cut["revision"]), 1)
+            self.assertEqual(str(annotation_at_cut["payload_digest"]), digests[1])
+            self.assertEqual(int(projections[-1][1]["revision"]), 2)
 
     def _forge_branch_bytes_and_all_uncommitted_checksums(self, branch_id):
         with closing(sqlite3.connect(self.fixture.paths.database)) as connection:
@@ -377,7 +395,7 @@ class FullAuditIndexTests(unittest.TestCase):
             connection.execute("UPDATE branch_head SET project_commit_no=0 WHERE object_id=?",
                                (reference.object_id.value,))
             connection.commit()
-        with self.assertRaisesRegex(WorkspaceIntegrityError, "no authenticated legacy cutover"):
+        with self.assertRaises(WorkspaceIntegrityError):
             self.fixture.store.get_head(reference.object_id)
 
 

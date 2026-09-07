@@ -413,12 +413,20 @@ foreign-key sweep.
 
 Every operation validates the exact row and authority it uses. Head reads bind
 the projection to its revision, payload and row digests, and owner project
-commit. Writer reissue uses the same bounded current validation plus exact
-writer identity, digest, ownership, and lifecycle checks. Write preconditions
-validate target and dependency heads; checkpoint and Executive Epoch reads
-retain exact chain/digest checks, and Evidence/CAS reads retain physical and
-authority-at-write validation. Successful open is never blanket permission to
-trust unaccessed rows.
+commit. Writer claim/reissue identifies schema10 from the physical schema,
+uses the same bounded current validation, and validates the exact writer tail
+or current writer identity, digest, ownership, and lifecycle it consumes.
+Write preconditions validate target and dependency heads. Checkpoint and
+Executive Epoch reads retain their exact chain/digest checks, and Evidence/CAS
+reads retain physical and authority-at-write validation. Successful open is
+never blanket permission to trust unaccessed rows.
+
+Within one write transaction, validated commit envelopes and their immutable
+delta lookup maps may be reused only for that exact SQLite connection. The
+maps reject duplicate changed heads, auxiliary identities, and Evidence-head
+advances while making repeated selected-row checks proportional to the one
+transition delta rather than multiplying its work. They are discarded on
+commit or rollback and create no persisted or cross-snapshot trust state.
 
 Current Candidate A1 and own-root Evidence closure reads use exact indexed
 Candidate/artifact and closure-root selectors. A current A1 closure binds to
@@ -429,13 +437,13 @@ or a selected legacy security disposition may derive one historical origin
 index; that access has no constant-work claim. A full audit reuses its existing
 origin index and one parsed security-scope map for all closures.
 
-Retained commit-0 typed heads and unjournaled revision-one prefixes require
-membership in the authenticated original cutover source. Their exact access
-derives that historical source binding; complete audit reuses one connection-
-bound snapshot index with no persistent trust state. This also affects write
-preconditions that consume a retained current head. The native-root6 scaling
-probe does not establish bounded work for that case; this implementation limit
-does not narrow the accepted asymptotic completion requirement.
+Still-current commit-zero typed heads inherited by verified offline9-to-10
+migration require an indexed member of that transition's authenticated cutover
+set. Routine exact access verifies only the selected Merkle proof; complete
+audit and explicit historical-prefix access retain the exhaustive source
+derivation and reuse one connection-bound snapshot index with no persistent
+trust state. Native root6 has no transition, witness, or root/count authority,
+so every commit-zero owner head is invalid.
 
 Root6 is one incremental authenticated transition commitment and stale-state
 token. Its fixed-size body binds current metadata, the previous project root,

@@ -107,6 +107,7 @@ from .workspace_schema import (
     APPLICATION_VERSION,
     LEGACY_MISSION_RUNTIME_APPLICATION_VERSION,
     SCHEMA_VERSION,
+    SchemaContractVerification,
     SchemaVerification,
     IdentityKind,
     RevisionRef,
@@ -122,6 +123,7 @@ from .workspace_schema import (
     canonical_payload,
     connection_profile,
     is_direct_mission_generation,
+    is_current_store_generation,
     load_migrations,
     migration_set_digest,
     open_snapshot_connection,
@@ -3064,7 +3066,7 @@ def _read_executive_epoch_events_from_connection(
     for expected_ordinal, row in enumerate(
         connection.execute(
             "SELECT * FROM executive_epoch_event WHERE executive_epoch_id = ? "
-            "ORDER BY event_ordinal",
+            "ORDER BY event_ordinal LIMIT 4",
             (executive_epoch_id,),
         ),
         start=1,
@@ -5595,16 +5597,15 @@ def _require_typed_revision_binding(
     """Bind one exact row to its root6 journal commitment when the origin has one."""
 
     reference = RevisionRef(object_id, int(row["revision"])).key
-    if reference not in journal.changed_heads:
-        raise WorkspaceIntegrityError("typed revision project-commit ownership mismatch")
-    if journal.changed_head_rows is not None:
-        bindings = [item for item in journal.changed_head_rows if item["reference"] == reference]
-        if bindings != [{
+    if journal.changed_head_rows_by_reference is not None:
+        if journal.changed_head_rows_by_reference.get(reference) != {
             "reference": reference,
             "payload_digest": str(row["payload_digest"]),
             "row_digest": str(row["row_digest"]),
-        }]:
+        }:
             raise WorkspaceIntegrityError("typed revision differs from its journaled row binding")
+    elif reference not in journal.changed_head_references:
+        raise WorkspaceIntegrityError("typed revision project-commit ownership mismatch")
 
 
 _ACTIVE_AUDIT_JOURNAL_INDEX: ContextVar[_ValidatedJournalIndex | None] = ContextVar(
@@ -5653,12 +5654,9 @@ def _retained_head_set(
         position = ordinal
         siblings = []
         for level in levels[:-1]:
-            siblings.append({
-                "direction": "left" if position % 2 else "right",
-                "sha256": level[min(position ^ 1, len(level) - 1)],
-            })
+            siblings.append(level[min(position ^ 1, len(level) - 1)])
             position //= 2
-        rows.append({**member, "ordinal": ordinal, "member_count": len(ordered),
+        rows.append({**member, "ordinal": ordinal,
                      "proof_json": canonical_payload({"siblings": siblings}).text})
     return levels[-1][0], tuple(rows)
 
@@ -5684,7 +5682,6 @@ def _validate_retained_head_proof(
         ordinal = binding["ordinal"]
         if (type(count) is not int or count < 1 or count > 2**63 - 1
             or type(ordinal) is not int or not 0 <= ordinal < count
-            or type(binding["member_count"]) is not int or binding["member_count"] != count
             or re.fullmatch(r"[0-9a-f]{64}", root) is None):
             raise ValueError("invalid ordinal/count/root")
         proof = loads_strict_json_object(binding["proof_json"])
@@ -5697,14 +5694,12 @@ def _validate_retained_head_proof(
         width, position = count, ordinal
         for sibling in proof["siblings"]:
             direction = "left" if position % 2 else "right"
-            if (not isinstance(sibling, dict) or set(sibling) != {"direction", "sha256"}
-                or sibling["direction"] != direction
-                or not isinstance(sibling["sha256"], str)
-                or re.fullmatch(r"[0-9a-f]{64}", sibling["sha256"]) is None
-                or (position == width - 1 and width % 2 and sibling["sha256"] != digest)):
+            if (not isinstance(sibling, str)
+                or re.fullmatch(r"[0-9a-f]{64}", sibling) is None
+                or (position == width - 1 and width % 2 and sibling != digest)):
                 raise ValueError("invalid sibling or direction")
-            digest = (_retained_head_node(sibling["sha256"], digest) if direction == "left"
-                      else _retained_head_node(digest, sibling["sha256"]))
+            digest = (_retained_head_node(sibling, digest) if direction == "left"
+                      else _retained_head_node(digest, sibling))
             position //= 2
             width = (width + 1) // 2
         if digest != root:
@@ -5822,11 +5817,10 @@ def _require_auxiliary_reference(
         "primary_key": primary_key,
         "row_digest": _row_digest(table.value, values),
     }
-    references = [
-        item for item in journal.auxiliary_writes
-        if item["table"] == table.value and item["primary_key"] == primary_key
-    ]
-    if references != [expected] or (
+    reference = journal.auxiliary_writes_by_identity.get(
+        (table.value, canonical_json_bytes(primary_key))
+    )
+    if reference != expected or (
         spec.stored_row_digest and str(row["row_digest"]) != expected["row_digest"]
     ):
         raise WorkspaceIntegrityError(
@@ -5850,22 +5844,18 @@ def _validated_evidence_head_from_connection(
     if row is None or str(head["payload_digest"]) != str(row["payload_digest"]):
         raise WorkspaceIntegrityError("Evidence head does not bind its exact revision")
     journal = _head_owner_journal(connection, head)
-    advances = [
-        item for item in journal.evidence_head_advances
-        if item["evidence_id"] == evidence_id
-    ]
-    if len(advances) != 1 or (
-        advances[0]["target_revision"] != int(head["revision"])
-        or advances[0]["target_payload_digest"] != str(head["payload_digest"])
+    advance = journal.evidence_head_advances_by_id.get(evidence_id)
+    if advance is None or (
+        advance["target_revision"] != int(head["revision"])
+        or advance["target_payload_digest"] != str(head["payload_digest"])
     ):
         raise WorkspaceIntegrityError("Evidence head project-commit ownership mismatch")
-    revision_created_here = any(
-        item["table"] == AuxiliaryTable.EVIDENCE_ITEM_REVISION.value
-        and item["primary_key"] == {
-            "evidence_id": evidence_id, "revision": int(head["revision"])
-        }
-        for item in journal.auxiliary_writes
-    )
+    revision_created_here = (
+        AuxiliaryTable.EVIDENCE_ITEM_REVISION.value,
+        canonical_json_bytes(
+            {"evidence_id": evidence_id, "revision": int(head["revision"])}
+        ),
+    ) in journal.auxiliary_writes_by_identity
     # A legal head advance may select an already persisted revision. Its exact
     # payload remains bound by the advance; closure reads retain origin checks.
     _validated_evidence_payload_from_row(
@@ -5886,13 +5876,9 @@ def _require_evidence_source_references(
         "AND evidence_revision = ? ORDER BY source_ordinal",
         (row["evidence_id"], row["revision"]),
     ))
-    expected_ordinals = {
-        int(item["primary_key"]["source_ordinal"])
-        for item in journal.auxiliary_writes
-        if item["table"] == AuxiliaryTable.EVIDENCE_CAPTURE_SOURCE.value
-        and item["primary_key"].get("evidence_id") == row["evidence_id"]
-        and item["primary_key"].get("evidence_revision") == row["revision"]
-    }
+    expected_ordinals = journal.evidence_source_ordinals_by_revision.get(
+        (str(row["evidence_id"]), int(row["revision"])), frozenset()
+    )
     if expected_ordinals != {int(item["source_ordinal"]) for item in sources}:
         raise WorkspaceIntegrityError("Evidence capture-source inventory differs from its origin")
     for source in sources:
@@ -6104,6 +6090,9 @@ def _candidate_author_root_thread(
     """
 
     provenance = candidate.get("provenance")
+    mission_id = candidate.get("mission_id")
+    if not isinstance(mission_id, str):
+        return None
     executive_epoch_id: str | None = None
     if isinstance(provenance, Mapping) and provenance.get("kind") == (
         "native_executive_epoch"
@@ -6114,18 +6103,17 @@ def _candidate_author_root_thread(
 
     if executive_epoch_id is None:
         candidate_id = candidate.get("candidate_id")
-        mission_id = candidate.get("mission_id")
         if (
             not isinstance(candidate_id, str)
-            or not isinstance(mission_id, str)
             or not isinstance(candidate_revision, int)
             or candidate_revision < 1
             or not isinstance(candidate_digest, str)
             or re.fullmatch(r"[0-9a-f]{64}", candidate_digest) is None
         ):
             return None
+        candidate_object_id = TypedWorkspaceId(IdentityKind.CANDIDATE, candidate_id)
         persisted = connection.execute(
-            "SELECT payload_digest FROM candidate_revision "
+            "SELECT * FROM candidate_revision "
             "WHERE object_id = ? AND revision = ?",
             (candidate_id, candidate_revision),
         ).fetchone()
@@ -6133,18 +6121,18 @@ def _candidate_author_root_thread(
             raise WorkspaceIntegrityError(
                 "Candidate author reconstruction does not bind the exact revision"
             )
+        _validate_typed_revision_row(candidate_object_id, persisted)
         changed_head = f"candidate:{candidate_id}@{candidate_revision}"
-        matching_commits: list[int] = []
-        for row in connection.execute(
-            "SELECT project_commit_no, changed_heads_json FROM transition_journal "
-            "WHERE command_kind = 'commit_candidate_revision' "
-            "ORDER BY project_commit_no"
-        ):
-            changed = loads_strict_json_object(
-                '{"items":' + str(row["changed_heads_json"]) + "}"
-            )["items"]
-            if changed_head in changed:
-                matching_commits.append(int(row["project_commit_no"]))
+        changed_heads_json = canonical_payload([changed_head]).text
+        matching_commits = tuple(
+            int(row["project_commit_no"])
+            for row in connection.execute(
+                "SELECT project_commit_no FROM transition_journal "
+                "WHERE command_kind = 'commit_candidate_revision' "
+                "AND changed_heads_json = ? ORDER BY project_commit_no LIMIT 2",
+                (changed_heads_json,),
+            )
+        )
         if len(matching_commits) != 1:
             if not matching_commits:
                 return None
@@ -6152,46 +6140,40 @@ def _candidate_author_root_thread(
                 "Candidate revision has ambiguous authoring transitions"
             )
         candidate_commit = matching_commits[0]
-        containing_epochs: list[str] = []
-        for row in connection.execute(
-            "SELECT DISTINCT executive_epoch_id FROM executive_epoch_event "
-            "WHERE mission_id = ? ORDER BY executive_epoch_id",
-            (mission_id,),
-        ):
-            epoch_id = str(row["executive_epoch_id"])
-            epoch_chain = _read_executive_epoch_events_from_connection(
-                connection,
-                executive_epoch_id=epoch_id,
-                mission_id=mission_id,
-            )
-            bound_events = tuple(
-                item for item in epoch_chain if str(item["event_kind"]) == "bound"
-            )
-            if len(bound_events) != 1:
-                continue
-            bound_commit = int(bound_events[0]["project_commit_no"])
-            terminal_commits = tuple(
-                int(item["project_commit_no"])
-                for item in epoch_chain
-                if str(item["event_kind"])
-                in {"checkpointed", "failed_before_checkpoint"}
-            )
-            if bound_commit < candidate_commit and not any(
-                terminal_commit < candidate_commit
-                for terminal_commit in terminal_commits
-            ):
-                containing_epochs.append(epoch_id)
-        if len(containing_epochs) != 1:
-            if not containing_epochs:
-                return None
+        metadata = connection.execute(
+            "SELECT project_id FROM workspace_metadata WHERE singleton = 1"
+        ).fetchone()
+        if metadata is None:
             raise WorkspaceIntegrityError(
-                "Candidate commit belongs to an ambiguous Executive Epoch"
+                "Candidate author reconstruction lacks workspace metadata"
             )
-        executive_epoch_id = containing_epochs[0]
+        journal = _validated_commit_envelope(
+            connection,
+            project_id=str(metadata["project_id"]),
+            commit_no=candidate_commit,
+        )
+        if journal is None:
+            raise WorkspaceIntegrityError(
+                "Candidate revision has no journaled authoring transition"
+            )
+        _require_typed_revision_binding(journal, candidate_object_id, persisted)
+        latest_epoch_event = connection.execute(
+            "SELECT executive_epoch_id, event_kind FROM executive_epoch_event "
+            "WHERE mission_id = ? AND project_commit_no < ? "
+            "ORDER BY project_commit_no DESC, event_ordinal DESC LIMIT 1",
+            (mission_id, candidate_commit),
+        ).fetchone()
+        if (
+            latest_epoch_event is None
+            or str(latest_epoch_event["event_kind"]) != "bound"
+        ):
+            return None
+        executive_epoch_id = str(latest_epoch_event["executive_epoch_id"])
 
     chain = _read_executive_epoch_events_from_connection(
         connection,
         executive_epoch_id=executive_epoch_id,
+        mission_id=mission_id,
     )
     bound = tuple(item for item in chain if str(item["event_kind"]) == "bound")
     if len(bound) != 1:
@@ -7543,7 +7525,8 @@ def _validated_purported_complete_evidence(
     blob_rows = list(
         connection.execute(
             "SELECT ordinal, role, blob_sha256 FROM evidence_blob "
-            "WHERE evidence_id = ? AND evidence_revision = 1 ORDER BY ordinal",
+            "WHERE evidence_id = ? AND evidence_revision = 1 "
+            "ORDER BY ordinal LIMIT 2",
             (evidence_id,),
         )
     )
@@ -7680,7 +7663,7 @@ def _candidate_a1_material(
                 "WHERE r.subtype = 'purported_complete_route' "
                 "AND json_extract(r.subject_json, '$.candidate_id') = ? "
                 "AND json_extract(r.subject_json, '$.artifact_digest') = ? "
-                "ORDER BY h.evidence_id",
+                "ORDER BY h.evidence_id LIMIT 2",
                 (candidate["candidate_id"], candidate_digest),
             )
         )
@@ -7783,7 +7766,8 @@ def _candidate_a1_material(
         resolutions = tuple(
             connection.execute(
                 "SELECT resolution_id, authorization_json, resolution_json "
-                "FROM hold_resolution WHERE hold_id = ? ORDER BY resolution_id",
+                "FROM hold_resolution WHERE hold_id = ? "
+                "ORDER BY resolution_id LIMIT 2",
                 (route_ids.hold_id,),
             )
         )
@@ -8966,7 +8950,7 @@ def _current_admitted_result_from_connection(
         rows = tuple(connection.execute(
             "SELECT * FROM transition_journal WHERE command_kind = ? "
             "AND json_extract(authorization_json, '$.target_canonical_authority_digest') = ? "
-            "ORDER BY sequence_no",
+            "ORDER BY sequence_no LIMIT 2",
             (_ADMITTED_RESULT_REBIND_COMMAND_KIND, current_authority_digest),
         ))
         if not rows and connection.execute(
@@ -9631,6 +9615,15 @@ def _validated_commit_envelope(
     This does not walk the chain or inspect the transition's owner rows. Those
     are distinct checks at the current-delta and operation-consumer boundaries.
     """
+    cache_scope = _ACTIVE_COMMIT_ENVELOPE_CACHE.get()
+    cache = (
+        cache_scope[1]
+        if cache_scope is not None and cache_scope[0] is connection
+        else None
+    )
+    cache_key = (project_id, commit_no)
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
     commit = connection.execute(
         "SELECT * FROM project_commit WHERE commit_no = ?", (commit_no,),
     ).fetchone()
@@ -9642,6 +9635,8 @@ def _validated_commit_envelope(
     if commit_no == 0:
         if commit["command_id"] is not None or commit["transition_head_digest"] is not None:
             raise WorkspaceIntegrityError("genesis commit must be command-free")
+        if cache is not None:
+            cache[cache_key] = None
         return None
     previous = connection.execute(
         "SELECT * FROM project_commit WHERE commit_no = ?", (commit_no - 1,),
@@ -9652,10 +9647,12 @@ def _validated_commit_envelope(
     ):
         raise WorkspaceIntegrityError("exact project commit predecessor is invalid")
     journals = tuple(connection.execute(
-        "SELECT * FROM transition_journal WHERE project_commit_no = ?", (commit_no,),
+        "SELECT * FROM transition_journal WHERE project_commit_no = ? LIMIT 2",
+        (commit_no,),
     ))
     results = tuple(connection.execute(
-        "SELECT * FROM command_result WHERE project_commit_no = ?", (commit_no,),
+        "SELECT * FROM command_result WHERE project_commit_no = ? LIMIT 2",
+        (commit_no,),
     ))
     if len(journals) != 1 or len(results) != 1:
         raise WorkspaceIntegrityError("exact commit requires one journal and result")
@@ -9696,6 +9693,8 @@ def _validated_commit_envelope(
         != str(writer["row_digest"])
     ):
         raise WorkspaceIntegrityError("exact transition writer row is corrupt")
+    if cache is not None:
+        cache[cache_key] = validated
     return validated
 
 
@@ -9724,8 +9723,6 @@ def _root6_commitment(
         "predecessor_transition_head_digest": predecessor_transition_head_digest,
         "transition_head_digest": transition_head_digest,
     }
-    if project_commit_no == 0:
-        body.update(retained_head_root=_RETAINED_HEAD_EMPTY_ROOT, retained_head_count=0)
     return _digest(b"mathematical_research.workspace_root.v6\x00" + canonical_json_bytes(body))
 
 
@@ -11642,9 +11639,27 @@ class _PersistedClosureAuthorityAtWrite:
 class _ValidatedTransitionJournalRow:
     row: sqlite3.Row
     changed_heads: tuple[Any, ...]
+    changed_head_references: frozenset[str]
     auxiliary_writes: tuple[Any, ...]
+    auxiliary_writes_by_identity: Mapping[
+        tuple[str, bytes], Mapping[str, Any]
+    ]
+    evidence_source_ordinals_by_revision: Mapping[
+        tuple[str, int], frozenset[int]
+    ]
     evidence_head_advances: tuple[Any, ...]
+    evidence_head_advances_by_id: Mapping[str, Mapping[str, Any]]
     changed_head_rows: tuple[Mapping[str, Any], ...] | None = None
+    changed_head_rows_by_reference: Mapping[str, Mapping[str, Any]] | None = None
+
+
+_ACTIVE_COMMIT_ENVELOPE_CACHE: ContextVar[
+    tuple[
+        sqlite3.Connection,
+        dict[tuple[str, int], _ValidatedTransitionJournalRow | None],
+    ]
+    | None
+] = ContextVar("workspace_store_active_commit_envelope_cache", default=None)
 
 
 def _root5_auxiliary_cutover_project_commit(
@@ -12047,9 +12062,76 @@ def _validated_transition_journal_row(
             )
         ):
             raise WorkspaceIntegrityError("transition journal typed-row bindings are not an exact canonical delta")
-        references = tuple(_parse_journal_revision_reference(item["reference"]).key for item in changed_head_rows)
-        if len(references) != len(set(references)):
-            raise WorkspaceIntegrityError("transition journal typed-row bindings contain duplicate revisions")
+    try:
+        changed_head_references = tuple(
+            _parse_journal_revision_reference(value).key for value in changed_heads
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise WorkspaceIntegrityError(
+            "transition journal changed-head reference is malformed"
+        ) from exc
+    if len(changed_head_references) != len(set(changed_head_references)):
+        raise WorkspaceIntegrityError(
+            "transition journal changed-head references contain duplicates"
+        )
+
+    auxiliary_writes_by_identity: dict[
+        tuple[str, bytes], Mapping[str, Any]
+    ] = {}
+    mutable_source_ordinals: dict[tuple[str, int], set[int]] = {}
+    for item in auxiliary_writes:
+        if (
+            not isinstance(item, Mapping)
+            or not isinstance(item.get("table"), str)
+            or not item["table"]
+            or not isinstance(item.get("primary_key"), Mapping)
+            or not isinstance(item.get("row_digest"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", item["row_digest"]) is None
+        ):
+            raise WorkspaceIntegrityError(
+                "transition journal auxiliary reference is malformed"
+            )
+        identity = (
+            str(item["table"]),
+            canonical_json_bytes(item["primary_key"]),
+        )
+        if identity in auxiliary_writes_by_identity:
+            raise WorkspaceIntegrityError(
+                "transition journal auxiliary references contain duplicates"
+            )
+        auxiliary_writes_by_identity[identity] = item
+        if item["table"] == AuxiliaryTable.EVIDENCE_CAPTURE_SOURCE.value:
+            primary_key = item["primary_key"]
+            try:
+                source_key = (
+                    str(primary_key["evidence_id"]),
+                    int(primary_key["evidence_revision"]),
+                )
+                source_ordinal = int(primary_key["source_ordinal"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise WorkspaceIntegrityError(
+                    "transition journal Evidence source reference is malformed"
+                ) from exc
+            mutable_source_ordinals.setdefault(source_key, set()).add(
+                source_ordinal
+            )
+
+    evidence_head_advances_by_id: dict[str, Mapping[str, Any]] = {}
+    for item in evidence_advances:
+        if (
+            not isinstance(item, Mapping)
+            or not isinstance(item.get("evidence_id"), str)
+            or not item["evidence_id"]
+        ):
+            raise WorkspaceIntegrityError(
+                "transition journal Evidence advance is malformed"
+            )
+        evidence_id = str(item["evidence_id"])
+        if evidence_id in evidence_head_advances_by_id:
+            raise WorkspaceIntegrityError(
+                "transition journal Evidence advances contain duplicates"
+            )
+        evidence_head_advances_by_id[evidence_id] = item
     body = {
         "sequence_no": int(row["sequence_no"]),
         "project_id": str(row["project_id"]),
@@ -12075,9 +12157,27 @@ def _validated_transition_journal_row(
     return _ValidatedTransitionJournalRow(
         row=row,
         changed_heads=tuple(changed_heads),
+        changed_head_references=frozenset(changed_head_references),
         auxiliary_writes=tuple(auxiliary_writes),
+        auxiliary_writes_by_identity=MappingProxyType(
+            auxiliary_writes_by_identity
+        ),
+        evidence_source_ordinals_by_revision=MappingProxyType(
+            {
+                key: frozenset(ordinals)
+                for key, ordinals in mutable_source_ordinals.items()
+            }
+        ),
         evidence_head_advances=tuple(evidence_advances),
+        evidence_head_advances_by_id=MappingProxyType(
+            evidence_head_advances_by_id
+        ),
         changed_head_rows=None if changed_head_rows is None else tuple(changed_head_rows),
+        changed_head_rows_by_reference=(
+            None
+            if changed_head_rows is None
+            else MappingProxyType({item["reference"]: item for item in changed_head_rows})
+        ),
     )
 
 
@@ -13972,6 +14072,44 @@ def _writer_digest(values: Mapping[str, Any]) -> str:
     )
 
 
+def _validated_writer_epoch_tail(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+) -> sqlite3.Row | None:
+    """Validate only the writer row whose epoch will become the predecessor."""
+
+    row = connection.execute(
+        "SELECT * FROM writer_epoch ORDER BY epoch DESC LIMIT 1"
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        epoch = int(row["epoch"])
+        predecessor = row["predecessor_epoch"]
+        takeover = row["takeover_evidence_json"]
+        if takeover is not None:
+            decoded_takeover = loads_strict_json(str(takeover))
+            if canonical_json_bytes(decoded_takeover).decode("utf-8") != str(takeover):
+                raise ValueError("takeover evidence is not canonical")
+        values = {column: row[column] for column in _WRITER_DIGEST_COLUMNS}
+        if (
+            epoch < 1
+            or str(row["project_id"]) != project_id
+            or not isinstance(row["owner"], str)
+            or not row["owner"]
+            or str(row["lifecycle"])
+            not in {"active", "draining", "quiesced", "revoked"}
+            or (predecessor is None) != (epoch == 1)
+            or (predecessor is not None and int(predecessor) != epoch - 1)
+            or _writer_digest(values) != str(row["row_digest"])
+        ):
+            raise ValueError("writer tail fields or digest are invalid")
+    except (KeyError, TypeError, ValueError, UnicodeDecodeError) as exc:
+        raise WorkspaceIntegrityError("writer epoch tail is corrupt") from exc
+    return row
+
+
 class WorkspaceStore:
     """One project-bound, epoch-fenced workspace persistence API."""
 
@@ -14235,14 +14373,38 @@ class WorkspaceStore:
             mission_id=mission_id,
         )
 
-    def _verify_current_boundary(self, connection: sqlite3.Connection) -> None:
+    def _verify_current_boundary(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        schema: SchemaContractVerification | None = None,
+    ) -> None:
+        """Validate one current boundary with operation-local envelope reuse."""
+
+        cache_scope = _ACTIVE_COMMIT_ENVELOPE_CACHE.get()
+        if cache_scope is not None and cache_scope[0] is connection:
+            self._verify_current_boundary_cached(connection, schema=schema)
+            return
+        token = _ACTIVE_COMMIT_ENVELOPE_CACHE.set((connection, {}))
+        try:
+            self._verify_current_boundary_cached(connection, schema=schema)
+        finally:
+            _ACTIVE_COMMIT_ENVELOPE_CACHE.reset(token)
+
+    def _verify_current_boundary_cached(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        schema: SchemaContractVerification | None = None,
+    ) -> None:
         """Validate root6's current envelope and exact delta in this snapshot.
 
         Unaccessed retained rows are intentionally the explicit full audit's
         responsibility. No successful-open flag authorizes later row reads.
         """
         try:
-            schema = verify_schema_contract(connection)
+            if schema is None:
+                schema = verify_schema_contract(connection)
             metadata = self._metadata(connection)
             if any(type(metadata[key]) is not int for key in (
                 "singleton", "schema_version", "root_digest_version", "current_project_commit",
@@ -14352,7 +14514,11 @@ class WorkspaceStore:
                 return
             if journal.changed_head_rows is None:
                 raise WorkspaceIntegrityError("current root6 transition lacks typed row commitments")
-            bound_head_rows = {item["reference"]: item for item in journal.changed_head_rows}
+            bound_head_rows = journal.changed_head_rows_by_reference
+            if bound_head_rows is None:
+                raise WorkspaceIntegrityError(
+                    "current root6 transition lacks typed row commitments"
+                )
             seen_heads: set[str] = set()
             for value in journal.changed_heads:
                 reference = _parse_journal_revision_reference(value)
@@ -14384,7 +14550,6 @@ class WorkspaceStore:
                     or row["created_at"] != journal.row["created_at"]
                 ):
                     raise WorkspaceIntegrityError("current transition owner row or head is corrupt")
-            seen_auxiliary: set[tuple[str, bytes]] = set()
             for reference in journal.auxiliary_writes:
                 if not isinstance(reference, Mapping) or set(reference) != {"table", "primary_key", "row_digest"}:
                     raise WorkspaceIntegrityError("current auxiliary reference is malformed")
@@ -14393,10 +14558,6 @@ class WorkspaceStore:
                 primary_key = reference["primary_key"]
                 if not isinstance(primary_key, Mapping) or set(primary_key) != set(spec.primary_key):
                     raise WorkspaceIntegrityError("current auxiliary key is malformed")
-                identity = (table.value, canonical_json_bytes(primary_key))
-                if identity in seen_auxiliary:
-                    raise WorkspaceIntegrityError("current transition repeats an auxiliary row")
-                seen_auxiliary.add(identity)
                 where = " AND ".join(f"{key} = ?" for key in spec.primary_key)
                 row = connection.execute(
                     f"SELECT * FROM {table.value} WHERE {where}",
@@ -14435,6 +14596,54 @@ class WorkspaceStore:
         except (WorkspaceSchemaError, sqlite3.Error, KeyError, TypeError, ValueError) as exc:
             raise WorkspaceIntegrityError("current root6 boundary is invalid: " + str(exc)) from exc
 
+    def _verify_current_generation_if_required(
+        self,
+        connection: sqlite3.Connection,
+        metadata: sqlite3.Row,
+        *,
+        schema: SchemaContractVerification | None = None,
+    ) -> bool:
+        """Classify the exact physical/metadata generation before routine work."""
+
+        try:
+            if schema is None:
+                physical_schema_version = int(
+                    connection.execute("PRAGMA user_version").fetchone()[0]
+                )
+                schema = verify_schema_contract(
+                    connection,
+                    schema_version=physical_schema_version,
+                )
+            metadata_schema_version = int(metadata["schema_version"])
+            root_digest_version = int(metadata["root_digest_version"])
+            operating_mode = str(metadata["operating_mode"])
+        except (WorkspaceSchemaError, sqlite3.Error, KeyError, TypeError, ValueError) as exc:
+            raise WorkspaceIntegrityError(
+                "workspace generation contract is invalid: " + str(exc)
+            ) from exc
+        if metadata_schema_version != schema.schema_version:
+            raise WorkspaceIntegrityError(
+                "workspace metadata and physical schema generations differ"
+            )
+        if is_current_store_generation(
+            schema.schema_version,
+            root_digest_version,
+            operating_mode,
+        ):
+            self._verify_current_boundary(connection, schema=schema)
+            return True
+        if (
+            root_digest_version == 6
+            or (
+                schema.schema_version == SCHEMA_VERSION
+                and operating_mode == "mission_runtime"
+            )
+        ):
+            raise WorkspaceIntegrityError(
+                "workspace has an impossible current-generation tuple"
+            )
+        return False
+
     @classmethod
     def open(
         cls,
@@ -14458,11 +14667,12 @@ class WorkspaceStore:
             connection.execute("BEGIN")
             try:
                 schema_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-                verify_schema_contract(connection, schema_version=schema_version)
+                schema = verify_schema_contract(connection, schema_version=schema_version)
             except WorkspaceSchemaError as exc:
                 raise WorkspaceIntegrityError(str(exc)) from exc
             row = connection.execute(
-                "SELECT project_id, root_identity, canonical_authority_digest, root_digest_version "
+                "SELECT project_id, root_identity, canonical_authority_digest, "
+                "schema_version, root_digest_version, operating_mode "
                 "FROM workspace_metadata WHERE singleton = 1"
             ).fetchone()
             if row is None:
@@ -14487,9 +14697,11 @@ class WorkspaceStore:
                 observer=observer,
                 observation_environment=observation_environment,
             )
-            if int(row["root_digest_version"]) == 6:
-                store._verify_current_boundary(connection)
-            else:
+            if not store._verify_current_generation_if_required(
+                connection,
+                row,
+                schema=schema,
+            ):
                 store.verify_integrity(_connection_override=connection)
         finally:
             connection.close()
@@ -14793,8 +15005,7 @@ class WorkspaceStore:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 metadata = self._metadata(connection)
-                if int(metadata["root_digest_version"]) == 6:
-                    self._verify_current_boundary(connection)
+                self._verify_current_generation_if_required(connection, metadata)
                 if str(metadata["operating_mode"]) == "pre_cutover_observer":
                     raise WorkspaceIntegrityError(
                         "retired pre_cutover_observer workspaces are history-only"
@@ -14819,11 +15030,15 @@ class WorkspaceStore:
                     raise StaleWriterError(
                         "an active writer can be replaced only by activate_takeover(TakeoverPermit)"
                     )
-                last_epoch = int(
-                    connection.execute(
-                        "SELECT COALESCE(MAX(epoch), 0) FROM writer_epoch"
-                    ).fetchone()[0]
+                tail = _validated_writer_epoch_tail(
+                    connection,
+                    project_id=self.project_id,
                 )
+                if tail is not None and str(tail["lifecycle"]) == "active":
+                    raise WorkspaceIntegrityError(
+                        "writer epoch tail is active outside the current envelope"
+                    )
+                last_epoch = 0 if tail is None else int(tail["epoch"])
                 next_epoch = last_epoch + 1
                 predecessor_epoch = last_epoch or None
                 values = {
@@ -14898,9 +15113,10 @@ class WorkspaceStore:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 metadata = self._metadata(connection)
-                if int(metadata["root_digest_version"]) == 6:
-                    self._verify_current_boundary(connection)
-                else:
+                if not self._verify_current_generation_if_required(
+                    connection,
+                    metadata,
+                ):
                     self.verify_integrity(_connection_override=connection)
                 if str(metadata["operating_mode"]) == "pre_cutover_observer":
                     raise WorkspaceIntegrityError(
@@ -18726,6 +18942,10 @@ class WorkspaceStore:
                 raise WorkspaceIntegrityError(
                     "revision command encountered an unowned open transaction"
                 )
+            cache_scope = _ACTIVE_COMMIT_ENVELOPE_CACHE.get()
+            cache_token = None
+            if cache_scope is None or cache_scope[0] is not connection:
+                cache_token = _ACTIVE_COMMIT_ENVELOPE_CACHE.set((connection, {}))
             try:
                 replay = self._replay_if_present(
                     connection,
@@ -19277,6 +19497,9 @@ class WorkspaceStore:
                 if connection.in_transaction:
                     connection.execute("ROLLBACK")
                 raise
+            finally:
+                if cache_token is not None:
+                    _ACTIVE_COMMIT_ENVELOPE_CACHE.reset(cache_token)
 
         outcome = CommandOutcome(
             command_id=command_id,
@@ -22417,8 +22640,7 @@ class WorkspaceStore:
         if lease.project_id != self.project_id:
             raise StaleWriterError("writer lease belongs to another project")
         metadata = self._metadata(connection)
-        if int(metadata["root_digest_version"]) == 6:
-            self._verify_current_boundary(connection)
+        self._verify_current_generation_if_required(connection, metadata)
         if (
             metadata["current_writer_epoch"] is None
             or int(metadata["current_writer_epoch"]) != lease.epoch
@@ -22469,6 +22691,8 @@ class WorkspaceStore:
         ).fetchone()
         if row is None:
             return None
+        metadata = self._metadata(connection)
+        self._verify_current_generation_if_required(connection, metadata)
         _validated_commit_envelope(
             connection, project_id=self.project_id, commit_no=int(row["project_commit_no"]),
         )

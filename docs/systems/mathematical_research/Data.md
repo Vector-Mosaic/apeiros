@@ -91,13 +91,13 @@ project identity, `mission_runtime` mode, target schema version and registered
 migration-set/schema-object digests, current project-commit number, current
 canonical-authority digest, predecessor commit number/root digest, and
 predecessor/current transition-head digests. Predecessor fields and the
-transition head are null at genesis, which additionally commits the exact
-empty retained-head root and count zero. There is no owner, Evidence, revision,
-auxiliary, capture, lifecycle, or CAS inventory in this body. The current
-transition digest binds the request, changed-head references, auxiliary and
-Evidence-head deltas, authorization, writer, command, canonical effect,
-predecessor transition, and timestamp. Root6 commits this transition history;
-only the complete audit establishes that all retained rows still match it.
+transition head are null at genesis. There is no owner, Evidence, revision,
+auxiliary, capture, lifecycle, retained-head, or CAS inventory in this body.
+The current transition digest binds the request, changed-head references,
+auxiliary and Evidence-head deltas, authorization, writer, command, canonical
+effect, predecessor transition, and timestamp. Root6 commits this transition
+history; only the complete audit establishes that all retained rows still
+match it.
 
 For root6 transitions, the existing journal also stores canonical
 `changed_head_rows_json`: the ordered changed revision references and their
@@ -113,7 +113,7 @@ transition. Verified offline9→10 migration captures precisely those heads and
 their exact revision-one rows; its existing journal authorization commits
 `retained_head_root` and `retained_head_count`. Each child binds transition ID,
 kind, object ID, revision, source project commit zero, payload digest, full
-revision-row digest, zero-based ordinal, member count, and canonical proof JSON.
+revision-row digest, zero-based ordinal, and canonical proof JSON.
 The composite primary key is `(transition_id, kind, object_id)`; transition and
 ordinal are also unique. There is no ordinary writer route for this projection.
 
@@ -125,8 +125,8 @@ the seven bound leaf fields (`transition_id`, `kind`, `object_id`, `revision`,
 `mathematical_research.retained_head.node.v1\0` followed by the raw left and
 right 32-byte hashes. Odd levels duplicate their last node. The empty root is
 SHA-256 of `mathematical_research.retained_head.empty.v1\0`. Proof JSON is
-`{"siblings":[{"direction":"left|right","sha256":"..."}]}` in canonical
-encoding. Direction and depth are determined by ordinal/count; duplicated
+`{"siblings":["<sha256>",...]}` in canonical encoding. Direction and depth
+are derived from ordinal/count rather than repeated in each proof; duplicated
 odd-level siblings must equal the current hash.
 
 Routine target/dependency checks select one binding, validate the existing
@@ -134,14 +134,17 @@ transition with direct indexed lookups, and verify one proof in logarithmic
 binding-count work independent of retained history. Full audit reconstructs
 the authenticated root5 source once, derives its inherited current-head set,
 and requires exact equality of every child field and proof, including bindings
-whose heads subsequently advanced. Fresh root6 has the empty set and cannot
-authenticate a forged commit-zero head. Explicit historical revision reads
+whose heads subsequently advanced. Native root6 has no transition, witness, or
+root/count authorization and cannot authenticate a forged commit-zero head.
+The empty-root constant applies only when a verified brownfield migration has
+no inherited current heads. Explicit historical revision reads
 retain the existing complete source derivation when needed.
 
 Migration `0010` adds exact project-commit lookup indexes on
 `transition_journal(project_commit_no)` and
 `command_result(project_commit_no)`, plus current canonical-target, capture-origin,
-prior-checkpoint, Candidate/artifact, closure-root, and Evidence security
+exact Candidate-revision origin, Executive-Epoch boundary, prior-checkpoint,
+Candidate/artifact, closure-root, and Evidence security
 dependency selectors at those existing owners. The one schema9/root5→schema10/root6
 transition uses `workspace_root_contract_transition`; prior migrations and
 historical mathematical bytes remain unchanged. No second journal, transition

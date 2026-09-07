@@ -338,6 +338,10 @@ class RetainedHeadBindingTests(unittest.TestCase):
             first, middle, last = (item["audit"][metric] for item in observations)
             early_slope = (middle - first) / (128 - 16)
             late_slope = (last - middle) / (1000 - 128)
+            if early_slope == 0:
+                self.assertEqual(metric, "statements", observations)
+                self.assertEqual((first, middle, last), (first, first, first), observations)
+                continue
             self.assertGreater(early_slope, 0, (metric, observations))
             self.assertLessEqual(late_slope, early_slope * 1.75, (metric, observations))
 
@@ -353,7 +357,7 @@ class RetainedHeadBindingTests(unittest.TestCase):
             self.assertEqual(len(binding_queries), 1)
             binding = fixture.binding(count - 1)
             self.assertEqual(binding["ordinal"], count - 1)
-            self.assertEqual(binding["member_count"], count)
+            self.assertNotIn("member_count", binding)
             self.assertEqual(len(json.loads(binding["proof_json"])["siblings"]), (count - 1).bit_length())
             with closing(sqlite3.connect(fixture.paths.database)) as connection:
                 plan = [str(row[3]) for row in connection.execute(
@@ -392,13 +396,12 @@ class RetainedHeadBindingTests(unittest.TestCase):
             "payload_digest": ("payload_digest", "0" * 64),
             "revision_row_digest": ("revision_row_digest", "0" * 64),
             "ordinal": ("ordinal", -1),
-            "count": ("member_count", 4),
             "noncanonical_json": ("proof_json", lambda proof: json.dumps(proof, indent=2)),
             "duplicate_json_key": ("proof_json", '{"siblings":[],"siblings":[]}'),
             "short_proof": ("proof_json", lambda proof: canonical_payload({"siblings": proof["siblings"][:-1]}).text),
             "long_proof": ("proof_json", lambda proof: canonical_payload({"siblings": proof["siblings"] + [proof["siblings"][0]]}).text),
-            "sibling_hash": ("proof_json", lambda proof: canonical_payload({"siblings": [{**proof["siblings"][0], "sha256": "0" * 64}, *proof["siblings"][1:]]}).text),
-            "direction": ("proof_json", lambda proof: canonical_payload({"siblings": [{**proof["siblings"][0], "direction": "left"}, *proof["siblings"][1:]]}).text),
+            "sibling_hash": ("proof_json", lambda proof: canonical_payload({"siblings": ["0" * 64, *proof["siblings"][1:]]}).text),
+            "structured_sibling": ("proof_json", lambda proof: canonical_payload({"siblings": [{"sha256": proof["siblings"][0]}, *proof["siblings"][1:]]}).text),
         }
         for label, (column, change) in mutations.items():
             with self.subTest(case=label):
@@ -451,7 +454,7 @@ class RetainedHeadBindingTests(unittest.TestCase):
                 elif label == "changed_old_binding":
                     fixture.tamper(f"UPDATE {_TABLE} SET payload_digest = ? WHERE object_id = ?", ("0" * 64, fixture.retained_ids[0]))
                 else:
-                    extra = {**binding, "object_id": "branch.unaccounted", "ordinal": 3, "member_count": 4}
+                    extra = {**binding, "object_id": "branch.unaccounted", "ordinal": 3}
                     columns = tuple(extra)
                     fixture.tamper(
                         f"INSERT INTO {_TABLE} ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})",
@@ -640,7 +643,7 @@ class RetainedHeadBindingTests(unittest.TestCase):
                 f"SELECT kind, object_id, revision, source_project_commit FROM {_TABLE} ORDER BY kind, object_id"
             )), tuple(("branch", identity, 1, 0) for identity in fixture.retained_ids))
 
-    def test_native_root6_genesis_is_empty_and_forged_commit_zero_rejects(self):
+    def test_native_root6_genesis_has_no_retained_authority_and_forged_commit_zero_rejects(self):
         self.assertEqual(
             store_module._RETAINED_HEAD_EMPTY_ROOT,
             hashlib.sha256(b"mathematical_research.retained_head.empty.v1\x00").hexdigest(),
@@ -652,9 +655,48 @@ class RetainedHeadBindingTests(unittest.TestCase):
             fixture.grow_to(16)
             identity = fixture.branches[0].object_id.value
             with closing(sqlite3.connect(fixture.paths.database)) as connection:
+                connection.row_factory = sqlite3.Row
+                genesis = connection.execute(
+                    "SELECT * FROM project_commit WHERE commit_no = 0"
+                ).fetchone()
+                self.assertIsNotNone(genesis)
+                expected_body = {
+                    "root_digest_version": 6,
+                    "project_id": str(genesis["project_id"]),
+                    "operating_mode": "mission_runtime",
+                    "schema_contract": {
+                        "schema_version": 10,
+                        "migration_set_digest": store_module.migration_set_digest(
+                            store_module.load_migrations()
+                        ),
+                        "schema_object_digest": (
+                            store_module._expected_schema_object_digest_for_version(10)
+                        ),
+                    },
+                    "project_commit_no": 0,
+                    "canonical_authority_digest": str(
+                        genesis["canonical_authority_digest"]
+                    ),
+                    "predecessor_project_commit_no": None,
+                    "predecessor_root_digest": None,
+                    "predecessor_transition_head_digest": None,
+                    "transition_head_digest": None,
+                }
+                self.assertNotIn("retained_head_root", expected_body)
+                self.assertNotIn("retained_head_count", expected_body)
+                self.assertEqual(
+                    str(genesis["root_digest"]),
+                    hashlib.sha256(
+                        b"mathematical_research.workspace_root.v6\x00"
+                        + store_module.canonical_json_bytes(expected_body)
+                    ).hexdigest(),
+                )
                 self.assertEqual(connection.execute(f"SELECT COUNT(*) FROM {_TABLE}").fetchone()[0], 0)
                 self.assertEqual(connection.execute(
                     "SELECT COUNT(*) FROM workspace_root_contract_transition WHERE target_schema_version = 10"
+                ).fetchone()[0], 0)
+                self.assertEqual(connection.execute(
+                    "SELECT COUNT(*) FROM migration_execution WHERE target_schema_version = 10"
                 ).fetchone()[0], 0)
                 connection.execute("UPDATE branch_head SET project_commit_no = 0 WHERE object_id = ?", (identity,))
                 connection.commit()

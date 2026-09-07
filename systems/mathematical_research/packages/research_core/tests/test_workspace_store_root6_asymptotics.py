@@ -22,6 +22,7 @@ for candidate in (PACKAGE_ROOT, TEST_ROOT):
         sys.path.insert(0, str(candidate))
 
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
+from research_core import workspace_store as store_module  # noqa: E402
 from research_core.evidence_store import EvidenceCAS  # noqa: E402
 from research_core.mission_executive import (  # noqa: E402
     OwnerRevisionRef,
@@ -271,6 +272,57 @@ class Root6AsymptoticTests(unittest.TestCase):
                 scans = [plan for plan in plans if "SCAN " in plan.upper()]
                 self.assertTrue(not scans or endpoint, (statement, plans))
 
+    def test_one_write_validates_each_shared_origin_delta_once(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = _HistoryFixture(Path(temporary) / "workspace", self.canonical)
+            dependencies = {}
+            with closing(sqlite3.connect(fixture.paths.database)) as connection:
+                connection.row_factory = sqlite3.Row
+                for kind, table in (
+                    ("mission", "mission_head"),
+                    ("branch", "branch_head"),
+                    ("strategy", "strategy_head"),
+                ):
+                    row = connection.execute(
+                        f"SELECT object_id, revision, payload_digest, project_commit_no "
+                        f"FROM {table}"
+                    ).fetchone()
+                    self.assertEqual(int(row["project_commit_no"]), 1)
+                    dependencies[f"{kind}:{row['object_id']}"] = (
+                        int(row["revision"]),
+                        str(row["payload_digest"]),
+                    )
+
+            with patch.object(
+                store_module,
+                "_validated_transition_journal_row",
+                wraps=store_module._validated_transition_journal_row,
+            ) as validate_journal:
+                fixture.store.commit_branch_revision(
+                    executive_epoch_id=fixture.epoch_id,
+                    mission_id="mission.1",
+                    branch_id="branch.root6.shared-origin",
+                    payload={
+                        "branch_id": "branch.root6.shared-origin",
+                        "mission_id": "mission.1",
+                        "meaning": "Exercise one operation-local shared-origin validation.",
+                    },
+                    expected_head_revision=None,
+                    expected_head_payload_digest=None,
+                    dependency_heads=dependencies,
+                    lease=fixture.lease,
+                    command_id="root6.branch.shared-origin",
+                    actor="root6-fixture",
+                    expected_canonical_authority_digest=fixture.authority_digest,
+                )
+
+            validated_commits = tuple(
+                int(call.args[0]["project_commit_no"])
+                for call in validate_journal.call_args_list
+            )
+            self.assertEqual(validated_commits.count(1), 1, validated_commits)
+            self.assertIsNone(store_module._ACTIVE_COMMIT_ENVELOPE_CACHE.get())
+
     def test_equal_delta_open_write_reissue_and_full_audit_at_three_history_sizes(self):
         """The 1000-commit probe is one sequential fixture, never a production root."""
         observations = []
@@ -395,6 +447,121 @@ class Root6TamperBoundaryTests(unittest.TestCase):
                     )
                     with self.assertRaises(WorkspaceIntegrityError):
                         WorkspaceStore.open(fixture.paths)
+
+    def test_schema10_writer_routes_do_not_trust_downgraded_metadata(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            for operation in ("open", "reissue", "write", "claim"):
+                for tamper in ("root_only", "schema_and_root"):
+                    with self.subTest(operation=operation, tamper=tamper):
+                        fixture = self._fixture(
+                            Path(temporary) / f"{operation}-{tamper}"
+                        )
+                        if operation == "claim":
+                            metadata = fixture.store.read_metadata()
+                            fixture.store.release_writer(
+                                fixture.lease,
+                                expected_project_commit=int(
+                                    metadata["current_project_commit"]
+                                ),
+                                expected_root_digest=str(
+                                    metadata["current_root_digest"]
+                                ),
+                                expected_canonical_authority_digest=(
+                                    fixture.authority_digest
+                                ),
+                            )
+                        metadata = fixture.store.read_metadata()
+                        if tamper == "root_only":
+                            self._tamper(
+                                fixture,
+                                "UPDATE workspace_metadata "
+                                "SET root_digest_version = 5",
+                            )
+                        else:
+                            with closing(
+                                sqlite3.connect(fixture.paths.database)
+                            ) as connection:
+                                connection.execute("PRAGMA user_version = 9")
+                                connection.execute(
+                                    "UPDATE workspace_metadata SET "
+                                    "schema_version = 9, root_digest_version = 5"
+                                )
+                                connection.commit()
+                        with self.assertRaises(WorkspaceIntegrityError):
+                            if operation == "open":
+                                with patch.object(
+                                    WorkspaceStore,
+                                    "verify_integrity",
+                                    side_effect=AssertionError(
+                                        "invalid schema10 tuple entered full audit"
+                                    ),
+                                ):
+                                    WorkspaceStore.open(fixture.paths)
+                            elif operation == "reissue":
+                                fixture.store.reissue_writer_lease(
+                                    fixture.principal
+                                )
+                            elif operation == "write":
+                                fixture.append_branch()
+                            else:
+                                fixture.store.claim_writer(
+                                    owner=stable_principal_owner_binding(
+                                        fixture.principal
+                                    ),
+                                    creation_basis=(
+                                        "must-not-adopt-downgraded-metadata"
+                                    ),
+                                    expected_project_commit=int(
+                                        metadata["current_project_commit"]
+                                    ),
+                                    expected_root_digest=str(
+                                        metadata["current_root_digest"]
+                                    ),
+                                    expected_canonical_authority_digest=(
+                                        fixture.authority_digest
+                                    ),
+                                )
+
+    def test_claim_writer_validates_the_exact_predecessor_epoch_row(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self._fixture(Path(temporary) / "workspace")
+            metadata = fixture.store.read_metadata()
+            fixture.store.release_writer(
+                fixture.lease,
+                expected_project_commit=int(metadata["current_project_commit"]),
+                expected_root_digest=str(metadata["current_root_digest"]),
+                expected_canonical_authority_digest=fixture.authority_digest,
+            )
+            metadata = fixture.store.read_metadata()
+            second_lease = fixture.store.claim_writer(
+                owner=stable_principal_owner_binding(fixture.principal),
+                creation_basis="unjournaled-second-writer-epoch",
+                expected_project_commit=int(metadata["current_project_commit"]),
+                expected_root_digest=str(metadata["current_root_digest"]),
+                expected_canonical_authority_digest=fixture.authority_digest,
+            )
+            fixture.store.release_writer(
+                second_lease,
+                expected_project_commit=int(metadata["current_project_commit"]),
+                expected_root_digest=str(metadata["current_root_digest"]),
+                expected_canonical_authority_digest=fixture.authority_digest,
+            )
+            metadata = fixture.store.read_metadata()
+            self._tamper(
+                fixture,
+                "UPDATE writer_epoch SET creation_basis = ? WHERE epoch = 2",
+                ("forged-without-row-digest",),
+            )
+            with self.assertRaisesRegex(
+                WorkspaceIntegrityError, "writer epoch tail is corrupt"
+            ):
+                fixture.store.claim_writer(
+                    owner=stable_principal_owner_binding(fixture.principal),
+                    creation_basis="exact-predecessor-validation",
+                    expected_project_commit=int(metadata["current_project_commit"]),
+                    expected_root_digest=str(metadata["current_root_digest"]),
+                    expected_canonical_authority_digest=fixture.authority_digest,
+                )
 
     def test_unaccessed_history_waits_for_full_audit_or_exact_access(self):
         changes = {

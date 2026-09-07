@@ -76,7 +76,9 @@ class WorkspaceStoreLocalTrustTests(unittest.TestCase):
             "UPDATE mission_head SET project_commit_no = ? WHERE object_id = ?",
             (current_commit, self.fixture.mission_id),
         )
-        with self.assertRaisesRegex(WorkspaceIntegrityError, "ownership"):
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError, "ownership|journaled row binding"
+        ):
             self.store.get_head(TypedWorkspaceId(IdentityKind.MISSION, self.fixture.mission_id))
 
     def test_head_read_rejects_dangling_projection(self) -> None:
@@ -287,7 +289,9 @@ class WorkspaceStoreA1LocalScalingTests(unittest.TestCase):
         with reopened._connection(read_only=True) as connection:
             # The same exact reader consumes Admission Cases, Reviews, Decisions,
             # and their immutable triage eligibility input.
-            with self.assertRaisesRegex(WorkspaceIntegrityError, "ownership"):
+            with self.assertRaisesRegex(
+                WorkspaceIntegrityError, "ownership|journaled row binding"
+            ):
                 store_module._admission_evidence_from_connection(
                     connection, evidence_id=evidence_id, subtype=record.evidence.subtype,
                 )
@@ -389,6 +393,14 @@ class WorkspaceStoreA1LocalScalingTests(unittest.TestCase):
                 and "WHERE r.subtype = 'purported_complete_route' ORDER BY" in statement
                 for statement in large.statements
             ))
+            self.assertFalse(any(
+                "SELECT DISTINCT executive_epoch_id FROM executive_epoch_event" in statement
+                or (
+                    "WHERE command_kind = 'commit_candidate_revision'" in statement
+                    and "changed_heads_json =" not in statement
+                )
+                for statement in large.statements
+            ))
         with fixture.store._connection(read_only=True) as connection:
             evidence_plan = " ".join(str(row[3]) for row in connection.execute(
                 "EXPLAIN QUERY PLAN SELECT h.evidence_id FROM evidence_item_revision r "
@@ -402,8 +414,37 @@ class WorkspaceStoreA1LocalScalingTests(unittest.TestCase):
                 "EXPLAIN QUERY PLAN SELECT resolution_id, authorization_json, resolution_json "
                 "FROM hold_resolution WHERE hold_id = ? ORDER BY resolution_id", ("exact-hold",),
             ))
+            candidate_origin_plan = " ".join(
+                str(row[3])
+                for row in connection.execute(
+                    "EXPLAIN QUERY PLAN SELECT project_commit_no FROM transition_journal "
+                    "WHERE command_kind = 'commit_candidate_revision' "
+                    "AND changed_heads_json = ? ORDER BY project_commit_no LIMIT 2",
+                    (
+                        canonical_payload(
+                            [
+                                f"candidate:{target['candidate_id']}@"
+                                f"{target['revision']}"
+                            ]
+                        ).text,
+                    ),
+                )
+            )
+            epoch_boundary_plan = " ".join(
+                str(row[3])
+                for row in connection.execute(
+                    "EXPLAIN QUERY PLAN SELECT executive_epoch_id, event_kind "
+                    "FROM executive_epoch_event WHERE mission_id = ? "
+                    "AND project_commit_no < ? ORDER BY project_commit_no DESC, "
+                    "event_ordinal DESC LIMIT 1",
+                    (fixture._candidate_ref(target).mission_id, 1000000),
+                )
+            )
         self.assertIn("USING INDEX evidence_revision_candidate_a1_artifact", evidence_plan)
         self.assertIn("USING INDEX hold_resolution_hold", hold_plan)
+        self.assertIn("SEARCH", candidate_origin_plan)
+        self.assertIn("transition_journal_candidate_revision", candidate_origin_plan)
+        self.assertIn("USING COVERING INDEX executive_epoch_event_mission_boundary", epoch_boundary_plan)
         print("A1 bounded SQL work:", {
             "read_route_counts": [1, 26], "post_write_route_counts": [2, 27],
             "small_read": small_read.summary(), "large_read": large_read.summary(),

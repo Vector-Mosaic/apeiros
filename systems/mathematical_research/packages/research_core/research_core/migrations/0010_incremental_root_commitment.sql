@@ -124,7 +124,6 @@ CREATE TABLE workspace_root_transition_retained_head (
     payload_digest TEXT NOT NULL CHECK (length(payload_digest) = 64),
     revision_row_digest TEXT NOT NULL CHECK (length(revision_row_digest) = 64),
     ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
-    member_count INTEGER NOT NULL CHECK (member_count > ordinal),
     proof_json TEXT NOT NULL,
     PRIMARY KEY (transition_id, kind, object_id),
     UNIQUE (transition_id, ordinal),
@@ -136,7 +135,7 @@ CREATE TABLE workspace_root_transition_retained_head (
 -- journal. Historical journal rows retain NULL and their original digest body.
 ALTER TABLE transition_journal ADD COLUMN changed_head_rows_json TEXT;
 
-CREATE INDEX transition_journal_project_commit
+CREATE UNIQUE INDEX transition_journal_project_commit
 ON transition_journal(project_commit_no);
 CREATE INDEX transition_journal_canonical_target
 ON transition_journal(
@@ -149,10 +148,21 @@ ON transition_journal(
     json_extract(auxiliary_writes_json, '$[#-1].primary_key.capture_id')
 )
 WHERE command_kind = 'commit_raw_capture';
-CREATE INDEX command_result_project_commit
+CREATE INDEX transition_journal_candidate_revision
+ON transition_journal(changed_heads_json, project_commit_no)
+WHERE command_kind = 'commit_candidate_revision';
+CREATE UNIQUE INDEX command_result_project_commit
 ON command_result(project_commit_no);
 CREATE INDEX continuation_checkpoint_mission_commit
 ON continuation_checkpoint(mission_id, project_commit_no, checkpoint_id);
+CREATE INDEX executive_epoch_event_mission_boundary
+ON executive_epoch_event(
+    mission_id,
+    project_commit_no DESC,
+    event_ordinal DESC,
+    executive_epoch_id,
+    event_kind
+);
 
 -- Candidate A1 reads select the exact canonical artifact through its existing
 -- Evidence subject. The index routes lookup; Evidence and closure checks prove it.
