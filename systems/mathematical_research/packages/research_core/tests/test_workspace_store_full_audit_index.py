@@ -312,6 +312,7 @@ class FullAuditIndexTests(unittest.TestCase):
             connection.row_factory = sqlite3.Row
             self._insert_security_scope(connection, 0, blob_digest=self.fixture.blob.sha256)
             self._insert_security_scope(connection, 1, evidence_id="evidence.1")
+            connection.commit()
             with patch.object(store_module, "_closure_security_scope_index", wraps=store_module._closure_security_scope_index) as build:
                 index = store_module._validated_journal_index(connection, project_id="project.rh")
                 for _ in range(5):
@@ -333,13 +334,20 @@ class FullAuditIndexTests(unittest.TestCase):
                 connection, blob_sha256s=(self.fixture.blob.sha256,), evidence_references=(("evidence.1", 1),),
             )
             self.assertEqual({row["tombstone_id"] for row in selected}, {"security.tombstone.0", "security.tombstone.1"})
-            # Exact routine access cannot treat an unowned selector hit as authority.
-            with self.assertRaisesRegex(WorkspaceIntegrityError, "security disposition Evidence revision is absent"):
+            # Exact routine access cannot treat an unowned selector hit as
+            # authority.  Authenticated nonmembership is the current answer;
+            # the complete audit remains responsible for rejecting the forged
+            # durable rows that were never admitted to the projection.
+            self.assertEqual(
                 store_module._closure_security_records(
                     connection, project_id="project.rh", root_digest_version=6,
                     blob_sha256s=(self.fixture.blob.sha256,), evidence_references=(),
                     journal_index=None, auxiliary_specs=store_module._ROOT6_AUXILIARY_SPECS,
-                )
+                ),
+                ((), ()),
+            )
+            with self.assertRaises(WorkspaceIntegrityError):
+                self.fixture.store.verify_integrity()
 
 
     def test_retained_genesis_heads_survive_cutover_and_schema10_migration(self):

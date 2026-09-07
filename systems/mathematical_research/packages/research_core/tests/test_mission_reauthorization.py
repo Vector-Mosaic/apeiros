@@ -78,7 +78,7 @@ class MissionReauthorizationTests(unittest.TestCase):
         changed = {name for name, rows in before.items() if self._tables()[name] != rows}
         self.assertEqual(changed, {
             "mission_revision", "mission_head", "project_commit", "transition_journal",
-            "command_result", "workspace_metadata",
+            "command_result", "workspace_metadata", "current_dependency_projection",
         })
         current = self.store.get_head(self.mission_id)
         expected = deep_thaw(self.revoked.payload)

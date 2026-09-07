@@ -2683,6 +2683,8 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
             ):
                 connection.execute(historical_admission_table_ddl[table_name])
             for table_name in (
+                "current_dependency_node",
+                "current_dependency_projection",
                 "workspace_root_transition_retained_head",
                 "workspace_root_contract_transition",
                 "prepared_attempt_receipt",

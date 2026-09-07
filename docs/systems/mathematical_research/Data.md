@@ -107,6 +107,43 @@ checksums and head projection are rewritten together. Historical journals keep
 this new column null and retain their original digest meaning; an empty root6
 delta binds `[]`. Public changed-head/result envelopes remain unchanged.
 
+The journal additionally binds `current_dependency_root_digest` and
+`current_dependency_entry_count` for one private Store-owned authenticated
+current projection. Historical pre-root6 journals keep both columns null.
+Fresh root6 genesis uses the domain-separated empty root and zero entries; each
+ordinary root6 command advances the projection's project-commit binding in the
+same transaction, even when no member changes. The projection has no command,
+journal, lifecycle, semantic authority, or independently advancing writer.
+
+`current_dependency_node` is an AVL search tree keyed by SHA-256 of
+`mathematical_research.current_dependency.key.v1\0` plus canonical JSON of
+`project_id`, closed family, and exact scope. A state digest is SHA-256 of its
+canonical JSON. Each node hashes
+`mathematical_research.current_dependency.node.v1\0` plus canonical JSON of
+project ID, key, family, scope, state digest, height, and its nullable left/right
+`(scope_key, digest, height)` summaries. The empty root is SHA-256 of
+`mathematical_research.current_dependency.empty.v1\0`. Its five closed families
+are:
+
+- `a2_scope`: one scope ID to the sorted open-A2 hold descriptors and exact
+  hold/alert row digests;
+- `security_evidence` and `security_blob`: one exact Evidence revision or Blob
+  digest to the sorted tombstone IDs that govern it;
+- `security_tombstone`: one tombstone ID to its exact directive, tombstone,
+  unavailable Evidence revision, and ordered Blob-link row digests; and
+- `mission_continuity`: one Mission ID to the latest Executive-Epoch tail,
+  active Epoch identity when any, and latest checkpoint anchor.
+
+Routine membership and nonmembership traverse only a keyed authenticated path.
+A positive result then validates the exact durable rows named by that state; a
+negative result is accepted only when the committed path reaches an empty child.
+The verified schema9/root5→schema10/root6 migration derives the complete initial
+set once. Current supported root6 writers update only touched Mission continuity
+members; retained legacy A2 and security state has no new writer route. Full
+`verify_integrity()` validates the complete tree and independently rederives the
+closed set from durable rows, rejecting missing, extra, duplicate, altered, or
+wrongly resolved members.
+
 Still-current typed heads inherited at project commit zero use the immutable
 `workspace_root_transition_retained_head` child of the existing schema10 root
 transition. Verified offline9→10 migration captures precisely those heads and
@@ -140,7 +177,8 @@ The empty-root constant applies only when a verified brownfield migration has
 no inherited current heads. Explicit historical revision reads
 retain the existing complete source derivation when needed.
 
-Migration `0010` adds exact project-commit lookup indexes on
+Migration `0010` adds the private current-dependency tables and exact
+project-commit lookup indexes on
 `transition_journal(project_commit_no)` and
 `command_result(project_commit_no)`, plus current canonical-target, capture-origin,
 exact Candidate-revision origin, Executive-Epoch boundary, prior-checkpoint,

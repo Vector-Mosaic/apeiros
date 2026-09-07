@@ -266,6 +266,13 @@ REQUIRED_TABLES = frozenset(
     }
 )
 
+_SCHEMA10_REQUIRED_TABLES = frozenset(
+    {
+        "current_dependency_node",
+        "current_dependency_projection",
+    }
+)
+
 
 @lru_cache(maxsize=1)
 def load_migrations() -> tuple[Migration, ...]:
@@ -850,7 +857,10 @@ def verify_schema_contract(
     }
     # The exact object digest is authoritative for historical generations;
     # current direct-owner tables are required only where they exist.
-    missing = sorted(REQUIRED_TABLES - tables) if schema_version >= 9 else []
+    required_tables = REQUIRED_TABLES | (
+        _SCHEMA10_REQUIRED_TABLES if schema_version >= 10 else frozenset()
+    )
+    missing = sorted(required_tables - tables) if schema_version >= 9 else []
     if missing:
         raise WorkspaceSchemaError(f"workspace schema is missing tables: {', '.join(missing)}")
     actual_object_digest = schema_object_digest(connection)

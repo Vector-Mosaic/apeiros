@@ -28,6 +28,7 @@ from research_core.mission_executive import (  # noqa: E402
     OwnerRevisionRef,
     prepare_direct_executive_epoch_authorized_event,
     prepare_direct_executive_epoch_bound_event,
+    prepare_direct_executive_epoch_failed_before_checkpoint_event,
 )
 from research_core.workspace_paths import (  # noqa: E402
     WorkspacePaths,
@@ -562,6 +563,100 @@ class Root6TamperBoundaryTests(unittest.TestCase):
                     expected_root_digest=str(metadata["current_root_digest"]),
                     expected_canonical_authority_digest=fixture.authority_digest,
                 )
+
+    def test_current_dependency_advance_rolls_back_with_the_owner_command(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self._fixture(Path(temporary) / "workspace")
+
+            def snapshot():
+                with closing(sqlite3.connect(fixture.paths.database)) as connection:
+                    projection = connection.execute(
+                        "SELECT * FROM current_dependency_projection"
+                    ).fetchall()
+                    nodes = connection.execute(
+                        "SELECT * FROM current_dependency_node ORDER BY scope_key"
+                    ).fetchall()
+                    metadata = connection.execute(
+                        "SELECT current_project_commit, current_root_digest, "
+                        "transition_head_digest FROM workspace_metadata"
+                    ).fetchall()
+                    return projection, nodes, metadata
+
+            before = snapshot()
+
+            original_advance = store_module._apply_current_dependency_changes
+
+            def fail_after_projection(*args, **kwargs):
+                original_advance(*args, **kwargs)
+                raise RuntimeError("injected post-projection fault")
+
+            with patch.object(
+                store_module,
+                "_apply_current_dependency_changes",
+                side_effect=fail_after_projection,
+            ) as advance:
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    "post-projection fault",
+                ):
+                    fixture.append_branch()
+            self.assertEqual(advance.call_count, 1)
+            self.assertEqual(snapshot(), before)
+            with closing(sqlite3.connect(fixture.paths.database)) as connection:
+                self.assertIsNone(
+                    connection.execute(
+                        "SELECT 1 FROM command_result "
+                        "WHERE command_id = 'root6.branch.000011'"
+                    ).fetchone()
+                )
+
+    def test_epoch_terminal_transition_updates_authenticated_current_continuity(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self._fixture(Path(temporary) / "workspace")
+            chain = fixture.store.read_active_executive_epoch("mission.1")
+            self.assertIsNotNone(chain)
+            assert chain is not None
+            failed = prepare_direct_executive_epoch_failed_before_checkpoint_event(
+                executive_epoch_id=fixture.epoch_id,
+                mission_id="mission.1",
+                reconciliation={
+                    "stage": "goal_runtime",
+                    "failure_reason": "synthetic terminal transition",
+                },
+            )
+            outcome = fixture.store.fail_executive_epoch_before_checkpoint(
+                mission_id="mission.1",
+                executive_epoch_id=fixture.epoch_id,
+                event=failed,
+                expected_event_ordinal=int(chain[-1]["event_ordinal"]),
+                expected_event_digest=str(chain[-1]["event_digest"]),
+                lease=fixture.lease,
+                command_id="root6.epoch.fail",
+                actor="root6-fixture",
+                expected_canonical_authority_digest=fixture.authority_digest,
+            )
+            self.assertEqual(outcome.project_commit, 11)
+            self.assertIsNone(
+                fixture.store.read_active_executive_epoch("mission.1")
+            )
+            latest = fixture.store.read_latest_executive_epoch_events(
+                "mission.1"
+            )
+            self.assertEqual(latest[-1]["event_kind"], "failed_before_checkpoint")
+            with fixture.store._connection(read_only=True) as connection:
+                state = store_module._current_mission_continuity(
+                    connection,
+                    project_id="project.rh",
+                    mission_id="mission.1",
+                )
+            self.assertIsNotNone(state)
+            assert state is not None
+            self.assertIsNone(state["active_executive_epoch_id"])
+            self.assertEqual(
+                state["latest_epoch"]["event_kind"],
+                "failed_before_checkpoint",
+            )
+            fixture.store.verify_integrity()
 
     def test_unaccessed_history_waits_for_full_audit_or_exact_access(self):
         changes = {

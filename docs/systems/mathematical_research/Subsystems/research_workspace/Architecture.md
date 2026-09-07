@@ -431,11 +431,24 @@ commit or rollback and create no persisted or cross-snapshot trust state.
 Current Candidate A1 and own-root Evidence closure reads use exact indexed
 Candidate/artifact and closure-root selectors. A current A1 closure binds to
 its verified Evidence head's originating commit. Closure security checks
-select exact Evidence and shared-Blob dependencies, rather than scanning
-unrelated dispositions. Explicit access to arbitrary retained non-A1 closures
-or a selected legacy security disposition may derive one historical origin
-index; that access has no constant-work claim. A full audit reuses its existing
-origin index and one parsed security-scope map for all closures.
+verify the private current-dependency projection for each exact Evidence and
+shared-Blob scope, then validate every selected disposition against its exact
+durable rows. Authenticated nonmembership, rather than an uncommitted selector
+hit, establishes a negative current result. Current A2 selection uses the same
+pattern for one exact scope. Explicit access to arbitrary retained non-A1
+closures may still derive one historical origin index; that access has no
+constant-work claim. A full audit reuses its existing origin index and one
+parsed security-scope map for all closures.
+
+The same closed projection stores only the current Mission continuity anchors
+needed by routine Host-facing reads: latest Executive-Epoch tail, active Epoch
+identity when present, and latest checkpoint. Its root/count are part of the
+existing transition-journal digest, and it advances atomically with every
+root6 project commit. Search-tree paths prove positive or negative membership;
+selected rows and the bounded Epoch event chain remain independently checked.
+Complete audit reconstructs the entire projection from durable Store rows and
+compares exact membership and state. This derived projection is neither a
+semantic owner nor permission to trust unselected history.
 
 Still-current commit-zero typed heads inherited by verified offline9-to-10
 migration require an indexed member of that transition's authenticated cutover
@@ -447,7 +460,8 @@ so every commit-zero owner head is invalid.
 
 Root6 is one incremental authenticated transition commitment and stale-state
 token. Its fixed-size body binds current metadata, the previous project root,
-and the current transition digest. Genesis, ordinary commits, canonical rebind,
+and the current transition digest; that transition digest binds the current
+dependency root/count. Genesis, ordinary commits, canonical rebind,
 and the schema/root transition use that same meaning without an owner or
 auxiliary inventory in the root body. The existing project commits,
 transition journal, command results, and root-contract transition table retain

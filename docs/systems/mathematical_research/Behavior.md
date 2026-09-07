@@ -44,6 +44,13 @@ uses that boundary plus exact writer checks. Operations still validate each
 head, revision, Evidence, writer, checkpoint, or CAS row and authority they
 consume; successful open is not a blanket row-trust flag.
 
+Current A2, closure-security, and Mission-continuity selectors use one private
+Store projection whose root/count are committed by the current journal. A
+positive lookup verifies an authenticated search path and then its exact
+durable rows; a negative lookup is accepted only through authenticated
+nonmembership. The projection advances atomically with each root6 command and
+has no mathematical, Candidate, Admission, canonical, or lifecycle authority.
+
 `verify_integrity()` remains the complete explicit Store audit and remains part
 of backup, restore, and migration. Unrelated unaccessed historical corruption
 may be discovered only by exact access or this audit. Historical audit failure

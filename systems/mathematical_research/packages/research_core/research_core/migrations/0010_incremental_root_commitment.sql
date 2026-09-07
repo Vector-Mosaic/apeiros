@@ -114,7 +114,7 @@ ALTER TABLE workspace_root_contract_transition_v10
 RENAME TO workspace_root_contract_transition;
 
 -- Immutable membership projection of the verified 9->10 source. Its sole
--- authority is the root/count in the existing transition authorization.
+-- authority is the root/count in the existing transition-journal digest.
 CREATE TABLE workspace_root_transition_retained_head (
     transition_id TEXT NOT NULL,
     kind TEXT NOT NULL,
@@ -134,6 +134,68 @@ CREATE TABLE workspace_root_transition_retained_head (
 -- Root6 binds exact new typed-row digests through the existing transition
 -- journal. Historical journal rows retain NULL and their original digest body.
 ALTER TABLE transition_journal ADD COLUMN changed_head_rows_json TEXT;
+
+-- One private, closed current-dependency projection supports authenticated
+-- positive and negative lookups without turning routine work into a retained-
+-- history scan.  It is an AVL search tree over only the Store-owned dependency
+-- families named below.  Its current root/count ride in the existing journal;
+-- neither table is a journal, semantic authority, or historical witness.
+CREATE TABLE current_dependency_node (
+    scope_key TEXT PRIMARY KEY CHECK (length(scope_key) = 64),
+    family TEXT NOT NULL CHECK (family IN (
+        'a2_scope',
+        'security_evidence',
+        'security_blob',
+        'security_tombstone',
+        'mission_continuity'
+    )),
+    scope_json TEXT NOT NULL,
+    state_json TEXT NOT NULL,
+    state_digest TEXT NOT NULL CHECK (length(state_digest) = 64),
+    left_scope_key TEXT,
+    left_digest TEXT,
+    left_height INTEGER NOT NULL CHECK (left_height >= 0),
+    right_scope_key TEXT,
+    right_digest TEXT,
+    right_height INTEGER NOT NULL CHECK (right_height >= 0),
+    height INTEGER NOT NULL CHECK (height > 0),
+    subtree_digest TEXT NOT NULL CHECK (length(subtree_digest) = 64),
+    CHECK (
+        (left_scope_key IS NULL AND left_digest IS NULL AND left_height = 0)
+        OR
+        (length(left_scope_key) = 64 AND length(left_digest) = 64 AND left_height > 0)
+    ),
+    CHECK (
+        (right_scope_key IS NULL AND right_digest IS NULL AND right_height = 0)
+        OR
+        (length(right_scope_key) = 64 AND length(right_digest) = 64 AND right_height > 0)
+    ),
+    CHECK (left_scope_key IS NULL OR left_scope_key != scope_key),
+    CHECK (right_scope_key IS NULL OR right_scope_key != scope_key)
+);
+
+CREATE TABLE current_dependency_projection (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    project_id TEXT NOT NULL,
+    current_project_commit INTEGER NOT NULL CHECK (current_project_commit >= 0),
+    root_scope_key TEXT CHECK (
+        root_scope_key IS NULL OR length(root_scope_key) = 64
+    ),
+    root_digest TEXT NOT NULL CHECK (length(root_digest) = 64),
+    entry_count INTEGER NOT NULL CHECK (entry_count >= 0),
+    FOREIGN KEY (project_id) REFERENCES workspace_metadata(project_id)
+);
+
+ALTER TABLE transition_journal
+ADD COLUMN current_dependency_root_digest TEXT CHECK (
+    current_dependency_root_digest IS NULL
+    OR length(current_dependency_root_digest) = 64
+);
+ALTER TABLE transition_journal
+ADD COLUMN current_dependency_entry_count INTEGER CHECK (
+    current_dependency_entry_count IS NULL
+    OR current_dependency_entry_count >= 0
+);
 
 CREATE UNIQUE INDEX transition_journal_project_commit
 ON transition_journal(project_commit_no);

@@ -3417,6 +3417,42 @@ def _active_executive_epoch_chains_from_connection(
     return tuple(result)
 
 
+def _operation_active_executive_epoch_chains(
+    connection: sqlite3.Connection,
+    mission_id: str,
+) -> tuple[tuple[Mapping[str, Any], ...], ...]:
+    metadata = connection.execute(
+        "SELECT project_id, root_digest_version FROM workspace_metadata "
+        "WHERE singleton = 1"
+    ).fetchone()
+    if metadata is not None and int(metadata["root_digest_version"]) == 6:
+        chain = _current_mission_epoch_chain(
+            connection,
+            project_id=str(metadata["project_id"]),
+            mission_id=mission_id,
+            active_only=True,
+        )
+        return () if not chain else (chain,)
+    return _active_executive_epoch_chains_from_connection(connection, mission_id)
+
+
+def _operation_latest_mission_checkpoint(
+    connection: sqlite3.Connection,
+    mission_id: str,
+) -> Mapping[str, Any] | None:
+    metadata = connection.execute(
+        "SELECT project_id, root_digest_version FROM workspace_metadata "
+        "WHERE singleton = 1"
+    ).fetchone()
+    if metadata is not None and int(metadata["root_digest_version"]) == 6:
+        return _current_mission_checkpoint(
+            connection,
+            project_id=str(metadata["project_id"]),
+            mission_id=mission_id,
+        )
+    return _latest_mission_checkpoint_from_connection(connection, mission_id)
+
+
 def _authorized_mission_root(
     connection: sqlite3.Connection,
     chain: Sequence[Mapping[str, Any]],
@@ -3957,7 +3993,7 @@ def _validate_successor_epoch_transaction(
             raise WorkspaceIntegrityError(
                 "Mission reauthorization must bind only its exact predecessor"
             )
-        if _active_executive_epoch_chains_from_connection(connection, mission_id):
+        if _operation_active_executive_epoch_chains(connection, mission_id):
             raise StaleCommandError(
                 "Mission reauthorization requires no authorized or bound Executive Epoch"
             )
@@ -4022,7 +4058,7 @@ def _validate_successor_epoch_transaction(
             raise WorkspaceIntegrityError(
                 "model migration must bind only one exact Mission predecessor"
             )
-        if _active_executive_epoch_chains_from_connection(connection, mission_id):
+        if _operation_active_executive_epoch_chains(connection, mission_id):
             raise StaleCommandError(
                 "model migration requires no authorized or bound Executive Epoch"
             )
@@ -4257,7 +4293,7 @@ def _validate_successor_epoch_transaction(
                 raise StaleCommandError(
                     "Executive Epoch authorization identity already exists"
                 )
-            if _active_executive_epoch_chains_from_connection(connection, mission_id):
+            if _operation_active_executive_epoch_chains(connection, mission_id):
                 raise StaleCommandError(
                     "Mission already has a nonterminal Executive Epoch"
                 )
@@ -4279,7 +4315,7 @@ def _validate_successor_epoch_transaction(
                 nullable=True,
             )
             if predecessor != _checkpoint_reference_for_row(
-                _latest_mission_checkpoint_from_connection(connection, mission_id)
+                _operation_latest_mission_checkpoint(connection, mission_id)
             ):
                 raise StaleCommandError(
                     "Executive Epoch authorization predecessor checkpoint is stale"
@@ -5771,6 +5807,778 @@ def _require_retained_genesis_revision(
     key = (object_id.kind, object_id.value, int(row["revision"]))
     if journal_index.legacy_prefix_digests.get(key) != str(row["payload_digest"]):
         raise WorkspaceIntegrityError("typed revision is not an authenticated retained genesis prefix")
+
+
+_CURRENT_DEPENDENCY_FAMILIES = frozenset(
+    {
+        "a2_scope",
+        "security_evidence",
+        "security_blob",
+        "security_tombstone",
+        "mission_continuity",
+    }
+)
+_CURRENT_DEPENDENCY_EMPTY_ROOT = _digest(
+    b"mathematical_research.current_dependency.empty.v1\x00"
+)
+
+
+@dataclass(slots=True)
+class _CurrentDependencyNode:
+    """One private AVL node in the closed current-dependency projection."""
+
+    scope_key: str
+    family: str
+    scope_json: str
+    state_json: str
+    state_digest: str
+    left_scope_key: str | None = None
+    left_digest: str | None = None
+    left_height: int = 0
+    right_scope_key: str | None = None
+    right_digest: str | None = None
+    right_height: int = 0
+    height: int = 1
+    subtree_digest: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class _CurrentDependencyProjection:
+    project_id: str
+    current_project_commit: int
+    root_scope_key: str | None
+    root_digest: str
+    entry_count: int
+
+
+def _current_dependency_scope_key(
+    project_id: str,
+    family: str,
+    scope: Mapping[str, Any],
+) -> str:
+    if family not in _CURRENT_DEPENDENCY_FAMILIES:
+        raise WorkspaceIntegrityError("current dependency family is not closed")
+    if not isinstance(scope, Mapping):
+        raise WorkspaceIntegrityError("current dependency scope is not an object")
+    expected_keys = {
+        "a2_scope": {"scope_id"},
+        "security_evidence": {"evidence_id", "revision"},
+        "security_blob": {"blob_sha256"},
+        "security_tombstone": {"tombstone_id"},
+        "mission_continuity": {"mission_id"},
+    }[family]
+    if set(scope) != expected_keys:
+        raise WorkspaceIntegrityError(
+            "current dependency scope has the wrong closed shape"
+        )
+    for key in expected_keys - {"revision"}:
+        value = scope[key]
+        if not isinstance(value, str) or not value:
+            raise WorkspaceIntegrityError(
+                "current dependency scope identity is not nonblank text"
+            )
+    if family == "security_blob" and re.fullmatch(
+        r"[0-9a-f]{64}",
+        str(scope["blob_sha256"]),
+    ) is None:
+        raise WorkspaceIntegrityError(
+            "current dependency Blob scope is not lowercase SHA-256"
+        )
+    if family == "security_evidence" and (
+        type(scope["revision"]) is not int or scope["revision"] < 1
+    ):
+        raise WorkspaceIntegrityError(
+            "current dependency Evidence revision is not positive"
+        )
+    return _digest(
+        b"mathematical_research.current_dependency.key.v1\x00"
+        + canonical_json_bytes(
+            {
+                "project_id": _require_text(project_id, "project_id"),
+                "family": family,
+                "scope": scope,
+            }
+        )
+    )
+
+
+def _current_dependency_node_digest(
+    project_id: str,
+    node: _CurrentDependencyNode,
+) -> str:
+    left = (
+        None
+        if node.left_scope_key is None
+        else {
+            "scope_key": node.left_scope_key,
+            "digest": node.left_digest,
+            "height": node.left_height,
+        }
+    )
+    right = (
+        None
+        if node.right_scope_key is None
+        else {
+            "scope_key": node.right_scope_key,
+            "digest": node.right_digest,
+            "height": node.right_height,
+        }
+    )
+    return _digest(
+        b"mathematical_research.current_dependency.node.v1\x00"
+        + canonical_json_bytes(
+            {
+                "project_id": project_id,
+                "scope_key": node.scope_key,
+                "family": node.family,
+                "scope": loads_strict_json_object(node.scope_json),
+                "state_digest": node.state_digest,
+                "left": left,
+                "right": right,
+                "height": node.height,
+            }
+        )
+    )
+
+
+def _current_dependency_node_from_row(
+    project_id: str,
+    row: sqlite3.Row,
+) -> _CurrentDependencyNode:
+    try:
+        node = _CurrentDependencyNode(
+            scope_key=str(row["scope_key"]),
+            family=str(row["family"]),
+            scope_json=str(row["scope_json"]),
+            state_json=str(row["state_json"]),
+            state_digest=str(row["state_digest"]),
+            left_scope_key=(
+                None
+                if row["left_scope_key"] is None
+                else str(row["left_scope_key"])
+            ),
+            left_digest=(
+                None if row["left_digest"] is None else str(row["left_digest"])
+            ),
+            left_height=int(row["left_height"]),
+            right_scope_key=(
+                None
+                if row["right_scope_key"] is None
+                else str(row["right_scope_key"])
+            ),
+            right_digest=(
+                None if row["right_digest"] is None else str(row["right_digest"])
+            ),
+            right_height=int(row["right_height"]),
+            height=int(row["height"]),
+            subtree_digest=str(row["subtree_digest"]),
+        )
+        scope = loads_strict_json_object(node.scope_json)
+        state = loads_strict_json_object(node.state_json)
+        left_absent = (
+            node.left_scope_key is None
+            and node.left_digest is None
+            and node.left_height == 0
+        )
+        right_absent = (
+            node.right_scope_key is None
+            and node.right_digest is None
+            and node.right_height == 0
+        )
+        left_present = (
+            isinstance(node.left_scope_key, str)
+            and re.fullmatch(r"[0-9a-f]{64}", node.left_scope_key) is not None
+            and isinstance(node.left_digest, str)
+            and re.fullmatch(r"[0-9a-f]{64}", node.left_digest) is not None
+            and node.left_height > 0
+            and node.left_scope_key < node.scope_key
+        )
+        right_present = (
+            isinstance(node.right_scope_key, str)
+            and re.fullmatch(r"[0-9a-f]{64}", node.right_scope_key) is not None
+            and isinstance(node.right_digest, str)
+            and re.fullmatch(r"[0-9a-f]{64}", node.right_digest) is not None
+            and node.right_height > 0
+            and node.right_scope_key > node.scope_key
+        )
+        if (
+            node.family not in _CURRENT_DEPENDENCY_FAMILIES
+            or re.fullmatch(r"[0-9a-f]{64}", node.scope_key) is None
+            or canonical_payload(scope).text != node.scope_json
+            or canonical_payload(state).text != node.state_json
+            or canonical_payload(state).sha256 != node.state_digest
+            or _current_dependency_scope_key(project_id, node.family, scope)
+            != node.scope_key
+            or not (left_absent or left_present)
+            or not (right_absent or right_present)
+            or node.height != 1 + max(node.left_height, node.right_height)
+            or abs(node.left_height - node.right_height) > 1
+            or _current_dependency_node_digest(project_id, node)
+            != node.subtree_digest
+        ):
+            raise ValueError("node fields, balance, or digest are stale")
+    except (KeyError, TypeError, ValueError, UnicodeDecodeError) as exc:
+        raise WorkspaceIntegrityError(
+            "current dependency node is invalid: " + str(exc)
+        ) from exc
+    return node
+
+
+def _new_current_dependency_node(
+    project_id: str,
+    family: str,
+    scope: Mapping[str, Any],
+    state: Mapping[str, Any],
+) -> _CurrentDependencyNode:
+    scope_payload = canonical_payload(scope)
+    state_payload = canonical_payload(state)
+    node = _CurrentDependencyNode(
+        scope_key=_current_dependency_scope_key(project_id, family, scope),
+        family=family,
+        scope_json=scope_payload.text,
+        state_json=state_payload.text,
+        state_digest=state_payload.sha256,
+    )
+    node.subtree_digest = _current_dependency_node_digest(project_id, node)
+    return node
+
+
+class _CurrentDependencyMutation:
+    """Transaction-local mutation of the one closed authenticated projection."""
+
+    def __init__(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        project_id: str,
+        root_scope_key: str | None,
+        entry_count: int,
+    ) -> None:
+        self.connection = connection
+        self.project_id = project_id
+        self.root_scope_key = root_scope_key
+        self.entry_count = entry_count
+        self._cache: dict[str, _CurrentDependencyNode] = {}
+        self._dirty: set[str] = set()
+        self._deleted: set[str] = set()
+
+    def _load(self, scope_key: str) -> _CurrentDependencyNode:
+        if scope_key in self._deleted:
+            raise WorkspaceIntegrityError(
+                "current dependency mutation references a deleted node"
+            )
+        cached = self._cache.get(scope_key)
+        if cached is not None:
+            return cached
+        row = self.connection.execute(
+            "SELECT * FROM current_dependency_node WHERE scope_key = ?",
+            (scope_key,),
+        ).fetchone()
+        if row is None:
+            raise WorkspaceIntegrityError(
+                "current dependency projection references an absent node"
+            )
+        node = _current_dependency_node_from_row(self.project_id, row)
+        self._cache[scope_key] = node
+        return node
+
+    def _summary(self, scope_key: str | None) -> tuple[str | None, int]:
+        if scope_key is None:
+            return None, 0
+        node = self._load(scope_key)
+        return node.subtree_digest, node.height
+
+    def _recompute(self, node: _CurrentDependencyNode) -> None:
+        node.left_digest, node.left_height = self._summary(node.left_scope_key)
+        node.right_digest, node.right_height = self._summary(node.right_scope_key)
+        node.height = 1 + max(node.left_height, node.right_height)
+        node.subtree_digest = _current_dependency_node_digest(
+            self.project_id,
+            node,
+        )
+        self._dirty.add(node.scope_key)
+
+    def _rotate_left(self, root: _CurrentDependencyNode) -> str:
+        pivot_key = root.right_scope_key
+        if pivot_key is None:
+            raise WorkspaceIntegrityError("current dependency AVL left rotation is empty")
+        pivot = self._load(pivot_key)
+        root.right_scope_key = pivot.left_scope_key
+        self._recompute(root)
+        pivot.left_scope_key = root.scope_key
+        self._recompute(pivot)
+        return pivot.scope_key
+
+    def _rotate_right(self, root: _CurrentDependencyNode) -> str:
+        pivot_key = root.left_scope_key
+        if pivot_key is None:
+            raise WorkspaceIntegrityError("current dependency AVL right rotation is empty")
+        pivot = self._load(pivot_key)
+        root.left_scope_key = pivot.right_scope_key
+        self._recompute(root)
+        pivot.right_scope_key = root.scope_key
+        self._recompute(pivot)
+        return pivot.scope_key
+
+    def _rebalance(self, scope_key: str) -> str:
+        node = self._load(scope_key)
+        self._recompute(node)
+        balance = node.left_height - node.right_height
+        if balance > 1:
+            left = self._load(str(node.left_scope_key))
+            if left.left_height < left.right_height:
+                node.left_scope_key = self._rotate_left(left)
+                self._recompute(node)
+            return self._rotate_right(node)
+        if balance < -1:
+            right = self._load(str(node.right_scope_key))
+            if right.right_height < right.left_height:
+                node.right_scope_key = self._rotate_right(right)
+                self._recompute(node)
+            return self._rotate_left(node)
+        return node.scope_key
+
+    def _insert(
+        self,
+        root_key: str | None,
+        incoming: _CurrentDependencyNode,
+    ) -> tuple[str, bool]:
+        if root_key is None:
+            self._cache[incoming.scope_key] = incoming
+            self._dirty.add(incoming.scope_key)
+            return incoming.scope_key, True
+        root = self._load(root_key)
+        if incoming.scope_key == root.scope_key:
+            if (
+                incoming.family != root.family
+                or incoming.scope_json != root.scope_json
+            ):
+                raise WorkspaceIntegrityError(
+                    "current dependency scope-key collision changed identity"
+                )
+            root.state_json = incoming.state_json
+            root.state_digest = incoming.state_digest
+            self._recompute(root)
+            return root.scope_key, False
+        if incoming.scope_key < root.scope_key:
+            root.left_scope_key, added = self._insert(
+                root.left_scope_key,
+                incoming,
+            )
+        else:
+            root.right_scope_key, added = self._insert(
+                root.right_scope_key,
+                incoming,
+            )
+        return self._rebalance(root.scope_key), added
+
+    def _pop_min(self, root_key: str) -> tuple[str | None, _CurrentDependencyNode]:
+        root = self._load(root_key)
+        if root.left_scope_key is None:
+            return root.right_scope_key, root
+        root.left_scope_key, minimum = self._pop_min(root.left_scope_key)
+        return self._rebalance(root.scope_key), minimum
+
+    def _delete(self, root_key: str | None, scope_key: str) -> tuple[str | None, bool]:
+        if root_key is None:
+            return None, False
+        root = self._load(root_key)
+        if scope_key < root.scope_key:
+            root.left_scope_key, removed = self._delete(
+                root.left_scope_key,
+                scope_key,
+            )
+            return (
+                (self._rebalance(root.scope_key) if removed else root.scope_key),
+                removed,
+            )
+        if scope_key > root.scope_key:
+            root.right_scope_key, removed = self._delete(
+                root.right_scope_key,
+                scope_key,
+            )
+            return (
+                (self._rebalance(root.scope_key) if removed else root.scope_key),
+                removed,
+            )
+        replacement: str | None
+        if root.left_scope_key is None:
+            replacement = root.right_scope_key
+        elif root.right_scope_key is None:
+            replacement = root.left_scope_key
+        else:
+            right_without_minimum, successor = self._pop_min(root.right_scope_key)
+            successor.left_scope_key = root.left_scope_key
+            successor.right_scope_key = right_without_minimum
+            replacement = self._rebalance(successor.scope_key)
+        self._deleted.add(root.scope_key)
+        self._dirty.discard(root.scope_key)
+        return replacement, True
+
+    def set(
+        self,
+        family: str,
+        scope: Mapping[str, Any],
+        state: Mapping[str, Any] | None,
+    ) -> None:
+        scope_key = _current_dependency_scope_key(
+            self.project_id,
+            family,
+            scope,
+        )
+        if state is None:
+            self.root_scope_key, removed = self._delete(
+                self.root_scope_key,
+                scope_key,
+            )
+            if removed:
+                self.entry_count -= 1
+            return
+        incoming = _new_current_dependency_node(
+            self.project_id,
+            family,
+            scope,
+            state,
+        )
+        self.root_scope_key, added = self._insert(
+            self.root_scope_key,
+            incoming,
+        )
+        if added:
+            self.entry_count += 1
+
+    def flush(self) -> tuple[str | None, str, int]:
+        for scope_key in sorted(self._deleted):
+            self.connection.execute(
+                "DELETE FROM current_dependency_node WHERE scope_key = ?",
+                (scope_key,),
+            )
+        columns = (
+            "scope_key",
+            "family",
+            "scope_json",
+            "state_json",
+            "state_digest",
+            "left_scope_key",
+            "left_digest",
+            "left_height",
+            "right_scope_key",
+            "right_digest",
+            "right_height",
+            "height",
+            "subtree_digest",
+        )
+        update_columns = tuple(column for column in columns if column != "scope_key")
+        for scope_key in sorted(self._dirty - self._deleted):
+            node = self._load(scope_key)
+            self.connection.execute(
+                "INSERT INTO current_dependency_node("
+                + ", ".join(columns)
+                + ") VALUES ("
+                + ", ".join("?" for _ in columns)
+                + ") ON CONFLICT(scope_key) DO UPDATE SET "
+                + ", ".join(
+                    f"{column} = excluded.{column}" for column in update_columns
+                ),
+                tuple(getattr(node, column) for column in columns),
+            )
+        if self.entry_count < 0:
+            raise WorkspaceIntegrityError(
+                "current dependency projection count became negative"
+            )
+        if self.root_scope_key is None:
+            if self.entry_count != 0:
+                raise WorkspaceIntegrityError(
+                    "current dependency empty root has nonzero membership"
+                )
+            return None, _CURRENT_DEPENDENCY_EMPTY_ROOT, 0
+        root = self._load(self.root_scope_key)
+        if self.entry_count == 0:
+            raise WorkspaceIntegrityError(
+                "current dependency nonempty root has zero membership"
+            )
+        return root.scope_key, root.subtree_digest, self.entry_count
+
+
+def _current_dependency_projection_from_connection(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+) -> _CurrentDependencyProjection:
+    row = connection.execute(
+        "SELECT * FROM current_dependency_projection WHERE singleton = 1"
+    ).fetchone()
+    if row is None:
+        raise WorkspaceIntegrityError("current dependency projection is absent")
+    try:
+        projection = _CurrentDependencyProjection(
+            project_id=str(row["project_id"]),
+            current_project_commit=int(row["current_project_commit"]),
+            root_scope_key=(
+                None
+                if row["root_scope_key"] is None
+                else str(row["root_scope_key"])
+            ),
+            root_digest=str(row["root_digest"]),
+            entry_count=int(row["entry_count"]),
+        )
+        if (
+            projection.project_id != project_id
+            or projection.current_project_commit < 0
+            or projection.entry_count < 0
+            or re.fullmatch(r"[0-9a-f]{64}", projection.root_digest) is None
+            or (
+                projection.root_scope_key is None
+                and (
+                    projection.entry_count != 0
+                    or projection.root_digest != _CURRENT_DEPENDENCY_EMPTY_ROOT
+                )
+            )
+            or (
+                projection.root_scope_key is not None
+                and (
+                    projection.entry_count == 0
+                    or re.fullmatch(
+                        r"[0-9a-f]{64}", projection.root_scope_key
+                    )
+                    is None
+                )
+            )
+        ):
+            raise ValueError("projection envelope is stale")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise WorkspaceIntegrityError(
+            "current dependency projection is invalid: " + str(exc)
+        ) from exc
+    return projection
+
+
+def _initialize_current_dependency_projection(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    current_project_commit: int,
+) -> None:
+    if (
+        connection.execute(
+            "SELECT 1 FROM current_dependency_projection LIMIT 1"
+        ).fetchone()
+        is not None
+        or connection.execute(
+            "SELECT 1 FROM current_dependency_node LIMIT 1"
+        ).fetchone()
+        is not None
+    ):
+        raise WorkspaceIntegrityError(
+            "current dependency projection is already initialized"
+        )
+    connection.execute(
+        "INSERT INTO current_dependency_projection("
+        "singleton, project_id, current_project_commit, root_scope_key, "
+        "root_digest, entry_count) VALUES (1, ?, ?, NULL, ?, 0)",
+        (project_id, current_project_commit, _CURRENT_DEPENDENCY_EMPTY_ROOT),
+    )
+
+
+def _apply_current_dependency_changes(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    previous_project_commit: int,
+    current_project_commit: int,
+    changes: Sequence[tuple[str, Mapping[str, Any], Mapping[str, Any] | None]],
+) -> _CurrentDependencyProjection:
+    projection = _current_dependency_projection_from_connection(
+        connection,
+        project_id=project_id,
+    )
+    if (
+        projection.current_project_commit != previous_project_commit
+        or current_project_commit != previous_project_commit + 1
+    ):
+        raise WorkspaceIntegrityError(
+            "current dependency projection commit predecessor is stale"
+        )
+    unique: dict[
+        str,
+        tuple[str, Mapping[str, Any], Mapping[str, Any] | None],
+    ] = {}
+    for family, scope, state in changes:
+        key = _current_dependency_scope_key(project_id, family, scope)
+        existing = unique.get(key)
+        candidate = (family, scope, state)
+        if existing is not None and canonical_payload(existing).sha256 != canonical_payload(candidate).sha256:
+            raise WorkspaceIntegrityError(
+                "one current dependency transaction changed the same scope twice"
+            )
+        unique[key] = candidate
+    mutation = _CurrentDependencyMutation(
+        connection,
+        project_id=project_id,
+        root_scope_key=projection.root_scope_key,
+        entry_count=projection.entry_count,
+    )
+    for scope_key in sorted(unique):
+        family, scope, state = unique[scope_key]
+        mutation.set(family, scope, state)
+    root_scope_key, root_digest, entry_count = mutation.flush()
+    connection.execute(
+        "UPDATE current_dependency_projection SET current_project_commit = ?, "
+        "root_scope_key = ?, root_digest = ?, entry_count = ? WHERE singleton = 1",
+        (
+            current_project_commit,
+            root_scope_key,
+            root_digest,
+            entry_count,
+        ),
+    )
+    if int(connection.execute("SELECT changes()").fetchone()[0]) != 1:
+        raise WorkspaceIntegrityError(
+            "current dependency projection envelope changed unexpectedly"
+        )
+    return _CurrentDependencyProjection(
+        project_id=project_id,
+        current_project_commit=current_project_commit,
+        root_scope_key=root_scope_key,
+        root_digest=root_digest,
+        entry_count=entry_count,
+    )
+
+
+def _replace_current_dependency_projection(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    current_project_commit: int,
+    entries: Sequence[tuple[str, Mapping[str, Any], Mapping[str, Any]]],
+) -> _CurrentDependencyProjection:
+    _initialize_current_dependency_projection(
+        connection,
+        project_id=project_id,
+        current_project_commit=current_project_commit - 1,
+    )
+    return _apply_current_dependency_changes(
+        connection,
+        project_id=project_id,
+        previous_project_commit=current_project_commit - 1,
+        current_project_commit=current_project_commit,
+        changes=entries,
+    )
+
+
+def _require_current_dependency_projection_binding(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    project_commit_no: int,
+    journal: _ValidatedTransitionJournalRow | None,
+) -> _CurrentDependencyProjection:
+    projection = _current_dependency_projection_from_connection(
+        connection,
+        project_id=project_id,
+    )
+    if projection.current_project_commit != project_commit_no:
+        raise WorkspaceIntegrityError(
+            "current dependency projection is bound to another project commit"
+        )
+    if project_commit_no == 0:
+        if (
+            journal is not None
+            or projection.root_scope_key is not None
+            or projection.root_digest != _CURRENT_DEPENDENCY_EMPTY_ROOT
+            or projection.entry_count != 0
+            or connection.execute(
+                "SELECT 1 FROM current_dependency_node LIMIT 1"
+            ).fetchone()
+            is not None
+        ):
+            raise WorkspaceIntegrityError(
+                "fresh root6 genesis has nonempty current dependencies"
+            )
+        return projection
+    if journal is None or (
+        journal.current_dependency_root_digest != projection.root_digest
+        or journal.current_dependency_entry_count != projection.entry_count
+    ):
+        raise WorkspaceIntegrityError(
+            "current dependency projection differs from its transition commitment"
+        )
+    return projection
+
+
+def _current_dependency_lookup(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    family: str,
+    scope: Mapping[str, Any],
+) -> Mapping[str, Any] | None:
+    metadata = connection.execute(
+        "SELECT current_project_commit FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()
+    if metadata is None:
+        raise WorkspaceIntegrityError("current dependency lookup lacks metadata")
+    commit_no = int(metadata["current_project_commit"])
+    journal = _validated_commit_envelope(
+        connection,
+        project_id=project_id,
+        commit_no=commit_no,
+    )
+    projection = _require_current_dependency_projection_binding(
+        connection,
+        project_id=project_id,
+        project_commit_no=commit_no,
+        journal=journal,
+    )
+    target_key = _current_dependency_scope_key(project_id, family, scope)
+    expected_key = projection.root_scope_key
+    expected_digest = projection.root_digest
+    lower: str | None = None
+    upper: str | None = None
+    seen: set[str] = set()
+    while expected_key is not None:
+        if expected_key in seen:
+            raise WorkspaceIntegrityError("current dependency projection contains a cycle")
+        seen.add(expected_key)
+        row = connection.execute(
+            "SELECT * FROM current_dependency_node WHERE scope_key = ?",
+            (expected_key,),
+        ).fetchone()
+        if row is None:
+            raise WorkspaceIntegrityError(
+                "current dependency proof references an absent node"
+            )
+        node = _current_dependency_node_from_row(project_id, row)
+        if (
+            node.subtree_digest != expected_digest
+            or (lower is not None and node.scope_key <= lower)
+            or (upper is not None and node.scope_key >= upper)
+        ):
+            raise WorkspaceIntegrityError(
+                "current dependency proof path is stale or unordered"
+            )
+        if target_key == node.scope_key:
+            if (
+                node.family != family
+                or canonical_payload(scope).text != node.scope_json
+            ):
+                raise WorkspaceIntegrityError(
+                    "current dependency scope-key collision changed identity"
+                )
+            return deep_freeze(loads_strict_json_object(node.state_json))
+        if target_key < node.scope_key:
+            upper = node.scope_key
+            expected_key = node.left_scope_key
+            expected_digest = node.left_digest or _CURRENT_DEPENDENCY_EMPTY_ROOT
+        else:
+            lower = node.scope_key
+            expected_key = node.right_scope_key
+            expected_digest = node.right_digest or _CURRENT_DEPENDENCY_EMPTY_ROOT
+    if expected_digest != _CURRENT_DEPENDENCY_EMPTY_ROOT:
+        raise WorkspaceIntegrityError(
+            "current dependency nonmembership proof has a nonempty child"
+        )
+    return None
 
 
 def _typed_head_from_connection(
@@ -7943,21 +8751,34 @@ def _candidate_a1_material(
                 "Candidate A1 resolution does not bind its exact persisted Decision"
             )
 
-    scope_set = set(scope)
-    for row in connection.execute(
-        "SELECT h.hold_id, h.exact_scope_json FROM hold h "
-        "JOIN alert_event e ON e.alert_id = h.alert_id "
-        "WHERE e.severity = 'A2' AND h.lifecycle = 'open' "
-        "AND NOT EXISTS(SELECT 1 FROM hold_resolution r WHERE r.hold_id = h.hold_id)"
-    ):
-        a2_scope = _load_canonical_hold_scope(
-            str(row["exact_scope_json"]),
-            label="A2 hold scope",
-        )
-        if scope_set.intersection(a2_scope):
-            raise StaleCommandError(
-                "Candidate A1 binding intersects an unresolved A2 integrity hold"
+    if int(metadata["root_digest_version"]) == 6 and journal_index is None:
+        for scope_id in scope:
+            if _current_a2_scope_holds(
+                connection,
+                project_id=store.project_id,
+                scope_id=scope_id,
+            ):
+                raise StaleCommandError(
+                    "Candidate A1 binding intersects an unresolved A2 integrity hold"
+                )
+    else:
+        scope_set = set(scope)
+        for row in connection.execute(
+            "SELECT h.hold_id, h.exact_scope_json FROM hold h "
+            "JOIN alert_event e ON e.alert_id = h.alert_id "
+            "WHERE e.severity = 'A2' AND h.lifecycle = 'open' "
+            "AND NOT EXISTS("
+            "SELECT 1 FROM hold_resolution r WHERE r.hold_id = h.hold_id"
+            ")"
+        ):
+            a2_scope = _load_canonical_hold_scope(
+                str(row["exact_scope_json"]),
+                label="A2 hold scope",
             )
+            if scope_set.intersection(a2_scope):
+                raise StaleCommandError(
+                    "Candidate A1 binding intersects an unresolved A2 integrity hold"
+                )
 
     return {
         "package_digest": validated["package_sha256"],
@@ -9031,6 +9852,22 @@ def _current_admitted_result_from_connection(
             if changed_head_rows != [] or str(row["changed_head_rows_json"]) != "[]":
                 raise WorkspaceIntegrityError("admitted-result projection changed typed-row state")
             transition_body["changed_head_rows_digest"] = canonical_payload(changed_head_rows).sha256
+        if (
+            "current_dependency_root_digest" in row.keys()
+            and row["current_dependency_root_digest"] is not None
+        ):
+            dependency_root = str(row["current_dependency_root_digest"])
+            dependency_count = row["current_dependency_entry_count"]
+            if (
+                re.fullmatch(r"[0-9a-f]{64}", dependency_root) is None
+                or type(dependency_count) is not int
+                or dependency_count < 0
+            ):
+                raise WorkspaceIntegrityError(
+                    "admitted-result current-dependency commitment is invalid"
+                )
+            transition_body["current_dependency_root_digest"] = dependency_root
+            transition_body["current_dependency_entry_count"] = dependency_count
         if _digest(canonical_json_bytes(transition_body)) != str(
             row["digest_sha256"]
         ):
@@ -10487,6 +11324,8 @@ def _apply_schema_root_transition(
         "target_migration_set_digest": transition.target_migration_set_digest,
         "target_schema_object_digest": transition.target_schema_object_digest,
     }
+    commit_no = transition.source_project_commit + 1
+    dependency_projection: _CurrentDependencyProjection | None = None
     if target_root == 6:
         retained_root, retained_rows = _retained_head_set(transition.project_id, transition.retained_heads)
         if connection.execute("SELECT 1 FROM workspace_root_transition_retained_head LIMIT 1").fetchone():
@@ -10498,6 +11337,15 @@ def _apply_schema_root_transition(
                 tuple(binding.values()),
             )
         authorization.update(retained_head_root=retained_root, retained_head_count=len(retained_rows))
+        dependency_projection = _replace_current_dependency_projection(
+            connection,
+            project_id=transition.project_id,
+            current_project_commit=commit_no,
+            entries=_derive_current_dependency_entries(
+                connection,
+                project_id=transition.project_id,
+            ),
+        )
     authorization_payload = canonical_payload(authorization)
     request_digest = _digest(
         canonical_json_bytes(
@@ -10507,7 +11355,6 @@ def _apply_schema_root_transition(
             }
         )
     )
-    commit_no = transition.source_project_commit + 1
     journal_body = {
         "sequence_no": transition.journal_sequence,
         "project_id": transition.project_id,
@@ -10527,6 +11374,13 @@ def _apply_schema_root_transition(
     }
     if target_root == 6:
         journal_body["changed_head_rows_digest"] = _digest(canonical_json_bytes([]))
+        assert dependency_projection is not None
+        journal_body["current_dependency_root_digest"] = (
+            dependency_projection.root_digest
+        )
+        journal_body["current_dependency_entry_count"] = (
+            dependency_projection.entry_count
+        )
     journal_digest = _digest(canonical_json_bytes(journal_body))
     connection.execute(
         "INSERT INTO project_commit("
@@ -10552,9 +11406,14 @@ def _apply_schema_root_transition(
         "auxiliary_writes_json, auxiliary_writes_digest, "
         "evidence_head_advances_json, evidence_head_advances_digest, "
         "authorization_json, canonical_effect, predecessor_digest, created_at, "
-        + ("changed_head_rows_json, " if target_root == 6 else "")
+        + (
+            "changed_head_rows_json, current_dependency_root_digest, "
+            "current_dependency_entry_count, "
+            if target_root == 6
+            else ""
+        )
         + "digest_sha256) VALUES ("
-        + ", ".join("?" for _ in range(19 if target_root == 6 else 18)) + ")",
+        + ", ".join("?" for _ in range(21 if target_root == 6 else 18)) + ")",
         (
             transition.journal_sequence,
             transition.project_id,
@@ -10573,7 +11432,15 @@ def _apply_schema_root_transition(
             "none",
             transition.source_transition_head_digest,
             transition.created_at,
-            *(("[]",) if target_root == 6 else ()),
+            *(
+                (
+                    "[]",
+                    dependency_projection.root_digest,
+                    dependency_projection.entry_count,
+                )
+                if target_root == 6 and dependency_projection is not None
+                else ()
+            ),
             journal_digest,
         ),
     )
@@ -10970,6 +11837,14 @@ def _validated_schema_root_transition(
     }
     if target_root == 6:
         expected_journal_body["changed_head_rows_digest"] = _digest(canonical_json_bytes([]))
+        dependency_root = validated_journal.current_dependency_root_digest
+        dependency_count = validated_journal.current_dependency_entry_count
+        if dependency_root is None or dependency_count is None:
+            raise WorkspaceIntegrityError(
+                "schema10/root6 migration lacks its current-dependency commitment"
+            )
+        expected_journal_body["current_dependency_root_digest"] = dependency_root
+        expected_journal_body["current_dependency_entry_count"] = dependency_count
         if journal["changed_head_rows_json"] != "[]":
             raise WorkspaceIntegrityError("schema10/root6 migration typed-row delta is not empty")
     journal_digest = _digest(canonical_json_bytes(expected_journal_body))
@@ -11651,6 +12526,8 @@ class _ValidatedTransitionJournalRow:
     evidence_head_advances_by_id: Mapping[str, Mapping[str, Any]]
     changed_head_rows: tuple[Mapping[str, Any], ...] | None = None
     changed_head_rows_by_reference: Mapping[str, Mapping[str, Any]] | None = None
+    current_dependency_root_digest: str | None = None
+    current_dependency_entry_count: int | None = None
 
 
 _ACTIVE_COMMIT_ENVELOPE_CACHE: ContextVar[
@@ -12017,6 +12894,18 @@ def _validated_transition_journal_row(
         changed_head_rows = (
             loads_strict_json(str(row["changed_head_rows_json"])) if has_changed_head_rows else None
         )
+        dependency_root = (
+            str(row["current_dependency_root_digest"])
+            if "current_dependency_root_digest" in row.keys()
+            and row["current_dependency_root_digest"] is not None
+            else None
+        )
+        dependency_count = (
+            int(row["current_dependency_entry_count"])
+            if "current_dependency_entry_count" in row.keys()
+            and row["current_dependency_entry_count"] is not None
+            else None
+        )
     except (TypeError, ValueError, UnicodeDecodeError) as exc:
         raise WorkspaceIntegrityError(
             "transition journal dependencies are not strict JSON"
@@ -12062,6 +12951,17 @@ def _validated_transition_journal_row(
             )
         ):
             raise WorkspaceIntegrityError("transition journal typed-row bindings are not an exact canonical delta")
+    if (dependency_root is None) != (dependency_count is None) or (
+        dependency_root is not None
+        and (
+            re.fullmatch(r"[0-9a-f]{64}", dependency_root) is None
+            or dependency_count is None
+            or dependency_count < 0
+        )
+    ):
+        raise WorkspaceIntegrityError(
+            "transition journal current-dependency commitment is invalid"
+        )
     try:
         changed_head_references = tuple(
             _parse_journal_revision_reference(value).key for value in changed_heads
@@ -12151,6 +13051,9 @@ def _validated_transition_journal_row(
     }
     if changed_head_rows is not None:
         body["changed_head_rows_digest"] = canonical_payload(changed_head_rows).sha256
+    if dependency_root is not None:
+        body["current_dependency_root_digest"] = dependency_root
+        body["current_dependency_entry_count"] = dependency_count
     actual = _digest(canonical_json_bytes(body))
     if actual != str(row["digest_sha256"]):
         raise WorkspaceIntegrityError("transition journal digest mismatch")
@@ -12178,6 +13081,8 @@ def _validated_transition_journal_row(
             if changed_head_rows is None
             else MappingProxyType({item["reference"]: item for item in changed_head_rows})
         ),
+        current_dependency_root_digest=dependency_root,
+        current_dependency_entry_count=dependency_count,
     )
 
 
@@ -12344,68 +13249,12 @@ def _closure_security_records(
     ):
         raise WorkspaceIntegrityError("closure security index belongs to another snapshot")
     if journal_index is None and root_digest_version == 6:
-        selected = _selected_closure_security_tombstones(
-            connection, blob_sha256s=blob_sha256s, evidence_references=evidence_references,
+        return _current_closure_security_records(
+            connection,
+            project_id=project_id,
+            blob_sha256s=blob_sha256s,
+            evidence_references=evidence_references,
         )
-        if not selected:
-            return (), ()
-        # These are retained legacy security dependencies, not a current native
-        # command family. Their rows have no project-commit column. Reuse one
-        # complete origin derivation for exact historical authority; do not infer
-        # an origin from timestamp or a guessed position in old journal arrays.
-        journal_index = _validated_journal_index(connection, project_id=project_id)
-        scope = journal_index.security_scopes
-        for row in selected:
-            tombstone = scope.tombstones[str(row["tombstone_id"])]
-            directive = scope.directives[tombstone.directive_id]
-            reference = (tombstone.evidence_id, tombstone.evidence_revision)
-            evidence_row = connection.execute(
-                "SELECT * FROM evidence_item_revision WHERE evidence_id = ? AND revision = ?",
-                reference,
-            ).fetchone()
-            if evidence_row is None:
-                raise WorkspaceIntegrityError("security disposition Evidence revision is absent")
-            evidence = _validated_evidence_payload_from_row(connection, evidence_row)
-            if (
-                directive.evidence_references != (reference,)
-                or directive.blob_sha256s != tuple(sorted({item[1] for item in evidence["blob_roles"]}))
-                or tombstone.reason_sha256 != _digest(directive.reason.encode("utf-8"))
-                or evidence["availability_state"] != "unavailable"
-            ):
-                raise WorkspaceIntegrityError("security disposition does not bind its exact Evidence scope")
-            origins = []
-            for table, persisted in (
-                (AuxiliaryTable.EVIDENCE_TOMBSTONE, row),
-                (AuxiliaryTable.DELETION_DIRECTIVE, scope.directive_rows[tombstone.directive_id]),
-                (AuxiliaryTable.EVIDENCE_ITEM_REVISION, evidence_row),
-            ):
-                spec = auxiliary_specs[table]
-                origins.append(_journaled_auxiliary_origin(
-                    connection, project_id=project_id, table=table,
-                    row_values={column: persisted[column] for column in spec.columns},
-                    auxiliary_specs=auxiliary_specs, journal_index=journal_index,
-                ))
-            if len({origin.project_commit_no for origin in origins}) != 1:
-                raise WorkspaceIntegrityError("security disposition rows do not share one exact origin")
-            origin_commit = origins[0].project_commit_no
-            for blob_row in connection.execute(
-                "SELECT * FROM evidence_blob WHERE evidence_id = ? AND evidence_revision = ?",
-                reference,
-            ):
-                spec = auxiliary_specs[AuxiliaryTable.EVIDENCE_BLOB]
-                key = {column: blob_row[column] for column in spec.primary_key}
-                values = {column: blob_row[column] for column in spec.columns}
-                candidates = journal_index.auxiliary_origins.get(
-                    (AuxiliaryTable.EVIDENCE_BLOB.value, canonical_json_bytes(key)), ()
-                )
-                if len(candidates) != 1 or (
-                    int(candidates[0][0].row["project_commit_no"]) != origin_commit
-                    or candidates[0][1] != {
-                        "table": AuxiliaryTable.EVIDENCE_BLOB.value, "primary_key": key,
-                        "row_digest": _row_digest(AuxiliaryTable.EVIDENCE_BLOB.value, values),
-                    }
-                ):
-                    raise WorkspaceIntegrityError("security disposition Blob link has no exact origin")
     scope = (
         journal_index.security_scopes if journal_index is not None
         else _closure_security_scope_index(connection)
@@ -12422,6 +13271,731 @@ def _closure_security_records(
         tuple(scope.directives[key] for key in sorted(directive_ids)),
         tuple(scope.tombstones[key] for key in sorted(tombstone_ids)),
     )
+
+
+def _current_dependency_auxiliary_row_digest(
+    table: AuxiliaryTable,
+    row: sqlite3.Row,
+) -> str:
+    spec = _AUXILIARY_SPECS[table]
+    return _row_digest(
+        table.value,
+        {column: row[column] for column in spec.columns},
+    )
+
+
+def _a2_scope_descriptor(
+    connection: sqlite3.Connection,
+    *,
+    hold_id: str,
+    required_scope_id: str | None = None,
+) -> tuple[Mapping[str, Any], tuple[str, ...]]:
+    hold = connection.execute(
+        "SELECT * FROM hold WHERE hold_id = ?",
+        (hold_id,),
+    ).fetchone()
+    alert = (
+        None
+        if hold is None
+        else connection.execute(
+            "SELECT * FROM alert_event WHERE alert_id = ?",
+            (hold["alert_id"],),
+        ).fetchone()
+    )
+    resolution = connection.execute(
+        "SELECT resolution_id FROM hold_resolution WHERE hold_id = ? LIMIT 1",
+        (hold_id,),
+    ).fetchone()
+    if (
+        hold is None
+        or alert is None
+        or str(alert["severity"]) != "A2"
+        or str(hold["lifecycle"]) != "open"
+        or resolution is not None
+    ):
+        raise WorkspaceIntegrityError(
+            "projected A2 hold is absent, resolved, or not an open A2"
+        )
+    scope = _load_canonical_hold_scope(
+        str(hold["exact_scope_json"]),
+        label="A2 hold scope",
+    )
+    summary = loads_strict_json_object(str(alert["summary_json"]))
+    if canonical_payload(summary).text != str(alert["summary_json"]):
+        raise WorkspaceIntegrityError("A2 alert summary is not canonical")
+    if required_scope_id is not None and required_scope_id not in scope:
+        raise WorkspaceIntegrityError(
+            "projected A2 hold does not contain its selected exact scope"
+        )
+    return (
+        deep_freeze(
+            {
+                "hold_id": str(hold["hold_id"]),
+                "alert_id": str(alert["alert_id"]),
+                "hold_row_digest": _current_dependency_auxiliary_row_digest(
+                    AuxiliaryTable.HOLD,
+                    hold,
+                ),
+                "alert_row_digest": _current_dependency_auxiliary_row_digest(
+                    AuxiliaryTable.ALERT_EVENT,
+                    alert,
+                ),
+            }
+        ),
+        scope,
+    )
+
+
+def _current_a2_scope_holds(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    scope_id: str,
+) -> tuple[Mapping[str, Any], ...]:
+    projected = _current_dependency_lookup(
+        connection,
+        project_id=project_id,
+        family="a2_scope",
+        scope={"scope_id": _require_text(scope_id, "A2 scope_id")},
+    )
+    if projected is None:
+        return ()
+    if set(projected) != {"holds"} or not isinstance(projected["holds"], tuple):
+        raise WorkspaceIntegrityError("projected A2 scope state has the wrong shape")
+    actual: list[Mapping[str, Any]] = []
+    for item in projected["holds"]:
+        if not isinstance(item, Mapping) or set(item) != {
+            "hold_id",
+            "alert_id",
+            "hold_row_digest",
+            "alert_row_digest",
+        }:
+            raise WorkspaceIntegrityError(
+                "projected A2 hold descriptor has the wrong shape"
+            )
+        descriptor, _scope = _a2_scope_descriptor(
+            connection,
+            hold_id=_require_text(item["hold_id"], "A2 hold_id"),
+            required_scope_id=scope_id,
+        )
+        if descriptor != item:
+            raise WorkspaceIntegrityError(
+                "projected A2 hold differs from its exact durable rows"
+            )
+        actual.append(descriptor)
+    if (
+        tuple(actual)
+        != tuple(sorted(actual, key=lambda item: str(item["hold_id"])))
+        or len({str(item["hold_id"]) for item in actual}) != len(actual)
+    ):
+        raise WorkspaceIntegrityError(
+            "projected A2 scope is duplicated or out of canonical order"
+        )
+    return tuple(actual)
+
+
+def _security_tombstone_projection(
+    connection: sqlite3.Connection,
+    *,
+    tombstone_id: str,
+) -> tuple[Mapping[str, Any], DeletionDirective, EvidenceTombstone]:
+    tombstone_row = connection.execute(
+        "SELECT * FROM evidence_tombstone WHERE tombstone_id = ?",
+        (tombstone_id,),
+    ).fetchone()
+    directive_row = (
+        None
+        if tombstone_row is None
+        else connection.execute(
+            "SELECT * FROM deletion_directive WHERE directive_id = ?",
+            (tombstone_row["directive_id"],),
+        ).fetchone()
+    )
+    evidence_row = (
+        None
+        if tombstone_row is None
+        else connection.execute(
+            "SELECT * FROM evidence_item_revision "
+            "WHERE evidence_id = ? AND revision = ?",
+            (
+                tombstone_row["evidence_id"],
+                tombstone_row["evidence_revision"],
+            ),
+        ).fetchone()
+    )
+    if tombstone_row is None or directive_row is None or evidence_row is None:
+        raise WorkspaceIntegrityError(
+            "security disposition projection references an absent durable row"
+        )
+    try:
+        authorization = loads_strict_json_object(
+            str(directive_row["authorization_json"])
+        )
+        exact_scope = loads_strict_json_object(
+            str(directive_row["exact_scope_json"])
+        )
+        reason = loads_strict_json_object(str(tombstone_row["reason_json"]))
+        directive = DeletionDirective(
+            directive_id=str(directive_row["directive_id"]),
+            authorization_sha256=str(authorization["authorization_sha256"]),
+            reason=str(exact_scope["reason"]),
+            blob_sha256s=tuple(
+                str(item) for item in exact_scope["blob_sha256s"]
+            ),
+            evidence_references=tuple(
+                (str(item[0]), int(item[1]))
+                for item in exact_scope["evidence_references"]
+            ),
+            lifecycle=str(directive_row["lifecycle"]),
+        )
+        tombstone = EvidenceTombstone(
+            tombstone_id=str(tombstone_row["tombstone_id"]),
+            evidence_id=str(tombstone_row["evidence_id"]),
+            evidence_revision=int(tombstone_row["evidence_revision"]),
+            directive_id=str(tombstone_row["directive_id"]),
+            reason_sha256=str(reason["reason_sha256"]),
+        )
+    except (KeyError, TypeError, ValueError, UnicodeDecodeError) as exc:
+        raise WorkspaceIntegrityError(
+            "security disposition projection is not an exact typed record"
+        ) from exc
+    evidence = _validated_evidence_payload_from_row(connection, evidence_row)
+    blob_rows = tuple(
+        connection.execute(
+            "SELECT * FROM evidence_blob "
+            "WHERE evidence_id = ? AND evidence_revision = ? ORDER BY ordinal",
+            (tombstone.evidence_id, tombstone.evidence_revision),
+        )
+    )
+    blob_projection = tuple(
+        {
+            "ordinal": int(row["ordinal"]),
+            "role": str(row["role"]),
+            "blob_sha256": str(row["blob_sha256"]),
+            "row_digest": _current_dependency_auxiliary_row_digest(
+                AuxiliaryTable.EVIDENCE_BLOB,
+                row,
+            ),
+        }
+        for row in blob_rows
+    )
+    reference = (tombstone.evidence_id, tombstone.evidence_revision)
+    if (
+        directive.evidence_references != (reference,)
+        or directive.blob_sha256s
+        != tuple(sorted({item["blob_sha256"] for item in blob_projection}))
+        or tuple(
+            (item["role"], item["blob_sha256"]) for item in blob_projection
+        )
+        != tuple(
+            (str(item[0]), str(item[1]))
+            for item in evidence["blob_roles"]
+        )
+        or tombstone.reason_sha256 != _digest(directive.reason.encode("utf-8"))
+        or evidence["availability_state"] != "unavailable"
+    ):
+        raise WorkspaceIntegrityError(
+            "security disposition projection does not bind its exact Evidence scope"
+        )
+    descriptor = deep_freeze(
+        {
+            "directive_id": directive.directive_id,
+            "evidence_id": tombstone.evidence_id,
+            "evidence_revision": tombstone.evidence_revision,
+            "directive_row_digest": _current_dependency_auxiliary_row_digest(
+                AuxiliaryTable.DELETION_DIRECTIVE,
+                directive_row,
+            ),
+            "tombstone_row_digest": _current_dependency_auxiliary_row_digest(
+                AuxiliaryTable.EVIDENCE_TOMBSTONE,
+                tombstone_row,
+            ),
+            "evidence_row_digest": _current_dependency_auxiliary_row_digest(
+                AuxiliaryTable.EVIDENCE_ITEM_REVISION,
+                evidence_row,
+            ),
+            "blob_rows": blob_projection,
+        }
+    )
+    return descriptor, directive, tombstone
+
+
+def _projected_tombstone_ids(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    family: str,
+    scope: Mapping[str, Any],
+) -> tuple[str, ...]:
+    projected = _current_dependency_lookup(
+        connection,
+        project_id=project_id,
+        family=family,
+        scope=scope,
+    )
+    if projected is None:
+        return ()
+    ids = projected.get("tombstone_ids")
+    if (
+        set(projected) != {"tombstone_ids"}
+        or not isinstance(ids, tuple)
+        or any(not isinstance(item, str) or not item for item in ids)
+        or tuple(sorted(set(ids))) != ids
+    ):
+        raise WorkspaceIntegrityError(
+            "projected security scope has invalid tombstone membership"
+        )
+    return ids
+
+
+def _current_closure_security_records(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    blob_sha256s: Sequence[str],
+    evidence_references: Sequence[tuple[str, int]],
+) -> tuple[tuple[DeletionDirective, ...], tuple[EvidenceTombstone, ...]]:
+    tombstone_ids: set[str] = set()
+    for evidence_id, revision in evidence_references:
+        tombstone_ids.update(
+            _projected_tombstone_ids(
+                connection,
+                project_id=project_id,
+                family="security_evidence",
+                scope={
+                    "evidence_id": evidence_id,
+                    "revision": revision,
+                },
+            )
+        )
+    for blob_sha256 in blob_sha256s:
+        tombstone_ids.update(
+            _projected_tombstone_ids(
+                connection,
+                project_id=project_id,
+                family="security_blob",
+                scope={"blob_sha256": blob_sha256},
+            )
+        )
+    directives: dict[str, DeletionDirective] = {}
+    tombstones: dict[str, EvidenceTombstone] = {}
+    for tombstone_id in sorted(tombstone_ids):
+        projected = _current_dependency_lookup(
+            connection,
+            project_id=project_id,
+            family="security_tombstone",
+            scope={"tombstone_id": tombstone_id},
+        )
+        if projected is None:
+            raise WorkspaceIntegrityError(
+                "projected security scope lacks its exact tombstone descriptor"
+            )
+        descriptor, directive, tombstone = _security_tombstone_projection(
+            connection,
+            tombstone_id=tombstone_id,
+        )
+        if projected != descriptor:
+            raise WorkspaceIntegrityError(
+                "projected security disposition differs from durable rows"
+            )
+        directives[directive.directive_id] = directive
+        tombstones[tombstone.tombstone_id] = tombstone
+    return (
+        tuple(directives[key] for key in sorted(directives)),
+        tuple(tombstones[key] for key in sorted(tombstones)),
+    )
+
+
+def _mission_continuity_state_from_connection(
+    connection: sqlite3.Connection,
+    *,
+    mission_id: str,
+) -> Mapping[str, Any] | None:
+    mission_id = _require_text(mission_id, "mission_id")
+    authorized = connection.execute(
+        "SELECT executive_epoch_id FROM executive_epoch_event "
+        "WHERE mission_id = ? AND event_kind = 'authorized' "
+        "ORDER BY project_commit_no DESC, executive_epoch_id DESC LIMIT 1",
+        (mission_id,),
+    ).fetchone()
+    checkpoint = _latest_mission_checkpoint_from_connection(
+        connection,
+        mission_id,
+    )
+    if authorized is None and checkpoint is None:
+        return None
+    if authorized is None:
+        raise WorkspaceIntegrityError(
+            "Mission continuity checkpoint has no authorized Executive Epoch"
+        )
+    chain = _read_executive_epoch_events_from_connection(
+        connection,
+        executive_epoch_id=str(authorized["executive_epoch_id"]),
+        mission_id=mission_id,
+    )
+    if not chain:
+        raise WorkspaceIntegrityError(
+            "Mission continuity projection has an empty Executive Epoch"
+        )
+    tail = chain[-1]
+    tail_projection = {
+        "executive_epoch_id": str(tail["executive_epoch_id"]),
+        "event_ordinal": int(tail["event_ordinal"]),
+        "event_kind": str(tail["event_kind"]),
+        "event_digest": str(tail["event_digest"]),
+        "row_digest": str(tail["row_digest"]),
+        "project_commit_no": int(tail["project_commit_no"]),
+    }
+    checkpoint_projection = (
+        None
+        if checkpoint is None
+        else {
+            "checkpoint_id": str(checkpoint["checkpoint_id"]),
+            "executive_epoch_id": str(checkpoint["executive_epoch_id"]),
+            "payload_digest": str(checkpoint["payload_digest"]),
+            "row_digest": str(checkpoint["row_digest"]),
+            "project_commit_no": int(checkpoint["project_commit_no"]),
+        }
+    )
+    return deep_freeze(
+        {
+            "latest_epoch": tail_projection,
+            "active_executive_epoch_id": (
+                str(tail["executive_epoch_id"])
+                if str(tail["event_kind"]) in {"authorized", "bound"}
+                else None
+            ),
+            "latest_checkpoint": checkpoint_projection,
+        }
+    )
+
+
+def _current_mission_continuity(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    mission_id: str,
+) -> Mapping[str, Any] | None:
+    projected = _current_dependency_lookup(
+        connection,
+        project_id=project_id,
+        family="mission_continuity",
+        scope={"mission_id": mission_id},
+    )
+    if projected is None:
+        return None
+    actual = _mission_continuity_state_from_connection(
+        connection,
+        mission_id=mission_id,
+    )
+    if actual is None or actual != projected:
+        raise WorkspaceIntegrityError(
+            "projected Mission continuity differs from exact Epoch/checkpoint rows"
+        )
+    return actual
+
+
+def _current_mission_epoch_chain(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    mission_id: str,
+    active_only: bool,
+) -> tuple[Mapping[str, Any], ...]:
+    continuity = _current_mission_continuity(
+        connection,
+        project_id=project_id,
+        mission_id=mission_id,
+    )
+    if continuity is None:
+        return ()
+    if active_only:
+        epoch_id = continuity["active_executive_epoch_id"]
+        if epoch_id is None:
+            return ()
+    else:
+        epoch_id = continuity["latest_epoch"]["executive_epoch_id"]
+    return _read_executive_epoch_events_from_connection(
+        connection,
+        executive_epoch_id=str(epoch_id),
+        mission_id=mission_id,
+    )
+
+
+def _current_mission_checkpoint(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    mission_id: str,
+) -> Mapping[str, Any] | None:
+    continuity = _current_mission_continuity(
+        connection,
+        project_id=project_id,
+        mission_id=mission_id,
+    )
+    if continuity is None or continuity["latest_checkpoint"] is None:
+        return None
+    checkpoint = continuity["latest_checkpoint"]
+    return _read_continuation_checkpoint_from_connection(
+        connection,
+        checkpoint_id=str(checkpoint["checkpoint_id"]),
+        mission_id=mission_id,
+    )
+
+
+def _derive_current_dependency_entries(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+) -> tuple[tuple[str, Mapping[str, Any], Mapping[str, Any]], ...]:
+    """Rederive exact current dependencies; full audit/migration only."""
+
+    entries: list[tuple[str, Mapping[str, Any], Mapping[str, Any]]] = []
+    a2_by_scope: dict[str, list[Mapping[str, Any]]] = {}
+    for row in connection.execute(
+        "SELECT h.hold_id FROM hold h "
+        "JOIN alert_event e ON e.alert_id = h.alert_id "
+        "WHERE e.severity = 'A2' AND h.lifecycle = 'open' "
+        "AND NOT EXISTS("
+        "SELECT 1 FROM hold_resolution r WHERE r.hold_id = h.hold_id"
+        ") ORDER BY h.hold_id"
+    ):
+        descriptor, scope = _a2_scope_descriptor(
+            connection,
+            hold_id=str(row["hold_id"]),
+        )
+        for scope_id in scope:
+            a2_by_scope.setdefault(scope_id, []).append(descriptor)
+    for scope_id in sorted(a2_by_scope):
+        entries.append(
+            (
+                "a2_scope",
+                {"scope_id": scope_id},
+                {"holds": a2_by_scope[scope_id]},
+            )
+        )
+
+    security_scope = _closure_security_scope_index(connection)
+    tombstones_by_directive: dict[str, list[str]] = {}
+    for tombstone in security_scope.tombstones.values():
+        tombstones_by_directive.setdefault(tombstone.directive_id, []).append(
+            tombstone.tombstone_id
+        )
+    if set(tombstones_by_directive) != set(security_scope.directives) or any(
+        len(ids) != 1 for ids in tombstones_by_directive.values()
+    ):
+        raise WorkspaceIntegrityError(
+            "security directives and tombstones are not one exact current projection"
+        )
+    security_by_evidence: dict[tuple[str, int], list[str]] = {}
+    security_by_blob: dict[str, list[str]] = {}
+    for tombstone_id in sorted(security_scope.tombstones):
+        descriptor, directive, tombstone = _security_tombstone_projection(
+            connection,
+            tombstone_id=tombstone_id,
+        )
+        entries.append(
+            (
+                "security_tombstone",
+                {"tombstone_id": tombstone_id},
+                descriptor,
+            )
+        )
+        for reference in directive.evidence_references:
+            security_by_evidence.setdefault(reference, []).append(tombstone_id)
+        for digest in directive.blob_sha256s:
+            security_by_blob.setdefault(digest, []).append(tombstone_id)
+    for (evidence_id, revision), ids in sorted(security_by_evidence.items()):
+        entries.append(
+            (
+                "security_evidence",
+                {"evidence_id": evidence_id, "revision": revision},
+                {"tombstone_ids": sorted(set(ids))},
+            )
+        )
+    for digest, ids in sorted(security_by_blob.items()):
+        entries.append(
+            (
+                "security_blob",
+                {"blob_sha256": digest},
+                {"tombstone_ids": sorted(set(ids))},
+            )
+        )
+
+    mission_ids = {
+        str(row["mission_id"])
+        for row in connection.execute(
+            "SELECT DISTINCT mission_id FROM executive_epoch_event"
+        )
+    }
+    mission_ids.update(
+        str(row["mission_id"])
+        for row in connection.execute(
+            "SELECT DISTINCT mission_id FROM continuation_checkpoint"
+        )
+    )
+    for mission_id in sorted(mission_ids):
+        continuity = _mission_continuity_state_from_connection(
+            connection,
+            mission_id=mission_id,
+        )
+        if continuity is None:
+            raise WorkspaceIntegrityError(
+                "retained Mission continuity identity has no current state"
+            )
+        entries.append(
+            (
+                "mission_continuity",
+                {"mission_id": mission_id},
+                continuity,
+            )
+        )
+    return tuple(entries)
+
+
+def _current_dependency_transaction_changes(
+    connection: sqlite3.Connection,
+    *,
+    prepared_auxiliary: Sequence[_PreparedAuxiliary],
+) -> tuple[tuple[str, Mapping[str, Any], Mapping[str, Any] | None], ...]:
+    """Derive only dependency entries touched by one already-validated command."""
+
+    mission_ids = {
+        str(item.values["mission_id"])
+        for item in prepared_auxiliary
+        if item.table
+        in {
+            AuxiliaryTable.EXECUTIVE_EPOCH_EVENT,
+            AuxiliaryTable.CONTINUATION_CHECKPOINT,
+        }
+    }
+    changes: list[
+        tuple[str, Mapping[str, Any], Mapping[str, Any] | None]
+    ] = []
+    for mission_id in sorted(mission_ids):
+        continuity = _mission_continuity_state_from_connection(
+            connection,
+            mission_id=mission_id,
+        )
+        changes.append(
+            (
+                "mission_continuity",
+                {"mission_id": mission_id},
+                continuity,
+            )
+        )
+    return tuple(changes)
+
+
+def _verify_current_dependency_projection_full(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    current_project_commit: int,
+    current_journal: _ValidatedTransitionJournalRow | None,
+) -> None:
+    """Independently rederive and compare the complete current projection."""
+
+    projection = _require_current_dependency_projection_binding(
+        connection,
+        project_id=project_id,
+        project_commit_no=current_project_commit,
+        journal=current_journal,
+    )
+    rows = {
+        str(row["scope_key"]): row
+        for row in connection.execute(
+            "SELECT * FROM current_dependency_node ORDER BY scope_key"
+        )
+    }
+    nodes = {
+        key: _current_dependency_node_from_row(project_id, row)
+        for key, row in rows.items()
+    }
+    visited: set[str] = set()
+
+    def validate_subtree(
+        scope_key: str | None,
+        lower: str | None,
+        upper: str | None,
+    ) -> tuple[str, int, int]:
+        if scope_key is None:
+            return _CURRENT_DEPENDENCY_EMPTY_ROOT, 0, 0
+        if scope_key in visited:
+            raise WorkspaceIntegrityError(
+                "current dependency projection repeats or cycles through a node"
+            )
+        node = nodes.get(scope_key)
+        if node is None or (
+            (lower is not None and scope_key <= lower)
+            or (upper is not None and scope_key >= upper)
+        ):
+            raise WorkspaceIntegrityError(
+                "current dependency projection tree is absent or unordered"
+            )
+        visited.add(scope_key)
+        left_digest, left_height, left_count = validate_subtree(
+            node.left_scope_key,
+            lower,
+            scope_key,
+        )
+        right_digest, right_height, right_count = validate_subtree(
+            node.right_scope_key,
+            scope_key,
+            upper,
+        )
+        if (
+            node.left_digest != (
+                None if node.left_scope_key is None else left_digest
+            )
+            or node.left_height != left_height
+            or node.right_digest != (
+                None if node.right_scope_key is None else right_digest
+            )
+            or node.right_height != right_height
+            or node.height != 1 + max(left_height, right_height)
+            or abs(left_height - right_height) > 1
+            or _current_dependency_node_digest(project_id, node)
+            != node.subtree_digest
+        ):
+            raise WorkspaceIntegrityError(
+                "current dependency projection subtree is invalid"
+            )
+        return node.subtree_digest, node.height, left_count + right_count + 1
+
+    root_digest, _height, count = validate_subtree(
+        projection.root_scope_key,
+        None,
+        None,
+    )
+    if (
+        visited != set(nodes)
+        or root_digest != projection.root_digest
+        or count != projection.entry_count
+    ):
+        raise WorkspaceIntegrityError(
+            "current dependency projection contains missing or extra nodes"
+        )
+    expected_entries = _derive_current_dependency_entries(
+        connection,
+        project_id=project_id,
+    )
+    expected = {
+        _current_dependency_scope_key(project_id, family, scope): (
+            family,
+            canonical_payload(scope).text,
+            canonical_payload(state).text,
+        )
+        for family, scope, state in expected_entries
+    }
+    actual = {
+        key: (node.family, node.scope_json, node.state_json)
+        for key, node in nodes.items()
+    }
+    if len(expected) != len(expected_entries) or actual != expected:
+        raise WorkspaceIntegrityError(
+            "current dependency projection differs from exact durable current state"
+        )
 
 
 @dataclass(slots=True)
@@ -12594,8 +14168,14 @@ def _direct_recovery_facts_from_connection(
         root6_start = 0 if not root6_transitions else int(root6_transitions[0]["source_project_commit"]) + 1
     journaled_row_bindings: dict[tuple[IdentityKind, str, int], Mapping[str, Any]] = {}
     for journal in validated_journals:
-        if root6_start is not None and int(journal.row["project_commit_no"]) >= root6_start and journal.changed_head_rows is None:
-            raise WorkspaceIntegrityError("root6 transition lacks typed-row digest bindings")
+        if root6_start is not None and int(journal.row["project_commit_no"]) >= root6_start and (
+            journal.changed_head_rows is None
+            or journal.current_dependency_root_digest is None
+            or journal.current_dependency_entry_count is None
+        ):
+            raise WorkspaceIntegrityError(
+                "root6 transition lacks typed-row or current-dependency bindings"
+            )
         for binding in journal.changed_head_rows or ():
             reference = _parse_journal_revision_reference(binding["reference"])
             key = (reference.object_id.kind, reference.object_id.value, reference.revision)
@@ -14288,6 +15868,12 @@ class WorkspaceStore:
                         root_digest_version,
                     ),
                 )
+                if root_digest_version == 6:
+                    _initialize_current_dependency_projection(
+                        connection,
+                        project_id=store.project_id,
+                        current_project_commit=0,
+                    )
                 connection.execute(
                     "INSERT INTO project_commit("
                     "commit_no, project_id, root_digest, canonical_authority_digest, "
@@ -14463,6 +16049,12 @@ class WorkspaceStore:
                 )
             ):
                 raise WorkspaceIntegrityError("current transition is not the journal tail")
+            _require_current_dependency_projection_binding(
+                connection,
+                project_id=self.project_id,
+                project_commit_no=commit_no,
+                journal=journal,
+            )
             previous = None if commit_no == 0 else connection.execute(
                 "SELECT * FROM project_commit WHERE commit_no = ?", (commit_no - 1,),
             ).fetchone()
@@ -15716,7 +17308,7 @@ class WorkspaceStore:
 
         mission_id = _require_text(mission_id, "mission_id")
         with self._connection(read_only=True) as connection:
-            chains = _active_executive_epoch_chains_from_connection(
+            chains = _operation_active_executive_epoch_chains(
                 connection,
                 mission_id,
             )
@@ -15813,7 +17405,7 @@ class WorkspaceStore:
             raise ValueError("checkpoint read requires exactly one selector")
         with self._connection(read_only=True) as connection:
             if latest_mission_id is not None:
-                return _latest_mission_checkpoint_from_connection(
+                return _operation_latest_mission_checkpoint(
                     connection,
                     _require_text(latest_mission_id, "latest_mission_id"),
                 )
@@ -16909,11 +18501,11 @@ class WorkspaceStore:
                             "canonical authority already equals the selected target without the exact rebind"
                         )
 
-                    active_epochs = _active_executive_epoch_chains_from_connection(
+                    active_epochs = _operation_active_executive_epoch_chains(
                         connection,
                         mission_id,
                     )
-                    checkpoint = _latest_mission_checkpoint_from_connection(
+                    checkpoint = _operation_latest_mission_checkpoint(
                         connection,
                         mission_id,
                     )
@@ -17073,6 +18665,15 @@ class WorkspaceStore:
                     changed_heads = canonical_payload([])
                     auxiliary_writes = canonical_payload([])
                     evidence_advances = canonical_payload([])
+                    dependency_projection: _CurrentDependencyProjection | None = None
+                    if int(metadata["root_digest_version"]) == 6:
+                        dependency_projection = _apply_current_dependency_changes(
+                            connection,
+                            project_id=self.project_id,
+                            previous_project_commit=current_commit,
+                            current_project_commit=commit_no,
+                            changes=(),
+                        )
                     transition_body = {
                         "sequence_no": sequence_no,
                         "project_id": self.project_id,
@@ -17092,6 +18693,13 @@ class WorkspaceStore:
                     }
                     if int(metadata["root_digest_version"]) == 6:
                         transition_body["changed_head_rows_digest"] = changed_heads.sha256
+                        assert dependency_projection is not None
+                        transition_body["current_dependency_root_digest"] = (
+                            dependency_projection.root_digest
+                        )
+                        transition_body["current_dependency_entry_count"] = (
+                            dependency_projection.entry_count
+                        )
                     transition_digest = _digest(
                         canonical_json_bytes(transition_body)
                     )
@@ -17151,8 +18759,15 @@ class WorkspaceStore:
                     )
                     if int(metadata["root_digest_version"]) == 6:
                         connection.execute(
-                            "UPDATE transition_journal SET changed_head_rows_json = ? WHERE command_id = ?",
-                            (changed_heads.text, command_id),
+                            "UPDATE transition_journal SET changed_head_rows_json = ?, "
+                            "current_dependency_root_digest = ?, "
+                            "current_dependency_entry_count = ? WHERE command_id = ?",
+                            (
+                                changed_heads.text,
+                                dependency_projection.root_digest,
+                                dependency_projection.entry_count,
+                                command_id,
+                            ),
                         )
                     inner_result = {
                         "schema_version": (
@@ -19283,27 +20898,6 @@ class WorkspaceStore:
                         planned_revision_rows, key=lambda item: item[0].object_id.key
                     )
                 ])
-                transition_body = {
-                    "sequence_no": sequence_no,
-                    "project_id": self.project_id,
-                    "project_commit_no": commit_no,
-                    "command_id": command_id,
-                    "command_kind": command_kind,
-                    "request_digest": bound_request.sha256,
-                    "actor": actor,
-                    "writer_epoch": lease.epoch,
-                    "changed_heads": [reference.key for reference in changed_heads],
-                    "auxiliary_writes_digest": auxiliary_writes_digest,
-                    "evidence_head_advances_digest": evidence_head_advances_payload.sha256,
-                    "authorization_digest": authorization_payload.sha256,
-                    "canonical_effect": canonical_effect,
-                    "predecessor_digest": predecessor_digest,
-                    "created_at": now,
-                }
-                if int(metadata["root_digest_version"]) == 6:
-                    transition_body["changed_head_rows_digest"] = changed_head_rows.sha256
-                transition_digest = _digest(canonical_json_bytes(transition_body))
-
                 commit_canonical_authority_digest = str(
                     metadata["canonical_authority_digest"]
                 )
@@ -19317,7 +20911,7 @@ class WorkspaceStore:
                         self.project_id,
                         "0" * 64,
                         commit_canonical_authority_digest,
-                        transition_digest,
+                        "0" * 64,
                         command_id,
                         actor,
                         now,
@@ -19404,6 +20998,56 @@ class WorkspaceStore:
                     successor_source=successor_source,
                 )
 
+                dependency_projection: _CurrentDependencyProjection | None = None
+                transition_body = {
+                    "sequence_no": sequence_no,
+                    "project_id": self.project_id,
+                    "project_commit_no": commit_no,
+                    "command_id": command_id,
+                    "command_kind": command_kind,
+                    "request_digest": bound_request.sha256,
+                    "actor": actor,
+                    "writer_epoch": lease.epoch,
+                    "changed_heads": [reference.key for reference in changed_heads],
+                    "auxiliary_writes_digest": auxiliary_writes_digest,
+                    "evidence_head_advances_digest": (
+                        evidence_head_advances_payload.sha256
+                    ),
+                    "authorization_digest": authorization_payload.sha256,
+                    "canonical_effect": canonical_effect,
+                    "predecessor_digest": predecessor_digest,
+                    "created_at": now,
+                }
+                if int(metadata["root_digest_version"]) == 6:
+                    dependency_projection = _apply_current_dependency_changes(
+                        connection,
+                        project_id=self.project_id,
+                        previous_project_commit=current_commit,
+                        current_project_commit=commit_no,
+                        changes=_current_dependency_transaction_changes(
+                            connection,
+                            prepared_auxiliary=prepared_auxiliary,
+                        ),
+                    )
+                    transition_body["changed_head_rows_digest"] = (
+                        changed_head_rows.sha256
+                    )
+                    transition_body["current_dependency_root_digest"] = (
+                        dependency_projection.root_digest
+                    )
+                    transition_body["current_dependency_entry_count"] = (
+                        dependency_projection.entry_count
+                    )
+                transition_digest = _digest(canonical_json_bytes(transition_body))
+                connection.execute(
+                    "UPDATE project_commit SET transition_head_digest = ? "
+                    "WHERE commit_no = ?",
+                    (transition_digest, commit_no),
+                )
+                if int(connection.execute("SELECT changes()").fetchone()[0]) != 1:
+                    raise WorkspaceIntegrityError(
+                        "pending project commit transition binding changed"
+                    )
                 root_digest = self._head_root_digest(
                     connection,
                     canonical_authority_digest=commit_canonical_authority_digest,
@@ -19464,9 +21108,20 @@ class WorkspaceStore:
                     created_at=now,
                 )
                 if int(metadata["root_digest_version"]) == 6:
+                    if dependency_projection is None:
+                        raise WorkspaceIntegrityError(
+                            "root6 command lacks its current dependency projection"
+                        )
                     connection.execute(
-                        "UPDATE transition_journal SET changed_head_rows_json = ? WHERE command_id = ?",
-                        (changed_head_rows.text, command_id),
+                        "UPDATE transition_journal SET changed_head_rows_json = ?, "
+                        "current_dependency_root_digest = ?, "
+                        "current_dependency_entry_count = ? WHERE command_id = ?",
+                        (
+                            changed_head_rows.text,
+                            dependency_projection.root_digest,
+                            dependency_projection.entry_count,
+                            command_id,
+                        ),
                     )
                 authority_json = str(metadata["canonical_authority_json"])
                 connection.execute(
@@ -22128,6 +23783,29 @@ class WorkspaceStore:
                         source_commit_no=None if root6_start == 0 else root6_start - 1,
                         root5_cutover_project_commit=root5_cutover_project_commit,
                     )
+                    current_commit_no = int(metadata["current_project_commit"])
+                    current_dependency_journals = (
+                        journal_index.journals_by_commit.get(
+                            current_commit_no,
+                            (),
+                        )
+                    )
+                    if current_commit_no > 0 and len(
+                        current_dependency_journals
+                    ) != 1:
+                        raise WorkspaceIntegrityError(
+                            "current dependency projection has no exact current journal"
+                        )
+                    _verify_current_dependency_projection_full(
+                        connection,
+                        project_id=self.project_id,
+                        current_project_commit=current_commit_no,
+                        current_journal=(
+                            None
+                            if not current_dependency_journals
+                            else current_dependency_journals[0]
+                        ),
+                    )
                 validated_admission_transactions = (
                     _validated_historical_admission_transactions(
                         connection,
@@ -22143,9 +23821,17 @@ class WorkspaceStore:
                     if (
                         root_digest_version == 6
                         and int(row["project_commit_no"]) >= root6_start
-                        and validated_journal.changed_head_rows is None
+                        and (
+                            validated_journal.changed_head_rows is None
+                            or validated_journal.current_dependency_root_digest
+                            is None
+                            or validated_journal.current_dependency_entry_count
+                            is None
+                        )
                     ):
-                        raise WorkspaceIntegrityError("root6 transition lacks typed-row digest bindings")
+                        raise WorkspaceIntegrityError(
+                            "root6 transition lacks typed-row or current-dependency bindings"
+                        )
                     for binding in validated_journal.changed_head_rows or ():
                         reference = _parse_journal_revision_reference(binding["reference"])
                         persisted = revision_rows.get((
