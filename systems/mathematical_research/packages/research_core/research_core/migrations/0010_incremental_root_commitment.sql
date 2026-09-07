@@ -113,6 +113,25 @@ DROP TABLE workspace_root_contract_transition;
 ALTER TABLE workspace_root_contract_transition_v10
 RENAME TO workspace_root_contract_transition;
 
+-- Immutable membership projection of the verified 9->10 source. Its sole
+-- authority is the root/count in the existing transition authorization.
+CREATE TABLE workspace_root_transition_retained_head (
+    transition_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    object_id TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK (revision = 1),
+    source_project_commit INTEGER NOT NULL CHECK (source_project_commit = 0),
+    payload_digest TEXT NOT NULL CHECK (length(payload_digest) = 64),
+    revision_row_digest TEXT NOT NULL CHECK (length(revision_row_digest) = 64),
+    ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+    member_count INTEGER NOT NULL CHECK (member_count > ordinal),
+    proof_json TEXT NOT NULL,
+    PRIMARY KEY (transition_id, kind, object_id),
+    UNIQUE (transition_id, ordinal),
+    FOREIGN KEY (transition_id)
+        REFERENCES workspace_root_contract_transition(transition_id)
+);
+
 -- Root6 binds exact new typed-row digests through the existing transition
 -- journal. Historical journal rows retain NULL and their original digest body.
 ALTER TABLE transition_journal ADD COLUMN changed_head_rows_json TEXT;

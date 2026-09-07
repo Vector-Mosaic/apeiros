@@ -5612,6 +5612,125 @@ _ACTIVE_AUDIT_JOURNAL_INDEX: ContextVar[_ValidatedJournalIndex | None] = Context
 )
 
 
+_RETAINED_HEAD_EMPTY_ROOT = hashlib.sha256(
+    b"mathematical_research.retained_head.empty.v1\x00"
+).hexdigest()
+_RETAINED_HEAD_LEAF_FIELDS = (
+    "transition_id", "kind", "object_id", "revision", "source_project_commit",
+    "payload_digest", "revision_row_digest",
+)
+
+
+def _retained_head_leaf(project_id: str, member: Mapping[str, Any]) -> str:
+    # Project scoping prevents replay even if two projects reuse an execution ID.
+    return _digest(b"mathematical_research.retained_head.leaf.v1\x00" + canonical_json_bytes({
+        "project_id": project_id,
+        **{key: member[key] for key in _RETAINED_HEAD_LEAF_FIELDS},
+    }))
+
+
+def _retained_head_node(left: str, right: str) -> str:
+    return _digest(b"mathematical_research.retained_head.node.v1\x00"
+                   + bytes.fromhex(left) + bytes.fromhex(right))
+
+
+def _retained_head_set(
+    project_id: str, members: Sequence[Mapping[str, Any]],
+) -> tuple[str, tuple[Mapping[str, Any], ...]]:
+    """Materialize the migration-owned set; never called by routine validation."""
+    ordered = sorted(members, key=lambda item: (item["kind"], item["object_id"]))
+    if len({(item["kind"], item["object_id"]) for item in ordered}) != len(ordered):
+        raise WorkspaceIntegrityError("duplicate retained-head membership identity")
+    if not ordered:
+        return _RETAINED_HEAD_EMPTY_ROOT, ()
+    levels = [[_retained_head_leaf(project_id, item) for item in ordered]]
+    while len(levels[-1]) > 1:
+        level = levels[-1]
+        levels.append([_retained_head_node(level[i], level[min(i + 1, len(level) - 1)])
+                       for i in range(0, len(level), 2)])
+    rows = []
+    for ordinal, member in enumerate(ordered):
+        position = ordinal
+        siblings = []
+        for level in levels[:-1]:
+            siblings.append({
+                "direction": "left" if position % 2 else "right",
+                "sha256": level[min(position ^ 1, len(level) - 1)],
+            })
+            position //= 2
+        rows.append({**member, "ordinal": ordinal, "member_count": len(ordered),
+                     "proof_json": canonical_payload({"siblings": siblings}).text})
+    return levels[-1][0], tuple(rows)
+
+
+def _retained_head_member(transition_id: str, object_id: TypedWorkspaceId,
+                          row: sqlite3.Row) -> dict[str, Any]:
+    _validate_typed_revision_row(object_id, row)
+    if int(row["revision"]) != 1:
+        raise WorkspaceIntegrityError("retained head must be the exact genesis revision")
+    return {
+        "transition_id": transition_id, "kind": object_id.kind.value,
+        "object_id": object_id.value, "revision": int(row["revision"]),
+        "source_project_commit": 0, "payload_digest": str(row["payload_digest"]),
+        "revision_row_digest": str(row["row_digest"]),
+    }
+
+
+def _validate_retained_head_proof(
+    project_id: str, binding: Mapping[str, Any], *, root: str, count: int,
+) -> None:
+    """Verify one canonical path in O(log(count)), with no database enumeration."""
+    try:
+        ordinal = binding["ordinal"]
+        if (type(count) is not int or count < 1 or count > 2**63 - 1
+            or type(ordinal) is not int or not 0 <= ordinal < count
+            or type(binding["member_count"]) is not int or binding["member_count"] != count
+            or re.fullmatch(r"[0-9a-f]{64}", root) is None):
+            raise ValueError("invalid ordinal/count/root")
+        proof = loads_strict_json_object(binding["proof_json"])
+        if (set(proof) != {"siblings"}
+            or canonical_payload(proof).text != binding["proof_json"]
+            or not isinstance(proof["siblings"], list)
+            or len(proof["siblings"]) != (count - 1).bit_length()):
+            raise ValueError("noncanonical proof or length")
+        digest = _retained_head_leaf(project_id, binding)
+        width, position = count, ordinal
+        for sibling in proof["siblings"]:
+            direction = "left" if position % 2 else "right"
+            if (not isinstance(sibling, dict) or set(sibling) != {"direction", "sha256"}
+                or sibling["direction"] != direction
+                or not isinstance(sibling["sha256"], str)
+                or re.fullmatch(r"[0-9a-f]{64}", sibling["sha256"]) is None
+                or (position == width - 1 and width % 2 and sibling["sha256"] != digest)):
+                raise ValueError("invalid sibling or direction")
+            digest = (_retained_head_node(sibling["sha256"], digest) if direction == "left"
+                      else _retained_head_node(digest, sibling["sha256"]))
+            position //= 2
+            width = (width + 1) // 2
+        if digest != root:
+            raise ValueError("root mismatch")
+    except (KeyError, TypeError, ValueError, UnicodeDecodeError) as exc:
+        raise WorkspaceIntegrityError("retained-head membership proof is invalid: " + str(exc)) from exc
+
+
+def _require_retained_head_binding(connection: sqlite3.Connection,
+                                   object_id: TypedWorkspaceId, row: sqlite3.Row) -> None:
+    transition = _validated_schema_v10_root_transition(connection)
+    binding = connection.execute(
+        "SELECT * FROM workspace_root_transition_retained_head "
+        "WHERE transition_id = ? AND kind = ? AND object_id = ?",
+        (transition.transition_id, object_id.kind.value, object_id.value),
+    ).fetchone()
+    expected = _retained_head_member(transition.transition_id, object_id, row)
+    if binding is None or any(binding[key] != value for key, value in expected.items()):
+        raise WorkspaceIntegrityError("selected retained head lacks its exact migration binding")
+    project_id = str(connection.execute(
+        "SELECT project_id FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()[0])
+    _validate_retained_head_proof(project_id, binding, root=transition.retained_head_root,
+                                count=transition.retained_head_count)
+
+
 def _require_retained_genesis_revision(
     connection: sqlite3.Connection,
     object_id: TypedWorkspaceId,
@@ -5619,11 +5738,11 @@ def _require_retained_genesis_revision(
     *,
     journal_index: _ValidatedJournalIndex | None = None,
 ) -> None:
-    """Authenticate an exact retained pre-cutover revision through its source.
+    """Authenticate a current inherited head or an explicit historical revision.
 
-    A root4 inventory cannot prove one member independently. This explicit
-    historical access derives its source-bound prefix once; full audits forward
-    their existing snapshot index through the scoped context below.
+    Root6 current heads use one migration membership proof. Explicit historical
+    access and older generations retain the source-bound recovery derivation;
+    full audits forward their existing snapshot index.
     """
     if int(row["revision"]) != 1:
         raise WorkspaceIntegrityError("retained genesis origin must be revision one")
@@ -5636,6 +5755,9 @@ def _require_retained_genesis_revision(
         str(metadata["operating_mode"]),
     ):
         raise WorkspaceIntegrityError("retained genesis origin requires a direct Mission generation")
+    if int(metadata["root_digest_version"]) == 6 and journal_index is None:
+        _require_retained_head_binding(connection, object_id, row)
+        return
     if journal_index is None:
         scoped = _ACTIVE_AUDIT_JOURNAL_INDEX.get()
         if scoped is not None and scoped.connection is connection:
@@ -9602,6 +9724,8 @@ def _root6_commitment(
         "predecessor_transition_head_digest": predecessor_transition_head_digest,
         "transition_head_digest": transition_head_digest,
     }
+    if project_commit_no == 0:
+        body.update(retained_head_root=_RETAINED_HEAD_EMPTY_ROOT, retained_head_count=0)
     return _digest(b"mathematical_research.workspace_root.v6\x00" + canonical_json_bytes(body))
 
 
@@ -9834,6 +9958,7 @@ class _SchemaV7RootTransition:
     command_id: str
     actor: str
     created_at: str
+    retained_heads: tuple[Mapping[str, Any], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -9850,6 +9975,8 @@ class _ValidatedSchemaV7RootTransition:
     source_root_digest: str
     source_transition_head_digest: str | None
     canonical_authority_digest: str
+    retained_head_root: str = _RETAINED_HEAD_EMPTY_ROOT
+    retained_head_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -10040,6 +10167,29 @@ def _issue_schema_root_transition(
             "schema transition source commit, journal, and result chains are not contiguous"
         )
     target_migrations = tuple(item for item in load_migrations() if item.version <= target_schema)
+    retained_heads = []
+    if target_root == 6:
+        # Source verification and this capture share the exclusive migration
+        # snapshot. Persist no derived history beyond the one permitted set.
+        source_index = _validated_journal_index(
+            connection, project_id=project_id, validated_journals=validated_journals,
+        )
+        _direct_recovery_facts_from_connection(
+            connection, project_id=project_id, cut_project_commit=None, journal_index=source_index,
+        )
+        for kind, (revision_table, head_table) in _REVISION_TABLES.items():
+            for head in connection.execute(f"SELECT * FROM {head_table} WHERE project_commit_no = 0"):
+                object_id = TypedWorkspaceId(kind, str(head["object_id"]))
+                row = connection.execute(
+                    f"SELECT * FROM {revision_table} WHERE object_id = ? AND revision = ?",
+                    (object_id.value, head["revision"]),
+                ).fetchone()
+                if row is None or row["payload_digest"] != head["payload_digest"]:
+                    raise WorkspaceIntegrityError("migration retained head differs from its revision")
+                _require_retained_genesis_revision(connection, object_id, row, journal_index=source_index)
+                retained_heads.append(_retained_head_member(
+                    f"workspace-root-contract.{execution.execution_id}", object_id, row,
+                ))
     transition = _SchemaV7RootTransition(
         connection_identity=id(connection),
         database=database,
@@ -10072,6 +10222,7 @@ def _issue_schema_root_transition(
         command_id=f"workspace-schema-root-transition.{execution.attempt_id}",
         actor="workspace_schema.offline_migration",
         created_at=execution.completed_at,
+        retained_heads=tuple(MappingProxyType(item) for item in retained_heads),
     )
     return transition
 
@@ -10325,24 +10476,32 @@ def _apply_schema_root_transition(
     ]
     auxiliary_payload = canonical_payload(auxiliary_writes)
     evidence_payload = canonical_payload([])
-    authorization_payload = canonical_payload(
-        {
-            "authority_kind": "offline_schema_root_transition",
-            "migration_execution_id": transition.execution.execution_id,
-            "migration_attempt_id": transition.execution.attempt_id,
-            "plan_sha256": transition.execution.plan_sha256,
-            "migration_started_at": transition.execution.started_at,
-            "applied_history_sha256": transition.execution.applied_history_sha256,
-            "source_migration_set_digest": transition.source_migration_set_digest,
-            "source_schema_object_digest": transition.source_schema_object_digest,
-            "verified_backup_manifest_sha256": (
-                transition.execution.verified_backup_manifest_sha256
-            ),
-            "source_root_digest": transition.source_root_digest,
-            "target_migration_set_digest": transition.target_migration_set_digest,
-            "target_schema_object_digest": transition.target_schema_object_digest,
-        }
-    )
+    authorization = {
+        "authority_kind": "offline_schema_root_transition",
+        "migration_execution_id": transition.execution.execution_id,
+        "migration_attempt_id": transition.execution.attempt_id,
+        "plan_sha256": transition.execution.plan_sha256,
+        "migration_started_at": transition.execution.started_at,
+        "applied_history_sha256": transition.execution.applied_history_sha256,
+        "source_migration_set_digest": transition.source_migration_set_digest,
+        "source_schema_object_digest": transition.source_schema_object_digest,
+        "verified_backup_manifest_sha256": transition.execution.verified_backup_manifest_sha256,
+        "source_root_digest": transition.source_root_digest,
+        "target_migration_set_digest": transition.target_migration_set_digest,
+        "target_schema_object_digest": transition.target_schema_object_digest,
+    }
+    if target_root == 6:
+        retained_root, retained_rows = _retained_head_set(transition.project_id, transition.retained_heads)
+        if connection.execute("SELECT 1 FROM workspace_root_transition_retained_head LIMIT 1").fetchone():
+            raise WorkspaceIntegrityError("migration retained-head projection is already populated")
+        for binding in retained_rows:
+            connection.execute(
+                "INSERT INTO workspace_root_transition_retained_head ("
+                + ", ".join(binding) + ") VALUES (" + ", ".join("?" for _ in binding) + ")",
+                tuple(binding.values()),
+            )
+        authorization.update(retained_head_root=retained_root, retained_head_count=len(retained_rows))
+    authorization_payload = canonical_payload(authorization)
     request_digest = _digest(
         canonical_json_bytes(
             {
@@ -10726,9 +10885,15 @@ def _validated_schema_root_transition(
         )
 
     if validated_journals is None:
-        validated_journals = _validated_transition_journal_chain(
-            connection, project_id=str(metadata["project_id"]),
-        )
+        if target_root == 6 and execution is None:
+            selected = _validated_commit_envelope(
+                connection, project_id=str(metadata["project_id"]), commit_no=transition_commit_no,
+            )
+            validated_journals = () if selected is None else (selected,)
+        else:
+            validated_journals = _validated_transition_journal_chain(
+                connection, project_id=str(metadata["project_id"]),
+            )
     transition_journals = tuple(
         item
         for item in validated_journals
@@ -10767,6 +10932,17 @@ def _validated_schema_root_transition(
         "target_migration_set_digest": str(row["target_migration_set_digest"]),
         "target_schema_object_digest": str(row["target_schema_object_digest"]),
     }
+    retained_root, retained_count = _RETAINED_HEAD_EMPTY_ROOT, 0
+    if target_root == 6:
+        authorization = loads_strict_json_object(str(journal["authorization_json"]))
+        retained_root = authorization.get("retained_head_root")
+        retained_count = authorization.get("retained_head_count")
+        if (not isinstance(retained_root, str)
+            or re.fullmatch(r"[0-9a-f]{64}", retained_root) is None
+            or type(retained_count) is not int or not 0 <= retained_count <= 2**63 - 1
+            or (retained_count == 0 and retained_root != _RETAINED_HEAD_EMPTY_ROOT)):
+            raise WorkspaceIntegrityError("schema10 retained-head set commitment is invalid")
+        expected_authorization.update(retained_head_root=retained_root, retained_head_count=retained_count)
     request_digest = _digest(
         canonical_json_bytes(
             {
@@ -10894,7 +11070,7 @@ def _validated_schema_root_transition(
         raise WorkspaceIntegrityError(
             f"schema{target_schema}/root{target_root} provenance was not superseded by the root5 transition"
         )
-    return _ValidatedSchemaV7RootTransition(
+    validated_transition = _ValidatedSchemaV7RootTransition(
         transition_id=str(row["transition_id"]),
         command_id=str(row["command_id"]),
         migration_execution_id=str(row["migration_execution_id"]),
@@ -10911,7 +11087,25 @@ def _validated_schema_root_transition(
             else None
         ),
         canonical_authority_digest=str(row["canonical_authority_digest"]),
+        retained_head_root=retained_root,
+        retained_head_count=retained_count,
     )
+    if target_root == 6 and execution is not None:
+        # Issuance/reconciliation is a full migration boundary. A self-consistent
+        # subset commitment must fail here, before an exact migrated image can
+        # be accepted. Ordinary selected reads never enter this branch.
+        index = _validated_journal_index(
+            connection, project_id=str(metadata["project_id"]), validated_journals=validated_journals,
+        )
+        facts = _direct_recovery_facts_from_connection(
+            connection, project_id=index.project_id, cut_project_commit=None, journal_index=index,
+        )
+        _validate_root6_retained_auxiliary_rows(
+            connection, journal_index=index, recovery_facts=facts,
+            source_commit_no=source_commit_no,
+            root5_cutover_project_commit=_root5_auxiliary_cutover_project_commit(index.journals),
+        )
+    return validated_transition
 
 
 def _issue_schema_v7_root_transition(
@@ -13186,11 +13380,19 @@ def _validate_root6_retained_auxiliary_rows(
     ):
         raise WorkspaceIntegrityError("annotation revision and head advancement histories differ")
     if source_commit_no is None:
+        if connection.execute("SELECT 1 FROM workspace_root_transition_retained_head LIMIT 1").fetchone():
+            raise WorkspaceIntegrityError("fresh root6 genesis has a nonempty retained-head projection")
         return
     source_commit = journal_index.commits.get(source_commit_no)
     if source_commit is None:
         raise WorkspaceIntegrityError("root6 transition source commit is missing")
     source_heads: list[dict[str, Any]] = []
+    retained_members = []
+    transition_row = connection.execute(
+        "SELECT transition_id FROM workspace_root_contract_transition WHERE target_schema_version = 10"
+    ).fetchone()
+    if transition_row is None:
+        raise WorkspaceIntegrityError("retained-head audit has no schema10 transition")
     for history in recovery_facts["head_history"]:
         if history["kind"] == "evidence":
             continue
@@ -13202,7 +13404,7 @@ def _validate_root6_retained_auxiliary_rows(
             continue
         kind = IdentityKind(history["kind"])
         row = connection.execute(
-            f"SELECT payload_digest FROM {_REVISION_TABLES[kind][0]} WHERE object_id = ? AND revision = ?",
+            f"SELECT * FROM {_REVISION_TABLES[kind][0]} WHERE object_id = ? AND revision = ?",
             (history["identity"], at_source["revision"]),
         ).fetchone()
         if row is None:
@@ -13211,6 +13413,10 @@ def _validate_root6_retained_auxiliary_rows(
             "kind": kind.value, "object_id": history["identity"],
             "revision": int(at_source["revision"]), "payload_digest": str(row["payload_digest"]),
         })
+        if int(at_source["project_commit"]) == 0:
+            retained_members.append(_retained_head_member(
+                str(transition_row["transition_id"]), TypedWorkspaceId(kind, str(history["identity"])), row,
+            ))
     source_body = {
         "project_id": journal_index.project_id,
         "canonical_authority_digest": str(source_commit["canonical_authority_digest"]),
@@ -13227,6 +13433,21 @@ def _validate_root6_retained_auxiliary_rows(
     }
     if _digest(canonical_json_bytes(source_body)) != str(source_commit["root_digest"]):
         raise WorkspaceIntegrityError("root6 historical root5 source inventory commitment mismatch")
+    # The source reconstruction above is the authority for the exact set,
+    # including bindings whose heads have since advanced. Never derive it from
+    # the current projection or silently accept a subset of historical heads.
+    transition = _validated_schema_v10_root_transition(
+        connection, validated_journals=journal_index.journals,
+    )
+    root, expected = _retained_head_set(journal_index.project_id, retained_members)
+    actual = tuple(dict(row) for row in connection.execute(
+        "SELECT * FROM workspace_root_transition_retained_head ORDER BY kind, object_id"
+    ))
+    if (root != transition.retained_head_root or len(expected) != transition.retained_head_count
+        or actual != expected):
+        raise WorkspaceIntegrityError("retained-head projection differs from the exact root5 migration source")
+    for binding in actual:
+        _validate_retained_head_proof(journal_index.project_id, binding, root=root, count=len(expected))
 
 
 def _journaled_auxiliary_origin(
@@ -14124,6 +14345,10 @@ class WorkspaceStore:
             elif str(metadata["lifecycle"]) in {"active", "draining"}:
                 raise WorkspaceIntegrityError("active workspace lacks its current writer")
             if journal is None:
+                if connection.execute(
+                    "SELECT 1 FROM workspace_root_transition_retained_head LIMIT 1"
+                ).fetchone():
+                    raise WorkspaceIntegrityError("fresh root6 genesis has inherited bindings")
                 return
             if journal.changed_head_rows is None:
                 raise WorkspaceIntegrityError("current root6 transition lacks typed row commitments")
