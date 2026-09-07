@@ -460,6 +460,15 @@ def _validate_plan(
             "migration_target_invalid",
             "schema 8 requires an exact quiesced schema-7 Mission/root4 source",
         )
+    if plan.target_schema_version == 10 and (
+        plan.current_schema_version != 9
+        or store.operating_mode != "mission_runtime"
+        or store.root_digest_version != 5
+    ):
+        raise MigrationExecutionError(
+            "migration_target_invalid",
+            "schema10 requires an exact quiesced schema9 Mission/root5 source",
+        )
     registered = {item.version: item for item in load_migrations()}
     expected_pending = tuple(
         (version, registered[version].name, registered[version].digest_sha256)
@@ -963,8 +972,16 @@ def _inspect_database(
                 target_schema_version=plan.target_schema_version,
                 allow_sealed_delete=allow_sealed_delete,
             )
-            if plan.target_schema_version == 7:
-                from .workspace_store import _validated_schema_v7_root_transition
+            if plan.target_schema_version in {7, 10}:
+                from .workspace_store import (
+                    _validated_schema_v7_root_transition,
+                    _validated_schema_v10_root_transition,
+                )
+                validate_transition = (
+                    _validated_schema_v7_root_transition
+                    if plan.target_schema_version == 7 else
+                    _validated_schema_v10_root_transition
+                )
 
                 persisted_execution = _OfflineMigrationExecution(
                     execution_id=str(row["execution_id"]),
@@ -979,7 +996,7 @@ def _inspect_database(
                     started_at=str(row["started_at"]),
                     completed_at=str(row["completed_at"]),
                 )
-                transition = _validated_schema_v7_root_transition(
+                transition = validate_transition(
                     connection,
                     execution=persisted_execution,
                 )
@@ -1009,7 +1026,8 @@ def _inspect_database(
                     or str(metadata_row["canonical_authority_digest"])
                     != source_store.canonical_authority_digest
                     or str(metadata_row["operating_mode"]) != "mission_runtime"
-                    or int(metadata_row["root_digest_version"]) != 4
+                    or int(metadata_row["root_digest_version"])
+                    != (4 if plan.target_schema_version == 7 else 6)
                     or str(metadata_row["transition_head_digest"])
                     != transition.transition_digest
                     or str(metadata_row["updated_at"])
@@ -1026,7 +1044,7 @@ def _inspect_database(
                     != source_store.writer_epoch_high_watermark + 1
                 ):
                     raise WorkspaceSchemaError(
-                        "schema7 root-transition witness differs from the committed Store"
+                        "root-transition witness differs from the committed Store"
                     )
             elif plan.target_schema_version == 8:
                 from .workspace_store import _validated_schema_v8_root_refresh

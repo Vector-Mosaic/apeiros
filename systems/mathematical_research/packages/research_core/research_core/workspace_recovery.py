@@ -54,6 +54,7 @@ from .observability import (
 from .research_model import deep_freeze, deep_thaw
 from .workspace_schema import (
     APPLICATION_VERSION,
+    is_direct_mission_generation,
     load_migrations,
     open_snapshot_connection,
     schema_object_digest,
@@ -74,6 +75,7 @@ from .workspace_store import (
     _HISTORICAL_SCHEMA8_IMMUTABLE_SNAPSHOT_AUTHORITY,
     _issue_recovery_backup_integrity_scope,
     _latest_mission_checkpoint_from_connection,
+    _validated_journal_index,
     _validated_persisted_closure_authority_at_write,
 )
 
@@ -1142,6 +1144,7 @@ class StoreBinding:
             ("mission_runtime", 3),
             ("mission_runtime", 4),
             ("mission_runtime", 5),
+            ("mission_runtime", 6),
         }:
             raise ValueError(
                 "store operating mode and root-digest version are not an authorized pair"
@@ -1150,6 +1153,7 @@ class StoreBinding:
             (self.root_digest_version == 3 and self.schema_version > 6)
             or (self.root_digest_version == 4 and self.schema_version not in {7, 8})
             or (self.root_digest_version == 5 and self.schema_version != 9)
+            or (self.root_digest_version == 6 and self.schema_version != 10)
         ):
             raise ValueError(
                 "Mission Store schema and root-digest generations disagree"
@@ -1415,10 +1419,10 @@ class InstalledCurrentBackupReport:
 def _is_current_takeover_contract(manifest: BackupManifest) -> bool:
     store = manifest.store
     return (
-        store.schema_version == 9
-        and store.application_version == APPLICATION_VERSION
-        and (store.operating_mode, store.root_digest_version)
-        == ("mission_runtime", 5)
+        store.application_version == APPLICATION_VERSION
+        and is_direct_mission_generation(
+            store.schema_version, store.root_digest_version, store.operating_mode,
+        )
     )
 
 
@@ -3242,7 +3246,7 @@ def _derive_external_reconciliation(database: Path) -> ExternalReconciliation:
                 "external_reconciliation_invalid",
                 "workspace metadata is absent",
             )
-        if int(metadata["schema_version"]) in {7, 8, 9}:
+        if int(metadata["schema_version"]) in {7, 8, 9, 10}:
             return _derive_external_reconciliation_v7(connection)
         attempts = tuple(
             connection.execute("SELECT * FROM attempt_reference ORDER BY attempt_id")
@@ -3869,7 +3873,7 @@ def _select_newest_journaled_closure(
     if not candidates:
         raise RecoveryError(
             "qualifying_closure_absent",
-            "copied schema-9 snapshot has no current-head journaled closure",
+            "copied direct-Mission snapshot has no current-head journaled closure",
         )
     ordered = sorted(
         candidates,
@@ -3924,10 +3928,18 @@ def _closure_root_matches_current_head(
 def _newest_journaled_closure_from_snapshot(
     database: Path,
 ) -> _SelectedJournaledClosure:
-    """Select one newest current-head closure from an immutable schema-9 cut."""
+    """Select one newest current-head closure from an immutable direct-Mission cut."""
 
     connection = open_snapshot_connection(database)
     try:
+        metadata = connection.execute(
+            "SELECT project_id FROM workspace_metadata WHERE singleton = 1"
+        ).fetchone()
+        if metadata is None:
+            raise RecoveryError("backup_store_binding_invalid", "Store metadata is absent")
+        journal_index = _validated_journal_index(
+            connection, project_id=str(metadata["project_id"]),
+        )
         candidates: list[_SelectedJournaledClosure] = []
         for row in connection.execute(
             "SELECT * FROM closure_manifest ORDER BY closure_id"
@@ -3938,6 +3950,7 @@ def _newest_journaled_closure_from_snapshot(
                 origin = _validated_persisted_closure_authority_at_write(
                     connection,
                     closure_id=closure_id,
+                    journal_index=journal_index,
                 )
             except (EvidenceStoreError, RecoveryError, WorkspaceIntegrityError):
                 continue
@@ -3970,17 +3983,19 @@ def _installed_current_snapshot_facts(
             "SELECT * FROM workspace_metadata WHERE singleton = 1"
         ).fetchone()
         if (
-            version != 9
-            or metadata is None
-            or int(metadata["schema_version"]) != 9
-            or str(metadata["operating_mode"]) != "mission_runtime"
+            metadata is None
+            or version != int(metadata["schema_version"])
+            or not is_direct_mission_generation(
+                int(metadata["schema_version"]), int(metadata["root_digest_version"]),
+                str(metadata["operating_mode"]),
+            )
             or str(metadata["project_id"]) != project_id
             or str(metadata["lifecycle"]) != RecoveryLifecycle.ACTIVE.value
             or metadata["current_writer_epoch"] is None
         ):
             raise RecoveryError(
                 "installed_backup_source_inactive",
-                "installed current backup requires one active schema-9 Mission store",
+                "installed current backup requires one active direct-Mission Store",
             )
         mission = connection.execute(
             "SELECT r.payload_json FROM mission_head AS h "
@@ -4562,9 +4577,11 @@ def rebackup_verified_offline_migration(
     )
     source_generation_matches = (
         migration_pair in {(5, 6), (6, 7)} and source_store.root_digest_version == 3
-    ) or (migration_pair == (7, 8) and source_store.root_digest_version == 4)
+    ) or (migration_pair == (7, 8) and source_store.root_digest_version == 4) or (
+        migration_pair == (9, 10) and source_store.root_digest_version == 5
+    )
     if (
-        migration_pair not in {(5, 6), (6, 7), (7, 8)}
+        migration_pair not in {(5, 6), (6, 7), (7, 8), (9, 10)}
         or source_store.operating_mode != "mission_runtime"
         or not source_generation_matches
         or source_store.current_writer_epoch is not None
@@ -4574,7 +4591,7 @@ def rebackup_verified_offline_migration(
         raise RecoveryError(
             "migration_history_unsupported",
             "rebackup supports only exact quiesced Mission/root3 5-to-6 or "
-            "6-to-7, and Mission/root4 7-to-8",
+            "6-to-7, Mission/root4 7-to-8, or Mission/root5 9-to-10",
         )
     plan = prepare_offline_migration(
         backup=verified_source,
@@ -5756,7 +5773,7 @@ def _verify_recovery_snapshot_semantics(
             historical_schema8_authority = (
                 _HISTORICAL_SCHEMA8_IMMUTABLE_SNAPSHOT_AUTHORITY
             )
-        elif target_version == 9:
+        elif target_version in {9, 10}:
             historical_schema6_authority = None
             historical_schema7_authority = None
             historical_schema8_authority = None
@@ -5764,7 +5781,7 @@ def _verify_recovery_snapshot_semantics(
             raise RecoveryError(
                 "backup_semantic_schema_unsupported",
                 "strong backup semantics support only schema6/root3, "
-                "historical schema7-8/root4, or current schema9/root5",
+                "historical schema7-8/root4, retained schema9/root5, or current schema10/root6",
             )
         integrity = store.verify_integrity(
             _connection_override=connection,
@@ -5982,7 +5999,9 @@ def _verify_backup_for_trust_transition(backup: BackupSet) -> BackupSet:
             or (store.schema_version == 8 and store.root_digest_version == 4)
         )
     )
-    if store.schema_version == 9 or historical_bridge:
+    if is_direct_mission_generation(
+        store.schema_version, store.root_digest_version, store.operating_mode
+    ) or historical_bridge:
         return _verify_backup_set_semantic(verified)
     return verified
 
@@ -6479,14 +6498,13 @@ def _unseal_restored_for_takeover(
         ).fetchone()
         if (
             metadata is None
-            or int(connection.execute("PRAGMA user_version").fetchone()[0]) != 9
+            or int(connection.execute("PRAGMA user_version").fetchone()[0])
+            != int(metadata["schema_version"])
             or str(metadata["application_version"]) != APPLICATION_VERSION
-            or int(metadata["schema_version"]) != 9
-            or (
+            or not is_direct_mission_generation(
+                int(metadata["schema_version"]), int(metadata["root_digest_version"]),
                 str(metadata["operating_mode"]),
-                int(metadata["root_digest_version"]),
             )
-            != ("mission_runtime", 5)
             or str(metadata["root_identity"]) != plan.source_root_identity
             or str(metadata["canonical_authority_digest"])
             != _digest(canonical_json_bytes(plan.canonical.authority_payload()))
@@ -6758,6 +6776,19 @@ def prepare_offline_migration(
         raise RecoveryError(
             "migration_history_unsupported",
             "schema 8 requires an exact quiesced schema-7 Mission/root4 source",
+        )
+    if target_schema_version == 10 and (
+        current_schema_version != 9
+        or verified.manifest.store.operating_mode != "mission_runtime"
+        or verified.manifest.store.root_digest_version != 5
+        or verified.manifest.store.current_writer_epoch is not None
+        or verified.manifest.store.writer_lifecycle not in {
+            RecoveryLifecycle.OFFLINE.value, RecoveryLifecycle.QUIESCED.value,
+        }
+    ):
+        raise RecoveryError(
+            "migration_history_unsupported",
+            "schema10 requires an exact quiesced schema9 Mission/root5 source",
         )
     pending = tuple(
         (item.version, item.name, item.digest_sha256)

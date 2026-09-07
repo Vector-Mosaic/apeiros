@@ -34,6 +34,26 @@ the exact closed delta authorized by a qualifying persisted Decision. It cannot
 decide mathematics, commit or push Git, start a Mission, react in Strategy, or
 authorize public disclosure. No green check or other surface establishes RH.
 
+## Store current trust and explicit integrity audit
+
+The local schema10/root6 candidate separates routine current validation from
+full historical audit. `WorkspaceStore.open()` validates one coherent current
+envelope and transition delta in a read snapshot without SQLite integrity or
+foreign-key sweeps or a complete retained-history scan. Current writer reissue
+uses that boundary plus exact writer checks. Operations still validate each
+head, revision, Evidence, writer, checkpoint, or CAS row and authority they
+consume; successful open is not a blanket row-trust flag.
+
+`verify_integrity()` remains the complete explicit Store audit and remains part
+of backup, restore, and migration. Unrelated unaccessed historical corruption
+may be discovered only by exact access or this audit. Historical audit failure
+is an operational finding; it changes no mathematical claim and creates no
+automatic Mission fence or downgrade. Existing authority and consistency
+failures retain their exact rejection boundaries. No audit schedule, freshness
+requirement, receipt, or cached verification authority is introduced.
+
+[Private operational or separate-project material omitted.]
+
 ## Canonical-state validation
 
 The stable read-only entrypoint is:

@@ -69,8 +69,9 @@ or state machine.
 ## Store and identity contract
 
 The Research Workspace uses one SQLite semantic writer and one Evidence CAS.
-The current Store schema version is `9`. Semantic writes are immutable
-revisions plus compare-and-swap heads and project commits. The Store derives
+The local Store candidate adds schema10/root6 as the current direct-Mission
+generation while retaining exact schema9/root5 support. Semantic writes are
+immutable revisions plus compare-and-swap heads and project commits. The Store derives
 record IDs, revisions, digests, timestamps, command identity, source bindings,
 and current-head checks. A model or CLI caller cannot supply writer leases,
 seals, CAS paths, clocks, authority digests, or storage ordering.
@@ -80,6 +81,17 @@ and broken source bindings fail the exact mutation. They do not invalidate
 unrelated owner heads. Historical rows, prior schemas, migrations, backups,
 receipts, raw outputs, Git history, and ADRs remain read-only provenance; old
 aggregate writers and compatibility coordinators are not valid current sources.
+
+Schema10/root6 ordinary open establishes the current envelope and exact current
+transition under one snapshot; each operation validates the persisted rows and
+authority it consumes. `verify_integrity()` remains a separate complete audit
+of retained history and SQLite/schema integrity, and backup/restore/migration
+continue to invoke it. Root6 is an incremental transition commitment and stale
+state token; it is not a claim that unaccessed historical rows were just
+reaudited. [Data](Data.md#successor-mission-store) owns the fixed commitment and
+historical-generation compatibility; the [Store trust architecture](Subsystems/research_workspace/Architecture.md#store-current-trust-and-complete-audit)
+and [root6 ADR](../../adr/20260907_rh_store_incremental_root6.md) own the accepted
+boundary. The nine semantic operations and proof-recognition rules are unchanged.
 
 ## Exact Mission operation contract
 

@@ -1584,10 +1584,10 @@ class WorkspaceRecoveryTests(unittest.TestCase):
         backup = self.create_backup("mode-binding")
 
         self.assertEqual(backup.manifest.store.operating_mode, "mission_runtime")
-        self.assertEqual(backup.manifest.store.root_digest_version, 5)
+        self.assertEqual(backup.manifest.store.root_digest_version, 6)
         verified = verify_backup_set(backup.path)
         self.assertEqual(verified.manifest.store.operating_mode, "mission_runtime")
-        self.assertEqual(verified.manifest.store.root_digest_version, 5)
+        self.assertEqual(verified.manifest.store.root_digest_version, 6)
 
     def test_manifest_written_tree_is_not_publishable_until_protected(self) -> None:
         backup = self.create_backup("physical-seal")

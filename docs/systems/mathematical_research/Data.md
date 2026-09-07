@@ -51,7 +51,9 @@ revision, and Admission Decision. Validation reads but does not rewrite it.
 ## Successor Mission Store
 
 Each Mission workspace has one SQLite database and one Evidence CAS. The
-current Store schema version is `9`. It contains:
+local asymptotic-foundation candidate introduces schema `10` / root-digest `6`
+as the current direct-Mission generation. Schema9/root5 remains supported;
+this source change does not establish production migration. It contains:
 
 - workspace identity, canonical authority binding, schema/migration history,
   project commits, and writer ownership;
@@ -83,6 +85,37 @@ owner or index. The private same-snapshot wrapper retains the complete
 Host recovery facts. Root collection pages reuse retained revision/journal
 history for an exact first-page cut; transient Host-owned cursor signing keys
 are transport mechanics and are neither Store state nor model authority.
+
+Root6 is a domain-separated incremental commitment with only its format/version,
+project identity, `mission_runtime` mode, target schema version and registered
+migration-set/schema-object digests, current project-commit number, current
+canonical-authority digest, predecessor commit number/root digest, and
+predecessor/current transition-head digests. Predecessor fields and the
+transition head are null at genesis. There is no owner, Evidence, revision,
+auxiliary, capture, lifecycle, or CAS inventory in this body. The current
+transition digest binds the request, changed-head references, auxiliary and
+Evidence-head deltas, authorization, writer, command, canonical effect,
+predecessor transition, and timestamp. Root6 commits this transition history;
+only the complete audit establishes that all retained rows still match it.
+
+For root6 transitions, the existing journal also stores canonical
+`changed_head_rows_json`: the ordered changed revision references and their
+payload and full-row digests. Its digest participates in the transition body.
+This binds typed bytes to the commitment even if an altered row's local
+checksums and head projection are rewritten together. Historical journals keep
+this new column null and retain their original digest meaning; an empty root6
+delta binds `[]`. Public changed-head/result envelopes remain unchanged.
+
+Migration `0010` adds exact project-commit lookup indexes on
+`transition_journal(project_commit_no)` and
+`command_result(project_commit_no)`, plus current canonical-target, capture-origin,
+prior-checkpoint, Candidate/artifact, closure-root, and Evidence security
+dependency selectors at those existing owners. The one schema9/root5→schema10/root6
+transition uses `workspace_root_contract_transition`; prior migrations and
+historical mathematical bytes remain unchanged. No second journal, transition
+registry, audit cache, freshness record, or periodic audit owner is added. The
+[Store trust boundary](Subsystems/research_workspace/Architecture.md#store-current-trust-and-complete-audit)
+defines routine open, exact operation access, and complete audit separately.
 
 ## Historical advisory Context and fixed-cut reads
 
@@ -293,7 +326,8 @@ after a crash retains one stable operation-owner identity and exact abandoned
 lease history.
 
 The ASR-0A current-backup owner can create that same ordinary,
-root-bound BackupSet from an active schema-9 Mission in an authenticated
+root-bound BackupSet from an active direct Mission (schema9/root5 or the
+local schema10/root6 candidate) in an authenticated
 installed release that has no Git metadata. It derives the latest completed
 checkpoint and one unambiguous current-head journaled closure from the same
 copied SQLite image, keeps the persisted canonical source commit distinct from
@@ -344,6 +378,23 @@ auto-starts a Host, relaunches an Attempt, fabricates a checkpoint, or changes
 canonical state. Recovery reads current successor owner heads and exact
 in-flight Attempt facts; old aggregate recovery projections are not current
 writer authority.
+
+Schema6/root3, schema7–8/root4, and schema9/root5 snapshots retain their exact
+historical verification contracts. In particular, the existing schema9/root5
+BackupSet manifest remains valid without conversion or resealing, including
+generation `prod-20260906-01`, manifest SHA-256
+`9142661c46957764f39400703fd10b5eca12b2565ce5f8b10b59c295873fecdd`.
+This is a compatibility requirement, not evidence of inspecting that production
+copy in the local tranche.
+
+The local 9→10 migration uses the existing offline preparation, execution,
+rebackup, and portable verification owners. It requires a fully verified,
+inactive source with no current writer, creates a side-by-side schema10/root6
+copy, preserves every mathematical revision/head, auxiliary row, journal/result,
+checkpoint, canonical binding, and CAS binding, and appends only the warranted
+nonmathematical schema/root transition. Full audit remains mandatory for both
+generations at backup, restore, and migration boundaries. No production
+replacement, activation, or automatic migration is part of this candidate.
 
 ## Inactive predecessor upgrade
 

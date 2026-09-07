@@ -337,8 +337,9 @@ It adds only the factual storage needed for immutable raw captures and their
 ordered artifacts, Evidence-to-capture source bindings, capture-scope
 annotations, and direct epoch/checkpoint control. Historical
 `mission_bundle_snapshot` rows remain readable provenance, but that aggregate
-leaves current-root authority; current state is rooted in the independent
-owners and factual control records above.
+leaves current-root authority. Independent owners and factual control records
+remain the durable state; root6 commits their authenticated transitions rather
+than serializing their complete inventory into every root digest.
 
 No active noncanonical runtime component writes canonical mathematics. The
 separate source-side Admission route prepares and validates one exact
@@ -389,6 +390,80 @@ deterministic identifier spelling, CLI spelling, and compact error or result
 envelopes remain implementation decisions. They must preserve this owner
 meaning and cannot introduce a new semantic owner, workflow, or arbitrary
 research limit.
+
+### Store current trust and complete audit
+
+Long-lived persistence preserves lossless mathematics and exact historical
+retrieval while ordinary research pays for the current command delta and the
+exact persisted rows it consumes. Schema10/root6 separates routine current
+trust, operation-local validation, and explicit complete integrity audit. The
+[root6 ADR](../../../../adr/20260907_rh_store_incremental_root6.md) records this
+accepted trust decision; [Data](../../Data.md#successor-mission-store) owns the
+generation and commitment format.
+
+Routine root6 open holds one read snapshot and validates physical database/root
+identity, the connection and registered schema contract, strict metadata and
+canonical authority, the current project commit, current journal and result,
+the predecessor commit/root needed for the current commitment, current writer
+when present, and every owner, Evidence, and auxiliary row referenced by that
+transition. Schema-contract validation checks connection settings, attached
+and temporary schemas, user version, migration history, required objects, and
+schema-object digest; it performs no whole-database SQLite integrity or
+foreign-key sweep.
+
+Every operation validates the exact row and authority it uses. Head reads bind
+the projection to its revision, payload and row digests, and owner project
+commit. Writer reissue uses the same bounded current validation plus exact
+writer identity, digest, ownership, and lifecycle checks. Write preconditions
+validate target and dependency heads; checkpoint and Executive Epoch reads
+retain exact chain/digest checks, and Evidence/CAS reads retain physical and
+authority-at-write validation. Successful open is never blanket permission to
+trust unaccessed rows.
+
+Current Candidate A1 and own-root Evidence closure reads use exact indexed
+Candidate/artifact and closure-root selectors. A current A1 closure binds to
+its verified Evidence head's originating commit. Closure security checks
+select exact Evidence and shared-Blob dependencies, rather than scanning
+unrelated dispositions. Explicit access to arbitrary retained non-A1 closures
+or a selected legacy security disposition may derive one historical origin
+index; that access has no constant-work claim. A full audit reuses its existing
+origin index and one parsed security-scope map for all closures.
+
+Retained commit-0 typed heads and unjournaled revision-one prefixes require
+membership in the authenticated original cutover source. Their exact access
+derives that historical source binding; complete audit reuses one connection-
+bound snapshot index with no persistent trust state. This also affects write
+preconditions that consume a retained current head. The native-root6 scaling
+probe does not establish bounded work for that case; this implementation limit
+does not narrow the accepted asymptotic completion requirement.
+
+Root6 is one incremental authenticated transition commitment and stale-state
+token. Its fixed-size body binds current metadata, the previous project root,
+and the current transition digest. Genesis, ordinary commits, canonical rebind,
+and the schema/root transition use that same meaning without an owner or
+auxiliary inventory in the root body. The existing project commits,
+transition journal, command results, and root-contract transition table retain
+their sole ownership.
+
+`verify_integrity()` remains the complete explicit audit of SQLite/schema
+integrity, all retained rows and relationships, replay/result bindings, and
+each historical root contract. Backup, restore, and migration retain this full
+audit. One audit/recovery derivation validates the journal once and reuses exact
+indexes/maps; no row causes another complete history scan. Routine current
+validation can leave unrelated old-row corruption for exact access or full
+audit. Integrity outcomes do not change mathematical truth, and historical
+audit failure does not itself downgrade or fence the Mission. There is no audit
+receipt, freshness threshold, periodic audit requirement, persistent audit
+cache, or background service.
+
+Schema9/root5 retains its full legacy open path and exact portable backup
+verification; historical schema6/root3 and schema7–8/root4 remain exact.
+Migration 9→10 is an offline, quiesced, fully verified copy through the existing
+backup/migration/rebackup owner. It preserves mathematical payloads, heads,
+history, checkpoint, canonical authority, and CAS bindings, and records only
+the warranted nonmathematical schema/root transition in the existing owner.
+This local candidate neither migrates production nor authorizes a Mission
+start; [Status](Status.md) separates source, verification, and runtime truth.
 
 ### Mission and Executive Epoch
 

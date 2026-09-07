@@ -121,10 +121,12 @@ from .workspace_schema import (
     _has_sealed_compatible_busy_retry_profile,
     canonical_payload,
     connection_profile,
+    is_direct_mission_generation,
     load_migrations,
     migration_set_digest,
     open_snapshot_connection,
     schema_object_digest,
+    verify_schema_contract,
     verify_schema,
 )
 
@@ -1145,7 +1147,7 @@ def _successor_projection_digest(
 
 @dataclass(frozen=True, slots=True)
 class _SuccessorStorageCommandSource:
-    """Exact typed projection for one root5 target-local owner command."""
+    """Exact typed projection for one direct Mission target-local owner command."""
 
     family: RevisionCommandFamily
     command_kind: str
@@ -3257,7 +3259,7 @@ def _exact_owner_ref_from_connection(
         )
     revision_table, _head_table = _REVISION_TABLES[expected_kind]
     row = connection.execute(
-        f"SELECT payload_json, payload_digest FROM {revision_table} "
+        f"SELECT * FROM {revision_table} "
         "WHERE object_id = ? AND revision = ?",
         (identity, revision),
     ).fetchone()
@@ -3265,6 +3267,7 @@ def _exact_owner_ref_from_connection(
         raise StaleCommandError(
             f"owner revision is absent or stale: {expected_kind.value}:{identity}@{revision}"
         )
+    _validate_typed_revision_row(TypedWorkspaceId(expected_kind, identity), row)
     if mission_id is not None:
         payload = loads_strict_json_object(str(row["payload_json"]))
         if expected_kind is IdentityKind.MISSION:
@@ -3309,13 +3312,9 @@ def _current_mission_is_exact_fence_successor(
 
     mission_id = str(authorized_root["identity"])
     authorized_revision = int(authorized_root["revision"])
-    head = connection.execute(
-        "SELECT h.revision, h.payload_digest, r.payload_json, "
-        "r.predecessor_revision FROM mission_head AS h "
-        "JOIN mission_revision AS r ON r.object_id = h.object_id "
-        "AND r.revision = h.revision WHERE h.object_id = ?",
-        (mission_id,),
-    ).fetchone()
+    head = _typed_head_from_connection(
+        connection, TypedWorkspaceId(IdentityKind.MISSION, mission_id)
+    )
     if (
         head is None
         or int(head["revision"]) != authorized_revision + 1
@@ -3323,7 +3322,7 @@ def _current_mission_is_exact_fence_successor(
     ):
         return False
     predecessor = connection.execute(
-        "SELECT payload_json, payload_digest FROM mission_revision "
+        "SELECT * FROM mission_revision "
         "WHERE object_id = ? AND revision = ?",
         (mission_id, authorized_revision),
     ).fetchone()
@@ -3331,6 +3330,9 @@ def _current_mission_is_exact_fence_successor(
         authorized_root["payload_sha256"]
     ):
         return False
+    _validate_typed_revision_row(
+        TypedWorkspaceId(IdentityKind.MISSION, mission_id), predecessor
+    )
     before = loads_strict_json_object(str(predecessor["payload_json"]))
     after = loads_strict_json_object(str(head["payload_json"]))
     expected = direct_mission_fence_successor(
@@ -3558,11 +3560,7 @@ def _resolve_direct_checkpoint_owner_from_connection(
                 subject.get("dependencies", ()),
             )
         )
-        head = connection.execute(
-            "SELECT revision, payload_digest FROM evidence_item_head "
-            "WHERE evidence_id = ?",
-            (reference.identity,),
-        ).fetchone()
+        head = _validated_evidence_head_from_connection(connection, reference.identity)
         is_current = head is not None and (
             int(head["revision"]),
             str(head["payload_digest"]),
@@ -4087,15 +4085,18 @@ def _validate_successor_epoch_transaction(
         ).fetchone()
         if (
             metadata is None
-            or int(connection.execute("PRAGMA user_version").fetchone()[0]) != 9
-            or int(metadata["schema_version"]) != 9
-            or int(metadata["root_digest_version"]) != 5
-            or str(metadata["operating_mode"]) != "mission_runtime"
+            or int(connection.execute("PRAGMA user_version").fetchone()[0])
+            != int(metadata["schema_version"])
+            or not is_direct_mission_generation(
+                int(metadata["schema_version"]),
+                int(metadata["root_digest_version"]),
+                str(metadata["operating_mode"]),
+            )
             or int(metadata["current_project_commit"]) != 0
             or commit_no != 1
         ):
             raise StaleCommandError(
-                "direct Mission genesis requires the exact fresh schema9/root5 state"
+                "direct Mission genesis requires an exact fresh direct Mission store"
             )
         current_head_count = sum(
             int(
@@ -4553,7 +4554,7 @@ def _validate_successor_epoch_transaction(
 def _validate_successor_lifecycle_storage(
     connection: sqlite3.Connection,
 ) -> None:
-    """Validate root5 lifecycle identity, active ownership, and checkpoint crosslinks."""
+    """Validate direct lifecycle identity, active ownership, and checkpoint crosslinks."""
 
     active_by_mission: dict[str, str] = {}
     for row in connection.execute(
@@ -4733,6 +4734,12 @@ def _successor_raw_capture_payload_from_connection(
     ).fetchone()
     if row is None:
         return None
+    spec = _AUXILIARY_SPECS[AuxiliaryTable.RAW_CAPTURE]
+    if _row_digest(
+        AuxiliaryTable.RAW_CAPTURE.value,
+        {column: row[column] for column in spec.columns},
+    ) != str(row["row_digest"]):
+        raise WorkspaceIntegrityError("raw Capture exact row digest mismatch")
     return {
         "record": {
             "capture_id": str(row["capture_id"]),
@@ -4765,6 +4772,116 @@ def _successor_raw_capture_payload_from_connection(
     }
 
 
+def _validated_raw_capture_read_from_connection(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    capture_id: str,
+    journal_index: _ValidatedJournalIndex | None = None,
+) -> Mapping[str, Any] | None:
+    """Bind an explicitly retrieved Capture inventory to its original write.
+
+    The command writer emits Blob rows, its sole Capture, then its artifacts.
+    At least one artifact is required, so its last auxiliary reference carries
+    capture_id. The schema10 expression index navigates to that command; the
+    exact journal and rows, rather than the extracted index value, prove custody.
+    """
+
+    payload = _successor_raw_capture_payload_from_connection(connection, capture_id=capture_id)
+    if payload is None:
+        return None
+    row = connection.execute(
+        "SELECT * FROM raw_capture WHERE capture_id = ?", (capture_id,),
+    ).fetchone()
+    if str(row["project_id"]) != project_id:
+        raise WorkspaceIntegrityError("raw Capture belongs to another project")
+    metadata = connection.execute(
+        "SELECT root_digest_version, current_project_commit FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()
+    if journal_index is None and int(metadata["root_digest_version"]) == 6:
+        origins = tuple(connection.execute(
+            "SELECT project_commit_no FROM transition_journal "
+            "WHERE command_kind = 'commit_raw_capture' "
+            "AND json_extract(auxiliary_writes_json, '$[#-1].primary_key.capture_id') = ?",
+            (capture_id,),
+        ))
+        if len(origins) != 1 or not 0 < int(origins[0]["project_commit_no"]) <= int(
+            metadata["current_project_commit"]
+        ):
+            raise WorkspaceIntegrityError("raw Capture lacks one exact command origin")
+        journal = _validated_commit_envelope(
+            connection, project_id=project_id, commit_no=int(origins[0]["project_commit_no"])
+        )
+        if journal is None:
+            raise WorkspaceIntegrityError("raw Capture has no journaled command origin")
+        _require_auxiliary_reference(journal, AuxiliaryTable.RAW_CAPTURE, row)
+    else:
+        spec = _AUXILIARY_SPECS[AuxiliaryTable.RAW_CAPTURE]
+        if journal_index is None:
+            journal_index = _validated_journal_index(connection, project_id=project_id)
+        origin = _journaled_auxiliary_origin(
+            connection, project_id=project_id, table=AuxiliaryTable.RAW_CAPTURE,
+            row_values={column: row[column] for column in spec.columns},
+            journal_index=journal_index,
+        )
+        journal = journal_index.journals_by_commit[origin.project_commit_no][0]
+    artifacts = tuple(connection.execute(
+        "SELECT * FROM raw_capture_artifact WHERE capture_id = ? ORDER BY ordinal",
+        (capture_id,),
+    ))
+    expected_keys = {
+        int(item["primary_key"]["ordinal"])
+        for item in journal.auxiliary_writes
+        if item["table"] == AuxiliaryTable.RAW_CAPTURE_ARTIFACT.value
+        and item["primary_key"].get("capture_id") == capture_id
+    }
+    if expected_keys != {int(item["ordinal"]) for item in artifacts}:
+        raise WorkspaceIntegrityError("raw Capture artifact inventory differs from its origin")
+    for artifact in artifacts:
+        _require_auxiliary_reference(journal, AuxiliaryTable.RAW_CAPTURE_ARTIFACT, artifact)
+    return payload
+
+
+def _validated_evidence_payload_from_row(
+    connection: sqlite3.Connection,
+    row: sqlite3.Row,
+    *,
+    journal: _ValidatedTransitionJournalRow | None = None,
+) -> Mapping[str, Any]:
+    """Reconstruct one exact Evidence payload and validate its ordered Blob links."""
+
+    spec = _AUXILIARY_SPECS[AuxiliaryTable.EVIDENCE_ITEM_REVISION]
+    try:
+        values = {
+            column: loads_strict_json(str(row[column]))
+            if column in spec.json_columns else row[column]
+            for column in spec.columns
+        }
+        roles = tuple(connection.execute(
+            "SELECT * FROM evidence_blob WHERE evidence_id = ? AND evidence_revision = ? "
+            "ORDER BY ordinal", (row["evidence_id"], row["revision"]),
+        ))
+        if [int(item["ordinal"]) for item in roles] != list(range(len(roles))):
+            raise WorkspaceIntegrityError("Evidence Blob ordinals are not contiguous")
+        payload = _evidence_revision_payload_from_values(
+            values,
+            [(int(item["ordinal"]), str(item["role"]), str(item["blob_sha256"]))
+             for item in roles],
+        )
+        if (
+            canonical_payload(payload).sha256 != str(row["payload_digest"])
+            or str(row["canonical_effect"]) != "none"
+        ):
+            raise WorkspaceIntegrityError("Evidence revision payload digest mismatch")
+        if journal is not None:
+            _require_auxiliary_reference(journal, AuxiliaryTable.EVIDENCE_ITEM_REVISION, row)
+            for item in roles:
+                _require_auxiliary_reference(journal, AuxiliaryTable.EVIDENCE_BLOB, item)
+        return payload
+    except (TypeError, ValueError, UnicodeDecodeError) as exc:
+        raise WorkspaceIntegrityError("Evidence revision is not one exact persisted payload") from exc
+
+
 def _successor_evidence_payload_from_connection(
     connection: sqlite3.Connection,
     *,
@@ -4777,35 +4894,7 @@ def _successor_evidence_payload_from_connection(
     ).fetchone()
     if row is None:
         return None
-    values = {
-        key: (
-            loads_strict_json(str(row[key]))
-            if key
-            in {
-                "subject_json",
-                "exact_scope_json",
-                "limitations_json",
-                "non_inferences_json",
-                "security_json",
-                "retention_json",
-            }
-            else row[key]
-        )
-        for key in row.keys()
-    }
-    roles = [
-        (
-            int(item["ordinal"]),
-            str(item["role"]),
-            str(item["blob_sha256"]),
-        )
-        for item in connection.execute(
-            "SELECT ordinal, role, blob_sha256 FROM evidence_blob "
-            "WHERE evidence_id = ? AND evidence_revision = ? ORDER BY ordinal",
-            (evidence_id, revision),
-        )
-    ]
-    record = dict(_evidence_revision_payload_from_values(values, roles))
+    record = dict(_validated_evidence_payload_from_row(connection, row))
     record.pop("revision")
     sources = [
         {
@@ -4845,19 +4934,30 @@ def _successor_annotation_payload_from_connection(
     revision: int,
 ) -> Mapping[str, Any] | None:
     row = connection.execute(
-        "SELECT capture_id, exact_scope_json, lifecycle "
+        "SELECT * "
         "FROM capture_scope_annotation_revision "
         "WHERE annotation_id = ? AND revision = ?",
         (annotation_id, revision),
     ).fetchone()
     if row is None:
         return None
-    return {
+    payload = {
         "annotation_id": annotation_id,
         "capture_id": str(row["capture_id"]),
         "exact_scope": loads_strict_json_object(str(row["exact_scope_json"])),
         "lifecycle": str(row["lifecycle"]),
     }
+    spec = _AUXILIARY_SPECS[AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_REVISION]
+    if (
+        canonical_payload(payload).sha256 != str(row["payload_digest"])
+        or _row_digest(
+            AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_REVISION.value,
+            {column: row[column] for column in spec.columns},
+        ) != str(row["row_digest"])
+        or row["predecessor_revision"] != (None if revision == 1 else revision - 1)
+    ):
+        raise WorkspaceIntegrityError("capture annotation exact revision digest mismatch")
+    return payload
 
 
 def _resolve_successor_auxiliary_semantics(
@@ -5430,30 +5530,295 @@ def _validate_successor_head_key(key: str) -> None:
     TypedWorkspaceId.parse(key)
 
 
+def _validate_typed_revision_row(
+    object_id: TypedWorkspaceId,
+    row: sqlite3.Row,
+) -> None:
+    """Validate exactly one persisted owner revision, without a history scan."""
+
+    revision_table, _ = _REVISION_TABLES[object_id.kind]
+    try:
+        payload = canonical_payload(loads_strict_json_object(str(row["payload_json"])))
+        authorization = canonical_payload(
+            loads_strict_json_object(str(row["authorization_json"]))
+        )
+        terminal = canonical_payload(
+            loads_strict_json_object(str(row["terminal_history_json"]))
+        )
+        revision = int(row["revision"])
+        values = {column: row[column] for column in _REVISION_DIGEST_COLUMNS}
+        if (
+            str(row["object_id"]) != object_id.value
+            or revision < 1
+            or row["predecessor_revision"] != (None if revision == 1 else revision - 1)
+            or payload.text != str(row["payload_json"])
+            or payload.sha256 != str(row["payload_digest"])
+            or authorization.text != str(row["authorization_json"])
+            or terminal.text != str(row["terminal_history_json"])
+            or _row_digest(revision_table, values) != str(row["row_digest"])
+        ):
+            raise WorkspaceIntegrityError(
+                f"{object_id.kind.value} revision identity, payload, or full-row digest mismatch"
+            )
+    except (TypeError, ValueError, UnicodeDecodeError) as exc:
+        raise WorkspaceIntegrityError(
+            f"{object_id.kind.value} revision is not one exact persisted owner row"
+        ) from exc
+
+
+def _head_owner_journal(
+    connection: sqlite3.Connection,
+    head: sqlite3.Row,
+) -> _ValidatedTransitionJournalRow:
+    metadata = connection.execute(
+        "SELECT project_id, current_project_commit FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()
+    if metadata is None or not 0 < int(head["project_commit_no"]) <= int(
+        metadata["current_project_commit"]
+    ):
+        raise WorkspaceIntegrityError("owner head has no valid project-commit ownership")
+    journal = _validated_commit_envelope(
+        connection,
+        project_id=str(metadata["project_id"]),
+        commit_no=int(head["project_commit_no"]),
+    )
+    if journal is None:
+        raise WorkspaceIntegrityError("owner head has no exact journaled project commit")
+    return journal
+
+
+def _require_typed_revision_binding(
+    journal: _ValidatedTransitionJournalRow,
+    object_id: TypedWorkspaceId,
+    row: sqlite3.Row,
+) -> None:
+    """Bind one exact row to its root6 journal commitment when the origin has one."""
+
+    reference = RevisionRef(object_id, int(row["revision"])).key
+    if reference not in journal.changed_heads:
+        raise WorkspaceIntegrityError("typed revision project-commit ownership mismatch")
+    if journal.changed_head_rows is not None:
+        bindings = [item for item in journal.changed_head_rows if item["reference"] == reference]
+        if bindings != [{
+            "reference": reference,
+            "payload_digest": str(row["payload_digest"]),
+            "row_digest": str(row["row_digest"]),
+        }]:
+            raise WorkspaceIntegrityError("typed revision differs from its journaled row binding")
+
+
+_ACTIVE_AUDIT_JOURNAL_INDEX: ContextVar[_ValidatedJournalIndex | None] = ContextVar(
+    "workspace_store_active_audit_journal_index", default=None
+)
+
+
+def _require_retained_genesis_revision(
+    connection: sqlite3.Connection,
+    object_id: TypedWorkspaceId,
+    row: sqlite3.Row,
+    *,
+    journal_index: _ValidatedJournalIndex | None = None,
+) -> None:
+    """Authenticate an exact retained pre-cutover revision through its source.
+
+    A root4 inventory cannot prove one member independently. This explicit
+    historical access derives its source-bound prefix once; full audits forward
+    their existing snapshot index through the scoped context below.
+    """
+    if int(row["revision"]) != 1:
+        raise WorkspaceIntegrityError("retained genesis origin must be revision one")
+    metadata = connection.execute(
+        "SELECT project_id, schema_version, root_digest_version, operating_mode "
+        "FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()
+    if metadata is None or not is_direct_mission_generation(
+        int(metadata["schema_version"]), int(metadata["root_digest_version"]),
+        str(metadata["operating_mode"]),
+    ):
+        raise WorkspaceIntegrityError("retained genesis origin requires a direct Mission generation")
+    if journal_index is None:
+        scoped = _ACTIVE_AUDIT_JOURNAL_INDEX.get()
+        if scoped is not None and scoped.connection is connection:
+            journal_index = scoped
+        else:
+            journal_index = _validated_journal_index(connection, project_id=str(metadata["project_id"]))
+    if journal_index.connection is not connection or journal_index.project_id != str(metadata["project_id"]):
+        raise WorkspaceIntegrityError("retained genesis index belongs to another snapshot")
+    if journal_index.legacy_prefix_digests is None:
+        if _root5_auxiliary_cutover_project_commit(journal_index.journals) is None:
+            raise WorkspaceIntegrityError("retained genesis origin has no authenticated legacy cutover")
+        _direct_recovery_facts_from_connection(
+            connection, project_id=str(metadata["project_id"]),
+            cut_project_commit=None, journal_index=journal_index,
+        )
+    key = (object_id.kind, object_id.value, int(row["revision"]))
+    if journal_index.legacy_prefix_digests.get(key) != str(row["payload_digest"]):
+        raise WorkspaceIntegrityError("typed revision is not an authenticated retained genesis prefix")
+
+
+def _typed_head_from_connection(
+    connection: sqlite3.Connection,
+    object_id: TypedWorkspaceId,
+) -> sqlite3.Row | None:
+    revision_table, head_table = _REVISION_TABLES[object_id.kind]
+    head = connection.execute(
+        f"SELECT * FROM {head_table} WHERE object_id = ?", (object_id.value,)
+    ).fetchone()
+    if head is None:
+        return None
+    row = connection.execute(
+        f"SELECT * FROM {revision_table} WHERE object_id = ? AND revision = ?",
+        (object_id.value, head["revision"]),
+    ).fetchone()
+    if row is None:
+        raise WorkspaceIntegrityError(f"{object_id.kind.value} head revision is absent")
+    _validate_typed_revision_row(object_id, row)
+    if (
+        str(head["payload_digest"]) != str(row["payload_digest"])
+    ):
+        raise WorkspaceIntegrityError(
+            f"{object_id.kind.value} head projection or project-commit ownership mismatch"
+        )
+    if int(head["project_commit_no"]) == 0:
+        _require_retained_genesis_revision(connection, object_id, row)
+    else:
+        journal = _head_owner_journal(connection, head)
+        _require_typed_revision_binding(journal, object_id, row)
+    return row
+
+
+def _require_auxiliary_reference(
+    journal: _ValidatedTransitionJournalRow,
+    table: AuxiliaryTable,
+    row: sqlite3.Row,
+) -> None:
+    spec = _AUXILIARY_SPECS[table]
+    values = {column: row[column] for column in spec.columns}
+    primary_key = {column: row[column] for column in spec.primary_key}
+    expected = {
+        "table": table.value,
+        "primary_key": primary_key,
+        "row_digest": _row_digest(table.value, values),
+    }
+    references = [
+        item for item in journal.auxiliary_writes
+        if item["table"] == table.value and item["primary_key"] == primary_key
+    ]
+    if references != [expected] or (
+        spec.stored_row_digest and str(row["row_digest"]) != expected["row_digest"]
+    ):
+        raise WorkspaceIntegrityError(
+            f"{table.value} exact row does not match its owner transition"
+        )
+
+
+def _validated_evidence_head_from_connection(
+    connection: sqlite3.Connection,
+    evidence_id: str,
+) -> sqlite3.Row | None:
+    head = connection.execute(
+        "SELECT * FROM evidence_item_head WHERE evidence_id = ?", (evidence_id,)
+    ).fetchone()
+    if head is None:
+        return None
+    row = connection.execute(
+        "SELECT * FROM evidence_item_revision WHERE evidence_id = ? AND revision = ?",
+        (evidence_id, head["revision"]),
+    ).fetchone()
+    if row is None or str(head["payload_digest"]) != str(row["payload_digest"]):
+        raise WorkspaceIntegrityError("Evidence head does not bind its exact revision")
+    journal = _head_owner_journal(connection, head)
+    advances = [
+        item for item in journal.evidence_head_advances
+        if item["evidence_id"] == evidence_id
+    ]
+    if len(advances) != 1 or (
+        advances[0]["target_revision"] != int(head["revision"])
+        or advances[0]["target_payload_digest"] != str(head["payload_digest"])
+    ):
+        raise WorkspaceIntegrityError("Evidence head project-commit ownership mismatch")
+    revision_created_here = any(
+        item["table"] == AuxiliaryTable.EVIDENCE_ITEM_REVISION.value
+        and item["primary_key"] == {
+            "evidence_id": evidence_id, "revision": int(head["revision"])
+        }
+        for item in journal.auxiliary_writes
+    )
+    # A legal head advance may select an already persisted revision. Its exact
+    # payload remains bound by the advance; closure reads retain origin checks.
+    _validated_evidence_payload_from_row(
+        connection, row, journal=journal if revision_created_here else None
+    )
+    if revision_created_here:
+        _require_evidence_source_references(connection, row, journal)
+    return head
+
+
+def _require_evidence_source_references(
+    connection: sqlite3.Connection,
+    row: sqlite3.Row,
+    journal: _ValidatedTransitionJournalRow,
+) -> None:
+    sources = tuple(connection.execute(
+        "SELECT * FROM evidence_capture_source WHERE evidence_id = ? "
+        "AND evidence_revision = ? ORDER BY source_ordinal",
+        (row["evidence_id"], row["revision"]),
+    ))
+    expected_ordinals = {
+        int(item["primary_key"]["source_ordinal"])
+        for item in journal.auxiliary_writes
+        if item["table"] == AuxiliaryTable.EVIDENCE_CAPTURE_SOURCE.value
+        and item["primary_key"].get("evidence_id") == row["evidence_id"]
+        and item["primary_key"].get("evidence_revision") == row["revision"]
+    }
+    if expected_ordinals != {int(item["source_ordinal"]) for item in sources}:
+        raise WorkspaceIntegrityError("Evidence capture-source inventory differs from its origin")
+    for source in sources:
+        _require_auxiliary_reference(journal, AuxiliaryTable.EVIDENCE_CAPTURE_SOURCE, source)
+
+
+def _validated_annotation_head_from_connection(
+    connection: sqlite3.Connection,
+    annotation_id: str,
+) -> sqlite3.Row | None:
+    head = connection.execute(
+        "SELECT * FROM capture_scope_annotation_head WHERE annotation_id = ?",
+        (annotation_id,),
+    ).fetchone()
+    if head is None:
+        return None
+    row = connection.execute(
+        "SELECT * FROM capture_scope_annotation_revision "
+        "WHERE annotation_id = ? AND revision = ?",
+        (annotation_id, head["revision"]),
+    ).fetchone()
+    if row is None or str(row["payload_digest"]) != str(head["payload_digest"]):
+        raise WorkspaceIntegrityError("capture annotation head does not bind its revision")
+    journal = _head_owner_journal(connection, head)
+    _require_auxiliary_reference(journal, AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_HEAD, head)
+    _require_auxiliary_reference(journal, AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_REVISION, row)
+    _successor_annotation_payload_from_connection(
+        connection, annotation_id=annotation_id, revision=int(head["revision"])
+    )
+    return head
+
+
 def _successor_head_from_connection(
     connection: sqlite3.Connection,
     key: str,
 ) -> tuple[int, str] | None:
     _validate_successor_head_key(key)
     if key.startswith("evidence:"):
-        row = connection.execute(
-            "SELECT revision, payload_digest FROM evidence_item_head "
-            "WHERE evidence_id = ?",
-            (key.removeprefix("evidence:"),),
-        ).fetchone()
+        row = _validated_evidence_head_from_connection(
+            connection, key.removeprefix("evidence:")
+        )
     elif key.startswith("capture_annotation:"):
-        row = connection.execute(
-            "SELECT revision, payload_digest FROM capture_scope_annotation_head "
-            "WHERE annotation_id = ?",
-            (key.removeprefix("capture_annotation:"),),
-        ).fetchone()
+        row = _validated_annotation_head_from_connection(
+            connection, key.removeprefix("capture_annotation:")
+        )
     else:
         object_id = TypedWorkspaceId.parse(key)
-        _revision_table, head_table = _REVISION_TABLES[object_id.kind]
-        row = connection.execute(
-            f"SELECT revision, payload_digest FROM {head_table} WHERE object_id = ?",
-            (object_id.value,),
-        ).fetchone()
+        row = _typed_head_from_connection(connection, object_id)
     if row is None:
         return None
     return int(row["revision"]), str(row["payload_digest"])
@@ -5854,14 +6219,14 @@ def _validate_candidate_a1_triage_inputs(
         raise WorkspaceIntegrityError(
             "Candidate A1 triage reviewer submission must be capture artifact zero"
         )
-    capture = connection.execute(
-        "SELECT mission_id, capture_kind, assignment_id, provenance_json "
-        "FROM raw_capture WHERE capture_id = ?",
-        (source_row.values["capture_id"],),
-    ).fetchone()
+    captured = _validated_raw_capture_read_from_connection(
+        connection, project_id=store.project_id,
+        capture_id=str(source_row.values["capture_id"]),
+    )
+    capture = None if captured is None else captured["record"]
     if capture is None:
         raise StaleCommandError("Candidate A1 triage reviewer capture is absent")
-    capture_provenance = loads_strict_json_object(str(capture["provenance_json"]))
+    capture_provenance = capture["provenance"]
     if (
         str(capture["mission_id"]) != candidate_ref.mission_id
         or str(capture["capture_kind"]) != "output"
@@ -5904,6 +6269,7 @@ def _admission_evidence_from_connection(
     evidence_id: str,
     subtype: str,
 ) -> EvidenceItemRevision | None:
+    head = _validated_evidence_head_from_connection(connection, evidence_id)
     payload = _successor_evidence_payload_from_connection(
         connection,
         evidence_id=evidence_id,
@@ -5911,6 +6277,8 @@ def _admission_evidence_from_connection(
     )
     if payload is None:
         return None
+    if head is None or int(head["revision"]) != 1:
+        raise WorkspaceIntegrityError("Admission Evidence lacks its exact immutable head")
     record = payload.get("record")
     evidence = _evidence_from_semantic_record(record, revision=1)
     if evidence.subtype != subtype:
@@ -6207,15 +6575,20 @@ def _admission_capture_matches_actor(
         raise WorkspaceIntegrityError(
             "Admission submission requires exactly captured artifact zero"
         )
-    capture = connection.execute(
-        "SELECT mission_id, capture_kind, assignment_id, provenance_json "
-        "FROM raw_capture WHERE capture_id = ?",
-        (rows[0].values["capture_id"],),
+    metadata = connection.execute(
+        "SELECT project_id FROM workspace_metadata WHERE singleton = 1"
     ).fetchone()
+    if metadata is None:
+        raise WorkspaceIntegrityError("Admission capture has no project owner")
+    captured = _validated_raw_capture_read_from_connection(
+        connection, project_id=str(metadata["project_id"]),
+        capture_id=str(rows[0].values["capture_id"]),
+    )
+    capture = None if captured is None else captured["record"]
     provenance = (
         None
         if capture is None
-        else loads_strict_json_object(str(capture["provenance_json"]))
+        else capture["provenance"]
     )
     if (
         capture is None
@@ -6821,24 +7194,22 @@ def _candidate_a1_triage_from_connection(
     candidate_id: str,
     candidate_revision: int,
     candidate_digest: str,
+    journal_index: _ValidatedJournalIndex | None = None,
 ) -> tuple[CandidateA1TriageRecord, Mapping[str, Any]] | None:
     evidence_id = candidate_a1_triage_evidence_id(
         candidate_id=candidate_id,
         candidate_revision=candidate_revision,
         candidate_digest_sha256=candidate_digest,
     )
-    head = connection.execute(
-        "SELECT h.revision, h.payload_digest AS head_payload_digest, "
-        "r.payload_digest, r.created_at FROM evidence_item_head h "
-        "JOIN evidence_item_revision r ON r.evidence_id = h.evidence_id "
-        "AND r.revision = h.revision WHERE h.evidence_id = ?",
-        (evidence_id,),
-    ).fetchone()
+    head = _validated_evidence_head_from_connection(connection, evidence_id)
     if head is None:
+        if connection.execute(
+            "SELECT 1 FROM evidence_item_revision WHERE evidence_id = ? AND revision = 1",
+            (evidence_id,),
+        ).fetchone() is not None:
+            raise WorkspaceIntegrityError("persisted Candidate A1 triage lacks its immutable head")
         return None
-    if int(head["revision"]) != 1 or str(head["head_payload_digest"]) != str(
-        head["payload_digest"]
-    ):
+    if int(head["revision"]) != 1:
         raise WorkspaceIntegrityError(
             "Candidate A1 triage is not one exact immutable Evidence revision"
         )
@@ -6902,15 +7273,20 @@ def _candidate_a1_triage_from_connection(
         raise WorkspaceIntegrityError(
             "Candidate A1 triage source does not bind the exact frozen review"
         )
-    capture = connection.execute(
-        "SELECT mission_id, capture_kind, assignment_id, provenance_json "
-        "FROM raw_capture WHERE capture_id = ?",
-        (source["capture_id"],),
+    metadata = connection.execute(
+        "SELECT project_id FROM workspace_metadata WHERE singleton = 1"
     ).fetchone()
+    if metadata is None:
+        raise WorkspaceIntegrityError("Candidate A1 triage capture has no project owner")
+    captured = _validated_raw_capture_read_from_connection(
+        connection, project_id=str(metadata["project_id"]),
+        capture_id=str(source["capture_id"]), journal_index=journal_index,
+    )
+    capture = None if captured is None else captured["record"]
     capture_provenance = (
         None
         if capture is None
-        else loads_strict_json_object(str(capture["provenance_json"]))
+        else capture["provenance"]
     )
     if (
         capture is None
@@ -6933,7 +7309,10 @@ def _candidate_a1_triage_from_connection(
         {
             "source": deep_thaw(source),
             "payload_digest": str(head["payload_digest"]),
-            "created_at": str(head["created_at"]),
+            "created_at": str(connection.execute(
+                "SELECT created_at FROM evidence_item_revision WHERE evidence_id = ? AND revision = 1",
+                (evidence_id,),
+            ).fetchone()[0]),
         }
     )
 
@@ -6943,6 +7322,7 @@ def _validated_purported_complete_evidence(
     *,
     evidence_id: str,
     auxiliary_specs: Mapping[AuxiliaryTable, _AuxiliarySpec] = _AUXILIARY_SPECS,
+    journal_index: _ValidatedJournalIndex | None = None,
 ) -> dict[str, Any]:
     """Reconstruct one exact verified purported-complete Evidence binding.
 
@@ -6978,6 +7358,15 @@ def _validated_purported_complete_evidence(
         raise WorkspaceIntegrityError(
             "purported-complete-route Evidence head is absent"
         )
+    origin_project_commit_no: int | None = None
+    if journal_index is None:
+        # This intake is an immutable revision-one Evidence/closure projection
+        # written by one command. Exact head validation proves the commit used
+        # below; the closure-origin check still proves membership in that command.
+        verified_head = _validated_evidence_head_from_connection(connection, evidence_id)
+        if verified_head is None:
+            raise WorkspaceIntegrityError("purported-complete-route Evidence head is absent")
+        origin_project_commit_no = int(verified_head["project_commit_no"])
     if (
         int(row["head_revision"]) != 1
         or str(row["subtype"]) != "purported_complete_route"
@@ -7114,6 +7503,8 @@ def _validated_purported_complete_evidence(
         connection,
         closure_id=route_ids.closure_id,
         auxiliary_specs=auxiliary_specs,
+        journal_index=journal_index,
+        project_commit_no=origin_project_commit_no,
     )
     if origin.closure_digest != manifest.manifest_sha256:
         raise WorkspaceIntegrityError(
@@ -7124,6 +7515,7 @@ def _validated_purported_complete_evidence(
         "route_ids": route_ids,
         "evidence_payload_sha256": str(row["payload_digest"]),
         "artifact_sha256": artifact_digest,
+        "origin_project_commit_no": origin.project_commit_no,
         "candidate_id": candidate_id,
         "claimed_scope": tuple(claimed_scope),
         "closure_manifest_sha256": manifest.manifest_sha256,
@@ -7142,6 +7534,7 @@ def _candidate_a1_material(
     cas: EvidenceCAS | None = None,
     auxiliary_specs: Mapping[AuxiliaryTable, _AuxiliarySpec] = _AUXILIARY_SPECS,
     physical_closure_ids: frozenset[str] | None = None,
+    journal_index: _ValidatedJournalIndex | None = None,
 ) -> dict[str, Any]:
     """Reconstruct one exact Candidate artifact -> incumbent A1 chain."""
 
@@ -7152,23 +7545,42 @@ def _candidate_a1_material(
     ):
         raise ValueError("Candidate A1 revision must be positive")
 
-    matches: list[dict[str, Any]] = []
-    for row in connection.execute(
-        "SELECT h.evidence_id FROM evidence_item_head h "
-        "JOIN evidence_item_revision r ON r.evidence_id = h.evidence_id "
-        "AND r.revision = h.revision "
-        "WHERE r.subtype = 'purported_complete_route' ORDER BY h.evidence_id"
-    ):
-        validated = _validated_purported_complete_evidence(
-            connection,
-            evidence_id=str(row["evidence_id"]),
-            auxiliary_specs=auxiliary_specs,
+    if journal_index is None:
+        matches = tuple(
+            _validated_purported_complete_evidence(
+                connection, evidence_id=str(row["evidence_id"]),
+                auxiliary_specs=auxiliary_specs,
+            )
+            for row in connection.execute(
+                "SELECT h.evidence_id FROM evidence_item_revision r "
+                "JOIN evidence_item_head h ON r.evidence_id = h.evidence_id "
+                "AND r.revision = h.revision "
+                "WHERE r.subtype = 'purported_complete_route' "
+                "AND json_extract(r.subject_json, '$.candidate_id') = ? "
+                "AND json_extract(r.subject_json, '$.artifact_digest') = ? "
+                "ORDER BY h.evidence_id",
+                (candidate["candidate_id"], candidate_digest),
+            )
         )
-        if (
-            validated["candidate_id"] == candidate["candidate_id"]
-            and validated["artifact_sha256"] == candidate_digest
+    elif journal_index.candidate_a1_routes is None:
+        route_matches: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        for row in connection.execute(
+            "SELECT h.evidence_id FROM evidence_item_head h "
+            "JOIN evidence_item_revision r ON r.evidence_id = h.evidence_id "
+            "AND r.revision = h.revision "
+            "WHERE r.subtype = 'purported_complete_route' ORDER BY h.evidence_id"
         ):
-            matches.append(validated)
+            validated = _validated_purported_complete_evidence(
+                connection, evidence_id=str(row["evidence_id"]),
+                auxiliary_specs=auxiliary_specs, journal_index=journal_index,
+            )
+            route_matches.setdefault((validated["candidate_id"], validated["artifact_sha256"]), []).append(validated)
+        routes = {key: tuple(value) for key, value in route_matches.items()}
+        journal_index.candidate_a1_routes = MappingProxyType(routes)
+        matches = routes.get((candidate["candidate_id"], candidate_digest), ())
+    else:
+        routes = journal_index.candidate_a1_routes
+        matches = routes.get((candidate["candidate_id"], candidate_digest), ())
     if len(matches) != 1:
         raise StaleCommandError(
             "full-RH Candidate requires one exact purported-complete A1 intake "
@@ -7228,6 +7640,8 @@ def _candidate_a1_material(
             closure_id=route_ids.closure_id,
             metadata=metadata,
             auxiliary_specs=auxiliary_specs,
+            journal_index=journal_index,
+            origin_project_commit_no=validated["origin_project_commit_no"],
         )
         physical_digest = physical.manifest.manifest_sha256
     else:
@@ -7235,19 +7649,24 @@ def _candidate_a1_material(
             connection,
             closure_id=route_ids.closure_id,
             auxiliary_specs=auxiliary_specs,
+            journal_index=journal_index,
+            project_commit_no=validated["origin_project_commit_no"],
         ).closure_digest
     if physical_digest != validated["closure_manifest_sha256"]:
         raise WorkspaceIntegrityError(
             "Candidate A1 closure failed physical CAS reverification"
         )
 
-    resolutions = tuple(
-        connection.execute(
-            "SELECT resolution_id, authorization_json, resolution_json "
-            "FROM hold_resolution WHERE hold_id = ? ORDER BY resolution_id",
-            (route_ids.hold_id,),
+    if journal_index is None:
+        resolutions = tuple(
+            connection.execute(
+                "SELECT resolution_id, authorization_json, resolution_json "
+                "FROM hold_resolution WHERE hold_id = ? ORDER BY resolution_id",
+                (route_ids.hold_id,),
+            )
         )
-    )
+    else:
+        resolutions = journal_index.hold_resolutions.get(route_ids.hold_id, ())
     if len(resolutions) > 1:
         raise WorkspaceIntegrityError("Candidate A1 hold has multiple resolutions")
     candidate_author = candidate.get("author")
@@ -7262,6 +7681,7 @@ def _candidate_a1_material(
         candidate_id=str(candidate["candidate_id"]),
         candidate_revision=candidate_revision,
         candidate_digest=candidate_digest,
+        journal_index=journal_index,
     )
     if resolutions and triage_material is not None:
         raise WorkspaceIntegrityError(
@@ -7287,6 +7707,7 @@ def _candidate_a1_material(
         connection,
         project_id=store.project_id,
         mission_id=candidate_mission_id,
+        journal_index=journal_index,
     )
     candidate_admission = None
     if admitted_terminal is not None:
@@ -7589,6 +8010,7 @@ def _validate_durable_candidate_document(
     cas: EvidenceCAS | None = None,
     auxiliary_specs: Mapping[AuxiliaryTable, _AuxiliarySpec] = _AUXILIARY_SPECS,
     physical_closure_ids: frozenset[str] | None = None,
+    journal_index: _ValidatedJournalIndex | None = None,
 ) -> dict[str, Any] | None:
     """Validate direct Candidate meaning and retain neutral Candidate-v1 A1 history."""
 
@@ -7601,14 +8023,17 @@ def _validate_durable_candidate_document(
     if not isinstance(candidate_id, str) or not candidate_id:
         raise WorkspaceIntegrityError("durable Candidate identity is invalid")
     candidate_digest = canonical_payload(candidate).sha256
-    persisted = tuple(
-        connection.execute(
-            "SELECT revision, payload_json, payload_digest "
-            "FROM candidate_revision WHERE object_id = ? "
-            "AND payload_digest = ? ORDER BY revision",
-            (candidate_id, candidate_digest),
+    if journal_index is None:
+        persisted = tuple(
+            connection.execute(
+                "SELECT revision, payload_json, payload_digest "
+                "FROM candidate_revision WHERE object_id = ? "
+                "AND payload_digest = ? ORDER BY revision",
+                (candidate_id, candidate_digest),
+            )
         )
-    )
+    else:
+        persisted = journal_index.candidate_revisions.get((candidate_id, candidate_digest), ())
     if len(persisted) != 1 or (
         str(persisted[0]["payload_json"]) != canonical_payload(candidate).text
         or str(persisted[0]["payload_digest"]) != candidate_digest
@@ -7618,9 +8043,11 @@ def _validate_durable_candidate_document(
         )
 
     successor_candidate = (
-        int(metadata["schema_version"]) == 9
-        and int(metadata["root_digest_version"]) == 5
-        and str(metadata["operating_mode"]) == "mission_runtime"
+        is_direct_mission_generation(
+            int(metadata["schema_version"]),
+            int(metadata["root_digest_version"]),
+            str(metadata["operating_mode"]),
+        )
         and candidate.get("schema_version") in {2, 3}
     )
     if successor_candidate:
@@ -7668,6 +8095,7 @@ def _validate_durable_candidate_document(
         require_open=require_open_a1,
         cas=cas,
         auxiliary_specs=auxiliary_specs,
+        journal_index=journal_index,
         physical_closure_ids=physical_closure_ids,
     )
 
@@ -8389,6 +8817,7 @@ def _current_admitted_result_from_connection(
     *,
     project_id: str,
     mission_id: str,
+    journal_index: _ValidatedJournalIndex | None = None,
 ) -> Mapping[str, Any] | None:
     """Read the terminal result only from its exact current rebind journal.
 
@@ -8398,27 +8827,49 @@ def _current_admitted_result_from_connection(
     of the controller-owned admitted-result rebind.
     """
 
-    rows = tuple(
-        connection.execute(
-            "SELECT * FROM transition_journal WHERE command_kind = ? "
-            "ORDER BY project_commit_no",
-            (_ADMITTED_RESULT_REBIND_COMMAND_KIND,),
-        )
-    )
-    if not rows:
-        return None
+    if journal_index is not None and mission_id in journal_index.admitted_results:
+        return journal_index.admitted_results[mission_id]
     metadata = connection.execute(
-        "SELECT canonical_authority_digest FROM workspace_metadata "
-        "WHERE singleton = 1"
+        "SELECT schema_version, root_digest_version, operating_mode, canonical_authority_digest "
+        "FROM workspace_metadata WHERE singleton = 1"
     ).fetchone()
     if metadata is None:
-        raise WorkspaceIntegrityError(
-            "admitted-result projection lacks workspace metadata"
-        )
+        raise WorkspaceIntegrityError("admitted-result projection lacks workspace metadata")
     current_authority_digest = str(metadata["canonical_authority_digest"])
+    routine_root6 = journal_index is None and (
+        int(metadata["schema_version"]), int(metadata["root_digest_version"]),
+        str(metadata["operating_mode"]),
+    ) == (10, 6, "mission_runtime")
+    if routine_root6:
+        rows = tuple(connection.execute(
+            "SELECT * FROM transition_journal WHERE command_kind = ? "
+            "AND json_extract(authorization_json, '$.target_canonical_authority_digest') = ? "
+            "ORDER BY sequence_no",
+            (_ADMITTED_RESULT_REBIND_COMMAND_KIND, current_authority_digest),
+        ))
+        if not rows and connection.execute(
+            "SELECT 1 FROM transition_journal WHERE command_kind = ? LIMIT 1",
+            (_ADMITTED_RESULT_REBIND_COMMAND_KIND,),
+        ).fetchone() is not None:
+            raise WorkspaceIntegrityError("current canonical authority has no unique admitted-result rebind")
+    elif journal_index is None:
+        rows = tuple(connection.execute(
+            "SELECT * FROM transition_journal WHERE command_kind = ? ORDER BY project_commit_no",
+            (_ADMITTED_RESULT_REBIND_COMMAND_KIND,),
+        ))
+    else:
+        rows = tuple(item.row for item in journal_index.journals_by_kind.get(_ADMITTED_RESULT_REBIND_COMMAND_KIND, ()))
+    if not rows:
+        if journal_index is not None:
+            journal_index.admitted_results[mission_id] = None
+        return None
     matching: list[Mapping[str, Any]] = []
     canonical_result: Mapping[str, Any] | None = None
     for row in rows:
+        if routine_root6:
+            _validated_commit_envelope(
+                connection, project_id=project_id, commit_no=int(row["project_commit_no"])
+            )
         try:
             changed_heads = loads_strict_json(str(row["changed_heads_json"]))
             auxiliary_writes = loads_strict_json(
@@ -8469,6 +8920,11 @@ def _current_admitted_result_from_connection(
             "predecessor_digest": row["predecessor_digest"],
             "created_at": str(row["created_at"]),
         }
+        if "changed_head_rows_json" in row.keys() and row["changed_head_rows_json"] is not None:
+            changed_head_rows = loads_strict_json(str(row["changed_head_rows_json"]))
+            if changed_head_rows != [] or str(row["changed_head_rows_json"]) != "[]":
+                raise WorkspaceIntegrityError("admitted-result projection changed typed-row state")
+            transition_body["changed_head_rows_digest"] = canonical_payload(changed_head_rows).sha256
         if _digest(canonical_json_bytes(transition_body)) != str(
             row["digest_sha256"]
         ):
@@ -8509,6 +8965,8 @@ def _current_admitted_result_from_connection(
         raise WorkspaceIntegrityError(
             "current canonical authority has no unique admitted-result rebind"
         )
+    if journal_index is not None:
+        journal_index.admitted_results[mission_id] = matching[0]
     return matching[0]
 
 
@@ -9017,6 +9475,136 @@ def _root_auxiliary_projection_sql(
 _ROOT5_EXECUTION_CONTRACT = "mission_independent_owners.v1"
 
 
+def _command_result_transition_fields(
+    journal: _ValidatedTransitionJournalRow,
+) -> Mapping[str, Any]:
+    """Return the exact delta fields written by this transition's result owner."""
+    if str(journal.row["command_kind"]) == _ROOT5_AUXILIARY_CUTOVER_COMMAND_KIND:
+        # The populated .6 schema8/root4 -> schema9/root5 upgrader owns a
+        # frozen four-field envelope. It never wrote the ordinary command's
+        # redundant delta fields, including after this history is migrated.
+        # Recognize its exact legacy contract, not arbitrary missing fields.
+        if journal.changed_head_rows is not None:
+            raise WorkspaceIntegrityError("legacy cutover result has a nonlegacy transition")
+        cutover = _root5_auxiliary_cutover_project_commit((journal,))
+        _root5_cutover_authorization((journal,), cutover_project_commit=cutover)
+        return {}
+    return {
+        "changed_heads": list(journal.changed_heads),
+        "auxiliary_writes_digest": str(journal.row["auxiliary_writes_digest"]),
+        "evidence_head_advances_digest": str(journal.row["evidence_head_advances_digest"]),
+        "auxiliary_write_count": len(journal.auxiliary_writes),
+        "canonical_effect": str(journal.row["canonical_effect"]),
+    }
+
+
+def _validated_commit_envelope(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    commit_no: int,
+) -> _ValidatedTransitionJournalRow | None:
+    """Check an exact commit/result/journal and its immediate predecessor.
+
+    This does not walk the chain or inspect the transition's owner rows. Those
+    are distinct checks at the current-delta and operation-consumer boundaries.
+    """
+    commit = connection.execute(
+        "SELECT * FROM project_commit WHERE commit_no = ?", (commit_no,),
+    ).fetchone()
+    if commit is None or str(commit["project_id"]) != project_id or any(
+        re.fullmatch(r"[0-9a-f]{64}", str(commit[column])) is None
+        for column in ("root_digest", "canonical_authority_digest")
+    ):
+        raise WorkspaceIntegrityError("exact project commit envelope is invalid")
+    if commit_no == 0:
+        if commit["command_id"] is not None or commit["transition_head_digest"] is not None:
+            raise WorkspaceIntegrityError("genesis commit must be command-free")
+        return None
+    previous = connection.execute(
+        "SELECT * FROM project_commit WHERE commit_no = ?", (commit_no - 1,),
+    ).fetchone()
+    if previous is None or str(previous["project_id"]) != project_id or any(
+        re.fullmatch(r"[0-9a-f]{64}", str(previous[column])) is None
+        for column in ("root_digest", "canonical_authority_digest")
+    ):
+        raise WorkspaceIntegrityError("exact project commit predecessor is invalid")
+    journals = tuple(connection.execute(
+        "SELECT * FROM transition_journal WHERE project_commit_no = ?", (commit_no,),
+    ))
+    results = tuple(connection.execute(
+        "SELECT * FROM command_result WHERE project_commit_no = ?", (commit_no,),
+    ))
+    if len(journals) != 1 or len(results) != 1:
+        raise WorkspaceIntegrityError("exact commit requires one journal and result")
+    journal, result = journals[0], results[0]
+    validated = _validated_transition_journal_row(
+        journal, project_id=project_id, expected_sequence=commit_no,
+        predecessor_digest=previous["transition_head_digest"],
+    )
+    try:
+        document = loads_strict_json_object(str(result["result_json"]))
+    except (TypeError, ValueError, UnicodeDecodeError) as exc:
+        raise WorkspaceIntegrityError("exact command result is not strict JSON") from exc
+    expected_result = {
+        "project_commit": commit_no,
+        "root_digest": str(commit["root_digest"]),
+        "transition_digest": str(journal["digest_sha256"]),
+        **_command_result_transition_fields(validated),
+    }
+    if (
+        str(journal["command_id"]) != str(commit["command_id"])
+        or str(journal["digest_sha256"]) != str(commit["transition_head_digest"])
+        or str(journal["actor"]) != str(commit["created_by"])
+        or str(journal["created_at"]) != str(commit["created_at"])
+        or any(result[column] != journal[column] for column in (
+            "command_id", "actor", "request_digest", "writer_epoch", "project_commit_no", "created_at",
+        ))
+        or canonical_payload(document).text != str(result["result_json"])
+        or canonical_payload(document).sha256 != str(result["result_digest"])
+        or set(document) != {"result", *expected_result}
+        or any(document.get(key) != value for key, value in expected_result.items())
+    ):
+        raise WorkspaceIntegrityError("exact command result or commit binding is stale")
+    writer = connection.execute(
+        "SELECT * FROM writer_epoch WHERE epoch = ?", (int(journal["writer_epoch"]),),
+    ).fetchone()
+    if writer is None or str(writer["project_id"]) != project_id or (
+        _writer_digest({column: writer[column] for column in _WRITER_DIGEST_COLUMNS})
+        != str(writer["row_digest"])
+    ):
+        raise WorkspaceIntegrityError("exact transition writer row is corrupt")
+    return validated
+
+
+def _root6_commitment(
+    *,
+    project_id: str,
+    schema_contract: Mapping[str, Any],
+    project_commit_no: int,
+    canonical_authority_digest: str,
+    predecessor_project_commit_no: int | None,
+    predecessor_root_digest: str | None,
+    predecessor_transition_head_digest: str | None,
+    transition_head_digest: str | None,
+) -> str:
+    """Commit one transition and fixed metadata, without an inventory of history."""
+
+    body = {
+        "root_digest_version": 6,
+        "project_id": project_id,
+        "operating_mode": "mission_runtime",
+        "schema_contract": dict(schema_contract),
+        "project_commit_no": project_commit_no,
+        "canonical_authority_digest": canonical_authority_digest,
+        "predecessor_project_commit_no": predecessor_project_commit_no,
+        "predecessor_root_digest": predecessor_root_digest,
+        "predecessor_transition_head_digest": predecessor_transition_head_digest,
+        "transition_head_digest": transition_head_digest,
+    }
+    return _digest(b"mathematical_research.workspace_root.v6\x00" + canonical_json_bytes(body))
+
+
 def _workspace_root_digest_for_connection(
     connection: sqlite3.Connection,
     *,
@@ -9025,19 +9613,10 @@ def _workspace_root_digest_for_connection(
     overrides: Mapping[tuple[IdentityKind, str], tuple[int, str]] | None = None,
     root_digest_version: int | None = None,
     operating_mode: str | None = None,
+    schema_contract: Mapping[str, Any] | None = None,
 ) -> str:
     """Compute one versioned Store root from the caller's exact transaction."""
 
-    heads: dict[tuple[IdentityKind, str], tuple[int, str]] = {}
-    for kind, (_revision_table, head_table) in _REVISION_TABLES.items():
-        for row in connection.execute(
-            f"SELECT object_id, revision, payload_digest FROM {head_table}"
-        ):
-            heads[(kind, str(row["object_id"]))] = (
-                int(row["revision"]),
-                str(row["payload_digest"]),
-            )
-    heads.update(overrides or {})
     if root_digest_version is None or operating_mode is None:
         metadata_exists = connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' "
@@ -9058,6 +9637,47 @@ def _workspace_root_digest_for_connection(
                 operating_mode = str(metadata["operating_mode"])
     root_digest_version = 1 if root_digest_version is None else root_digest_version
     operating_mode = "inactive_foundation" if operating_mode is None else operating_mode
+    if root_digest_version == 6:
+        if operating_mode != "mission_runtime":
+            raise WorkspaceIntegrityError("root6 requires mission_runtime mode")
+        if overrides:
+            raise WorkspaceIntegrityError("root6 commits a persisted transition, not head overrides")
+        # Writers insert their pending commit before computing its root. The
+        # primary-key tail lookup therefore selects both pending and read cuts.
+        current = connection.execute(
+            "SELECT commit_no, transition_head_digest FROM project_commit "
+            "ORDER BY commit_no DESC LIMIT 1"
+        ).fetchone()
+        commit_no = 0 if current is None else int(current["commit_no"])
+        previous = None if commit_no == 0 else connection.execute(
+            "SELECT commit_no, root_digest, transition_head_digest FROM project_commit "
+            "WHERE commit_no = ?", (commit_no - 1,),
+        ).fetchone()
+        if commit_no and previous is None:
+            raise WorkspaceIntegrityError("root6 predecessor commit is missing")
+        return _root6_commitment(
+            project_id=project_id,
+            schema_contract={
+                "schema_version": int(connection.execute("PRAGMA user_version").fetchone()[0]),
+                "migration_set_digest": _applied_migration_set_digest(connection),
+                "schema_object_digest": schema_object_digest(connection),
+            },
+            project_commit_no=commit_no,
+            canonical_authority_digest=canonical_authority_digest,
+            predecessor_project_commit_no=None if previous is None else int(previous["commit_no"]),
+            predecessor_root_digest=None if previous is None else str(previous["root_digest"]),
+            predecessor_transition_head_digest=None if previous is None else previous["transition_head_digest"],
+            transition_head_digest=None if current is None else current["transition_head_digest"],
+        )
+    heads: dict[tuple[IdentityKind, str], tuple[int, str]] = {}
+    for kind, (_revision_table, head_table) in _REVISION_TABLES.items():
+        for row in connection.execute(
+            f"SELECT object_id, revision, payload_digest FROM {head_table}"
+        ):
+            heads[(kind, str(row["object_id"]))] = (
+                int(row["revision"]), str(row["payload_digest"]),
+            )
+    heads.update(overrides or {})
     current_mission_snapshot = None
     if root_digest_version in {1, 2, 3, 4}:
         current_mission_snapshot = connection.execute(
@@ -9175,7 +9795,7 @@ def _workspace_root_digest_for_connection(
             }
         )
         if root_digest_version in {4, 5}:
-            payload["schema_contract"] = {
+            payload["schema_contract"] = dict(schema_contract) if schema_contract is not None else {
                 "schema_version": int(
                     connection.execute("PRAGMA user_version").fetchone()[0]
                 ),
@@ -9202,6 +9822,7 @@ class _SchemaV7RootTransition:
     source_transition_head_digest: str | None
     source_writer_high_watermark: int
     source_journal_count: int
+    source_journals: tuple[_ValidatedTransitionJournalRow, ...]
     source_command_count: int
     source_migration_set_digest: str
     source_schema_object_digest: str
@@ -9303,16 +9924,27 @@ def _registered_schema_state(
     return migration_set_digest(migrations), actual_schema_object_digest
 
 
-def _issue_schema_v7_root_transition(
+def _root_transition_pair(source_schema: int, target_schema: int) -> tuple[int, int, int, int]:
+    if (source_schema, target_schema) == (6, 7):
+        return (6, 7, 3, 4)
+    if (source_schema, target_schema) == (9, 10):
+        return (9, 10, 5, 6)
+    raise WorkspaceIntegrityError("unsupported exact schema/root transition")
+
+
+def _issue_schema_root_transition(
     connection: sqlite3.Connection,
     *,
     execution: _OfflineMigrationExecution,
     capability: _MigrationCapability,
 ) -> _SchemaV7RootTransition:
-    """Capture the exact schema-6/root-3 source inside the exclusive upgrade."""
+    """Capture one exact registered root-contract source in the upgrade."""
 
     if type(execution) is not _OfflineMigrationExecution:
         raise TypeError("schema transition requires exact offline execution authority")
+    source_schema, target_schema, source_root, target_root = _root_transition_pair(
+        execution.source_schema_version, execution.target_schema_version
+    )
     if type(capability) is not _MigrationCapability:
         raise TypeError(
             "schema transition requires exact migration capability authority"
@@ -9320,11 +9952,9 @@ def _issue_schema_v7_root_transition(
     if (
         capability.purpose != "offline_upgrade"
         or not capability.offline_proof
-        or execution.source_schema_version != 6
-        or execution.target_schema_version != 7
     ):
         raise WorkspaceIntegrityError(
-            "schema transition authority is not the exact offline 6-to-7 upgrade"
+            "schema transition authority is not an exact offline root-contract upgrade"
         )
     if not connection.in_transaction:
         raise WorkspaceIntegrityError(
@@ -9339,11 +9969,11 @@ def _issue_schema_v7_root_transition(
         raise WorkspaceIntegrityError(
             "schema transition capability belongs to another database"
         )
-    if int(connection.execute("PRAGMA user_version").fetchone()[0]) != 6:
-        raise WorkspaceIntegrityError("schema transition source user_version is not 6")
+    if int(connection.execute("PRAGMA user_version").fetchone()[0]) != source_schema:
+        raise WorkspaceIntegrityError(f"schema transition source user_version is not {source_schema}")
     source_migration_digest, source_schema_digest = _registered_schema_state(
         connection,
-        schema_version=6,
+        schema_version=source_schema,
     )
     metadata = connection.execute(
         "SELECT * FROM workspace_metadata WHERE singleton = 1"
@@ -9351,15 +9981,15 @@ def _issue_schema_v7_root_transition(
     if metadata is None:
         raise WorkspaceIntegrityError("schema transition source metadata is absent")
     if (
-        int(metadata["schema_version"]) != 6
+        int(metadata["schema_version"]) != source_schema
         or str(metadata["operating_mode"]) != "mission_runtime"
-        or int(metadata["root_digest_version"]) != 3
+        or int(metadata["root_digest_version"]) != source_root
         or metadata["current_writer_epoch"] is not None
         or str(metadata["root_identity"]) != capability.root_identity
         or str(metadata["lifecycle"]) not in {"offline", "quiesced"}
     ):
         raise WorkspaceIntegrityError(
-            "schema transition source is not the exact quiesced schema-6/root-3 Store"
+            f"schema transition source is not the exact quiesced schema-{source_schema}/root-{source_root} Store"
         )
     authority_json = str(metadata["canonical_authority_json"])
     loads_strict_json_object(authority_json)
@@ -9378,15 +10008,15 @@ def _issue_schema_v7_root_transition(
         connection,
         project_id=project_id,
     )
-    source_root = _workspace_root_digest_for_connection(
+    source_root_digest = _workspace_root_digest_for_connection(
         connection,
         project_id=project_id,
         canonical_authority_digest=authority_digest,
-        root_digest_version=3,
+        root_digest_version=source_root,
         operating_mode="mission_runtime",
     )
-    if source_root != str(metadata["current_root_digest"]):
-        raise WorkspaceIntegrityError("schema transition source root3 is stale")
+    if source_root_digest != str(metadata["current_root_digest"]):
+        raise WorkspaceIntegrityError(f"schema transition source root{source_root} is stale")
     current_commit = int(metadata["current_project_commit"])
     maximum_commit = int(
         connection.execute(
@@ -9409,7 +10039,7 @@ def _issue_schema_v7_root_transition(
         raise WorkspaceIntegrityError(
             "schema transition source commit, journal, and result chains are not contiguous"
         )
-    target_migrations = tuple(item for item in load_migrations() if item.version <= 7)
+    target_migrations = tuple(item for item in load_migrations() if item.version <= target_schema)
     transition = _SchemaV7RootTransition(
         connection_identity=id(connection),
         database=database,
@@ -9422,7 +10052,7 @@ def _issue_schema_v7_root_transition(
         canonical_authority_json=authority_json,
         canonical_authority_digest=authority_digest,
         source_project_commit=current_commit,
-        source_root_digest=source_root,
+        source_root_digest=source_root_digest,
         source_transition_head_digest=(
             str(metadata["transition_head_digest"])
             if metadata["transition_head_digest"] is not None
@@ -9430,11 +10060,12 @@ def _issue_schema_v7_root_transition(
         ),
         source_writer_high_watermark=writer_high_watermark,
         source_journal_count=len(validated_journals),
+        source_journals=validated_journals,
         source_command_count=command_count,
         source_migration_set_digest=source_migration_digest,
         source_schema_object_digest=source_schema_digest,
         target_migration_set_digest=migration_set_digest(target_migrations),
-        target_schema_object_digest=_expected_schema_object_digest_for_version(7),
+        target_schema_object_digest=_expected_schema_object_digest_for_version(target_schema),
         writer_epoch=writer_high_watermark + 1,
         journal_sequence=len(validated_journals) + 1,
         transition_id=f"workspace-root-contract.{execution.execution_id}",
@@ -9452,7 +10083,7 @@ def _schema_v7_fault(
 ) -> None:
     if fault_hook is not None:
         fault_hook(
-            point,
+            point.replace("schema_v7", f"schema_v{transition.execution.target_schema_version}"),
             {
                 "transition_id": transition.transition_id,
                 "command_id": transition.command_id,
@@ -9462,16 +10093,20 @@ def _schema_v7_fault(
         )
 
 
-def _apply_schema_v7_root_transition(
+def _apply_schema_root_transition(
     connection: sqlite3.Connection,
     *,
     transition: _SchemaV7RootTransition,
     fault_hook: Callable[[str, Mapping[str, Any]], None] | None = None,
 ) -> _ValidatedSchemaV7RootTransition:
-    """Append the one exact journaled root3-to-root4 transition before commit."""
+    """Append one exact nonmathematical root-contract transition before commit."""
 
     if type(transition) is not _SchemaV7RootTransition:
         raise TypeError("schema transition apply requires its exact private capture")
+    source_schema, target_schema, source_root, target_root = _root_transition_pair(
+        transition.execution.source_schema_version,
+        transition.execution.target_schema_version,
+    )
     if (
         type(transition.capability) is not _MigrationCapability
         or type(transition.execution) is not _OfflineMigrationExecution
@@ -9505,9 +10140,9 @@ def _apply_schema_v7_root_transition(
             != transition.canonical_authority_json
             or str(metadata["canonical_authority_digest"])
             != transition.canonical_authority_digest
-            or int(metadata["schema_version"]) != 6
+            or int(metadata["schema_version"]) != source_schema
             or str(metadata["operating_mode"]) != "mission_runtime"
-            or int(metadata["root_digest_version"]) != 3
+            or int(metadata["root_digest_version"]) != source_root
             or int(metadata["current_project_commit"])
             != transition.source_project_commit
             or str(metadata["current_root_digest"]) != transition.source_root_digest
@@ -9519,11 +10154,11 @@ def _apply_schema_v7_root_transition(
         raise WorkspaceIntegrityError(
             "schema transition captured source envelope changed during DDL"
         )
-    if int(connection.execute("PRAGMA user_version").fetchone()[0]) != 7:
-        raise WorkspaceIntegrityError("schema transition target user_version is not 7")
+    if int(connection.execute("PRAGMA user_version").fetchone()[0]) != target_schema:
+        raise WorkspaceIntegrityError(f"schema transition target user_version is not {target_schema}")
     target_migration_digest, target_schema_digest = _registered_schema_state(
         connection,
-        schema_version=7,
+        schema_version=target_schema,
     )
     if (
         target_migration_digest != transition.target_migration_set_digest
@@ -9534,12 +10169,20 @@ def _apply_schema_v7_root_transition(
         connection,
         project_id=transition.project_id,
         canonical_authority_digest=transition.canonical_authority_digest,
-        root_digest_version=3,
+        root_digest_version=source_root,
         operating_mode="mission_runtime",
+        schema_contract=(
+            {
+                "schema_version": source_schema,
+                "migration_set_digest": transition.source_migration_set_digest,
+                "schema_object_digest": transition.source_schema_object_digest,
+            }
+            if source_root == 5 else None
+        ),
     )
     if projected_source_root != transition.source_root_digest:
         raise WorkspaceIntegrityError(
-            "schema transition DDL changed the exact historical root3 projection"
+            f"schema transition DDL changed the exact historical root{source_root} projection"
         )
     execution_row = connection.execute(
         "SELECT * FROM migration_execution WHERE execution_id = ?",
@@ -9566,10 +10209,7 @@ def _apply_schema_v7_root_transition(
         raise WorkspaceIntegrityError(
             "schema transition migration execution is absent or stale"
         )
-    post_ddl_journals = _validated_transition_journal_chain(
-        connection,
-        project_id=transition.project_id,
-    )
+    post_ddl_journals = transition.source_journals
     post_ddl_writers = _validated_writer_epoch_chain(
         connection,
         project_id=transition.project_id,
@@ -9593,7 +10233,8 @@ def _apply_schema_v7_root_transition(
     if (
         int(
             connection.execute(
-                "SELECT COUNT(*) FROM workspace_root_contract_transition"
+                "SELECT COUNT(*) FROM workspace_root_contract_transition "
+                "WHERE target_schema_version = ?", (target_schema,)
             ).fetchone()[0]
         )
         != 0
@@ -9652,10 +10293,10 @@ def _apply_schema_v7_root_transition(
         "source_root_digest": transition.source_root_digest,
         "source_transition_head_digest": transition.source_transition_head_digest,
         "canonical_authority_digest": transition.canonical_authority_digest,
-        "source_schema_version": 6,
-        "target_schema_version": 7,
-        "source_root_digest_version": 3,
-        "target_root_digest_version": 4,
+        "source_schema_version": source_schema,
+        "target_schema_version": target_schema,
+        "source_root_digest_version": source_root,
+        "target_root_digest_version": target_root,
         "target_migration_set_digest": transition.target_migration_set_digest,
         "target_schema_object_digest": transition.target_schema_object_digest,
         "canonical_effect": "none",
@@ -9728,6 +10369,8 @@ def _apply_schema_v7_root_transition(
         "predecessor_digest": transition.source_transition_head_digest,
         "created_at": transition.created_at,
     }
+    if target_root == 6:
+        journal_body["changed_head_rows_digest"] = _digest(canonical_json_bytes([]))
     journal_digest = _digest(canonical_json_bytes(journal_body))
     connection.execute(
         "INSERT INTO project_commit("
@@ -9753,7 +10396,9 @@ def _apply_schema_v7_root_transition(
         "auxiliary_writes_json, auxiliary_writes_digest, "
         "evidence_head_advances_json, evidence_head_advances_digest, "
         "authorization_json, canonical_effect, predecessor_digest, created_at, "
-        "digest_sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        + ("changed_head_rows_json, " if target_root == 6 else "")
+        + "digest_sha256) VALUES ("
+        + ", ".join("?" for _ in range(19 if target_root == 6 else 18)) + ")",
         (
             transition.journal_sequence,
             transition.project_id,
@@ -9772,16 +10417,34 @@ def _apply_schema_v7_root_transition(
             "none",
             transition.source_transition_head_digest,
             transition.created_at,
+            *(("[]",) if target_root == 6 else ()),
             journal_digest,
         ),
     )
     _schema_v7_fault(fault_hook, "after_schema_v7_journal", transition)
-    root_digest = _workspace_root_digest_for_connection(
-        connection,
-        project_id=transition.project_id,
-        canonical_authority_digest=transition.canonical_authority_digest,
-        root_digest_version=4,
-        operating_mode="mission_runtime",
+    root_digest = (
+        _root6_commitment(
+            project_id=transition.project_id,
+            schema_contract={
+                "schema_version": target_schema,
+                "migration_set_digest": transition.target_migration_set_digest,
+                "schema_object_digest": transition.target_schema_object_digest,
+            },
+            project_commit_no=commit_no,
+            canonical_authority_digest=transition.canonical_authority_digest,
+            predecessor_project_commit_no=transition.source_project_commit,
+            predecessor_root_digest=transition.source_root_digest,
+            predecessor_transition_head_digest=transition.source_transition_head_digest,
+            transition_head_digest=journal_digest,
+        )
+        if target_root == 6 else
+        _workspace_root_digest_for_connection(
+            connection,
+            project_id=transition.project_id,
+            canonical_authority_digest=transition.canonical_authority_digest,
+            root_digest_version=target_root,
+            operating_mode="mission_runtime",
+        )
     )
     connection.execute(
         "UPDATE project_commit SET root_digest = ? WHERE commit_no = ?",
@@ -9792,7 +10455,7 @@ def _apply_schema_v7_root_transition(
     _schema_v7_fault(fault_hook, "after_schema_v7_root_computed", transition)
     result_payload = canonical_payload(
         {
-            "result": "schema7_root4_applied",
+            "result": f"schema{target_schema}_root{target_root}_applied",
             "project_commit": commit_no,
             "root_digest": root_digest,
             "transition_digest": journal_digest,
@@ -9820,33 +10483,53 @@ def _apply_schema_v7_root_transition(
     )
     _schema_v7_fault(fault_hook, "after_schema_v7_command_result", transition)
     connection.execute(
-        "UPDATE workspace_metadata SET application_version = ?, schema_version = 7, "
+        "UPDATE workspace_metadata SET application_version = ?, schema_version = ?, "
         "current_project_commit = ?, current_root_digest = ?, "
-        "transition_head_digest = ?, root_digest_version = 4, updated_at = ? "
+        "transition_head_digest = ?, root_digest_version = ?, updated_at = ? "
         "WHERE singleton = 1",
         (
-            LEGACY_MISSION_RUNTIME_APPLICATION_VERSION,
+            APPLICATION_VERSION,
+            target_schema,
             commit_no,
             root_digest,
             journal_digest,
+            target_root,
             transition.created_at,
         ),
     )
     if int(connection.execute("SELECT changes()").fetchone()[0]) != 1:
         raise WorkspaceIntegrityError("schema transition metadata envelope changed")
     _schema_v7_fault(fault_hook, "after_schema_v7_metadata", transition)
-    return _validated_schema_v7_root_transition(
+    return _validated_schema_root_transition(
         connection,
         execution=transition.execution,
+        target_schema_version=target_schema,
+        validated_journals=transition.source_journals + (
+            _validated_transition_journal_row(
+                connection.execute(
+                    "SELECT * FROM transition_journal WHERE sequence_no = ?",
+                    (transition.journal_sequence,),
+                ).fetchone(),
+                project_id=transition.project_id,
+                expected_sequence=transition.journal_sequence,
+                predecessor_digest=transition.source_transition_head_digest,
+            ),
+        ),
     )
 
 
-def _validated_schema_v7_root_transition(
+def _validated_schema_root_transition(
     connection: sqlite3.Connection,
     *,
     execution: _OfflineMigrationExecution | None = None,
+    target_schema_version: int,
+    validated_journals: tuple[_ValidatedTransitionJournalRow, ...] | None = None,
 ) -> _ValidatedSchemaV7RootTransition:
-    """Validate the sole schema7/root4 migration transition and its journal origin."""
+    """Validate one exact root-contract transition and its journal origin."""
+
+    source_schema, target_schema, source_root, target_root = _root_transition_pair(
+        {7: 6, 10: 9}.get(target_schema_version, -1), target_schema_version
+    )
 
     if execution is not None and type(execution) is not _OfflineMigrationExecution:
         raise TypeError(
@@ -9855,10 +10538,13 @@ def _validated_schema_v7_root_transition(
     metadata = connection.execute(
         "SELECT * FROM workspace_metadata WHERE singleton = 1"
     ).fetchone()
-    rows = tuple(connection.execute("SELECT * FROM workspace_root_contract_transition"))
+    rows = tuple(connection.execute(
+        "SELECT * FROM workspace_root_contract_transition WHERE target_schema_version = ?",
+        (target_schema,),
+    ))
     if metadata is None or len(rows) != 1:
         raise WorkspaceIntegrityError(
-            "schema7/root4 requires one root-contract transition"
+            f"schema{target_schema}/root{target_root} requires one root-contract transition"
         )
     row = rows[0]
     spec = _AUXILIARY_SPECS[AuxiliaryTable.WORKSPACE_ROOT_CONTRACT_TRANSITION]
@@ -9868,20 +10554,20 @@ def _validated_schema_v7_root_transition(
         loads_strict_json_object(current_authority_json)
     except (TypeError, ValueError, UnicodeDecodeError) as exc:
         raise WorkspaceIntegrityError(
-            "schema7/root4 current canonical authority is not strict JSON"
+            f"schema{target_schema}/root{target_root} current canonical authority is not strict JSON"
         ) from exc
     current_schema_version = int(metadata["schema_version"])
     current_root_version = int(metadata["root_digest_version"])
     current_user_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
     historical_under_root5 = (
-        current_schema_version >= 9
+        (current_schema_version, current_root_version) in {(9, 5), (10, 6)}
         and current_user_version == current_schema_version
-        and current_root_version == 5
+        and target_schema == 7
     )
     current_legacy_root4 = (
-        current_schema_version in {7, 8}
+        ((target_schema == 7 and current_schema_version in {7, 8} and current_root_version == 4)
+         or (target_schema == 10 and current_schema_version == 10 and current_root_version == 6))
         and current_user_version == current_schema_version
-        and current_root_version == 4
     )
     if (
         str(row["row_digest"])
@@ -9895,10 +10581,10 @@ def _validated_schema_v7_root_transition(
         or str(metadata["operating_mode"]) != "mission_runtime"
         or _digest(current_authority_json.encode("utf-8"))
         != str(metadata["canonical_authority_digest"])
-        or int(row["source_schema_version"]) != 6
-        or int(row["target_schema_version"]) != 7
-        or int(row["source_root_digest_version"]) != 3
-        or int(row["target_root_digest_version"]) != 4
+        or int(row["source_schema_version"]) != source_schema
+        or int(row["target_schema_version"]) != target_schema
+        or int(row["source_root_digest_version"]) != source_root
+        or int(row["target_root_digest_version"]) != target_root
         or str(row["canonical_effect"]) != "none"
         or str(row["transition_id"])
         != f"workspace-root-contract.{row['migration_execution_id']}"
@@ -9906,19 +10592,19 @@ def _validated_schema_v7_root_transition(
         != f"workspace-schema-root-transition.{row['migration_attempt_id']}"
         or str(row["target_migration_set_digest"])
         != migration_set_digest(
-            tuple(item for item in load_migrations() if item.version <= 7)
+            tuple(item for item in load_migrations() if item.version <= target_schema)
         )
         or str(row["target_schema_object_digest"])
-        != _expected_schema_object_digest_for_version(7)
+        != _expected_schema_object_digest_for_version(target_schema)
     ):
-        raise WorkspaceIntegrityError("schema7/root4 transition row is stale")
+        raise WorkspaceIntegrityError(f"schema{target_schema}/root{target_root} transition row is stale")
     migration = connection.execute(
         "SELECT * FROM migration_execution WHERE execution_id = ? AND attempt_id = ?",
         (row["migration_execution_id"], row["migration_attempt_id"]),
     ).fetchone()
     if migration is None or (
-        int(migration["source_schema_version"]) != 6
-        or int(migration["target_schema_version"]) != 7
+        int(migration["source_schema_version"]) != source_schema
+        or int(migration["target_schema_version"]) != target_schema
         or str(migration["plan_sha256"]) != str(row["plan_sha256"])
         or str(migration["verified_backup_manifest_sha256"])
         != str(row["verified_backup_manifest_sha256"])
@@ -9926,11 +10612,11 @@ def _validated_schema_v7_root_transition(
         or str(migration["status"]) != "applied"
         or str(migration["canonical_effect"]) != "none"
     ):
-        raise WorkspaceIntegrityError("schema7/root4 migration witness is stale")
+        raise WorkspaceIntegrityError(f"schema{target_schema}/root{target_root} migration witness is stale")
     source_history = tuple(
         connection.execute(
             "SELECT version, name, digest_sha256, applied_at FROM schema_migration "
-            "WHERE version <= 6 ORDER BY version"
+            "WHERE version <= ? ORDER BY version", (source_schema,)
         )
     )
     expected_source_history_sha256 = _digest(
@@ -9948,26 +10634,26 @@ def _validated_schema_v7_root_transition(
     )
     if (
         tuple(int(history["version"]) for history in source_history)
-        != (1, 2, 3, 4, 5, 6)
+        != tuple(range(1, source_schema + 1))
         or str(migration["applied_history_sha256"]) != expected_source_history_sha256
     ):
-        raise WorkspaceIntegrityError("schema7/root4 source migration history is stale")
+        raise WorkspaceIntegrityError(f"schema{target_schema}/root{target_root} source migration history is stale")
     target_history = tuple(
         connection.execute(
             "SELECT version, name, digest_sha256, applied_at FROM schema_migration "
-            "WHERE version = 7"
+            "WHERE version = ?", (target_schema,)
         )
     )
-    registered_target = load_migrations()[6]
+    registered_target = load_migrations()[target_schema - 1]
     if (
         len(target_history) != 1
-        or int(target_history[0]["version"]) != 7
+        or int(target_history[0]["version"]) != target_schema
         or str(target_history[0]["name"]) != registered_target.name
         or str(target_history[0]["digest_sha256"]) != registered_target.digest_sha256
         or str(target_history[0]["applied_at"]) != str(row["created_at"])
         or str(target_history[0]["applied_at"]) != str(migration["completed_at"])
     ):
-        raise WorkspaceIntegrityError("schema7/root4 target migration history is stale")
+        raise WorkspaceIntegrityError(f"schema{target_schema}/root{target_root} target migration history is stale")
     if execution is not None and any(
         migration[key] != value
         for key, value in {
@@ -9982,12 +10668,12 @@ def _validated_schema_v7_root_transition(
             "completed_at": execution.completed_at,
         }.items()
     ):
-        raise WorkspaceIntegrityError("schema7/root4 differs from its live execution")
+        raise WorkspaceIntegrityError(f"schema{target_schema}/root{target_root} differs from its live execution")
     writer = connection.execute(
         "SELECT * FROM writer_epoch WHERE epoch = ?", (row["writer_epoch"],)
     ).fetchone()
     if writer is None:
-        raise WorkspaceIntegrityError("schema7/root4 migration writer is absent")
+        raise WorkspaceIntegrityError(f"schema{target_schema}/root{target_root} migration writer is absent")
     writer_values = {column: writer[column] for column in _WRITER_DIGEST_COLUMNS}
     writer_epoch = int(row["writer_epoch"])
     expected_writer_predecessor = writer_epoch - 1 if writer_epoch > 1 else None
@@ -10002,7 +10688,7 @@ def _validated_schema_v7_root_transition(
         or str(writer["closed_at"]) != str(row["created_at"])
         or str(writer["row_digest"]) != _writer_digest(writer_values)
     ):
-        raise WorkspaceIntegrityError("schema7/root4 migration writer is stale")
+        raise WorkspaceIntegrityError(f"schema{target_schema}/root{target_root} migration writer is stale")
 
     source_commit_no = int(row["source_project_commit"])
     transition_commit_no = source_commit_no + 1
@@ -10036,13 +10722,13 @@ def _validated_schema_v7_root_transition(
         )
     ):
         raise WorkspaceIntegrityError(
-            "schema7/root4 source or transition project commit is stale"
+            f"schema{target_schema}/root{target_root} source or transition project commit is stale"
         )
 
-    validated_journals = _validated_transition_journal_chain(
-        connection,
-        project_id=str(metadata["project_id"]),
-    )
+    if validated_journals is None:
+        validated_journals = _validated_transition_journal_chain(
+            connection, project_id=str(metadata["project_id"]),
+        )
     transition_journals = tuple(
         item
         for item in validated_journals
@@ -10051,7 +10737,7 @@ def _validated_schema_v7_root_transition(
     )
     if len(transition_journals) != 1:
         raise WorkspaceIntegrityError(
-            "schema7/root4 transition journal identity is absent or ambiguous"
+            f"schema{target_schema}/root{target_root} transition journal identity is absent or ambiguous"
         )
     validated_journal = transition_journals[0]
     journal = validated_journal.row
@@ -10063,7 +10749,7 @@ def _validated_schema_v7_root_transition(
         }
     ]
     registered_source_migrations = tuple(
-        item for item in load_migrations() if item.version <= 6
+        item for item in load_migrations() if item.version <= source_schema
     )
     expected_authorization = {
         "authority_kind": "offline_schema_root_transition",
@@ -10075,7 +10761,7 @@ def _validated_schema_v7_root_transition(
         "source_migration_set_digest": migration_set_digest(
             registered_source_migrations
         ),
-        "source_schema_object_digest": _expected_schema_object_digest_for_version(6),
+        "source_schema_object_digest": _expected_schema_object_digest_for_version(source_schema),
         "verified_backup_manifest_sha256": str(row["verified_backup_manifest_sha256"]),
         "source_root_digest": str(row["source_root_digest"]),
         "target_migration_set_digest": str(row["target_migration_set_digest"]),
@@ -10109,6 +10795,10 @@ def _validated_schema_v7_root_transition(
         "predecessor_digest": row["source_transition_head_digest"],
         "created_at": str(row["created_at"]),
     }
+    if target_root == 6:
+        expected_journal_body["changed_head_rows_digest"] = _digest(canonical_json_bytes([]))
+        if journal["changed_head_rows_json"] != "[]":
+            raise WorkspaceIntegrityError("schema10/root6 migration typed-row delta is not empty")
     journal_digest = _digest(canonical_json_bytes(expected_journal_body))
     if (
         int(journal["project_commit_no"]) != transition_commit_no
@@ -10128,7 +10818,7 @@ def _validated_schema_v7_root_transition(
         or str(transition_commit["transition_head_digest"]) != journal_digest
     ):
         raise WorkspaceIntegrityError(
-            "schema7/root4 transition journal dependencies are stale"
+            f"schema{target_schema}/root{target_root} transition journal dependencies are stale"
         )
 
     result = connection.execute(
@@ -10137,7 +10827,7 @@ def _validated_schema_v7_root_transition(
     ).fetchone()
     expected_result = canonical_payload(
         {
-            "result": "schema7_root4_applied",
+            "result": f"schema{target_schema}_root{target_root}_applied",
             "project_commit": transition_commit_no,
             "root_digest": str(transition_commit["root_digest"]),
             "transition_digest": journal_digest,
@@ -10158,11 +10848,11 @@ def _validated_schema_v7_root_transition(
         or str(result["created_at"]) != str(row["created_at"])
     ):
         raise WorkspaceIntegrityError(
-            "schema7/root4 transition command result is stale"
+            f"schema{target_schema}/root{target_root} transition command result is stale"
         )
 
     current_project_commit = int(metadata["current_project_commit"])
-    if current_legacy_root4:
+    if current_legacy_root4 and target_root == 4:
         expected_root = _workspace_root_digest_for_connection(
             connection,
             project_id=str(metadata["project_id"]),
@@ -10179,10 +10869,30 @@ def _validated_schema_v7_root_transition(
                 != str(metadata["current_root_digest"])
             )
         ):
-            raise WorkspaceIntegrityError("schema7/root4 current root is stale")
+            raise WorkspaceIntegrityError(f"schema{target_schema}/root{target_root} current root is stale")
+    elif target_root == 6:
+        expected_transition_root = _root6_commitment(
+            project_id=str(metadata["project_id"]),
+            schema_contract={
+                "schema_version": target_schema,
+                "migration_set_digest": str(row["target_migration_set_digest"]),
+                "schema_object_digest": str(row["target_schema_object_digest"]),
+            },
+            project_commit_no=transition_commit_no,
+            canonical_authority_digest=str(row["canonical_authority_digest"]),
+            predecessor_project_commit_no=source_commit_no,
+            predecessor_root_digest=str(row["source_root_digest"]),
+            predecessor_transition_head_digest=row["source_transition_head_digest"],
+            transition_head_digest=journal_digest,
+        )
+        if (str(transition_commit["root_digest"]) != expected_transition_root
+            or current_project_commit < transition_commit_no
+            or (current_project_commit == transition_commit_no
+                and str(metadata["current_root_digest"]) != expected_transition_root)):
+            raise WorkspaceIntegrityError("schema10/root6 transition root is stale")
     elif current_project_commit <= transition_commit_no:
         raise WorkspaceIntegrityError(
-            "schema7/root4 provenance was not superseded by the root5 transition"
+            f"schema{target_schema}/root{target_root} provenance was not superseded by the root5 transition"
         )
     return _ValidatedSchemaV7RootTransition(
         transition_id=str(row["transition_id"]),
@@ -10201,6 +10911,62 @@ def _validated_schema_v7_root_transition(
             else None
         ),
         canonical_authority_digest=str(row["canonical_authority_digest"]),
+    )
+
+
+def _issue_schema_v7_root_transition(
+    connection: sqlite3.Connection, *, execution: _OfflineMigrationExecution,
+    capability: _MigrationCapability,
+) -> _SchemaV7RootTransition:
+    if (execution.source_schema_version, execution.target_schema_version) != (6, 7):
+        raise WorkspaceIntegrityError("schema7 transition requires the exact 6-to-7 execution")
+    return _issue_schema_root_transition(connection, execution=execution, capability=capability)
+
+
+def _apply_schema_v7_root_transition(
+    connection: sqlite3.Connection, *, transition: _SchemaV7RootTransition,
+    fault_hook: Callable[[str, Mapping[str, Any]], None] | None = None,
+) -> _ValidatedSchemaV7RootTransition:
+    if transition.execution.target_schema_version != 7:
+        raise WorkspaceIntegrityError("schema7 transition capture differs")
+    return _apply_schema_root_transition(connection, transition=transition, fault_hook=fault_hook)
+
+
+def _validated_schema_v7_root_transition(
+    connection: sqlite3.Connection, *, execution: _OfflineMigrationExecution | None = None,
+    validated_journals: tuple[_ValidatedTransitionJournalRow, ...] | None = None,
+) -> _ValidatedSchemaV7RootTransition:
+    return _validated_schema_root_transition(
+        connection, execution=execution, target_schema_version=7,
+        validated_journals=validated_journals,
+    )
+
+
+def _issue_schema_v10_root_transition(
+    connection: sqlite3.Connection, *, execution: _OfflineMigrationExecution,
+    capability: _MigrationCapability,
+) -> _SchemaV7RootTransition:
+    if (execution.source_schema_version, execution.target_schema_version) != (9, 10):
+        raise WorkspaceIntegrityError("schema10 transition requires the exact 9-to-10 execution")
+    return _issue_schema_root_transition(connection, execution=execution, capability=capability)
+
+
+def _apply_schema_v10_root_transition(
+    connection: sqlite3.Connection, *, transition: _SchemaV7RootTransition,
+    fault_hook: Callable[[str, Mapping[str, Any]], None] | None = None,
+) -> _ValidatedSchemaV7RootTransition:
+    if transition.execution.target_schema_version != 10:
+        raise WorkspaceIntegrityError("schema10 transition capture differs")
+    return _apply_schema_root_transition(connection, transition=transition, fault_hook=fault_hook)
+
+
+def _validated_schema_v10_root_transition(
+    connection: sqlite3.Connection, *, execution: _OfflineMigrationExecution | None = None,
+    validated_journals: tuple[_ValidatedTransitionJournalRow, ...] | None = None,
+) -> _ValidatedSchemaV7RootTransition:
+    return _validated_schema_root_transition(
+        connection, execution=execution, target_schema_version=10,
+        validated_journals=validated_journals,
     )
 
 
@@ -10525,6 +11291,7 @@ def _validated_schema_v8_root_refresh(
     connection: sqlite3.Connection,
     *,
     execution: _OfflineMigrationExecution | None = None,
+    validated_journals: tuple[_ValidatedTransitionJournalRow, ...] | None = None,
 ) -> None:
     """Validate the sole journaled schema7-to8 root4 refresh."""
 
@@ -10544,9 +11311,8 @@ def _validated_schema_v8_root_refresh(
     )
     current_user_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
     historical_under_root5 = (
-        current_schema_version >= 9
+        (current_schema_version, current_root_version) in {(9, 5), (10, 6)}
         and current_user_version == current_schema_version
-        and current_root_version == 5
     )
     current_legacy_root4 = (
         current_schema_version == 8
@@ -10684,6 +11450,7 @@ class _ValidatedTransitionJournalRow:
     changed_heads: tuple[Any, ...]
     auxiliary_writes: tuple[Any, ...]
     evidence_head_advances: tuple[Any, ...]
+    changed_head_rows: tuple[Mapping[str, Any], ...] | None = None
 
 
 def _root5_auxiliary_cutover_project_commit(
@@ -10991,6 +11758,15 @@ def _validate_root5_cutover_source_binding(
     return frozenset(occupied_strategy_ids - source_strategy_heads)
 
 
+_ROOT6_AUXILIARY_SPECS: Mapping[AuxiliaryTable, _AuxiliarySpec] = MappingProxyType(
+    {
+        **_ROOT5_AUXILIARY_SPECS,
+        AuxiliaryTable.WORKSPACE_ROOT_CONTRACT_TRANSITION:
+            _AUXILIARY_SPECS[AuxiliaryTable.WORKSPACE_ROOT_CONTRACT_TRANSITION],
+    }
+)
+
+
 def _auxiliary_specs_for_journal(
     validated_journal: _ValidatedTransitionJournalRow,
     *,
@@ -11001,13 +11777,114 @@ def _auxiliary_specs_for_journal(
     """Resolve immutable auxiliary-row meaning at the journal's write time."""
 
     if (
-        current_root_digest_version == 5
+        current_root_digest_version in {5, 6}
         and root5_cutover_project_commit is not None
         and int(validated_journal.row["project_commit_no"])
         < root5_cutover_project_commit
     ):
         return _ROOT4_AUXILIARY_SPECS
     return current_specs
+
+
+def _validated_transition_journal_row(
+    row: sqlite3.Row,
+    *,
+    project_id: str,
+    expected_sequence: int,
+    predecessor_digest: str | None,
+) -> _ValidatedTransitionJournalRow:
+    """Validate one exact journal row against its caller-proven predecessor."""
+
+    try:
+        changed_heads = loads_strict_json(str(row["changed_heads_json"]))
+        auxiliary_writes = loads_strict_json(str(row["auxiliary_writes_json"]))
+        evidence_advances = loads_strict_json(
+            str(row["evidence_head_advances_json"])
+        )
+        authorization = loads_strict_json_object(str(row["authorization_json"]))
+        has_changed_head_rows = (
+            "changed_head_rows_json" in row.keys() and row["changed_head_rows_json"] is not None
+        )
+        changed_head_rows = (
+            loads_strict_json(str(row["changed_head_rows_json"])) if has_changed_head_rows else None
+        )
+    except (TypeError, ValueError, UnicodeDecodeError) as exc:
+        raise WorkspaceIntegrityError(
+            "transition journal dependencies are not strict JSON"
+        ) from exc
+    if (
+        int(row["sequence_no"]) != expected_sequence
+        or str(row["project_id"]) != project_id
+        or row["predecessor_digest"] != predecessor_digest
+        or not isinstance(changed_heads, list)
+        or not isinstance(auxiliary_writes, list)
+        or not isinstance(evidence_advances, list)
+        or canonical_json_bytes(changed_heads).decode("utf-8")
+        != str(row["changed_heads_json"])
+        or canonical_json_bytes(auxiliary_writes).decode("utf-8")
+        != str(row["auxiliary_writes_json"])
+        or canonical_payload(auxiliary_writes).sha256
+        != str(row["auxiliary_writes_digest"])
+        or canonical_json_bytes(evidence_advances).decode("utf-8")
+        != str(row["evidence_head_advances_json"])
+        or canonical_payload(evidence_advances).sha256
+        != str(row["evidence_head_advances_digest"])
+        or canonical_json_bytes(authorization).decode("utf-8")
+        != str(row["authorization_json"])
+    ):
+        raise WorkspaceIntegrityError(
+            "transition journal chain or dependency encoding is stale"
+        )
+    if has_changed_head_rows:
+        if (
+            not isinstance(changed_head_rows, list)
+            or canonical_json_bytes(changed_head_rows).decode("utf-8") != str(row["changed_head_rows_json"])
+            or len(changed_head_rows) != len(changed_heads)
+            or any(
+                not isinstance(item, Mapping)
+                or set(item) != {"reference", "payload_digest", "row_digest"}
+                or item.get("reference") != reference
+                or any(
+                    not isinstance(item.get(column), str)
+                    or re.fullmatch(r"[0-9a-f]{64}", item[column]) is None
+                    for column in ("payload_digest", "row_digest")
+                )
+                for item, reference in zip(changed_head_rows, changed_heads)
+            )
+        ):
+            raise WorkspaceIntegrityError("transition journal typed-row bindings are not an exact canonical delta")
+        references = tuple(_parse_journal_revision_reference(item["reference"]).key for item in changed_head_rows)
+        if len(references) != len(set(references)):
+            raise WorkspaceIntegrityError("transition journal typed-row bindings contain duplicate revisions")
+    body = {
+        "sequence_no": int(row["sequence_no"]),
+        "project_id": str(row["project_id"]),
+        "project_commit_no": int(row["project_commit_no"]),
+        "command_id": str(row["command_id"]),
+        "command_kind": str(row["command_kind"]),
+        "request_digest": str(row["request_digest"]),
+        "actor": str(row["actor"]),
+        "writer_epoch": int(row["writer_epoch"]),
+        "changed_heads": changed_heads,
+        "auxiliary_writes_digest": str(row["auxiliary_writes_digest"]),
+        "evidence_head_advances_digest": str(row["evidence_head_advances_digest"]),
+        "authorization_digest": canonical_payload(authorization).sha256,
+        "canonical_effect": str(row["canonical_effect"]),
+        "predecessor_digest": predecessor_digest,
+        "created_at": str(row["created_at"]),
+    }
+    if changed_head_rows is not None:
+        body["changed_head_rows_digest"] = canonical_payload(changed_head_rows).sha256
+    actual = _digest(canonical_json_bytes(body))
+    if actual != str(row["digest_sha256"]):
+        raise WorkspaceIntegrityError("transition journal digest mismatch")
+    return _ValidatedTransitionJournalRow(
+        row=row,
+        changed_heads=tuple(changed_heads),
+        auxiliary_writes=tuple(auxiliary_writes),
+        evidence_head_advances=tuple(evidence_advances),
+        changed_head_rows=None if changed_head_rows is None else tuple(changed_head_rows),
+    )
 
 
 def _validated_transition_journal_chain(
@@ -11048,72 +11925,307 @@ def _validated_transition_journal_chain(
         connection.execute("SELECT * FROM transition_journal ORDER BY sequence_no"),
         start=1,
     ):
-        try:
-            changed_heads = loads_strict_json(str(row["changed_heads_json"]))
-            auxiliary_writes = loads_strict_json(str(row["auxiliary_writes_json"]))
-            evidence_advances = loads_strict_json(
-                str(row["evidence_head_advances_json"])
-            )
-            authorization = loads_strict_json_object(str(row["authorization_json"]))
-        except (TypeError, ValueError, UnicodeDecodeError) as exc:
-            raise WorkspaceIntegrityError(
-                "transition journal dependencies are not strict JSON"
-            ) from exc
-        if (
-            int(row["sequence_no"]) != expected_sequence
-            or str(row["project_id"]) != project_id
-            or row["predecessor_digest"] != predecessor
-            or not isinstance(changed_heads, list)
-            or not isinstance(auxiliary_writes, list)
-            or not isinstance(evidence_advances, list)
-            or canonical_json_bytes(changed_heads).decode("utf-8")
-            != str(row["changed_heads_json"])
-            or canonical_json_bytes(auxiliary_writes).decode("utf-8")
-            != str(row["auxiliary_writes_json"])
-            or canonical_payload(auxiliary_writes).sha256
-            != str(row["auxiliary_writes_digest"])
-            or canonical_json_bytes(evidence_advances).decode("utf-8")
-            != str(row["evidence_head_advances_json"])
-            or canonical_payload(evidence_advances).sha256
-            != str(row["evidence_head_advances_digest"])
-            or canonical_json_bytes(authorization).decode("utf-8")
-            != str(row["authorization_json"])
-        ):
-            raise WorkspaceIntegrityError(
-                "transition journal chain or dependency encoding is stale"
-            )
-        body = {
-            "sequence_no": int(row["sequence_no"]),
-            "project_id": str(row["project_id"]),
-            "project_commit_no": int(row["project_commit_no"]),
-            "command_id": str(row["command_id"]),
-            "command_kind": str(row["command_kind"]),
-            "request_digest": str(row["request_digest"]),
-            "actor": str(row["actor"]),
-            "writer_epoch": int(row["writer_epoch"]),
-            "changed_heads": changed_heads,
-            "auxiliary_writes_digest": str(row["auxiliary_writes_digest"]),
-            "evidence_head_advances_digest": str(row["evidence_head_advances_digest"]),
-            "authorization_digest": canonical_payload(authorization).sha256,
-            "canonical_effect": str(row["canonical_effect"]),
-            "predecessor_digest": predecessor,
-            "created_at": str(row["created_at"]),
-        }
-        actual = _digest(canonical_json_bytes(body))
-        if actual != str(row["digest_sha256"]):
-            raise WorkspaceIntegrityError("transition journal digest mismatch")
-        validated.append(
-            _ValidatedTransitionJournalRow(
-                row=row,
-                changed_heads=tuple(changed_heads),
-                auxiliary_writes=tuple(auxiliary_writes),
-                evidence_head_advances=tuple(evidence_advances),
-            )
+        item = _validated_transition_journal_row(
+            row,
+            project_id=project_id,
+            expected_sequence=expected_sequence,
+            predecessor_digest=predecessor,
         )
-        predecessor = actual
+        validated.append(item)
+        predecessor = str(row["digest_sha256"])
     if predecessor != metadata["transition_head_digest"]:
         raise WorkspaceIntegrityError("transition head does not match the journal")
     return tuple(validated)
+
+
+@dataclass(frozen=True, slots=True)
+class _ClosureSecurityScopeIndex:
+    directives: Mapping[str, DeletionDirective]
+    directive_rows: Mapping[str, sqlite3.Row]
+    tombstones: Mapping[str, EvidenceTombstone]
+    tombstone_rows: Mapping[str, sqlite3.Row]
+    directives_by_blob: Mapping[str, tuple[str, ...]]
+    directives_by_evidence: Mapping[tuple[str, int], tuple[str, ...]]
+    tombstones_by_evidence: Mapping[tuple[str, int], tuple[str, ...]]
+
+
+def _closure_security_scope_index(connection: sqlite3.Connection) -> _ClosureSecurityScopeIndex:
+    """Parse every retained scope once in the owning audit/read snapshot."""
+    directives: dict[str, DeletionDirective] = {}
+    directive_rows: dict[str, sqlite3.Row] = {}
+    tombstones: dict[str, EvidenceTombstone] = {}
+    tombstone_rows: dict[str, sqlite3.Row] = {}
+    by_blob: dict[str, list[str]] = {}
+    by_evidence: dict[tuple[str, int], list[str]] = {}
+    tombstones_by_evidence: dict[tuple[str, int], list[str]] = {}
+    for row in connection.execute("SELECT * FROM deletion_directive ORDER BY directive_id"):
+        try:
+            authorization = loads_strict_json_object(str(row["authorization_json"]))
+            scope = loads_strict_json_object(str(row["exact_scope_json"]))
+            directive = DeletionDirective(
+                directive_id=str(row["directive_id"]),
+                authorization_sha256=str(authorization["authorization_sha256"]),
+                reason=str(scope["reason"]),
+                blob_sha256s=tuple(str(item) for item in scope["blob_sha256s"]),
+                evidence_references=tuple(
+                    (str(item[0]), int(item[1])) for item in scope["evidence_references"]
+                ),
+                lifecycle=str(row["lifecycle"]),
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise WorkspaceIntegrityError(
+                "committed deletion directive is not an exact typed record"
+            ) from exc
+        directives[directive.directive_id] = directive
+        directive_rows[directive.directive_id] = row
+        for digest in directive.blob_sha256s:
+            by_blob.setdefault(digest, []).append(directive.directive_id)
+        for reference in directive.evidence_references:
+            by_evidence.setdefault(reference, []).append(directive.directive_id)
+    for row in connection.execute("SELECT * FROM evidence_tombstone ORDER BY tombstone_id"):
+        try:
+            reason = loads_strict_json_object(str(row["reason_json"]))
+            tombstone = EvidenceTombstone(
+                tombstone_id=str(row["tombstone_id"]), evidence_id=str(row["evidence_id"]),
+                evidence_revision=int(row["evidence_revision"]),
+                directive_id=str(row["directive_id"]),
+                reason_sha256=str(reason["reason_sha256"]),
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise WorkspaceIntegrityError(
+                "committed Evidence tombstone is not an exact typed record"
+            ) from exc
+        if tombstone.directive_id not in directives:
+            raise WorkspaceIntegrityError("tombstone references an absent deletion directive")
+        tombstones[tombstone.tombstone_id] = tombstone
+        tombstone_rows[tombstone.tombstone_id] = row
+        tombstones_by_evidence.setdefault(
+            (tombstone.evidence_id, tombstone.evidence_revision), []
+        ).append(tombstone.tombstone_id)
+    return _ClosureSecurityScopeIndex(
+        directives=directives, directive_rows=directive_rows,
+        tombstones=tombstones, tombstone_rows=tombstone_rows,
+        directives_by_blob={key: tuple(value) for key, value in by_blob.items()},
+        directives_by_evidence={key: tuple(value) for key, value in by_evidence.items()},
+        tombstones_by_evidence={key: tuple(value) for key, value in tombstones_by_evidence.items()},
+    )
+
+
+def _selected_closure_security_tombstones(
+    connection: sqlite3.Connection, *, blob_sha256s: Sequence[str],
+    evidence_references: Sequence[tuple[str, int]],
+) -> tuple[sqlite3.Row, ...]:
+    """Route to exact Evidence and shared-Blob security dependencies only.
+
+    The issued security disposition owns one unavailable Evidence revision and
+    all of its Blob roles. Both directions matter: another Evidence revision
+    can have disposed of a Blob shared by this closure.
+    """
+    rows: dict[str, sqlite3.Row] = {}
+    for evidence_id, revision in evidence_references:
+        for row in connection.execute(
+            "SELECT * FROM evidence_tombstone WHERE evidence_id = ? AND evidence_revision = ?",
+            (evidence_id, revision),
+        ):
+            rows[str(row["tombstone_id"])] = row
+    for digest in blob_sha256s:
+        for row in connection.execute(
+            "SELECT t.* FROM evidence_blob AS b JOIN evidence_tombstone AS t "
+            "ON t.evidence_id = b.evidence_id AND t.evidence_revision = b.evidence_revision "
+            "WHERE b.blob_sha256 = ?",
+            (digest,),
+        ):
+            rows[str(row["tombstone_id"])] = row
+    return tuple(rows[key] for key in sorted(rows))
+
+
+def _closure_security_records(
+    connection: sqlite3.Connection, *, project_id: str, root_digest_version: int,
+    blob_sha256s: Sequence[str], evidence_references: Sequence[tuple[str, int]],
+    journal_index: _ValidatedJournalIndex | None,
+    auxiliary_specs: Mapping[AuxiliaryTable, _AuxiliarySpec],
+) -> tuple[tuple[DeletionDirective, ...], tuple[EvidenceTombstone, ...]]:
+    if journal_index is not None and (
+        journal_index.connection is not connection or journal_index.project_id != project_id
+    ):
+        raise WorkspaceIntegrityError("closure security index belongs to another snapshot")
+    if journal_index is None and root_digest_version == 6:
+        selected = _selected_closure_security_tombstones(
+            connection, blob_sha256s=blob_sha256s, evidence_references=evidence_references,
+        )
+        if not selected:
+            return (), ()
+        # These are retained legacy security dependencies, not a current native
+        # command family. Their rows have no project-commit column. Reuse one
+        # complete origin derivation for exact historical authority; do not infer
+        # an origin from timestamp or a guessed position in old journal arrays.
+        journal_index = _validated_journal_index(connection, project_id=project_id)
+        scope = journal_index.security_scopes
+        for row in selected:
+            tombstone = scope.tombstones[str(row["tombstone_id"])]
+            directive = scope.directives[tombstone.directive_id]
+            reference = (tombstone.evidence_id, tombstone.evidence_revision)
+            evidence_row = connection.execute(
+                "SELECT * FROM evidence_item_revision WHERE evidence_id = ? AND revision = ?",
+                reference,
+            ).fetchone()
+            if evidence_row is None:
+                raise WorkspaceIntegrityError("security disposition Evidence revision is absent")
+            evidence = _validated_evidence_payload_from_row(connection, evidence_row)
+            if (
+                directive.evidence_references != (reference,)
+                or directive.blob_sha256s != tuple(sorted({item[1] for item in evidence["blob_roles"]}))
+                or tombstone.reason_sha256 != _digest(directive.reason.encode("utf-8"))
+                or evidence["availability_state"] != "unavailable"
+            ):
+                raise WorkspaceIntegrityError("security disposition does not bind its exact Evidence scope")
+            origins = []
+            for table, persisted in (
+                (AuxiliaryTable.EVIDENCE_TOMBSTONE, row),
+                (AuxiliaryTable.DELETION_DIRECTIVE, scope.directive_rows[tombstone.directive_id]),
+                (AuxiliaryTable.EVIDENCE_ITEM_REVISION, evidence_row),
+            ):
+                spec = auxiliary_specs[table]
+                origins.append(_journaled_auxiliary_origin(
+                    connection, project_id=project_id, table=table,
+                    row_values={column: persisted[column] for column in spec.columns},
+                    auxiliary_specs=auxiliary_specs, journal_index=journal_index,
+                ))
+            if len({origin.project_commit_no for origin in origins}) != 1:
+                raise WorkspaceIntegrityError("security disposition rows do not share one exact origin")
+            origin_commit = origins[0].project_commit_no
+            for blob_row in connection.execute(
+                "SELECT * FROM evidence_blob WHERE evidence_id = ? AND evidence_revision = ?",
+                reference,
+            ):
+                spec = auxiliary_specs[AuxiliaryTable.EVIDENCE_BLOB]
+                key = {column: blob_row[column] for column in spec.primary_key}
+                values = {column: blob_row[column] for column in spec.columns}
+                candidates = journal_index.auxiliary_origins.get(
+                    (AuxiliaryTable.EVIDENCE_BLOB.value, canonical_json_bytes(key)), ()
+                )
+                if len(candidates) != 1 or (
+                    int(candidates[0][0].row["project_commit_no"]) != origin_commit
+                    or candidates[0][1] != {
+                        "table": AuxiliaryTable.EVIDENCE_BLOB.value, "primary_key": key,
+                        "row_digest": _row_digest(AuxiliaryTable.EVIDENCE_BLOB.value, values),
+                    }
+                ):
+                    raise WorkspaceIntegrityError("security disposition Blob link has no exact origin")
+    scope = (
+        journal_index.security_scopes if journal_index is not None
+        else _closure_security_scope_index(connection)
+    )
+    directive_ids: set[str] = set()
+    tombstone_ids: set[str] = set()
+    for digest in blob_sha256s:
+        directive_ids.update(scope.directives_by_blob.get(digest, ()))
+    for reference in evidence_references:
+        directive_ids.update(scope.directives_by_evidence.get(reference, ()))
+        tombstone_ids.update(scope.tombstones_by_evidence.get(reference, ()))
+    directive_ids.update(scope.tombstones[key].directive_id for key in tombstone_ids)
+    return (
+        tuple(scope.directives[key] for key in sorted(directive_ids)),
+        tuple(scope.tombstones[key] for key in sorted(tombstone_ids)),
+    )
+
+
+@dataclass(slots=True)
+class _ValidatedJournalIndex:
+    """One audit/recovery snapshot's validated chain and exact row relationships."""
+
+    connection: sqlite3.Connection
+    project_id: str
+    journals: tuple[_ValidatedTransitionJournalRow, ...]
+    commits: Mapping[int, sqlite3.Row]
+    results: Mapping[str, sqlite3.Row]
+    journals_by_commit: Mapping[int, tuple[_ValidatedTransitionJournalRow, ...]]
+    results_by_commit: Mapping[int, tuple[sqlite3.Row, ...]]
+    journals_by_command: Mapping[str, _ValidatedTransitionJournalRow]
+    journals_by_kind: Mapping[str, tuple[_ValidatedTransitionJournalRow, ...]]
+    hold_resolutions: Mapping[str, tuple[sqlite3.Row, ...]]
+    annotation_revisions: Mapping[tuple[int, str], tuple[Mapping[str, Any], ...]]
+    candidate_revisions: Mapping[tuple[str, str], tuple[sqlite3.Row, ...]]
+    security_scopes: _ClosureSecurityScopeIndex
+    auxiliary_origins: Mapping[
+        tuple[str, bytes],
+        tuple[tuple[_ValidatedTransitionJournalRow, Mapping[str, Any]], ...],
+    ]
+    candidate_a1_routes: Mapping[tuple[str, str], tuple[dict[str, Any], ...]] | None = None
+    admitted_results: dict[str, Mapping[str, Any] | None] = field(default_factory=dict)
+    annotation_head_projections: dict[tuple[int, str], Mapping[str, Any]] = field(default_factory=dict)
+    legacy_prefix_digests: Mapping[tuple[IdentityKind, str, int], str] | None = None
+    complete_recovery_facts: Mapping[str, Any] | None = None
+
+
+def _validated_journal_index(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    validated_journals: tuple[_ValidatedTransitionJournalRow, ...] | None = None,
+) -> _ValidatedJournalIndex:
+    """Build temporary exact indexes; callers keep the owning snapshot open."""
+
+    journals = (
+        _validated_transition_journal_chain(connection, project_id=project_id)
+        if validated_journals is None
+        else validated_journals
+    )
+    commits = {
+        int(row["commit_no"]): row
+        for row in connection.execute("SELECT * FROM project_commit ORDER BY commit_no")
+    }
+    results = {
+        str(row["command_id"]): row
+        for row in connection.execute("SELECT * FROM command_result")
+    }
+    journals_by_commit: dict[int, list[_ValidatedTransitionJournalRow]] = {}
+    results_by_commit: dict[int, list[sqlite3.Row]] = {}
+    origins: dict[
+        tuple[str, bytes],
+        list[tuple[_ValidatedTransitionJournalRow, Mapping[str, Any]]],
+    ] = {}
+    journals_by_kind: dict[str, list[_ValidatedTransitionJournalRow]] = {}
+    annotation_revisions: dict[tuple[int, str], list[Mapping[str, Any]]] = {}
+    for item in journals:
+        journals_by_kind.setdefault(str(item.row["command_kind"]), []).append(item)
+        journals_by_commit.setdefault(int(item.row["project_commit_no"]), []).append(item)
+        for reference in item.auxiliary_writes:
+            if not isinstance(reference, Mapping) or not isinstance(
+                reference.get("primary_key"), Mapping
+            ) or not isinstance(reference.get("table"), str):
+                raise WorkspaceIntegrityError("journaled auxiliary reference is malformed")
+            key = (reference["table"], canonical_json_bytes(reference["primary_key"]))
+            origins.setdefault(key, []).append((item, reference))
+            if reference["table"] == AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_REVISION.value:
+                annotation_id = reference["primary_key"].get("annotation_id")
+                if not isinstance(annotation_id, str):
+                    raise WorkspaceIntegrityError("annotation revision origin has no exact identity")
+                annotation_revisions.setdefault((int(item.row["project_commit_no"]), annotation_id), []).append(reference)
+    hold_resolutions: dict[str, list[sqlite3.Row]] = {}
+    for row in connection.execute("SELECT * FROM hold_resolution ORDER BY resolution_id"):
+        hold_resolutions.setdefault(str(row["hold_id"]), []).append(row)
+    candidate_revisions: dict[tuple[str, str], list[sqlite3.Row]] = {}
+    for row in connection.execute("SELECT * FROM candidate_revision"):
+        candidate_revisions.setdefault((str(row["object_id"]), str(row["payload_digest"])), []).append(row)
+    for row in results.values():
+        results_by_commit.setdefault(int(row["project_commit_no"]), []).append(row)
+    return _ValidatedJournalIndex(
+        connection=connection,
+        project_id=project_id,
+        journals=journals,
+        commits=MappingProxyType(commits),
+        results=MappingProxyType(results),
+        journals_by_commit=MappingProxyType({k: tuple(v) for k, v in journals_by_commit.items()}),
+        results_by_commit=MappingProxyType({k: tuple(v) for k, v in results_by_commit.items()}),
+        journals_by_command=MappingProxyType({str(i.row["command_id"]): i for i in journals}),
+        journals_by_kind=MappingProxyType({k: tuple(v) for k, v in journals_by_kind.items()}),
+        hold_resolutions=MappingProxyType({k: tuple(v) for k, v in hold_resolutions.items()}),
+        annotation_revisions=MappingProxyType({k: tuple(v) for k, v in annotation_revisions.items()}),
+        candidate_revisions=MappingProxyType({k: tuple(v) for k, v in candidate_revisions.items()}),
+        security_scopes=_closure_security_scope_index(connection),
+        auxiliary_origins=MappingProxyType({k: tuple(v) for k, v in origins.items()}),
+    )
 
 
 def _parse_journal_revision_reference(value: Any) -> RevisionRef:
@@ -11139,6 +12251,7 @@ def _direct_recovery_facts_from_connection(
     *,
     project_id: str,
     cut_project_commit: int | None,
+    journal_index: _ValidatedJournalIndex | None = None,
 ) -> Mapping[str, Any]:
     """Derive lossless recovery facts from one already-held SQLite snapshot."""
 
@@ -11148,13 +12261,16 @@ def _direct_recovery_facts_from_connection(
     ).fetchone()
     if (
         metadata is None
-        or int(connection.execute("PRAGMA user_version").fetchone()[0]) != 9
-        or int(metadata["schema_version"]) != 9
-        or int(metadata["root_digest_version"]) != 5
-        or str(metadata["operating_mode"]) != "mission_runtime"
+        or int(connection.execute("PRAGMA user_version").fetchone()[0])
+        != int(metadata["schema_version"])
+        or not is_direct_mission_generation(
+            int(metadata["schema_version"]),
+            int(metadata["root_digest_version"]),
+            str(metadata["operating_mode"]),
+        )
     ):
         raise WorkspaceIntegrityError(
-            "direct recovery facts require schema9/root5 Mission mode"
+            "direct recovery facts require a supported direct Mission store"
         )
     observed_commit = int(metadata["current_project_commit"])
     if cut_project_commit is not None and (
@@ -11167,10 +12283,31 @@ def _direct_recovery_facts_from_connection(
             "cut_project_commit must be an observed non-negative project commit or None"
         )
 
-    validated_journals = _validated_transition_journal_chain(
-        connection,
-        project_id=project_id,
-    )
+    if journal_index is None:
+        journal_index = _validated_journal_index(connection, project_id=project_id)
+    elif journal_index.connection is not connection or journal_index.project_id != project_id:
+        raise WorkspaceIntegrityError("recovery journal index belongs to another snapshot")
+    if cut_project_commit is None and journal_index.complete_recovery_facts is not None:
+        return journal_index.complete_recovery_facts
+    validated_journals = journal_index.journals
+    root6_start: int | None = None
+    if int(metadata["root_digest_version"]) == 6:
+        root6_transitions = tuple(connection.execute(
+            "SELECT source_project_commit FROM workspace_root_contract_transition WHERE target_schema_version = 10"
+        ))
+        if len(root6_transitions) > 1:
+            raise WorkspaceIntegrityError("direct recovery root6 transition is ambiguous")
+        root6_start = 0 if not root6_transitions else int(root6_transitions[0]["source_project_commit"]) + 1
+    journaled_row_bindings: dict[tuple[IdentityKind, str, int], Mapping[str, Any]] = {}
+    for journal in validated_journals:
+        if root6_start is not None and int(journal.row["project_commit_no"]) >= root6_start and journal.changed_head_rows is None:
+            raise WorkspaceIntegrityError("root6 transition lacks typed-row digest bindings")
+        for binding in journal.changed_head_rows or ():
+            reference = _parse_journal_revision_reference(binding["reference"])
+            key = (reference.object_id.kind, reference.object_id.value, reference.revision)
+            if key in journaled_row_bindings:
+                raise WorkspaceIntegrityError("typed revision has multiple journaled digest bindings")
+            journaled_row_bindings[key] = binding
     root5_cutover_project_commit = _root5_auxiliary_cutover_project_commit(
         validated_journals
     )
@@ -11178,13 +12315,7 @@ def _direct_recovery_facts_from_connection(
         validated_journals,
         cutover_project_commit=root5_cutover_project_commit,
     )
-    commit_rows = tuple(
-        connection.execute(
-            "SELECT commit_no, project_id, root_digest, transition_head_digest, "
-            "command_id "
-            "FROM project_commit ORDER BY commit_no"
-        )
-    )
+    commit_rows = tuple(journal_index.commits.values())
     if (
         tuple(int(row["commit_no"]) for row in commit_rows)
         != tuple(range(observed_commit + 1))
@@ -11373,8 +12504,8 @@ def _direct_recovery_facts_from_connection(
         transition_auxiliary: list[Mapping[str, Any]] = []
         journal_auxiliary_specs = _auxiliary_specs_for_journal(
             validated,
-            current_root_digest_version=5,
-            current_specs=_ROOT5_AUXILIARY_SPECS,
+            current_root_digest_version=int(metadata["root_digest_version"]),
+            current_specs=(_ROOT6_AUXILIARY_SPECS if int(metadata["root_digest_version"]) == 6 else _ROOT5_AUXILIARY_SPECS),
             root5_cutover_project_commit=root5_cutover_project_commit,
         )
         for value in validated.auxiliary_writes:
@@ -11415,10 +12546,17 @@ def _direct_recovery_facts_from_connection(
             selected_columns = spec.columns + (
                 ("row_digest",) if spec.stored_row_digest else ()
             )
-            persisted = connection.execute(
-                f"SELECT {', '.join(selected_columns)} FROM {table.value} WHERE {where}",
-                tuple(primary_key[column] for column in spec.primary_key),
-            ).fetchone()
+            persisted = (
+                _annotation_head_at_journal(
+                    connection, journal_index=journal_index, journal=validated,
+                    annotation_id=str(primary_key["annotation_id"]),
+                )
+                if table is AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_HEAD
+                else connection.execute(
+                    f"SELECT {', '.join(selected_columns)} FROM {table.value} WHERE {where}",
+                    tuple(primary_key[column] for column in spec.primary_key),
+                ).fetchone()
+            )
             if persisted is None:
                 raise WorkspaceIntegrityError(
                     "direct recovery auxiliary journal reference has no persisted row"
@@ -11494,6 +12632,12 @@ def _direct_recovery_facts_from_connection(
                 raise WorkspaceIntegrityError(
                     "direct recovery typed-owner revision history is invalid"
                 )
+            binding = journaled_row_bindings.get((kind, identity, revision))
+            if binding is not None and (
+                str(row["payload_digest"]) != binding["payload_digest"]
+                or str(row["row_digest"]) != binding["row_digest"]
+            ):
+                raise WorkspaceIntegrityError("journaled typed revision digest binding mismatch")
             loads_strict_json_object(str(row["payload_json"]))
             previous_by_identity[identity] = revision
             revision_digests[(identity, revision)] = str(row["payload_digest"])
@@ -11845,7 +12989,7 @@ def _direct_recovery_facts_from_connection(
             }
         )
 
-    return deep_freeze(
+    facts = deep_freeze(
         {
             "observed_project_commit": observed_commit,
             "cut_project_commit": cut_project_commit,
@@ -11870,6 +13014,219 @@ def _direct_recovery_facts_from_connection(
             "post_cut_transitions": tuple(post_cut_transitions),
         }
     )
+    legacy_prefix_keys = inert_retained_revisions | {
+        (kind, identity, item["revision"])
+        for (kind, identity), history in typed_history.items()
+        for item in history if item["project_commit"] == 0
+    }
+    journal_index.legacy_prefix_digests = MappingProxyType({
+        key: typed_revision_digests[key] for key in legacy_prefix_keys
+    })
+    if cut_project_commit is None:
+        journal_index.complete_recovery_facts = facts
+    return facts
+
+
+def _annotation_head_at_journal(
+    connection: sqlite3.Connection,
+    *,
+    journal_index: _ValidatedJournalIndex,
+    journal: _ValidatedTransitionJournalRow,
+    annotation_id: str,
+) -> Mapping[str, Any]:
+    """Reconstruct a mutable head from its exact immutable revision at that write."""
+
+    key = (int(journal.row["project_commit_no"]), annotation_id)
+    if key in journal_index.annotation_head_projections:
+        return journal_index.annotation_head_projections[key]
+    references = journal_index.annotation_revisions.get(key, ())
+    if len(references) != 1:
+        raise WorkspaceIntegrityError("annotation head requires one exact journaled revision")
+    reference = references[0]
+    primary_key = reference["primary_key"]
+    if set(primary_key) != {"annotation_id", "revision"} or type(primary_key["revision"]) is not int:
+        raise WorkspaceIntegrityError("annotation revision origin has a stale primary key")
+    row = connection.execute(
+        "SELECT * FROM capture_scope_annotation_revision WHERE annotation_id = ? AND revision = ?",
+        (annotation_id, primary_key["revision"]),
+    ).fetchone()
+    if row is None:
+        raise WorkspaceIntegrityError("journaled annotation revision is absent")
+    spec = _ROOT6_AUXILIARY_SPECS[AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_REVISION]
+    actual_digest = _row_digest(AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_REVISION.value,
+        {column: row[column] for column in spec.columns})
+    predecessor = row["predecessor_revision"]
+    semantic_payload = {
+        "annotation_id": str(row["annotation_id"]),
+        "capture_id": str(row["capture_id"]),
+        "exact_scope": loads_strict_json_object(str(row["exact_scope_json"])),
+        "lifecycle": str(row["lifecycle"]),
+    }
+    if (
+        str(row["row_digest"]) != actual_digest or reference.get("row_digest") != actual_digest
+        or str(row["payload_digest"]) != canonical_payload(semantic_payload).sha256
+        or int(row["revision"]) != (1 if predecessor is None else int(predecessor) + 1)
+        or str(row["created_actor"]) != str(journal.row["actor"])
+        or str(row["created_at"]) != str(journal.row["created_at"])
+    ):
+        raise WorkspaceIntegrityError("annotation historical head revision binding mismatch")
+    projection = MappingProxyType({
+        "annotation_id": annotation_id, "revision": int(row["revision"]),
+        "payload_digest": str(row["payload_digest"]), "project_commit_no": key[0],
+    })
+    journal_index.annotation_head_projections[key] = projection
+    return projection
+
+
+def _validate_root6_retained_auxiliary_rows(
+    connection: sqlite3.Connection,
+    *,
+    journal_index: _ValidatedJournalIndex,
+    recovery_facts: Mapping[str, Any],
+    source_commit_no: int | None,
+    root5_cutover_project_commit: int | None,
+) -> None:
+    """Audit all current auxiliary bytes and the migrated root5 inventory cut."""
+
+    source_auxiliary: list[dict[str, Any]] = []
+    evidence_histories = {
+        str(history["identity"]): history["revisions"]
+        for history in recovery_facts["head_history"] if history["kind"] == "evidence"
+    }
+    annotation_heads_seen: set[str] = set()
+    for table, spec in _ROOT6_AUXILIARY_SPECS.items():
+        columns = spec.columns + (("row_digest",) if spec.stored_row_digest else ())
+        for row in connection.execute(
+            f"SELECT {', '.join(columns)} FROM {table.value} ORDER BY {', '.join(spec.primary_key)}"
+        ):
+            if table is AuxiliaryTable.EVIDENCE_ITEM_HEAD:
+                evidence_id = str(row["evidence_id"])
+                history = evidence_histories.get(evidence_id, ())
+                if not history:
+                    raise WorkspaceIntegrityError("Evidence head has no journaled advancement history")
+                latest = history[-1]
+                revision = connection.execute(
+                    "SELECT payload_digest FROM evidence_item_revision WHERE evidence_id = ? AND revision = ?",
+                    (evidence_id, latest["revision"]),
+                ).fetchone()
+                if revision is None or dict(row) != {
+                    "evidence_id": evidence_id, "revision": int(latest["revision"]),
+                    "payload_digest": str(revision["payload_digest"]),
+                    "project_commit_no": int(latest["project_commit"]),
+                }:
+                    raise WorkspaceIntegrityError("Evidence head does not equal its exact latest journal projection")
+                at_source = None if source_commit_no is None else next((
+                    item for item in reversed(history) if int(item["project_commit"]) <= source_commit_no
+                ), None)
+                if at_source is not None:
+                    source_revision = connection.execute(
+                        "SELECT payload_digest FROM evidence_item_revision WHERE evidence_id = ? AND revision = ?",
+                        (evidence_id, at_source["revision"]),
+                    ).fetchone()
+                    if source_revision is None:
+                        raise WorkspaceIntegrityError("root6 source Evidence revision is absent")
+                    source_auxiliary.append({"table": table.value, "values": {
+                        "evidence_id": evidence_id, "revision": int(at_source["revision"]),
+                        "payload_digest": str(source_revision["payload_digest"]),
+                        "project_commit_no": int(at_source["project_commit"]),
+                    }})
+                continue
+            key = (table.value, canonical_json_bytes({c: row[c] for c in spec.primary_key}))
+            origins = journal_index.auxiliary_origins.get(key, ())
+            if table is AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_HEAD:
+                annotation_id = str(row["annotation_id"])
+                annotation_heads_seen.add(annotation_id)
+                if not origins:
+                    raise WorkspaceIntegrityError("annotation head has no retained journal origin")
+                latest_projection = None
+                source_projection = None
+                for expected_revision, (item, reference) in enumerate(origins, start=1):
+                    projection = _annotation_head_at_journal(
+                        connection, journal_index=journal_index, journal=item, annotation_id=annotation_id,
+                    )
+                    if projection["revision"] != expected_revision or reference != {
+                        "table": table.value, "primary_key": {"annotation_id": annotation_id},
+                        "row_digest": _row_digest(table.value, projection),
+                    }:
+                        raise WorkspaceIntegrityError("annotation historical head advancement is invalid")
+                    latest_projection = projection
+                    if source_commit_no is not None and int(projection["project_commit_no"]) <= source_commit_no:
+                        source_projection = projection
+                if dict(row) != dict(latest_projection):
+                    raise WorkspaceIntegrityError("annotation current head differs from its exact latest journal projection")
+                if source_projection is not None:
+                    source_auxiliary.append({"table": table.value, "values": dict(source_projection)})
+                continue
+            if not origins and source_commit_no is None:
+                raise WorkspaceIntegrityError(f"{table.value} has no retained journal origin")
+            for item, reference in origins:
+                origin_specs = _auxiliary_specs_for_journal(
+                    item, current_root_digest_version=6,
+                    current_specs=_ROOT6_AUXILIARY_SPECS,
+                    root5_cutover_project_commit=root5_cutover_project_commit,
+                )
+                origin_spec = origin_specs.get(table)
+                if origin_spec is None:
+                    raise WorkspaceIntegrityError("retained auxiliary origin names a retired table")
+                actual = _row_digest(table.value, {c: row[c] for c in origin_spec.columns})
+                if reference.get("row_digest") != actual or (
+                    origin_spec.stored_row_digest and str(row["row_digest"]) != actual
+                ):
+                    raise WorkspaceIntegrityError("retained auxiliary row differs from its journal origin")
+            if source_commit_no is not None and table in _ROOT5_AUXILIARY_SPECS and (
+                not origins or min(int(item.row["project_commit_no"]) for item, _ in origins) <= source_commit_no
+            ):
+                source_auxiliary.append({
+                    "table": table.value,
+                    "values": {column: row[column] for column in columns},
+                })
+    if (
+        annotation_heads_seen != {annotation_id for _, annotation_id in journal_index.annotation_revisions}
+        or set(journal_index.annotation_revisions) != set(journal_index.annotation_head_projections)
+    ):
+        raise WorkspaceIntegrityError("annotation revision and head advancement histories differ")
+    if source_commit_no is None:
+        return
+    source_commit = journal_index.commits.get(source_commit_no)
+    if source_commit is None:
+        raise WorkspaceIntegrityError("root6 transition source commit is missing")
+    source_heads: list[dict[str, Any]] = []
+    for history in recovery_facts["head_history"]:
+        if history["kind"] == "evidence":
+            continue
+        at_source = next((
+            item for item in reversed(history["revisions"])
+            if int(item["project_commit"]) <= source_commit_no
+        ), None)
+        if at_source is None:
+            continue
+        kind = IdentityKind(history["kind"])
+        row = connection.execute(
+            f"SELECT payload_digest FROM {_REVISION_TABLES[kind][0]} WHERE object_id = ? AND revision = ?",
+            (history["identity"], at_source["revision"]),
+        ).fetchone()
+        if row is None:
+            raise WorkspaceIntegrityError("root6 source owner revision is missing")
+        source_heads.append({
+            "kind": kind.value, "object_id": history["identity"],
+            "revision": int(at_source["revision"]), "payload_digest": str(row["payload_digest"]),
+        })
+    source_body = {
+        "project_id": journal_index.project_id,
+        "canonical_authority_digest": str(source_commit["canonical_authority_digest"]),
+        "heads": sorted(source_heads, key=lambda item: (item["kind"], item["object_id"])),
+        "auxiliary_rows": source_auxiliary,
+        "root_digest_version": 5,
+        "operating_mode": "mission_runtime",
+        "execution_contract": _ROOT5_EXECUTION_CONTRACT,
+        "schema_contract": {
+            "schema_version": 9,
+            "migration_set_digest": migration_set_digest(tuple(m for m in load_migrations() if m.version <= 9)),
+            "schema_object_digest": _expected_schema_object_digest_for_version(9),
+        },
+    }
+    if _digest(canonical_json_bytes(source_body)) != str(source_commit["root_digest"]):
+        raise WorkspaceIntegrityError("root6 historical root5 source inventory commitment mismatch")
 
 
 def _journaled_auxiliary_origin(
@@ -11879,6 +13236,8 @@ def _journaled_auxiliary_origin(
     table: AuxiliaryTable,
     row_values: Mapping[str, Any],
     auxiliary_specs: Mapping[AuxiliaryTable, _AuxiliarySpec] = _AUXILIARY_SPECS,
+    journal_index: _ValidatedJournalIndex | None = None,
+    project_commit_no: int | None = None,
 ) -> _JournaledAuxiliaryOrigin:
     """Recover one immutable auxiliary row's exact authority-at-write."""
 
@@ -11893,23 +13252,44 @@ def _journaled_auxiliary_origin(
         "primary_key": primary_key,
         "row_digest": _row_digest(table.value, row_values),
     }
-    matches: list[_JournaledAuxiliaryOrigin] = []
-    for validated_journal in _validated_transition_journal_chain(
-        connection,
-        project_id=project_id,
+    if journal_index is not None and (
+        journal_index.connection is not connection or journal_index.project_id != project_id
     ):
+        raise WorkspaceIntegrityError("auxiliary origin index belongs to another snapshot")
+    if journal_index is None and project_commit_no is None:
+        journal_index = _validated_journal_index(connection, project_id=project_id)
+    if journal_index is not None:
+        candidates = journal_index.auxiliary_origins.get(
+            (table.value, canonical_json_bytes(primary_key)), ()
+        )
+    else:
+        rows = tuple(connection.execute(
+            "SELECT * FROM transition_journal WHERE project_commit_no = ?",
+            (project_commit_no,),
+        ))
+        if len(rows) != 1:
+            raise WorkspaceIntegrityError("auxiliary origin has no exact transition")
+        predecessor = connection.execute(
+            "SELECT transition_head_digest FROM project_commit WHERE commit_no = ?",
+            (int(project_commit_no) - 1,),
+        ).fetchone()
+        if predecessor is None:
+            raise WorkspaceIntegrityError("auxiliary origin transition predecessor is absent")
+        item = _validated_transition_journal_row(
+            rows[0], project_id=project_id,
+            expected_sequence=int(project_commit_no),
+            predecessor_digest=predecessor["transition_head_digest"],
+        )
+        candidates = tuple(
+            (item, reference) for reference in item.auxiliary_writes
+            if isinstance(reference, Mapping) and reference.get("table") == table.value
+            and reference.get("primary_key") == primary_key
+        )
+    matches: list[_JournaledAuxiliaryOrigin] = []
+    for validated_journal, reference in candidates:
         journal = validated_journal.row
         auxiliary = list(validated_journal.auxiliary_writes)
-        references = [
-            item
-            for item in auxiliary
-            if isinstance(item, Mapping)
-            and item.get("table") == table.value
-            and item.get("primary_key") == primary_key
-        ]
-        if not references:
-            continue
-        if len(references) != 1 or references[0] != expected_reference:
+        if reference != expected_reference:
             raise WorkspaceIntegrityError(
                 f"{table.value} origin journal does not prove its exact row"
             )
@@ -11918,17 +13298,21 @@ def _journaled_auxiliary_origin(
             raise WorkspaceIntegrityError(
                 "auxiliary origin journal dependencies are stale"
             )
-        commit = connection.execute(
-            "SELECT project_id, root_digest, canonical_authority_digest, "
-            "transition_head_digest, command_id FROM project_commit "
-            "WHERE commit_no = ?",
-            (int(journal["project_commit_no"]),),
-        ).fetchone()
-        result = connection.execute(
-            "SELECT request_digest, writer_epoch, project_commit_no, "
-            "result_json, result_digest FROM command_result WHERE command_id = ?",
-            (str(journal["command_id"]),),
-        ).fetchone()
+        if journal_index is None:
+            commit = connection.execute(
+                "SELECT project_id, root_digest, canonical_authority_digest, "
+                "transition_head_digest, command_id FROM project_commit "
+                "WHERE commit_no = ?",
+                (int(journal["project_commit_no"]),),
+            ).fetchone()
+            result = connection.execute(
+                "SELECT request_digest, writer_epoch, project_commit_no, "
+                "result_json, result_digest FROM command_result WHERE command_id = ?",
+                (str(journal["command_id"]),),
+            ).fetchone()
+        else:
+            commit = journal_index.commits.get(int(journal["project_commit_no"]))
+            result = journal_index.results.get(str(journal["command_id"]))
         if commit is None or result is None:
             raise WorkspaceIntegrityError(
                 "auxiliary origin lacks its exact project commit or command result"
@@ -11997,13 +13381,15 @@ def _validated_persisted_closure_authority_at_write(
     *,
     closure_id: str,
     auxiliary_specs: Mapping[AuxiliaryTable, _AuxiliarySpec] = _AUXILIARY_SPECS,
+    journal_index: _ValidatedJournalIndex | None = None,
+    project_commit_no: int | None = None,
 ) -> _PersistedClosureAuthorityAtWrite:
     """Validate one persisted closure and return only its immutable write origin."""
 
     if not isinstance(closure_id, str) or not closure_id:
         raise WorkspaceIntegrityError("persisted closure identity is required")
     metadata = connection.execute(
-        "SELECT project_id FROM workspace_metadata WHERE singleton = 1"
+        "SELECT * FROM workspace_metadata WHERE singleton = 1"
     ).fetchone()
     closure_row = connection.execute(
         "SELECT * FROM closure_manifest WHERE closure_id = ?",
@@ -12038,12 +13424,36 @@ def _validated_persisted_closure_authority_at_write(
         column: closure_row[column]
         for column in auxiliary_specs[AuxiliaryTable.CLOSURE_MANIFEST].columns
     }
+    if (
+        project_commit_no is None and journal_index is None
+        and "root_digest_version" in metadata.keys()
+        and int(metadata["root_digest_version"]) == 6
+        and manifest.root.relation == "evidence"
+        and manifest.root.target_kind == "evidence"
+        and manifest.root.target_id.startswith(_PURPORTED_COMPLETE_EVIDENCE_PREFIX)
+    ):
+        # The active native closure writer is the immutable Candidate A1
+        # projection. Its canonical closure and revision-one Evidence are
+        # written together, so its verified head locates the exact origin.
+        # Other retained legacy closure families keep their historical lookup.
+        package_digest = manifest.root.target_id.removeprefix(_PURPORTED_COMPLETE_EVIDENCE_PREFIX)
+        if re.fullmatch(r"[0-9a-f]{64}", package_digest) is None:
+            raise WorkspaceIntegrityError("native A1 closure root has no exact package identity")
+        route_ids = _candidate_a1_route_ids(package_digest)
+        if manifest.root.target_revision != 1 or closure_id != route_ids.closure_id:
+            raise WorkspaceIntegrityError("native A1 closure differs from its exact Evidence lineage")
+        head = _validated_evidence_head_from_connection(connection, route_ids.evidence_id)
+        if head is None or int(head["revision"]) != 1:
+            raise WorkspaceIntegrityError("native A1 closure has no exact revision-one Evidence head")
+        project_commit_no = int(head["project_commit_no"])
     origin = _journaled_auxiliary_origin(
         connection,
         project_id=str(metadata["project_id"]),
         table=AuxiliaryTable.CLOSURE_MANIFEST,
         row_values=closure_values,
         auxiliary_specs=auxiliary_specs,
+        journal_index=journal_index,
+        project_commit_no=project_commit_no,
     )
     if (
         origin.canonical_effect != "none"
@@ -12448,7 +13858,7 @@ class WorkspaceStore:
         actor = _require_text(actor, "actor")
         if (operating_mode, root_digest_version) not in {
             ("inactive_foundation", 1),
-            ("mission_runtime", 5),
+            ("mission_runtime", 6),
         }:
             raise ValueError("unsupported private workspace operating-mode binding")
         authority = canonical_payload(canonical_authority)
@@ -12561,7 +13971,7 @@ class WorkspaceStore:
         observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
         observation_environment: ObservationEnvironment = ObservationEnvironment.LOCAL,
     ) -> "WorkspaceStore":
-        """Initialize the schema-9/root-5 direct Mission workspace."""
+        """Initialize the schema-10/root-6 direct Mission workspace."""
 
         canonical_authority = _verified_live_canonical_authority(canonical_snapshot)
 
@@ -12584,7 +13994,7 @@ class WorkspaceStore:
             observer=observer,
             observation_environment=observation_environment,
             operating_mode="mission_runtime",
-            root_digest_version=5,
+            root_digest_version=6,
             revalidate_authority=revalidate_authority,
         )
 
@@ -12603,6 +14013,202 @@ class WorkspaceStore:
             project_id=project_id,
             mission_id=mission_id,
         )
+
+    def _verify_current_boundary(self, connection: sqlite3.Connection) -> None:
+        """Validate root6's current envelope and exact delta in this snapshot.
+
+        Unaccessed retained rows are intentionally the explicit full audit's
+        responsibility. No successful-open flag authorizes later row reads.
+        """
+        try:
+            schema = verify_schema_contract(connection)
+            metadata = self._metadata(connection)
+            if any(type(metadata[key]) is not int for key in (
+                "singleton", "schema_version", "root_digest_version", "current_project_commit",
+            )) or (
+                metadata["current_writer_epoch"] is not None
+                and type(metadata["current_writer_epoch"]) is not int
+            ) or any(not isinstance(metadata[key], str) or not metadata[key] for key in (
+                "project_id", "application_version", "root_identity", "lifecycle",
+                "canonical_authority_json", "canonical_authority_digest", "current_root_digest",
+                "created_at", "updated_at", "operating_mode",
+            )):
+                raise WorkspaceIntegrityError("current metadata is not the strict Store envelope")
+            if (
+                int(metadata["schema_version"]) != 10
+                or int(metadata["root_digest_version"]) != 6
+                or str(metadata["operating_mode"]) != "mission_runtime"
+                or str(metadata["application_version"]) != APPLICATION_VERSION
+                or str(metadata["project_id"]) != self.project_id
+                or str(metadata["root_identity"]) != self.paths.root_identity
+                or str(metadata["lifecycle"]) not in {
+                    "offline", "recovering", "verified_read_only", "takeover_pending",
+                    "active", "draining", "quiesced", "blocked_read_only",
+                }
+            ):
+                raise WorkspaceIntegrityError("current root6 metadata contract mismatch")
+            authority = _validated_current_canonical_authority_json(
+                str(metadata["canonical_authority_json"])
+            )
+            if canonical_payload(authority).sha256 != str(metadata["canonical_authority_digest"]):
+                raise WorkspaceIntegrityError("current canonical authority digest mismatch")
+            commit_no = int(metadata["current_project_commit"])
+            commit = connection.execute(
+                "SELECT * FROM project_commit WHERE commit_no = ?", (commit_no,),
+            ).fetchone()
+            tail = connection.execute(
+                "SELECT commit_no FROM project_commit ORDER BY commit_no DESC LIMIT 1"
+            ).fetchone()
+            if commit is None or tail is None or int(tail["commit_no"]) != commit_no or (
+                str(commit["root_digest"]) != str(metadata["current_root_digest"])
+                or str(commit["canonical_authority_digest"]) != str(metadata["canonical_authority_digest"])
+                or commit["transition_head_digest"] != metadata["transition_head_digest"]
+            ):
+                raise WorkspaceIntegrityError("current project commit differs from metadata")
+            journal = _validated_commit_envelope(
+                connection, project_id=self.project_id, commit_no=commit_no,
+            )
+            tail_journal = connection.execute(
+                "SELECT sequence_no, digest_sha256 FROM transition_journal "
+                "ORDER BY sequence_no DESC LIMIT 1"
+            ).fetchone()
+            if (journal is None and tail_journal is not None) or (
+                journal is not None and (
+                    tail_journal is None
+                    or int(tail_journal["sequence_no"]) != int(journal.row["sequence_no"])
+                    or str(tail_journal["digest_sha256"]) != str(journal.row["digest_sha256"])
+                )
+            ):
+                raise WorkspaceIntegrityError("current transition is not the journal tail")
+            previous = None if commit_no == 0 else connection.execute(
+                "SELECT * FROM project_commit WHERE commit_no = ?", (commit_no - 1,),
+            ).fetchone()
+            expected_root = _root6_commitment(
+                project_id=self.project_id,
+                schema_contract={
+                    "schema_version": 10,
+                    "migration_set_digest": schema.migration_digest,
+                    "schema_object_digest": schema.schema_object_digest,
+                },
+                project_commit_no=commit_no,
+                canonical_authority_digest=str(metadata["canonical_authority_digest"]),
+                predecessor_project_commit_no=None if previous is None else int(previous["commit_no"]),
+                predecessor_root_digest=None if previous is None else str(previous["root_digest"]),
+                predecessor_transition_head_digest=None if previous is None else previous["transition_head_digest"],
+                transition_head_digest=commit["transition_head_digest"],
+            )
+            if expected_root != str(metadata["current_root_digest"]):
+                raise WorkspaceIntegrityError("current root6 commitment mismatch")
+            current_writer = metadata["current_writer_epoch"]
+            active_writer = connection.execute(
+                "SELECT epoch FROM writer_epoch WHERE project_id = ? AND lifecycle = 'active'",
+                (self.project_id,),
+            ).fetchone()
+            if active_writer is not None and (
+                current_writer is None or int(active_writer["epoch"]) != int(current_writer)
+            ):
+                raise WorkspaceIntegrityError("active writer differs from the current envelope")
+            if current_writer is not None:
+                writer = connection.execute(
+                    "SELECT * FROM writer_epoch WHERE epoch = ?", (int(current_writer),),
+                ).fetchone()
+                if writer is None or (
+                    str(writer["project_id"]) != self.project_id
+                    or str(writer["lifecycle"]) != str(metadata["lifecycle"])
+                    or str(writer["lifecycle"]) not in {"active", "draining"}
+                    or not str(writer["owner"])
+                    or _writer_digest({key: writer[key] for key in _WRITER_DIGEST_COLUMNS})
+                    != str(writer["row_digest"])
+                ):
+                    raise WorkspaceIntegrityError("current writer row or lifecycle is corrupt")
+            elif str(metadata["lifecycle"]) in {"active", "draining"}:
+                raise WorkspaceIntegrityError("active workspace lacks its current writer")
+            if journal is None:
+                return
+            if journal.changed_head_rows is None:
+                raise WorkspaceIntegrityError("current root6 transition lacks typed row commitments")
+            bound_head_rows = {item["reference"]: item for item in journal.changed_head_rows}
+            seen_heads: set[str] = set()
+            for value in journal.changed_heads:
+                reference = _parse_journal_revision_reference(value)
+                if reference.object_id.key in seen_heads:
+                    raise WorkspaceIntegrityError("current transition repeats an owner head")
+                seen_heads.add(reference.object_id.key)
+                table, head_table = _REVISION_TABLES[reference.object_id.kind]
+                row = connection.execute(
+                    f"SELECT * FROM {table} WHERE object_id = ? AND revision = ?",
+                    (reference.object_id.value, reference.revision),
+                ).fetchone()
+                head = connection.execute(
+                    f"SELECT * FROM {head_table} WHERE object_id = ?", (reference.object_id.value,),
+                ).fetchone()
+                if row is None or head is None or (
+                    int(head["revision"]) != reference.revision
+                    or str(head["payload_digest"]) != str(row["payload_digest"])
+                    or int(head["project_commit_no"]) != commit_no
+                    or canonical_payload(loads_strict_json_object(str(row["payload_json"]))).sha256
+                    != str(row["payload_digest"])
+                    or _row_digest(table, {key: row[key] for key in _REVISION_DIGEST_COLUMNS})
+                    != str(row["row_digest"])
+                    or bound_head_rows.get(reference.key) != {
+                        "reference": reference.key,
+                        "payload_digest": str(row["payload_digest"]),
+                        "row_digest": str(row["row_digest"]),
+                    }
+                    or row["created_actor"] != journal.row["actor"]
+                    or row["created_at"] != journal.row["created_at"]
+                ):
+                    raise WorkspaceIntegrityError("current transition owner row or head is corrupt")
+            seen_auxiliary: set[tuple[str, bytes]] = set()
+            for reference in journal.auxiliary_writes:
+                if not isinstance(reference, Mapping) or set(reference) != {"table", "primary_key", "row_digest"}:
+                    raise WorkspaceIntegrityError("current auxiliary reference is malformed")
+                table = AuxiliaryTable(reference["table"])
+                spec = _AUXILIARY_SPECS[table]
+                primary_key = reference["primary_key"]
+                if not isinstance(primary_key, Mapping) or set(primary_key) != set(spec.primary_key):
+                    raise WorkspaceIntegrityError("current auxiliary key is malformed")
+                identity = (table.value, canonical_json_bytes(primary_key))
+                if identity in seen_auxiliary:
+                    raise WorkspaceIntegrityError("current transition repeats an auxiliary row")
+                seen_auxiliary.add(identity)
+                where = " AND ".join(f"{key} = ?" for key in spec.primary_key)
+                row = connection.execute(
+                    f"SELECT * FROM {table.value} WHERE {where}",
+                    tuple(primary_key[key] for key in spec.primary_key),
+                ).fetchone()
+                if row is None:
+                    raise WorkspaceIntegrityError("current auxiliary row is missing")
+                digest = _row_digest(table.value, {key: row[key] for key in spec.columns})
+                if digest != reference["row_digest"] or (
+                    spec.stored_row_digest and digest != str(row["row_digest"])
+                ):
+                    raise WorkspaceIntegrityError("current auxiliary row digest mismatch")
+                for key in spec.json_columns:
+                    if row[key] is not None:
+                        decoded = loads_strict_json(str(row[key]))
+                        if canonical_json_bytes(decoded).decode("utf-8") != str(row[key]):
+                            raise WorkspaceIntegrityError("current auxiliary JSON is not canonical")
+                if "payload_json" in spec.columns and "payload_digest" in spec.columns and (
+                    _digest(str(row["payload_json"]).encode("utf-8")) != str(row["payload_digest"])
+                ):
+                    raise WorkspaceIntegrityError("current auxiliary payload digest mismatch")
+            for advance in journal.evidence_head_advances:
+                if not isinstance(advance, Mapping):
+                    raise WorkspaceIntegrityError("current Evidence advance is malformed")
+                head = _validated_evidence_head_from_connection(
+                    connection, str(advance["evidence_id"]),
+                )
+                if head is None or (
+                    int(head["revision"]) != advance["target_revision"]
+                    or str(head["payload_digest"]) != advance["target_payload_digest"]
+                    or int(head["project_commit_no"]) != commit_no
+                ):
+                    raise WorkspaceIntegrityError("current Evidence head or revision is corrupt")
+        except WorkspaceIntegrityError:
+            raise
+        except (WorkspaceSchemaError, sqlite3.Error, KeyError, TypeError, ValueError) as exc:
+            raise WorkspaceIntegrityError("current root6 boundary is invalid: " + str(exc)) from exc
 
     @classmethod
     def open(
@@ -12624,12 +14230,14 @@ class WorkspaceStore:
             )
         connection = open_snapshot_connection(paths.database)
         try:
+            connection.execute("BEGIN")
             try:
-                verify_schema(connection)
+                schema_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+                verify_schema_contract(connection, schema_version=schema_version)
             except WorkspaceSchemaError as exc:
                 raise WorkspaceIntegrityError(str(exc)) from exc
             row = connection.execute(
-                "SELECT project_id, root_identity, canonical_authority_digest "
+                "SELECT project_id, root_identity, canonical_authority_digest, root_digest_version "
                 "FROM workspace_metadata WHERE singleton = 1"
             ).fetchone()
             if row is None:
@@ -12647,16 +14255,19 @@ class WorkspaceStore:
                     raise WorkspaceIntegrityError(
                         "workspace canonical authority binding mismatch"
                     )
+            store = cls(
+                paths,
+                project_id,
+                clock=clock,
+                observer=observer,
+                observation_environment=observation_environment,
+            )
+            if int(row["root_digest_version"]) == 6:
+                store._verify_current_boundary(connection)
+            else:
+                store.verify_integrity(_connection_override=connection)
         finally:
             connection.close()
-        store = cls(
-            paths,
-            project_id,
-            clock=clock,
-            observer=observer,
-            observation_environment=observation_environment,
-        )
-        store.verify_integrity()
         return store
 
     @classmethod
@@ -12957,6 +14568,8 @@ class WorkspaceStore:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 metadata = self._metadata(connection)
+                if int(metadata["root_digest_version"]) == 6:
+                    self._verify_current_boundary(connection)
                 if str(metadata["operating_mode"]) == "pre_cutover_observer":
                     raise WorkspaceIntegrityError(
                         "retired pre_cutover_observer workspaces are history-only"
@@ -13049,19 +14662,21 @@ class WorkspaceStore:
 
         A fresh process cannot reuse or manufacture the prior process-local
         capability.  It must present newly issued OS evidence whose stable
-        host/principal binding exactly equals the durable writer owner.  Full
-        Store integrity is checked first and the decisive writer/currentness
-        facts are then rechecked while an immediate transaction excludes a
-        concurrent writer lifecycle change.
+        host/principal binding exactly equals the durable writer owner. Root6
+        validates the current boundary while an immediate transaction excludes
+        concurrent writer changes; legacy roots retain the full audit.
         """
 
         owner = stable_principal_owner_binding(principal_attestation)
         self.paths.revalidate_physical(require_root=True, require_database=True)
-        self.verify_integrity()
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 metadata = self._metadata(connection)
+                if int(metadata["root_digest_version"]) == 6:
+                    self._verify_current_boundary(connection)
+                else:
+                    self.verify_integrity(_connection_override=connection)
                 if str(metadata["operating_mode"]) == "pre_cutover_observer":
                     raise WorkspaceIntegrityError(
                         "retired pre_cutover_observer workspaces are history-only"
@@ -13294,7 +14909,7 @@ class WorkspaceStore:
         dependency_heads: Mapping[str, tuple[int, str]] | None = None,
         expected_canonical_authority_digest: str,
     ) -> CommandOutcome:
-        """Use the sole command transaction with root5 target-local preconditions."""
+        """Use the sole command transaction with direct Mission target-local preconditions."""
 
         normalized_dependencies = _normalize_successor_dependency_heads(
             dependency_heads
@@ -13955,8 +15570,10 @@ class WorkspaceStore:
 
         capture_id = _require_text(capture_id, "capture_id")
         with self._connection(read_only=True) as connection:
-            payload = _successor_raw_capture_payload_from_connection(
-                connection,
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
+            payload = _validated_raw_capture_read_from_connection(
+                connection, project_id=self.project_id,
                 capture_id=capture_id,
             )
             if payload is None:
@@ -13993,6 +15610,12 @@ class WorkspaceStore:
             raise ValueError("raw Capture artifact ordinal must be nonnegative")
 
         with self._connection(read_only=True) as connection:
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
+            if _validated_raw_capture_read_from_connection(
+                connection, project_id=self.project_id, capture_id=capture_id
+            ) is None:
+                raise StaleCommandError("requested raw Capture is absent from committed custody")
             row = connection.execute(
                 "SELECT c.mission_id, a.ordinal, a.role, a.logical_name, "
                 "a.blob_sha256, b.sha256, b.byte_length, b.media_type, "
@@ -14809,16 +16432,18 @@ class WorkspaceStore:
                     outcome = replay
                 else:
                     metadata = self._metadata(connection)
+                    if int(metadata["root_digest_version"]) == 6:
+                        self._verify_current_boundary(connection)
                     source_authority = _validated_current_canonical_authority_json(
                         str(metadata["canonical_authority_json"])
                     )
-                    if (
-                        int(metadata["schema_version"]) != 9
-                        or int(metadata["root_digest_version"]) != 5
-                        or str(metadata["operating_mode"]) != "mission_runtime"
+                    if not is_direct_mission_generation(
+                        int(metadata["schema_version"]),
+                        int(metadata["root_digest_version"]),
+                        str(metadata["operating_mode"]),
                     ):
                         raise WorkspaceIntegrityError(
-                            "admitted-result rebind requires schema9/root5 Mission mode"
+                            "admitted-result rebind requires a supported direct Mission store"
                         )
                     if (
                         metadata["current_writer_epoch"] is not None
@@ -15024,14 +16649,10 @@ class WorkspaceStore:
                         "predecessor_digest": predecessor_digest,
                         "created_at": now,
                     }
+                    if int(metadata["root_digest_version"]) == 6:
+                        transition_body["changed_head_rows_digest"] = changed_heads.sha256
                     transition_digest = _digest(
                         canonical_json_bytes(transition_body)
-                    )
-                    root_digest = self._head_root_digest(
-                        connection,
-                        canonical_authority_digest=(
-                            target_authority_payload.sha256
-                        ),
                     )
                     connection.execute(
                         "INSERT INTO project_commit("
@@ -15041,13 +16662,21 @@ class WorkspaceStore:
                         (
                             commit_no,
                             self.project_id,
-                            root_digest,
+                            "0" * 64,
                             target_authority_payload.sha256,
                             transition_digest,
                             command_id,
                             _ADMITTED_RESULT_REBIND_ACTOR,
                             now,
                         ),
+                    )
+                    root_digest = self._head_root_digest(
+                        connection,
+                        canonical_authority_digest=target_authority_payload.sha256,
+                    )
+                    connection.execute(
+                        "UPDATE project_commit SET root_digest = ? WHERE commit_no = ?",
+                        (root_digest, commit_no),
                     )
                     connection.execute(
                         "INSERT INTO transition_journal("
@@ -15079,6 +16708,11 @@ class WorkspaceStore:
                             now,
                         ),
                     )
+                    if int(metadata["root_digest_version"]) == 6:
+                        connection.execute(
+                            "UPDATE transition_journal SET changed_head_rows_json = ? WHERE command_id = ?",
+                            (changed_heads.text, command_id),
+                        )
                     inner_result = {
                         "schema_version": (
                             "mathematical_research.admitted_result_rebind_result.v1"
@@ -15158,6 +16792,8 @@ class WorkspaceStore:
                             target_authority_payload.sha256
                         ),
                     )
+                    if int(metadata["root_digest_version"]) == 6:
+                        self._verify_current_boundary(connection)
                     connection.execute("ROLLBACK" if dry_run else "COMMIT")
                     outcome = CommandOutcome(
                         command_id=command_id,
@@ -15233,17 +16869,16 @@ class WorkspaceStore:
         ):
             raise ValueError("Evidence revision must be positive or None")
         with self._connection(read_only=True) as connection:
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
+            head = _validated_evidence_head_from_connection(connection, evidence_id)
             selected_revision = revision
             if selected_revision is None:
-                head = _successor_head_from_connection(
-                    connection,
-                    f"evidence:{evidence_id}",
-                )
                 if head is None:
                     raise StaleCommandError(
                         f"Evidence meaning is absent: {evidence_id}"
                     )
-                selected_revision = head[0]
+                selected_revision = int(head["revision"])
             payload = _successor_evidence_payload_from_connection(
                 connection,
                 evidence_id=evidence_id,
@@ -15254,10 +16889,22 @@ class WorkspaceStore:
                     f"Evidence meaning revision is absent: {evidence_id}@{selected_revision}"
                 )
             row = connection.execute(
-                "SELECT payload_digest, created_at FROM evidence_item_revision "
+                "SELECT * FROM evidence_item_revision "
                 "WHERE evidence_id = ? AND revision = ?",
                 (evidence_id, selected_revision),
             ).fetchone()
+            if head is None or selected_revision != int(head["revision"]):
+                journal_index = _validated_journal_index(connection, project_id=self.project_id)
+                spec = _AUXILIARY_SPECS[AuxiliaryTable.EVIDENCE_ITEM_REVISION]
+                origin = _journaled_auxiliary_origin(
+                    connection, project_id=self.project_id,
+                    table=AuxiliaryTable.EVIDENCE_ITEM_REVISION,
+                    row_values={column: row[column] for column in spec.columns},
+                    journal_index=journal_index,
+                )
+                journal = journal_index.journals_by_commit[origin.project_commit_no][0]
+                _validated_evidence_payload_from_row(connection, row, journal=journal)
+                _require_evidence_source_references(connection, row, journal)
         thawed = deep_thaw(payload)
         thawed["record"]["revision"] = selected_revision
         thawed["payload_digest"] = str(row["payload_digest"])
@@ -15288,6 +16935,9 @@ class WorkspaceStore:
         ):
             raise ValueError("candidate_digest must be lowercase SHA-256")
         with self._connection(read_only=True) as connection:
+            connection.execute("BEGIN")
+            if int(self._metadata(connection)["root_digest_version"]) == 6:
+                self._verify_current_boundary(connection)
             material = _candidate_a1_triage_from_connection(
                 connection,
                 mission_id=mission_id,
@@ -15686,13 +17336,13 @@ class WorkspaceStore:
                 "Candidate canonical bytes changed before atomic A1 preparation"
             )
         metadata = self.read_metadata()
-        if (
-            int(metadata["schema_version"]) != 9
-            or int(metadata["root_digest_version"]) != 5
-            or str(metadata["operating_mode"]) != "mission_runtime"
+        if not is_direct_mission_generation(
+            int(metadata["schema_version"]),
+            int(metadata["root_digest_version"]),
+            str(metadata["operating_mode"]),
         ):
             raise WorkspaceIntegrityError(
-                "atomic direct-owner Candidate A1 requires schema9/root5 Mission mode"
+                "atomic direct-owner Candidate A1 requires a supported direct Mission store"
             )
         if (
             str(metadata["canonical_authority_digest"])
@@ -16887,13 +18537,13 @@ class WorkspaceStore:
                     raise WorkspaceIntegrityError(
                         "retired pre_cutover_observer workspaces are history-only"
                     )
-                if (
-                    int(metadata["schema_version"]) != 9
-                    or int(metadata["root_digest_version"]) != 5
-                    or operating_mode != "mission_runtime"
+                if not is_direct_mission_generation(
+                    int(metadata["schema_version"]),
+                    int(metadata["root_digest_version"]),
+                    operating_mode,
                 ):
                     raise WorkspaceIntegrityError(
-                        "successor storage commands require current schema9/root5 Mission mode"
+                        "successor storage commands require a supported direct Mission store"
                     )
                 raw_capture_authority = (
                     successor_source.command_kind == "commit_raw_capture"
@@ -16943,11 +18593,7 @@ class WorkspaceStore:
                 successor_semantic_noop = False
                 planned: list[tuple[RevisionWrite, Any, Any, Any, int, int | None]] = []
                 for write, payload, auth_payload, terminal_payload in prepared:
-                    _, head_table = _REVISION_TABLES[write.object_id.kind]
-                    head = connection.execute(
-                        f"SELECT revision, payload_digest FROM {head_table} WHERE object_id = ?",
-                        (write.object_id.value,),
-                    ).fetchone()
+                    head = _typed_head_from_connection(connection, write.object_id)
                     actual_revision = (
                         int(head["revision"]) if head is not None else None
                     )
@@ -17082,11 +18728,9 @@ class WorkspaceStore:
                 }
                 prepared_head_advances: list[dict[str, Any]] = []
                 for advance in evidence_head_advances:
-                    current_head = connection.execute(
-                        "SELECT revision, payload_digest FROM evidence_item_head "
-                        "WHERE evidence_id = ?",
-                        (advance.evidence_id,),
-                    ).fetchone()
+                    current_head = _validated_evidence_head_from_connection(
+                        connection, advance.evidence_id
+                    )
                     actual_revision = (
                         int(current_head["revision"]) if current_head else None
                     )
@@ -17106,10 +18750,12 @@ class WorkspaceStore:
                     )
                     if target_digest is None:
                         target_row = connection.execute(
-                            "SELECT payload_digest FROM evidence_item_revision "
+                            "SELECT * FROM evidence_item_revision "
                             "WHERE evidence_id = ? AND revision = ?",
                             (advance.evidence_id, advance.target_revision),
                         ).fetchone()
+                        if target_row is not None:
+                            _validated_evidence_payload_from_row(connection, target_row)
                         target_digest = (
                             str(target_row["payload_digest"])
                             if target_row is not None
@@ -17165,6 +18811,33 @@ class WorkspaceStore:
                 changed_heads_json = canonical_payload(
                     [reference.key for reference in changed_heads]
                 )
+                planned_revision_rows = []
+                for write, payload, auth_payload, terminal_payload, revision, predecessor in planned:
+                    values = {
+                        "object_id": write.object_id.value,
+                        "revision": revision,
+                        "payload_json": payload.text,
+                        "payload_digest": payload.sha256,
+                        "predecessor_revision": predecessor,
+                        "created_actor": actor,
+                        "created_session_id": write.created_session_id,
+                        "created_evidence_id": write.created_evidence_id,
+                        "authorization_json": auth_payload.text,
+                        "terminal_history_json": terminal_payload.text,
+                        "created_at": now,
+                    }
+                    table, _head_table = _REVISION_TABLES[write.object_id.kind]
+                    planned_revision_rows.append((write, payload, revision, values, _row_digest(table, values)))
+                changed_head_rows = canonical_payload([
+                    {
+                        "reference": RevisionRef(write.object_id, revision).key,
+                        "payload_digest": payload.sha256,
+                        "row_digest": row_digest,
+                    }
+                    for write, payload, revision, _values, row_digest in sorted(
+                        planned_revision_rows, key=lambda item: item[0].object_id.key
+                    )
+                ])
                 transition_body = {
                     "sequence_no": sequence_no,
                     "project_id": self.project_id,
@@ -17182,6 +18855,8 @@ class WorkspaceStore:
                     "predecessor_digest": predecessor_digest,
                     "created_at": now,
                 }
+                if int(metadata["root_digest_version"]) == 6:
+                    transition_body["changed_head_rows_digest"] = changed_head_rows.sha256
                 transition_digest = _digest(canonical_json_bytes(transition_body))
 
                 commit_canonical_authority_digest = str(
@@ -17203,28 +18878,8 @@ class WorkspaceStore:
                         now,
                     ),
                 )
-                for (
-                    write,
-                    payload,
-                    auth_payload,
-                    terminal_payload,
-                    revision,
-                    predecessor,
-                ) in planned:
+                for write, payload, revision, revision_values, revision_row_digest in planned_revision_rows:
                     revision_table, head_table = _REVISION_TABLES[write.object_id.kind]
-                    revision_values = {
-                        "object_id": write.object_id.value,
-                        "revision": revision,
-                        "payload_json": payload.text,
-                        "payload_digest": payload.sha256,
-                        "predecessor_revision": predecessor,
-                        "created_actor": actor,
-                        "created_session_id": write.created_session_id,
-                        "created_evidence_id": write.created_evidence_id,
-                        "authorization_json": auth_payload.text,
-                        "terminal_history_json": terminal_payload.text,
-                        "created_at": now,
-                    }
                     connection.execute(
                         f"INSERT INTO {revision_table}("
                         "object_id, revision, payload_json, payload_digest, predecessor_revision, "
@@ -17233,7 +18888,7 @@ class WorkspaceStore:
                         ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             *revision_values.values(),
-                            _row_digest(revision_table, revision_values),
+                            revision_row_digest,
                         ),
                     )
                     connection.execute(
@@ -17363,6 +19018,11 @@ class WorkspaceStore:
                     project_commit_no=commit_no,
                     created_at=now,
                 )
+                if int(metadata["root_digest_version"]) == 6:
+                    connection.execute(
+                        "UPDATE transition_journal SET changed_head_rows_json = ? WHERE command_id = ?",
+                        (changed_head_rows.text, command_id),
+                    )
                 authority_json = str(metadata["canonical_authority_json"])
                 connection.execute(
                     "UPDATE workspace_metadata SET current_project_commit = ?, "
@@ -17385,6 +19045,8 @@ class WorkspaceStore:
                     auxiliary_writes=frozen_auxiliary,
                     evidence_head_advances=evidence_head_advances,
                 )
+                if int(metadata["root_digest_version"]) == 6:
+                    self._verify_current_boundary(connection)
                 connection.execute("COMMIT")
             except BaseException:
                 if connection.in_transaction:
@@ -17678,6 +19340,7 @@ class WorkspaceStore:
             cas=EvidenceCAS(self.paths),
             closure_id=route_ids.closure_id,
             metadata=self._metadata(connection),
+            origin_project_commit_no=validated["origin_project_commit_no"],
         )
         if bundle.manifest.manifest_sha256 != closure_digest:
             raise WorkspaceIntegrityError(
@@ -18054,7 +19717,10 @@ class WorkspaceStore:
                     destination.close()
             copied = _connect_workspace(target)
             try:
-                copied_schema = verify_schema(copied)
+                copied_schema = verify_schema_contract(
+                    copied,
+                    schema_version=int(copied.execute("PRAGMA user_version").fetchone()[0]),
+                )
                 copied_report = self.verify_integrity(_connection_override=copied)
                 copied_metadata = self._metadata(copied)
                 high_watermark = int(
@@ -18126,19 +19792,15 @@ class WorkspaceStore:
             raise
 
     def get_head(self, object_id: TypedWorkspaceId) -> StoredRevision | None:
-        revision_table, head_table = _REVISION_TABLES[object_id.kind]
         with self._connection(read_only=True) as connection:
             self._reject_retired_observer_workspace(
                 connection,
                 operation="revision reads",
             )
-            row = connection.execute(
-                f"SELECT r.* FROM {head_table} h JOIN {revision_table} r "
-                "ON r.object_id = h.object_id AND r.revision = h.revision "
-                "WHERE h.object_id = ?",
-                (object_id.value,),
-            ).fetchone()
-        return None if row is None else self._stored_revision(object_id, row)
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
+            row = _typed_head_from_connection(connection, object_id)
+            return None if row is None else self._stored_revision(object_id, row)
 
     def get_revision(self, reference: RevisionRef) -> StoredRevision | None:
         revision_table, _ = _REVISION_TABLES[reference.object_id.kind]
@@ -18147,20 +19809,50 @@ class WorkspaceStore:
                 connection,
                 operation="revision reads",
             )
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
             row = connection.execute(
                 f"SELECT * FROM {revision_table} WHERE object_id = ? AND revision = ?",
                 (reference.object_id.value, reference.revision),
             ).fetchone()
-        return None if row is None else self._stored_revision(reference.object_id, row)
+            if row is None:
+                return None
+            head = _typed_head_from_connection(connection, reference.object_id)
+            if head is not None and int(head["revision"]) < reference.revision:
+                raise WorkspaceIntegrityError("owner revision lies beyond its current head")
+            if (
+                (head is None or int(head["revision"]) != reference.revision)
+                and int(self._metadata(connection)["root_digest_version"]) == 6
+            ):
+                # Explicit historical retrieval can recover its origin from
+                # retained history; current head reads use the exact head commit.
+                journal_index = _validated_journal_index(connection, project_id=self.project_id)
+                origins = [
+                    item for item in journal_index.journals
+                    if reference.key in item.changed_heads
+                ]
+                if not origins and reference.revision == 1:
+                    _require_retained_genesis_revision(
+                        connection, reference.object_id, row, journal_index=journal_index,
+                    )
+                elif len(origins) != 1:
+                    raise WorkspaceIntegrityError("historical typed revision lacks one exact origin")
+                else:
+                    _require_typed_revision_binding(origins[0], reference.object_id, row)
+            return self._stored_revision(reference.object_id, row)
 
 
     def read_metadata(self) -> Mapping[str, Any]:
         with self._connection(read_only=True) as connection:
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
             self._reject_retired_observer_workspace(
                 connection,
                 operation="metadata reads",
             )
             row = self._metadata(connection)
+            if int(row["root_digest_version"]) == 6:
+                self._verify_current_boundary(connection)
         return MappingProxyType(dict(row))
 
 
@@ -18175,25 +19867,20 @@ class WorkspaceStore:
         require_open: bool = True,
     ) -> CandidateA1StoreBinding:
         metadata = self._metadata(connection)
-        if (
-            str(metadata["operating_mode"]) != "mission_runtime"
-            or int(metadata["schema_version"]) != 9
-            or int(metadata["root_digest_version"]) != 5
+        if not is_direct_mission_generation(
+            int(metadata["schema_version"]),
+            int(metadata["root_digest_version"]),
+            str(metadata["operating_mode"]),
         ):
             raise WorkspaceIntegrityError(
-                "Candidate A1 binding requires the direct schema9/root5 Mission store"
+                "Candidate A1 binding requires a supported direct Mission store"
             )
         if require_current:
-            row = connection.execute(
-                "SELECT h.revision, h.payload_digest AS head_payload_digest, "
-                "r.payload_json, r.payload_digest FROM candidate_head h "
-                "JOIN candidate_revision r ON r.object_id = h.object_id "
-                "AND r.revision = h.revision WHERE h.object_id = ?",
-                (candidate_id,),
-            ).fetchone()
+            row = _typed_head_from_connection(
+                connection, TypedWorkspaceId(IdentityKind.CANDIDATE, candidate_id)
+            )
             if row is None or (
                 int(row["revision"]) != candidate_revision
-                or str(row["head_payload_digest"]) != candidate_digest
                 or str(row["payload_digest"]) != candidate_digest
             ):
                 raise StaleCommandError(
@@ -18201,19 +19888,20 @@ class WorkspaceStore:
                 )
         else:
             row = connection.execute(
-                "SELECT revision, payload_digest AS head_payload_digest, "
-                "payload_json, payload_digest FROM candidate_revision "
+                "SELECT * FROM candidate_revision "
                 "WHERE object_id = ? AND revision = ?",
                 (candidate_id, candidate_revision),
             ).fetchone()
             if row is None or (
-                str(row["head_payload_digest"]) != candidate_digest
-                or str(row["payload_digest"]) != candidate_digest
+                str(row["payload_digest"]) != candidate_digest
             ):
                 raise StaleCommandError(
                     "Candidate A1 request does not bind the exact direct-owner Candidate revision"
                 )
         if row is not None:
+            _validate_typed_revision_row(
+                TypedWorkspaceId(IdentityKind.CANDIDATE, candidate_id), row
+            )
             candidate = loads_strict_json_object(str(row["payload_json"]))
             if canonical_payload(candidate).sha256 != candidate_digest:
                 raise WorkspaceIntegrityError(
@@ -18474,6 +20162,8 @@ class WorkspaceStore:
         metadata: sqlite3.Row,
         pending_canonical_authority_digest: str | None = None,
         auxiliary_specs: Mapping[AuxiliaryTable, _AuxiliarySpec] = _AUXILIARY_SPECS,
+        journal_index: _ValidatedJournalIndex | None = None,
+        origin_project_commit_no: int | None = None,
     ) -> VerifiedEvidenceClosureBundle:
         closure_row = connection.execute(
             "SELECT * FROM closure_manifest WHERE closure_id = ?",
@@ -18502,6 +20192,8 @@ class WorkspaceStore:
                 connection,
                 closure_id=closure_id,
                 auxiliary_specs=auxiliary_specs,
+                journal_index=journal_index,
+                project_commit_no=origin_project_commit_no,
             )
             expected_authority_digest = origin.canonical_authority_digest
         else:
@@ -18652,51 +20344,16 @@ class WorkspaceStore:
                         "committed independence disclosure does not match closure"
                     )
 
-        deletion_directives: list[DeletionDirective] = []
-        for row in connection.execute(
-            "SELECT directive_id, authorization_json, exact_scope_json, lifecycle "
-            "FROM deletion_directive ORDER BY directive_id"
-        ):
-            authorization = loads_strict_json_object(str(row["authorization_json"]))
-            scope = loads_strict_json_object(str(row["exact_scope_json"]))
-            try:
-                deletion_directives.append(
-                    DeletionDirective(
-                        directive_id=str(row["directive_id"]),
-                        authorization_sha256=str(authorization["authorization_sha256"]),
-                        reason=str(scope["reason"]),
-                        blob_sha256s=tuple(str(item) for item in scope["blob_sha256s"]),
-                        evidence_references=tuple(
-                            (str(item[0]), int(item[1]))
-                            for item in scope["evidence_references"]
-                        ),
-                        lifecycle=str(row["lifecycle"]),
-                    )
-                )
-            except (KeyError, TypeError, ValueError) as exc:
-                raise WorkspaceIntegrityError(
-                    "committed deletion directive is not an exact typed record"
-                ) from exc
-        tombstones: list[EvidenceTombstone] = []
-        for row in connection.execute(
-            "SELECT tombstone_id, evidence_id, evidence_revision, directive_id, "
-            "reason_json FROM evidence_tombstone ORDER BY tombstone_id"
-        ):
-            reason = loads_strict_json_object(str(row["reason_json"]))
-            try:
-                tombstones.append(
-                    EvidenceTombstone(
-                        tombstone_id=str(row["tombstone_id"]),
-                        evidence_id=str(row["evidence_id"]),
-                        evidence_revision=int(row["evidence_revision"]),
-                        directive_id=str(row["directive_id"]),
-                        reason_sha256=str(reason["reason_sha256"]),
-                    )
-                )
-            except (KeyError, TypeError, ValueError) as exc:
-                raise WorkspaceIntegrityError(
-                    "committed Evidence tombstone is not an exact typed record"
-                ) from exc
+        deletion_directives, tombstones = _closure_security_records(
+            connection, project_id=self.project_id,
+            root_digest_version=int(metadata["root_digest_version"]),
+            blob_sha256s=manifest.blob_sha256s,
+            evidence_references=tuple(
+                (member.member_id, int(member.revision))
+                for member in manifest.members if member.kind == "evidence"
+            ),
+            journal_index=journal_index, auxiliary_specs=auxiliary_specs,
+        )
 
         verify_closure_manifest(
             manifest,
@@ -18728,15 +20385,20 @@ class WorkspaceStore:
             )
         closure_id = _require_text(closure_id, "closure_id")
         with self._connection(read_only=True) as connection:
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
             self._reject_retired_observer_workspace(
                 connection,
                 operation="ordinary Evidence closure reads",
             )
+            metadata = self._metadata(connection)
+            if int(metadata["root_digest_version"]) == 6:
+                self._verify_current_boundary(connection)
             return self._load_verified_closure_bundle_from_connection(
                 connection,
                 cas=cas,
                 closure_id=closure_id,
-                metadata=self._metadata(connection),
+                metadata=metadata,
             )
 
     def read_verified_evidence_revision(
@@ -18765,12 +20427,9 @@ class WorkspaceStore:
             connection.execute("BEGIN")
             try:
                 metadata = self._metadata(connection)
-                head = connection.execute(
-                    "SELECT revision, payload_digest, project_commit_no "
-                    "FROM evidence_item_head "
-                    "WHERE evidence_id = ?",
-                    (evidence_id,),
-                ).fetchone()
+                if int(metadata["root_digest_version"]) == 6:
+                    self._verify_current_boundary(connection)
+                head = _validated_evidence_head_from_connection(connection, evidence_id)
                 if head is None:
                     raise WorkspaceIntegrityError("Evidence head is absent")
                 selected_revision = (
@@ -18782,8 +20441,11 @@ class WorkspaceStore:
                     metadata["canonical_authority_digest"]
                 )
                 if (
-                    int(metadata["schema_version"]) == 9
-                    and int(metadata["root_digest_version"]) == 5
+                    is_direct_mission_generation(
+                        int(metadata["schema_version"]),
+                        int(metadata["root_digest_version"]),
+                        str(metadata["operating_mode"]),
+                    )
                     and selected_revision == int(head["revision"])
                 ):
                     owner_commit = connection.execute(
@@ -18890,23 +20552,28 @@ class WorkspaceStore:
                 own_closures: list[str] = []
                 for closure_row in connection.execute(
                     "SELECT closure_id, contract_json FROM closure_manifest "
-                    "ORDER BY closure_id"
+                    "WHERE json_extract(contract_json, '$.root.relation') = 'evidence' "
+                    "AND json_extract(contract_json, '$.root.target_kind') = 'evidence' "
+                    "AND json_extract(contract_json, '$.root.target_id') = ? "
+                    "AND json_extract(contract_json, '$.root.target_revision') = ? "
+                    "ORDER BY closure_id",
+                    (evidence_id, selected_revision),
                 ):
                     manifest = closure_manifest_from_payload(
                         loads_strict_json_object(str(closure_row["contract_json"]))
                     )
                     if (
-                        manifest.root.relation == "evidence"
-                        and manifest.root.target_kind == "evidence"
-                        and manifest.root.target_id == evidence_id
-                        and manifest.root.target_revision == selected_revision
+                        manifest.closure_id != str(closure_row["closure_id"])
+                        or manifest.root.relation != "evidence"
+                        or manifest.root.target_kind != "evidence"
+                        or manifest.root.target_id != evidence_id
+                        or manifest.root.target_revision != selected_revision
                     ):
-                        own_closures.append(str(closure_row["closure_id"]))
-
-                from .mission_evidence import NATIVE_MATERIAL_EVIDENCE_SUBTYPE
+                        raise WorkspaceIntegrityError("selected closure differs from its exact Evidence root")
+                    own_closures.append(str(closure_row["closure_id"]))
 
                 closure: VerifiedEvidenceClosureBundle | None
-                if evidence.subtype == NATIVE_MATERIAL_EVIDENCE_SUBTYPE:
+                if evidence.subtype == "native_material":
                     if own_closures:
                         raise WorkspaceIntegrityError(
                             "native material Evidence must not carry a closure"
@@ -19040,7 +20707,7 @@ class WorkspaceStore:
                         (evidence_id, selected_revision),
                     )
                 )
-                if evidence.subtype == NATIVE_MATERIAL_EVIDENCE_SUBTYPE and (
+                if evidence.subtype == "native_material" and (
                     provenance or disclosures
                 ):
                     raise WorkspaceIntegrityError(
@@ -19094,11 +20761,15 @@ class WorkspaceStore:
             )
 
         with self._connection(read_only=True) as connection:
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
             self._reject_retired_observer_workspace(
                 connection,
                 operation="ordinary Evidence reads",
             )
             metadata = self._metadata(connection)
+            if int(metadata["root_digest_version"]) == 6:
+                self._verify_current_boundary(connection)
             bundle = self._load_verified_closure_bundle_from_connection(
                 connection,
                 cas=cas,
@@ -19373,6 +21044,7 @@ class WorkspaceStore:
 
         scoped_database_identity: tuple[str, int] | None = None
         scoped_tree_digest: str | None = None
+        audit_index_token = None
         try:
             connection_context = (
                 self._connection(read_only=True)
@@ -19436,11 +21108,16 @@ class WorkspaceStore:
                 elif historical_schema8:
                     schema = _verify_historical_schema8_snapshot(connection)
                 else:
+                    observed_schema_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
                     schema = verify_schema(
                         connection,
+                        schema_version=9 if observed_schema_version == 9 else SCHEMA_VERSION,
                         allow_sealed_delete=_allow_sealed_delete,
                     )
+                if _connection_override is None and not connection.in_transaction:
+                    connection.execute("BEGIN")
                 metadata = self._metadata(connection)
+                historical_schema9 = schema.schema_version == 9
                 if str(metadata["project_id"]) != self.project_id:
                     raise WorkspaceIntegrityError("workspace project identity changed")
                 expected_root_identity = (
@@ -19478,6 +21155,8 @@ class WorkspaceStore:
                     if historical_schema7
                     else 8
                     if historical_schema8
+                    else 9
+                    if historical_schema9
                     else SCHEMA_VERSION
                 )
                 if int(metadata["schema_version"]) != expected_schema_version:
@@ -19497,7 +21176,7 @@ class WorkspaceStore:
                     else {
                         ("inactive_foundation", 1),
                         ("pre_cutover_observer", 2),
-                        ("mission_runtime", 5),
+                        ("mission_runtime", 5 if historical_schema9 else 6),
                     }
                 )
                 if (operating_mode, root_digest_version) not in allowed_mode_pairs:
@@ -19513,16 +21192,21 @@ class WorkspaceStore:
                     raise WorkspaceIntegrityError(
                         "historical recovery snapshot is not quiesced"
                     )
+                journal_index = _validated_journal_index(connection, project_id=self.project_id)
+                audit_index_token = _ACTIVE_AUDIT_JOURNAL_INDEX.set(journal_index)
+                validated_journals = journal_index.journals
                 integrity_auxiliary_specs = (
                     _ROOT3_AUXILIARY_SPECS
                     if historical_schema6
                     else _ROOT4_AUXILIARY_SPECS
                     if historical_schema7 or historical_schema8
+                    else _ROOT6_AUXILIARY_SPECS
+                    if root_digest_version == 6
                     else _ROOT5_AUXILIARY_SPECS
                     if root_digest_version == 5
                     else _ROOT4_AUXILIARY_SPECS
                 )
-                if root_digest_version == 5:
+                if root_digest_version in {5, 6}:
                     try:
                         _validate_successor_lifecycle_storage(connection)
                     except WorkspaceIntegrityError:
@@ -19603,6 +21287,7 @@ class WorkspaceStore:
                         closure_id=_backup_scope_override.closure.closure_id,
                         metadata=metadata,
                         auxiliary_specs=integrity_auxiliary_specs,
+                        journal_index=journal_index,
                     )
                     if verified_scope.manifest != _backup_scope_override.closure:
                         raise WorkspaceIntegrityError(
@@ -19620,6 +21305,7 @@ class WorkspaceStore:
                             connection,
                             closure_id=str(closure_row["closure_id"]),
                             auxiliary_specs=integrity_auxiliary_specs,
+                            journal_index=journal_index,
                         )
                 if root_digest_version in {1, 2, 3, 4}:
                     activation_records = tuple(
@@ -19832,10 +21518,12 @@ class WorkspaceStore:
                             require_open_a1=False,
                             cas=integrity_cas,
                             auxiliary_specs=integrity_auxiliary_specs,
+                            journal_index=journal_index,
                             physical_closure_ids=physical_closure_ids,
                         )
 
                 revision_count = 0
+                revision_rows: dict[tuple[IdentityKind, str, int], sqlite3.Row] = {}
                 for kind, (revision_table, head_table) in _REVISION_TABLES.items():
                     rows = tuple(
                         connection.execute(
@@ -19881,6 +21569,7 @@ class WorkspaceStore:
                                 f"{kind.value} revision sequence is not contiguous"
                             )
                         previous_by_object[object_id] = int(row["revision"])
+                        revision_rows[(kind, object_id, int(row["revision"]))] = row
                     for row in connection.execute(
                         f"SELECT h.object_id, h.revision, h.payload_digest, r.payload_digest AS actual "
                         f"FROM {head_table} h JOIN {revision_table} r "
@@ -19908,13 +21597,9 @@ class WorkspaceStore:
                         "current project commit is missing or mismatched"
                     )
 
-                validated_journals = _validated_transition_journal_chain(
-                    connection,
-                    project_id=self.project_id,
-                )
                 root5_cutover_project_commit = (
                     _root5_auxiliary_cutover_project_commit(validated_journals)
-                    if root_digest_version == 5
+                    if root_digest_version in {5, 6}
                     else None
                 )
                 root_transition_rows: tuple[sqlite3.Row, ...] = ()
@@ -19924,7 +21609,7 @@ class WorkspaceStore:
                     root_transition_rows = tuple(
                         connection.execute(
                             "SELECT migration_execution_id, migration_attempt_id "
-                            "FROM workspace_root_contract_transition"
+                            "FROM workspace_root_contract_transition WHERE target_schema_version = 7"
                         )
                     )
                     schema7_execution_rows = tuple(
@@ -19942,7 +21627,7 @@ class WorkspaceStore:
                 if root_transition_rows or schema7_execution_rows:
                     if (
                         operating_mode != "mission_runtime"
-                        or root_digest_version not in {4, 5}
+                        or root_digest_version not in {4, 5, 6}
                         or len(root_transition_rows) != 1
                         or len(schema7_execution_rows) != 1
                         or tuple(root_transition_rows[0])
@@ -19951,17 +21636,50 @@ class WorkspaceStore:
                         raise WorkspaceIntegrityError(
                             "schema7/root4 migration transition is absent, extra, or unlinked"
                         )
-                    _validated_schema_v7_root_transition(connection)
+                    _validated_schema_v7_root_transition(connection, validated_journals=validated_journals)
                 if schema8_execution_rows:
                     if (
                         operating_mode != "mission_runtime"
-                        or root_digest_version not in {4, 5}
+                        or root_digest_version not in {4, 5, 6}
                         or len(schema8_execution_rows) != 1
                     ):
                         raise WorkspaceIntegrityError(
                             "schema8/root4 refresh is absent or ambiguous"
                         )
-                    _validated_schema_v8_root_refresh(connection)
+                    _validated_schema_v8_root_refresh(connection, validated_journals=validated_journals)
+                root6_start = 0
+                root6_schema_contract = None
+                if root_digest_version == 6:
+                    root6_rows = tuple(connection.execute(
+                        "SELECT * FROM workspace_root_contract_transition WHERE target_schema_version = 10"
+                    ))
+                    root6_executions = tuple(connection.execute(
+                        "SELECT execution_id, attempt_id FROM migration_execution WHERE target_schema_version = 10"
+                    ))
+                    if root6_rows or root6_executions:
+                        if len(root6_rows) != 1 or len(root6_executions) != 1 or (
+                            root6_rows[0]["migration_execution_id"], root6_rows[0]["migration_attempt_id"]
+                        ) != tuple(root6_executions[0]):
+                            raise WorkspaceIntegrityError("schema10/root6 migration transition is absent, extra, or unlinked")
+                        transition = _validated_schema_v10_root_transition(
+                            connection, validated_journals=validated_journals
+                        )
+                        root6_start = transition.project_commit_no
+                    root6_schema_contract = {
+                        "schema_version": 10,
+                        "migration_set_digest": _applied_migration_set_digest(connection),
+                        "schema_object_digest": schema_object_digest(connection),
+                    }
+                    recovery_facts = _direct_recovery_facts_from_connection(
+                        connection, project_id=self.project_id,
+                        cut_project_commit=None, journal_index=journal_index,
+                    )
+                    _validate_root6_retained_auxiliary_rows(
+                        connection, journal_index=journal_index,
+                        recovery_facts=recovery_facts,
+                        source_commit_no=None if root6_start == 0 else root6_start - 1,
+                        root5_cutover_project_commit=root5_cutover_project_commit,
+                    )
                 validated_admission_transactions = (
                     _validated_historical_admission_transactions(
                         connection,
@@ -19974,6 +21692,22 @@ class WorkspaceStore:
                 evidence_replayed: dict[str, tuple[int, str]] = {}
                 for validated_journal in validated_journals:
                     row = validated_journal.row
+                    if (
+                        root_digest_version == 6
+                        and int(row["project_commit_no"]) >= root6_start
+                        and validated_journal.changed_head_rows is None
+                    ):
+                        raise WorkspaceIntegrityError("root6 transition lacks typed-row digest bindings")
+                    for binding in validated_journal.changed_head_rows or ():
+                        reference = _parse_journal_revision_reference(binding["reference"])
+                        persisted = revision_rows.get((
+                            reference.object_id.kind, reference.object_id.value, reference.revision,
+                        ))
+                        if persisted is None or (
+                            str(persisted["payload_digest"]) != binding["payload_digest"]
+                            or str(persisted["row_digest"]) != binding["row_digest"]
+                        ):
+                            raise WorkspaceIntegrityError("journaled typed revision digest binding mismatch")
                     journal_auxiliary_specs = _auxiliary_specs_for_journal(
                         validated_journal,
                         current_root_digest_version=root_digest_version,
@@ -19997,7 +21731,12 @@ class WorkspaceStore:
                             ("row_digest",) if spec.stored_row_digest else ()
                         )
                         columns_sql = ", ".join(persisted_columns)
-                        if table is AuxiliaryTable.RESERVATION:
+                        if table is AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_HEAD:
+                            stored = _annotation_head_at_journal(
+                                connection, journal_index=journal_index, journal=validated_journal,
+                                annotation_id=str(primary_key["annotation_id"]),
+                            )
+                        elif table is AuxiliaryTable.RESERVATION:
                             stored = connection.execute(
                                 f"SELECT {columns_sql} FROM reservation_revision "
                                 "WHERE reservation_id = ? AND project_commit_no = ?",
@@ -20103,7 +21842,7 @@ class WorkspaceStore:
                     )
 
                 command_count = 0
-                for row in connection.execute("SELECT * FROM command_result"):
+                for row in journal_index.results.values():
                     command_count += 1
                     if (
                         _digest(str(row["result_json"]).encode("utf-8"))
@@ -20112,11 +21851,8 @@ class WorkspaceStore:
                         raise WorkspaceIntegrityError(
                             "command replay result digest mismatch"
                         )
-                    journal = connection.execute(
-                        "SELECT request_digest, writer_epoch, project_commit_no FROM transition_journal "
-                        "WHERE command_id = ?",
-                        (row["command_id"],),
-                    ).fetchone()
+                    journal_item = journal_index.journals_by_command.get(str(row["command_id"]))
+                    journal = None if journal_item is None else journal_item.row
                     if journal is None or (
                         journal["request_digest"] != row["request_digest"]
                         or int(journal["writer_epoch"]) != int(row["writer_epoch"])
@@ -20127,11 +21863,19 @@ class WorkspaceStore:
                             "command result is not bound to its transition"
                         )
                     result_object = loads_strict_json_object(str(row["result_json"]))
-                    bound_commit = connection.execute(
-                        "SELECT root_digest, transition_head_digest, command_id "
-                        "FROM project_commit WHERE commit_no = ?",
-                        (row["project_commit_no"],),
-                    ).fetchone()
+                    transition_result_fields = _command_result_transition_fields(journal_item)
+                    if (
+                        canonical_json_bytes(result_object).decode("utf-8") != str(row["result_json"])
+                        or set(result_object) != {
+                            "result", "project_commit", "root_digest", "transition_digest",
+                            *transition_result_fields,
+                        }
+                        or row["actor"] != journal["actor"]
+                        or row["created_at"] != journal["created_at"]
+                        or any(result_object.get(key) != value for key, value in transition_result_fields.items())
+                    ):
+                        raise WorkspaceIntegrityError("command result envelope differs from its exact transition")
+                    bound_commit = journal_index.commits.get(int(row["project_commit_no"]))
                     if bound_commit is None or (
                         result_object.get("project_commit")
                         != int(row["project_commit_no"])
@@ -20140,16 +21884,14 @@ class WorkspaceStore:
                         or result_object.get("transition_digest")
                         != bound_commit["transition_head_digest"]
                         or bound_commit["command_id"] != row["command_id"]
+                        or bound_commit["created_by"] != row["actor"]
+                        or bound_commit["created_at"] != row["created_at"]
                     ):
                         raise WorkspaceIntegrityError(
                             "command result does not match its historical project commit"
                         )
 
-                commits = tuple(
-                    connection.execute(
-                        "SELECT * FROM project_commit ORDER BY commit_no"
-                    )
-                )
+                commits = tuple(journal_index.commits.values())
                 current_commit_no = int(metadata["current_project_commit"])
                 if len(commits) != current_commit_no + 1:
                     raise WorkspaceIntegrityError(
@@ -20174,6 +21916,20 @@ class WorkspaceStore:
                         raise WorkspaceIntegrityError(
                             "project commit authority binding mismatch"
                         )
+                    if root_digest_version == 6 and expected_no >= root6_start:
+                        predecessor_commit = journal_index.commits.get(expected_no - 1)
+                        historical_root = _root6_commitment(
+                            project_id=self.project_id,
+                            schema_contract=root6_schema_contract,
+                            project_commit_no=expected_no,
+                            canonical_authority_digest=historical_authority,
+                            predecessor_project_commit_no=None if predecessor_commit is None else expected_no - 1,
+                            predecessor_root_digest=None if predecessor_commit is None else str(predecessor_commit["root_digest"]),
+                            predecessor_transition_head_digest=None if predecessor_commit is None else predecessor_commit["transition_head_digest"],
+                            transition_head_digest=historical_commit["transition_head_digest"],
+                        )
+                        if historical_root != str(historical_commit["root_digest"]):
+                            raise WorkspaceIntegrityError("historical root6 commitment mismatch")
                     if expected_no == 0:
                         if (
                             historical_commit["command_id"] is not None
@@ -20184,23 +21940,13 @@ class WorkspaceStore:
                             )
                         authority_at_commit = historical_authority
                         continue
-                    historical_journal = tuple(
-                        connection.execute(
-                            "SELECT * FROM transition_journal WHERE project_commit_no = ?",
-                            (expected_no,),
-                        )
-                    )
-                    historical_result = tuple(
-                        connection.execute(
-                            "SELECT * FROM command_result WHERE project_commit_no = ?",
-                            (expected_no,),
-                        )
-                    )
+                    historical_journal = journal_index.journals_by_commit.get(expected_no, ())
+                    historical_result = journal_index.results_by_commit.get(expected_no, ())
                     if len(historical_journal) != 1 or len(historical_result) != 1:
                         raise WorkspaceIntegrityError(
                             "each historical commit must have exactly one journal and result"
                         )
-                    journal_row = historical_journal[0]
+                    journal_row = historical_journal[0].row
                     result_row = historical_result[0]
                     if not (
                         historical_commit["command_id"]
@@ -20255,7 +22001,7 @@ class WorkspaceStore:
                             "predecessor_checkpoint_ref"
                         ]
                         if (
-                            root_digest_version != 5
+                            root_digest_version not in {5, 6}
                             or str(journal_row["actor"])
                             != _ADMITTED_RESULT_REBIND_ACTOR
                             or not isinstance(rebind_result, Mapping)
@@ -20397,6 +22143,9 @@ class WorkspaceStore:
                         )
         except WorkspaceSchemaError as exc:
             raise WorkspaceIntegrityError(str(exc)) from exc
+        finally:
+            if audit_index_token is not None:
+                _ACTIVE_AUDIT_JOURNAL_INDEX.reset(audit_index_token)
 
         report = WorkspaceIntegrityReport(
             project_id=self.project_id,
@@ -20443,17 +22192,25 @@ class WorkspaceStore:
         if lease.project_id != self.project_id:
             raise StaleWriterError("writer lease belongs to another project")
         metadata = self._metadata(connection)
+        if int(metadata["root_digest_version"]) == 6:
+            self._verify_current_boundary(connection)
         if (
             metadata["current_writer_epoch"] is None
             or int(metadata["current_writer_epoch"]) != lease.epoch
         ):
             raise StaleWriterError("writer lease has been fenced")
         row = connection.execute(
-            "SELECT owner, lifecycle FROM writer_epoch WHERE epoch = ?",
+            "SELECT * FROM writer_epoch WHERE epoch = ?",
             (lease.epoch,),
         ).fetchone()
         if row is None or row["owner"] != lease.owner or row["lifecycle"] != "active":
             raise StaleWriterError("writer lease is not the active owner")
+        if (
+            str(row["project_id"]) != self.project_id
+            or _writer_digest({key: row[key] for key in _WRITER_DIGEST_COLUMNS})
+            != str(row["row_digest"])
+        ):
+            raise WorkspaceIntegrityError("active writer full-row digest mismatch")
 
     def _head_root_digest(
         self,
@@ -20487,6 +22244,9 @@ class WorkspaceStore:
         ).fetchone()
         if row is None:
             return None
+        _validated_commit_envelope(
+            connection, project_id=self.project_id, commit_no=int(row["project_commit_no"]),
+        )
         if row["actor"] != actor or row["request_digest"] != request_digest:
             raise CommandConflictError(
                 "command ID was already used with a different complete command envelope"
@@ -20560,6 +22320,7 @@ class WorkspaceStore:
     def _stored_revision(
         object_id: TypedWorkspaceId, row: sqlite3.Row
     ) -> StoredRevision:
+        _validate_typed_revision_row(object_id, row)
         return StoredRevision(
             reference=RevisionRef(object_id, int(row["revision"])),
             payload=_object_from_json(str(row["payload_json"])),

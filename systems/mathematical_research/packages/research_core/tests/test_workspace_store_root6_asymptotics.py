@@ -1,0 +1,426 @@
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import ExitStack, closing
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Callable, TypeVar
+from unittest.mock import patch
+
+
+PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+TEST_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parents[5]
+for candidate in (PACKAGE_ROOT, TEST_ROOT):
+    if str(candidate) not in sys.path:
+        sys.path.insert(0, str(candidate))
+
+from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
+from research_core.evidence_store import EvidenceCAS  # noqa: E402
+from research_core.mission_executive import (  # noqa: E402
+    OwnerRevisionRef,
+    prepare_direct_executive_epoch_authorized_event,
+    prepare_direct_executive_epoch_bound_event,
+)
+from research_core.workspace_paths import (  # noqa: E402
+    WorkspacePaths,
+    attest_current_principal,
+    stable_principal_owner_binding,
+)
+from research_core.workspace_schema import IdentityKind, TypedWorkspaceId  # noqa: E402
+from research_core.workspace_store import (  # noqa: E402
+    _AUXILIARY_SPECS,
+    WorkspaceIntegrityError,
+    WorkspaceStore,
+    canonical_raw_capture_id,
+)
+from test_workspace_store_successor_writes import _direct_genesis_fixture  # noqa: E402
+
+
+_T = TypeVar("_T")
+def _CLOCK():
+    return "2026-09-07T00:00:00Z"
+
+
+_HISTORY_TABLE = re.compile(
+    r"\b(?:project_commit|transition_journal|command_result|writer_epoch|"
+    r"\w+_revision|\w+_head|"
+    + "|".join(re.escape(table.value) for table in _AUXILIARY_SPECS)
+    + r")\b",
+    re.IGNORECASE,
+)
+
+
+class _HistoryFixture:
+    """A real Store history; no copied journal rows or bypassed validators."""
+
+    def __init__(self, root: Path, canonical: object):
+        self.paths = WorkspacePaths.from_root(root)
+        self.store = WorkspaceStore.initialize_direct_mission_workspace(
+            self.paths,
+            project_id="project.rh",
+            canonical_snapshot=canonical,
+            actor="root6-fixture",
+            clock=_CLOCK,
+        )
+        self.paths = self.store.paths
+        metadata = self.store.read_metadata()
+        self.authority_digest = str(metadata["canonical_authority_digest"])
+        self.principal = attest_current_principal()
+        self.lease = self.store.claim_writer(
+            owner=stable_principal_owner_binding(self.principal),
+            creation_basis="root6-focused-fixture",
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=self.authority_digest,
+        )
+        self.store.initialize_direct_mission_genesis(
+            _direct_genesis_fixture(),
+            mission_id="mission.1",
+            canonical_snapshot=canonical,
+            lease=self.lease,
+            command_id="root6.genesis",
+            actor="root6-fixture",
+        )
+        mission = self.store.get_head(TypedWorkspaceId(IdentityKind.MISSION, "mission.1"))
+        assert mission is not None
+        self.epoch_id = "epoch.root6.fixture"
+        authorized = prepare_direct_executive_epoch_authorized_event(
+            executive_epoch_id=self.epoch_id,
+            mission_root=OwnerRevisionRef(
+                "mission", "mission.1", mission.reference.revision, mission.payload_digest
+            ),
+            predecessor_checkpoint=None,
+        )
+        self.store.authorize_executive_epoch(
+            mission_id="mission.1",
+            executive_epoch_id=self.epoch_id,
+            event=authorized,
+            lease=self.lease,
+            command_id="root6.epoch.authorize",
+            actor="root6-fixture",
+            expected_canonical_authority_digest=self.authority_digest,
+        )
+        self.store.bind_executive_epoch(
+            mission_id="mission.1",
+            executive_epoch_id=self.epoch_id,
+            event=prepare_direct_executive_epoch_bound_event(
+                executive_epoch_id=self.epoch_id,
+                mission_id="mission.1",
+                goal_thread_id="goal-thread:root6-fixture",
+                workspace_root=str(root.resolve()),
+            ),
+            expected_event_ordinal=1,
+            expected_event_digest=authorized.digest_sha256,
+            lease=self.lease,
+            command_id="root6.epoch.bind",
+            actor="root6-fixture",
+            expected_canonical_authority_digest=self.authority_digest,
+        )
+        self.commit = int(self.store.read_metadata()["current_project_commit"])
+        self.branches = []
+        self.captures = []
+        self.blob = replace(
+            EvidenceCAS(self.paths).ingest_bytes(
+                b"A synthetic retained observation, with no mathematical claim.",
+                original_name="observation.txt",
+                media_type="text/plain",
+                encoding="utf-8",
+            ).record,
+            availability_state="verified_available",
+        )
+
+    def append_branch(self):
+        suffix = f"{self.commit + 1:06d}"
+        branch_id = f"branch.root6.{suffix}"
+        result = self.store.commit_branch_revision(
+            executive_epoch_id=self.epoch_id,
+            mission_id="mission.1",
+            branch_id=branch_id,
+            payload={
+                "branch_id": branch_id,
+                "mission_id": "mission.1",
+                "meaning": "Synthetic Store scaling fixture; no mathematical claim.",
+            },
+            expected_head_revision=None,
+            expected_head_payload_digest=None,
+            lease=self.lease,
+            command_id=f"root6.branch.{suffix}",
+            actor="root6-fixture",
+            expected_canonical_authority_digest=self.authority_digest,
+        )
+        self.commit = result.project_commit
+        self.branches.append(result.changed_heads[0])
+        return result
+
+    def append_capture(self):
+        suffix = f"{self.commit + 1:06d}"
+        observation_id = f"observation.root6.{suffix}"
+        capture_id = canonical_raw_capture_id(
+            project_id="project.rh", capture_kind="output", observation_id=observation_id
+        )
+        result = self.store.commit_raw_capture(
+            record={
+                "capture_id": capture_id,
+                "mission_id": "mission.1",
+                "executive_epoch_id": self.epoch_id,
+                "capture_kind": "output",
+                "observation_id": observation_id,
+                "assignment_id": f"assignment.root6.{suffix}",
+                "provenance": {"kind": "synthetic_store_scaling_fixture"},
+                "completion": {"lifecycle": "completed"},
+            },
+            artifacts=({
+                "ordinal": 0,
+                "role": "result",
+                "logical_name": "observation.txt",
+                "blob_sha256": self.blob.sha256,
+            },),
+            blobs=(self.blob,),
+            lease=self.lease,
+            command_id=f"root6.capture.{suffix}",
+            actor="root6-fixture",
+        )
+        self.commit = result.project_commit
+        self.captures.append(capture_id)
+        return result
+
+    def grow_to(self, project_commits: int):
+        while self.commit < project_commits:
+            if (self.commit + 1) % 2:
+                self.append_capture()
+            else:
+                self.append_branch()
+
+
+@dataclass
+class _SqlWork:
+    statements: list[str] = field(default_factory=list)
+    vm_steps: int = 0
+    elapsed_seconds: float = 0
+
+    def progress(self):
+        self.vm_steps += 100
+        return 0
+
+    def summary(self):
+        return {
+            "statements": len(self.statements),
+            "vm_steps_100_quantum": self.vm_steps,
+            "elapsed_seconds": round(self.elapsed_seconds, 6),
+        }
+
+
+def _measure(operation: Callable[[], _T], *, routine: bool) -> tuple[_T, _SqlWork]:
+    work = _SqlWork()
+    connect = sqlite3.connect
+
+    def instrumented_connect(*args, **kwargs):
+        connection = connect(*args, **kwargs)
+        connection.set_trace_callback(work.statements.append)
+        connection.set_progress_handler(work.progress, 100)
+        return connection
+
+    started = time.perf_counter()
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(sqlite3, "connect", instrumented_connect))
+        if routine:
+            stack.enter_context(patch.object(
+                WorkspaceStore,
+                "verify_integrity",
+                side_effect=AssertionError("routine root6 called the complete audit"),
+            ))
+        result = operation()
+    work.elapsed_seconds = time.perf_counter() - started
+    return result, work
+
+
+class Root6AsymptoticTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        loaded = load_canonical_snapshot(REPO_ROOT, source_commit="a" * 40)
+        if not loaded.ok or loaded.value is None:
+            raise AssertionError(loaded.failure)
+        cls.canonical = loaded.value
+
+    def _assert_routine_plans(self, fixture: _HistoryFixture, work: _SqlWork):
+        forbidden = [
+            statement for statement in work.statements
+            if re.search(r"PRAGMA\s+(?:\w+\.)?(?:integrity_check|foreign_key_check)\b", statement, re.I)
+        ]
+        self.assertFalse(forbidden, forbidden)
+        with closing(sqlite3.connect(fixture.paths.database)) as connection:
+            for statement in set(work.statements):
+                if not statement.lstrip().upper().startswith("SELECT"):
+                    continue
+                if not _HISTORY_TABLE.search(statement):
+                    continue
+                plans = [str(row[3]) for row in connection.execute("EXPLAIN QUERY PLAN " + statement)]
+                # An ordered index endpoint with LIMIT 1 consumes one entry.
+                endpoint = (
+                    bool(re.search(r"\bLIMIT\s+1\s*$", statement, re.I))
+                    and not re.search(r"\bWHERE\b", statement, re.I)
+                    and not any("TEMP B-TREE" in plan.upper() for plan in plans)
+                )
+                scans = [plan for plan in plans if "SCAN " in plan.upper()]
+                self.assertTrue(not scans or endpoint, (statement, plans))
+
+    def test_equal_delta_open_write_reissue_and_full_audit_at_three_history_sizes(self):
+        """The 1000-commit probe is one sequential fixture, never a production root."""
+        observations = []
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = _HistoryFixture(Path(temporary) / "workspace", self.canonical)
+            self.assertEqual(
+                (fixture.store.read_metadata()["schema_version"], fixture.store.read_metadata()["root_digest_version"]),
+                (10, 6),
+            )
+            for size in (16, 128, 1000):
+                fixture.grow_to(size)
+                _, opened = _measure(lambda: WorkspaceStore.open(fixture.paths), routine=True)
+                _, reissued = _measure(
+                    lambda: fixture.store.reissue_writer_lease(fixture.principal), routine=True
+                )
+                outcome, written = _measure(fixture.append_branch, routine=True)
+                self.assertEqual(len(outcome.changed_heads), 1)
+                _, capture_written = _measure(fixture.append_capture, routine=True)
+                _, capture_opened = _measure(lambda: WorkspaceStore.open(fixture.paths), routine=True)
+                audited, audit = _measure(fixture.store.verify_integrity, routine=False)
+                self.assertEqual(audited.current_project_commit, size + 2)
+                for work in (opened, reissued, written, capture_written, capture_opened):
+                    self._assert_routine_plans(fixture, work)
+                counts = {}
+                with closing(sqlite3.connect(fixture.paths.database)) as connection:
+                    for table in ("project_commit", "transition_journal", "branch_revision", "branch_head", "raw_capture", "raw_capture_artifact"):
+                        counts[table] = connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                observations.append({
+                    "retained_project_commits_before_write": size,
+                    "rows_after_write": counts,
+                    "open": opened.summary(),
+                    "reissue": reissued.summary(),
+                    "write": written.summary(),
+                    "capture_write": capture_written.summary(),
+                    "capture_open": capture_opened.summary(),
+                    "audit": audit.summary(),
+                })
+
+            plans = {}
+            with closing(sqlite3.connect(fixture.paths.database)) as connection:
+                for table in ("transition_journal", "command_result"):
+                    index_name = f"{table}_project_commit"
+                    self.assertEqual(
+                        tuple(row[2] for row in connection.execute(f"PRAGMA index_info({index_name})")),
+                        ("project_commit_no",),
+                    )
+                    plans[table] = [str(row[3]) for row in connection.execute(
+                        f"EXPLAIN QUERY PLAN SELECT * FROM {table} WHERE project_commit_no = ?", (500,)
+                    )]
+                    self.assertTrue(any("SEARCH " in plan and index_name in plan for plan in plans[table]), plans)
+                    self.assertFalse(any("SCAN " in plan for plan in plans[table]), plans)
+
+        print("ROOT6_ASYMPTOTIC_EVIDENCE=" + json.dumps({
+            "fixture": "supported_branch_and_raw_capture_commands_one_sequential_store",
+            "measurements": observations,
+            "exact_project_commit_query_plans": plans,
+        }, sort_keys=True))
+        for operation in ("open", "reissue", "write", "capture_write", "capture_open"):
+            statements = [item[operation]["statements"] for item in observations]
+            steps = [item[operation]["vm_steps_100_quantum"] for item in observations]
+            self.assertEqual(min(statements), max(statements), (operation, observations))
+            # Progress callbacks round each connection down by <100 VM steps;
+            # B-tree lookup depth can change without consuming history-sized rows.
+            self.assertLessEqual(max(steps), min(steps) * 1.15 + 1000, (operation, observations))
+        for metric in ("statements", "vm_steps_100_quantum"):
+            first, middle, last = (item["audit"][metric] for item in observations)
+            early_slope = (middle - first) / (128 - 16)
+            late_slope = (last - middle) / (1000 - 128)
+            self.assertGreater(early_slope, 0, (metric, observations))
+            self.assertLessEqual(late_slope, early_slope * 1.75, (metric, observations))
+
+
+class Root6TamperBoundaryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        loaded = load_canonical_snapshot(REPO_ROOT, source_commit="a" * 40)
+        if not loaded.ok or loaded.value is None:
+            raise AssertionError(loaded.failure)
+        cls.canonical = loaded.value
+
+    def _fixture(self, root: Path):
+        fixture = _HistoryFixture(root, self.canonical)
+        fixture.grow_to(10)
+        return fixture
+
+    @staticmethod
+    def _tamper(fixture: _HistoryFixture, sql: str, parameters=()):
+        with closing(sqlite3.connect(fixture.paths.database)) as connection:
+            connection.execute(sql, parameters)
+            connection.commit()
+
+    def test_routine_open_rejects_corruption_of_the_current_envelope(self):
+        changes = {
+            "metadata": "UPDATE workspace_metadata SET current_root_digest = ?",
+            "current_commit": "UPDATE project_commit SET root_digest = ? WHERE commit_no = 10",
+            "previous_root": "UPDATE project_commit SET root_digest = ? WHERE commit_no = 9",
+            "current_transition": "UPDATE transition_journal SET actor = ? WHERE project_commit_no = 10",
+            "transition_predecessor": "UPDATE transition_journal SET predecessor_digest = ? WHERE project_commit_no = 10",
+            "current_result": "UPDATE command_result SET result_json = ? WHERE project_commit_no = 10",
+            "current_writer": "UPDATE writer_epoch SET creation_basis = ? WHERE epoch = 1",
+            "current_revision": "UPDATE branch_revision SET payload_json = ? WHERE object_id = 'branch.root6.000010'",
+            "current_head": "UPDATE branch_head SET payload_digest = ? WHERE object_id = 'branch.root6.000010'",
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            for name, sql in changes.items():
+                with self.subTest(corruption=name):
+                    fixture = self._fixture(Path(temporary) / name)
+                    self._tamper(fixture, sql, ("0" * 64,))
+                    with self.assertRaises(WorkspaceIntegrityError):
+                        WorkspaceStore.open(fixture.paths)
+
+    def test_routine_open_rejects_current_delta_auxiliary_corruption(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            for table, column in (("raw_capture", "provenance_json"), ("raw_capture_artifact", "logical_name")):
+                with self.subTest(table=table):
+                    fixture = self._fixture(Path(temporary) / table)
+                    fixture.append_capture()
+                    self._tamper(
+                        fixture,
+                        f"UPDATE {table} SET {column} = ? WHERE capture_id = ?",
+                        ("tampered", fixture.captures[-1]),
+                    )
+                    with self.assertRaises(WorkspaceIntegrityError):
+                        WorkspaceStore.open(fixture.paths)
+
+    def test_unaccessed_history_waits_for_full_audit_or_exact_access(self):
+        changes = {
+            "old_revision": "UPDATE branch_revision SET payload_json = ? WHERE object_id = 'branch.root6.000004'",
+            "old_journal": "UPDATE transition_journal SET actor = ? WHERE project_commit_no = 4",
+            "old_result": "UPDATE command_result SET result_json = ? WHERE project_commit_no = 4",
+            "old_head": "UPDATE branch_head SET payload_digest = ? WHERE object_id = 'branch.root6.000004'",
+            "old_transition_predecessor": "UPDATE transition_journal SET predecessor_digest = ? WHERE project_commit_no = 4",
+            "old_auxiliary": "UPDATE raw_capture SET provenance_json = ? WHERE observation_id = 'observation.root6.000005'",
+            "old_foreign_key": "UPDATE raw_capture_artifact SET blob_sha256 = ? WHERE capture_id = (SELECT capture_id FROM raw_capture WHERE observation_id = 'observation.root6.000005')",
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            for name, sql in changes.items():
+                with self.subTest(corruption=name):
+                    fixture = self._fixture(Path(temporary) / name)
+                    self._tamper(fixture, sql, ("0" * 64,))
+                    reopened = WorkspaceStore.open(fixture.paths)
+                    with self.assertRaises(WorkspaceIntegrityError):
+                        reopened.verify_integrity()
+                    if name == "old_revision":
+                        with self.assertRaises(WorkspaceIntegrityError):
+                            reopened.get_revision(fixture.branches[0])
+                    if name == "old_head":
+                        with self.assertRaises(WorkspaceIntegrityError):
+                            reopened.get_head(TypedWorkspaceId(IdentityKind.BRANCH, "branch.root6.000004"))
+
+
+if __name__ == "__main__":
+    unittest.main()

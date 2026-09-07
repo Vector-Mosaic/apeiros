@@ -2,11 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
 import sys
 import tempfile
 import unittest
-from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1085,74 +1083,104 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
             availability_state="verified_available",
         )
         payload = canonical_payload(evidence.to_payload())
-        metadata = self.store.read_metadata()
-        with closing(sqlite3.connect(self.store.paths.database)) as connection:
-            connection.execute("PRAGMA foreign_keys = ON")
-            connection.execute(
-                "INSERT INTO blob(sha256, byte_length, media_type, encoding, "
-                "integrity_state, availability_state, logical_cas_path, "
-                "first_verified_at, last_verified_at, quarantine_state, "
-                "quarantine_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    blob_sha256,
-                    len(blob_bytes),
-                    "text/plain",
-                    "utf-8",
-                    "verified",
-                    "verified_available",
-                    f"cas/sha256/{blob_sha256[:2]}/{blob_sha256}",
-                    "2026-08-24T00:00:00Z",
-                    "2026-08-24T00:00:00Z",
-                    "not_quarantined",
-                    None,
+        from dataclasses import replace
+        from research_core import workspace_store as store_module
+
+        cas = EvidenceCAS(self.store.paths)
+        blob = replace(
+            cas.ingest_bytes(
+                blob_bytes, original_name="retained-legacy.txt",
+                media_type="text/plain", encoding="utf-8",
+            ).record,
+            availability_state="verified_available",
+        )
+        capture_id = store_module.canonical_raw_capture_id(
+            project_id=self.store.project_id, capture_kind="output",
+            observation_id="retained-legacy.material",
+        )
+        self.store.commit_raw_capture(
+            record={
+                "capture_id": capture_id, "mission_id": "mission.1",
+                "executive_epoch_id": self.executive_epoch_id,
+                "capture_kind": "output", "observation_id": "retained-legacy.material",
+                "assignment_id": "retained-legacy.fixture",
+                "provenance": {"kind": "retained_history_fixture"},
+                "completion": {"lifecycle": "completed"},
+            },
+            artifacts=({
+                "ordinal": 0, "role": "native_material",
+                "logical_name": "retained-legacy.txt", "blob_sha256": blob_sha256,
+            },),
+            blobs=(blob,), lease=self.lease, command_id="retained-legacy.capture",
+            actor="frontier-owner-historical-fixture",
+        )
+        source = {
+            "source_ordinal": 0, "capture_id": capture_id, "artifact_ordinal": 0,
+            "exact_scope": {"scope": evidence.exact_scope},
+        }
+        table = store_module.AuxiliaryTable
+        auxiliary = (
+            store_module.AuxiliaryWrite(table.EVIDENCE_ITEM_REVISION, {
+                "evidence_id": evidence.evidence_id, "revision": evidence.revision,
+                "subtype": evidence.subtype, "subject_json": evidence.subject,
+                "exact_scope_json": {"scope": evidence.exact_scope},
+                "rigor": evidence.rigor, "limitations_json": list(evidence.limitations),
+                "non_inferences_json": list(evidence.non_inferences),
+                "security_json": {"classification": evidence.security_classification},
+                "retention_json": {"policy": evidence.retention},
+                "availability_state": evidence.availability_state,
+                "payload_digest": payload.sha256,
+            }),
+            store_module.AuxiliaryWrite(table.EVIDENCE_BLOB, {
+                "evidence_id": evidence.evidence_id, "evidence_revision": evidence.revision,
+                "ordinal": 0, "role": "native_material", "blob_sha256": blob_sha256,
+            }),
+            store_module.AuxiliaryWrite(table.EVIDENCE_CAPTURE_SOURCE, {
+                "evidence_id": evidence.evidence_id, "evidence_revision": evidence.revision,
+                "source_ordinal": 0, "capture_id": capture_id, "artifact_ordinal": 0,
+                "exact_scope_json": source["exact_scope"],
+            }),
+        )
+        semantic_record = dict(evidence.to_payload())
+        semantic_record.pop("revision")
+        semantic_payload = {
+            "record": semantic_record, "sources": [source], "interpreted_inputs": [],
+        }
+        current_scope = store_module._validate_family_scope
+
+        def retained_scope(**scope):
+            # Like the retained Candidate-v2 fixture above, seed historical
+            # bytes through the real transaction. Only the current prohibition
+            # of legacy private Blob roles is bypassed; exact row, journal,
+            # head, physical CAS and read verification remain enabled.
+            self.assertEqual(scope["family"], RevisionCommandFamily.EVIDENCE)
+            self.assertEqual(scope["command_kind"], "commit_evidence_meaning_revision")
+            links = tuple(item for item in scope["auxiliary_writes"] if item.table is table.EVIDENCE_BLOB)
+            self.assertEqual(links, (auxiliary[1],))
+            current_scope(**{
+                **scope,
+                "auxiliary_writes": tuple(
+                    item for item in scope["auxiliary_writes"] if item.table is not table.EVIDENCE_BLOB
                 ),
+            })
+
+        with patch.object(store_module, "_validate_family_scope", side_effect=retained_scope):
+            self.store._apply_successor_storage_command(
+                family=RevisionCommandFamily.EVIDENCE, lease=self.lease,
+                command_id="retained-legacy.evidence", actor="frontier-owner-historical-fixture",
+                command_kind="commit_evidence_meaning_revision",
+                executive_epoch_id=self.executive_epoch_id,
+                request={"evidence_id": evidence.evidence_id, "historical_fixture": True},
+                semantic_payload=semantic_payload, auxiliary_writes=auxiliary,
+                evidence_head_advances=(store_module.EvidenceHeadAdvance(
+                    evidence_id=evidence.evidence_id, target_revision=evidence.revision,
+                    target_payload_digest=payload.sha256, expected_revision=None,
+                    expected_payload_digest=None,
+                ),),
+                target_head_key=f"evidence:{evidence.evidence_id}",
+                expected_canonical_authority_digest=self.authority_digest,
             )
-            connection.execute(
-                "INSERT INTO evidence_item_revision(evidence_id, revision, subtype, "
-                "subject_json, exact_scope_json, rigor, limitations_json, "
-                "non_inferences_json, security_json, retention_json, "
-                "availability_state, canonical_effect, payload_digest, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    evidence.evidence_id,
-                    evidence.revision,
-                    evidence.subtype,
-                    canonical_payload(evidence.subject).text,
-                    canonical_payload({"scope": evidence.exact_scope}).text,
-                    evidence.rigor,
-                    canonical_payload(evidence.limitations).text,
-                    canonical_payload(evidence.non_inferences).text,
-                    canonical_payload(
-                        {"classification": evidence.security_classification}
-                    ).text,
-                    canonical_payload({"policy": evidence.retention}).text,
-                    evidence.availability_state,
-                    evidence.canonical_effect,
-                    payload.sha256,
-                    "2026-08-24T00:00:00Z",
-                ),
-            )
-            connection.execute(
-                "INSERT INTO evidence_blob(evidence_id, evidence_revision, ordinal, "
-                "role, blob_sha256) VALUES (?, ?, 0, ?, ?)",
-                (
-                    evidence.evidence_id,
-                    evidence.revision,
-                    evidence.blob_roles[0][0],
-                    blob_sha256,
-                ),
-            )
-            connection.execute(
-                "INSERT INTO evidence_item_head(evidence_id, revision, payload_digest, "
-                "project_commit_no) VALUES (?, ?, ?, ?)",
-                (
-                    evidence.evidence_id,
-                    evidence.revision,
-                    payload.sha256,
-                    int(metadata["current_project_commit"]),
-                ),
-            )
-            connection.commit()
+        self.store.verify_integrity()
 
         stored = self.store.read_evidence_meaning_revision(evidence.evidence_id)
 

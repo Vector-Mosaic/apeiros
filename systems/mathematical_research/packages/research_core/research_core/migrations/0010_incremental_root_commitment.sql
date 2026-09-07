@@ -1,0 +1,168 @@
+-- Schema10 keeps the existing root-contract transition owner and permits
+-- its exact offline schema9/root5 -> schema10/root6 transition. The ordinary
+-- current commitment binds one transition; no retained mathematical row changes.
+
+CREATE TABLE migration_v10_guard (
+    violation_count INTEGER NOT NULL CHECK (violation_count = 0)
+);
+INSERT INTO migration_v10_guard(violation_count)
+SELECT COUNT(*) FROM workspace_metadata
+WHERE schema_version != 9
+   OR operating_mode != 'mission_runtime'
+   OR root_digest_version != 5
+   OR current_writer_epoch IS NOT NULL
+   OR lifecycle NOT IN ('offline', 'quiesced');
+DROP TABLE migration_v10_guard;
+
+CREATE TABLE workspace_metadata_v10 (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    project_id TEXT NOT NULL UNIQUE,
+    application_version TEXT NOT NULL,
+    schema_version INTEGER NOT NULL CHECK (schema_version > 0),
+    root_identity TEXT NOT NULL CHECK (length(root_identity) = 64),
+    lifecycle TEXT NOT NULL CHECK (lifecycle IN (
+        'offline', 'recovering', 'verified_read_only', 'takeover_pending',
+        'active', 'draining', 'quiesced', 'blocked_read_only'
+    )),
+    canonical_authority_json TEXT NOT NULL,
+    canonical_authority_digest TEXT NOT NULL CHECK (length(canonical_authority_digest) = 64),
+    current_writer_epoch INTEGER,
+    current_project_commit INTEGER NOT NULL DEFAULT 0 CHECK (current_project_commit >= 0),
+    current_root_digest TEXT NOT NULL CHECK (length(current_root_digest) = 64),
+    transition_head_digest TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    operating_mode TEXT NOT NULL DEFAULT 'inactive_foundation' CHECK (
+        operating_mode IN (
+            'inactive_foundation',
+            'pre_cutover_observer',
+            'mission_runtime'
+        )
+    ),
+    root_digest_version INTEGER NOT NULL DEFAULT 1 CHECK (
+        root_digest_version IN (1, 2, 3, 4, 5, 6)
+    )
+);
+
+INSERT INTO workspace_metadata_v10(
+    singleton, project_id, application_version, schema_version, root_identity,
+    lifecycle, canonical_authority_json, canonical_authority_digest,
+    current_writer_epoch, current_project_commit, current_root_digest,
+    transition_head_digest, created_at, updated_at, operating_mode,
+    root_digest_version
+)
+SELECT
+    singleton, project_id, application_version, schema_version, root_identity,
+    lifecycle, canonical_authority_json, canonical_authority_digest,
+    current_writer_epoch, current_project_commit, current_root_digest,
+    transition_head_digest, created_at, updated_at, operating_mode,
+    root_digest_version
+FROM workspace_metadata;
+
+DROP TABLE workspace_metadata;
+ALTER TABLE workspace_metadata_v10 RENAME TO workspace_metadata;
+
+CREATE TABLE workspace_root_contract_transition_v10 (
+    transition_id TEXT PRIMARY KEY,
+    command_id TEXT NOT NULL UNIQUE,
+    writer_epoch INTEGER NOT NULL,
+    migration_execution_id TEXT NOT NULL UNIQUE,
+    migration_attempt_id TEXT NOT NULL UNIQUE,
+    plan_sha256 TEXT NOT NULL CHECK (length(plan_sha256) = 64),
+    verified_backup_manifest_sha256 TEXT NOT NULL CHECK (
+        length(verified_backup_manifest_sha256) = 64
+    ),
+    source_project_commit INTEGER NOT NULL CHECK (source_project_commit >= 0),
+    source_root_digest TEXT NOT NULL CHECK (length(source_root_digest) = 64),
+    source_transition_head_digest TEXT CHECK (
+        source_transition_head_digest IS NULL OR
+        length(source_transition_head_digest) = 64
+    ),
+    canonical_authority_digest TEXT NOT NULL CHECK (
+        length(canonical_authority_digest) = 64
+    ),
+    source_schema_version INTEGER NOT NULL,
+    target_schema_version INTEGER NOT NULL UNIQUE,
+    source_root_digest_version INTEGER NOT NULL,
+    target_root_digest_version INTEGER NOT NULL,
+    target_migration_set_digest TEXT NOT NULL CHECK (
+        length(target_migration_set_digest) = 64
+    ),
+    target_schema_object_digest TEXT NOT NULL CHECK (
+        length(target_schema_object_digest) = 64
+    ),
+    canonical_effect TEXT NOT NULL CHECK (canonical_effect = 'none'),
+    created_at TEXT NOT NULL,
+    row_digest TEXT NOT NULL CHECK (length(row_digest) = 64),
+    CHECK (
+        (source_schema_version = 6 AND target_schema_version = 7
+         AND source_root_digest_version = 3 AND target_root_digest_version = 4)
+        OR
+        (source_schema_version = 9 AND target_schema_version = 10
+         AND source_root_digest_version = 5 AND target_root_digest_version = 6)
+    ),
+    FOREIGN KEY (writer_epoch) REFERENCES writer_epoch(epoch),
+    FOREIGN KEY (migration_execution_id, migration_attempt_id)
+        REFERENCES migration_execution(execution_id, attempt_id),
+    FOREIGN KEY (source_project_commit) REFERENCES project_commit(commit_no)
+);
+
+INSERT INTO workspace_root_contract_transition_v10
+SELECT * FROM workspace_root_contract_transition;
+DROP TABLE workspace_root_contract_transition;
+ALTER TABLE workspace_root_contract_transition_v10
+RENAME TO workspace_root_contract_transition;
+
+-- Root6 binds exact new typed-row digests through the existing transition
+-- journal. Historical journal rows retain NULL and their original digest body.
+ALTER TABLE transition_journal ADD COLUMN changed_head_rows_json TEXT;
+
+CREATE INDEX transition_journal_project_commit
+ON transition_journal(project_commit_no);
+CREATE INDEX transition_journal_canonical_target
+ON transition_journal(
+    command_kind,
+    json_extract(authorization_json, '$.target_canonical_authority_digest'),
+    sequence_no
+);
+CREATE INDEX transition_journal_capture_id
+ON transition_journal(
+    json_extract(auxiliary_writes_json, '$[#-1].primary_key.capture_id')
+)
+WHERE command_kind = 'commit_raw_capture';
+CREATE INDEX command_result_project_commit
+ON command_result(project_commit_no);
+CREATE INDEX continuation_checkpoint_mission_commit
+ON continuation_checkpoint(mission_id, project_commit_no, checkpoint_id);
+
+-- Candidate A1 reads select the exact canonical artifact through its existing
+-- Evidence subject. The index routes lookup; Evidence and closure checks prove it.
+CREATE INDEX evidence_revision_candidate_a1_artifact
+ON evidence_item_revision(
+    json_extract(subject_json, '$.candidate_id'),
+    json_extract(subject_json, '$.artifact_digest'),
+    evidence_id,
+    revision
+)
+WHERE subtype = 'purported_complete_route';
+CREATE INDEX hold_resolution_hold
+ON hold_resolution(hold_id, resolution_id);
+
+-- A closure must honor dispositions of any Evidence sharing its exact Blobs.
+CREATE INDEX evidence_blob_shared_blob
+ON evidence_blob(blob_sha256, evidence_id, evidence_revision);
+CREATE INDEX evidence_tombstone_evidence
+ON evidence_tombstone(evidence_id, evidence_revision, tombstone_id);
+
+CREATE INDEX closure_manifest_evidence_root
+ON closure_manifest(
+    json_extract(contract_json, '$.root.target_id'),
+    json_extract(contract_json, '$.root.target_revision'),
+    closure_id
+)
+WHERE json_extract(contract_json, '$.root.relation') = 'evidence'
+  AND json_extract(contract_json, '$.root.target_kind') = 'evidence';
+CREATE INDEX provenance_event_evidence_revision
+ON provenance_event(evidence_id, evidence_revision, provenance_id);
+CREATE INDEX independence_disclosure_evidence_revision
+ON independence_disclosure(evidence_id, evidence_revision, disclosure_id);

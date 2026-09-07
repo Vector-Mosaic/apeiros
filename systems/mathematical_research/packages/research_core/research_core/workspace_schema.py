@@ -23,7 +23,8 @@ LEGACY_MISSION_RUNTIME_APPLICATION_VERSION = (
     "research-workspace-mission-runtime-v1"
 )
 APPLICATION_VERSION = LEGACY_MISSION_RUNTIME_APPLICATION_VERSION
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
+ROOT_DIGEST_VERSION = 6
 ACTIVE_BUSY_RETRY_POLICY = "surface_immediately_for_owner_operation_replay"
 LEGACY_BOUNDED_BUSY_RETRY_POLICY = "legacy_bounded_sqlite_busy_timeout"
 UNMANAGED_BUSY_RETRY_POLICY = "unmanaged"
@@ -31,6 +32,26 @@ UNMANAGED_BUSY_RETRY_POLICY = "unmanaged"
 
 class WorkspaceSchemaError(RuntimeError):
     """Raised when migration or schema verification cannot be trusted."""
+
+
+def is_current_store_generation(
+    schema_version: int, root_digest_version: int, operating_mode: str
+) -> bool:
+    """Whether an exact persisted envelope is the current Store generation."""
+
+    return (schema_version, root_digest_version, operating_mode) == (
+        SCHEMA_VERSION, ROOT_DIGEST_VERSION, "mission_runtime"
+    )
+
+
+def is_direct_mission_generation(
+    schema_version: int, root_digest_version: int, operating_mode: str
+) -> bool:
+    """Direct-owner semantics shared by current and retained root5 Stores."""
+
+    return operating_mode == "mission_runtime" and (
+        schema_version, root_digest_version
+    ) in {(9, 5), (SCHEMA_VERSION, ROOT_DIGEST_VERSION)}
 
 
 class IdentityKind(str, Enum):
@@ -116,6 +137,14 @@ class ConnectionProfile:
     busy_timeout_ms: int
     busy_retry_policy: str
     trusted_schema: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SchemaContractVerification:
+    schema_version: int
+    migration_digest: str
+    schema_object_digest: str
+    connection_profile: ConnectionProfile
 
 
 @dataclass(frozen=True, slots=True)
@@ -424,10 +453,10 @@ def _apply_migrations(
 
     migrations = load_migrations()
     rebuilds_runtime_parents = any(
-        migration.version in {5, 7, 8, 9} for migration in migrations
+        migration.version in {5, 7, 8, 9, 10} for migration in migrations
     )
     if rebuilds_runtime_parents:
-        # Migrations 0005, 0007, 0008, and 0009 rebuild referenced parent tables while
+        # Migrations 0005, 0007, 0008, 0009, and 0010 rebuild parent tables while
         # preserving every historical row.
         # SQLite requires FK enforcement to be suspended before the exclusive
         # transaction; the complete graph is checked before commit and the
@@ -549,9 +578,15 @@ def _apply_offline_migration_plan(
         raise WorkspaceSchemaError(
             "schema 8 offline migration requires the exact schema-7 suffix"
         )
+    if execution.target_schema_version == 10 and (
+        execution.source_schema_version != 9 or expected_versions != (10,)
+    ):
+        raise WorkspaceSchemaError(
+            "schema 10 offline migration requires the exact schema-9 suffix"
+        )
 
     rebuilds_runtime_parents = any(
-        version in {5, 7, 8}
+        version in {5, 7, 8, 10}
         for version, _name, _digest_sha256 in pending_migrations
     )
     root_transition = None
@@ -579,6 +614,12 @@ def _apply_offline_migration_plan(
                 connection,
                 execution=execution,
                 capability=capability,
+            )
+        elif execution.target_schema_version == 10:
+            from .workspace_store import _issue_schema_v10_root_transition
+
+            root_transition = _issue_schema_v10_root_transition(
+                connection, execution=execution, capability=capability,
             )
         applied = _applied_migrations(connection)
         if tuple(sorted(applied)) != tuple(range(1, execution.source_schema_version + 1)):
@@ -613,7 +654,7 @@ def _apply_offline_migration_plan(
                 },
             )
 
-        if execution.target_schema_version not in {7, 8}:
+        if execution.target_schema_version not in {7, 8, 10}:
             connection.execute(
                 "UPDATE workspace_metadata SET schema_version = ?, application_version = ? "
                 "WHERE singleton = 1",
@@ -678,6 +719,14 @@ def _apply_offline_migration_plan(
                 connection,
                 refresh=root_refresh,
                 fault_hook=fault_hook,
+            )
+        elif execution.target_schema_version == 10:
+            from .workspace_store import _apply_schema_v10_root_transition
+
+            if root_transition is None:
+                raise WorkspaceSchemaError("schema10 root transition capture is absent")
+            _apply_schema_v10_root_transition(
+                connection, transition=root_transition, fault_hook=fault_hook,
             )
         if fault_hook is not None:
             fault_hook(
@@ -752,11 +801,19 @@ def expected_schema_object_digest() -> str:
     return _expected_schema_object_digest_for_version(SCHEMA_VERSION)
 
 
-def verify_schema(
+def verify_schema_contract(
     connection: sqlite3.Connection,
     *,
     allow_sealed_delete: bool = False,
-) -> SchemaVerification:
+    schema_version: int = SCHEMA_VERSION,
+) -> SchemaContractVerification:
+    """Check the fixed registered schema contract without scanning Store rows."""
+
+    databases = tuple(connection.execute("PRAGMA database_list"))
+    if any(str(row[1]) not in {"main", "temp"} for row in databases):
+        raise WorkspaceSchemaError("workspace connection has an attached database")
+    if connection.execute("SELECT 1 FROM sqlite_temp_master LIMIT 1").fetchone():
+        raise WorkspaceSchemaError("workspace connection has temporary schema objects")
     profile = connection_profile(connection)
     if allow_sealed_delete:
         if (
@@ -770,14 +827,20 @@ def verify_schema(
     else:
         profile = verify_connection_profile(connection)
     applied = _applied_migrations(connection)
+    migrations = tuple(
+        migration for migration in load_migrations()
+        if migration.version <= schema_version
+    )
+    if not migrations or migrations[-1].version != schema_version:
+        raise WorkspaceSchemaError("schema-contract target is not registered")
     expected = {
         migration.version: (migration.name, migration.digest_sha256)
-        for migration in load_migrations()
+        for migration in migrations
     }
     if applied != expected:
         raise WorkspaceSchemaError("applied migration set does not match package authority")
     version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-    if version != SCHEMA_VERSION:
+    if version != schema_version:
         raise WorkspaceSchemaError("workspace user_version does not match package schema")
     tables = {
         str(row[0])
@@ -785,12 +848,35 @@ def verify_schema(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
         )
     }
-    missing = sorted(REQUIRED_TABLES - tables)
+    # The exact object digest is authoritative for historical generations;
+    # current direct-owner tables are required only where they exist.
+    missing = sorted(REQUIRED_TABLES - tables) if schema_version >= 9 else []
     if missing:
         raise WorkspaceSchemaError(f"workspace schema is missing tables: {', '.join(missing)}")
     actual_object_digest = schema_object_digest(connection)
-    if actual_object_digest != expected_schema_object_digest():
+    if actual_object_digest != _expected_schema_object_digest_for_version(schema_version):
         raise WorkspaceSchemaError("workspace schema object digest mismatch")
+    return SchemaContractVerification(
+        schema_version=version,
+        migration_digest=migration_set_digest(migrations),
+        schema_object_digest=actual_object_digest,
+        connection_profile=profile,
+    )
+
+
+def verify_schema(
+    connection: sqlite3.Connection,
+    *,
+    allow_sealed_delete: bool = False,
+    schema_version: int = SCHEMA_VERSION,
+) -> SchemaVerification:
+    """Verify the schema contract and the complete SQLite/FK contents."""
+
+    contract = verify_schema_contract(
+        connection,
+        allow_sealed_delete=allow_sealed_delete,
+        schema_version=schema_version,
+    )
     integrity = str(connection.execute("PRAGMA integrity_check").fetchone()[0])
     if integrity != "ok":
         raise WorkspaceSchemaError(f"SQLite integrity_check failed: {integrity}")
@@ -798,10 +884,10 @@ def verify_schema(
     if violations:
         raise WorkspaceSchemaError("workspace contains foreign key violations")
     return SchemaVerification(
-        schema_version=version,
-        migration_digest=migration_set_digest(),
-        schema_object_digest=actual_object_digest,
+        schema_version=contract.schema_version,
+        migration_digest=contract.migration_digest,
+        schema_object_digest=contract.schema_object_digest,
         integrity_check=integrity,
         foreign_key_violations=violations,
-        connection_profile=profile,
+        connection_profile=contract.connection_profile,
     )

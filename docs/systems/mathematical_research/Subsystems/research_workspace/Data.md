@@ -24,7 +24,8 @@ the owning path policy.
 
 ## Current owner families
 
-Store schema 9 persists independent immutable revisions and current heads for:
+The local schema10/root6 Store candidate preserves schema9/root5's independent
+immutable revisions and current heads for:
 
 - Mission and Executive Epoch;
 - Context;
@@ -38,6 +39,11 @@ Store schema 9 persists independent immutable revisions and current heads for:
 Project commits, writer leases, command idempotency, source bindings, CAS
 availability, backup/restore, migration, and recovery facts support these
 owners. They do not become additional semantic owner families.
+
+The [system Store data contract](../../Data.md#successor-mission-store) owns
+root6's fixed incremental commitment, exact historical-generation support,
+and the offline9→10 transition. No mathematical owner payload or CAS binding
+changes meaning with the new root contract.
 
 Current source persists each private immutable complete-claim Admission Case,
 Review, and Decision as a reserved Evidence revision through the existing Raw

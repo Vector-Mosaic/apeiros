@@ -27,7 +27,6 @@ from research_core.workspace_schema import (  # noqa: E402
     APPLICATION_VERSION,
     LEGACY_MISSION_RUNTIME_APPLICATION_VERSION,
     REQUIRED_TABLES,
-    SCHEMA_VERSION,
     WorkspaceSchemaError,
     _OfflineMigrationExecution,
     _apply_offline_migration_plan,
@@ -172,7 +171,7 @@ class WorkspaceStoreV9Tests(unittest.TestCase):
         schema9 = self._apply_through(9)
         self.addCleanup(schema9.close)
 
-        self.assertEqual(SCHEMA_VERSION, 9)
+        self.assertEqual(schema9.execute("PRAGMA user_version").fetchone()[0], 9)
         self.assertTrue(REQUIRED_TABLES.issubset(self._tables(schema9)))
         self.assertEqual(self._tables(schema9) - self._tables(schema8), _SUCCESSOR_TABLES)
 
@@ -932,7 +931,7 @@ class WorkspaceStoreV9Tests(unittest.TestCase):
             finally:
                 connection.close()
 
-    def test_fresh_direct_mission_workspace_is_schema9_root5(self) -> None:
+    def test_fresh_direct_mission_workspace_is_schema10_root6(self) -> None:
         loaded = load_canonical_snapshot(REPO_ROOT, source_commit="a" * 40)
         self.assertTrue(loaded.ok, loaded.failure)
         assert loaded.value is not None
@@ -942,12 +941,12 @@ class WorkspaceStoreV9Tests(unittest.TestCase):
                 paths,
                 project_id="project.rh",
                 canonical_snapshot=loaded.value,
-                actor="test.schema9-root5",
+                actor="test.schema10-root6",
             )
             metadata = store.read_metadata()
             self.assertEqual(
                 (metadata["schema_version"], metadata["root_digest_version"]),
-                (9, 5),
+                (10, 6),
             )
             authority = json.loads(str(metadata["canonical_authority_json"]))
             self.assertEqual(
@@ -960,7 +959,7 @@ class WorkspaceStoreV9Tests(unittest.TestCase):
                     "source_commit",
                 },
             )
-            self.assertEqual(store.verify_integrity().schema_version, 9)
+            self.assertEqual(store.verify_integrity().schema_version, 10)
             with store.snapshot_connection() as connection:
                 self.assertEqual(
                     connection.execute(

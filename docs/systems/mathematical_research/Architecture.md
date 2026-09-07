@@ -1643,9 +1643,13 @@ stop or force-stop, shared authority loss, forbidden or uncertain effects, and
 proven Mission-wide consistency or safety failures remain external runtime
 controls rather than Strategy outcomes.
 
-The successor uses schema 9/root-digest 5, direct semantic owners,
+The local Store candidate adds schema10/root6 for incremental current
+commitments, bounded routine trust, exact operation-local reads, and complete
+explicit integrity audit under the [Store trust boundary](Subsystems/research_workspace/Architecture.md#store-current-trust-and-complete-audit).
+Schema9/root5 remains readable and portably verifiable. Direct semantic owners,
 the lean exact-release canonical binding, version-aware offline recovery, the
-explicit `.6` successor conversion, and the separate formal-execution bridge.
+explicit historical `.6` successor conversion, and the separate formal-execution
+bridge retain their meaning.
 Source integration, deployment, and operation remain distinct claims; none is
 another conceptual layer or mathematical proof. [Status](Status.md) owns the
 exact deployed release, Workspace, live-smoke findings, inert-service posture,

@@ -764,17 +764,17 @@ class SchemaV7MigrationTests(unittest.TestCase):
             "disposition_sha256": disposition_sha256,
         }
 
-    def test_fresh_schema_parses_to_exact_v9_table_set(self) -> None:
-        self.assertEqual(SCHEMA_VERSION, 9)
+    def test_fresh_schema_parses_to_exact_current_table_set(self) -> None:
+        self.assertEqual(SCHEMA_VERSION, 10)
         self.assertEqual(
             tuple(item.version for item in load_migrations()),
-            (1, 2, 3, 4, 5, 6, 7, 8, 9),
+            (1, 2, 3, 4, 5, 6, 7, 8, 9, 10),
         )
         connection = sqlite3.connect(":memory:", isolation_level=None)
         connection.row_factory = sqlite3.Row
         self.addCleanup(connection.close)
         connection.execute("PRAGMA foreign_keys = OFF")
-        self._apply_through(connection, 9)
+        self._apply_through(connection, 10)
         tables = {
             str(row[0])
             for row in connection.execute(
@@ -2603,6 +2603,50 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
                 connection.execute(f"DROP TABLE {table_name}")
             connection.execute("DROP TABLE transition_journal")
             connection.execute(transition_ddl)
+            # This synthetic fixture rebuilds the exact schema1 journal shape.
+            # Root6's typed-row binding is absent from that shape, so recreate
+            # the legacy chain and its commit/result links rather than copying
+            # digest bodies which still authenticate the removed field.
+            predecessor_digest = None
+            for row in transition_rows:
+                row["predecessor_digest"] = predecessor_digest
+                legacy_body = {
+                    "sequence_no": row["sequence_no"],
+                    "project_id": row["project_id"],
+                    "project_commit_no": row["project_commit_no"],
+                    "command_id": row["command_id"],
+                    "command_kind": row["command_kind"],
+                    "request_digest": row["request_digest"],
+                    "actor": row["actor"],
+                    "writer_epoch": row["writer_epoch"],
+                    "changed_heads": json.loads(row["changed_heads_json"]),
+                    "auxiliary_writes_digest": row["auxiliary_writes_digest"],
+                    "evidence_head_advances_digest": row["evidence_head_advances_digest"],
+                    "authorization_digest": digest(
+                        canonical_json_bytes(json.loads(row["authorization_json"]))
+                    ),
+                    "canonical_effect": row["canonical_effect"],
+                    "predecessor_digest": predecessor_digest,
+                    "created_at": row["created_at"],
+                }
+                row["digest_sha256"] = digest(canonical_json_bytes(legacy_body))
+                predecessor_digest = row["digest_sha256"]
+                connection.execute(
+                    "UPDATE project_commit SET transition_head_digest=? WHERE commit_no=?",
+                    (row["digest_sha256"], row["project_commit_no"]),
+                )
+                result_row = connection.execute(
+                    "SELECT result_json FROM command_result WHERE command_id=?",
+                    (row["command_id"],),
+                ).fetchone()
+                result = json.loads(result_row["result_json"])
+                result["transition_digest"] = row["digest_sha256"]
+                result_raw = canonical_json_bytes(result)
+                connection.execute(
+                    "UPDATE command_result SET result_json=?, result_digest=? WHERE command_id=?",
+                    (result_raw.decode("utf-8"), digest(result_raw), row["command_id"]),
+                )
+            metadata_values["transition_head_digest"] = predecessor_digest
             connection.executemany(
                 "INSERT INTO transition_journal ("
                 + ", ".join(transition_columns)
@@ -2614,6 +2658,15 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
                     for row in transition_rows
                 ),
             )
+            # Remove only migration0010's named indexes. Some disappeared with
+            # rebuilt tables; surviving legacy owner tables retain their rows.
+            schema10_indexes = tuple(
+                line.split()[2]
+                for line in load_migrations()[9].sql.splitlines()
+                if line.startswith("CREATE INDEX ")
+            )
+            for index_name in schema10_indexes:
+                connection.execute(f"DROP INDEX IF EXISTS {index_name}")
             connection.execute("DROP TABLE admission_canonical_transaction")
             connection.execute("DROP TABLE admission_decision")
             connection.execute("DROP TABLE admission_review")
@@ -2700,6 +2753,10 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
             connection.execute("COMMIT")
             connection.execute("PRAGMA foreign_keys = ON")
             object_sha256 = schema_object_digest(connection)
+            self.assertEqual(
+                object_sha256,
+                _expected_schema_object_digest_for_version(target_schema_version),
+            )
             metadata = connection.execute(
                 "SELECT * FROM workspace_metadata WHERE singleton = 1"
             ).fetchone()
@@ -2735,6 +2792,7 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
         payload["store"]["schema_version"] = target_schema_version
         payload["store"]["operating_mode"] = "inactive_foundation"
         payload["store"]["root_digest_version"] = 1
+        payload["store"]["transition_head"] = metadata["transition_head_digest"]
         payload["store"]["migration_history"] = history
         payload["store"]["migration_history_sha256"] = digest(
             canonical_json_bytes(history)
@@ -2921,7 +2979,7 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
         migrations = load_migrations()
         self.assertEqual(
             tuple(item.version for item in migrations),
-            (1, 2, 3, 4, 5, 6, 7, 8, 9),
+            (1, 2, 3, 4, 5, 6, 7, 8, 9, 10),
         )
         with closing(sqlite3.connect(database, isolation_level=None)) as connection:
             connection.row_factory = sqlite3.Row
@@ -3186,7 +3244,7 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
         migrations = load_migrations()
         self.assertEqual(
             tuple(item.version for item in migrations),
-            (1, 2, 3, 4, 5, 6, 7, 8, 9),
+            (1, 2, 3, 4, 5, 6, 7, 8, 9, 10),
         )
         with closing(sqlite3.connect(database, isolation_level=None)) as connection:
             connection.execute("PRAGMA foreign_keys = OFF")
