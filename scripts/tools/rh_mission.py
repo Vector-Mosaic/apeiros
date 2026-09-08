@@ -147,7 +147,16 @@ _MUTATING_COMMANDS = frozenset(
 _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
     "authorize_executive_epoch": {
         "owner_method": "authorize_executive_epoch_from_owner",
-        "payload_keys": set(),
+        "payload_keys": {"expected_cut"},
+    },
+    "validate_suspended_epoch_cut": {
+        "owner_method": "validate_suspended_epoch_cut_from_owner",
+        "payload_keys": {
+            "expected_cut",
+            "executiveEpochId",
+            "rootThreadId",
+            "workspaceRoot",
+        },
     },
     "bind_executive_epoch": {
         "owner_method": "bind_executive_epoch_from_owner",
@@ -1485,6 +1494,45 @@ def _require_host_text(value: Any, *, location: str) -> str:
     return value
 
 
+def _validate_host_store_cut(value: Any, *, location: str) -> Mapping[str, Any]:
+    cut = _require_closed_mapping(
+        value,
+        {
+            "project_commit",
+            "current_root_digest",
+            "transition_head_digest",
+            "canonical_authority_digest",
+        },
+        location=location,
+    )
+    project_commit = cut["project_commit"]
+    if (
+        isinstance(project_commit, bool)
+        or not isinstance(project_commit, int)
+        or project_commit < 0
+    ):
+        raise MissionInterfaceError(
+            "mission_host_bridge_request_invalid",
+            f"{location}.project_commit must be a nonnegative integer.",
+        )
+    for key in ("current_root_digest", "canonical_authority_digest"):
+        digest = cut[key]
+        if not isinstance(digest, str) or _SHA256.fullmatch(digest) is None:
+            raise MissionInterfaceError(
+                "mission_host_bridge_request_invalid",
+                f"{location}.{key} must be one lowercase SHA-256 digest.",
+            )
+    transition = cut["transition_head_digest"]
+    if transition is not None and (
+        not isinstance(transition, str) or _SHA256.fullmatch(transition) is None
+    ):
+        raise MissionInterfaceError(
+            "mission_host_bridge_request_invalid",
+            f"{location}.transition_head_digest must be null or one lowercase SHA-256 digest.",
+        )
+    return deep_thaw(cut)
+
+
 def _validate_host_binding(
     binding: Any,
     *,
@@ -1828,7 +1876,15 @@ def _parse_host_bridge_request(
         )
     payload = deep_thaw(raw_payload)
     if action == "authorize_executive_epoch":
-        pass
+        payload["expected_cut"] = _validate_host_store_cut(
+            payload["expected_cut"], location="payload.expected_cut"
+        )
+    elif action == "validate_suspended_epoch_cut":
+        payload["expected_cut"] = _validate_host_store_cut(
+            payload["expected_cut"], location="payload.expected_cut"
+        )
+        for key in ("executiveEpochId", "rootThreadId", "workspaceRoot"):
+            _require_host_text(payload[key], location=f"payload.{key}")
     elif action == "bind_executive_epoch":
         for key in ("executiveEpochId", "rootThreadId", "workspaceRoot"):
             _require_host_text(payload[key], location=f"payload.{key}")

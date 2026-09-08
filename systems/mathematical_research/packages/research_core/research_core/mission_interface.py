@@ -133,6 +133,7 @@ from .mission_operation_contract import (
     validate_admission_review_request,
     validate_historical_read_grant_request,
     validate_historical_read_request,
+    validate_mission_host_authorization_cut,
     validate_semantic_request,
     validate_semantic_result,
 )
@@ -144,7 +145,10 @@ from .workspace_paths import (
     stable_principal_owner_binding,
 )
 from .workspace_store import (
+    _DIRECT_CHECKPOINT_UNRESOLVED_FIELDS,
     CandidateA1StoreBinding,
+    CommandConflictError,
+    MissionHostStoreCutStaleError,
     MissionFenceStaleCommandError,
     RawCaptureArtifactUnavailableError,
     StaleCommandError,
@@ -2816,35 +2820,29 @@ class MissionInterface:
             "provider_effect": "none",
         }
 
-    def _writer_lease_for_epoch_authorization(self, *, creation_basis: str) -> Any:
-        """Resume one cleanly quiesced Mission only at explicit epoch start.
+    def _writer_lease_for_epoch_authorization(
+        self,
+        *,
+        expected_store_cut: Mapping[str, Any],
+    ) -> tuple[Any | None, str | None]:
+        """Select the active-writer or atomic quiesced-claim authorization lane.
 
         Ordinary semantic operations may only reissue the already-active writer.
         The Host's owner-only epoch authorization is the one explicit start
         boundary allowed to claim a successor writer after an offline transition
-        left the Workspace cleanly quiesced.  A crash after this claim but before
-        epoch authorization is safe: the same OS principal reissues the active
-        writer on the next explicit start.
+        left the Workspace cleanly quiesced. The latter claim is returned as an
+        owner identity and is inserted only inside the authorization transaction.
         """
 
         attestation = attest_current_principal()
         metadata = self._store.read_metadata()
         if metadata["current_writer_epoch"] is not None:
-            return self._store.reissue_writer_lease(attestation)
+            return self._store.reissue_writer_lease(attestation), None
         if str(metadata["lifecycle"]) != "quiesced":
             raise StaleWriterError(
                 "explicit epoch authorization can claim only a cleanly quiesced Workspace"
             )
-        return self._store.claim_writer(
-            owner=stable_principal_owner_binding(attestation),
-            creation_basis=creation_basis,
-            expected_project_commit=int(metadata["current_project_commit"]),
-            expected_root_digest=str(metadata["current_root_digest"]),
-            expected_canonical_authority_digest=str(
-                metadata["canonical_authority_digest"]
-            ),
-            expected_current_epoch=None,
-        )
+        return None, stable_principal_owner_binding(attestation)
 
     def _require_mission(self) -> Mapping[str, Any]:
         stored = self._store.get_head(
@@ -2860,6 +2858,8 @@ class MissionInterface:
     def _direct_epoch_authority(
         self,
         executive_epoch_id: str | None = None,
+        *,
+        root_retrieval_cut: Mapping[str, Any] | None = None,
     ) -> DirectExecutiveEpochAuthority | None:
         """Reissue the exact active direct authority from Store-owned facts."""
 
@@ -2874,14 +2874,37 @@ class MissionInterface:
             or event_readbacks[-1]["event_kind"] != "bound"
         ):
             return None
-        metadata = self._store.read_metadata()
+        if root_retrieval_cut is None:
+            metadata = self._store.read_metadata()
+            root_identity = str(metadata["root_identity"])
+            canonical_authority_digest = str(
+                metadata["canonical_authority_digest"]
+            )
+        else:
+            observed_commit = root_retrieval_cut.get("observed_project_commit")
+            selected_commit = root_retrieval_cut.get("project_commit")
+            root_identity = root_retrieval_cut.get("root_identity")
+            canonical_authority_digest = root_retrieval_cut.get(
+                "canonical_authority_digest"
+            )
+            if (
+                isinstance(observed_commit, bool)
+                or not isinstance(observed_commit, int)
+                or selected_commit != observed_commit
+                or not isinstance(root_identity, str)
+                or not root_identity
+                or not isinstance(canonical_authority_digest, str)
+                or re.fullmatch(r"[0-9a-f]{64}", canonical_authority_digest)
+                is None
+            ):
+                raise WorkspaceIntegrityError(
+                    "root retrieval authority cut is not the authenticated current cut"
+                )
         authority = reissue_direct_executive_epoch_authority(
             event_readbacks=event_readbacks,
             project_id=self._store.project_id,
-            root_identity=str(metadata["root_identity"]),
-            canonical_authority_digest=str(
-                metadata["canonical_authority_digest"]
-            ),
+            root_identity=root_identity,
+            canonical_authority_digest=canonical_authority_digest,
         )
         if (
             executive_epoch_id is not None
@@ -4924,6 +4947,19 @@ class MissionInterface:
                             "state": "checkpointed",
                         },
                     )
+            if operation == RETRIEVE:
+                # Root retrieval owns one immutable read snapshot and its
+                # bounded root6 authority checks.  Dispatch before the generic
+                # Mission/epoch path so cursor exhaustion cannot re-run the
+                # complete current-boundary validator outside that snapshot.
+                from .mission_retrieval import root_retrieve
+                return _semantic_result(
+                    operation,
+                    result=root_retrieve(
+                        self, semantic_input, executive_epoch_id=executive_epoch_id,
+                        root_query_context=root_query_context,
+                    ),
+                )
             mission = self._require_mission()
             if mission["lifecycle"] != "active" or mission["effective"] is not True:
                 raise MissionInterfaceError(
@@ -4940,15 +4976,6 @@ class MissionInterface:
                 return _semantic_result(
                     operation,
                     result={"orientation": self.executive_orientation()},
-                )
-            if operation == RETRIEVE:
-                from .mission_retrieval import root_retrieve
-                return _semantic_result(
-                    operation,
-                    result=root_retrieve(
-                        self, semantic_input, executive_epoch_id=executive_epoch_id,
-                        root_query_context=root_query_context,
-                    ),
                 )
             if operation == RECORD_CONTEXT:
                 material = list(semantic_input.get("material", ()))
@@ -6257,10 +6284,22 @@ class MissionInterface:
             raise StaleCommandError(
                 "checkpoint Strategy root is no longer the exact current head"
             )
+        unresolved_owners = {
+            (
+                str(owner["reference"]["kind"]),
+                str(owner["reference"]["identity"]),
+            ): owner
+            for owner in self._store.read_current_mission_unresolved_owner_facts(
+                self._mission_id
+            )
+        }
+        unresolved_pointers = self._authored_unresolved_pointers(
+            unresolved_owners
+        )
         checkpoint = prepare_direct_continuation_checkpoint(
             mission_root=mission_root,
             strategy_root=strategy_root,
-            unresolved_pointers=(),
+            unresolved_pointers=unresolved_pointers,
             predecessor_checkpoint=authority.predecessor_checkpoint,
             authoring_epoch_id=authority.executive_epoch_id,
             project_commit=int(metadata["current_project_commit"]) + 1,
@@ -6727,6 +6766,24 @@ class MissionInterface:
                     )
         return connections
 
+    @staticmethod
+    def _authored_unresolved_pointers(
+        current_owners: Mapping[tuple[str, str], Mapping[str, Any]],
+    ) -> tuple[Mapping[str, Any], ...]:
+        """Select only explicit current owner fields whose meaning is unresolved."""
+
+        pointers: list[Mapping[str, Any]] = []
+        for (kind, _identity), owner in sorted(current_owners.items()):
+            for field in _DIRECT_CHECKPOINT_UNRESOLVED_FIELDS.get(kind, ()):
+                for index, _value in enumerate(owner["document"].get(field, ())):
+                    pointers.append(
+                        {
+                            "owner_ref": deep_thaw(owner["reference"]),
+                            "json_pointer": f"/{field}/{index}",
+                        }
+                    )
+        return tuple(pointers)
+
     def _recovery_authored_hooks(
         self,
         current_owners: Mapping[tuple[str, str], Mapping[str, Any]],
@@ -6806,20 +6863,6 @@ class MissionInterface:
                             value=value,
                         )
             elif kind == "candidate":
-                for field in (
-                    "obligations",
-                    "gaps",
-                    "objections",
-                    "circularity_risks",
-                ):
-                    for index, value in enumerate(document.get(field, ())):
-                        append(
-                            "unresolved",
-                            owner,
-                            json_pointer=f"/{field}/{index}",
-                            semantic_field=field,
-                            value=value,
-                        )
                 for index, value in enumerate(document.get("genealogy", ())):
                     if value["relation"] == "recombines":
                         append(
@@ -6829,15 +6872,28 @@ class MissionInterface:
                             semantic_field="genealogy",
                             value=value,
                         )
-            elif kind == "context":
-                for index, value in enumerate(document["known_omissions"]):
-                    append(
-                        "unresolved",
-                        owner,
-                        json_pointer=f"/known_omissions/{index}",
-                        semantic_field="known_omissions",
-                        value=value,
-                    )
+        for pointer in self._authored_unresolved_pointers(current_owners):
+            owner_ref = pointer["owner_ref"]
+            owner = current_owners[
+                (str(owner_ref["kind"]), str(owner_ref["identity"]))
+            ]
+            json_pointer = str(pointer["json_pointer"])
+            tokens = json_pointer[1:].split("/")
+            pointed: Any = owner["document"]
+            for encoded in tokens:
+                token = encoded.replace("~1", "/").replace("~0", "~")
+                pointed = (
+                    pointed[int(token)]
+                    if isinstance(pointed, (list, tuple))
+                    else pointed[token]
+                )
+            append(
+                "unresolved",
+                owner,
+                json_pointer=json_pointer,
+                semantic_field=tokens[0],
+                value=pointed,
+            )
 
         for pointer in checkpoint_unresolved:
             owner_ref = pointer["owner_ref"]
@@ -7796,6 +7852,18 @@ class MissionInterface:
                 )
             result = {
                 "schema_version": HOST_SNAPSHOT_SCHEMA,
+                "authorization_cut": {
+                    "project_commit": int(metadata["current_project_commit"]),
+                    "current_root_digest": str(metadata["current_root_digest"]),
+                    "transition_head_digest": (
+                        None
+                        if metadata["transition_head_digest"] is None
+                        else str(metadata["transition_head_digest"])
+                    ),
+                    "canonical_authority_digest": str(
+                        metadata["canonical_authority_digest"]
+                    ),
+                },
                 "current_state": current_state,
                 "executive_orientation": orientation,
             }
@@ -7808,22 +7876,109 @@ class MissionInterface:
     ) -> Mapping[str, Any]:
         """Authorize one direct epoch before any Goal/thread is created."""
 
-        if not isinstance(binding, Mapping) or binding:
+        if (
+            not isinstance(binding, Mapping)
+            or set(binding) != {"expected_cut"}
+            or not isinstance(binding["expected_cut"], Mapping)
+        ):
             raise MissionInterfaceError(
                 "mission_host_bridge_request_invalid",
-                "direct epoch authorization carries no caller-authored fields.",
+                "direct epoch authorization requires one exact expected Store cut.",
             )
+        try:
+            expected_cut = deep_thaw(
+                validate_mission_host_authorization_cut(binding["expected_cut"])
+            )
+        except MissionOperationContractError as exc:
+            raise MissionInterfaceError(
+                "mission_host_bridge_request_invalid",
+                "direct epoch authorization expected Store cut is invalid.",
+            ) from exc
+
+        def commit_authorization(
+            *,
+            executive_epoch_id: str,
+            event: Any,
+        ) -> None:
+            creation_basis = (
+                "owner-authorized-rh-mission-start:" + event.digest_sha256
+            )
+            lease, writer_claim_owner = self._writer_lease_for_epoch_authorization(
+                expected_store_cut=expected_cut,
+            )
+            self._store.authorize_executive_epoch(
+                mission_id=self._mission_id,
+                executive_epoch_id=executive_epoch_id,
+                event=event,
+                lease=lease,
+                command_id="host-authorize-epoch:" + event.digest_sha256,
+                actor=_ACTOR,
+                expected_canonical_authority_digest=str(
+                    expected_cut["canonical_authority_digest"]
+                ),
+                expected_mission_host_store_cut=expected_cut,
+                atomic_writer_claim_owner=writer_claim_owner,
+                atomic_writer_claim_creation_basis=(
+                    creation_basis if writer_claim_owner is not None else None
+                ),
+            )
+
+        # Lost-response recovery is the only valid pre-existing-authorization
+        # route.  Reissue the exact persisted authorization command so its
+        # stored request digest proves the supplied cut; never adopt whichever
+        # active Epoch happens to be visible after an earlier standalone read.
+        active = self._store.read_active_executive_epoch(self._mission_id)
+        if active is not None:
+            try:
+                if tuple(item["event_kind"] for item in active) != ("authorized",):
+                    raise StaleCommandError(
+                        "Mission already has a materialized active Executive Epoch"
+                    )
+                authorized_document = active[0]["event"]
+                event = prepare_direct_executive_epoch_authorized_event(
+                    executive_epoch_id=str(active[0]["executive_epoch_id"]),
+                    mission_root=owner_revision_ref_from_mapping(
+                        authorized_document["mission_root"]
+                    ),
+                    predecessor_checkpoint=authorized_document[
+                        "predecessor_checkpoint"
+                    ],
+                )
+                commit_authorization(
+                    executive_epoch_id=str(active[0]["executive_epoch_id"]),
+                    event=event,
+                )
+            except (
+                CommandConflictError,
+                MissionHostStoreCutStaleError,
+                StaleCommandError,
+            ) as exc:
+                raise MissionInterfaceError(
+                    "mission_host_store_cut_stale",
+                    "The active Mission Epoch is not the exact authorization for "
+                    "this Host launch cut.",
+                ) from exc
+            return {
+                "executive_epoch_id": str(active[0]["executive_epoch_id"]),
+                "state": "authorized",
+            }
+
+        try:
+            self._store.validate_mission_host_store_cut(expected_cut)
+        except MissionHostStoreCutStaleError as exc:
+            raise MissionInterfaceError(
+                "mission_host_store_cut_stale",
+                "The Mission Store changed after Host launch construction.",
+            ) from exc
+        except (TypeError, ValueError) as exc:
+            raise MissionInterfaceError(
+                "mission_host_bridge_request_invalid",
+                "direct epoch authorization expected Store cut is invalid.",
+            ) from exc
         mission = self._require_mission()
         _validated_successor_mission_contract(mission)
         if mission["lifecycle"] != "active" or mission["effective"] is not True:
             raise StaleCommandError("cannot authorize an epoch for a fenced Mission")
-        active = self._store.read_active_executive_epoch(self._mission_id)
-        if active is not None:
-            return {
-                "executive_epoch_id": active[0]["executive_epoch_id"],
-                "state": str(active[-1]["event_kind"]),
-            }
-
         mission_mapping, _dependency = self._resolve_owner_selector(
             {"id": self._record_id("mission", self._mission_id)}
         )
@@ -7857,25 +8012,83 @@ class MissionInterface:
             mission_root=mission_root,
             predecessor_checkpoint=predecessor_checkpoint,
         )
-        metadata = self._store.read_metadata()
-        self._store.authorize_executive_epoch(
-            mission_id=self._mission_id,
-            executive_epoch_id=executive_epoch_id,
-            event=event,
-            lease=self._writer_lease_for_epoch_authorization(
-                creation_basis=(
-                    "owner-authorized-rh-mission-start:" + event.digest_sha256
-                )
-            ),
-            command_id="host-authorize-epoch:" + event.digest_sha256,
-            actor=_ACTOR,
-            expected_canonical_authority_digest=str(
-                metadata["canonical_authority_digest"]
-            ),
-        )
+        try:
+            commit_authorization(
+                executive_epoch_id=executive_epoch_id,
+                event=event,
+            )
+        except (
+            CommandConflictError,
+            MissionHostStoreCutStaleError,
+            StaleCommandError,
+        ) as exc:
+            raise MissionInterfaceError(
+                "mission_host_store_cut_stale",
+                "The Mission Store changed after Host launch construction.",
+            ) from exc
         return {
             "executive_epoch_id": executive_epoch_id,
             "state": "authorized",
+        }
+
+    def validate_suspended_epoch_cut_from_owner(
+        self,
+        binding: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Validate the exact bound Epoch and launch cut before a suspended resume."""
+
+        if not isinstance(binding, Mapping) or set(binding) != {
+            "expected_cut",
+            "executiveEpochId",
+            "rootThreadId",
+            "workspaceRoot",
+        }:
+            raise MissionInterfaceError(
+                "mission_host_bridge_request_invalid",
+                "suspended resume validation has the wrong closed shape.",
+            )
+        try:
+            expected_cut = validate_mission_host_authorization_cut(
+                binding["expected_cut"]
+            )
+            epoch_id = _require_text(
+                binding["executiveEpochId"], "executiveEpochId"
+            )
+            root_thread_id = _require_text(
+                binding["rootThreadId"], "rootThreadId"
+            )
+            workspace_root = _require_text(
+                binding["workspaceRoot"], "workspaceRoot"
+            )
+            with self._store.direct_recovery_read_scope():
+                self._store.validate_mission_host_store_cut(expected_cut)
+                chain = self._store.read_active_executive_epoch(self._mission_id)
+                if (
+                    chain is None
+                    or tuple(item["event_kind"] for item in chain)
+                    != ("authorized", "bound")
+                    or str(chain[0]["executive_epoch_id"]) != epoch_id
+                    or chain[-1]["event"].get("goal_thread_id") != root_thread_id
+                    or chain[-1]["event"].get("workspace_root") != workspace_root
+                ):
+                    raise StaleCommandError(
+                        "suspended resume no longer names the exact bound Executive Epoch"
+                    )
+        except (MissionHostStoreCutStaleError, StaleCommandError) as exc:
+            raise MissionInterfaceError(
+                "mission_host_store_cut_stale",
+                "The Mission Store changed after suspended launch construction.",
+            ) from exc
+        except (MissionOperationContractError, TypeError, ValueError) as exc:
+            raise MissionInterfaceError(
+                "mission_host_bridge_request_invalid",
+                "suspended resume expected Store cut is invalid.",
+            ) from exc
+        return {
+            "executive_epoch_id": epoch_id,
+            "root_thread_id": root_thread_id,
+            "state": "bound",
+            "cut_validated": True,
         }
 
     def bind_executive_epoch_from_owner(

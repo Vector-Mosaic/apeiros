@@ -51,6 +51,7 @@ import {
   type ExecutiveEpochBinding,
   type FormalAttemptRequest,
   type JsonObject,
+  type MissionAuthorizationCut,
   type MissionOwnerBridge,
 } from './mission-bridge.js'
 
@@ -217,6 +218,11 @@ export interface StoppedEpochReconciliationResult {
 
 type Sleep = (milliseconds: number) => Promise<void>
 type GoalWorkspaceAllocator = (workspaceRoot: string) => Promise<string>
+type BoundaryLifecycleObserver = (state: Readonly<{
+  boundaryStarted: boolean
+  fatalFenceCompleted: boolean
+  boundaryStopped: boolean
+}>) => void
 type GoalWorkspaceRelease =
   | 'removed'
   | 'already_absent'
@@ -234,6 +240,10 @@ type EpochRunResult =
       status: 'completed'
       reconstruction: JsonObject
       singleEpochCanaryTerminal: ReconstructedEpoch | null
+    }>
+  | Readonly<{
+      status: 'pre_effect_stale'
+      reconstruction: JsonObject
     }>
   | Readonly<{ status: 'usage_limited' }>
   | Readonly<{ status: 'operator_stop' }>
@@ -1710,7 +1720,7 @@ function modelMissionUsage(
   }
 }
 
-function materialCaptureHasOwnerCode(error: unknown, expectedCode: string): boolean {
+function bridgeHasOwnerCode(error: unknown, expectedCode: string): boolean {
   if (!(error instanceof MissionBridgeError)) {
     return false
   }
@@ -2149,7 +2159,8 @@ export interface MissionHostCurrentState {
 }
 
 export interface MissionHostSnapshot {
-  readonly schema_version: 'mathematical_research.mission_host_snapshot.v2'
+  readonly schema_version: 'mathematical_research.mission_host_snapshot.v3'
+  readonly authorization_cut: MissionAuthorizationCut
   readonly current_state: MissionHostCurrentState
   readonly executive_orientation: ExecutiveOrientation
 }
@@ -2219,8 +2230,8 @@ export function requireExecutiveOrientation(value: unknown): ExecutiveOrientatio
 }
 
 export function requireMissionHostSnapshot(value: unknown, config: MissionHostConfig): MissionHostSnapshot {
-  const snapshot = closedRecord(value, ['schema_version', 'current_state', 'executive_orientation'], 'Mission Host snapshot')
-  if (snapshot.schema_version !== 'mathematical_research.mission_host_snapshot.v2') {
+  const snapshot = closedRecord(value, ['schema_version', 'authorization_cut', 'current_state', 'executive_orientation'], 'Mission Host snapshot')
+  if (snapshot.schema_version !== 'mathematical_research.mission_host_snapshot.v3') {
     throw new Error('Mission Host snapshot is invalid')
   }
   const state = closedRecord(snapshot.current_state, [
@@ -2281,6 +2292,21 @@ export function requireMissionHostSnapshot(value: unknown, config: MissionHostCo
     typeof authority.canonical_authority_digest !== 'string' || !/^[0-9a-f]{64}$/.test(authority.canonical_authority_digest)) {
     throw new Error('Host canonical authority identities are invalid')
   }
+  const cut = closedRecord(snapshot.authorization_cut, [
+    'project_commit', 'current_root_digest', 'transition_head_digest',
+    'canonical_authority_digest',
+  ], 'Mission Host authorization cut') as unknown as MissionAuthorizationCut
+  if (
+    projectCommit(cut.project_commit, 'Host authorization cut project commit') !== observed ||
+    typeof cut.current_root_digest !== 'string' || !SHA256.test(cut.current_root_digest) ||
+    (cut.transition_head_digest !== null &&
+      (typeof cut.transition_head_digest !== 'string' || !SHA256.test(cut.transition_head_digest))) ||
+    typeof cut.canonical_authority_digest !== 'string' ||
+    !SHA256.test(cut.canonical_authority_digest) ||
+    cut.canonical_authority_digest !== authority.canonical_authority_digest
+  ) {
+    throw new Error('Mission Host authorization cut differs from its bounded current state')
+  }
   if (state.checkpoint !== null) {
     const checkpoint = closedRecord(state.checkpoint, ['reference', 'project_commit', 'authoring_epoch_id'], 'Host checkpoint')
     const reference = closedRecord(checkpoint.reference, ['checkpoint_id', 'payload_sha256'], 'Host checkpoint reference')
@@ -2303,8 +2329,9 @@ export function requireMissionHostSnapshot(value: unknown, config: MissionHostCo
       }
   requireCompactEpoch(state.latest_executive_epoch, compactCut, observed)
   epochFromReconstruction(state as unknown as JsonObject)
-  return { schema_version: 'mathematical_research.mission_host_snapshot.v2',
-    current_state: structuredClone(state), executive_orientation: orientation }
+  return { schema_version: 'mathematical_research.mission_host_snapshot.v3',
+    authorization_cut: structuredClone(cut), current_state: structuredClone(state),
+    executive_orientation: orientation }
 }
 
 export function constructHostContinuity(snapshot: MissionHostSnapshot, hostState: MissionHostState | null): HostContinuity {
@@ -4813,11 +4840,25 @@ export class MissionHost {
     workspaceRoot: string,
     run: (boundary: CodexEpochBoundary) => Promise<T>,
     signal?: AbortSignal,
+    observeLifecycle?: BoundaryLifecycleObserver,
   ): Promise<T> {
     if (this.activeBoundary) {
       throw new Error('RH Mission Host cannot own two Codex boundaries')
     }
-    const boundary = this.boundaryFactory.create(workspaceRoot, this.callbacks())
+    let boundary: CodexEpochBoundary
+    try {
+      boundary = this.boundaryFactory.create(workspaceRoot, this.callbacks())
+    } catch (error) {
+      // No boundary process or callback exists when construction itself fails;
+      // report the vacuous cleanup state so authorization-only reconciliation
+      // can release the exact unmaterialized workspace.
+      observeLifecycle?.({
+        boundaryStarted: false,
+        fatalFenceCompleted: true,
+        boundaryStopped: true,
+      })
+      throw error
+    }
     this.activeBoundary = boundary
     let failed = false
     let failure: unknown
@@ -4885,6 +4926,7 @@ export class MissionHost {
         failed = true
       }
     }
+    observeLifecycle?.({ boundaryStarted, fatalFenceCompleted, boundaryStopped })
     if (failed) {
       throw failure
     }
@@ -4913,14 +4955,36 @@ export class MissionHost {
     return active
   }
 
+  private async discardStalePlannedEpoch(active: ActiveGoalState): Promise<void> {
+    const state = this.requireState()
+    if (
+      active.phase !== 'planned' ||
+      active.threadId !== null ||
+      active.executiveEpochId !== null ||
+      state.activeGoal !== active ||
+      this.activeGoal !== active
+    ) {
+      throw new Error('stale launch discard requires the exact unmaterialized Host plan')
+    }
+    state.activeGoal = null
+    try {
+      await this.saveState()
+    } catch (error) {
+      state.activeGoal = active
+      throw error
+    }
+    this.activeGoal = null
+  }
+
   private async authorizeEpoch(
     active: ActiveGoalState,
+    expectedCut: MissionAuthorizationCut,
     signal?: AbortSignal,
   ): Promise<void> {
     if (active.phase !== 'planned' || active.executiveEpochId !== null) {
       throw new Error('Mission Host can authorize only its exact planned epoch')
     }
-    const authorized = await this.requireBridge().authorizeExecutiveEpoch(signal)
+    const authorized = await this.requireBridge().authorizeExecutiveEpoch(expectedCut, signal)
     if (
       !exactKeys(authorized, [
         'executive_epoch_id',
@@ -5760,13 +5824,13 @@ export class MissionHost {
       if (error instanceof MissionBridgeCancelledError) {
         throw error
       }
-      if (materialCaptureHasOwnerCode(error, 'mission_shared_integrity_failure')) {
+      if (bridgeHasOwnerCode(error, 'mission_shared_integrity_failure')) {
         throw new GoalEpochSharedAuthorityLossError(
           'native material capture detected shared Store/CAS integrity loss',
           { cause: error },
         )
       }
-      if (materialCaptureHasOwnerCode(error, 'mission_host_bridge_binding_mismatch')) {
+      if (bridgeHasOwnerCode(error, 'mission_host_bridge_binding_mismatch')) {
         throw new GoalEpochMissionConsistencyError(
           'native material capture differs from its retained Executive Epoch binding',
           { cause: error },
@@ -6087,7 +6151,13 @@ export class MissionHost {
   private async reconcileUnmaterializedStart(
     active: ActiveGoalState,
     failureReason: string,
-  ): Promise<Readonly<{ reconstruction: JsonObject; terminalized: boolean }>> {
+    releaseTerminalGoal = true,
+    expectedCut?: MissionAuthorizationCut,
+  ): Promise<Readonly<{
+    reconstruction: JsonObject
+    terminalized: boolean
+    cutStale: boolean
+  }>> {
     if (active.threadId !== null || !['planned', 'authorized'].includes(active.phase)) {
       throw new Error('unmaterialized-start reconciliation received a bound Goal')
     }
@@ -6103,18 +6173,56 @@ export class MissionHost {
       if (active.executiveEpochId !== null) {
         throw new Error('owner authorization disappeared during start reconciliation')
       }
-      await this.armTerminalGoalRelease(active)
-      return { reconstruction, terminalized: false }
+      if (releaseTerminalGoal) {
+        await this.armTerminalGoalRelease(active)
+      }
+      return { reconstruction, terminalized: false, cutStale: false }
     }
     if (active.executiveEpochId !== null && active.executiveEpochId !== epoch.executiveEpochId) {
       throw new Error('Host planned start differs from owner authorization')
     }
     if (['checkpointed', 'failed_before_checkpoint'].includes(epoch.state)) {
-      await this.armTerminalGoalRelease(active)
-      return { reconstruction, terminalized: true }
+      if (releaseTerminalGoal) {
+        await this.armTerminalGoalRelease(active)
+      }
+      return { reconstruction, terminalized: true, cutStale: false }
     }
     if (epoch.state !== 'authorized' || epoch.epochThreadId !== null) {
       throw new Error('unmaterialized Host start has a non-authorized owner lifecycle')
+    }
+    if (active.executiveEpochId === null) {
+      if (expectedCut === undefined) {
+        // A persisted plan does not retain a launch permit. After a crash we
+        // therefore cannot claim whichever authorization is now visible.
+        // Release only the local plan and leave the owner Epoch untouched.
+        if (releaseTerminalGoal) {
+          await this.armTerminalGoalRelease(active)
+        }
+        return { reconstruction, terminalized: false, cutStale: false }
+      }
+      let reissued: JsonObject
+      try {
+        reissued = await this.requireBridge().authorizeExecutiveEpoch(expectedCut)
+      } catch (error) {
+        if (bridgeHasOwnerCode(error, 'mission_host_store_cut_stale')) {
+          if (releaseTerminalGoal) {
+            await this.armTerminalGoalRelease(active)
+          }
+          return {
+            reconstruction: await this.readCurrentState(),
+            terminalized: false,
+            cutStale: true,
+          }
+        }
+        throw error
+      }
+      if (
+        !exactKeys(reissued, ['executive_epoch_id', 'state']) ||
+        reissued.state !== 'authorized' ||
+        reissued.executive_epoch_id !== epoch.executiveEpochId
+      ) {
+        throw new Error('authorization replay did not prove the visible owner Epoch')
+      }
     }
     active.executiveEpochId = epoch.executiveEpochId
     active.phase = 'authorized'
@@ -6132,8 +6240,14 @@ export class MissionHost {
     ) {
       throw new Error('owner reconstruction did not retain the authorization-only failure')
     }
-    await this.armTerminalGoalRelease(active)
-    return { reconstruction: terminalReconstruction, terminalized: true }
+    if (releaseTerminalGoal) {
+      await this.armTerminalGoalRelease(active)
+    }
+    return {
+      reconstruction: terminalReconstruction,
+      terminalized: true,
+      cutStale: false,
+    }
   }
 
   private async monitorEpoch(
@@ -6213,23 +6327,104 @@ export class MissionHost {
   ): Promise<EpochRunResult> {
     const snapshot = await this.hostSnapshot(signal)
     const workspaceRoot = prospectiveGoalWorkspacePath(this.config, randomUUID())
-    const launch = inspectMissionGoalLaunch(this.config, snapshot, workspaceRoot, this.requireState())
+    const launch = inspectMissionGoalLaunch(
+      this.config,
+      snapshot,
+      workspaceRoot,
+      this.requireState(),
+    )
     requireMissionLaunchCompatibility(launch.compatibility)
-    if (snapshot.current_state.observed_project_commit !== reconstruction.observed_project_commit || this.requireState().activeGoal !== null) {
+    if (
+      snapshot.current_state.observed_project_commit !== reconstruction.observed_project_commit ||
+      this.requireState().activeGoal !== null
+    ) {
       throw new Error('Mission launch changed during pre-effect construction')
     }
-    const objective = launch.request.objective
     this.closeoutOnly = launch.construction.closeout_only
-    const planned = await this.planEpoch(objective, workspaceRoot)
+    const planned = await this.planEpoch(launch.request.objective, workspaceRoot)
+    if (signal?.aborted) {
+      await this.discardStalePlannedEpoch(planned)
+      return { status: 'operator_stop' }
+    }
     try {
+      await this.authorizeEpoch(planned, snapshot.authorization_cut, signal)
+    } catch (error) {
+      if (bridgeHasOwnerCode(error, 'mission_host_store_cut_stale')) {
+        try {
+          await this.discardStalePlannedEpoch(planned)
+        } catch (reconciliationError) {
+          throw new AggregateError(
+            [error, reconciliationError],
+            'Stale Goal authorization failed and its exact local plan could not be discarded',
+          )
+        }
+        if (signal?.aborted) {
+          return { status: 'operator_stop' }
+        }
+        return {
+          status: 'pre_effect_stale',
+          reconstruction: await this.readCurrentState(signal),
+        }
+      }
+      const reason = signal?.aborted
+        ? isExplicitForceStop(signal) || this.explicitForceStopRequested
+          ? 'explicit_force_stop'
+          : 'operator_stop'
+      : 'turn_start_failure'
+      try {
+        const reconciled = await this.reconcileUnmaterializedStart(
+          planned,
+          reason,
+          true,
+          snapshot.authorization_cut,
+        )
+        if (reconciled.cutStale) {
+          if (signal?.aborted) {
+            return { status: 'operator_stop' }
+          }
+          return {
+            status: 'pre_effect_stale',
+            reconstruction: reconciled.reconstruction,
+          }
+        }
+        if (
+          !reconciled.terminalized &&
+          !missionIsEffective(reconciled.reconstruction)
+        ) {
+          return {
+            status: 'completed',
+            reconstruction: reconciled.reconstruction,
+            singleEpochCanaryTerminal: null,
+          }
+        }
+      } catch (reconciliationError) {
+        throw new AggregateError(
+          [error, reconciliationError],
+          'Goal authorization failed and exact planned-state reconciliation failed',
+        )
+      }
+      throw error
+    }
+    try {
+      if (signal?.aborted) {
+        throw new GoalEpochCancelledError(
+          'Goal workspace allocation',
+          signal.reason,
+        )
+      }
       const allocated = await this.allocateGoalWorkspace(workspaceRoot)
       if (allocated !== workspaceRoot) {
         throw new Error('Goal allocator changed the measured prospective workspace')
       }
       await requireFreshGoalWorkspace(this.config, workspaceRoot)
     } catch (error) {
+      const reason = signal?.aborted
+        ? isExplicitForceStop(signal) || this.explicitForceStopRequested
+          ? 'explicit_force_stop'
+          : 'operator_stop'
+        : 'turn_start_failure'
       try {
-        await this.reconcileUnmaterializedStart(planned, 'turn_start_failure')
+        await this.reconcileUnmaterializedStart(planned, reason)
       } catch (reconciliationError) {
         throw new AggregateError(
           [error, reconciliationError],
@@ -6238,13 +6433,16 @@ export class MissionHost {
       }
       throw error
     }
-    let runExecutiveEpochId: string | null = null
+    let runExecutiveEpochId: string | null = planned.executiveEpochId
     let runRootThreadId: string | null = null
-    const result = await this.withBoundary<EpochMonitorResult>(workspaceRoot, async (boundary) => {
+    let boundaryCallbackEntered = false
+    let boundaryCleanupCompleted = false
+    let result: EpochMonitorResult
+    try {
+      result = await this.withBoundary<EpochMonitorResult>(workspaceRoot, async (boundary) => {
+      boundaryCallbackEntered = true
       let identity: BoundedGoalEpochIdentity
       try {
-        await this.authorizeEpoch(planned, signal)
-        runExecutiveEpochId = planned.executiveEpochId
         identity = await boundary.startBoundedGoalEpoch(
           launch.request,
           signal,
@@ -6271,7 +6469,11 @@ export class MissionHost {
               ? 'explicit_force_stop'
               : 'operator_stop'
             : 'turn_start_failure'
-          let reconciled: Readonly<{ reconstruction: JsonObject; terminalized: boolean }>
+          let reconciled: Readonly<{
+            reconstruction: JsonObject
+            terminalized: boolean
+            cutStale: boolean
+          }>
           try {
             reconciled = await this.reconcileUnmaterializedStart(active, reason)
           } catch (reconciliationError) {
@@ -6335,7 +6537,37 @@ export class MissionHost {
         }
         throw error
       }
-    }, signal)
+      }, signal, (lifecycle) => {
+        boundaryCleanupCompleted =
+          lifecycle.fatalFenceCompleted && lifecycle.boundaryStopped
+      })
+    } catch (error) {
+      if (
+        !boundaryCallbackEntered &&
+        this.activeGoal === planned &&
+        planned.phase === 'authorized' &&
+        planned.threadId === null
+      ) {
+        try {
+          const reason = signal?.aborted
+            ? isExplicitForceStop(signal) || this.explicitForceStopRequested
+              ? 'explicit_force_stop'
+              : 'operator_stop'
+            : 'turn_start_failure'
+          await this.reconcileUnmaterializedStart(
+            planned,
+            reason,
+            boundaryCleanupCompleted,
+          )
+        } catch (reconciliationError) {
+          throw new AggregateError(
+            [error, reconciliationError],
+            'Goal boundary failed before identity materialization and reconciliation failed',
+          )
+        }
+      }
+      throw error
+    }
     if (result.status !== 'completed') {
       return result
     }
@@ -6367,34 +6599,196 @@ export class MissionHost {
     }
     const rootThreadId = boundThreadId(active)
     const executiveEpochId = requiredText(active.executiveEpochId, 'suspended executiveEpochId')
-    const snapshot = await this.hostSnapshot(signal)
-    if (snapshot.current_state.observed_project_commit !== reconstruction.observed_project_commit) {
-      throw new Error('Suspended Mission changed during pre-effect construction')
+    let currentReconstruction = reconstruction
+    let selectedLaunch: ReturnType<typeof inspectMissionGoalLaunch> | null = null
+    let selectedCut: MissionAuthorizationCut | null = null
+    let preEffectRetryConsumed = false
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const snapshot = await this.hostSnapshot(signal)
+      if (
+        snapshot.current_state.observed_project_commit !==
+        currentReconstruction.observed_project_commit
+      ) {
+        if (attempt === 1) {
+          throw new Error(
+            'Suspended Mission changed again during the one ordinary pre-effect retry',
+          )
+        }
+        preEffectRetryConsumed = true
+        currentReconstruction = await this.readCurrentState(signal)
+        continue
+      }
+      const epoch = epochFromReconstruction(currentReconstruction)
+      if (
+        epoch?.state !== 'bound' ||
+        epoch.executiveEpochId !== executiveEpochId ||
+        epoch.epochThreadId !== rootThreadId
+      ) {
+        throw new Error('owner reconstruction cannot identify the exact suspended epoch')
+      }
+      const launch = inspectMissionGoalLaunch(
+        this.config,
+        snapshot,
+        active.workspaceRoot,
+        this.requireState(),
+      )
+      requireMissionLaunchCompatibility(launch.compatibility)
+      if (launch.request.objective !== active.objective) {
+        throw new Error('current Mission request differs from the suspended Goal objective')
+      }
+      try {
+        const validatedCut = await this.requireBridge().validateSuspendedEpochCut(
+          {
+            expectedCut: snapshot.authorization_cut,
+            executiveEpochId,
+            rootThreadId,
+            workspaceRoot: active.workspaceRoot,
+          },
+          signal,
+        )
+        if (
+          !exactKeys(validatedCut, [
+            'executive_epoch_id',
+            'root_thread_id',
+            'state',
+            'cut_validated',
+          ]) ||
+          validatedCut.executive_epoch_id !== executiveEpochId ||
+          validatedCut.root_thread_id !== rootThreadId ||
+          validatedCut.state !== 'bound' ||
+          validatedCut.cut_validated !== true
+        ) {
+          throw new Error('Mission owner returned the wrong suspended Epoch cut validation')
+        }
+        selectedLaunch = launch
+        selectedCut = snapshot.authorization_cut
+        break
+      } catch (error) {
+        if (
+          !bridgeHasOwnerCode(error, 'mission_host_store_cut_stale') ||
+          attempt === 1
+        ) {
+          throw error
+        }
+        preEffectRetryConsumed = true
+        currentReconstruction = await this.readCurrentState(signal)
+      }
     }
-    const epoch = epochFromReconstruction(reconstruction)
-    if (
-      epoch?.state !== 'bound' ||
-      epoch.executiveEpochId !== executiveEpochId ||
-      epoch.epochThreadId !== rootThreadId
-    ) {
-      throw new Error('owner reconstruction cannot identify the exact suspended epoch')
+    if (selectedLaunch === null || selectedCut === null) {
+      throw new Error('suspended Goal cut validation did not converge')
     }
-    const launch = inspectMissionGoalLaunch(this.config, snapshot, active.workspaceRoot, this.requireState())
-    requireMissionLaunchCompatibility(launch.compatibility)
-    if (launch.request.objective !== active.objective) {
-      throw new Error('current Mission request differs from the suspended Goal objective')
-    }
+    let launch = selectedLaunch
+    let authorizationCut = selectedCut
     this.activeGoal = active
     this.historicalEpochBindings.set(rootThreadId, executiveEpochId)
     this.closeoutOnly = launch.construction.closeout_only
     return this.withBoundary(active.workspaceRoot, async (boundary) => {
-      // `registered` opens only the Host-side callback lane. The boundary still
-      // denies tools until the resumed Goal emits its next turn/started event.
-      // Keep the suspension reason durable until activation succeeds. A crash
-      // before that point is recovered by finishing suspension, never by
-      // treating the owner-bound epoch as an ordinary dead runner.
-      active.phase = 'registered'
-      await this.saveState()
+      const validateSelectedCut = async (): Promise<void> => {
+        const validatedCut = await this.requireBridge().validateSuspendedEpochCut(
+          {
+            expectedCut: authorizationCut,
+            executiveEpochId,
+            rootThreadId,
+            workspaceRoot: active.workspaceRoot,
+          },
+          signal,
+        )
+        if (
+          !exactKeys(validatedCut, [
+            'executive_epoch_id',
+            'root_thread_id',
+            'state',
+            'cut_validated',
+          ]) ||
+          validatedCut.executive_epoch_id !== executiveEpochId ||
+          validatedCut.root_thread_id !== rootThreadId ||
+          validatedCut.state !== 'bound' ||
+          validatedCut.cut_validated !== true
+        ) {
+          throw new Error('Mission owner returned the wrong suspended Epoch cut validation')
+        }
+      }
+      const refreshSelectedLaunch = async (): Promise<void> => {
+        currentReconstruction = await this.readCurrentState(signal)
+        const snapshot = await this.hostSnapshot(signal)
+        if (
+          snapshot.current_state.observed_project_commit !==
+          currentReconstruction.observed_project_commit
+        ) {
+          throw new Error(
+            'Suspended Mission changed again during the one ordinary pre-effect retry',
+          )
+        }
+        const epoch = epochFromReconstruction(currentReconstruction)
+        if (
+          epoch?.state !== 'bound' ||
+          epoch.executiveEpochId !== executiveEpochId ||
+          epoch.epochThreadId !== rootThreadId
+        ) {
+          throw new Error('owner reconstruction cannot identify the exact suspended epoch')
+        }
+        const refreshedLaunch = inspectMissionGoalLaunch(
+          this.config,
+          snapshot,
+          active.workspaceRoot,
+          this.requireState(),
+        )
+        requireMissionLaunchCompatibility(refreshedLaunch.compatibility)
+        if (refreshedLaunch.request.objective !== active.objective) {
+          throw new Error('current Mission request differs from the suspended Goal objective')
+        }
+        launch = refreshedLaunch
+        authorizationCut = snapshot.authorization_cut
+        this.closeoutOnly = launch.construction.closeout_only
+      }
+      // Boundary construction and the durable registered-state save can each
+      // yield long enough for the Store cut to move.  Validate after both and
+      // rebuild through the ordinary gates at most once overall.  A stale cut
+      // after registration is put back into its exact suspension before any
+      // provider call.
+      while (true) {
+        try {
+          await validateSelectedCut()
+        } catch (error) {
+          if (
+            !bridgeHasOwnerCode(error, 'mission_host_store_cut_stale') ||
+            preEffectRetryConsumed
+          ) {
+            throw error
+          }
+          preEffectRetryConsumed = true
+          await refreshSelectedLaunch()
+          continue
+        }
+        // `registered` opens only the Host-side callback lane. The boundary
+        // still denies tools until the resumed Goal emits its next turn/started
+        // event. Keep the suspension reason durable until activation succeeds.
+        active.phase = 'registered'
+        await this.saveState()
+        try {
+          await validateSelectedCut()
+        } catch (error) {
+          active.phase = 'suspended'
+          try {
+            await this.saveState()
+          } catch (restoreError) {
+            throw new AggregateError(
+              [error, restoreError],
+              'Suspended Goal cut validation failed and suspension restoration failed',
+            )
+          }
+          if (
+            !bridgeHasOwnerCode(error, 'mission_host_store_cut_stale') ||
+            preEffectRetryConsumed
+          ) {
+            throw error
+          }
+          preEffectRetryConsumed = true
+          await refreshSelectedLaunch()
+          continue
+        }
+        break
+      }
       const usageGeneration = this.usageLimitedGeneration
       const recovery = {
         phase: 'registered' as const,
@@ -6796,6 +7190,7 @@ export class MissionHost {
     if (pendingCheckpointStop) {
       return pendingCheckpointStop
     }
+    let preEffectStaleRetryAvailable = true
     while (!signal?.aborted) {
       const result = await this.runEpoch(reconstruction, signal)
       if (result.status === 'operator_stop') {
@@ -6805,9 +7200,9 @@ export class MissionHost {
         return { status: 'usage_limited' }
       }
       reconstruction = result.reconstruction
-      const singleEpochStop = await this.stopAfterSingleEpochIfRequested(
-        result.singleEpochCanaryTerminal,
-      )
+      const singleEpochStop = result.status === 'completed'
+        ? await this.stopAfterSingleEpochIfRequested(result.singleEpochCanaryTerminal)
+        : null
       if (!missionIsEffective(reconstruction)) {
         this.publishSemanticStop(reconstruction)
         return { status: 'stopped_semantically' }
@@ -6820,6 +7215,25 @@ export class MissionHost {
       if (checkpointStop) {
         return checkpointStop
       }
+      if (result.status === 'pre_effect_stale') {
+        const freshEpoch = epochFromReconstruction(reconstruction)
+        if (
+          freshEpoch?.state === 'authorized' ||
+          freshEpoch?.state === 'bound'
+        ) {
+          throw new Error(
+            'Mission changed to an active Executive Epoch during pre-effect authorization',
+          )
+        }
+        if (!preEffectStaleRetryAvailable) {
+          throw new Error(
+            'Mission Store cut changed again during the one ordinary pre-effect retry',
+          )
+        }
+        preEffectStaleRetryAvailable = false
+        continue
+      }
+      preEffectStaleRetryAvailable = true
       if (singleEpochStop) {
         return singleEpochStop
       }

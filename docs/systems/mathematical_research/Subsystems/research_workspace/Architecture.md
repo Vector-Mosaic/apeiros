@@ -449,6 +449,36 @@ Complete audit reconstructs the entire projection from durable Store rows and
 compares exact membership and state. This derived projection is neither a
 semantic owner nor permission to trust unselected history.
 
+Exact-cut Capture coverage uses one narrowly separate persistent authenticated
+AVL because the mutable current-dependency tree cannot preserve historical
+cursor roots. Its logical identity is
+`(mission_id, capture_id, artifact_ordinal)` and, at each committed root, every
+raw artifact present by that cut has one logical entry, including pending
+artifacts with count zero. The value is the number of distinct then-current
+coverers: complete-artifact sources of the selected Evidence head plus current
+annotation heads that are active, name an existing artifact ordinal, and
+declare complete-artifact coverage. One Evidence owner
+counts once per artifact regardless of duplicate source rows. Evidence and
+annotation revisions derive only their exact old/new scope delta. The writer
+path-copies affected search paths, persists immutable content-addressed nodes,
+and binds the resulting root and exact artifact cardinality through the same
+transition journal and root6 commit atomically with the owner rows.
+
+Capture pagination reads the tree root authenticated at the cursor's exact
+project commit and performs keyed membership checks for only selected
+artifacts. That makes both zero-count noncoverage and positive coverage stable
+across later writes without current Evidence-head enumeration. It retains the
+existing opaque v2 stateless horizon-and-seek continuation: the first page
+binds the cut, root, and horizon, and later pages persist no cursor-session
+state. Full audit
+independently replays owner/head transitions once, compares every historical
+root/count, and validates the structurally shared node union for ownership,
+global ordering, balance, summaries, cardinality, and reachability. Schema9-to-
+10 migration constructs the first complete tree once during verified migration;
+native root6 genesis uses the project-bound empty root. This derived custody
+projection is not Evidence, mathematical state, a readiness/review result,
+checkpoint state, or another journal/lifecycle.
+
 Still-current typed heads inherited by verified offline9-to-10 migration require
 an authenticated current `inherited_current_head` marker plus an indexed member
 of that transition's complete schema9 source-cut frontier. Each member binds its
@@ -466,7 +496,8 @@ so every commit-zero owner head is invalid.
 Root6 is one incremental authenticated transition commitment and stale-state
 token. Its fixed-size body binds current metadata, the previous project root,
 and the current transition digest; that transition digest binds the current
-dependency root/count. Genesis, ordinary commits, canonical rebind,
+dependency and Capture-coverage roots/counts. Genesis, ordinary commits,
+canonical rebind,
 and the schema/root transition use that same meaning without an owner or
 auxiliary inventory in the root body. The existing project commits,
 transition journal, command results, and root-contract transition table retain
@@ -1092,9 +1123,11 @@ launches it; recovery itself never dispatches.
 The [orientation decision](../../../../adr/20260902_mathematical_research_executive_orientation.md)
 preserves every existing owner and the complete explicit
 `mathematical_research.direct_mission_reconstruction.v4` result. A private
-`mathematical_research.mission_host_snapshot.v2` wrapper contains exactly
-`schema_version`, bounded `current_state`, and `executive_orientation`. Its
-components are assembled under one held immutable Store read scope, without
+`mathematical_research.mission_host_snapshot.v3` wrapper contains exactly
+`schema_version`, a closed `authorization_cut`, bounded `current_state`, and
+`executive_orientation`. The cut binds project commit, current-root digest,
+transition-head digest, and canonical-authority digest from that same snapshot.
+Its components are assembled under one held immutable Store read scope, without
 nested scopes, writer acquisition, migration or new persisted state. The
 reconstruct action retains its v4 response and exact optional selected-readback
 meaning, but routine current, launch, and resume never build or fall back to it.

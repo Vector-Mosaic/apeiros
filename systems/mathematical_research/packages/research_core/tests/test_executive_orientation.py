@@ -583,11 +583,20 @@ class ExecutiveOrientationTests(unittest.TestCase):
         self.assertEqual(scope.call_count, 1)
         self.assertEqual(
             set(wrapped),
-            {"schema_version", "current_state", "executive_orientation"},
+            {
+                "schema_version",
+                "authorization_cut",
+                "current_state",
+                "executive_orientation",
+            },
         )
         self.assertEqual(
             wrapped["schema_version"],
-            "mathematical_research.mission_host_snapshot.v2",
+            "mathematical_research.mission_host_snapshot.v3",
+        )
+        self.assertEqual(
+            wrapped["authorization_cut"]["project_commit"],
+            wrapped["current_state"]["observed_project_commit"],
         )
         self.assertEqual(
             wrapped["current_state"]["observed_project_commit"],

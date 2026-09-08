@@ -159,6 +159,7 @@ class _RetainedFixture:
             ),
             predecessor_checkpoint=None,
         )
+        authorization_metadata = self.store.read_metadata()
         self.store.authorize_executive_epoch(
             mission_id=_MISSION,
             executive_epoch_id=self.epoch_id,
@@ -167,6 +168,20 @@ class _RetainedFixture:
             command_id="retained.epoch.authorize",
             actor="retained-fixture",
             expected_canonical_authority_digest=self.authority_digest,
+            expected_mission_host_store_cut={
+                "project_commit": int(
+                    authorization_metadata["current_project_commit"]
+                ),
+                "current_root_digest": str(
+                    authorization_metadata["current_root_digest"]
+                ),
+                "transition_head_digest": authorization_metadata[
+                    "transition_head_digest"
+                ],
+                "canonical_authority_digest": str(
+                    authorization_metadata["canonical_authority_digest"]
+                ),
+            },
         )
         self.store.bind_executive_epoch(
             mission_id=_MISSION,

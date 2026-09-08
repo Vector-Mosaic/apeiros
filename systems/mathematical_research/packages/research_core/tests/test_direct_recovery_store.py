@@ -85,7 +85,9 @@ class DirectRecoveryStoreTests(unittest.TestCase):
     def test_cut_selects_at_cut_heads_and_only_later_transition_facts(self) -> None:
         goal_workspace = Path(self.temporary.name) / "cut-goal"
         goal_workspace.mkdir()
-        authorized = self.interface.authorize_executive_epoch_from_owner({})
+        authorized = self.interface.authorize_executive_epoch_from_owner(
+            {"expected_cut": self.interface.host_snapshot()["authorization_cut"]}
+        )
         self.interface.bind_executive_epoch_from_owner(
             {
                 "executiveEpochId": authorized["executive_epoch_id"],
@@ -137,7 +139,9 @@ class DirectRecoveryStoreTests(unittest.TestCase):
         goal_workspace = Path(self.temporary.name) / "goal"
         goal_workspace.mkdir()
         goal_thread_id = "goal-thread:direct-recovery"
-        authorized = self.interface.authorize_executive_epoch_from_owner({})
+        authorized = self.interface.authorize_executive_epoch_from_owner(
+            {"expected_cut": self.interface.host_snapshot()["authorization_cut"]}
+        )
         epoch_id = str(authorized["executive_epoch_id"])
         self.interface.bind_executive_epoch_from_owner(
             {

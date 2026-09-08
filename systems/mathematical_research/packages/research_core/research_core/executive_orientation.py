@@ -44,7 +44,7 @@ from .workspace_store import (
 
 
 ORIENTATION_SCHEMA = "mathematical_research.executive_orientation.v1"
-HOST_SNAPSHOT_SCHEMA = "mathematical_research.mission_host_snapshot.v2"
+HOST_SNAPSHOT_SCHEMA = "mathematical_research.mission_host_snapshot.v3"
 _REF_KEYS = {"kind", "identity", "revision", "payload_sha256"}
 _STRATEGY_FIELDS = (
     "mission_continuation",

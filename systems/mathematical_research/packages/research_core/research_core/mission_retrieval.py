@@ -179,9 +179,45 @@ def change_descriptors_in_snapshot(service: Any, facts: Mapping[str, Any] | None
             events.setdefault(key, set()).add("new" if int(row["revision"]) == 1 else "advanced")
         for row in event["retired_heads"]:
             events.setdefault((str(row["kind"]), str(row["object_id"])), set()).add("retired")
+    for row in facts["retained_history"]:
+        if (
+            row["source_family"] == "capture_annotations"
+            and baseline < int(row["project_commit"]) <= cut
+        ):
+            events.setdefault(
+                ("capture-annotation", str(row["identity"])),
+                set(),
+            ).add("new" if int(row["revision"]) == 1 else "advanced")
+    capture_origins = {
+        str(row["capture_id"]): row
+        for row in facts.get("raw_capture_origins", ())
+        if row["mission_id"] == service._mission_id
+        and int(row["project_commit"]) <= cut
+    }
+    for capture_id, row in capture_origins.items():
+        if baseline < int(row["project_commit"]):
+            events.setdefault(("capture", capture_id), set()).add("new")
     result = []
     for (kind, identity), changes in sorted(events.items()):
-        if kind not in OWNER_KINDS:
+        if kind not in {*OWNER_KINDS, "capture", "capture-annotation"}:
+            continue
+        if kind == "capture":
+            if identity not in capture_origins:
+                continue
+            handle = _handle("capture", identity)
+            result.append(
+                {
+                    "kind": kind,
+                    "id": handle,
+                    "before_handle": None,
+                    "current_handle": handle,
+                    "changes": [
+                        value
+                        for value in ("new", "advanced", "retired")
+                        if value in changes
+                    ],
+                }
+            )
             continue
         revision = after.get((kind, identity), before.get((kind, identity)))
         if revision is None:
@@ -416,6 +452,708 @@ def _filtered_captures(service: Any, selection: Mapping[str, Any], facts: Mappin
         yield item
 
 
+_NATIVE_OWNER_ORDER = (
+    "branch",
+    "candidate",
+    "capture-annotation",
+    "context",
+    "evidence",
+    "mission",
+    "session",
+    "strategy",
+)
+_NATIVE_HORIZON_KEYS = (*_NATIVE_OWNER_ORDER, "capture")
+
+
+def _native_position(
+    value: int | str | None,
+) -> tuple[Mapping[str, int] | None, Mapping[str, Any] | None]:
+    if value is None:
+        return None, None
+    if not isinstance(value, str):
+        _error(
+            "mission_retrieval_cursor_invalid",
+            "The native root query cursor does not carry a seek continuation.",
+        )
+    try:
+        position = json.loads(value)
+    except (TypeError, ValueError):
+        _error(
+            "mission_retrieval_cursor_invalid",
+            "The native root query cursor has an invalid seek continuation.",
+        )
+    if (
+        not isinstance(position, Mapping)
+        or set(position) != {"horizon", "seek"}
+        or not isinstance(position["horizon"], Mapping)
+        or set(position["horizon"]) != set(_NATIVE_HORIZON_KEYS)
+        or position["seek"] is not None
+        and not isinstance(position["seek"], Mapping)
+    ):
+        _error(
+            "mission_retrieval_cursor_invalid",
+            "The native root query cursor has an invalid seek continuation.",
+        )
+    horizon: dict[str, int] = {}
+    for key in _NATIVE_HORIZON_KEYS:
+        item = position["horizon"][key]
+        if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+            _error(
+                "mission_retrieval_cursor_invalid",
+                "The native root query cursor has an invalid key horizon.",
+            )
+        horizon[key] = item
+    return horizon, position["seek"]
+
+
+def _seal_native_position(
+    horizon: Mapping[str, int],
+    seek: Mapping[str, Any],
+) -> str:
+    return canonical_json_bytes(
+        {"horizon": deep_thaw(horizon), "seek": deep_thaw(seek)}
+    ).decode("utf-8")
+
+
+def _native_owner_candidates(
+    service: Any,
+    *,
+    kinds: set[str],
+    cut: int,
+    horizon: Mapping[str, int],
+    after: Mapping[str, Any] | None,
+) -> Iterator[tuple[Mapping[str, Any] | None, Mapping[str, Any]]]:
+    requested = tuple(kind for kind in _NATIVE_OWNER_ORDER if kind in kinds)
+    if not requested:
+        return
+    continuation = after
+    while True:
+        page = service._store.read_root_owner_page(
+            kinds=requested,
+            cut_project_commit=cut,
+            horizon=horizon,
+            after=continuation,
+            limit=1,
+        )
+        scanned = page["scanned_through"]
+        if scanned is None:
+            return
+        key = {
+            "kind": str(scanned["kind"]),
+            "rowid": int(scanned["rowid"]),
+            "identity": str(scanned["identity"]),
+        }
+        eligible: Mapping[str, Any] | None = None
+        for record in page["records"]:
+            owner = deep_thaw(record["owner"])
+            if (
+                owner is not None
+                and owner.get("mission_id") == service._mission_id
+                and owner.get("recovery_internal") is None
+            ):
+                eligible = owner
+        yield eligible, key
+        continuation = page["next_after"]
+        if continuation is None:
+            return
+
+
+def _native_capture_descriptor(
+    service: Any,
+    material: Mapping[str, Any],
+    *,
+    checkpoint: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    from .executive_orientation import failed_output_is_relevant
+
+    record = material["record"]
+    capture_id = str(material["capture_id"])
+    origin_commit = int(material["origin_project_commit"])
+    epoch = record["executive_epoch_id"]
+    terminal = material["terminal"]
+    terminal_kind = None if terminal is None else str(terminal["event_kind"])
+    terminal_commit = (
+        None if terminal is None else int(terminal["project_commit_no"])
+    )
+    baseline = 0 if checkpoint is None else int(checkpoint["project_commit_no"])
+    late = (
+        "unbound_to_epoch"
+        if epoch is None
+        else "epoch_not_terminal"
+        if terminal is None
+        else "at_or_before_terminal"
+        if origin_commit <= terminal_commit
+        else "after_failed_terminal"
+        if terminal_kind == "failed_before_checkpoint"
+        else "after_checkpoint_terminal"
+    )
+    artifacts = [
+        {
+            "handle": f"capture-artifact:{capture_id}#{item['ordinal']}",
+            "ordinal": int(item["ordinal"]),
+            "role": str(item["role"]),
+            "logical_name": str(item["logical_name"]),
+            "pending": bool(item["pending"]),
+        }
+        for item in material["artifacts"]
+    ]
+    pending = any(item["pending"] for item in artifacts)
+    lineage = service._native_capture_lineage(record)
+    root_thread = record.get("provenance", {}).get("root_thread_id")
+    if isinstance(root_thread, str) and root_thread:
+        lineage = {**(lineage or {}), "root_thread_id": root_thread}
+    return {
+        "id": _handle("capture", capture_id),
+        "kind": "capture",
+        "title": str(record["assignment_id"]),
+        "capture_kind": str(record["capture_kind"]),
+        "origin_epoch_id": epoch,
+        "origin_epoch_state": terminal_kind
+        or ("unbound_to_epoch" if epoch is None else "epoch_not_terminal"),
+        "late_classification": late,
+        "cut_relation": (
+            "no_checkpoint"
+            if checkpoint is None
+            else "at_or_before_latest_checkpoint"
+            if origin_commit <= baseline
+            else "after_latest_checkpoint"
+        ),
+        "pending_state": "current_pending" if pending else "fully_covered",
+        "native_lineage": lineage,
+        "artifacts": artifacts,
+        "failed_interval_or_late_output": failed_output_is_relevant(
+            capture_kind=str(record["capture_kind"]),
+            origin_commit=origin_commit,
+            terminal_kind=terminal_kind,
+            terminal_commit=terminal_commit,
+            baseline_commit=baseline,
+            pending=pending,
+        ),
+        "trust_class": "custody_descriptor",
+        "completeness": "descriptor",
+    }
+
+
+def _native_capture_candidates(
+    service: Any,
+    *,
+    cut: int,
+    checkpoint: Mapping[str, Any] | None,
+    horizon: Mapping[str, int],
+    after: Mapping[str, Any] | None,
+) -> Iterator[tuple[dict[str, Any] | None, Mapping[str, Any]]]:
+    continuation = after
+    while True:
+        page = service._store.read_root_capture_page(
+            mission_id=service._mission_id,
+            cut_project_commit=cut,
+            horizon=horizon,
+            after=continuation,
+            limit=1,
+        )
+        scanned = page["scanned_through"]
+        if scanned is None:
+            return
+        descriptor = None
+        for material in page["records"]:
+            descriptor = _native_capture_descriptor(
+                service,
+                material,
+                checkpoint=checkpoint,
+            )
+        key = {"rowid": int(scanned["rowid"]), "identity": str(scanned["identity"])}
+        yield descriptor, key
+        continuation = page["next_after"]
+        if continuation is None:
+            return
+
+
+def _native_capture_matches(
+    selection: Mapping[str, Any],
+    item: Mapping[str, Any],
+) -> bool:
+    if (
+        selection["view"] == "failed_interval_or_late_output"
+        and not item["failed_interval_or_late_output"]
+    ):
+        return False
+    if any(
+        key in selection and item[field] not in selection[key]
+        for key, field in (
+            ("epoch_ids", "origin_epoch_id"),
+            ("capture_kinds", "capture_kind"),
+            ("origin_epoch_states", "origin_epoch_state"),
+            ("late_classifications", "late_classification"),
+        )
+    ):
+        return False
+    if any(
+        selection[key] != "any" and item[key] != selection[key]
+        for key in ("cut_relation", "pending_state")
+    ):
+        return False
+    lineage = item["native_lineage"] or {}
+    if "thread_ids" in selection and not set(selection["thread_ids"]) & set(
+        lineage.values()
+    ):
+        return False
+    return selection.get("query", "").casefold() in canonical_json_bytes(
+        item
+    ).decode("utf-8").casefold()
+
+
+def _native_discovery(
+    service: Any,
+    selection: Mapping[str, Any],
+    *,
+    cut: int,
+    checkpoint: Mapping[str, Any] | None,
+    horizon: Mapping[str, int],
+    position: Mapping[str, Any] | None,
+) -> Iterator[tuple[dict[str, Any] | None, Mapping[str, Any]]]:
+    if position is not None and (
+        set(position) != {"phase", "after"}
+        or position["phase"] not in {"owners", "captures"}
+    ):
+        _error(
+            "mission_retrieval_cursor_invalid",
+            "The root discovery cursor has an invalid seek continuation.",
+        )
+    kinds = set(selection["kinds"])
+    mode = str(selection["mode"])
+    phase = "owners" if position is None else str(position["phase"])
+    if phase == "owners":
+        after = None if position is None else position["after"]
+        if after is not None and (
+            not isinstance(after, Mapping)
+            or set(after) != {"kind", "rowid", "identity"}
+            or after["kind"] not in kinds
+            or isinstance(after["rowid"], bool)
+            or not isinstance(after["rowid"], int)
+            or after["rowid"] < 1
+            or not isinstance(after["identity"], str)
+            or not after["identity"]
+        ):
+            _error(
+                "mission_retrieval_cursor_invalid",
+                "The root discovery owner continuation is invalid.",
+            )
+        for owner, key in _native_owner_candidates(
+            service,
+            kinds=kinds,
+            cut=cut,
+            horizon=horizon,
+            after=after,
+        ):
+            if owner is None:
+                yield None, {"phase": "owners", "after": key}
+                continue
+            ref = owner["reference"]
+            item = {
+                "id": _ref_handle(ref),
+                "kind": str(ref["kind"]),
+                "title": str(ref["identity"]),
+                "completeness": "descriptor",
+                "trust_class": "semantic_owner_descriptor",
+            }
+            if mode == "search":
+                values = _search_fields(service, owner, list(selection["fields"]))
+                query = str(selection["query"]).casefold()
+                matched = [
+                    field
+                    for field in selection["fields"]
+                    if query in values.get(field, "").casefold()
+                ]
+                if not matched:
+                    yield None, {"phase": "owners", "after": key}
+                    continue
+                first = matched[0]
+                value = values[first]
+                offset = value.casefold().find(query)
+                item.update(
+                    {
+                        "preview": value[
+                            max(0, offset - 100) : offset + len(query) + 200
+                        ],
+                        "completeness": "preview",
+                        "match_provenance": [
+                            {"field": field, "query": selection["query"]}
+                            for field in matched
+                        ],
+                    }
+                )
+            yield item, {"phase": "owners", "after": key}
+    if "capture" not in kinds:
+        return
+    capture_after = (
+        None
+        if phase == "owners"
+        else position["after"] if position is not None else None
+    )
+    if capture_after is not None and (
+        not isinstance(capture_after, Mapping)
+        or set(capture_after) != {"rowid", "identity"}
+        or isinstance(capture_after["rowid"], bool)
+        or not isinstance(capture_after["rowid"], int)
+        or capture_after["rowid"] < 1
+        or not isinstance(capture_after["identity"], str)
+        or not capture_after["identity"]
+    ):
+        _error(
+            "mission_retrieval_cursor_invalid",
+            "The root discovery Capture continuation is invalid.",
+        )
+    for item, capture_id in _native_capture_candidates(
+        service,
+        cut=cut,
+        checkpoint=checkpoint,
+        horizon=horizon,
+        after=capture_after,
+    ):
+        if item is None:
+            yield None, {"phase": "captures", "after": capture_id}
+            continue
+        if mode == "search":
+            values = {
+                "id": item["id"],
+                "title": item["title"],
+                "content": canonical_json_bytes(item).decode("utf-8"),
+                "relationships": canonical_json_bytes(
+                    item["native_lineage"]
+                ).decode("utf-8"),
+            }
+            query = str(selection["query"]).casefold()
+            matched = [
+                field
+                for field in selection["fields"]
+                if query in values.get(field, "").casefold()
+            ]
+            if not matched:
+                yield None, {"phase": "captures", "after": capture_id}
+                continue
+            item["match_provenance"] = [
+                {"field": field, "query": selection["query"]}
+                for field in matched
+            ]
+        yield item, {"phase": "captures", "after": capture_id}
+
+
+def _native_changes(
+    service: Any,
+    selection: Mapping[str, Any],
+    *,
+    cut: int,
+    baseline: int,
+    horizon: Mapping[str, int],
+    position: Mapping[str, Any] | None,
+) -> Iterator[tuple[dict[str, Any] | None, Mapping[str, Any]]]:
+    """Compare bounded current owner pages at the checkpoint and fixed cut."""
+
+    if position is not None and (
+        set(position) != {"phase", "after"}
+        or position["phase"] != "changes"
+        or not isinstance(position["after"], Mapping)
+        or set(position["after"]) != {"kind", "rowid", "identity"}
+        or position["after"].get("kind") not in set(selection["kinds"])
+        or isinstance(position["after"].get("rowid"), bool)
+        or not isinstance(position["after"].get("rowid"), int)
+        or position["after"]["rowid"] < 1
+        or not isinstance(position["after"].get("identity"), str)
+        or not position["after"]["identity"]
+    ):
+        _error(
+            "mission_retrieval_cursor_invalid",
+            "The root change cursor has an invalid seek continuation.",
+        )
+    continuation = None if position is None else position["after"]
+    while True:
+        page = service._store.read_root_change_page(
+            mission_id=service._mission_id,
+            baseline_project_commit=baseline,
+            cut_project_commit=cut,
+            kinds=tuple(selection["kinds"]),
+            relations=tuple(selection["relations"]),
+            horizon=horizon,
+            after=continuation,
+            limit=1,
+        )
+        emitted = False
+        for record in page["records"]:
+            item = deep_thaw(record)
+            record_position = item.pop("position")
+            yield item, {"phase": "changes", "after": record_position}
+            emitted = True
+        if not emitted and page["scanned_through"] is not None:
+            yield None, {
+                "phase": "changes",
+                "after": deep_thaw(page["scanned_through"]),
+            }
+        if page["exhausted"]:
+            return
+        continuation = page["next_after"]
+        if continuation is None:
+            raise WorkspaceIntegrityError(
+                "native root change page lost its seek continuation"
+            )
+
+
+def _native_hooks(
+    service: Any,
+    selection: Mapping[str, Any],
+    *,
+    cut: int,
+    horizon: Mapping[str, int],
+    position: Mapping[str, Any] | None,
+) -> Iterator[tuple[dict[str, Any] | None, Mapping[str, Any]]]:
+    """Seek current authored hooks by owner, semantic field, and item index."""
+
+    from .executive_orientation import strategy_connections
+
+    if position is not None and (
+        set(position) != {"phase", "after", "hook_after"}
+        or position["phase"] != "hooks"
+    ):
+        _error(
+            "mission_retrieval_cursor_invalid",
+            "The root hook cursor has an invalid seek continuation.",
+        )
+    after = None if position is None else position["after"]
+    hook_after = None if position is None else position["hook_after"]
+    if after is not None and (
+        not isinstance(after, Mapping)
+        or set(after) != {"kind", "rowid", "identity"}
+        or after["kind"] not in set(selection["owner_kinds"])
+        or isinstance(after["rowid"], bool)
+        or not isinstance(after["rowid"], int)
+        or after["rowid"] < 1
+        or not isinstance(after["identity"], str)
+        or not after["identity"]
+    ):
+        _error(
+            "mission_retrieval_cursor_invalid",
+            "The root hook owner continuation is invalid.",
+        )
+    if hook_after is not None and (
+        not isinstance(hook_after, Mapping)
+        or set(hook_after)
+        != {"owner", "hook_class", "semantic_field", "item_index"}
+        or not isinstance(hook_after["owner"], Mapping)
+        or set(hook_after["owner"]) != {"kind", "rowid", "identity"}
+        or hook_after["owner"].get("kind") not in set(selection["owner_kinds"])
+        or isinstance(hook_after["owner"].get("rowid"), bool)
+        or not isinstance(hook_after["owner"].get("rowid"), int)
+        or hook_after["owner"]["rowid"] < 1
+        or not isinstance(hook_after["owner"].get("identity"), str)
+        or not hook_after["owner"]["identity"]
+        or hook_after["hook_class"] not in set(selection["hook_classes"])
+        or not isinstance(hook_after["semantic_field"], str)
+        or not hook_after["semantic_field"]
+        or isinstance(hook_after["item_index"], bool)
+        or not isinstance(hook_after["item_index"], int)
+        or hook_after["item_index"] < 0
+    ):
+        _error(
+            "mission_retrieval_cursor_invalid",
+            "The root hook item continuation is invalid.",
+        )
+
+    mission_record = service._store.read_root_owner_at_cut(
+        kind="mission",
+        identity=service._mission_id,
+        cut_project_commit=cut,
+    )
+    if mission_record is None:
+        raise WorkspaceIntegrityError("Root hook query has no Mission at its cut")
+    mission = deep_thaw(mission_record["owner"])
+    if mission.get("mission_id") != service._mission_id:
+        raise WorkspaceIntegrityError("Root hook query crossed its Mission boundary")
+    strategies = set(mission["document"]["strategy_ids"])
+    current = []
+    for strategy_id in strategies:
+        record = service._store.read_root_owner_at_cut(
+            kind="strategy",
+            identity=str(strategy_id),
+            cut_project_commit=cut,
+        )
+        if record is not None:
+            owner = deep_thaw(record["owner"])
+            if owner.get("mission_id") == service._mission_id:
+                current.append(owner)
+    if len(current) != 1:
+        raise WorkspaceIntegrityError(
+            "Root hook query requires one current Mission Strategy"
+        )
+    connections = strategy_connections(current[0]["document"])
+
+    field_classes: dict[str, tuple[tuple[str, str], ...]] = {
+        "branch": (
+            ("revival", "revival_conditions"),
+            ("recombination", "composition_interfaces"),
+            ("recombination", "recombination_interfaces"),
+        ),
+        "strategy": (
+            ("revival", "revival_conditions"),
+            ("reconsideration", "reconsideration_conditions"),
+            ("reversal", "reversal_conditions"),
+        ),
+        "candidate": (
+            ("recombination", "genealogy"),
+            ("unresolved", "obligations"),
+            ("unresolved", "gaps"),
+            ("unresolved", "objections"),
+            ("unresolved", "circularity_risks"),
+        ),
+        "context": (("unresolved", "known_omissions"),),
+    }
+    consumed_after = after
+    first_owner = True
+    continuation_owner_consumed = hook_after is None
+    for owner, key in _native_owner_candidates(
+        service,
+        kinds=set(selection["owner_kinds"]),
+        cut=cut,
+        horizon=horizon,
+        after=after,
+    ):
+        if owner is None:
+            if first_owner and hook_after is not None:
+                _error(
+                    "mission_retrieval_cursor_invalid",
+                    "The root hook continuation lost its selected owner.",
+                )
+            yield None, {
+                "phase": "hooks",
+                "after": key,
+                "hook_after": None,
+            }
+            consumed_after = key
+            first_owner = False
+            continue
+
+        ref = owner["reference"]
+        ref_key = (
+            str(ref["kind"]),
+            str(ref["identity"]),
+            int(ref["revision"]),
+            str(ref["payload_sha256"]),
+        )
+        links = connections.get(ref_key, [])
+        relation_excluded = (
+            selection["strategy_relation"] == "directly_referenced" and not links
+        ) or (
+            selection["strategy_relation"] == "not_directly_referenced" and links
+        )
+        if relation_excluded:
+            if first_owner and hook_after is not None:
+                _error(
+                    "mission_retrieval_cursor_invalid",
+                    "The root hook continuation no longer matches its Strategy relation.",
+                )
+            yield None, {
+                "phase": "hooks",
+                "after": key,
+                "hook_after": None,
+            }
+            consumed_after = key
+            first_owner = False
+            continue
+
+        projected = _semantic_document(ref_key[0], owner["document"])
+        specs = tuple(
+            (hook_class, field)
+            for hook_class in selection["hook_classes"]
+            for candidate_class, field in field_classes.get(ref_key[0], ())
+            if candidate_class == hook_class
+        )
+        start_spec = 0
+        start_index = 0
+        if first_owner and hook_after is not None:
+            if dict(hook_after["owner"]) != key:
+                _error(
+                    "mission_retrieval_cursor_invalid",
+                    "The root hook continuation selected another owner.",
+                )
+            continuation_owner_consumed = True
+            target = (
+                str(hook_after["hook_class"]),
+                str(hook_after["semantic_field"]),
+            )
+            try:
+                start_spec = specs.index(target)
+            except ValueError:
+                _error(
+                    "mission_retrieval_cursor_invalid",
+                    "The root hook continuation selected an unavailable field.",
+                )
+            values = projected.get(target[1], ())
+            if (
+                not isinstance(values, (list, tuple))
+                or int(hook_after["item_index"]) >= len(values)
+            ):
+                _error(
+                    "mission_retrieval_cursor_invalid",
+                    "The root hook continuation lies beyond its selected field.",
+                )
+            start_index = int(hook_after["item_index"]) + 1
+
+        query = selection.get("query", "").casefold()
+        for spec_ordinal, (hook_class, field) in enumerate(
+            specs[start_spec:], start=start_spec
+        ):
+            values = projected.get(field, ())
+            if not isinstance(values, (list, tuple)):
+                raise WorkspaceIntegrityError(
+                    "root hook owner field is not an authored sequence"
+                )
+            index_start = start_index if spec_ordinal == start_spec else 0
+            for index in range(index_start, len(values)):
+                value = deep_thaw(values[index])
+                item_position = {
+                    "owner": key,
+                    "hook_class": hook_class,
+                    "semantic_field": field,
+                    "item_index": index,
+                }
+                eligible = not (
+                    ref_key[0] == "candidate"
+                    and field == "genealogy"
+                    and (
+                        not isinstance(value, Mapping)
+                        or value.get("relation") != "recombines"
+                    )
+                )
+                row = None
+                if eligible and query in canonical_json_bytes(value).decode(
+                    "utf-8"
+                ).casefold():
+                    row = {
+                        "hook_class": hook_class,
+                        "owner_handle": f"{ref_key[0]}:{ref_key[1]}@{ref_key[2]}",
+                        "semantic_field": field,
+                        "json_pointer": f"/{field}/{index}",
+                        "value": value,
+                        "strategy_connections": deep_thaw(links),
+                    }
+                yield row, {
+                    "phase": "hooks",
+                    "after": consumed_after,
+                    "hook_after": item_position,
+                }
+
+        yield None, {
+            "phase": "hooks",
+            "after": key,
+            "hook_after": None,
+        }
+        consumed_after = key
+        first_owner = False
+        hook_after = None
+    if not continuation_owner_consumed:
+        _error(
+            "mission_retrieval_cursor_invalid",
+            "The root hook continuation lost its selected owner.",
+        )
+
 def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch_id: str, root_query_context: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Execute a validated model query under one read snapshot, with live authority."""
     mode = str(selection["mode"])
@@ -423,13 +1161,23 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
         _error("mission_retrieval_context_invalid", "The private root query context is invalid.")
     key = None if root_query_context is None else str(root_query_context["cursor_mac_key"])
     with service._store.direct_recovery_read_scope():
-        authority = service._direct_epoch_authority(executive_epoch_id)
+        cut_profile = service._store.read_root_retrieval_cut()
+        mission = service._require_mission()
+        if mission["lifecycle"] != "active" or mission["effective"] is not True:
+            _error(
+                "mission_interface_mission_fenced",
+                "Mission is fenced or no longer effective.",
+            )
+        authority = service._direct_epoch_authority(
+            executive_epoch_id,
+            root_retrieval_cut=cut_profile,
+        )
         if authority is None:
             _error("executive_epoch_unavailable", "No current Executive Epoch authorizes retrieval.")
         if mode == "read":
-            return {"mode": mode, "purpose": selection["purpose"], "scope": {"basis": "exact_selection", "checkpoint_id": None, "selection": deep_thaw(selection)}, "completeness": "exhausted", "state": "present", "items": [_exact_read(service, value) for value in selection["ids"]], "next_cursor": None}
+            return {"mode": mode, "purpose": selection["purpose"], "scope": {"basis": "exact_selection", "route": "direct_exact_read", "checkpoint_id": None, "selection": deep_thaw(selection)}, "completeness": "exhausted", "state": "present", "items": [_exact_read(service, value) for value in selection["ids"]], "next_cursor": None}
         query = _normalized(selection)
-        cut = int(service._store.read_metadata()["current_project_commit"])
+        cut = int(cut_profile["project_commit"])
         checkpoint = _checkpoint(service, selection.get("checkpoint_id"))
         checkpoint_id = None if checkpoint is None else str(checkpoint["checkpoint_id"])
         cursor = selection.get("cursor")
@@ -449,6 +1197,9 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
                 token = envelope["token"]
             except (ValueError, TypeError, KeyError, UnicodeError):
                 _error("mission_retrieval_cursor_invalid", "The root query cursor is malformed or stale; refresh this query.")
+            cut_profile = service._store.read_root_retrieval_cut(
+                cut_project_commit=cut
+            )
         basis = "immutable_checkpoint" if mode == "checkpoint" else "current_at_first_page"
         proof = None
         proof_fingerprint = None
@@ -457,56 +1208,176 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
             proof = proof_attention_in_snapshot(service)
             proof_fingerprint = hashlib.sha256(canonical_json_bytes(proof)).hexdigest()
             basis = "live_proof_attention"
+        store_route = str(cut_profile["route"])
+        if mode == "checkpoint":
+            result_route = (
+                "checkpoint_compact_direct"
+                if checkpoint is not None
+                and checkpoint["document"].get("schema_version") == 2
+                and query["section"] == "unresolved_pointers"
+                else "checkpoint_explicit_materialization"
+            )
+        elif mode == "proof_attention":
+            result_route = "live_proof_projection"
+        else:
+            result_route = store_route
         scope = {"mission_id": service._mission_id, "epoch_id": authority.executive_epoch_id, "root_thread_id": authority.goal_thread_id,
                  "bound_event_digest": authority.bound_event_digest, "mission_root": deep_thaw(authority.mission_root),
-                 "query": query, "cut": cut, "checkpoint_id": checkpoint_id, "proof_fingerprint": proof_fingerprint}
-        position = 0
+                 "query": query, "cut": cut, "cut_binding": {
+                     "root_digest": cut_profile["root_digest"],
+                     "transition_head_digest": cut_profile["transition_head_digest"],
+                     "canonical_authority_digest": cut_profile["canonical_authority_digest"],
+                 }, "route": result_route, "checkpoint_id": checkpoint_id, "proof_fingerprint": proof_fingerprint}
+        position: int | str | None = None
         if token is not None:
             try:
                 position = service._store.read_historical_read_cursor(token, grant_id="root-query:" + key, scope=scope)
             except (ValueError, TypeError):
                 _error("mission_retrieval_cursor_invalid", "The root query cursor no longer matches this exact query, authority or signing generation.")
-        if mode in {"search", "inventory"}:
-            facts = service._store.read_direct_recovery_facts(
-                cut_project_commit=None
-            )
-            rows = _discovery(service, query, facts, cut, checkpoint)
-        elif mode == "checkpoint":
-            rows = _checkpoint_items(service, checkpoint, str(query["section"]))
-        elif mode == "changes_since_checkpoint":
-            facts = service._store.read_direct_recovery_facts(
-                cut_project_commit=None
-            )
-            changes = [] if checkpoint is None else change_descriptors_in_snapshot(service, facts, cut=cut, baseline=int(checkpoint["project_commit_no"]))
-            rows = (row for row in changes if row["kind"] in query["kinds"] and set(row["changes"]) & set(query["relations"]))
-        elif mode == "hooks":
-            facts = service._store.read_direct_recovery_facts(
-                cut_project_commit=None
-            )
-            rows = _hooks(service, query, facts, cut)
-        elif mode == "captures":
-            facts = service._store.read_direct_recovery_facts(
-                cut_project_commit=None
-            )
-            rows = _filtered_captures(service, query, facts, cut, checkpoint)
-        else:
-            rows = iter(proof["open_candidate_a1"])
-        page = []
+        native = store_route == "native_root6_indexed"
+        native_modes = {
+            "search",
+            "inventory",
+            "changes_since_checkpoint",
+            "hooks",
+            "captures",
+        }
+        page: list[dict[str, Any]] = []
         more = False
-        for index, row in enumerate(rows):
-            if index < position:
-                continue
-            if len(page) == query["page_size"]:
-                more = True
-                break
-            page.append(deep_thaw(row))
+        next_position: int | str | None = None
+        if native and mode in native_modes:
+            horizon, seek = _native_position(position)
+            if horizon is None:
+                horizon = deep_thaw(
+                    service._store.read_root_retrieval_horizon(
+                        cut_project_commit=cut
+                    )
+                )
+            if mode in {"search", "inventory"}:
+                native_rows = _native_discovery(
+                    service,
+                    query,
+                    cut=cut,
+                    checkpoint=checkpoint,
+                    horizon=horizon,
+                    position=seek,
+                )
+            elif mode == "changes_since_checkpoint":
+                native_rows = iter(()) if checkpoint is None else _native_changes(
+                    service,
+                    query,
+                    cut=cut,
+                    baseline=int(checkpoint["project_commit_no"]),
+                    horizon=horizon,
+                    position=seek,
+                )
+            elif mode == "hooks":
+                native_rows = _native_hooks(
+                    service,
+                    query,
+                    cut=cut,
+                    horizon=horizon,
+                    position=seek,
+                )
+            else:
+                if seek is not None and (
+                    set(seek) != {"phase", "after"}
+                    or seek["phase"] != "captures"
+                    or not isinstance(seek["after"], Mapping)
+                    or set(seek["after"]) != {"rowid", "identity"}
+                    or isinstance(seek["after"].get("rowid"), bool)
+                    or not isinstance(seek["after"].get("rowid"), int)
+                    or seek["after"]["rowid"] < 1
+                    or not isinstance(seek["after"].get("identity"), str)
+                    or not seek["after"]["identity"]
+                ):
+                    _error(
+                        "mission_retrieval_cursor_invalid",
+                        "The root Capture cursor has an invalid seek continuation.",
+                    )
+                native_rows = (
+                    (
+                        item
+                        if item is not None and _native_capture_matches(query, item)
+                        else None,
+                        {"phase": "captures", "after": capture_position},
+                    )
+                    for item, capture_position in _native_capture_candidates(
+                        service,
+                        cut=cut,
+                        checkpoint=checkpoint,
+                        horizon=horizon,
+                        after=None if seek is None else seek["after"],
+                    )
+                )
+            last_examined = seek
+            for row, row_position in native_rows:
+                if row is not None and len(page) == query["page_size"]:
+                    if last_examined is None:
+                        raise WorkspaceIntegrityError(
+                            "native root pagination lost its pre-match seek position"
+                        )
+                    next_position = _seal_native_position(horizon, last_examined)
+                    more = True
+                    break
+                last_examined = row_position
+                if row is not None:
+                    page.append(deep_thaw(row))
+        else:
+            if position is None:
+                ordinal_position = 0
+            elif isinstance(position, int) and not isinstance(position, bool):
+                ordinal_position = position
+            else:
+                _error(
+                    "mission_retrieval_cursor_invalid",
+                    "The exhaustive root query cursor has an invalid position.",
+                )
+            if mode in {"search", "inventory"}:
+                facts = service._store.read_direct_recovery_facts(
+                    cut_project_commit=None
+                )
+                rows = _discovery(service, query, facts, cut, checkpoint)
+            elif mode == "checkpoint":
+                rows = _checkpoint_items(service, checkpoint, str(query["section"]))
+            elif mode == "changes_since_checkpoint":
+                facts = service._store.read_direct_recovery_facts(
+                    cut_project_commit=None
+                )
+                changes = [] if checkpoint is None else change_descriptors_in_snapshot(service, facts, cut=cut, baseline=int(checkpoint["project_commit_no"]))
+                rows = (row for row in changes if row["kind"] in query["kinds"] and set(row["changes"]) & set(query["relations"]))
+            elif mode == "hooks":
+                facts = service._store.read_direct_recovery_facts(
+                    cut_project_commit=None
+                )
+                rows = _hooks(service, query, facts, cut)
+            elif mode == "captures":
+                facts = service._store.read_direct_recovery_facts(
+                    cut_project_commit=None
+                )
+                rows = _filtered_captures(service, query, facts, cut, checkpoint)
+            else:
+                rows = iter(proof["open_candidate_a1"])
+            for index, row in enumerate(rows):
+                if index < ordinal_position:
+                    continue
+                if len(page) == query["page_size"]:
+                    more = True
+                    break
+                page.append(deep_thaw(row))
+            if more:
+                next_position = ordinal_position + len(page)
         next_cursor = None
         if more:
             if key is None:
                 _error("mission_retrieval_context_required", "Root pagination requires its private Host signing context.")
-            sealed = service._store.issue_historical_read_cursor(grant_id="root-query:" + key, scope=scope, position=position + len(page))
+            if next_position is None:
+                raise WorkspaceIntegrityError(
+                    "root query pagination lost its exact continuation"
+                )
+            sealed = service._store.issue_historical_read_cursor(grant_id="root-query:" + key, scope=scope, position=next_position)
             next_cursor = base64.urlsafe_b64encode(canonical_json_bytes({"cut": cut, "checkpoint_id": checkpoint_id, "token": sealed})).decode("ascii").rstrip("=")
-        result = {"mode": mode, "purpose": query["purpose"], "scope": {"basis": basis, "checkpoint_id": checkpoint_id, "selection": query},
+        result = {"mode": mode, "purpose": query["purpose"], "scope": {"basis": basis, "route": result_route, "checkpoint_id": checkpoint_id, "selection": query},
                   "completeness": "page" if more else "exhausted", "state": "no_checkpoint" if checkpoint is None and mode in {"checkpoint", "changes_since_checkpoint"} else "present" if page else "none",
                   "items": page, "next_cursor": next_cursor}
         if proof is not None:

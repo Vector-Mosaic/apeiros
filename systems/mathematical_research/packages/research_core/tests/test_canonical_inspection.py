@@ -77,10 +77,17 @@ class CanonicalInspectionTests(unittest.TestCase):
         self.assertEqual(scope.call_count, 1)
         self.assertTrue(reads)
         self.assertEqual(set(reads), {(self.byte_root, self.persisted["source_commit"])})
-        self.assertEqual(set(result), {"schema_version", "current_state", "executive_orientation"})
+        self.assertEqual(
+            set(result),
+            {"schema_version", "authorization_cut", "current_state", "executive_orientation"},
+        )
         self.assertEqual(
             result["schema_version"],
-            "mathematical_research.mission_host_snapshot.v2",
+            "mathematical_research.mission_host_snapshot.v3",
+        )
+        self.assertEqual(
+            result["authorization_cut"]["project_commit"],
+            result["current_state"]["observed_project_commit"],
         )
         self.assertIsNone(result["current_state"]["latest_executive_epoch"])
         self.assertEqual(result["current_state"]["canonical_authority"], {

@@ -366,8 +366,14 @@ preserve a consequential handoff, before an intentional handoff, or before a
 risky operational stop. First persist Evidence, Branch posture, Candidate/A1
 state, causal Strategy, alternatives, risks, omissions, reassessment, and
 invalidation meaning in their true owners. The model-facing `checkpoint` input
-remains empty; the owner writes only checkpoint-v2 Mission/Strategy roots,
-unresolved pointers, predecessor, authoring Epoch, and exact project cut.
+remains empty. The existing checkpoint owner derives the complete exact pointer
+set from nonempty Candidate `obligations`, `gaps`, `objections`, and
+`circularity_risks` and Context `known_omissions` on current Mission-owned heads,
+and validates every owner revision, digest, and array-element JSON pointer under
+the checkpoint transaction. The owner writes only checkpoint-v2 Mission/Strategy
+roots, those pointers, predecessor, authoring Epoch, and exact project cut. Open
+Candidates or Branches, reconsideration or revival conditions, generic missing
+work, and pending captures do not become unresolved pointers merely by existing.
 Transitive owner, causal-pointer, and pending-capture views are explicit
 retrieval materializations, not stored checkpoint fields. A checkpoint is not a
 transcript, receipt set, hash inventory, worker census, or completed-epoch

@@ -60,6 +60,20 @@ exists only while its directive is active, so closing the directive releases an
 otherwise valid shared Blob without reviving disposed Evidence. A migrated
 typed-head marker remains only until that exact head advances.
 
+Exact-cut Capture discovery uses a second narrowly owned derived structure:
+at each committed root, one persistent authenticated logical entry per raw
+artifact present by that cut with its distinct current-coverer count. Current
+complete-artifact Evidence sources contribute coverers. A current annotation
+head contributes only when active and its exact scope names an existing
+artifact ordinal and declares complete-artifact coverage; duplicate sources
+from one Evidence revision contribute once. Raw Capture creation, Evidence or annotation
+head changes, path-copy nodes, and the existing journal/root6 commitment update
+atomically. Page reads traverse the coverage root bound to the cursor's exact
+project commit, so zero-count noncoverage and positive coverage remain stable
+after later owner changes without rescanning the current Evidence inventory.
+The projection is custody status only and creates no Evidence, review,
+readiness, checkpoint, or Mission lifecycle meaning.
+
 `verify_integrity()` remains the complete explicit Store audit and remains part
 of backup, restore, and migration. Unrelated unaccessed historical corruption
 may be discovered only by exact access or this audit. Historical audit failure
@@ -413,11 +427,20 @@ the operation remains warranted.
 ## Continuation, recovery, and stopping
 
 The executive checkpoints when compact continuity anchors and unresolved
-pointers will preserve a useful handoff. Checkpoint v2 persists only Mission and
-Strategy roots, unresolved pointers, predecessor, authoring Epoch, and exact
-project cut; owner closure, Strategy causal pointers, and pending-capture
-locators are explicit fixed-cut retrieval views. A fresh Executive Epoch
-receives bounded current orientation and retrieval routes—not the predecessor's
+pointers will preserve a useful handoff. The model supplies the closed empty
+checkpoint input. Inside the existing checkpoint transaction, the owner pages
+only exact current Candidate and Context heads, selects nonempty Candidate
+`obligations`, `gaps`, `objections`, and `circularity_risks` plus Context
+`known_omissions`, and derives one exact owner-revision/digest and array-element
+JSON pointer per authored fact. Publication revalidates every pointer and
+requires that complete canonical set. Candidate or Branch openness, Strategy
+reconsideration or revival conditions, generic incomplete work, and pending
+captures create no pointer by themselves. Checkpoint v2 persists only Mission
+and Strategy roots, those owner-derived unresolved pointers, predecessor,
+authoring Epoch, and exact project cut; owner closure, Strategy causal pointers,
+and pending-capture locators are explicit fixed-cut retrieval views. A fresh
+Executive Epoch receives bounded current orientation and retrieval routes—not
+the predecessor's
 complete owner/capture map or transcript. It begins undecided and may continue,
 revise, redirect, or close out through ordinary Strategy and checkpoint
 semantics. Exact schema-v1 checkpoints remain readable.
@@ -455,13 +478,14 @@ Explicit owner reconstruction is a raw-artifact-body-free, lossless map of
 strategic owners and the complete Raw Capture descriptor inventory. That
 separate operator/forensic route can append selected complete owner documents
 and lossless text-or-base64 raw artifact content. Routine launch and resume do
-not build it. `mission_host_snapshot.v2` instead carries only bounded
-`mission_host_current_state.v1` and Executive orientation; Host continuity v2
-adds only launch mode, the no-mathematical-effect marker, an optional resumed
-Goal, and current capture-recovery notices. Historical failures, all-owner
-deltas, hooks, portfolios, post-cut panoramas, and capture inventories remain
-behind deliberate retrieval. Selection does not create another readback system
-or interpret raw material.
+not build it. `mission_host_snapshot.v3` instead carries the closed four-field
+authorization cut, bounded `mission_host_current_state.v1`, and Executive
+orientation; Host continuity v2 adds only launch mode, the
+no-mathematical-effect marker, an optional resumed Goal, and current
+capture-recovery notices. Historical failures, all-owner deltas, hooks,
+portfolios, post-cut panoramas, and capture inventories remain behind deliberate
+retrieval. Selection does not create another readback system or interpret raw
+material.
 
 Crash recovery verifies the Store, Evidence custody, writer ownership, and
 durable in-flight Attempt state. It reissues authority from retained facts; it

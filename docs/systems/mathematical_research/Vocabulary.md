@@ -846,7 +846,11 @@ persists exactly `schema_version`, `kind`, `checkpoint_id`, `mission_root`,
 `authoring_epoch_id`, and `project_commit`. It never states, copies, or reauthors
 Strategy, Branch, failure, Candidate, Context, Evidence, or relationship
 meaning. Before invoking it, the executive settles known consequential handoff
-meaning in the true owners and leaves genuinely unresolved pointers pending.
+meaning in the true owners. The existing checkpoint owner then derives genuinely
+unresolved pointers only from explicit current Candidate obligations, gaps,
+objections, or circularity risks and current Context known omissions, retaining
+their exact revision, digest, and array-element path. Openness, reconsideration,
+revival, incomplete work, and pending capture are not inferred into that set.
 Transitive owner references, Strategy causal pointers, and pending-capture
 locators are deterministic fixed-cut retrieval/reconstruction views rather than
 stored v2 fields; schema-v1 bodies remain exact-readable. A checkpoint is not a

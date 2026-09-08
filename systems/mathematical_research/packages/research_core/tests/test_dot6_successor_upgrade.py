@@ -30,7 +30,10 @@ from research_core.dot6_successor_conversion import (  # noqa: E402
     OPENING_RESEARCH_HANDOFF_CONDITION,
 )
 from research_core.evidence_store import BlobRecord, cas_relative_path  # noqa: E402
-from research_core.mission_interface import MissionInterface  # noqa: E402
+from research_core.mission_interface import (  # noqa: E402
+    MissionInterface,
+    MissionInterfaceError,
+)
 from research_core.mission_frontier import StrategyRevision  # noqa: E402
 from research_core.mission_owner import successor_mission_contract  # noqa: E402
 from research_core.research_model import deep_thaw  # noqa: E402
@@ -1325,7 +1328,9 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
         strategy = store.get_head(strategy_id)
         authority = store.read_metadata()["canonical_authority_digest"]
         self.assertEqual(original.payload["unresolved_decision_bundle_ceiling"], 16)
-        epoch_id = interface.authorize_executive_epoch_from_owner({})["executive_epoch_id"]
+        epoch_id = interface.authorize_executive_epoch_from_owner(
+            {"expected_cut": interface.host_snapshot()["authorization_cut"]}
+        )["executive_epoch_id"]
         root_thread_id = "goal-thread:retained-mission-history"
         goal_workspace = Path(self.temporary.name) / "retained-history-goal"
         goal_workspace.mkdir()
@@ -1410,7 +1415,10 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
             upgrade.project_commit,
         )
 
-        authorized = interface.authorize_executive_epoch_from_owner({})
+        authorization_cut = interface.host_snapshot()["authorization_cut"]
+        authorized = interface.authorize_executive_epoch_from_owner(
+            {"expected_cut": authorization_cut}
+        )
 
         self.assertEqual(authorized["state"], "authorized")
         after = interface._store.read_metadata()
@@ -1437,12 +1445,19 @@ class Dot6SuccessorUpgradeTests(unittest.TestCase):
         )
         self.assertEqual(interface.current_epoch()["state"], "authorized")
 
-        replay = interface.authorize_executive_epoch_from_owner({})
+        replay = interface.authorize_executive_epoch_from_owner(
+            {"expected_cut": authorization_cut}
+        )
         self.assertEqual(replay, authorized)
         self.assertEqual(
             int(interface._store.read_metadata()["current_writer_epoch"]),
             int(after["current_writer_epoch"]),
         )
+        with self.assertRaises(MissionInterfaceError) as stale:
+            interface.authorize_executive_epoch_from_owner(
+                {"expected_cut": interface.host_snapshot()["authorization_cut"]}
+            )
+        self.assertEqual(stale.exception.code, "mission_host_store_cut_stale")
 
     def test_historical_root4_blob_journal_survives_upgrade_and_exact_replay(
         self,

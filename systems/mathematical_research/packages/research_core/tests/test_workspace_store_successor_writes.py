@@ -149,6 +149,17 @@ class SuccessorWorkspaceWriterTests(unittest.TestCase):
             stored.payload_digest,
         )
 
+    def _mission_host_store_cut(self) -> dict[str, object]:
+        metadata = self.store.read_metadata()
+        return {
+            "project_commit": int(metadata["current_project_commit"]),
+            "current_root_digest": str(metadata["current_root_digest"]),
+            "transition_head_digest": metadata["transition_head_digest"],
+            "canonical_authority_digest": str(
+                metadata["canonical_authority_digest"]
+            ),
+        }
+
     def _open_direct_epoch(self, executive_epoch_id: str) -> None:
         mission_root = self._owner_ref(IdentityKind.MISSION, self.mission_id)
         authorized = prepare_direct_executive_epoch_authorized_event(
@@ -178,6 +189,7 @@ class SuccessorWorkspaceWriterTests(unittest.TestCase):
             command_id=f"{executive_epoch_id}.authorize",
             actor="successor-writer-test",
             expected_canonical_authority_digest=self.authority_digest,
+            expected_mission_host_store_cut=self._mission_host_store_cut(),
         )
         chain = self.store.read_executive_epoch_events(
             executive_epoch_id=executive_epoch_id,
@@ -449,6 +461,7 @@ class SuccessorWorkspaceWriterTests(unittest.TestCase):
                 command_id=f"{other_id}.authorize",
                 actor="successor-writer-test",
                 expected_canonical_authority_digest=self.authority_digest,
+                expected_mission_host_store_cut=self._mission_host_store_cut(),
             )
         self.assertEqual(
             self.store.read_executive_epoch_events(

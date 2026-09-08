@@ -1001,6 +1001,7 @@ class FormalSessionContractTests(unittest.TestCase):
                 goal_thread_id=f"thread:{epoch_id}",
                 workspace_root="C:/work/rh",
             )
+            authorization_metadata = store.read_metadata()
             store.authorize_executive_epoch(
                 mission_id=MISSION_ID,
                 executive_epoch_id=epoch_id,
@@ -1009,6 +1010,20 @@ class FormalSessionContractTests(unittest.TestCase):
                 command_id="formal.epoch.authorize",
                 actor="formal-session-test",
                 expected_canonical_authority_digest=authority_digest,
+                expected_mission_host_store_cut={
+                    "project_commit": int(
+                        authorization_metadata["current_project_commit"]
+                    ),
+                    "current_root_digest": str(
+                        authorization_metadata["current_root_digest"]
+                    ),
+                    "transition_head_digest": authorization_metadata[
+                        "transition_head_digest"
+                    ],
+                    "canonical_authority_digest": str(
+                        authorization_metadata["canonical_authority_digest"]
+                    ),
+                },
             )
             store.bind_executive_epoch(
                 mission_id=MISSION_ID,

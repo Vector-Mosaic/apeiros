@@ -28,10 +28,19 @@ from research_core.candidate_revision import (  # noqa: E402
     candidate_schema_digest_v3,
 )
 from research_core.evidence_store import EvidenceCAS  # noqa: E402
+from research_core.mission_evidence import (  # noqa: E402
+    CaptureScope,
+    commit_capture_scope_annotation,
+    commit_evidence_meaning,
+    prepare_capture_scope_annotation,
+    prepare_evidence_meaning,
+    read_evidence_meaning,
+)
 from research_core.mission_interface import MissionInterface  # noqa: E402
 from research_core.mission_operation_contract import (  # noqa: E402
     CHECKPOINT,
     MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
+    RETRIEVE,
 )
 from research_core.mission_executive import (  # noqa: E402
     OwnerRevisionRef,
@@ -63,6 +72,7 @@ def _CLOCK():
 _HISTORY_TABLE = re.compile(
     r"\b(?:project_commit|transition_journal|command_result|writer_epoch|"
     r"current_dependency_node|current_dependency_projection|"
+    r"capture_artifact_coverage_node|"
     r"\w+_revision|\w+_head|"
     + "|".join(re.escape(table.value) for table in _AUXILIARY_SPECS)
     + r")\b",
@@ -111,6 +121,7 @@ class _HistoryFixture:
             ),
             predecessor_checkpoint=None,
         )
+        authorization_metadata = self.store.read_metadata()
         self.store.authorize_executive_epoch(
             mission_id="mission.1",
             executive_epoch_id=self.epoch_id,
@@ -119,6 +130,14 @@ class _HistoryFixture:
             command_id="root6.epoch.authorize",
             actor="root6-fixture",
             expected_canonical_authority_digest=self.authority_digest,
+            expected_mission_host_store_cut={
+                "project_commit": int(authorization_metadata["current_project_commit"]),
+                "current_root_digest": str(authorization_metadata["current_root_digest"]),
+                "transition_head_digest": authorization_metadata["transition_head_digest"],
+                "canonical_authority_digest": str(
+                    authorization_metadata["canonical_authority_digest"]
+                ),
+            },
         )
         self.store.bind_executive_epoch(
             mission_id="mission.1",
@@ -136,12 +155,13 @@ class _HistoryFixture:
             actor="root6-fixture",
             expected_canonical_authority_digest=self.authority_digest,
         )
-        authority_sha256 = reissue_direct_executive_epoch_authority(
+        self.authority = reissue_direct_executive_epoch_authority(
             event_readbacks=self.store.read_active_executive_epoch("mission.1"),
             project_id="project.rh",
             root_identity=self.store.paths.root_identity,
             canonical_authority_digest=self.authority_digest,
-        ).authority_sha256
+        )
+        authority_sha256 = self.authority.authority_sha256
         candidate_id = "candidate.root6.current-a1"
         candidate_payload = {
             "schema_version": 3,
@@ -184,6 +204,7 @@ class _HistoryFixture:
         self.commit = int(self.store.read_metadata()["current_project_commit"])
         self.branches = []
         self.captures = []
+        self.covering_evidence = None
         self.blob = replace(
             EvidenceCAS(self.paths).ingest_bytes(
                 b"A synthetic retained observation, with no mathematical claim.",
@@ -287,6 +308,46 @@ class _HistoryFixture:
                 self.append_capture()
             else:
                 self.append_branch()
+
+    def cover_capture_prefix(self, count: int):
+        selected = tuple(self.captures[:count])
+        if len(selected) != count:
+            raise AssertionError("coverage fixture lacks its requested Captures")
+        prior = self.covering_evidence
+        record = prepare_evidence_meaning(
+            authority=self.authority,
+            evidence_id="evidence.root6.coverage-scale",
+            statement=f"The first {count} exact captured artifacts were reviewed.",
+            exact_scope=f"the first {count} exact Capture artifacts",
+            strength="exact_finite_identity",
+            semantic_role="result",
+            authority_basis="direct review of each exact captured artifact",
+            sources=tuple(
+                CaptureScope(
+                    capture_id,
+                    0,
+                    {"coverage": "complete artifact"},
+                )
+                for capture_id in selected
+            ),
+            non_inferences=("does not establish a mathematical theorem",),
+            expected_head_revision=(None if prior is None else prior.revision),
+            expected_head_payload_digest=(
+                None if prior is None else prior.payload_digest
+            ),
+        )
+        outcome = commit_evidence_meaning(
+            self.store,
+            record=record,
+            lease=self.lease,
+            actor="root6-fixture",
+        )
+        self.commit = outcome.project_commit
+        self.covering_evidence = read_evidence_meaning(
+            self.store,
+            evidence_id=record.evidence_id,
+        )
+        return outcome
 
 
 @dataclass
@@ -592,6 +653,586 @@ class Root6AsymptoticTests(unittest.TestCase):
         counts = [item["statements"] for item in observations]
         self.assertLessEqual(max(counts) - min(counts), 8, observations)
 
+    def test_native_owner_seek_pages_scale_near_linearly_at_required_sizes(self):
+        """Measure the real Store seek query without fabricating semantic history."""
+
+        measurements = []
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = _HistoryFixture(
+                Path(temporary) / "native-root-owner-pages",
+                self.canonical,
+            )
+            inserted = 0
+
+            def selected_owner(
+                _connection,
+                *,
+                project_id,
+                kind,
+                identity,
+                cut_project_commit,
+            ):
+                self.assertEqual(project_id, "project.rh")
+                self.assertEqual(kind, "context")
+                return {
+                    "owner": {
+                        "mission_id": "mission.1",
+                        "reference": {
+                            "kind": kind,
+                            "identity": identity,
+                            "revision": 1,
+                            "payload_sha256": "a" * 64,
+                        },
+                        "document": {
+                            "context_id": identity,
+                            "mission_id": "mission.1",
+                        },
+                    },
+                    "origin_project_commit": cut_project_commit,
+                }
+
+            for size in (100, 1_000, 10_000):
+                with closing(sqlite3.connect(fixture.paths.database)) as connection:
+                    connection.executemany(
+                        "INSERT INTO context_head("
+                        "object_id, revision, payload_digest, project_commit_no"
+                        ") VALUES (?, 1, ?, ?)",
+                        (
+                            (
+                                f"context.measure.{ordinal:05d}",
+                                "a" * 64,
+                                fixture.commit,
+                            )
+                            for ordinal in range(inserted, size)
+                        ),
+                    )
+                    connection.commit()
+                inserted = size
+
+                for page_size in (1, 8, 25):
+                    observed = []
+                    page_steps = []
+                    page_statements = []
+                    statements = []
+                    vm_steps = [0]
+
+                    def progress():
+                        vm_steps[0] += 1
+                        return 0
+
+                    with (
+                        patch.object(
+                            store_module,
+                            "_root_owner_record_at_cut_from_connection",
+                            side_effect=selected_owner,
+                        ),
+                        fixture.store.direct_recovery_read_scope(),
+                    ):
+                        horizon = fixture.store.read_root_retrieval_horizon(
+                            cut_project_commit=fixture.commit
+                        )
+                        bound = fixture.store._direct_recovery_read_connection.get()
+                        self.assertIsNotNone(bound)
+                        assert bound is not None
+                        bound.set_trace_callback(statements.append)
+                        bound.set_progress_handler(progress, 1)
+                        try:
+                            after = None
+                            while True:
+                                before_steps = vm_steps[0]
+                                before_statements = len(statements)
+                                page = fixture.store.read_root_owner_page(
+                                    kinds=("context",),
+                                    cut_project_commit=fixture.commit,
+                                    horizon=horizon,
+                                    after=after,
+                                    limit=page_size,
+                                )
+                                observed.extend(
+                                    str(item["owner"]["reference"]["identity"])
+                                    for item in page["records"]
+                                )
+                                page_steps.append(vm_steps[0] - before_steps)
+                                page_statements.append(
+                                    len(statements) - before_statements
+                                )
+                                after = page["next_after"]
+                                if after is None:
+                                    break
+                        finally:
+                            bound.set_progress_handler(None, 0)
+                            bound.set_trace_callback(None)
+
+                    self.assertEqual(len(observed), size)
+                    self.assertEqual(len(set(observed)), size)
+                    self.assertEqual(observed, sorted(observed))
+                    expected_pages = (size + page_size - 1) // page_size
+                    self.assertEqual(len(page_steps), expected_pages)
+                    steady_steps = page_steps[1:-1]
+                    if steady_steps:
+                        self.assertLessEqual(
+                            max(steady_steps),
+                            min(steady_steps) * 1.10 + 25,
+                            (size, page_size, page_steps[:3], page_steps[-3:]),
+                        )
+                    steady_statements = page_statements[1:-1]
+                    if steady_statements:
+                        self.assertEqual(
+                            min(steady_statements),
+                            max(steady_statements),
+                            (size, page_size, page_statements[:3]),
+                        )
+                    measurements.append(
+                        {
+                            "records": size,
+                            "page_size": page_size,
+                            "pages": expected_pages,
+                            "statements": len(statements),
+                            "vm_steps": vm_steps[0],
+                            "steady_page_vm_min": (
+                                min(steady_steps) if steady_steps else page_steps[0]
+                            ),
+                            "steady_page_vm_max": (
+                                max(steady_steps) if steady_steps else page_steps[0]
+                            ),
+                        }
+                    )
+
+        for page_size in (1, 8, 25):
+            selected = [
+                item for item in measurements if item["page_size"] == page_size
+            ]
+            for smaller, larger in zip(selected, selected[1:]):
+                size_ratio = larger["records"] / smaller["records"]
+                self.assertLessEqual(
+                    larger["vm_steps"],
+                    smaller["vm_steps"] * size_ratio * 1.35 + 500,
+                    selected,
+                )
+                self.assertLessEqual(
+                    larger["statements"],
+                    smaller["statements"] * size_ratio + 10,
+                    selected,
+                )
+        print("ROOT6_ROOT_RETRIEVAL_MEASUREMENTS=" + json.dumps(measurements))
+
+    def test_native_capture_coverage_work_is_fixed_by_first_page_head_horizon(self):
+        """Post-cut linked owners cannot enlarge later Capture-page work."""
+
+        observations = []
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = _HistoryFixture(
+                Path(temporary) / "native-capture-horizon",
+                self.canonical,
+            )
+            fixture.append_capture()
+            capture_id = fixture.captures[-1]
+            with fixture.store.direct_recovery_read_scope():
+                horizon = fixture.store.read_root_retrieval_horizon(
+                    cut_project_commit=fixture.commit
+                )
+            self.assertEqual(horizon["evidence"], 1)
+            inserted = 0
+            for size in (1_000, 10_000):
+                with closing(sqlite3.connect(fixture.paths.database)) as connection:
+                    connection.executemany(
+                        "INSERT INTO evidence_item_head("
+                        "evidence_id, revision, payload_digest, project_commit_no"
+                        ") VALUES (?, 1, ?, ?)",
+                        (
+                            (f"evidence.post-cut.{ordinal:05d}", "b" * 64, fixture.commit)
+                            for ordinal in range(inserted, size)
+                        ),
+                    )
+                    connection.executemany(
+                        "INSERT INTO evidence_capture_source("
+                        "evidence_id, evidence_revision, source_ordinal, capture_id, "
+                        "artifact_ordinal, exact_scope_json"
+                        ") VALUES (?, 1, 0, ?, 0, '{}')",
+                        (
+                            (f"evidence.post-cut.{ordinal:05d}", capture_id)
+                            for ordinal in range(inserted, size)
+                        ),
+                    )
+                    connection.commit()
+                inserted = size
+
+                statements = []
+                vm_steps = [0]
+
+                def progress():
+                    vm_steps[0] += 1
+                    return 0
+
+                with fixture.store.direct_recovery_read_scope():
+                    bound = fixture.store._direct_recovery_read_connection.get()
+                    self.assertIsNotNone(bound)
+                    assert bound is not None
+                    bound.set_trace_callback(statements.append)
+                    bound.set_progress_handler(progress, 1)
+                    try:
+                        page = fixture.store.read_root_capture_page(
+                            mission_id="mission.1",
+                            cut_project_commit=fixture.commit,
+                            horizon=horizon,
+                            after=None,
+                            limit=1,
+                        )
+                    finally:
+                        bound.set_progress_handler(None, 0)
+                        bound.set_trace_callback(None)
+                self.assertEqual(len(page["records"]), 1)
+                self.assertEqual(
+                    str(page["records"][0]["capture_id"]),
+                    capture_id,
+                )
+                self.assertTrue(page["records"][0]["artifacts"][0]["pending"])
+                self.assertFalse(
+                    any("FROM evidence_item_head" in statement for statement in statements),
+                    statements,
+                )
+                self.assertTrue(
+                    any(
+                        "FROM capture_artifact_coverage_node WHERE node_digest ="
+                        in statement
+                        for statement in statements
+                    ),
+                    statements,
+                )
+                observations.append(
+                    {
+                        "post_horizon_linked_evidence": size,
+                        "statements": len(statements),
+                        "vm_steps": vm_steps[0],
+                    }
+                )
+        self.assertEqual(
+            observations[0]["statements"], observations[1]["statements"], observations
+        )
+        self.assertLessEqual(
+            observations[1]["vm_steps"], observations[0]["vm_steps"] + 25, observations
+        )
+        print("ROOT6_CAPTURE_HORIZON_MEASUREMENTS=" + json.dumps(observations))
+
+    def test_public_capture_pages_ignore_one_large_current_evidence_inventory(self):
+        """The real facade exhausts N covered Captures without N-source rescans."""
+
+        measurements = []
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = _HistoryFixture(
+                Path(temporary) / "public-capture-coverage-scale",
+                self.canonical,
+            )
+            interface = MissionInterface(
+                store=fixture.store,
+                cas=EvidenceCAS(fixture.paths),
+                expected_mission_id="mission.1",
+                canonical_snapshot=self.canonical,
+            )
+            original_validate = store_module._validated_transition_journal_row
+            for size in (100, 300, 1_000):
+                while len(fixture.captures) < size:
+                    fixture.append_capture()
+                evidence_outcome = fixture.cover_capture_prefix(size)
+                evidence_commit = evidence_outcome.project_commit
+
+                def reject_current_evidence_envelope(row, *args, **kwargs):
+                    if (
+                        "project_commit_no" in row.keys()
+                        and row["project_commit_no"] == evidence_commit
+                    ):
+                        raise AssertionError(
+                            "public Capture page reparsed the N-source Evidence journal"
+                        )
+                    return original_validate(row, *args, **kwargs)
+
+                def exhaust():
+                    cursor = None
+                    observed = []
+                    pages = 0
+                    while True:
+                        selection = {
+                            "mode": "captures",
+                            "purpose": "Verify exact bounded Capture coverage.",
+                            "pending_state": "fully_covered",
+                            "page_size": 1,
+                        }
+                        if cursor is not None:
+                            selection["cursor"] = cursor
+                        response = interface.execute_semantic_operation(
+                            {
+                                "schema_version": (
+                                    MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION
+                                ),
+                                "operation": RETRIEVE,
+                                "input": selection,
+                            },
+                            executive_epoch_id=fixture.epoch_id,
+                            root_query_context={"cursor_mac_key": "ab" * 32},
+                        )
+                        if response["status"] != "completed":
+                            raise AssertionError(response)
+                        page = response["result"]
+                        observed.extend(page["items"])
+                        pages += 1
+                        cursor = page["next_cursor"]
+                        if cursor is None:
+                            return observed, pages
+
+                forbidden = AssertionError(
+                    "public Capture retrieval used an exhaustive coverage route"
+                )
+                with (
+                    patch.object(
+                        store_module,
+                        "_validated_transition_journal_row",
+                        side_effect=reject_current_evidence_envelope,
+                    ),
+                    patch.object(
+                        store_module,
+                        "_capture_coverage_current_entries",
+                        side_effect=forbidden,
+                    ),
+                    patch.object(
+                        store_module,
+                        "_capture_coverage_evidence_scopes_from_connection",
+                        side_effect=forbidden,
+                    ),
+                    patch.object(
+                        store_module,
+                        "_validated_journal_index",
+                        side_effect=forbidden,
+                    ),
+                    patch.object(
+                        store_module,
+                        "_validated_transition_journal_chain",
+                        side_effect=forbidden,
+                    ),
+                    patch.object(
+                        WorkspaceStore,
+                        "_verify_current_boundary",
+                        side_effect=forbidden,
+                    ),
+                    patch.object(
+                        WorkspaceStore,
+                        "read_direct_recovery_facts",
+                        side_effect=forbidden,
+                    ),
+                    patch.object(
+                        fixture.store,
+                        "read_raw_capture_artifact_bytes",
+                        side_effect=forbidden,
+                    ),
+                ):
+                    (items, pages), work = _measure(exhaust, routine=True)
+
+                self.assertEqual(len(items), size)
+                self.assertEqual(pages, size)
+                self.assertEqual(
+                    {item["id"] for item in items},
+                    {f"capture:{capture_id}" for capture_id in fixture.captures[:size]},
+                )
+                self.assertTrue(
+                    all(item["pending_state"] == "fully_covered" for item in items)
+                )
+                current_full_envelopes = [
+                    statement
+                    for statement in work.statements
+                    if re.search(
+                        rf"SELECT \* FROM transition_journal WHERE "
+                        rf"project_commit_no = {evidence_commit}(?:\s|$)",
+                        statement,
+                        re.I,
+                    )
+                ]
+                self.assertFalse(current_full_envelopes, current_full_envelopes)
+                evidence_commit_reads = [
+                    statement
+                    for statement in work.statements
+                    if "transition_journal" in statement.lower()
+                    and re.search(
+                        rf"project_commit_no\s*=\s*{evidence_commit}(?:\s|$|\))",
+                        statement,
+                        re.I,
+                    )
+                ]
+                self.assertFalse(
+                    any(
+                        "auxiliary_writes_json" in statement.lower()
+                        or "evidence_head_advances_json" in statement.lower()
+                        for statement in evidence_commit_reads
+                    ),
+                    evidence_commit_reads,
+                )
+                self.assertFalse(
+                    any(
+                        "evidence_capture_source" in statement.lower()
+                        for statement in work.statements
+                    ),
+                    work.statements,
+                )
+                coverage_queries = [
+                    statement
+                    for statement in work.statements
+                    if "capture_artifact_coverage_node" in statement.lower()
+                ]
+                self.assertTrue(coverage_queries)
+                self.assertTrue(
+                    all("node_digest =" in statement for statement in coverage_queries),
+                    coverage_queries[:20],
+                )
+                measurements.append(
+                    {
+                        "captures": size,
+                        "pages": pages,
+                        "statements": len(work.statements),
+                        "vm_steps": work.vm_steps,
+                        "coverage_queries": len(coverage_queries),
+                    }
+                )
+
+        for smaller, larger in zip(measurements, measurements[1:]):
+            nlogn_ratio = (
+                larger["captures"] * larger["captures"].bit_length()
+            ) / (
+                smaller["captures"] * smaller["captures"].bit_length()
+            )
+            self.assertLessEqual(
+                larger["statements"],
+                smaller["statements"] * nlogn_ratio * 1.35 + 1_000,
+                measurements,
+            )
+            self.assertLessEqual(
+                larger["vm_steps"],
+                smaller["vm_steps"] * nlogn_ratio * 1.50 + 10_000,
+                measurements,
+            )
+        print(
+            "ROOT6_PUBLIC_CAPTURE_COVERAGE_MEASUREMENTS="
+            + json.dumps(measurements, sort_keys=True)
+        )
+
+    def test_capture_coverage_storage_grows_only_with_changed_paths(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = _HistoryFixture(
+                Path(temporary) / "coverage-storage-growth",
+                self.canonical,
+            )
+            while len(fixture.captures) < 64:
+                fixture.append_capture()
+
+            def storage_state():
+                with closing(sqlite3.connect(fixture.paths.database)) as connection:
+                    connection.row_factory = sqlite3.Row
+                    metadata = connection.execute(
+                        "SELECT current_project_commit FROM workspace_metadata "
+                        "WHERE singleton = 1"
+                    ).fetchone()
+                    assert metadata is not None
+                    journal = connection.execute(
+                        "SELECT capture_coverage_root_digest, "
+                        "capture_coverage_entry_count FROM transition_journal "
+                        "WHERE project_commit_no = ?",
+                        (int(metadata["current_project_commit"]),),
+                    ).fetchone()
+                    assert journal is not None
+                    return (
+                        str(journal["capture_coverage_root_digest"]),
+                        int(journal["capture_coverage_entry_count"]),
+                        int(
+                            connection.execute(
+                                "SELECT COUNT(*) FROM "
+                                "capture_artifact_coverage_node"
+                            ).fetchone()[0]
+                        ),
+                    )
+
+            initial = storage_state()
+            self.assertEqual(initial[1], 64)
+            fixture.append_branch()
+            after_unrelated = storage_state()
+            self.assertEqual(after_unrelated, initial)
+
+            fixture.cover_capture_prefix(1)
+            after_one_change = storage_state()
+            self.assertEqual(after_one_change[1], 64)
+            self.assertNotEqual(after_one_change[0], initial[0])
+            self.assertGreater(after_one_change[2], initial[2])
+            logarithmic_path_budget = 8 * after_one_change[1].bit_length()
+            self.assertLessEqual(
+                after_one_change[2] - initial[2],
+                logarithmic_path_budget,
+            )
+
+            prior = fixture.covering_evidence
+            assert prior is not None
+            unchanged = prepare_evidence_meaning(
+                authority=fixture.authority,
+                evidence_id=prior.evidence_id,
+                statement="The same exact Capture artifact remains reviewed.",
+                exact_scope="the same one exact Capture artifact",
+                strength="exact_finite_identity",
+                semantic_role="result",
+                authority_basis="direct review of exact captured material",
+                sources=(
+                    CaptureScope(
+                        fixture.captures[0],
+                        0,
+                        {"coverage": "complete artifact"},
+                    ),
+                ),
+                non_inferences=("does not establish a mathematical theorem",),
+                expected_head_revision=prior.revision,
+                expected_head_payload_digest=prior.payload_digest,
+            )
+            commit_evidence_meaning(
+                fixture.store,
+                record=unchanged,
+                lease=fixture.lease,
+                actor="root6-fixture",
+            )
+            after_noop_delta = storage_state()
+            self.assertEqual(after_noop_delta, after_one_change)
+
+            unchanged_read = read_evidence_meaning(
+                fixture.store,
+                evidence_id=unchanged.evidence_id,
+            )
+            moved = prepare_evidence_meaning(
+                authority=fixture.authority,
+                evidence_id=unchanged.evidence_id,
+                statement="A different exact Capture artifact was reviewed.",
+                exact_scope="one different exact Capture artifact",
+                strength="exact_finite_identity",
+                semantic_role="result",
+                authority_basis="direct review of exact captured material",
+                sources=(
+                    CaptureScope(
+                        fixture.captures[1],
+                        0,
+                        {"coverage": "complete artifact"},
+                    ),
+                ),
+                non_inferences=("does not establish a mathematical theorem",),
+                expected_head_revision=unchanged_read.revision,
+                expected_head_payload_digest=unchanged_read.payload_digest,
+            )
+            commit_evidence_meaning(
+                fixture.store,
+                record=moved,
+                lease=fixture.lease,
+                actor="root6-fixture",
+            )
+            after_two_changes = storage_state()
+            self.assertEqual(after_two_changes[1], 64)
+            self.assertNotEqual(after_two_changes[0], after_noop_delta[0])
+            self.assertGreater(after_two_changes[2], after_noop_delta[2])
+            self.assertLessEqual(
+                after_two_changes[2] - after_noop_delta[2],
+                16 * after_two_changes[1].bit_length(),
+            )
+            fixture.store.verify_integrity()
+
     def test_seek_page_preserves_legacy_serialized_order_and_uses_expression_index(self):
         with tempfile.TemporaryDirectory() as temporary:
             fixture = _HistoryFixture(Path(temporary) / "workspace", self.canonical)
@@ -827,6 +1468,18 @@ class Root6AsymptoticTests(unittest.TestCase):
                     "host_snapshot": host_snapshot.summary(),
                     "audit": audit.summary(),
                 })
+                observations[-1]["capture_write"]["coverage_node_reads"] = sum(
+                    "FROM capture_artifact_coverage_node WHERE node_digest ="
+                    in statement
+                    for statement in capture_written.statements
+                )
+                self.assertFalse(
+                    any(
+                        "FROM evidence_item_head AS head NOT INDEXED" in statement
+                        for statement in capture_written.statements
+                    ),
+                    capture_written.statements,
+                )
 
             plans = {}
             with closing(sqlite3.connect(fixture.paths.database)) as connection:
@@ -851,7 +1504,6 @@ class Root6AsymptoticTests(unittest.TestCase):
             "open",
             "reissue",
             "write",
-            "capture_write",
             "capture_open",
             "host_snapshot",
         ):
@@ -861,6 +1513,33 @@ class Root6AsymptoticTests(unittest.TestCase):
             # Progress callbacks round each connection down by <100 VM steps;
             # B-tree lookup depth can change without consuming history-sized rows.
             self.assertLessEqual(max(steps), min(steps) * 1.15 + 1000, (operation, observations))
+        capture_statements = [
+            item["capture_write"]["statements"] for item in observations
+        ]
+        capture_steps = [
+            item["capture_write"]["vm_steps_100_quantum"]
+            for item in observations
+        ]
+        capture_reads = [
+            item["capture_write"]["coverage_node_reads"] for item in observations
+        ]
+        # One new artifact path-copies a balanced AVL route.  The exact work
+        # may grow with tree height, never with the retained history itself.
+        height_growth = (1_000).bit_length() - (16).bit_length()
+        self.assertLessEqual(
+            max(capture_statements) - min(capture_statements),
+            6 * height_growth,
+            observations,
+        )
+        self.assertLessEqual(
+            max(capture_reads) - min(capture_reads),
+            6 * height_growth,
+            observations,
+        )
+        self.assertLessEqual(
+            max(capture_steps), min(capture_steps) * 1.15 + 1_500,
+            observations,
+        )
         for metric in ("statements", "vm_steps_100_quantum"):
             first, middle, last = (item["audit"][metric] for item in observations)
             early_slope = (middle - first) / (128 - 16)
@@ -1082,6 +1761,559 @@ class Root6TamperBoundaryTests(unittest.TestCase):
                         "WHERE command_id = 'root6.branch.000011'"
                     ).fetchone()
                 )
+
+    def test_capture_coverage_full_audit_rejects_projection_tampering(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self._fixture(Path(temporary) / "workspace")
+            fixture.append_capture()
+            dedicated_noncovering_capture_id = fixture.captures[-1]
+            fixture.cover_capture_prefix(1)
+            partial_evidence = prepare_evidence_meaning(
+                authority=fixture.authority,
+                evidence_id="evidence.root6.coverage.noncovering-mission",
+                statement="One exact artifact was only partly reviewed.",
+                exact_scope="one partial Capture artifact scope",
+                strength="diagnostic",
+                semantic_role="result",
+                authority_basis="direct review of exact captured material",
+                sources=(
+                    CaptureScope(
+                        dedicated_noncovering_capture_id,
+                        0,
+                        {"coverage": "partial artifact"},
+                    ),
+                ),
+                non_inferences=("does not establish complete coverage",),
+            )
+            commit_evidence_meaning(
+                fixture.store,
+                record=partial_evidence,
+                lease=fixture.lease,
+                actor="root6-fixture",
+            )
+            inactive_annotation = prepare_capture_scope_annotation(
+                authority=fixture.authority,
+                annotation_id="annotation.root6.coverage.noncovering-origin",
+                capture_id=dedicated_noncovering_capture_id,
+                exact_scope={
+                    "artifact_ordinal": 0,
+                    "coverage": "partial artifact",
+                },
+                lifecycle="removed",
+            )
+            commit_capture_scope_annotation(
+                fixture.store,
+                record=inactive_annotation,
+                lease=fixture.lease,
+                actor="root6-fixture",
+            )
+            fixture.append_branch()
+            with closing(sqlite3.connect(fixture.paths.database)) as connection:
+                connection.row_factory = sqlite3.Row
+                journal_index = store_module._validated_journal_index(
+                    connection,
+                    project_id="project.rh",
+                )
+                store_module._verify_capture_coverage_projection_full(
+                    connection,
+                    project_id="project.rh",
+                    journal_index=journal_index,
+                    root6_start_project_commit=0,
+                )
+                latest = journal_index.journals[-1]
+                self.assertIsNotNone(latest.capture_coverage_root_digest)
+                self.assertIsNotNone(latest.capture_coverage_entry_count)
+                assert latest.capture_coverage_root_digest is not None
+                assert latest.capture_coverage_entry_count is not None
+                prior = next(
+                    item
+                    for item in reversed(journal_index.journals[:-1])
+                    if item.capture_coverage_root_digest is not None
+                    and item.capture_coverage_root_digest
+                    != latest.capture_coverage_root_digest
+                    and item.capture_coverage_entry_count
+                    == latest.capture_coverage_entry_count
+                )
+
+                def forged_index(**changes):
+                    journals = list(journal_index.journals)
+                    journals[-1] = replace(latest, **changes)
+                    return replace(journal_index, journals=tuple(journals))
+
+                for name, changed_index in (
+                    (
+                        "substituted-stale-root",
+                        forged_index(
+                            capture_coverage_root_digest=(
+                                prior.capture_coverage_root_digest
+                            )
+                        ),
+                    ),
+                    (
+                        "wrong-count",
+                        forged_index(
+                            capture_coverage_entry_count=(
+                                latest.capture_coverage_entry_count + 1
+                            )
+                        ),
+                    ),
+                ):
+                    with self.subTest(corruption=name):
+                        with self.assertRaises(WorkspaceIntegrityError):
+                            store_module._verify_capture_coverage_projection_full(
+                                connection,
+                                project_id="project.rh",
+                                journal_index=changed_index,
+                                root6_start_project_commit=0,
+                            )
+
+                for name, sql, parameters in (
+                    (
+                        "missing-root-node",
+                        "DELETE FROM capture_artifact_coverage_node "
+                        "WHERE node_digest = ?",
+                        (latest.capture_coverage_root_digest,),
+                    ),
+                    (
+                        "altered-node",
+                        "UPDATE capture_artifact_coverage_node "
+                        "SET coverer_count = coverer_count + 1 "
+                        "WHERE node_digest = ?",
+                        (latest.capture_coverage_root_digest,),
+                    ),
+                ):
+                    with self.subTest(corruption=name):
+                        connection.execute("SAVEPOINT capture_coverage_tamper")
+                        connection.execute(sql, parameters)
+                        with self.assertRaises(WorkspaceIntegrityError):
+                            store_module._verify_capture_coverage_projection_full(
+                                connection,
+                                project_id="project.rh",
+                                journal_index=journal_index,
+                                root6_start_project_commit=0,
+                            )
+                        connection.execute("ROLLBACK TO capture_coverage_tamper")
+                        connection.execute("RELEASE capture_coverage_tamper")
+
+                evidence_source = connection.execute(
+                    "SELECT evidence_id, evidence_revision, source_ordinal "
+                    "FROM evidence_capture_source WHERE evidence_id = ? "
+                    "ORDER BY evidence_revision, source_ordinal LIMIT 1",
+                    (fixture.covering_evidence.evidence_id,),
+                ).fetchone()
+                assert evidence_source is not None
+                evidence_id = str(evidence_source["evidence_id"])
+                evidence_revision = int(evidence_source["evidence_revision"])
+                revision_origin_key = (
+                    store_module.AuxiliaryTable.EVIDENCE_ITEM_REVISION.value,
+                    store_module.canonical_json_bytes(
+                        {
+                            "evidence_id": evidence_id,
+                            "revision": evidence_revision,
+                        }
+                    ),
+                )
+                source_origin_key = (
+                    store_module.AuxiliaryTable.EVIDENCE_CAPTURE_SOURCE.value,
+                    store_module.canonical_json_bytes(
+                        {
+                            "evidence_id": evidence_id,
+                            "evidence_revision": evidence_revision,
+                            "source_ordinal": int(
+                                evidence_source["source_ordinal"]
+                            ),
+                        }
+                    ),
+                )
+                source_only_origins = dict(journal_index.auxiliary_origins)
+                source_only_original = source_only_origins[source_origin_key]
+                self.assertEqual(len(source_only_original), 1)
+                source_only_origins[source_origin_key] = (
+                    (latest, source_only_original[0][1]),
+                )
+                with self.assertRaisesRegex(
+                    WorkspaceIntegrityError,
+                    "outside its exact origin",
+                ):
+                    store_module._verify_capture_coverage_projection_full(
+                        connection,
+                        project_id="project.rh",
+                        journal_index=replace(
+                            journal_index,
+                            auxiliary_origins=source_only_origins,
+                        ),
+                        root6_start_project_commit=0,
+                    )
+
+                future_origins = dict(journal_index.auxiliary_origins)
+                for origin_key in (revision_origin_key, source_origin_key):
+                    original_origins = future_origins[origin_key]
+                    self.assertEqual(len(original_origins), 1)
+                    future_origins[origin_key] = (
+                        (latest, original_origins[0][1]),
+                    )
+                with self.assertRaisesRegex(
+                    WorkspaceIntegrityError,
+                    "selected future Evidence data",
+                ):
+                    store_module._verify_capture_coverage_projection_full(
+                        connection,
+                        project_id="project.rh",
+                        journal_index=replace(
+                            journal_index,
+                            auxiliary_origins=future_origins,
+                        ),
+                        root6_start_project_commit=0,
+                    )
+
+                capture_origin_key = (
+                    store_module.AuxiliaryTable.RAW_CAPTURE.value,
+                    store_module.canonical_json_bytes(
+                        {"capture_id": dedicated_noncovering_capture_id}
+                    ),
+                )
+                future_capture_origins = dict(journal_index.auxiliary_origins)
+                capture_origins = future_capture_origins[capture_origin_key]
+                self.assertEqual(len(capture_origins), 1)
+                future_capture_origins[capture_origin_key] = (
+                    (latest, capture_origins[0][1]),
+                )
+                with self.assertRaisesRegex(
+                    WorkspaceIntegrityError,
+                    "Evidence source precedes its exact Capture",
+                ):
+                    store_module._verify_capture_coverage_projection_full(
+                        connection,
+                        project_id="project.rh",
+                        journal_index=replace(
+                            journal_index,
+                            auxiliary_origins=future_capture_origins,
+                        ),
+                        root6_start_project_commit=0,
+                    )
+
+                annotation_origin_key = (
+                    store_module.AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_REVISION.value,
+                    store_module.canonical_json_bytes(
+                        {
+                            "annotation_id": inactive_annotation.annotation_id,
+                            "revision": inactive_annotation.revision,
+                        }
+                    ),
+                )
+                annotation_origins = dict(journal_index.auxiliary_origins)
+                annotation_original = annotation_origins[annotation_origin_key]
+                self.assertEqual(len(annotation_original), 1)
+                capture_origin_commit = int(
+                    capture_origins[0][0].row["project_commit_no"]
+                )
+                pre_capture = next(
+                    item
+                    for item in journal_index.journals
+                    if int(item.row["project_commit_no"])
+                    < capture_origin_commit
+                )
+                annotation_origins[annotation_origin_key] = (
+                    (pre_capture, annotation_original[0][1]),
+                )
+                with self.assertRaisesRegex(
+                    WorkspaceIntegrityError,
+                    "annotation precedes or crosses its exact Capture",
+                ):
+                    store_module._verify_capture_coverage_projection_full(
+                        connection,
+                        project_id="project.rh",
+                        journal_index=replace(
+                            journal_index,
+                            auxiliary_origins=annotation_origins,
+                        ),
+                        root6_start_project_commit=0,
+                    )
+
+                connection.execute("SAVEPOINT capture_coverage_mission")
+                partial_source = connection.execute(
+                    "SELECT evidence_id, evidence_revision FROM "
+                    "evidence_capture_source WHERE evidence_id = ? "
+                    "ORDER BY evidence_revision, source_ordinal LIMIT 1",
+                    (partial_evidence.evidence_id,),
+                ).fetchone()
+                assert partial_source is not None
+                subject_row = connection.execute(
+                    "SELECT subject_json FROM evidence_item_revision "
+                    "WHERE evidence_id = ? AND revision = ?",
+                    (
+                        str(partial_source["evidence_id"]),
+                        int(partial_source["evidence_revision"]),
+                    ),
+                ).fetchone()
+                assert subject_row is not None
+                subject = json.loads(str(subject_row["subject_json"]))
+                subject["mission_id"] = "mission.poison"
+                connection.execute(
+                    "UPDATE evidence_item_revision SET subject_json = ? "
+                    "WHERE evidence_id = ? AND revision = ?",
+                    (
+                        store_module.canonical_json_bytes(subject).decode("utf-8"),
+                        str(partial_source["evidence_id"]),
+                        int(partial_source["evidence_revision"]),
+                    ),
+                )
+                with self.assertRaisesRegex(
+                    WorkspaceIntegrityError,
+                    "crosses its exact Mission",
+                ):
+                    store_module._verify_capture_coverage_projection_full(
+                        connection,
+                        project_id="project.rh",
+                        journal_index=journal_index,
+                        root6_start_project_commit=0,
+                    )
+                connection.execute("ROLLBACK TO capture_coverage_mission")
+                connection.execute("RELEASE capture_coverage_mission")
+
+                capture_id = fixture.captures[0]
+                for name, mission_id, coverer_count in (
+                    ("duplicate-extra-logical-key", "mission.1", 17),
+                    ("cross-mission-poison", "mission.poison", 1),
+                ):
+                    with self.subTest(corruption=name):
+                        connection.execute("SAVEPOINT capture_coverage_extra")
+                        extra_tree = store_module._CaptureCoverageMutation(
+                            connection,
+                            project_id="project.rh",
+                            commitment=store_module._CaptureCoverageCommitment(
+                                store_module._capture_coverage_empty_root(
+                                    "project.rh"
+                                ),
+                                0,
+                            ),
+                        )
+                        extra_tree.set_count(
+                            mission_id=mission_id,
+                            capture_id=capture_id,
+                            artifact_ordinal=0,
+                            coverer_count=coverer_count,
+                            require_absent=True,
+                        )
+                        poisoned = extra_tree.finish(persist=True)
+                        selected_index = (
+                            journal_index
+                            if mission_id == "mission.1"
+                            else forged_index(
+                                capture_coverage_root_digest=poisoned.root_digest,
+                                capture_coverage_entry_count=(
+                                    poisoned.entry_count
+                                ),
+                            )
+                        )
+                        with self.assertRaises(WorkspaceIntegrityError):
+                            store_module._verify_capture_coverage_projection_full(
+                                connection,
+                                project_id="project.rh",
+                                journal_index=selected_index,
+                                root6_start_project_commit=0,
+                            )
+                        connection.execute("ROLLBACK TO capture_coverage_extra")
+                        connection.execute("RELEASE capture_coverage_extra")
+
+                store_module._verify_capture_coverage_projection_full(
+                    connection,
+                    project_id="project.rh",
+                    journal_index=journal_index,
+                    root6_start_project_commit=0,
+                )
+
+    def test_capture_coverage_writer_rolls_back_and_replays_at_every_seam(self):
+        seam_names = (
+            "after-semantic-delta",
+            "after-in-memory-apply",
+            "after-node-persist",
+            "after-root-compute",
+            "after-final-boundary",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            for seam in seam_names:
+                with self.subTest(seam=seam):
+                    fixture = self._fixture(Path(temporary) / seam)
+                    fixture.append_capture()
+                    capture_id = fixture.captures[-1]
+                    record = prepare_evidence_meaning(
+                        authority=fixture.authority,
+                        evidence_id=f"evidence.root6.rollback.{seam}",
+                        statement="This exact Capture artifact was reviewed.",
+                        exact_scope="one exact Capture artifact",
+                        strength="exact_finite_identity",
+                        semantic_role="result",
+                        authority_basis="direct review of exact captured material",
+                        sources=(
+                            CaptureScope(
+                                capture_id,
+                                0,
+                                {"coverage": "complete artifact"},
+                            ),
+                        ),
+                        non_inferences=(
+                            "does not establish a mathematical theorem",
+                        ),
+                    )
+                    command_id = f"root6.coverage.rollback.{seam}"
+
+                    def snapshot():
+                        with closing(
+                            sqlite3.connect(fixture.paths.database)
+                        ) as snapshot_connection:
+                            tables = tuple(
+                                str(row[0])
+                                for row in snapshot_connection.execute(
+                                    "SELECT name FROM sqlite_master "
+                                    "WHERE type = 'table' "
+                                    "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                                )
+                            )
+                            return tuple(
+                                (
+                                    table,
+                                    tuple(
+                                        snapshot_connection.execute(
+                                            f'SELECT * FROM "{table}" ORDER BY rowid'
+                                        )
+                                    ),
+                                )
+                                for table in tables
+                            )
+
+                    before = snapshot()
+                    with ExitStack() as stack:
+                        if seam == "after-semantic-delta":
+                            original = (
+                                store_module._capture_coverage_transaction_changes
+                            )
+
+                            def fail_after_semantic_delta(*args, **kwargs):
+                                original(*args, **kwargs)
+                                raise RuntimeError(seam)
+
+                            stack.enter_context(
+                                patch.object(
+                                    store_module,
+                                    "_capture_coverage_transaction_changes",
+                                    new=fail_after_semantic_delta,
+                                )
+                            )
+                        elif seam == "after-in-memory-apply":
+                            original = store_module._apply_capture_coverage_changes
+
+                            def fail_after_in_memory_apply(*args, **kwargs):
+                                original(*args, **kwargs)
+                                raise RuntimeError(seam)
+
+                            stack.enter_context(
+                                patch.object(
+                                    store_module,
+                                    "_apply_capture_coverage_changes",
+                                    new=fail_after_in_memory_apply,
+                                )
+                            )
+                        elif seam == "after-node-persist":
+                            original = store_module._CaptureCoverageMutation.finish
+
+                            def fail_after_node_persist(mutation, *args, **kwargs):
+                                result = original(mutation, *args, **kwargs)
+                                if kwargs.get("persist") is True:
+                                    raise RuntimeError(seam)
+                                return result
+
+                            stack.enter_context(
+                                patch.object(
+                                    store_module._CaptureCoverageMutation,
+                                    "finish",
+                                    new=fail_after_node_persist,
+                                )
+                            )
+                        elif seam == "after-root-compute":
+                            original = WorkspaceStore._head_root_digest
+
+                            def fail_after_root_compute(store, *args, **kwargs):
+                                original(store, *args, **kwargs)
+                                raise RuntimeError(seam)
+
+                            stack.enter_context(
+                                patch.object(
+                                    WorkspaceStore,
+                                    "_head_root_digest",
+                                    new=fail_after_root_compute,
+                                )
+                            )
+                        else:
+                            original = WorkspaceStore._verify_current_boundary
+
+                            def fail_after_final_boundary(store, *args, **kwargs):
+                                original(store, *args, **kwargs)
+                                raise RuntimeError(seam)
+
+                            stack.enter_context(
+                                patch.object(
+                                    WorkspaceStore,
+                                    "_verify_current_boundary",
+                                    new=fail_after_final_boundary,
+                                )
+                            )
+                        with self.assertRaisesRegex(RuntimeError, seam):
+                            commit_evidence_meaning(
+                                fixture.store,
+                                record=record,
+                                lease=fixture.lease,
+                                actor="root6-fixture",
+                                command_id=command_id,
+                            )
+
+                    self.assertEqual(snapshot(), before)
+                    committed = commit_evidence_meaning(
+                        fixture.store,
+                        record=record,
+                        lease=fixture.lease,
+                        actor="root6-fixture",
+                        command_id=command_id,
+                    )
+                    self.assertFalse(committed.replayed)
+                    after_success = snapshot()
+                    replayed = commit_evidence_meaning(
+                        fixture.store,
+                        record=record,
+                        lease=fixture.lease,
+                        actor="root6-fixture",
+                        command_id=command_id,
+                    )
+                    self.assertTrue(replayed.replayed)
+                    self.assertEqual(replayed.project_commit, committed.project_commit)
+                    self.assertEqual(snapshot(), after_success)
+                    with fixture.store.direct_recovery_read_scope():
+                        cut = fixture.store.read_root_retrieval_cut()
+                        connection = (
+                            fixture.store._direct_recovery_read_connection.get()
+                        )
+                        assert connection is not None
+                        commitment = (
+                            store_module._capture_coverage_commitment_at_cut(
+                                connection,
+                                project_id="project.rh",
+                                project_commit_no=int(cut["project_commit"]),
+                            )
+                        )
+                        tree = store_module._CaptureCoverageMutation(
+                            connection,
+                            project_id="project.rh",
+                            commitment=commitment,
+                        )
+                        self.assertEqual(
+                            tree.lookup(
+                                mission_id="mission.1",
+                                capture_id=capture_id,
+                                artifact_ordinal=0,
+                            ),
+                            1,
+                        )
+                    fixture.store.verify_integrity()
 
     def test_epoch_terminal_transition_updates_authenticated_current_continuity(self):
         with tempfile.TemporaryDirectory() as temporary:

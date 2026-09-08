@@ -1404,7 +1404,9 @@ _ROOT_QUERY_ITEMS = {
 }
 _ROOT_RETRIEVAL_RESULT = {"oneOf": [
     _closed({"mode": {"const": mode}, "purpose": _TEXT,
-        "scope": _closed({"basis": _enum("exact_selection", "immutable_checkpoint", "current_at_first_page", "live_proof_attention"), "checkpoint_id": _nullable(_TEXT), "selection": _ROOT_RETRIEVE_INPUT_SCHEMA}),
+        "scope": _closed({"basis": _enum("exact_selection", "immutable_checkpoint", "current_at_first_page", "live_proof_attention"),
+                          "route": _enum("direct_exact_read", "native_root6_indexed", "migrated_root5_exhaustive_compatibility", "legacy_root_exhaustive_compatibility", "checkpoint_compact_direct", "checkpoint_explicit_materialization", "live_proof_projection"),
+                          "checkpoint_id": _nullable(_TEXT), "selection": _ROOT_RETRIEVE_INPUT_SCHEMA}),
         "completeness": _enum("page", "exhausted"), "state": _enum("no_checkpoint", "none", "present"),
         "items": _array(_ROOT_QUERY_ITEMS[mode]), "next_cursor": _nullable(_TEXT),
         **({"admitted_result": _nullable(_ADMITTED_RESULT)} if mode == "proof_attention" else {})})
@@ -1471,6 +1473,12 @@ _HOST_CURRENT_STATE = _closed({
         "canonical_authority_digest": _LOWER_SHA256,
     }),
 })
+_HOST_AUTHORIZATION_CUT = _closed({
+    "project_commit": {"type": "integer", "minimum": 0},
+    "current_root_digest": _LOWER_SHA256,
+    "transition_head_digest": _nullable(_LOWER_SHA256),
+    "canonical_authority_digest": _LOWER_SHA256,
+})
 
 
 def executive_orientation_schema() -> Mapping[str, Any]:
@@ -1478,8 +1486,26 @@ def executive_orientation_schema() -> Mapping[str, Any]:
 
 
 def mission_host_snapshot_schema() -> Mapping[str, Any]:
-    return deep_freeze(_closed({"schema_version": {"const": "mathematical_research.mission_host_snapshot.v2"},
+    return deep_freeze(_closed({"schema_version": {"const": "mathematical_research.mission_host_snapshot.v3"},
+        "authorization_cut": _HOST_AUTHORIZATION_CUT,
         "current_state": _HOST_CURRENT_STATE, "executive_orientation": _EXECUTIVE_ORIENTATION}))
+
+
+def validate_mission_host_authorization_cut(
+    value: Mapping[str, Any],
+) -> Mapping[str, Any]:
+    """Validate the private Host cut shape without asserting current freshness."""
+
+    schema = deep_thaw(_HOST_AUTHORIZATION_CUT)
+    violations = _schema_violations(value, schema, schema, "$")
+    if violations:
+        location, message = violations[0]
+        raise MissionOperationContractError(
+            "mission_host_authorization_cut_invalid",
+            location,
+            message,
+        )
+    return deep_freeze(deep_thaw(value))
 
 
 def validate_executive_orientation(value: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -1497,7 +1523,25 @@ def validate_mission_host_snapshot(value: Mapping[str, Any]) -> Mapping[str, Any
     if violations:
         location, message = violations[0]
         raise MissionOperationContractError("mission_host_snapshot_invalid", location, message)
-    return deep_freeze(deep_thaw(value))
+    frozen = deep_freeze(deep_thaw(value))
+    cut = frozen["authorization_cut"]
+    current_state = frozen["current_state"]
+    if cut["project_commit"] != current_state["observed_project_commit"]:
+        raise MissionOperationContractError(
+            "mission_host_snapshot_invalid",
+            "$.authorization_cut.project_commit",
+            "must equal $.current_state.observed_project_commit",
+        )
+    if (
+        cut["canonical_authority_digest"]
+        != current_state["canonical_authority"]["canonical_authority_digest"]
+    ):
+        raise MissionOperationContractError(
+            "mission_host_snapshot_invalid",
+            "$.authorization_cut.canonical_authority_digest",
+            "must equal the current canonical authority digest",
+        )
+    return frozen
 
 
 _READ_RESULTS: Mapping[str, Mapping[str, Any]] = {

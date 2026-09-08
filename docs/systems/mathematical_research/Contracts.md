@@ -101,6 +101,22 @@ canonical records remain authoritative, and the projection adds no public or
 model-visible operation. The nine semantic operations and proof-recognition
 rules are unchanged.
 
+Native root6 Capture pages authenticate one exact-cut coverage root and
+artifact cardinality through the existing transition journal. Each retained
+artifact has one key `(mission_id, capture_id, artifact_ordinal)` and a distinct
+current-coverer count: zero is pending and a positive value is covered.
+Complete-artifact sources from the selected current Evidence revision and
+current annotation heads that are active, name an existing artifact ordinal,
+and declare complete-artifact coverage are the only coverers. Duplicate sources
+from one Evidence owner do not double-count; later Evidence or annotation
+revisions apply exact add/remove deltas. Fixed-cut cursors continue to use their
+bound root after later changes. Capture pages retain the opaque v2 stateless
+horizon-and-seek continuation: the first page binds the cut, root, and horizon,
+and later pages persist no cursor-session state. Missing entries, invalid paths,
+stale roots, or wrong cardinality are integrity failures, never implicit pending results. This
+private projection changes no public operation, mathematical state, review
+status, or lifecycle authority.
+
 ## Exact Mission operation contract
 
 `MISSION_OPERATION_IDS` is exactly:
@@ -149,10 +165,13 @@ artifacts. None of these operations requires a ceremonial orient refresh.
 
 The owner contract also closes the Executive orientation, private same-cut
 Host snapshot, and eight root retrieval variants. Root `orient` is not the
-historical specialist's inventory. `mission_host_snapshot.v2` contains exactly
-`schema_version`, bounded `mission_host_current_state.v1`, and
-`executive_orientation`; it is assembled under one Store read transaction and
-adds no durable schema or semantic operation. Full
+historical specialist's inventory. `mission_host_snapshot.v3` contains exactly
+`schema_version`, `authorization_cut`, bounded
+`mission_host_current_state.v1`, and `executive_orientation`; it is assembled
+under one Store read transaction and adds no durable schema or semantic
+operation. The closed authorization cut binds the snapshot's exact project
+commit, current-root digest, transition-head digest, and canonical-authority
+digest. Full
 `direct_mission_reconstruction.v4` remains the separate explicit reconstruction
 result and is never a routine snapshot fallback. Historical current-Strategy ground retains exact selected
 revision meaning and reports newer-head facts separately.
@@ -451,6 +470,16 @@ deterministic fixed-cut views materialized only by explicit reconstruction or
 retrieval. The underlying owners retain their meaning. The checkpoint is not a
 summary authority, completeness proof, closure manifest, receipt, progress
 verdict, or permission to discard history; schema-v1 bodies remain readable.
+
+The model-facing schema-v2 `checkpoint` request is the closed empty object.
+`unresolved_pointers` is instead the complete canonical transaction-local
+projection of each nonempty Candidate `obligations`, `gaps`, `objections`, and
+`circularity_risks` element and Context `known_omissions` element on the exact
+current heads belonging to the Mission. Each pointer must resolve against that
+exact revision and payload digest, and the Store rejects an omitted, added,
+stale, malformed, or noncurrent pointer before publication. Candidate or Branch
+openness, reconsideration and revival conditions, incomplete work, and pending
+captures are not unresolved-pointer owner facts.
 
 Exact recovery readback preserves every requested handle in order. An exact
 owner handle remains readable after a later revision becomes current and is

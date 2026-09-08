@@ -30,8 +30,12 @@ independent OPEN-A1 attention, current selected formal requests, compact factual
 continuity, and deliberate exact retrieval routes. The Research Workspace
 architecture owns the detailed closed projection and paging contract.
 
-The private Host snapshot contains one bounded current-state record and the
-Executive orientation assembled under one held Store read cut. Workstation
+The private Host snapshot carries one closed authorization cut, one bounded
+current-state record, and Executive orientation assembled under one held Store
+read cut. The authorization cut is exactly project commit, current-root digest,
+transition-head digest, and canonical-authority digest. It is compared against
+the transaction prestate before Executive-Epoch authorization and is not a new
+authority or persisted permit. Workstation
 continuity contains only current unresolved recovery conditions requiring
 immediate action. Historical or retired bodies, terminal-Epoch panoramas,
 generic failed-output summaries, complete proof packages, capture inventories,

@@ -11,8 +11,17 @@ import {
   MissionBridgeError,
   PythonMissionBridge,
   type BridgeCommandRunner,
+  type JsonObject,
+  type MissionAuthorizationCut,
   type MissionBridgeConfig,
 } from './mission-bridge.js'
+
+const TEST_AUTHORIZATION_CUT: MissionAuthorizationCut = {
+  project_commit: 7,
+  current_root_digest: '1'.repeat(64),
+  transition_head_digest: '2'.repeat(64),
+  canonical_authority_digest: '3'.repeat(64),
+}
 
 const SOURCE_REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -207,7 +216,7 @@ test('Python bridge reconciles only exact stale bridge files before its first in
 
   const first = bridge.reconstruct()
   await firstStarted
-  const second = bridge.authorizeExecutiveEpoch()
+  const second = bridge.authorizeExecutiveEpoch(TEST_AUTHORIZATION_CUT)
   await secondStarted
   releaseFirst()
   await Promise.all([first, second])
@@ -745,7 +754,7 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
   })
 
   capturedRequest = undefined
-  await bridge.authorizeExecutiveEpoch()
+  await bridge.authorizeExecutiveEpoch(TEST_AUTHORIZATION_CUT)
   assert.deepEqual(capturedRequest, {
     schema_version: 'mathematical_research.mission_host_bridge_request.v1',
     action: 'authorize_executive_epoch',
@@ -753,7 +762,7 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
       project_id: 'project.rh',
       mission_id: 'mission.rh',
     },
-    payload: {},
+    payload: { expected_cut: TEST_AUTHORIZATION_CUT },
   })
 
   capturedRequest = undefined
@@ -855,6 +864,7 @@ test('real TypeScript-to-Python formal bridge accepts an install-shaped release 
   fs.mkdirSync(runtimeDir)
   fs.mkdirSync(codexHome)
   fs.mkdirSync(goalWorkspaceRoot)
+  const resolvedGoalWorkspaceRoot = fs.realpathSync.native(goalWorkspaceRoot)
   const modelCatalogRelative = path.join(
     'systems',
     'workstation_control',
@@ -908,14 +918,140 @@ test('real TypeScript-to-Python formal bridge accepts an install-shaped release 
     missionId,
   }
   const bridge = new PythonMissionBridge(config)
-  const authorized = await bridge.authorizeExecutiveEpoch()
+  const staleSnapshot = await bridge.hostSnapshot()
+  const predecessor = await bridge.authorizeExecutiveEpoch(
+    staleSnapshot.authorization_cut as MissionAuthorizationCut,
+  )
+  const predecessorEpochId = String(predecessor.executive_epoch_id)
+  await bridge.bindExecutiveEpoch({
+    executiveEpochId: predecessorEpochId,
+    rootThreadId: 'thread.rh.bridge.predecessor',
+    workspaceRoot: resolvedGoalWorkspaceRoot,
+  })
+  const semanticRequest = (operation: string, input: JsonObject = {}): JsonObject => ({
+    schema_version: 'mathematical_research.mission_semantic_request.v1',
+    operation,
+    input,
+  })
+  const predecessorBinding = {
+    executiveEpochId: predecessorEpochId,
+    rootThreadId: 'thread.rh.bridge.predecessor',
+  }
+  const strategy = await bridge.executeSemanticOperation(
+    semanticRequest('record_strategy', {
+      mission_continuation: 'continue',
+      integrated_comparison: (
+        'Advance one legitimate current Strategy after the stale launch snapshot.'
+      ),
+      reconsideration_conditions: [
+        { condition: 'Reconsider only if exact current owner facts change.' },
+      ],
+    }),
+    predecessorBinding,
+  )
+  assert.equal(strategy.status, 'completed')
+  const checkpoint = await bridge.executeSemanticOperation(
+    semanticRequest('checkpoint'),
+    predecessorBinding,
+  )
+  assert.equal(checkpoint.status, 'completed')
+  await assert.rejects(
+    () => bridge.authorizeExecutiveEpoch(
+      staleSnapshot.authorization_cut as MissionAuthorizationCut,
+    ),
+    (error: unknown) => {
+      assert.ok(error instanceof MissionBridgeError)
+      assert.deepEqual(
+        error.ownerErrors.map((item) => (item as Record<string, unknown>).code),
+        ['mission_host_store_cut_stale'],
+      )
+      return true
+    },
+  )
+  const afterStale = await bridge.hostSnapshot()
+  assert.equal(
+    ((afterStale.current_state as JsonObject).latest_executive_epoch as JsonObject).executive_epoch_id,
+    predecessorEpochId,
+  )
+  assert.equal(
+    ((afterStale.current_state as JsonObject).latest_executive_epoch as JsonObject).state,
+    'checkpointed',
+  )
+  const snapshot = afterStale
+  const authorized = await bridge.authorizeExecutiveEpoch(
+    snapshot.authorization_cut as MissionAuthorizationCut,
+  )
   const executiveEpochId = String(authorized.executive_epoch_id)
   const rootThreadId = 'thread.rh.bridge'
   await bridge.bindExecutiveEpoch({
     executiveEpochId,
     rootThreadId,
-    workspaceRoot: goalWorkspaceRoot,
+    workspaceRoot: resolvedGoalWorkspaceRoot,
   })
+  const boundSnapshot = await bridge.hostSnapshot()
+  assert.deepEqual(
+    await bridge.validateSuspendedEpochCut({
+      expectedCut: boundSnapshot.authorization_cut as MissionAuthorizationCut,
+      executiveEpochId,
+      rootThreadId,
+      workspaceRoot: resolvedGoalWorkspaceRoot,
+    }),
+    {
+      executive_epoch_id: executiveEpochId,
+      root_thread_id: rootThreadId,
+      state: 'bound',
+      cut_validated: true,
+    },
+  )
+  const resumedStrategy = await bridge.executeSemanticOperation(
+    semanticRequest('record_strategy', {
+      mission_continuation: 'continue',
+      integrated_comparison: (
+        'Move one legitimate current Strategy after the suspended launch cut.'
+      ),
+      reconsideration_conditions: [
+        { condition: 'Reconsider only if the exact current owner facts change again.' },
+      ],
+    }),
+    { executiveEpochId, rootThreadId },
+  )
+  assert.equal(resumedStrategy.status, 'completed')
+  const afterStrategySnapshot = await bridge.hostSnapshot()
+  await assert.rejects(
+    () => bridge.validateSuspendedEpochCut({
+      expectedCut: boundSnapshot.authorization_cut as MissionAuthorizationCut,
+      executiveEpochId,
+      rootThreadId,
+      workspaceRoot: resolvedGoalWorkspaceRoot,
+    }),
+    (error: unknown) => {
+      assert.ok(error instanceof MissionBridgeError)
+      assert.deepEqual(
+        error.ownerErrors.map((item) => (item as Record<string, unknown>).code),
+        ['mission_host_store_cut_stale'],
+      )
+      return true
+    },
+  )
+  const resumedSnapshot = await bridge.hostSnapshot()
+  assert.deepEqual(
+    resumedSnapshot.current_state,
+    afterStrategySnapshot.current_state,
+  )
+  assert.deepEqual(
+    await bridge.validateSuspendedEpochCut({
+      expectedCut: resumedSnapshot.authorization_cut as MissionAuthorizationCut,
+      executiveEpochId,
+      rootThreadId,
+      workspaceRoot: resolvedGoalWorkspaceRoot,
+    }),
+    {
+      executive_epoch_id: executiveEpochId,
+      root_thread_id: rootThreadId,
+      state: 'bound',
+      cut_validated: true,
+    },
+  )
 
   await assert.rejects(
     () => bridge.executeFormalAttempt(

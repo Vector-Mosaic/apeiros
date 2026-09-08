@@ -164,6 +164,12 @@ class MissionNativeEvidenceTests(unittest.TestCase):
         )
         metadata = self.store.read_metadata()
         authority_digest = str(metadata["canonical_authority_digest"])
+        expected_cut = {
+            "project_commit": int(metadata["current_project_commit"]),
+            "current_root_digest": str(metadata["current_root_digest"]),
+            "transition_head_digest": metadata["transition_head_digest"],
+            "canonical_authority_digest": authority_digest,
+        }
         self.store.authorize_executive_epoch(
             mission_id="mission.1",
             executive_epoch_id=epoch_id,
@@ -172,6 +178,7 @@ class MissionNativeEvidenceTests(unittest.TestCase):
             command_id="native-evidence.direct.authorize",
             actor="coordinating-codex",
             expected_canonical_authority_digest=authority_digest,
+            expected_mission_host_store_cut=expected_cut,
         )
         self.store.bind_executive_epoch(
             mission_id="mission.1",
@@ -1025,6 +1032,221 @@ class MissionNativeEvidenceTests(unittest.TestCase):
                 ).fetchone()[0],
                 evidence_before,
             )
+
+    def test_capture_coverage_projection_tracks_distinct_current_coverers(self) -> None:
+        authority = self._open_direct_epoch()
+        capture = prepare_raw_capture(
+            self.store,
+            mission_id="mission.1",
+            executive_epoch_id=authority.executive_epoch_id,
+            capture_kind="output",
+            observation_id="native-output-observation.coverage-overlap",
+            assignment_id="native-assignment.coverage-overlap",
+            provenance={"kind": "native_subagent_output", "child": "worker.coverage"},
+            completion={"lifecycle": "completed"},
+            artifacts=(
+                RawCaptureArtifactInput(
+                    role="first",
+                    logical_name="first.txt",
+                    content_bytes=b"first exact artifact",
+                ),
+                RawCaptureArtifactInput(
+                    role="second",
+                    logical_name="second.txt",
+                    content_bytes=b"second exact artifact",
+                ),
+            ),
+        )
+        commit_raw_capture(
+            self.store,
+            cas=self.cas,
+            record=capture,
+            lease=self.lease,
+            actor="native-capture-boundary",
+        )
+
+        def coverage_state():
+            with self.store.direct_recovery_read_scope():
+                cut = self.store.read_root_retrieval_cut()
+                connection = self.store._direct_recovery_read_connection.get()
+                self.assertIsNotNone(connection)
+                assert connection is not None
+                commitment = store_module._capture_coverage_commitment_at_cut(
+                    connection,
+                    project_id="project.rh",
+                    project_commit_no=int(cut["project_commit"]),
+                )
+                tree = store_module._CaptureCoverageMutation(
+                    connection,
+                    project_id="project.rh",
+                    commitment=commitment,
+                )
+                counts = tuple(
+                    tree.lookup(
+                        mission_id="mission.1",
+                        capture_id=capture.capture_id,
+                        artifact_ordinal=ordinal,
+                    )
+                    for ordinal in (0, 1)
+                )
+                node_count = int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM capture_artifact_coverage_node"
+                    ).fetchone()[0]
+                )
+                return commitment, counts, node_count
+
+        self.assertEqual(coverage_state()[1], (0, 0))
+
+        def evidence_record(evidence_id, sources, prior=None):
+            return prepare_evidence_meaning(
+                authority=authority,
+                evidence_id=evidence_id,
+                statement=f"Exact coverage owner {evidence_id}.",
+                exact_scope="the explicitly named exact Capture artifacts",
+                strength="exact_finite_identity",
+                semantic_role="result",
+                authority_basis="direct review of exact captured material",
+                sources=sources,
+                non_inferences=("does not establish a mathematical theorem",),
+                expected_head_revision=(None if prior is None else prior.revision),
+                expected_head_payload_digest=(
+                    None if prior is None else prior.payload_digest
+                ),
+            )
+
+        complete_zero = CaptureScope(
+            capture.capture_id,
+            0,
+            {"coverage": "complete artifact"},
+        )
+        partial_one = CaptureScope(
+            capture.capture_id,
+            1,
+            {"coverage": "partial artifact"},
+        )
+        first = evidence_record(
+            "evidence.coverage.first",
+            (complete_zero, complete_zero, partial_one),
+        )
+        commit_evidence_meaning(
+            self.store,
+            record=first,
+            lease=self.lease,
+            actor="coordinating-codex",
+        )
+        first_read = read_evidence_meaning(
+            self.store, evidence_id=first.evidence_id
+        )
+        self.assertEqual(coverage_state()[1], (1, 0))
+
+        second = evidence_record(
+            "evidence.coverage.second",
+            (complete_zero,),
+        )
+        commit_evidence_meaning(
+            self.store,
+            record=second,
+            lease=self.lease,
+            actor="coordinating-codex",
+        )
+        second_read = read_evidence_meaning(
+            self.store, evidence_id=second.evidence_id
+        )
+        root_after_two, counts_after_two, nodes_after_two = coverage_state()
+        self.assertEqual(counts_after_two, (2, 0))
+
+        active = prepare_capture_scope_annotation(
+            authority=authority,
+            annotation_id="capture-annotation.coverage-overlap",
+            capture_id=capture.capture_id,
+            exact_scope={"artifact_ordinal": 0, "coverage": "complete artifact"},
+            lifecycle="active",
+        )
+        commit_capture_scope_annotation(
+            self.store,
+            record=active,
+            lease=self.lease,
+            actor="coordinating-codex",
+        )
+        _root_after_active, counts_after_active, nodes_after_active = coverage_state()
+        self.assertEqual(counts_after_active, (3, 0))
+        self.assertGreater(nodes_after_active, nodes_after_two)
+        active_read = read_capture_scope_annotation(
+            self.store, annotation_id=active.annotation_id
+        )
+        removed = prepare_capture_scope_annotation(
+            authority=authority,
+            annotation_id=active.annotation_id,
+            capture_id=capture.capture_id,
+            exact_scope={"artifact_ordinal": 0, "coverage": "complete artifact"},
+            lifecycle="removed",
+            expected_head_revision=active_read.revision,
+            expected_head_payload_digest=active_read.payload_digest,
+        )
+        commit_capture_scope_annotation(
+            self.store,
+            record=removed,
+            lease=self.lease,
+            actor="coordinating-codex",
+        )
+        root_after_remove, counts_after_remove, nodes_after_remove = coverage_state()
+        self.assertEqual(counts_after_remove, (2, 0))
+        self.assertEqual(root_after_remove, root_after_two)
+        self.assertEqual(nodes_after_remove, nodes_after_active)
+
+        complete_one = CaptureScope(
+            capture.capture_id,
+            1,
+            {"coverage": "complete artifact"},
+        )
+        first_moved = evidence_record(
+            first.evidence_id,
+            (complete_one,),
+            first_read,
+        )
+        commit_evidence_meaning(
+            self.store,
+            record=first_moved,
+            lease=self.lease,
+            actor="coordinating-codex",
+        )
+        self.assertEqual(coverage_state()[1], (1, 1))
+        second_moved = evidence_record(
+            second.evidence_id,
+            (complete_one,),
+            second_read,
+        )
+        commit_evidence_meaning(
+            self.store,
+            record=second_moved,
+            lease=self.lease,
+            actor="coordinating-codex",
+        )
+        self.assertEqual(coverage_state()[1], (0, 2))
+
+        with self.store.direct_recovery_read_scope():
+            cut = self.store.read_root_retrieval_cut()
+            horizon = self.store.read_root_retrieval_horizon(
+                cut_project_commit=int(cut["project_commit"])
+            )
+            page = self.store.read_root_capture_page(
+                mission_id="mission.1",
+                cut_project_commit=int(cut["project_commit"]),
+                horizon=horizon,
+                after=None,
+                limit=10,
+            )
+        selected = next(
+            item
+            for item in page["records"]
+            if item["capture_id"] == capture.capture_id
+        )
+        self.assertEqual(
+            [artifact["pending"] for artifact in selected["artifacts"]],
+            [True, False],
+        )
+        self.store.verify_integrity()
 
     def test_derived_evidence_uses_two_exact_interpreted_inputs_without_capture(
         self,

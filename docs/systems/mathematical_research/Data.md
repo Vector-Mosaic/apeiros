@@ -80,8 +80,11 @@ because another owner advanced. Read-only panoramas and opportunity portfolios
 are regenerated from current heads and are not persisted as authority.
 
 Executive orientation is likewise an unpersisted read projection, not a new
-owner or index. The private same-snapshot `mission_host_snapshot.v2` wrapper
-contains bounded `mission_host_current_state.v1` beside narrow model orientation.
+owner or index. The private same-snapshot `mission_host_snapshot.v3` wrapper
+contains a closed four-field Store authorization cut, bounded
+`mission_host_current_state.v1`, and narrow model orientation. The cut is the
+existing project commit, current-root digest, transition-head digest, and
+canonical-authority digest; it is not a new persisted authority.
 Complete `direct_mission_reconstruction.v4` remains a separate explicit
 fetch/forensic result and is not built for routine current, launch, or resume.
 Root collection pages reuse retained revision/journal
@@ -108,9 +111,9 @@ The current transition digest binds the request, changed-head references,
 auxiliary and Evidence-head deltas, authorization, writer, command, canonical
 effect, predecessor transition, and timestamp. Root6 commits that one current
 transition and its predecessor chain, not a serialization of accumulated
-history. The current-dependency root/count enter through the transition-head
-digest rather than direct root fields. Only the complete audit establishes that
-all retained rows still match the chain.
+history. The current-dependency and Capture-artifact coverage roots/counts enter
+through the transition-head digest rather than direct root fields. Only the
+complete audit establishes that all retained rows still match the chain.
 
 For root6 transitions, the existing journal also stores canonical
 `changed_head_rows_json`: the ordered changed revision references and their
@@ -168,6 +171,46 @@ Retained legacy A2 and security state has no new writer route. Full
 closed set from durable rows, rejecting missing, extra, duplicate, altered, or
 wrongly resolved members.
 
+The same journal row separately binds `capture_coverage_root_digest` and
+`capture_coverage_entry_count`. Historical pre-root6 rows keep both fields
+null. `capture_artifact_coverage_node` is an append-only, content-addressed AVL
+whose logical key is SHA-256 of
+`mathematical_research.capture_coverage.key.v1\0` plus canonical JSON of
+`project_id`, `mission_id`, `capture_id`, and nonnegative `artifact_ordinal`.
+Each node binds that key and exact identity, a nonnegative distinct-current-
+coverer count, nullable child digests with their heights and entry counts, and
+its own height/subtree cardinality. Its digest is SHA-256 of
+`mathematical_research.capture_coverage.node.v1\0` plus canonical JSON of those
+fields and `project_id`; the empty root is SHA-256 of
+`mathematical_research.capture_coverage.empty.v1\0` plus the project ID.
+
+At each committed root, every raw artifact present by that cut has exactly one
+logical entry. Count zero means pending, a positive count means covered, and a
+Capture is fully covered only when every artifact count is positive. Distinct
+complete-artifact sources in the current revision of one Evidence owner
+contribute at most one count per artifact even if a source repeats. A current
+annotation head is another coverer only when active and its exact scope names
+an existing artifact ordinal and declares complete-artifact coverage; removed
+annotations and superseded Evidence source sets
+subtract only their exact prior contribution. Raw artifact creation,
+Evidence-head advance, annotation revision, path-copy nodes, journal
+root/count, project root, and command result share one writer transaction.
+Unrelated or semantic no-delta writes reuse the same coverage root and add no
+nodes. Prior immutable roots remain addressable at their exact project-commit
+cut, so authenticated absence means corrupt or missing projection data rather
+than pending status.
+
+Verified schema9/root5-to-schema10/root6 migration derives the initial complete
+coverage map once while the source already undergoes complete verification;
+native root6 genesis has an actually empty domain. Full `verify_integrity()`
+independently parses raw artifacts, Evidence sources and annotation revisions
+once, replays head transitions, compares every committed coverage root/count,
+and validates the union of structurally shared nodes for content digest,
+ownership, global ordering, balance, summaries, exact cardinality,
+reachability, and absence of extras. This projection is derived Capture custody
+only, not Evidence, mathematical state, readiness, a review result, or another
+lifecycle.
+
 Typed heads current at the schema9 source cut use the immutable
 `workspace_root_transition_retained_head` child of the existing schema10 root
 transition. Verified offline9→10 migration captures the complete frontier at
@@ -205,8 +248,9 @@ The empty-root constant applies only when a verified brownfield migration has
 no inherited current heads. Explicit historical revision reads
 retain the existing complete source derivation when needed.
 
-Migration `0010` adds the private current-dependency tables and exact
-project-commit lookup indexes on
+Migration `0010` adds the private current-dependency tables, the persistent
+Capture-artifact coverage node table, nullable coverage root/count journal
+bindings, and exact project-commit lookup indexes on
 `transition_journal(project_commit_no)` and
 `command_result(project_commit_no)`, plus current canonical-target, capture-origin,
 exact Candidate-revision origin, Executive-Epoch boundary, prior-checkpoint,
@@ -273,8 +317,9 @@ Migration `0010` adds ordinary indexes for these existing authoritative rows;
 they are not another historical witness or query-state owner. The implementation
 adds no second Store, historical service, FTS database, vector index, global graph, all-pairs scan, queue, ledger, or
 persisted advisory-role entity. The physical schema changes only through
-migration `0010`'s root-contract widening, retained-head and current-dependency
-projections, journal commitment columns, nullable Evidence-origin field, and
+migration `0010`'s root-contract widening, retained-head, current-dependency,
+and Capture-coverage projections, journal commitment columns, nullable
+Evidence-origin field, and
 ordinary indexes; owner authority remains unchanged. Deployment and live
 activation remain separate decisions.
 

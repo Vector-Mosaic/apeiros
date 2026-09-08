@@ -581,8 +581,25 @@ class WorkspaceStoreA1LocalScalingTests(unittest.TestCase):
 
         self.assertEqual(small_binding.candidate_id, str(target["candidate_id"]))
         self.assertEqual(large_binding.candidate_id, str(target["candidate_id"]))
-        self.assertEqual(len(small.statements), len(large.statements))
         self.assertLessEqual(large.vm_steps, small.vm_steps + 1000)
+        # These Evidence fixtures create current raw artifacts even though they
+        # create no A1 route. Current-boundary validation reads only the coverage
+        # root and its at-most-two immediate child summaries; it never follows
+        # retained history or recursively walks the coverage tree.
+        small_coverage_root_reads = sum(
+            "FROM capture_artifact_coverage_node WHERE node_digest" in statement
+            for statement in small.statements
+        )
+        large_coverage_root_reads = sum(
+            "FROM capture_artifact_coverage_node WHERE node_digest" in statement
+            for statement in large.statements
+        )
+        self.assertLessEqual(small_coverage_root_reads, 3)
+        self.assertLessEqual(large_coverage_root_reads, 3)
+        self.assertEqual(
+            len(small.statements) - small_coverage_root_reads,
+            len(large.statements) - large_coverage_root_reads,
+        )
         for statement in large.statements:
             self.assertNotIn(
                 "FROM candidate_revision ORDER BY object_id, revision",

@@ -169,11 +169,17 @@ CREATE TABLE current_dependency_node (
     state_digest TEXT NOT NULL CHECK (length(state_digest) = 64),
     left_scope_key TEXT,
     left_digest TEXT,
-    left_height INTEGER NOT NULL CHECK (left_height >= 0),
+    left_height INTEGER NOT NULL CHECK (
+        typeof(left_height) = 'integer' AND left_height >= 0
+    ),
     right_scope_key TEXT,
     right_digest TEXT,
-    right_height INTEGER NOT NULL CHECK (right_height >= 0),
-    height INTEGER NOT NULL CHECK (height > 0),
+    right_height INTEGER NOT NULL CHECK (
+        typeof(right_height) = 'integer' AND right_height >= 0
+    ),
+    height INTEGER NOT NULL CHECK (
+        typeof(height) = 'integer' AND height > 0
+    ),
     subtree_digest TEXT NOT NULL CHECK (length(subtree_digest) = 64),
     CHECK (
         (left_scope_key IS NULL AND left_digest IS NULL AND left_height = 0)
@@ -192,12 +198,16 @@ CREATE TABLE current_dependency_node (
 CREATE TABLE current_dependency_projection (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     project_id TEXT NOT NULL,
-    current_project_commit INTEGER NOT NULL CHECK (current_project_commit >= 0),
+    current_project_commit INTEGER NOT NULL CHECK (
+        typeof(current_project_commit) = 'integer' AND current_project_commit >= 0
+    ),
     root_scope_key TEXT CHECK (
         root_scope_key IS NULL OR length(root_scope_key) = 64
     ),
     root_digest TEXT NOT NULL CHECK (length(root_digest) = 64),
-    entry_count INTEGER NOT NULL CHECK (entry_count >= 0),
+    entry_count INTEGER NOT NULL CHECK (
+        typeof(entry_count) = 'integer' AND entry_count >= 0
+    ),
     FOREIGN KEY (project_id) REFERENCES workspace_metadata(project_id)
 );
 
@@ -209,7 +219,76 @@ ADD COLUMN current_dependency_root_digest TEXT CHECK (
 ALTER TABLE transition_journal
 ADD COLUMN current_dependency_entry_count INTEGER CHECK (
     current_dependency_entry_count IS NULL
-    OR current_dependency_entry_count >= 0
+    OR (
+        typeof(current_dependency_entry_count) = 'integer'
+        AND current_dependency_entry_count >= 0
+    )
+);
+
+-- One immutable, structurally shared authenticated dictionary preserves the
+-- exact current coverer count for every retained Capture artifact at every
+-- native root6 project-commit cut.  Nodes are content-addressed and append-only;
+-- the existing transition journal owns each cut's root and exact cardinality.
+-- This is a derived custody projection, not a semantic owner or second journal.
+CREATE TABLE capture_artifact_coverage_node (
+    node_digest TEXT PRIMARY KEY CHECK (length(node_digest) = 64),
+    scope_key TEXT NOT NULL CHECK (length(scope_key) = 64),
+    mission_id TEXT NOT NULL,
+    capture_id TEXT NOT NULL,
+    artifact_ordinal INTEGER NOT NULL CHECK (
+        typeof(artifact_ordinal) = 'integer' AND artifact_ordinal >= 0
+    ),
+    coverer_count INTEGER NOT NULL CHECK (
+        typeof(coverer_count) = 'integer' AND coverer_count >= 0
+    ),
+    left_node_digest TEXT CHECK (
+        left_node_digest IS NULL OR length(left_node_digest) = 64
+    ),
+    left_height INTEGER NOT NULL CHECK (
+        typeof(left_height) = 'integer' AND left_height >= 0
+    ),
+    left_entry_count INTEGER NOT NULL CHECK (
+        typeof(left_entry_count) = 'integer' AND left_entry_count >= 0
+    ),
+    right_node_digest TEXT CHECK (
+        right_node_digest IS NULL OR length(right_node_digest) = 64
+    ),
+    right_height INTEGER NOT NULL CHECK (
+        typeof(right_height) = 'integer' AND right_height >= 0
+    ),
+    right_entry_count INTEGER NOT NULL CHECK (
+        typeof(right_entry_count) = 'integer' AND right_entry_count >= 0
+    ),
+    height INTEGER NOT NULL CHECK (
+        typeof(height) = 'integer' AND height > 0
+    ),
+    subtree_entry_count INTEGER NOT NULL CHECK (
+        typeof(subtree_entry_count) = 'integer' AND subtree_entry_count > 0
+    ),
+    CHECK (
+        (left_node_digest IS NULL AND left_height = 0 AND left_entry_count = 0)
+        OR
+        (left_node_digest IS NOT NULL AND left_height > 0 AND left_entry_count > 0)
+    ),
+    CHECK (
+        (right_node_digest IS NULL AND right_height = 0 AND right_entry_count = 0)
+        OR
+        (right_node_digest IS NOT NULL AND right_height > 0 AND right_entry_count > 0)
+    )
+);
+
+ALTER TABLE transition_journal
+ADD COLUMN capture_coverage_root_digest TEXT CHECK (
+    capture_coverage_root_digest IS NULL
+    OR length(capture_coverage_root_digest) = 64
+);
+ALTER TABLE transition_journal
+ADD COLUMN capture_coverage_entry_count INTEGER CHECK (
+    capture_coverage_entry_count IS NULL
+    OR (
+        typeof(capture_coverage_entry_count) = 'integer'
+        AND capture_coverage_entry_count >= 0
+    )
 );
 
 CREATE UNIQUE INDEX transition_journal_project_commit
@@ -247,6 +326,12 @@ ON transition_journal(
     project_commit_no
 )
 WHERE command_kind = 'commit_capture_scope_annotation_revision';
+CREATE INDEX transition_journal_evidence_head
+ON transition_journal(
+    json_extract(evidence_head_advances_json, '$[0].evidence_id'),
+    project_commit_no
+)
+WHERE json_array_length(evidence_head_advances_json) = 1;
 CREATE UNIQUE INDEX command_result_project_commit
 ON command_result(project_commit_no);
 CREATE UNIQUE INDEX workspace_root_transition_retained_head_identity

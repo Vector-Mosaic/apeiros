@@ -68,7 +68,9 @@ class DirectStoreGuardTests(unittest.TestCase):
         self.store = self.interface._store
 
     def _bind(self, *, goal_name: str = "goal"):
-        authorized = self.interface.authorize_executive_epoch_from_owner({})
+        authorized = self.interface.authorize_executive_epoch_from_owner(
+            {"expected_cut": self.interface.host_snapshot()["authorization_cut"]}
+        )
         epoch_id = str(authorized["executive_epoch_id"])
         goal_workspace = Path(self.temporary.name) / goal_name
         goal_workspace.mkdir()
@@ -273,6 +275,20 @@ class DirectStoreGuardTests(unittest.TestCase):
         self,
     ) -> None:
         authority = self._bind(goal_name="checkpoint-goal")
+        candidate = self._candidate_payload(authority, "candidate.unresolved-history")
+        candidate["objections"] = ["One exact current objection remains unresolved."]
+        self._commit_candidate(
+            authority,
+            candidate,
+            command_id="candidate.unresolved-history",
+        )
+        candidate_head = self.store.list_mission_candidate_heads("mission.1")[0]
+        candidate_root = OwnerRevisionRef(
+            "candidate",
+            "candidate.unresolved-history",
+            int(candidate_head["revision"]),
+            str(candidate_head["payload_digest"]),
+        )
         strategy = read_mission_strategy_head(
             self.store,
             mission_id="mission.1",
@@ -289,8 +305,8 @@ class DirectStoreGuardTests(unittest.TestCase):
             strategy_root=strategy_root,
             unresolved_pointers=(
                 {
-                    "owner_ref": strategy_root.to_mapping(),
-                    "json_pointer": "/mission_continuation",
+                    "owner_ref": candidate_root.to_mapping(),
+                    "json_pointer": "/objections/0",
                 },
             ),
             predecessor_checkpoint=authority.predecessor_checkpoint,
@@ -314,6 +330,35 @@ class DirectStoreGuardTests(unittest.TestCase):
             successor,
             command_id="strategy.after-v2-checkpoint",
         )
+        advanced_candidate = deep_thaw(candidate)
+        advanced_candidate["objections"] = sorted(
+            [
+                *advanced_candidate["objections"],
+                "A later objection must not rewrite the checkpointed pointer.",
+            ]
+        )
+        advanced_candidate["provenance"]["executive_epoch_id"] = (
+            successor.executive_epoch_id
+        )
+        advanced_candidate["provenance"]["executive_epoch_authority_sha256"] = (
+            successor.authority_sha256
+        )
+        self.store.commit_candidate_revision(
+            executive_epoch_id=successor.executive_epoch_id,
+            mission_id="mission.1",
+            candidate_id="candidate.unresolved-history",
+            payload=advanced_candidate,
+            expected_head_revision=int(candidate_head["revision"]),
+            expected_head_payload_digest=str(candidate_head["payload_digest"]),
+            dependency_heads={},
+            a1_requirement=None,
+            lease=self.store.reissue_writer_lease(attest_current_principal()),
+            command_id="candidate.after-v2-checkpoint",
+            actor="direct-store-guard-test",
+            expected_canonical_authority_digest=(
+                successor.canonical_authority_digest
+            ),
+        )
 
         self.store.verify_integrity()
         stored = self.store.read_continuation_checkpoint(
@@ -333,13 +378,120 @@ class DirectStoreGuardTests(unittest.TestCase):
             deep_thaw(sections["unresolved_pointers"]),
             [
                 {
-                    "owner_ref": strategy_root.to_mapping(),
-                    "json_pointer": "/mission_continuation",
+                    "owner_ref": candidate_root.to_mapping(),
+                    "json_pointer": "/objections/0",
                 }
             ],
         )
 
-    def test_store_rejects_v2_unresolved_pointer_outside_exact_closure(self) -> None:
+    def test_store_accepts_v2_current_unresolved_owner_outside_strategy_closure(self) -> None:
+        authority = self._bind()
+        candidate = self._candidate_payload(authority, "candidate.unresolved")
+        candidate["objections"] = ["The exact remaining obstruction is explicit."]
+        self._commit_candidate(
+            authority,
+            candidate,
+            command_id="candidate.unresolved-outside-closure",
+        )
+        stored = self.store.list_mission_candidate_heads("mission.1")[0]
+        checkpoint = self._v2_checkpoint(
+            authority,
+            unresolved_pointers=(
+                {
+                    "owner_ref": {
+                        "kind": "candidate",
+                        "identity": "candidate.unresolved",
+                        "revision": int(stored["revision"]),
+                        "payload_sha256": str(stored["payload_digest"]),
+                    },
+                    "json_pointer": "/objections/0",
+                },
+            ),
+        )
+        lease = self.store.reissue_writer_lease(attest_current_principal())
+        with self.store.direct_checkpoint_write_scope():
+            self._commit_checkpoint(
+                authority,
+                checkpoint,
+                lease=lease,
+                command_id="checkpoint.v2-current-outside-closure",
+            )
+
+        persisted = self.store.read_continuation_checkpoint(
+            checkpoint_id=str(checkpoint.document["checkpoint_id"])
+        )
+        self.assertEqual(
+            deep_thaw(persisted["document"]["unresolved_pointers"]),
+            deep_thaw(checkpoint.document["unresolved_pointers"]),
+        )
+
+    def test_store_rejects_incomplete_v2_unresolved_projection_atomically(self) -> None:
+        authority = self._bind()
+        candidate = self._candidate_payload(authority, "candidate.complete-cut")
+        candidate["objections"] = sorted(
+            [
+                "A first exact obstruction remains unresolved.",
+                "A second exact obstruction remains unresolved.",
+            ]
+        )
+        self._commit_candidate(
+            authority,
+            candidate,
+            command_id="candidate.complete-cut",
+        )
+        stored = self.store.list_mission_candidate_heads("mission.1")[0]
+        owner_ref = {
+            "kind": "candidate",
+            "identity": "candidate.complete-cut",
+            "revision": int(stored["revision"]),
+            "payload_sha256": str(stored["payload_digest"]),
+        }
+        before_metadata = deep_thaw(self.store.read_metadata())
+        before_events = deep_thaw(
+            self.store.read_active_executive_epoch("mission.1")
+        )
+        lease = self.store.reissue_writer_lease(attest_current_principal())
+
+        for label, pointers in (
+            ("empty", ()),
+            (
+                "subset",
+                (
+                    {
+                        "owner_ref": owner_ref,
+                        "json_pointer": "/objections/0",
+                    },
+                ),
+            ),
+        ):
+            with self.subTest(label=label):
+                checkpoint = self._v2_checkpoint(
+                    authority,
+                    unresolved_pointers=pointers,
+                )
+                with self.store.direct_checkpoint_write_scope():
+                    with self.assertRaisesRegex(
+                        WorkspaceIntegrityError,
+                        "exact complete current owner projection",
+                    ):
+                        self._commit_checkpoint(
+                            authority,
+                            checkpoint,
+                            lease=lease,
+                            command_id=f"checkpoint.v2-incomplete.{label}",
+                        )
+                self.assertIsNone(
+                    self.store.read_continuation_checkpoint(
+                        checkpoint_id=str(checkpoint.document["checkpoint_id"])
+                    )
+                )
+                self.assertEqual(before_metadata, deep_thaw(self.store.read_metadata()))
+                self.assertEqual(
+                    before_events,
+                    deep_thaw(self.store.read_active_executive_epoch("mission.1")),
+                )
+
+    def test_store_rejects_v2_unresolved_pointer_without_exact_owner(self) -> None:
         authority = self._bind()
         checkpoint = self._v2_checkpoint(
             authority,
@@ -347,11 +499,11 @@ class DirectStoreGuardTests(unittest.TestCase):
                 {
                     "owner_ref": {
                         "kind": "branch",
-                        "identity": "branch.unreachable",
+                        "identity": "branch.absent",
                         "revision": 1,
                         "payload_sha256": "f" * 64,
                     },
-                    "json_pointer": "",
+                    "json_pointer": "/revival_conditions/0",
                 },
             ),
         )
@@ -359,25 +511,35 @@ class DirectStoreGuardTests(unittest.TestCase):
         with self.store.direct_checkpoint_write_scope():
             with self.assertRaisesRegex(
                 WorkspaceIntegrityError,
-                "leaves the Store closure",
+                "not an exact Store-backed owner",
             ):
                 self._commit_checkpoint(
                     authority,
                     checkpoint,
                     lease=lease,
-                    command_id="checkpoint.v2-unreachable",
+                    command_id="checkpoint.v2-absent-owner",
                 )
 
     def test_store_rejects_v2_unresolved_pointer_missing_from_exact_owner(self) -> None:
         authority = self._bind()
+        candidate = self._candidate_payload(authority, "candidate.no-objections")
+        self._commit_candidate(
+            authority,
+            candidate,
+            command_id="candidate.no-objections",
+        )
+        candidate_head = self.store.list_mission_candidate_heads("mission.1")[0]
         checkpoint = self._v2_checkpoint(
             authority,
             unresolved_pointers=(
                 {
-                    "owner_ref": deep_thaw(
-                        self._v2_checkpoint(authority).document["strategy_root"]
-                    ),
-                    "json_pointer": "/fabricated",
+                    "owner_ref": {
+                        "kind": "candidate",
+                        "identity": "candidate.no-objections",
+                        "revision": int(candidate_head["revision"]),
+                        "payload_sha256": str(candidate_head["payload_digest"]),
+                    },
+                    "json_pointer": "/objections/0",
                 },
             ),
         )
@@ -393,6 +555,118 @@ class DirectStoreGuardTests(unittest.TestCase):
                     lease=lease,
                     command_id="checkpoint.v2-fabricated-pointer",
                 )
+
+    def test_store_rejects_stale_v2_unresolved_owner_head_atomically(self) -> None:
+        authority = self._bind()
+        candidate = self._candidate_payload(authority, "candidate.stale-pointer")
+        candidate["objections"] = ["The first revision owns this objection."]
+        self._commit_candidate(
+            authority,
+            candidate,
+            command_id="candidate.stale-pointer.1",
+        )
+        stale_head = self.store.list_mission_candidate_heads("mission.1")[0]
+        stale_owner_ref = {
+            "kind": "candidate",
+            "identity": "candidate.stale-pointer",
+            "revision": int(stale_head["revision"]),
+            "payload_sha256": str(stale_head["payload_digest"]),
+        }
+
+        successor = deep_thaw(candidate)
+        successor["objections"] = ["The current revision owns a different objection."]
+        self.store.commit_candidate_revision(
+            executive_epoch_id=authority.executive_epoch_id,
+            mission_id="mission.1",
+            candidate_id="candidate.stale-pointer",
+            payload=successor,
+            expected_head_revision=int(stale_head["revision"]),
+            expected_head_payload_digest=str(stale_head["payload_digest"]),
+            dependency_heads={},
+            a1_requirement=None,
+            lease=self.store.reissue_writer_lease(attest_current_principal()),
+            command_id="candidate.stale-pointer.2",
+            actor="direct-store-guard-test",
+            expected_canonical_authority_digest=(
+                authority.canonical_authority_digest
+            ),
+        )
+        checkpoint = self._v2_checkpoint(
+            authority,
+            unresolved_pointers=(
+                {
+                    "owner_ref": stale_owner_ref,
+                    "json_pointer": "/objections/0",
+                },
+            ),
+        )
+        before_metadata = deep_thaw(self.store.read_metadata())
+        before_events = deep_thaw(
+            self.store.read_active_executive_epoch("mission.1")
+        )
+        lease = self.store.reissue_writer_lease(attest_current_principal())
+
+        with self.store.direct_checkpoint_write_scope():
+            with self.assertRaisesRegex(
+                WorkspaceIntegrityError,
+                "not a current owner head",
+            ):
+                self._commit_checkpoint(
+                    authority,
+                    checkpoint,
+                    lease=lease,
+                    command_id="checkpoint.v2-stale-unresolved-owner",
+                )
+        self.assertIsNone(
+            self.store.read_continuation_checkpoint(
+                checkpoint_id=str(checkpoint.document["checkpoint_id"])
+            )
+        )
+        self.assertEqual(before_metadata, deep_thaw(self.store.read_metadata()))
+        self.assertEqual(
+            before_events,
+            deep_thaw(self.store.read_active_executive_epoch("mission.1")),
+        )
+
+    def test_store_rejects_noncanonical_or_unrelated_v2_unresolved_pointer(self) -> None:
+        authority = self._bind()
+        candidate = self._candidate_payload(authority, "candidate.pointer-grammar")
+        candidate["objections"] = ["One exact objection."]
+        self._commit_candidate(
+            authority,
+            candidate,
+            command_id="candidate.pointer-grammar",
+        )
+        head = self.store.list_mission_candidate_heads("mission.1")[0]
+        owner_ref = {
+            "kind": "candidate",
+            "identity": "candidate.pointer-grammar",
+            "revision": int(head["revision"]),
+            "payload_sha256": str(head["payload_digest"]),
+        }
+        for ordinal, pointer in enumerate(
+            ("/standing/status", "/objections/00", "/objections/\u0660"),
+            start=1,
+        ):
+            with self.subTest(pointer=pointer):
+                checkpoint = self._v2_checkpoint(
+                    authority,
+                    unresolved_pointers=(
+                        {"owner_ref": owner_ref, "json_pointer": pointer},
+                    ),
+                )
+                lease = self.store.reissue_writer_lease(attest_current_principal())
+                with self.store.direct_checkpoint_write_scope():
+                    with self.assertRaisesRegex(
+                        WorkspaceIntegrityError,
+                        "not an authored unresolved field",
+                    ):
+                        self._commit_checkpoint(
+                            authority,
+                            checkpoint,
+                            lease=lease,
+                            command_id=f"checkpoint.v2-pointer-grammar.{ordinal}",
+                        )
 
     def test_store_rejects_v2_checkpoint_with_stale_strategy_root(self) -> None:
         authority = self._bind()

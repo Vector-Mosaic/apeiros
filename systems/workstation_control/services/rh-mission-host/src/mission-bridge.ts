@@ -71,6 +71,18 @@ export interface ExecutiveEpochBinding {
   executiveEpochId: string
 }
 
+export interface MissionAuthorizationCut extends JsonObject {
+  project_commit: number
+  current_root_digest: string
+  transition_head_digest: string | null
+  canonical_authority_digest: string
+}
+
+export interface SuspendedEpochCutInput extends ExecutiveEpochBinding {
+  expectedCut: MissionAuthorizationCut
+  workspaceRoot: string
+}
+
 export interface BindExecutiveEpochInput {
   executiveEpochId: string
   rootThreadId: string
@@ -173,7 +185,8 @@ export interface MissionOwnerBridge {
   cancelOutstanding(reason?: unknown): Promise<void>
   reconstruct(signal?: AbortSignal): Promise<JsonObject>
   hostSnapshot(signal?: AbortSignal): Promise<JsonObject>
-  authorizeExecutiveEpoch(signal?: AbortSignal): Promise<JsonObject>
+  authorizeExecutiveEpoch(expectedCut: MissionAuthorizationCut, signal?: AbortSignal): Promise<JsonObject>
+  validateSuspendedEpochCut(input: SuspendedEpochCutInput, signal?: AbortSignal): Promise<JsonObject>
   bindExecutiveEpoch(input: BindExecutiveEpochInput, signal?: AbortSignal): Promise<JsonObject>
   executeSemanticOperation(
     request: unknown,
@@ -589,8 +602,17 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     return this.invoke('host_snapshot', {}, signal)
   }
 
-  authorizeExecutiveEpoch(signal?: AbortSignal): Promise<JsonObject> {
-    return this.invoke('authorize_executive_epoch', {}, signal)
+  authorizeExecutiveEpoch(expectedCut: MissionAuthorizationCut, signal?: AbortSignal): Promise<JsonObject> {
+    return this.invoke('authorize_executive_epoch', { expected_cut: expectedCut }, signal)
+  }
+
+  validateSuspendedEpochCut(input: SuspendedEpochCutInput, signal?: AbortSignal): Promise<JsonObject> {
+    return this.invoke('validate_suspended_epoch_cut', {
+      expected_cut: input.expectedCut,
+      executiveEpochId: input.executiveEpochId,
+      rootThreadId: input.rootThreadId,
+      workspaceRoot: input.workspaceRoot,
+    }, signal)
   }
 
   bindExecutiveEpoch(input: BindExecutiveEpochInput, signal?: AbortSignal): Promise<JsonObject> {

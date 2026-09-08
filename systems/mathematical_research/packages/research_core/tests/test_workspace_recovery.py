@@ -478,6 +478,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             ),
             predecessor_checkpoint=None,
         )
+        authorization_metadata = self.store.read_metadata()
         self.store.authorize_executive_epoch(
             mission_id=mission_id,
             executive_epoch_id=epoch_id,
@@ -486,6 +487,14 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             command_id="recovery.epoch.authorize",
             actor="test.fixture",
             expected_canonical_authority_digest=authority_digest,
+            expected_mission_host_store_cut={
+                "project_commit": int(authorization_metadata["current_project_commit"]),
+                "current_root_digest": str(authorization_metadata["current_root_digest"]),
+                "transition_head_digest": authorization_metadata["transition_head_digest"],
+                "canonical_authority_digest": str(
+                    authorization_metadata["canonical_authority_digest"]
+                ),
+            },
         )
         bound = prepare_direct_executive_epoch_bound_event(
             executive_epoch_id=epoch_id,
@@ -715,6 +724,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             ),
             predecessor_checkpoint=checkpoint.to_reference(),
         )
+        authorization_metadata = self.store.read_metadata()
         self.store.authorize_executive_epoch(
             mission_id=self.mission_id,
             executive_epoch_id=epoch_id,
@@ -723,6 +733,14 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             command_id="asr0a.successor.authorize",
             actor="test.fixture",
             expected_canonical_authority_digest=self.authority_digest,
+            expected_mission_host_store_cut={
+                "project_commit": int(authorization_metadata["current_project_commit"]),
+                "current_root_digest": str(authorization_metadata["current_root_digest"]),
+                "transition_head_digest": authorization_metadata["transition_head_digest"],
+                "canonical_authority_digest": str(
+                    authorization_metadata["canonical_authority_digest"]
+                ),
+            },
         )
         bound = prepare_direct_executive_epoch_bound_event(
             executive_epoch_id=epoch_id,

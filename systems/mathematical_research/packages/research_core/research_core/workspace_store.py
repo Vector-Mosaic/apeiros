@@ -186,6 +186,10 @@ class StaleCommandError(WorkspaceStoreError):
     pass
 
 
+class MissionHostStoreCutStaleError(StaleCommandError):
+    """The private Host launch cut no longer equals the transaction prestate."""
+
+
 class MissionFenceStaleCommandError(StaleCommandError):
     """An unchanged fence rejection with one safe source-owned diagnostic."""
 
@@ -2169,6 +2173,33 @@ _REVISION_TABLES: Mapping[IdentityKind, tuple[str, str]] = MappingProxyType(
     }
 )
 
+_ROOT_RETRIEVAL_OWNER_ORDER = (
+    "branch",
+    "candidate",
+    "capture-annotation",
+    "context",
+    "evidence",
+    "mission",
+    "session",
+    "strategy",
+)
+
+_ROOT_RETRIEVAL_HEAD_TABLES: Mapping[str, tuple[str, str]] = MappingProxyType(
+    {
+        "branch": ("branch_head", "object_id"),
+        "candidate": ("candidate_head", "object_id"),
+        "capture-annotation": (
+            "capture_scope_annotation_head",
+            "annotation_id",
+        ),
+        "context": ("context_head", "object_id"),
+        "evidence": ("evidence_item_head", "evidence_id"),
+        "mission": ("mission_head", "object_id"),
+        "session": ("session_head", "object_id"),
+        "strategy": ("strategy_head", "object_id"),
+    }
+)
+_ROOT_RETRIEVAL_HORIZON_KEYS = (*_ROOT_RETRIEVAL_OWNER_ORDER, "capture")
 
 _FAMILY_COMMAND_KINDS: Mapping[RevisionCommandFamily, frozenset[str]] = (
     MappingProxyType(
@@ -3303,8 +3334,8 @@ def _exact_owner_ref_from_connection(
     _validate_typed_revision_row(TypedWorkspaceId(expected_kind, identity), row)
     if mission_id is not None:
         payload = loads_strict_json_object(str(row["payload_json"]))
-        if expected_kind is IdentityKind.MISSION:
-            owner_mission_id = payload.get("mission_id")
+        if expected_kind is IdentityKind.CANDIDATE:
+            owner_mission_id = _candidate_mission_identity(payload)
         else:
             owner_mission_id = payload.get("mission_id")
         if owner_mission_id != mission_id:
@@ -3602,6 +3633,7 @@ def _resolve_direct_checkpoint_owner_from_connection(
     *,
     mission_id: str,
     cas: EvidenceCAS | None = None,
+    include_outgoing: bool = True,
 ) -> object:
     """Resolve one checkpoint owner from the transaction's exact persisted cut."""
 
@@ -3651,11 +3683,15 @@ def _resolve_direct_checkpoint_owner_from_connection(
                 "checkpoint Evidence owner is not an exact Evidence-meaning revision"
             )
         owner_mission_id = subject.get("mission_id")
-        outgoing = _direct_checkpoint_exact_owner_refs(
-            (
-                subject.get("interpreted_owner_inputs", ()),
-                subject.get("dependencies", ()),
+        outgoing = (
+            _direct_checkpoint_exact_owner_refs(
+                (
+                    subject.get("interpreted_owner_inputs", ()),
+                    subject.get("dependencies", ()),
+                )
             )
+            if include_outgoing
+            else ()
         )
         head = _validated_evidence_head_from_connection(connection, reference.identity)
         is_current = head is not None and (
@@ -3695,8 +3731,12 @@ def _resolve_direct_checkpoint_owner_from_connection(
             raise WorkspaceIntegrityError(
                 f"checkpoint {reference.kind} owner row or payload digest is invalid"
             )
-        owner_mission_id = document.get("mission_id")
-        if kind is IdentityKind.MISSION:
+        owner_mission_id = (
+            _candidate_mission_identity(document)
+            if kind is IdentityKind.CANDIDATE
+            else document.get("mission_id")
+        )
+        if not include_outgoing or kind is IdentityKind.MISSION:
             outgoing = ()
         elif kind in {IdentityKind.STRATEGY, IdentityKind.BRANCH}:
             outgoing = _direct_checkpoint_exact_owner_refs(document)
@@ -3754,6 +3794,117 @@ def _resolve_direct_checkpoint_owner_from_connection(
     )
 
 
+_DIRECT_CHECKPOINT_UNRESOLVED_FIELDS = {
+    "candidate": (
+        "obligations",
+        "gaps",
+        "objections",
+        "circularity_risks",
+    ),
+    "context": ("known_omissions",),
+}
+
+
+def _current_mission_unresolved_owner_facts_from_connection(
+    connection: sqlite3.Connection,
+    *,
+    mission_id: str,
+) -> tuple[Mapping[str, Any], ...]:
+    """Project explicit unresolved facts from exact current owner heads."""
+
+    result: list[Mapping[str, Any]] = []
+    for kind in (IdentityKind.CANDIDATE, IdentityKind.CONTEXT):
+        _revision_table, head_table = _REVISION_TABLES[kind]
+        after = ""
+        while True:
+            rows = tuple(
+                connection.execute(
+                    f"SELECT object_id FROM {head_table} "
+                    "WHERE object_id > ? ORDER BY object_id LIMIT 128",
+                    (after,),
+                )
+            )
+            if not rows:
+                break
+            for key_row in rows:
+                identity = str(key_row["object_id"])
+                after = identity
+                row = _typed_head_from_connection(
+                    connection,
+                    TypedWorkspaceId(kind, identity),
+                )
+                if row is None:  # pragma: no cover - selected head vanished
+                    raise WorkspaceIntegrityError(
+                        "checkpoint unresolved owner head disappeared"
+                    )
+                document = loads_strict_json_object(str(row["payload_json"]))
+                owner_mission_id = (
+                    _candidate_mission_identity(document)
+                    if kind is IdentityKind.CANDIDATE
+                    else document.get("mission_id")
+                )
+                if owner_mission_id != mission_id:
+                    continue
+                fields = _DIRECT_CHECKPOINT_UNRESOLVED_FIELDS[kind.value]
+                if not any(document.get(field, ()) for field in fields):
+                    continue
+                result.append(
+                    deep_freeze(
+                        {
+                            "mission_id": mission_id,
+                            "reference": {
+                                "kind": kind.value,
+                                "identity": identity,
+                                "revision": int(row["revision"]),
+                                "payload_sha256": str(row["payload_digest"]),
+                            },
+                            "document": document,
+                        }
+                    )
+                )
+            if len(rows) < 128:
+                break
+    return tuple(result)
+
+
+def _expected_current_unresolved_pointers_from_connection(
+    connection: sqlite3.Connection,
+    *,
+    mission_id: str,
+) -> tuple[Mapping[str, Any], ...]:
+    pointers: list[Mapping[str, Any]] = []
+    for owner in _current_mission_unresolved_owner_facts_from_connection(
+        connection,
+        mission_id=mission_id,
+    ):
+        reference = owner["reference"]
+        document = owner["document"]
+        for field in _DIRECT_CHECKPOINT_UNRESOLVED_FIELDS[str(reference["kind"])]:
+            values = document.get(field, ())
+            if isinstance(values, (str, bytes, bytearray)) or not isinstance(
+                values,
+                (list, tuple),
+            ):
+                raise WorkspaceIntegrityError(
+                    "checkpoint unresolved owner field is not an authored sequence"
+                )
+            for index, _value in enumerate(values):
+                pointers.append(
+                    deep_freeze(
+                        {
+                            "owner_ref": deep_thaw(reference),
+                            "json_pointer": f"/{field}/{index}",
+                        }
+                    )
+                )
+    return tuple(
+        item
+        for _encoded, item in sorted(
+            (canonical_json_bytes(item), item) for item in pointers
+        )
+    )
+
+
 def _validate_direct_checkpoint_owner_cut(
     connection: sqlite3.Connection,
     *,
@@ -3773,24 +3924,24 @@ def _validate_direct_checkpoint_owner_cut(
 
     mission_root = owner_revision_ref_from_mapping(document["mission_root"])
     strategy_root = owner_revision_ref_from_mapping(document["strategy_root"])
-    try:
-        closure, resolved = _owner_closure(
-            (mission_root, strategy_root),
-            lambda reference: _resolve_direct_checkpoint_owner_from_connection(
-                connection,
-                reference,
-                mission_id=mission_id,
-                cas=cas,
-            ),
-            mission_id=mission_id,
-            require_current_roots=require_current_roots,
-        )
-    except DirectCheckpointError as exc:
-        raise WorkspaceIntegrityError(
-            "checkpoint owner closure is not the exact Store-backed graph"
-        ) from exc
     schema_version = document.get("schema_version")
     if schema_version == 1:
+        try:
+            closure, resolved = _owner_closure(
+                (mission_root, strategy_root),
+                lambda reference: _resolve_direct_checkpoint_owner_from_connection(
+                    connection,
+                    reference,
+                    mission_id=mission_id,
+                    cas=cas,
+                ),
+                mission_id=mission_id,
+                require_current_roots=require_current_roots,
+            )
+        except DirectCheckpointError as exc:
+            raise WorkspaceIntegrityError(
+                "checkpoint owner closure is not the exact Store-backed graph"
+            ) from exc
         root_keys = {
             mission_root.revision_identity,
             strategy_root.revision_identity,
@@ -3820,20 +3971,65 @@ def _validate_direct_checkpoint_owner_cut(
     for pointer_kind in pointer_kinds:
         for index, pointer in enumerate(document[pointer_kind]):
             reference = owner_revision_ref_from_mapping(pointer["owner_ref"])
-            resolved_owner = resolved.get(reference.revision_identity)
-            if resolved_owner is None or resolved_owner.reference != reference:
-                raise WorkspaceIntegrityError(
-                    f"checkpoint {pointer_kind}[{index}] leaves the Store closure"
+            if schema_version == 2:
+                try:
+                    resolved_owner = _resolve_direct_checkpoint_owner_from_connection(
+                        connection,
+                        reference,
+                        mission_id=mission_id,
+                        cas=cas,
+                        include_outgoing=False,
+                    )
+                except (StaleCommandError, ValueError) as exc:
+                    raise WorkspaceIntegrityError(
+                        f"checkpoint {pointer_kind}[{index}] is not an exact Store-backed owner"
+                    ) from exc
+                if require_current_roots and not resolved_owner.is_current_head:
+                    raise WorkspaceIntegrityError(
+                        f"checkpoint {pointer_kind}[{index}] is not a current owner head"
+                    )
+            else:
+                resolved_owner = resolved.get(reference.revision_identity)
+                if resolved_owner is None or resolved_owner.reference != reference:
+                    raise WorkspaceIntegrityError(
+                        f"checkpoint {pointer_kind}[{index}] leaves the Store closure"
+                    )
+            json_pointer = str(pointer["json_pointer"])
+            if schema_version == 2:
+                segments = json_pointer.split("/")
+                allowed_fields = _DIRECT_CHECKPOINT_UNRESOLVED_FIELDS.get(
+                    reference.kind
                 )
+                if (
+                    allowed_fields is None
+                    or len(segments) != 3
+                    or segments[0] != ""
+                    or segments[1] not in allowed_fields
+                    or re.fullmatch(r"0|[1-9][0-9]*", segments[2]) is None
+                    or (len(segments[2]) > 1 and segments[2].startswith("0"))
+                ):
+                    raise WorkspaceIntegrityError(
+                        f"checkpoint {pointer_kind}[{index}] is not an authored unresolved field"
+                    )
             try:
                 resolve_json_pointer(
                     resolved_owner.validated_document,
-                    str(pointer["json_pointer"]),
+                    json_pointer,
                 )
             except (KeyError, TypeError, ValueError) as exc:
                 raise WorkspaceIntegrityError(
                     f"checkpoint {pointer_kind}[{index}] does not resolve in its exact owner"
                 ) from exc
+    if schema_version == 2 and require_current_roots:
+        declared_unresolved = tuple(document["unresolved_pointers"])
+        expected_unresolved = _expected_current_unresolved_pointers_from_connection(
+            connection,
+            mission_id=mission_id,
+        )
+        if declared_unresolved != expected_unresolved:
+            raise WorkspaceIntegrityError(
+                "checkpoint unresolved pointers are not the exact complete current owner projection"
+            )
 
 
 def _validate_direct_checkpoint_projection(
@@ -3912,7 +4108,7 @@ def _validate_direct_checkpoint_projection(
             require_current_roots=True,
             cas=cas,
         )
-    elif schema_version == 2 and document.get("unresolved_pointers"):
+    elif schema_version == 2:
         _validate_direct_checkpoint_owner_cut(
             connection,
             document=document,
@@ -3920,7 +4116,7 @@ def _validate_direct_checkpoint_projection(
             require_current_roots=True,
             cas=cas,
         )
-    elif schema_version != 2:
+    else:
         raise WorkspaceIntegrityError(
             "continuation checkpoint schema version is unsupported"
         )
@@ -4387,6 +4583,23 @@ def _validate_successor_epoch_transaction(
             mission_id=mission_id,
         )
         if event_kind == "authorized":
+            semantic = source.semantic_payload
+            if set(semantic) != {"event", "expected_store_cut"} or (
+                canonical_payload(semantic["event"]).sha256
+                != canonical_payload(event).sha256
+            ):
+                raise WorkspaceIntegrityError(
+                    "Host authorization source has the wrong cut-bound shape"
+                )
+            metadata = connection.execute(
+                "SELECT * FROM workspace_metadata WHERE singleton = 1"
+            ).fetchone()
+            if metadata is None:
+                raise WorkspaceNotInitializedError("workspace metadata is absent")
+            _require_mission_host_store_cut(
+                metadata,
+                semantic["expected_store_cut"],
+            )
             if chain:
                 raise StaleCommandError(
                     "Executive Epoch authorization identity already exists"
@@ -5136,6 +5349,52 @@ def _validated_raw_capture_read_from_connection(
     )[capture_id]
 
 
+def _validated_raw_capture_origin_row_from_connection(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    capture_id: str,
+) -> tuple[sqlite3.Row, int] | None:
+    """Authenticate only one immutable Capture row and its exact origin.
+
+    Change discovery needs the Capture identity, Mission, and origin cut, not
+    its artifact inventory or coverage.  The existing expression index selects
+    the sole command envelope; that envelope's exact auxiliary reference binds
+    the row without constructing a broader Capture descriptor.
+    """
+
+    capture_id = _require_text(capture_id, "capture_id")
+    row = connection.execute(
+        "SELECT * FROM raw_capture WHERE capture_id = ?",
+        (capture_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    if str(row["project_id"]) != project_id:
+        raise WorkspaceIntegrityError("raw Capture belongs to another project")
+    origins = tuple(
+        connection.execute(
+            "SELECT project_commit_no FROM transition_journal "
+            "WHERE command_kind = 'commit_raw_capture' "
+            "AND json_extract(auxiliary_writes_json, "
+            "'$[#-1].primary_key.capture_id') = ? LIMIT 2",
+            (capture_id,),
+        )
+    )
+    if len(origins) != 1:
+        raise WorkspaceIntegrityError("raw Capture lacks one exact command origin")
+    origin = int(origins[0]["project_commit_no"])
+    journal = _validated_commit_envelope(
+        connection,
+        project_id=project_id,
+        commit_no=origin,
+    )
+    if journal is None:
+        raise WorkspaceIntegrityError("raw Capture has no journaled command origin")
+    _require_auxiliary_reference(journal, AuxiliaryTable.RAW_CAPTURE, row)
+    return row, origin
+
+
 def _validated_evidence_payload_from_row(
     connection: sqlite3.Connection,
     row: sqlite3.Row,
@@ -5244,6 +5503,7 @@ def _require_historical_evidence_revision_origin(
     project_id: str,
     row: sqlite3.Row,
     journal_index: "_ValidatedJournalIndex | None" = None,
+    allow_legacy_fallback: bool = True,
 ) -> int:
     """Authenticate one Evidence revision at its exact creating transition.
 
@@ -5257,6 +5517,17 @@ def _require_historical_evidence_revision_origin(
     builds the existing transient journal index.  No historical-origin ledger
     is introduced.
     """
+
+    if allow_legacy_fallback:
+        metadata = connection.execute(
+            "SELECT * FROM workspace_metadata WHERE singleton = 1"
+        ).fetchone()
+        if (
+            metadata is not None
+            and _root_retrieval_route_from_connection(connection, metadata)
+            == "native_root6_indexed"
+        ):
+            allow_legacy_fallback = False
 
     evidence_id = str(row["evidence_id"])
     revision = int(row["revision"])
@@ -5351,6 +5622,11 @@ def _require_historical_evidence_revision_origin(
             raise WorkspaceIntegrityError(
                 "historical Evidence revision has no exact journaled origin"
             )
+
+    if journal is None and not allow_legacy_fallback:
+        raise WorkspaceIntegrityError(
+            "native root6 Evidence revision lacks its exact origin commit"
+        )
 
     created_at = row["created_at"]
     if not isinstance(created_at, str) or not created_at:
@@ -5523,7 +5799,18 @@ def _require_historical_annotation_revision_origin(
         AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_REVISION,
         row,
     )
-    return int(origins[0]["project_commit_no"])
+    origin_commit = int(origins[0]["project_commit_no"])
+    _require_auxiliary_reference(
+        journal,
+        AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_HEAD,
+        {
+            "annotation_id": str(row["annotation_id"]),
+            "revision": int(row["revision"]),
+            "payload_digest": str(row["payload_digest"]),
+            "project_commit_no": origin_commit,
+        },
+    )
+    return origin_commit
 
 
 def _resolve_successor_auxiliary_semantics(
@@ -6503,6 +6790,7 @@ def _require_historical_typed_revision_origin(
     project_id: str,
     object_id: TypedWorkspaceId,
     row: sqlite3.Row,
+    allow_legacy_fallback: bool = True,
 ) -> int:
     """Authenticate one selected historical row at its exact journal origin.
 
@@ -6511,6 +6799,17 @@ def _require_historical_typed_revision_origin(
     must retain the existing exhaustive source-inventory authentication rather
     than silently treating a revision reference as a row-digest witness.
     """
+
+    if allow_legacy_fallback:
+        metadata = connection.execute(
+            "SELECT * FROM workspace_metadata WHERE singleton = 1"
+        ).fetchone()
+        if (
+            metadata is not None
+            and _root_retrieval_route_from_connection(connection, metadata)
+            == "native_root6_indexed"
+        ):
+            allow_legacy_fallback = False
 
     _validate_typed_revision_row(object_id, row)
     reference = RevisionRef(object_id, int(row["revision"]))
@@ -6674,6 +6973,10 @@ def _require_historical_typed_revision_origin(
         # Legacy schema/root transitions can introduce several typed heads in
         # one non-genesis envelope.  This uncommon compatibility route may
         # index the complete chain; it creates no persisted witness.
+        if not allow_legacy_fallback:
+            raise WorkspaceIntegrityError(
+                "native root6 historical typed revision lacks a direct indexed origin"
+            )
         matching = tuple(
             item
             for item in validated_index().journals
@@ -6690,6 +6993,10 @@ def _require_historical_typed_revision_origin(
             return require_migrated_source_origin(0)
     if journal is not None and origin_commit is not None:
         if journal.changed_head_rows_by_reference is None:
+            if not allow_legacy_fallback:
+                raise WorkspaceIntegrityError(
+                    "native root6 historical typed revision has only legacy origin authority"
+                )
             return require_migrated_source_origin(origin_commit)
         _require_typed_revision_binding(journal, object_id, row)
         return origin_commit
@@ -6862,6 +7169,11 @@ def _current_dependency_node_from_row(
     row: sqlite3.Row,
 ) -> _CurrentDependencyNode:
     try:
+        if any(
+            type(row[column]) is not int
+            for column in ("left_height", "right_height", "height")
+        ):
+            raise ValueError("authenticated dependency heights are not integers")
         node = _CurrentDependencyNode(
             scope_key=str(row["scope_key"]),
             family=str(row["family"]),
@@ -7227,6 +7539,11 @@ def _current_dependency_projection_from_connection(
     if row is None:
         raise WorkspaceIntegrityError("current dependency projection is absent")
     try:
+        if any(
+            type(row[column]) is not int
+            for column in ("current_project_commit", "entry_count")
+        ):
+            raise ValueError("authenticated dependency counts are not integers")
         projection = _CurrentDependencyProjection(
             project_id=str(row["project_id"]),
             current_project_commit=int(row["current_project_commit"]),
@@ -7435,17 +7752,38 @@ def _current_dependency_lookup(
     if metadata is None:
         raise WorkspaceIntegrityError("current dependency lookup lacks metadata")
     commit_no = int(metadata["current_project_commit"])
-    journal = _validated_commit_envelope(
-        connection,
-        project_id=project_id,
-        commit_no=commit_no,
-    )
-    projection = _require_current_dependency_projection_binding(
+    bounded_bindings = _cached_root6_transition_bindings(
         connection,
         project_id=project_id,
         project_commit_no=commit_no,
-        journal=journal,
     )
+    if isinstance(bounded_bindings, _Root6TransitionBindings):
+        projection = _current_dependency_projection_from_connection(
+            connection,
+            project_id=project_id,
+        )
+        if (
+            projection.current_project_commit != commit_no
+            or projection.root_digest
+            != bounded_bindings.current_dependency_root_digest
+            or projection.entry_count
+            != bounded_bindings.current_dependency_entry_count
+        ):
+            raise WorkspaceIntegrityError(
+                "current dependency projection differs from its bounded root6 binding"
+            )
+    else:
+        journal = _validated_commit_envelope(
+            connection,
+            project_id=project_id,
+            commit_no=commit_no,
+        )
+        projection = _require_current_dependency_projection_binding(
+            connection,
+            project_id=project_id,
+            project_commit_no=commit_no,
+            journal=journal,
+        )
     target_key = _current_dependency_scope_key(project_id, family, scope)
     expected_key = projection.root_scope_key
     expected_digest = projection.root_digest
@@ -7495,6 +7833,1243 @@ def _current_dependency_lookup(
             "current dependency nonmembership proof has a nonempty child"
         )
     return None
+
+
+@dataclass(frozen=True, slots=True)
+class _CaptureCoverageNode:
+    """One immutable node in the exact-cut Capture-artifact coverage AVL."""
+
+    node_digest: str
+    scope_key: str
+    mission_id: str
+    capture_id: str
+    artifact_ordinal: int
+    coverer_count: int
+    left_node_digest: str | None
+    left_height: int
+    left_entry_count: int
+    right_node_digest: str | None
+    right_height: int
+    right_entry_count: int
+    height: int
+    subtree_entry_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class _CaptureCoverageCommitment:
+    root_digest: str
+    entry_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class _Root6TransitionBindings:
+    """Fixed-size bindings authenticated for one exact root6 project cut."""
+
+    schema_contract_digest: str
+    transition_digest: str | None
+    changed_head_rows_by_reference: Mapping[str, Mapping[str, Any]]
+    current_dependency_root_digest: str
+    current_dependency_entry_count: int
+    capture_coverage: _CaptureCoverageCommitment
+
+
+def _cached_root6_transition_bindings(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    project_commit_no: int,
+) -> _Root6TransitionBindings | None:
+    """Return only the explicitly authenticated schema-bound cut alias."""
+
+    history_scope = _ACTIVE_EXPLICIT_HISTORY_READ_CACHE.get()
+    history_cache = (
+        history_scope[1]
+        if history_scope is not None and history_scope[0] is connection
+        else None
+    )
+    cached = (
+        None
+        if history_cache is None
+        else history_cache.get(
+            (
+                "root6_transition_bindings_current_schema",
+                project_id,
+                project_commit_no,
+            )
+        )
+    )
+    if not isinstance(cached, _Root6TransitionBindings):
+        return None
+    if re.fullmatch(r"[0-9a-f]{64}", cached.schema_contract_digest) is None:
+        raise WorkspaceIntegrityError(
+            "cached root6 transition binding lost its schema identity"
+        )
+    return cached
+
+
+def _capture_coverage_empty_root(project_id: str) -> str:
+    return _digest(
+        b"mathematical_research.capture_coverage.empty.v1\x00"
+        + _require_text(project_id, "project_id").encode("utf-8")
+    )
+
+
+def _capture_coverage_scope_key(
+    project_id: str,
+    *,
+    mission_id: str,
+    capture_id: str,
+    artifact_ordinal: int,
+) -> str:
+    if (
+        isinstance(artifact_ordinal, bool)
+        or not isinstance(artifact_ordinal, int)
+        or artifact_ordinal < 0
+    ):
+        raise WorkspaceIntegrityError(
+            "Capture coverage artifact ordinal is not nonnegative"
+        )
+    return _digest(
+        b"mathematical_research.capture_coverage.key.v1\x00"
+        + canonical_json_bytes(
+            {
+                "project_id": _require_text(project_id, "project_id"),
+                "mission_id": _require_text(mission_id, "mission_id"),
+                "capture_id": _require_text(capture_id, "capture_id"),
+                "artifact_ordinal": artifact_ordinal,
+            }
+        )
+    )
+
+
+def _capture_coverage_node_digest(
+    project_id: str,
+    *,
+    scope_key: str,
+    mission_id: str,
+    capture_id: str,
+    artifact_ordinal: int,
+    coverer_count: int,
+    left_node_digest: str | None,
+    left_height: int,
+    left_entry_count: int,
+    right_node_digest: str | None,
+    right_height: int,
+    right_entry_count: int,
+    height: int,
+    subtree_entry_count: int,
+) -> str:
+    return _digest(
+        b"mathematical_research.capture_coverage.node.v1\x00"
+        + canonical_json_bytes(
+            {
+                "project_id": project_id,
+                "scope_key": scope_key,
+                "mission_id": mission_id,
+                "capture_id": capture_id,
+                "artifact_ordinal": artifact_ordinal,
+                "coverer_count": coverer_count,
+                "left": (
+                    None
+                    if left_node_digest is None
+                    else {
+                        "node_digest": left_node_digest,
+                        "height": left_height,
+                        "entry_count": left_entry_count,
+                    }
+                ),
+                "right": (
+                    None
+                    if right_node_digest is None
+                    else {
+                        "node_digest": right_node_digest,
+                        "height": right_height,
+                        "entry_count": right_entry_count,
+                    }
+                ),
+                "height": height,
+                "subtree_entry_count": subtree_entry_count,
+            }
+        )
+    )
+
+
+def _capture_coverage_node_from_row(
+    project_id: str,
+    row: sqlite3.Row,
+) -> _CaptureCoverageNode:
+    try:
+        integer_columns = (
+            "artifact_ordinal",
+            "coverer_count",
+            "left_height",
+            "left_entry_count",
+            "right_height",
+            "right_entry_count",
+            "height",
+            "subtree_entry_count",
+        )
+        if any(type(row[column]) is not int for column in integer_columns):
+            raise ValueError("node integer fields are not exact integers")
+        node = _CaptureCoverageNode(
+            node_digest=str(row["node_digest"]),
+            scope_key=str(row["scope_key"]),
+            mission_id=str(row["mission_id"]),
+            capture_id=str(row["capture_id"]),
+            artifact_ordinal=int(row["artifact_ordinal"]),
+            coverer_count=int(row["coverer_count"]),
+            left_node_digest=(
+                None
+                if row["left_node_digest"] is None
+                else str(row["left_node_digest"])
+            ),
+            left_height=int(row["left_height"]),
+            left_entry_count=int(row["left_entry_count"]),
+            right_node_digest=(
+                None
+                if row["right_node_digest"] is None
+                else str(row["right_node_digest"])
+            ),
+            right_height=int(row["right_height"]),
+            right_entry_count=int(row["right_entry_count"]),
+            height=int(row["height"]),
+            subtree_entry_count=int(row["subtree_entry_count"]),
+        )
+        left_absent = (
+            node.left_node_digest is None
+            and node.left_height == 0
+            and node.left_entry_count == 0
+        )
+        left_present = (
+            isinstance(node.left_node_digest, str)
+            and re.fullmatch(r"[0-9a-f]{64}", node.left_node_digest) is not None
+            and node.left_height > 0
+            and node.left_entry_count > 0
+        )
+        right_absent = (
+            node.right_node_digest is None
+            and node.right_height == 0
+            and node.right_entry_count == 0
+        )
+        right_present = (
+            isinstance(node.right_node_digest, str)
+            and re.fullmatch(r"[0-9a-f]{64}", node.right_node_digest) is not None
+            and node.right_height > 0
+            and node.right_entry_count > 0
+        )
+        if (
+            re.fullmatch(r"[0-9a-f]{64}", node.node_digest) is None
+            or re.fullmatch(r"[0-9a-f]{64}", node.scope_key) is None
+            or not node.mission_id
+            or not node.capture_id
+            or node.artifact_ordinal < 0
+            or node.coverer_count < 0
+            or not (left_absent or left_present)
+            or not (right_absent or right_present)
+            or node.height != 1 + max(node.left_height, node.right_height)
+            or node.subtree_entry_count
+            != 1 + node.left_entry_count + node.right_entry_count
+            or abs(node.left_height - node.right_height) > 1
+            or _capture_coverage_scope_key(
+                project_id,
+                mission_id=node.mission_id,
+                capture_id=node.capture_id,
+                artifact_ordinal=node.artifact_ordinal,
+            )
+            != node.scope_key
+            or _capture_coverage_node_digest(
+                project_id,
+                scope_key=node.scope_key,
+                mission_id=node.mission_id,
+                capture_id=node.capture_id,
+                artifact_ordinal=node.artifact_ordinal,
+                coverer_count=node.coverer_count,
+                left_node_digest=node.left_node_digest,
+                left_height=node.left_height,
+                left_entry_count=node.left_entry_count,
+                right_node_digest=node.right_node_digest,
+                right_height=node.right_height,
+                right_entry_count=node.right_entry_count,
+                height=node.height,
+                subtree_entry_count=node.subtree_entry_count,
+            )
+            != node.node_digest
+        ):
+            raise ValueError("node fields, balance, cardinality, or digest are stale")
+    except (KeyError, TypeError, ValueError, UnicodeDecodeError) as exc:
+        raise WorkspaceIntegrityError(
+            "Capture coverage node is invalid: " + str(exc)
+        ) from exc
+    return node
+
+
+class _CaptureCoverageMutation:
+    """Path-copy one bounded set of changes through the persistent coverage AVL."""
+
+    _COLUMNS = (
+        "node_digest",
+        "scope_key",
+        "mission_id",
+        "capture_id",
+        "artifact_ordinal",
+        "coverer_count",
+        "left_node_digest",
+        "left_height",
+        "left_entry_count",
+        "right_node_digest",
+        "right_height",
+        "right_entry_count",
+        "height",
+        "subtree_entry_count",
+    )
+
+    def __init__(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        project_id: str,
+        commitment: _CaptureCoverageCommitment,
+    ) -> None:
+        self.connection = connection
+        self.project_id = project_id
+        self.empty_root = _capture_coverage_empty_root(project_id)
+        self.root_digest = (
+            None
+            if commitment.root_digest == self.empty_root
+            else commitment.root_digest
+        )
+        self.entry_count = commitment.entry_count
+        self._cache: dict[str, _CaptureCoverageNode] = {}
+        self._new: dict[str, _CaptureCoverageNode] = {}
+        if self.root_digest is None:
+            if self.entry_count != 0:
+                raise WorkspaceIntegrityError(
+                    "empty Capture coverage root has nonzero cardinality"
+                )
+        else:
+            root = self._load(self.root_digest)
+            self._validate_local(root)
+            if root.subtree_entry_count != self.entry_count:
+                raise WorkspaceIntegrityError(
+                    "Capture coverage root differs from its exact cardinality"
+                )
+
+    def _load(self, node_digest: str) -> _CaptureCoverageNode:
+        cached = self._new.get(node_digest) or self._cache.get(node_digest)
+        if cached is not None:
+            return cached
+        row = self.connection.execute(
+            "SELECT * FROM capture_artifact_coverage_node WHERE node_digest = ?",
+            (node_digest,),
+        ).fetchone()
+        if row is None:
+            raise WorkspaceIntegrityError(
+                "Capture coverage proof references an absent node"
+            )
+        node = _capture_coverage_node_from_row(self.project_id, row)
+        if node.node_digest != node_digest:
+            raise WorkspaceIntegrityError(
+                "Capture coverage proof selected another node digest"
+            )
+        self._cache[node_digest] = node
+        return node
+
+    def _summary(self, node_digest: str | None) -> tuple[int, int]:
+        if node_digest is None:
+            return 0, 0
+        node = self._load(node_digest)
+        return node.height, node.subtree_entry_count
+
+    def _validate_local(self, node: _CaptureCoverageNode) -> None:
+        """Validate only the child roots whose summaries this node relies on."""
+
+        for child_digest, child_height, child_count, side in (
+            (
+                node.left_node_digest,
+                node.left_height,
+                node.left_entry_count,
+                "left",
+            ),
+            (
+                node.right_node_digest,
+                node.right_height,
+                node.right_entry_count,
+                "right",
+            ),
+        ):
+            if child_digest is None:
+                if child_height != 0 or child_count != 0:
+                    raise WorkspaceIntegrityError(
+                        "Capture coverage absent child has a structural summary"
+                    )
+                continue
+            child = self._load(child_digest)
+            if (
+                child.height != child_height
+                or child.subtree_entry_count != child_count
+                or (side == "left" and child.scope_key >= node.scope_key)
+                or (side == "right" and child.scope_key <= node.scope_key)
+            ):
+                raise WorkspaceIntegrityError(
+                    "Capture coverage child summary or order is stale"
+                )
+
+    def _make(
+        self,
+        *,
+        scope_key: str,
+        mission_id: str,
+        capture_id: str,
+        artifact_ordinal: int,
+        coverer_count: int,
+        left_node_digest: str | None,
+        right_node_digest: str | None,
+    ) -> _CaptureCoverageNode:
+        if coverer_count < 0:
+            raise WorkspaceIntegrityError(
+                "Capture coverage count cannot become negative"
+            )
+        left_height, left_count = self._summary(left_node_digest)
+        right_height, right_count = self._summary(right_node_digest)
+        if left_node_digest is not None and self._load(
+            left_node_digest
+        ).scope_key >= scope_key:
+            raise WorkspaceIntegrityError(
+                "Capture coverage left subtree is not ordered"
+            )
+        if right_node_digest is not None and self._load(
+            right_node_digest
+        ).scope_key <= scope_key:
+            raise WorkspaceIntegrityError(
+                "Capture coverage right subtree is not ordered"
+            )
+        height = 1 + max(left_height, right_height)
+        subtree_entry_count = 1 + left_count + right_count
+        node_digest = _capture_coverage_node_digest(
+            self.project_id,
+            scope_key=scope_key,
+            mission_id=mission_id,
+            capture_id=capture_id,
+            artifact_ordinal=artifact_ordinal,
+            coverer_count=coverer_count,
+            left_node_digest=left_node_digest,
+            left_height=left_height,
+            left_entry_count=left_count,
+            right_node_digest=right_node_digest,
+            right_height=right_height,
+            right_entry_count=right_count,
+            height=height,
+            subtree_entry_count=subtree_entry_count,
+        )
+        node = _CaptureCoverageNode(
+            node_digest=node_digest,
+            scope_key=scope_key,
+            mission_id=mission_id,
+            capture_id=capture_id,
+            artifact_ordinal=artifact_ordinal,
+            coverer_count=coverer_count,
+            left_node_digest=left_node_digest,
+            left_height=left_height,
+            left_entry_count=left_count,
+            right_node_digest=right_node_digest,
+            right_height=right_height,
+            right_entry_count=right_count,
+            height=height,
+            subtree_entry_count=subtree_entry_count,
+        )
+        existing = self._new.get(node_digest)
+        if existing is not None and existing != node:
+            raise WorkspaceIntegrityError(
+                "Capture coverage content digest collision changed a node"
+            )
+        self._new[node_digest] = node
+        return node
+
+    def _copy(
+        self,
+        node: _CaptureCoverageNode,
+        *,
+        coverer_count: int | None = None,
+        left_node_digest: str | None | object = ...,
+        right_node_digest: str | None | object = ...,
+    ) -> _CaptureCoverageNode:
+        return self._make(
+            scope_key=node.scope_key,
+            mission_id=node.mission_id,
+            capture_id=node.capture_id,
+            artifact_ordinal=node.artifact_ordinal,
+            coverer_count=(
+                node.coverer_count if coverer_count is None else coverer_count
+            ),
+            left_node_digest=(
+                node.left_node_digest
+                if left_node_digest is ...
+                else left_node_digest
+            ),
+            right_node_digest=(
+                node.right_node_digest
+                if right_node_digest is ...
+                else right_node_digest
+            ),
+        )
+
+    def _rotate_left(self, root: _CaptureCoverageNode) -> _CaptureCoverageNode:
+        if root.right_node_digest is None:
+            raise WorkspaceIntegrityError(
+                "Capture coverage AVL left rotation has no pivot"
+            )
+        pivot = self._load(root.right_node_digest)
+        moved_root = self._copy(root, right_node_digest=pivot.left_node_digest)
+        return self._copy(pivot, left_node_digest=moved_root.node_digest)
+
+    def _rotate_right(self, root: _CaptureCoverageNode) -> _CaptureCoverageNode:
+        if root.left_node_digest is None:
+            raise WorkspaceIntegrityError(
+                "Capture coverage AVL right rotation has no pivot"
+            )
+        pivot = self._load(root.left_node_digest)
+        moved_root = self._copy(root, left_node_digest=pivot.right_node_digest)
+        return self._copy(pivot, right_node_digest=moved_root.node_digest)
+
+    def _rebalance(self, node: _CaptureCoverageNode) -> _CaptureCoverageNode:
+        balance = node.left_height - node.right_height
+        if balance > 1:
+            if node.left_node_digest is None:
+                raise WorkspaceIntegrityError(
+                    "Capture coverage AVL left balance has no child"
+                )
+            left = self._load(node.left_node_digest)
+            if left.left_height < left.right_height:
+                left = self._rotate_left(left)
+                node = self._copy(node, left_node_digest=left.node_digest)
+            return self._rotate_right(node)
+        if balance < -1:
+            if node.right_node_digest is None:
+                raise WorkspaceIntegrityError(
+                    "Capture coverage AVL right balance has no child"
+                )
+            right = self._load(node.right_node_digest)
+            if right.right_height < right.left_height:
+                right = self._rotate_right(right)
+                node = self._copy(node, right_node_digest=right.node_digest)
+            return self._rotate_left(node)
+        return node
+
+    def _set(
+        self,
+        root_digest: str | None,
+        *,
+        scope_key: str,
+        mission_id: str,
+        capture_id: str,
+        artifact_ordinal: int,
+        coverer_count: int,
+    ) -> tuple[str, bool]:
+        if root_digest is None:
+            return (
+                self._make(
+                    scope_key=scope_key,
+                    mission_id=mission_id,
+                    capture_id=capture_id,
+                    artifact_ordinal=artifact_ordinal,
+                    coverer_count=coverer_count,
+                    left_node_digest=None,
+                    right_node_digest=None,
+                ).node_digest,
+                True,
+            )
+        root = self._load(root_digest)
+        self._validate_local(root)
+        if scope_key == root.scope_key:
+            if (
+                root.mission_id != mission_id
+                or root.capture_id != capture_id
+                or root.artifact_ordinal != artifact_ordinal
+            ):
+                raise WorkspaceIntegrityError(
+                    "Capture coverage scope-key collision changed identity"
+                )
+            if root.coverer_count == coverer_count:
+                return root.node_digest, False
+            return (
+                self._copy(root, coverer_count=coverer_count).node_digest,
+                False,
+            )
+        if scope_key < root.scope_key:
+            child, added = self._set(
+                root.left_node_digest,
+                scope_key=scope_key,
+                mission_id=mission_id,
+                capture_id=capture_id,
+                artifact_ordinal=artifact_ordinal,
+                coverer_count=coverer_count,
+            )
+            root = self._copy(root, left_node_digest=child)
+        else:
+            child, added = self._set(
+                root.right_node_digest,
+                scope_key=scope_key,
+                mission_id=mission_id,
+                capture_id=capture_id,
+                artifact_ordinal=artifact_ordinal,
+                coverer_count=coverer_count,
+            )
+            root = self._copy(root, right_node_digest=child)
+        return self._rebalance(root).node_digest, added
+
+    def lookup(
+        self,
+        *,
+        mission_id: str,
+        capture_id: str,
+        artifact_ordinal: int,
+    ) -> int | None:
+        target = _capture_coverage_scope_key(
+            self.project_id,
+            mission_id=mission_id,
+            capture_id=capture_id,
+            artifact_ordinal=artifact_ordinal,
+        )
+        node_digest = self.root_digest
+        lower: str | None = None
+        upper: str | None = None
+        seen: set[str] = set()
+        while node_digest is not None:
+            if node_digest in seen:
+                raise WorkspaceIntegrityError(
+                    "Capture coverage lookup encountered a cycle"
+                )
+            seen.add(node_digest)
+            node = self._load(node_digest)
+            self._validate_local(node)
+            if (
+                (lower is not None and node.scope_key <= lower)
+                or (upper is not None and node.scope_key >= upper)
+            ):
+                raise WorkspaceIntegrityError(
+                    "Capture coverage proof path is unordered"
+                )
+            if target == node.scope_key:
+                if (
+                    node.mission_id != mission_id
+                    or node.capture_id != capture_id
+                    or node.artifact_ordinal != artifact_ordinal
+                ):
+                    raise WorkspaceIntegrityError(
+                        "Capture coverage scope-key collision changed identity"
+                    )
+                return node.coverer_count
+            if target < node.scope_key:
+                upper = node.scope_key
+                node_digest = node.left_node_digest
+            else:
+                lower = node.scope_key
+                node_digest = node.right_node_digest
+        return None
+
+    def set_count(
+        self,
+        *,
+        mission_id: str,
+        capture_id: str,
+        artifact_ordinal: int,
+        coverer_count: int,
+        require_absent: bool,
+    ) -> None:
+        current = self.lookup(
+            mission_id=mission_id,
+            capture_id=capture_id,
+            artifact_ordinal=artifact_ordinal,
+        )
+        if require_absent and current is not None:
+            raise WorkspaceIntegrityError(
+                "new Capture artifact already has a coverage projection entry"
+            )
+        if not require_absent and current is None:
+            raise WorkspaceIntegrityError(
+                "Capture coverer delta references an absent artifact"
+            )
+        if coverer_count < 0:
+            raise WorkspaceIntegrityError(
+                "Capture coverer removal made a count negative"
+            )
+        scope_key = _capture_coverage_scope_key(
+            self.project_id,
+            mission_id=mission_id,
+            capture_id=capture_id,
+            artifact_ordinal=artifact_ordinal,
+        )
+        self.root_digest, added = self._set(
+            self.root_digest,
+            scope_key=scope_key,
+            mission_id=mission_id,
+            capture_id=capture_id,
+            artifact_ordinal=artifact_ordinal,
+            coverer_count=coverer_count,
+        )
+        if added:
+            self.entry_count += 1
+
+    def finish(self, *, persist: bool) -> _CaptureCoverageCommitment:
+        if self.root_digest is None:
+            if self.entry_count != 0:
+                raise WorkspaceIntegrityError(
+                    "empty Capture coverage result has nonzero cardinality"
+                )
+            return _CaptureCoverageCommitment(self.empty_root, 0)
+        root = self._load(self.root_digest)
+        if root.subtree_entry_count != self.entry_count:
+            raise WorkspaceIntegrityError(
+                "Capture coverage result differs from its cardinality"
+            )
+        reachable_new: list[_CaptureCoverageNode] = []
+        visited: set[str] = set()
+
+        def visit(node_digest: str) -> None:
+            if node_digest in visited or node_digest not in self._new:
+                return
+            visited.add(node_digest)
+            node = self._new[node_digest]
+            for child_digest, child_height, child_count, side in (
+                (
+                    node.left_node_digest,
+                    node.left_height,
+                    node.left_entry_count,
+                    "left",
+                ),
+                (
+                    node.right_node_digest,
+                    node.right_height,
+                    node.right_entry_count,
+                    "right",
+                ),
+            ):
+                if child_digest is None:
+                    if child_height != 0 or child_count != 0:
+                        raise WorkspaceIntegrityError(
+                            "Capture coverage absent child has a structural summary"
+                        )
+                    continue
+                child = self._load(child_digest)
+                if (
+                    child.height != child_height
+                    or child.subtree_entry_count != child_count
+                    or (side == "left" and child.scope_key >= node.scope_key)
+                    or (side == "right" and child.scope_key <= node.scope_key)
+                ):
+                    raise WorkspaceIntegrityError(
+                        "Capture coverage child summary or order is stale"
+                    )
+                visit(child_digest)
+            if (
+                node.height != 1 + max(node.left_height, node.right_height)
+                or node.subtree_entry_count
+                != 1 + node.left_entry_count + node.right_entry_count
+                or abs(node.left_height - node.right_height) > 1
+            ):
+                raise WorkspaceIntegrityError(
+                    "Capture coverage path copy is not a balanced exact tree"
+                )
+            reachable_new.append(node)
+
+        visit(self.root_digest)
+        if persist:
+            columns = self._COLUMNS
+            for node in reachable_new:
+                self.connection.execute(
+                    "INSERT OR IGNORE INTO capture_artifact_coverage_node("
+                    + ", ".join(columns)
+                    + ") VALUES ("
+                    + ", ".join("?" for _ in columns)
+                    + ")",
+                    tuple(getattr(node, column) for column in columns),
+                )
+                persisted = self.connection.execute(
+                    "SELECT * FROM capture_artifact_coverage_node "
+                    "WHERE node_digest = ?",
+                    (node.node_digest,),
+                ).fetchone()
+                if (
+                    persisted is None
+                    or _capture_coverage_node_from_row(
+                        self.project_id, persisted
+                    )
+                    != node
+                ):
+                    raise WorkspaceIntegrityError(
+                        "Capture coverage node collision changed persisted content"
+                    )
+        return _CaptureCoverageCommitment(self.root_digest, self.entry_count)
+
+
+_CaptureCoverageChange = tuple[Mapping[str, Any], int, bool]
+
+
+def _capture_coverage_artifact_scope_from_connection(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    capture_id: str,
+    artifact_ordinal: int,
+) -> Mapping[str, Any]:
+    row = connection.execute(
+        "SELECT c.project_id, c.mission_id, a.capture_id, a.ordinal "
+        "FROM raw_capture AS c JOIN raw_capture_artifact AS a "
+        "ON a.capture_id = c.capture_id "
+        "WHERE c.capture_id = ? AND a.ordinal = ?",
+        (capture_id, artifact_ordinal),
+    ).fetchone()
+    if row is None or str(row["project_id"]) != project_id:
+        raise WorkspaceIntegrityError(
+            "Capture coverage source has no exact project artifact"
+        )
+    scope = {
+        "mission_id": str(row["mission_id"]),
+        "capture_id": str(row["capture_id"]),
+        "artifact_ordinal": int(row["ordinal"]),
+    }
+    _capture_coverage_scope_key(project_id, **scope)
+    return MappingProxyType(scope)
+
+
+def _capture_coverage_evidence_scopes_from_connection(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    evidence_id: str,
+    revision: int,
+    prepared_auxiliary: Sequence[_PreparedAuxiliary] = (),
+    allow_legacy_fallback: bool = False,
+    journal_index: "_ValidatedJournalIndex | None" = None,
+) -> frozenset[tuple[str, str, int]]:
+    row = connection.execute(
+        "SELECT * FROM evidence_item_revision "
+        "WHERE evidence_id = ? AND revision = ?",
+        (evidence_id, revision),
+    ).fetchone()
+    if row is None:
+        raise WorkspaceIntegrityError(
+            "Capture coverage Evidence head lost its selected revision"
+        )
+    try:
+        evidence_subject = loads_strict_json_object(str(row["subject_json"]))
+    except (TypeError, ValueError, UnicodeDecodeError) as exc:
+        raise WorkspaceIntegrityError(
+            "Capture coverage Evidence has a non-strict subject"
+        ) from exc
+    evidence_mission_id = evidence_subject.get("mission_id")
+    prepared_revision = any(
+        item.table is AuxiliaryTable.EVIDENCE_ITEM_REVISION
+        and str(item.values["evidence_id"]) == evidence_id
+        and int(item.values["revision"]) == revision
+        for item in prepared_auxiliary
+    )
+    if prepared_revision:
+        sources: Sequence[Mapping[str, Any]] = tuple(
+            item.values
+            for item in prepared_auxiliary
+            if item.table is AuxiliaryTable.EVIDENCE_CAPTURE_SOURCE
+            and str(item.values["evidence_id"]) == evidence_id
+            and int(item.values["evidence_revision"]) == revision
+        )
+    else:
+        _require_historical_evidence_revision_origin(
+            connection,
+            project_id=project_id,
+            row=row,
+            journal_index=journal_index,
+            allow_legacy_fallback=allow_legacy_fallback,
+        )
+        sources = tuple(
+            connection.execute(
+                "SELECT * FROM evidence_capture_source "
+                "WHERE evidence_id = ? AND evidence_revision = ? "
+                "ORDER BY source_ordinal",
+                (evidence_id, revision),
+            )
+        )
+    scopes: set[tuple[str, str, int]] = set()
+    for source in sources:
+        exact_scope_value = source["exact_scope_json"]
+        exact_scope = (
+            exact_scope_value
+            if isinstance(exact_scope_value, Mapping)
+            else loads_strict_json_object(str(exact_scope_value))
+        )
+        scope = _capture_coverage_artifact_scope_from_connection(
+            connection,
+            project_id=project_id,
+            capture_id=str(source["capture_id"]),
+            artifact_ordinal=int(source["artifact_ordinal"]),
+        )
+        if evidence_mission_id != scope["mission_id"]:
+            raise WorkspaceIntegrityError(
+                "Capture coverage Evidence source crosses its exact Mission"
+            )
+        if not _declares_complete_capture_artifact_scope(exact_scope):
+            continue
+        scopes.add(
+            (
+                str(scope["mission_id"]),
+                str(scope["capture_id"]),
+                int(scope["artifact_ordinal"]),
+            )
+        )
+    return frozenset(scopes)
+
+
+def _capture_coverage_annotation_scope_from_row(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    row: Mapping[str, Any],
+) -> tuple[str, str, int] | None:
+    exact_scope_value = row["exact_scope_json"]
+    exact_scope = (
+        exact_scope_value
+        if isinstance(exact_scope_value, Mapping)
+        else loads_strict_json_object(str(exact_scope_value))
+    )
+    artifact_ordinal = exact_scope.get("artifact_ordinal")
+    if (
+        str(row["lifecycle"]) != "active"
+        or not _declares_complete_capture_artifact_scope(exact_scope)
+        or isinstance(artifact_ordinal, bool)
+        or not isinstance(artifact_ordinal, int)
+        or artifact_ordinal < 0
+    ):
+        return None
+    if connection.execute(
+        "SELECT 1 FROM raw_capture_artifact WHERE capture_id = ? AND ordinal = ?",
+        (str(row["capture_id"]), artifact_ordinal),
+    ).fetchone() is None:
+        # Annotation meaning can name a reviewed exact scope that is not one of
+        # this Capture's artifacts.  Such an authored fact remains valid but
+        # contributes no Capture-artifact coverage.
+        return None
+    scope = _capture_coverage_artifact_scope_from_connection(
+        connection,
+        project_id=project_id,
+        capture_id=str(row["capture_id"]),
+        artifact_ordinal=artifact_ordinal,
+    )
+    return (
+        str(scope["mission_id"]),
+        str(scope["capture_id"]),
+        int(scope["artifact_ordinal"]),
+    )
+
+
+def _apply_capture_coverage_changes(
+    mutation: _CaptureCoverageMutation,
+    changes: Sequence[_CaptureCoverageChange],
+) -> None:
+    aggregated: dict[str, tuple[Mapping[str, Any], int, bool]] = {}
+    for scope, delta, create in changes:
+        if type(delta) is not int or type(create) is not bool:
+            raise WorkspaceIntegrityError(
+                "Capture coverage change has an invalid delta or creation marker"
+            )
+        scope_key = _capture_coverage_scope_key(
+            mutation.project_id,
+            mission_id=scope["mission_id"],
+            capture_id=scope["capture_id"],
+            artifact_ordinal=scope["artifact_ordinal"],
+        )
+        existing = aggregated.get(scope_key)
+        if existing is None:
+            aggregated[scope_key] = (scope, delta, create)
+            continue
+        existing_scope, existing_delta, existing_create = existing
+        if canonical_payload(existing_scope).text != canonical_payload(scope).text:
+            raise WorkspaceIntegrityError(
+                "Capture coverage scope-key collision changed identity"
+            )
+        if existing_create and create:
+            raise WorkspaceIntegrityError(
+                "one transaction created a Capture artifact twice"
+            )
+        aggregated[scope_key] = (
+            existing_scope,
+            existing_delta + delta,
+            existing_create or create,
+        )
+    for scope_key in sorted(aggregated):
+        scope, delta, create = aggregated[scope_key]
+        current = mutation.lookup(
+            mission_id=str(scope["mission_id"]),
+            capture_id=str(scope["capture_id"]),
+            artifact_ordinal=int(scope["artifact_ordinal"]),
+        )
+        if create:
+            if current is not None:
+                raise WorkspaceIntegrityError(
+                    "new Capture artifact already exists in the coverage projection"
+                )
+            target = delta
+        else:
+            if current is None:
+                raise WorkspaceIntegrityError(
+                    "Capture coverage delta references an absent artifact"
+                )
+            target = current + delta
+        mutation.set_count(
+            mission_id=str(scope["mission_id"]),
+            capture_id=str(scope["capture_id"]),
+            artifact_ordinal=int(scope["artifact_ordinal"]),
+            coverer_count=target,
+            require_absent=create,
+        )
+
+
+def _capture_coverage_transaction_changes(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    prepared_auxiliary: Sequence[_PreparedAuxiliary],
+    prepared_head_advances: Sequence[Mapping[str, Any]],
+) -> tuple[_CaptureCoverageChange, ...]:
+    """Derive only the artifact/count deltas owned by one writer transaction."""
+
+    changes: list[_CaptureCoverageChange] = []
+    capture_rows = tuple(
+        item
+        for item in prepared_auxiliary
+        if item.table is AuxiliaryTable.RAW_CAPTURE
+    )
+    artifact_rows = tuple(
+        item
+        for item in prepared_auxiliary
+        if item.table is AuxiliaryTable.RAW_CAPTURE_ARTIFACT
+    )
+    if capture_rows or artifact_rows:
+        if len(capture_rows) != 1 or not artifact_rows:
+            raise WorkspaceIntegrityError(
+                "Capture coverage creation lacks one complete Capture inventory"
+            )
+        capture = capture_rows[0]
+        capture_id = str(capture.values["capture_id"])
+        for artifact in artifact_rows:
+            if str(artifact.values["capture_id"]) != capture_id:
+                raise WorkspaceIntegrityError(
+                    "Capture coverage creation mixed artifact owners"
+                )
+            changes.append(
+                (
+                    MappingProxyType(
+                        {
+                            "mission_id": str(capture.values["mission_id"]),
+                            "capture_id": capture_id,
+                            "artifact_ordinal": int(artifact.values["ordinal"]),
+                        }
+                    ),
+                    0,
+                    True,
+                )
+            )
+
+    for advance in prepared_head_advances:
+        evidence_id = str(advance["evidence_id"])
+        old_revision = advance["expected_revision"]
+        old_scopes = (
+            frozenset()
+            if old_revision is None
+            else _capture_coverage_evidence_scopes_from_connection(
+                connection,
+                project_id=project_id,
+                evidence_id=evidence_id,
+                revision=int(old_revision),
+                allow_legacy_fallback=True,
+            )
+        )
+        new_scopes = _capture_coverage_evidence_scopes_from_connection(
+            connection,
+            project_id=project_id,
+            evidence_id=evidence_id,
+            revision=int(advance["target_revision"]),
+            prepared_auxiliary=prepared_auxiliary,
+            allow_legacy_fallback=True,
+        )
+        for mission_id, capture_id, artifact_ordinal in sorted(
+            old_scopes - new_scopes
+        ):
+            changes.append(
+                (
+                    MappingProxyType(
+                        {
+                            "mission_id": mission_id,
+                            "capture_id": capture_id,
+                            "artifact_ordinal": artifact_ordinal,
+                        }
+                    ),
+                    -1,
+                    False,
+                )
+            )
+        for mission_id, capture_id, artifact_ordinal in sorted(
+            new_scopes - old_scopes
+        ):
+            changes.append(
+                (
+                    MappingProxyType(
+                        {
+                            "mission_id": mission_id,
+                            "capture_id": capture_id,
+                            "artifact_ordinal": artifact_ordinal,
+                        }
+                    ),
+                    1,
+                    False,
+                )
+            )
+
+    annotation_rows = tuple(
+        item
+        for item in prepared_auxiliary
+        if item.table is AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_REVISION
+    )
+    for prepared in annotation_rows:
+        new_scope = _capture_coverage_annotation_scope_from_row(
+            connection,
+            project_id=project_id,
+            row=prepared.values,
+        )
+        predecessor_revision = prepared.values["predecessor_revision"]
+        old_scope = None
+        if predecessor_revision is not None:
+            old_row = connection.execute(
+                "SELECT * FROM capture_scope_annotation_revision "
+                "WHERE annotation_id = ? AND revision = ?",
+                (
+                    prepared.values["annotation_id"],
+                    predecessor_revision,
+                ),
+            ).fetchone()
+            if old_row is None:
+                raise WorkspaceIntegrityError(
+                    "Capture coverage annotation predecessor is absent"
+                )
+            _require_historical_annotation_revision_origin(
+                connection,
+                project_id=project_id,
+                row=old_row,
+            )
+            old_scope = _capture_coverage_annotation_scope_from_row(
+                connection,
+                project_id=project_id,
+                row=old_row,
+            )
+        if old_scope is not None and old_scope != new_scope:
+            changes.append(
+                (
+                    MappingProxyType(
+                        {
+                            "mission_id": old_scope[0],
+                            "capture_id": old_scope[1],
+                            "artifact_ordinal": old_scope[2],
+                        }
+                    ),
+                    -1,
+                    False,
+                )
+            )
+        if new_scope is not None and new_scope != old_scope:
+            changes.append(
+                (
+                    MappingProxyType(
+                        {
+                            "mission_id": new_scope[0],
+                            "capture_id": new_scope[1],
+                            "artifact_ordinal": new_scope[2],
+                        }
+                    ),
+                    1,
+                    False,
+                )
+            )
+    return tuple(changes)
+
+
+def _capture_coverage_current_entries(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    allow_legacy_fallback: bool,
+    journal_index: "_ValidatedJournalIndex | None" = None,
+) -> tuple[tuple[Mapping[str, Any], int], ...]:
+    """Exhaustively derive the one migration/full-audit current baseline."""
+
+    counts: dict[tuple[str, str, int], int] = {}
+    for row in connection.execute(
+        "SELECT c.mission_id, a.capture_id, a.ordinal "
+        "FROM raw_capture_artifact AS a JOIN raw_capture AS c "
+        "ON c.capture_id = a.capture_id WHERE c.project_id = ? "
+        "ORDER BY c.mission_id, a.capture_id, a.ordinal",
+        (project_id,),
+    ):
+        key = (
+            str(row["mission_id"]),
+            str(row["capture_id"]),
+            int(row["ordinal"]),
+        )
+        if key in counts:
+            raise WorkspaceIntegrityError(
+                "Capture coverage baseline repeats an artifact identity"
+            )
+        counts[key] = 0
+    for head in connection.execute(
+        "SELECT evidence_id, revision FROM evidence_item_head "
+        "ORDER BY evidence_id"
+    ):
+        for key in _capture_coverage_evidence_scopes_from_connection(
+            connection,
+            project_id=project_id,
+            evidence_id=str(head["evidence_id"]),
+            revision=int(head["revision"]),
+            allow_legacy_fallback=allow_legacy_fallback,
+            journal_index=journal_index,
+        ):
+            if key not in counts:
+                raise WorkspaceIntegrityError(
+                    "Evidence coverage baseline references an absent artifact"
+                )
+            counts[key] += 1
+    for head in connection.execute(
+        "SELECT r.* FROM capture_scope_annotation_head AS h "
+        "JOIN capture_scope_annotation_revision AS r "
+        "ON r.annotation_id = h.annotation_id AND r.revision = h.revision "
+        "ORDER BY h.annotation_id"
+    ):
+        _require_historical_annotation_revision_origin(
+            connection,
+            project_id=project_id,
+            row=head,
+        )
+        key = _capture_coverage_annotation_scope_from_row(
+            connection,
+            project_id=project_id,
+            row=head,
+        )
+        if key is None:
+            continue
+        if key not in counts:
+            raise WorkspaceIntegrityError(
+                "annotation coverage baseline references an absent artifact"
+            )
+        counts[key] += 1
+    return tuple(
+        (
+            MappingProxyType(
+                {
+                    "mission_id": key[0],
+                    "capture_id": key[1],
+                    "artifact_ordinal": key[2],
+                }
+            ),
+            count,
+        )
+        for key, count in sorted(counts.items())
+    )
 
 
 def _typed_head_from_connection(
@@ -7553,26 +9128,57 @@ def _typed_head_from_connection(
     if int(head["project_commit_no"]) == 0:
         _require_retained_genesis_revision(connection, object_id, row)
     else:
-        journal = _head_owner_journal(connection, head)
         metadata = connection.execute(
-            "SELECT root_digest_version FROM workspace_metadata WHERE singleton = 1"
+            "SELECT project_id, root_digest_version, current_project_commit "
+            "FROM workspace_metadata WHERE singleton = 1"
         ).fetchone()
+        history_scope = _ACTIVE_EXPLICIT_HISTORY_READ_CACHE.get()
+        history_cache = (
+            history_scope[1]
+            if history_scope is not None and history_scope[0] is connection
+            else None
+        )
+        bounded_bindings = (
+            None
+            if metadata is None
+            else _cached_root6_transition_bindings(
+                connection,
+                project_id=str(metadata["project_id"]),
+                project_commit_no=int(metadata["current_project_commit"]),
+            )
+        )
         if (
+            isinstance(bounded_bindings, _Root6TransitionBindings)
+            and int(head["project_commit_no"])
+            == int(metadata["current_project_commit"])
+        ):
+            reference = RevisionRef(object_id, int(row["revision"])).key
+            if bounded_bindings.changed_head_rows_by_reference.get(reference) != {
+                "reference": reference,
+                "payload_digest": str(row["payload_digest"]),
+                "row_digest": str(row["row_digest"]),
+            }:
+                raise WorkspaceIntegrityError(
+                    "typed revision differs from its bounded root6 row binding"
+                )
+        else:
+            journal = _head_owner_journal(connection, head)
+            if (
             metadata is not None
             and int(metadata["root_digest_version"]) == 6
             and journal.changed_head_rows_by_reference is None
-        ):
-            # A root5 journal commits the source inventory but not one typed
-            # row digest.  After migration, authenticate its then-current head
-            # through the immutable root6 migration-frontier membership proof.
-            _require_retained_head_binding(
-                connection,
-                object_id,
-                row,
-                source_project_commit=int(head["project_commit_no"]),
-            )
-        else:
-            _require_typed_revision_binding(journal, object_id, row)
+            ):
+                # A root5 journal commits the source inventory but not one typed
+                # row digest.  After migration, authenticate its then-current head
+                # through the immutable root6 migration-frontier membership proof.
+                _require_retained_head_binding(
+                    connection,
+                    object_id,
+                    row,
+                    source_project_commit=int(head["project_commit_no"]),
+                )
+            else:
+                _require_typed_revision_binding(journal, object_id, row)
     return row
 
 
@@ -11568,6 +13174,22 @@ def _current_admitted_result_from_connection(
                 )
             transition_body["current_dependency_root_digest"] = dependency_root
             transition_body["current_dependency_entry_count"] = dependency_count
+        if (
+            "capture_coverage_root_digest" in row.keys()
+            and row["capture_coverage_root_digest"] is not None
+        ):
+            coverage_root = str(row["capture_coverage_root_digest"])
+            coverage_count = row["capture_coverage_entry_count"]
+            if (
+                re.fullmatch(r"[0-9a-f]{64}", coverage_root) is None
+                or type(coverage_count) is not int
+                or coverage_count < 0
+            ):
+                raise WorkspaceIntegrityError(
+                    "admitted-result Capture-coverage commitment is invalid"
+                )
+            transition_body["capture_coverage_root_digest"] = coverage_root
+            transition_body["capture_coverage_entry_count"] = coverage_count
         if _digest(canonical_json_bytes(transition_body)) != str(
             row["digest_sha256"]
         ):
@@ -12233,6 +13855,352 @@ def _validated_commit_envelope(
     if cache is not None:
         cache[cache_key] = validated
     return validated
+
+
+def _root6_transition_bindings_at_cut(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    project_commit_no: int,
+    schema_contract: Mapping[str, Any] | None = None,
+) -> _Root6TransitionBindings:
+    """Authenticate one fixed-size root6 transition and projection bindings.
+
+    In particular, this route deliberately does not parse or hash the retained
+    auxiliary-write inventory.  Its already-stored digest is part of the exact
+    transition digest, while complete audit remains responsible for proving
+    that potentially large inventory.  Capture pagination therefore remains
+    independent of an unrelated Evidence revision's source fanout.
+    """
+
+    if (
+        isinstance(project_commit_no, bool)
+        or not isinstance(project_commit_no, int)
+        or project_commit_no < 0
+    ):
+        raise ValueError("Capture coverage cut must be nonnegative")
+    if schema_contract is None:
+        schema = verify_schema_contract(connection)
+        schema_contract = {
+            "schema_version": schema.schema_version,
+            "migration_set_digest": schema.migration_digest,
+            "schema_object_digest": schema.schema_object_digest,
+        }
+    try:
+        schema_contract_digest = canonical_payload(schema_contract).sha256
+    except (TypeError, ValueError, UnicodeDecodeError) as exc:
+        raise WorkspaceIntegrityError(
+            "Capture coverage cut schema contract is not canonical"
+        ) from exc
+    cache_scope = _ACTIVE_EXPLICIT_HISTORY_READ_CACHE.get()
+    cache = (
+        cache_scope[1]
+        if cache_scope is not None and cache_scope[0] is connection
+        else None
+    )
+    cache_key = (
+        "root6_transition_bindings",
+        project_id,
+        project_commit_no,
+        schema_contract_digest,
+    )
+    cached = None if cache is None else cache.get(cache_key)
+    if (
+        isinstance(cached, _Root6TransitionBindings)
+        and cached.schema_contract_digest == schema_contract_digest
+    ):
+        return cached
+    previous = connection.execute(
+        "SELECT commit_no, project_id, root_digest, canonical_authority_digest, "
+        "transition_head_digest, command_id, created_by, created_at "
+        "FROM project_commit WHERE commit_no = ?",
+        (project_commit_no - 1,),
+    ).fetchone() if project_commit_no else None
+    commit = connection.execute(
+        "SELECT commit_no, project_id, root_digest, canonical_authority_digest, "
+        "transition_head_digest, command_id, created_by, created_at "
+        "FROM project_commit WHERE commit_no = ?",
+        (project_commit_no,),
+    ).fetchone()
+    if commit is None or str(commit["project_id"]) != project_id or (
+        type(commit["commit_no"]) is not int
+        or commit["commit_no"] != project_commit_no
+    ) or any(
+        re.fullmatch(r"[0-9a-f]{64}", str(commit[column])) is None
+        for column in ("root_digest", "canonical_authority_digest")
+    ):
+        raise WorkspaceIntegrityError(
+            "Capture coverage cut has no exact project commit"
+        )
+    if project_commit_no == 0:
+        if (
+            commit["command_id"] is not None
+            or commit["transition_head_digest"] is not None
+            or connection.execute(
+                "SELECT 1 FROM transition_journal WHERE project_commit_no = 0 LIMIT 1"
+            ).fetchone()
+            is not None
+        ):
+            raise WorkspaceIntegrityError(
+                "Capture coverage genesis is not command-free"
+            )
+        expected_root = _root6_commitment(
+            project_id=project_id,
+            schema_contract=schema_contract,
+            project_commit_no=0,
+            canonical_authority_digest=str(commit["canonical_authority_digest"]),
+            predecessor_project_commit_no=None,
+            predecessor_root_digest=None,
+            predecessor_transition_head_digest=None,
+            transition_head_digest=None,
+        )
+        if expected_root != str(commit["root_digest"]):
+            raise WorkspaceIntegrityError(
+                "Capture coverage genesis differs from its root6 commitment"
+            )
+        bindings = _Root6TransitionBindings(
+            schema_contract_digest=schema_contract_digest,
+            transition_digest=None,
+            changed_head_rows_by_reference=MappingProxyType({}),
+            current_dependency_root_digest=_CURRENT_DEPENDENCY_EMPTY_ROOT,
+            current_dependency_entry_count=0,
+            capture_coverage=_CaptureCoverageCommitment(
+                _capture_coverage_empty_root(project_id),
+                0,
+            ),
+        )
+        if cache is not None:
+            cache[cache_key] = bindings
+            cache[
+                (
+                    "root6_transition_bindings_current_schema",
+                    project_id,
+                    project_commit_no,
+                )
+            ] = bindings
+        return bindings
+    rows = tuple(
+        connection.execute(
+            "SELECT sequence_no, project_id, project_commit_no, command_id, "
+            "command_kind, request_digest, actor, writer_epoch, changed_heads_json, "
+            "auxiliary_writes_digest, evidence_head_advances_digest, "
+            "authorization_json, canonical_effect, predecessor_digest, created_at, "
+            "changed_head_rows_json, current_dependency_root_digest, "
+            "current_dependency_entry_count, capture_coverage_root_digest, "
+            "capture_coverage_entry_count, digest_sha256 "
+            "FROM transition_journal WHERE project_commit_no = ? LIMIT 2",
+            (project_commit_no,),
+        )
+    )
+    if (
+        previous is None
+        or len(rows) != 1
+        or str(previous["project_id"]) != project_id
+        or type(previous["commit_no"]) is not int
+        or previous["commit_no"] != project_commit_no - 1
+        or any(
+            re.fullmatch(r"[0-9a-f]{64}", str(previous[column])) is None
+            for column in ("root_digest", "canonical_authority_digest")
+        )
+        or (
+            project_commit_no == 1
+            and previous["transition_head_digest"] is not None
+        )
+        or (
+            project_commit_no > 1
+            and (
+                previous["transition_head_digest"] is None
+                or re.fullmatch(
+                    r"[0-9a-f]{64}", str(previous["transition_head_digest"])
+                )
+                is None
+            )
+        )
+    ):
+        raise WorkspaceIntegrityError(
+            "Capture coverage cut has no exact project transition"
+        )
+    row = rows[0]
+    try:
+        changed_heads = loads_strict_json(str(row["changed_heads_json"]))
+        authorization = loads_strict_json_object(str(row["authorization_json"]))
+        changed_head_rows = loads_strict_json(
+            str(row["changed_head_rows_json"])
+        )
+        dependency_root = str(row["current_dependency_root_digest"])
+        dependency_count = row["current_dependency_entry_count"]
+        coverage_root = str(row["capture_coverage_root_digest"])
+        coverage_count = row["capture_coverage_entry_count"]
+    except (KeyError, TypeError, ValueError, UnicodeDecodeError) as exc:
+        raise WorkspaceIntegrityError(
+            "Capture coverage cut fields are not strict"
+        ) from exc
+    try:
+        parsed_changed_heads = tuple(
+            _parse_journal_revision_reference(reference)
+            for reference in changed_heads
+        ) if isinstance(changed_heads, list) else ()
+    except (TypeError, ValueError) as exc:
+        raise WorkspaceIntegrityError(
+            "Capture coverage cut changed-head reference is invalid"
+        ) from exc
+    if (
+        type(row["sequence_no"]) is not int
+        or row["sequence_no"] != project_commit_no
+        or type(row["project_commit_no"]) is not int
+        or row["project_commit_no"] != project_commit_no
+        or str(row["project_id"]) != project_id
+        or row["predecessor_digest"] != previous["transition_head_digest"]
+        or not isinstance(row["command_id"], str)
+        or not row["command_id"]
+        or not isinstance(row["command_kind"], str)
+        or not row["command_kind"]
+        or not isinstance(row["actor"], str)
+        or not row["actor"]
+        or type(row["writer_epoch"]) is not int
+        or int(row["writer_epoch"]) < 1
+        or not isinstance(row["created_at"], str)
+        or not row["created_at"]
+        or re.fullmatch(r"[0-9a-f]{64}", str(row["request_digest"])) is None
+        or re.fullmatch(r"[0-9a-f]{64}", str(row["digest_sha256"])) is None
+        or not isinstance(changed_heads, list)
+        or canonical_json_bytes(changed_heads).decode("utf-8")
+        != str(row["changed_heads_json"])
+        or any(
+            parsed.key != reference
+            for parsed, reference in zip(parsed_changed_heads, changed_heads)
+        )
+        or not isinstance(changed_head_rows, list)
+        or canonical_json_bytes(changed_head_rows).decode("utf-8")
+        != str(row["changed_head_rows_json"])
+        or len(changed_head_rows) != len(changed_heads)
+        or len(set(changed_heads)) != len(changed_heads)
+        or any(
+            not isinstance(item, Mapping)
+            or set(item) != {"reference", "payload_digest", "row_digest"}
+            or item.get("reference") != reference
+            or any(
+                not isinstance(item.get(column), str)
+                or re.fullmatch(r"[0-9a-f]{64}", item[column]) is None
+                for column in ("payload_digest", "row_digest")
+            )
+            for item, reference in zip(changed_head_rows, changed_heads)
+        )
+        or canonical_json_bytes(authorization).decode("utf-8")
+        != str(row["authorization_json"])
+        or any(
+            re.fullmatch(r"[0-9a-f]{64}", str(row[column])) is None
+            for column in (
+                "auxiliary_writes_digest",
+                "evidence_head_advances_digest",
+            )
+        )
+        or re.fullmatch(r"[0-9a-f]{64}", dependency_root) is None
+        or type(dependency_count) is not int
+        or dependency_count < 0
+        or re.fullmatch(r"[0-9a-f]{64}", coverage_root) is None
+        or type(coverage_count) is not int
+        or coverage_count < 0
+    ):
+        raise WorkspaceIntegrityError(
+            "Capture coverage cut transition envelope is invalid"
+        )
+    body = {
+        "sequence_no": project_commit_no,
+        "project_id": project_id,
+        "project_commit_no": project_commit_no,
+        "command_id": str(row["command_id"]),
+        "command_kind": str(row["command_kind"]),
+        "request_digest": str(row["request_digest"]),
+        "actor": str(row["actor"]),
+        "writer_epoch": int(row["writer_epoch"]),
+        "changed_heads": changed_heads,
+        "auxiliary_writes_digest": str(row["auxiliary_writes_digest"]),
+        "evidence_head_advances_digest": str(
+            row["evidence_head_advances_digest"]
+        ),
+        "authorization_digest": canonical_payload(authorization).sha256,
+        "canonical_effect": str(row["canonical_effect"]),
+        "predecessor_digest": previous["transition_head_digest"],
+        "created_at": str(row["created_at"]),
+        "changed_head_rows_digest": canonical_payload(changed_head_rows).sha256,
+        "current_dependency_root_digest": dependency_root,
+        "current_dependency_entry_count": dependency_count,
+        "capture_coverage_root_digest": coverage_root,
+        "capture_coverage_entry_count": coverage_count,
+    }
+    transition_digest = _digest(canonical_json_bytes(body))
+    if (
+        transition_digest != str(row["digest_sha256"])
+        or transition_digest != str(commit["transition_head_digest"])
+        or str(commit["command_id"]) != str(row["command_id"])
+        or str(commit["created_by"]) != str(row["actor"])
+        or str(commit["created_at"]) != str(row["created_at"])
+    ):
+        raise WorkspaceIntegrityError(
+            "Capture coverage cut differs from its committed transition"
+        )
+    writer = connection.execute(
+        "SELECT * FROM writer_epoch WHERE epoch = ?", (int(row["writer_epoch"]),)
+    ).fetchone()
+    if writer is None or str(writer["project_id"]) != project_id or (
+        _writer_digest({column: writer[column] for column in _WRITER_DIGEST_COLUMNS})
+        != str(writer["row_digest"])
+    ):
+        raise WorkspaceIntegrityError(
+            "Capture coverage cut writer row is corrupt"
+        )
+    expected_root = _root6_commitment(
+        project_id=project_id,
+        schema_contract=schema_contract,
+        project_commit_no=project_commit_no,
+        canonical_authority_digest=str(commit["canonical_authority_digest"]),
+        predecessor_project_commit_no=int(previous["commit_no"]),
+        predecessor_root_digest=str(previous["root_digest"]),
+        predecessor_transition_head_digest=previous["transition_head_digest"],
+        transition_head_digest=transition_digest,
+    )
+    if expected_root != str(commit["root_digest"]):
+        raise WorkspaceIntegrityError(
+            "Capture coverage cut differs from its root6 commitment"
+        )
+    bindings = _Root6TransitionBindings(
+        schema_contract_digest=schema_contract_digest,
+        transition_digest=transition_digest,
+        changed_head_rows_by_reference=MappingProxyType(
+            {str(item["reference"]): MappingProxyType(dict(item)) for item in changed_head_rows}
+        ),
+        current_dependency_root_digest=dependency_root,
+        current_dependency_entry_count=dependency_count,
+        capture_coverage=_CaptureCoverageCommitment(coverage_root, coverage_count),
+    )
+    if cache is not None:
+        cache[cache_key] = bindings
+        cache[
+            (
+                "root6_transition_bindings_current_schema",
+                project_id,
+                project_commit_no,
+            )
+        ] = bindings
+    return bindings
+
+
+def _capture_coverage_commitment_at_cut(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    project_commit_no: int,
+    schema_contract: Mapping[str, Any] | None = None,
+) -> _CaptureCoverageCommitment:
+    """Return the exact-cut coverage commitment after root6 authentication."""
+
+    return _root6_transition_bindings_at_cut(
+        connection,
+        project_id=project_id,
+        project_commit_no=project_commit_no,
+        schema_contract=schema_contract,
+    ).capture_coverage
 
 
 def _root6_commitment(
@@ -13042,6 +15010,7 @@ def _apply_schema_root_transition(
     }
     commit_no = transition.source_project_commit + 1
     dependency_projection: _CurrentDependencyProjection | None = None
+    coverage_commitment: _CaptureCoverageCommitment | None = None
     if target_root == 6:
         if transition.source_journal_index is None:
             raise WorkspaceIntegrityError(
@@ -13070,6 +15039,27 @@ def _apply_schema_root_transition(
                 journal_index=transition.source_journal_index,
             ),
         )
+        coverage_mutation = _CaptureCoverageMutation(
+            connection,
+            project_id=transition.project_id,
+            commitment=_CaptureCoverageCommitment(
+                _capture_coverage_empty_root(transition.project_id),
+                0,
+            ),
+        )
+        _apply_capture_coverage_changes(
+            coverage_mutation,
+            tuple(
+                (scope, count, True)
+                for scope, count in _capture_coverage_current_entries(
+                    connection,
+                    project_id=transition.project_id,
+                    allow_legacy_fallback=True,
+                    journal_index=transition.source_journal_index,
+                )
+            ),
+        )
+        coverage_commitment = coverage_mutation.finish(persist=True)
     authorization_payload = canonical_payload(authorization)
     request_digest = _digest(
         canonical_json_bytes(
@@ -13099,11 +15089,18 @@ def _apply_schema_root_transition(
     if target_root == 6:
         journal_body["changed_head_rows_digest"] = _digest(canonical_json_bytes([]))
         assert dependency_projection is not None
+        assert coverage_commitment is not None
         journal_body["current_dependency_root_digest"] = (
             dependency_projection.root_digest
         )
         journal_body["current_dependency_entry_count"] = (
             dependency_projection.entry_count
+        )
+        journal_body["capture_coverage_root_digest"] = (
+            coverage_commitment.root_digest
+        )
+        journal_body["capture_coverage_entry_count"] = (
+            coverage_commitment.entry_count
         )
     journal_digest = _digest(canonical_json_bytes(journal_body))
     connection.execute(
@@ -13132,12 +15129,13 @@ def _apply_schema_root_transition(
         "authorization_json, canonical_effect, predecessor_digest, created_at, "
         + (
             "changed_head_rows_json, current_dependency_root_digest, "
-            "current_dependency_entry_count, "
+            "current_dependency_entry_count, capture_coverage_root_digest, "
+            "capture_coverage_entry_count, "
             if target_root == 6
             else ""
         )
         + "digest_sha256) VALUES ("
-        + ", ".join("?" for _ in range(21 if target_root == 6 else 18)) + ")",
+        + ", ".join("?" for _ in range(23 if target_root == 6 else 18)) + ")",
         (
             transition.journal_sequence,
             transition.project_id,
@@ -13161,6 +15159,8 @@ def _apply_schema_root_transition(
                     "[]",
                     dependency_projection.root_digest,
                     dependency_projection.entry_count,
+                    coverage_commitment.root_digest,
+                    coverage_commitment.entry_count,
                 )
                 if target_root == 6 and dependency_projection is not None
                 else ()
@@ -13566,12 +15566,21 @@ def _validated_schema_root_transition(
         expected_journal_body["changed_head_rows_digest"] = _digest(canonical_json_bytes([]))
         dependency_root = validated_journal.current_dependency_root_digest
         dependency_count = validated_journal.current_dependency_entry_count
-        if dependency_root is None or dependency_count is None:
+        coverage_root = validated_journal.capture_coverage_root_digest
+        coverage_count = validated_journal.capture_coverage_entry_count
+        if (
+            dependency_root is None
+            or dependency_count is None
+            or coverage_root is None
+            or coverage_count is None
+        ):
             raise WorkspaceIntegrityError(
-                "schema10/root6 migration lacks its current-dependency commitment"
+                "schema10/root6 migration lacks an exact derived commitment"
             )
         expected_journal_body["current_dependency_root_digest"] = dependency_root
         expected_journal_body["current_dependency_entry_count"] = dependency_count
+        expected_journal_body["capture_coverage_root_digest"] = coverage_root
+        expected_journal_body["capture_coverage_entry_count"] = coverage_count
         if journal["changed_head_rows_json"] != "[]":
             raise WorkspaceIntegrityError("schema10/root6 migration typed-row delta is not empty")
     journal_digest = _digest(canonical_json_bytes(expected_journal_body))
@@ -13703,6 +15712,12 @@ def _validated_schema_root_transition(
             connection, journal_index=index, recovery_facts=facts,
             source_commit_no=source_commit_no,
             root5_cutover_project_commit=_root5_auxiliary_cutover_project_commit(index.journals),
+        )
+        _verify_capture_coverage_projection_full(
+            connection,
+            project_id=index.project_id,
+            journal_index=index,
+            root6_start_project_commit=transition_commit_no,
         )
         _verify_current_dependency_projection_full(
             connection,
@@ -14262,6 +16277,8 @@ class _ValidatedTransitionJournalRow:
     changed_head_rows_by_reference: Mapping[str, Mapping[str, Any]] | None = None
     current_dependency_root_digest: str | None = None
     current_dependency_entry_count: int | None = None
+    capture_coverage_root_digest: str | None = None
+    capture_coverage_entry_count: int | None = None
 
 
 _ACTIVE_COMMIT_ENVELOPE_CACHE: ContextVar[
@@ -14712,9 +16729,21 @@ def _validated_transition_journal_row(
             else None
         )
         dependency_count = (
-            int(row["current_dependency_entry_count"])
+            row["current_dependency_entry_count"]
             if "current_dependency_entry_count" in row.keys()
             and row["current_dependency_entry_count"] is not None
+            else None
+        )
+        coverage_root = (
+            str(row["capture_coverage_root_digest"])
+            if "capture_coverage_root_digest" in row.keys()
+            and row["capture_coverage_root_digest"] is not None
+            else None
+        )
+        coverage_count = (
+            row["capture_coverage_entry_count"]
+            if "capture_coverage_entry_count" in row.keys()
+            and row["capture_coverage_entry_count"] is not None
             else None
         )
     except (TypeError, ValueError, UnicodeDecodeError) as exc:
@@ -14767,11 +16796,24 @@ def _validated_transition_journal_row(
         and (
             re.fullmatch(r"[0-9a-f]{64}", dependency_root) is None
             or dependency_count is None
+            or type(dependency_count) is not int
             or dependency_count < 0
         )
     ):
         raise WorkspaceIntegrityError(
             "transition journal current-dependency commitment is invalid"
+        )
+    if (coverage_root is None) != (coverage_count is None) or (
+        coverage_root is not None
+        and (
+            re.fullmatch(r"[0-9a-f]{64}", coverage_root) is None
+            or coverage_count is None
+            or type(coverage_count) is not int
+            or coverage_count < 0
+        )
+    ):
+        raise WorkspaceIntegrityError(
+            "transition journal Capture-coverage commitment is invalid"
         )
     try:
         changed_head_references = tuple(
@@ -14865,6 +16907,9 @@ def _validated_transition_journal_row(
     if dependency_root is not None:
         body["current_dependency_root_digest"] = dependency_root
         body["current_dependency_entry_count"] = dependency_count
+    if coverage_root is not None:
+        body["capture_coverage_root_digest"] = coverage_root
+        body["capture_coverage_entry_count"] = coverage_count
     actual = _digest(canonical_json_bytes(body))
     if actual != str(row["digest_sha256"]):
         raise WorkspaceIntegrityError("transition journal digest mismatch")
@@ -14894,6 +16939,8 @@ def _validated_transition_journal_row(
         ),
         current_dependency_root_digest=dependency_root,
         current_dependency_entry_count=dependency_count,
+        capture_coverage_root_digest=coverage_root,
+        capture_coverage_entry_count=coverage_count,
     )
 
 
@@ -16830,9 +18877,11 @@ def _direct_recovery_facts_from_connection(
             journal.changed_head_rows is None
             or journal.current_dependency_root_digest is None
             or journal.current_dependency_entry_count is None
+            or journal.capture_coverage_root_digest is None
+            or journal.capture_coverage_entry_count is None
         ):
             raise WorkspaceIntegrityError(
-                "root6 transition lacks typed-row or current-dependency bindings"
+                "root6 transition lacks an exact typed-row or derived binding"
             )
         for binding in journal.changed_head_rows or ():
             reference = _parse_journal_revision_reference(binding["reference"])
@@ -16935,6 +18984,7 @@ def _direct_recovery_facts_from_connection(
                 typed_revision_refs.add((*key, revision))
     evidence_history: dict[str, list[dict[str, int]]] = {}
     evidence_digests: dict[tuple[str, int], str] = {}
+    evidence_revision_origins: dict[tuple[str, int], tuple[int, str]] = {}
     auxiliary_origins: dict[
         tuple[AuxiliaryTable, tuple[tuple[str, Any], ...]], list[int]
     ] = {}
@@ -17103,6 +19153,26 @@ def _direct_recovery_facts_from_connection(
                 raise WorkspaceIntegrityError(
                     "direct recovery auxiliary row differs from its journal origin"
                 )
+            if table is AuxiliaryTable.EVIDENCE_ITEM_REVISION:
+                evidence_key = (
+                    str(primary_key["evidence_id"]),
+                    int(primary_key["revision"]),
+                )
+                exact_origins = journal_index.auxiliary_origins.get(
+                    (table.value, canonical_json_bytes(primary_key)),
+                    (),
+                )
+                if (
+                    len(exact_origins) != 1
+                    or evidence_key in evidence_revision_origins
+                ):
+                    raise WorkspaceIntegrityError(
+                        "direct recovery Evidence revision lacks one exact origin"
+                    )
+                evidence_revision_origins[evidence_key] = (
+                    project_commit_no,
+                    str(row_values["payload_digest"]),
+                )
             primary_key_items = tuple(
                 (column, primary_key[column]) for column in spec.primary_key
             )
@@ -17257,20 +19327,67 @@ def _direct_recovery_facts_from_connection(
 
     actual_evidence_revisions: set[tuple[str, int]] = set()
     actual_evidence_digests: dict[tuple[str, int], str] = {}
+    evidence_pointer_column = (
+        "project_commit_no"
+        if root6_start is not None
+        else "NULL AS project_commit_no"
+    )
     for row in connection.execute(
-        "SELECT evidence_id, revision, payload_digest FROM evidence_item_revision "
-        "ORDER BY evidence_id, revision"
+        "SELECT evidence_id, revision, payload_digest, "
+        + evidence_pointer_column
+        + " FROM evidence_item_revision ORDER BY evidence_id, revision"
     ):
         key = (str(row["evidence_id"]), int(row["revision"]))
         actual_evidence_revisions.add(key)
         actual_evidence_digests[key] = str(row["payload_digest"])
-    if actual_evidence_revisions != set(evidence_digests) or any(
-        actual_evidence_digests[key] != digest
-        for key, digest in evidence_digests.items()
+        if root6_start is not None:
+            origin_commit = evidence_revision_origins.get(key, (None, None))[0]
+            expected_pointer = (
+                None
+                if origin_commit is None or origin_commit < root6_start
+                else origin_commit
+            )
+            if row["project_commit_no"] != expected_pointer:
+                raise WorkspaceIntegrityError(
+                    "direct recovery Evidence exact-origin pointer is invalid"
+                )
+    if actual_evidence_revisions != set(evidence_revision_origins) or any(
+        actual_evidence_digests[key] != origin[1]
+        for key, origin in evidence_revision_origins.items()
     ):
         raise WorkspaceIntegrityError(
             "direct recovery found Evidence absent from authoritative journal history"
         )
+    evidence_origins_by_id: dict[str, list[tuple[int, int]]] = {}
+    for (evidence_id, revision), (origin_commit, _digest_value) in sorted(
+        evidence_revision_origins.items()
+    ):
+        evidence_origins_by_id.setdefault(evidence_id, []).append(
+            (revision, origin_commit)
+        )
+    for revisions in evidence_origins_by_id.values():
+        if [revision for revision, _origin in revisions] != list(
+            range(1, len(revisions) + 1)
+        ) or any(
+            current_origin < previous_origin
+            for (_previous_revision, previous_origin),
+            (_current_revision, current_origin) in zip(revisions, revisions[1:])
+        ):
+            raise WorkspaceIntegrityError(
+                "direct recovery Evidence revision origins are not contiguous"
+            )
+    for evidence_id, history in evidence_history.items():
+        for item in history:
+            key = (evidence_id, int(item["revision"]))
+            origin = evidence_revision_origins.get(key)
+            if (
+                origin is None
+                or origin[1] != evidence_digests[key]
+                or origin[0] > int(item["project_commit"])
+            ):
+                raise WorkspaceIntegrityError(
+                    "direct recovery Evidence head precedes its exact revision origin"
+                )
     evidence_heads = {
         str(row["evidence_id"]): row
         for row in connection.execute("SELECT * FROM evidence_item_head")
@@ -17460,18 +19577,19 @@ def _direct_recovery_facts_from_connection(
                 "payload_digest": typed_revision_digests[(kind, identity, revision)],
             }
         )
-    for evidence_id, history in evidence_history.items():
-        for item in history:
-            revision = int(item["revision"])
-            retained_history.append(
-                {
-                    "source_family": "evidence",
-                    "identity": evidence_id,
-                    "revision": revision,
-                    "project_commit": int(item["project_commit"]),
-                    "payload_digest": evidence_digests[(evidence_id, revision)],
-                }
-            )
+    for (evidence_id, revision), (
+        origin_commit,
+        payload_digest,
+    ) in sorted(evidence_revision_origins.items()):
+        retained_history.append(
+            {
+                "source_family": "evidence",
+                "identity": evidence_id,
+                "revision": revision,
+                "project_commit": origin_commit,
+                "payload_digest": payload_digest,
+            }
+        )
     for capture in raw_capture_origins:
         retained_history.append(
             {
@@ -17571,6 +19689,730 @@ def _declares_complete_capture_artifact_scope(value: Any) -> bool:
     )
 
 
+def _verify_capture_coverage_projection_full(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    journal_index: _ValidatedJournalIndex,
+    root6_start_project_commit: int,
+) -> None:
+    """Replay and structurally audit every root6 Capture-coverage commitment."""
+
+    if (
+        journal_index.connection is not connection
+        or journal_index.project_id != project_id
+        or isinstance(root6_start_project_commit, bool)
+        or not isinstance(root6_start_project_commit, int)
+        or root6_start_project_commit < 0
+    ):
+        raise WorkspaceIntegrityError(
+            "Capture coverage audit has an invalid snapshot or root6 boundary"
+        )
+
+    capture_missions: dict[str, str] = {}
+    capture_origin_commits: dict[str, int] = {}
+    for row in connection.execute(
+        "SELECT capture_id, project_id, mission_id FROM raw_capture "
+        "ORDER BY capture_id"
+    ):
+        capture_id = str(row["capture_id"])
+        mission_id = str(row["mission_id"])
+        if (
+            str(row["project_id"]) != project_id
+            or not capture_id
+            or not mission_id
+            or capture_id in capture_missions
+        ):
+            raise WorkspaceIntegrityError(
+                "Capture coverage audit found an invalid raw Capture owner"
+            )
+        origins = journal_index.auxiliary_origins.get(
+            (
+                AuxiliaryTable.RAW_CAPTURE.value,
+                canonical_json_bytes({"capture_id": capture_id}),
+            ),
+            (),
+        )
+        if len(origins) != 1:
+            raise WorkspaceIntegrityError(
+                "Capture coverage audit found a raw Capture without one exact origin"
+            )
+        capture_missions[capture_id] = mission_id
+        capture_origin_commits[capture_id] = int(
+            origins[0][0].row["project_commit_no"]
+        )
+
+    artifact_scopes: dict[tuple[str, int], tuple[str, str, int]] = {}
+    artifact_pairs_by_capture: dict[str, set[tuple[str, int]]] = {}
+    for row in connection.execute(
+        "SELECT capture_id, ordinal FROM raw_capture_artifact "
+        "ORDER BY capture_id, ordinal"
+    ):
+        if type(row["ordinal"]) is not int:
+            raise WorkspaceIntegrityError(
+                "Capture coverage audit found a non-integer artifact ordinal"
+            )
+        capture_id = str(row["capture_id"])
+        ordinal = row["ordinal"]
+        mission_id = capture_missions.get(capture_id)
+        pair = (capture_id, ordinal)
+        if mission_id is None or ordinal < 0 or pair in artifact_scopes:
+            raise WorkspaceIntegrityError(
+                "Capture coverage audit found an invalid artifact identity"
+            )
+        artifact_scopes[pair] = (mission_id, capture_id, ordinal)
+        artifact_pairs_by_capture.setdefault(capture_id, set()).add(pair)
+    exact_artifact_scopes = frozenset(artifact_scopes.values())
+
+    evidence_revisions: set[tuple[str, int]] = set()
+    evidence_origin_commits: dict[tuple[str, int], int] = {}
+    evidence_missions: dict[tuple[str, int], str | None] = {}
+    for row in connection.execute(
+        "SELECT evidence_id, revision, subject_json FROM evidence_item_revision "
+        "ORDER BY evidence_id, revision"
+    ):
+        if type(row["revision"]) is not int or row["revision"] < 1:
+            raise WorkspaceIntegrityError(
+                "Capture coverage audit found an invalid Evidence revision"
+            )
+        key = (str(row["evidence_id"]), row["revision"])
+        if key in evidence_revisions:
+            raise WorkspaceIntegrityError(
+                "Capture coverage audit found a duplicate Evidence revision"
+            )
+        origins = journal_index.auxiliary_origins.get(
+            (
+                AuxiliaryTable.EVIDENCE_ITEM_REVISION.value,
+                canonical_json_bytes(
+                    {"evidence_id": key[0], "revision": key[1]}
+                ),
+            ),
+            (),
+        )
+        if len(origins) != 1:
+            raise WorkspaceIntegrityError(
+                "Capture coverage audit found Evidence without one exact origin"
+            )
+        try:
+            subject = loads_strict_json_object(str(row["subject_json"]))
+        except (TypeError, ValueError, UnicodeDecodeError) as exc:
+            raise WorkspaceIntegrityError(
+                "Capture coverage audit found a non-strict Evidence subject"
+            ) from exc
+        mission_id = subject.get("mission_id")
+        evidence_revisions.add(key)
+        evidence_origin_commits[key] = int(
+            origins[0][0].row["project_commit_no"]
+        )
+        evidence_missions[key] = (
+            mission_id if isinstance(mission_id, str) and mission_id else None
+        )
+
+    evidence_scopes: dict[
+        tuple[str, int], set[tuple[str, str, int]]
+    ] = {key: set() for key in evidence_revisions}
+    for row in connection.execute(
+        "SELECT evidence_id, evidence_revision, source_ordinal, capture_id, "
+        "artifact_ordinal, exact_scope_json FROM evidence_capture_source "
+        "ORDER BY evidence_id, evidence_revision, source_ordinal"
+    ):
+        if any(
+            type(row[column]) is not int
+            for column in ("evidence_revision", "source_ordinal", "artifact_ordinal")
+        ):
+            raise WorkspaceIntegrityError(
+                "Capture coverage audit found non-integer Evidence source fields"
+            )
+        revision_key = (str(row["evidence_id"]), row["evidence_revision"])
+        if revision_key not in evidence_revisions:
+            raise WorkspaceIntegrityError(
+                "Capture coverage audit found an ownerless Evidence source"
+            )
+        source_origins = journal_index.auxiliary_origins.get(
+            (
+                AuxiliaryTable.EVIDENCE_CAPTURE_SOURCE.value,
+                canonical_json_bytes(
+                    {
+                        "evidence_id": revision_key[0],
+                        "evidence_revision": revision_key[1],
+                        "source_ordinal": row["source_ordinal"],
+                    }
+                ),
+            ),
+            (),
+        )
+        if (
+            len(source_origins) != 1
+            or int(source_origins[0][0].row["project_commit_no"])
+            != evidence_origin_commits[revision_key]
+        ):
+            raise WorkspaceIntegrityError(
+                "Capture coverage audit found an Evidence source outside its exact origin"
+            )
+        try:
+            exact_scope = loads_strict_json_object(str(row["exact_scope_json"]))
+        except (TypeError, ValueError, UnicodeDecodeError) as exc:
+            raise WorkspaceIntegrityError(
+                "Capture coverage audit found a non-strict Evidence source scope"
+            ) from exc
+        if canonical_json_bytes(exact_scope).decode("utf-8") != str(
+            row["exact_scope_json"]
+        ):
+            raise WorkspaceIntegrityError(
+                "Capture coverage audit found a noncanonical Evidence source scope"
+            )
+        artifact = artifact_scopes.get(
+            (str(row["capture_id"]), row["artifact_ordinal"])
+        )
+        if artifact is None:
+            raise WorkspaceIntegrityError(
+                "Capture coverage audit found an absent Evidence source artifact"
+            )
+        if capture_origin_commits[artifact[1]] >= evidence_origin_commits[revision_key]:
+            raise WorkspaceIntegrityError(
+                "Capture coverage Evidence source precedes its exact Capture"
+            )
+        if evidence_missions[revision_key] != artifact[0]:
+            raise WorkspaceIntegrityError(
+                "Capture coverage Evidence source crosses its exact Mission"
+            )
+        if not _declares_complete_capture_artifact_scope(exact_scope):
+            continue
+        evidence_scopes[revision_key].add(artifact)
+
+    epoch_missions: dict[str, str] = {}
+    for row in connection.execute(
+        "SELECT executive_epoch_id, mission_id FROM executive_epoch_event "
+        "ORDER BY executive_epoch_id, event_ordinal"
+    ):
+        epoch_id = str(row["executive_epoch_id"])
+        mission_id = str(row["mission_id"])
+        existing = epoch_missions.get(epoch_id)
+        if existing is not None and existing != mission_id:
+            raise WorkspaceIntegrityError(
+                "Capture coverage annotation epoch crosses Mission boundaries"
+            )
+        epoch_missions[epoch_id] = mission_id
+
+    annotation_scopes: dict[tuple[str, int], tuple[str, str, int] | None] = {}
+    annotation_predecessors: dict[tuple[str, int], int | None] = {}
+    annotation_spec = _AUXILIARY_SPECS[
+        AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_REVISION
+    ]
+    for row in connection.execute(
+        "SELECT * FROM capture_scope_annotation_revision "
+        "ORDER BY annotation_id, revision"
+    ):
+        if type(row["revision"]) is not int or (
+            row["predecessor_revision"] is not None
+            and type(row["predecessor_revision"]) is not int
+        ):
+            raise WorkspaceIntegrityError(
+                "Capture coverage audit found non-integer annotation revision fields"
+            )
+        annotation_id = str(row["annotation_id"])
+        revision = row["revision"]
+        key = (annotation_id, revision)
+        predecessor = row["predecessor_revision"]
+        annotation_origins = journal_index.auxiliary_origins.get(
+            (
+                AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_REVISION.value,
+                canonical_json_bytes(
+                    {"annotation_id": annotation_id, "revision": revision}
+                ),
+            ),
+            (),
+        )
+        if len(annotation_origins) != 1:
+            raise WorkspaceIntegrityError(
+                "Capture coverage annotation lacks one exact origin"
+            )
+        annotation_origin_commit = int(
+            annotation_origins[0][0].row["project_commit_no"]
+        )
+        try:
+            exact_scope = loads_strict_json_object(str(row["exact_scope_json"]))
+        except (TypeError, ValueError, UnicodeDecodeError) as exc:
+            raise WorkspaceIntegrityError(
+                "Capture coverage audit found a non-strict annotation scope"
+            ) from exc
+        payload = {
+            "annotation_id": annotation_id,
+            "capture_id": str(row["capture_id"]),
+            "exact_scope": exact_scope,
+            "lifecycle": str(row["lifecycle"]),
+        }
+        if (
+            revision < 1
+            or predecessor != (None if revision == 1 else revision - 1)
+            or canonical_json_bytes(exact_scope).decode("utf-8")
+            != str(row["exact_scope_json"])
+            or canonical_payload(payload).sha256 != str(row["payload_digest"])
+            or _row_digest(
+                AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_REVISION.value,
+                {column: row[column] for column in annotation_spec.columns},
+            )
+            != str(row["row_digest"])
+        ):
+            raise WorkspaceIntegrityError(
+                "Capture coverage annotation revision is not exact"
+            )
+        capture_id = str(row["capture_id"])
+        capture_mission = capture_missions.get(capture_id)
+        if (
+            capture_mission is None
+            or capture_origin_commits[capture_id] >= annotation_origin_commit
+            or epoch_missions.get(
+            str(row["created_epoch_id"])
+            )
+            != capture_mission
+        ):
+            raise WorkspaceIntegrityError(
+                "Capture coverage annotation precedes or crosses its exact Capture"
+            )
+        scope: tuple[str, str, int] | None = None
+        ordinal = exact_scope.get("artifact_ordinal")
+        if (
+            str(row["lifecycle"]) == "active"
+            and _declares_complete_capture_artifact_scope(exact_scope)
+            and type(ordinal) is int
+            and ordinal >= 0
+        ):
+            scope = artifact_scopes.get((capture_id, ordinal))
+        annotation_scopes[key] = scope
+        annotation_predecessors[key] = predecessor
+
+    counts: dict[tuple[str, str, int], int] = {}
+    evidence_heads: dict[str, int] = {}
+    annotation_heads: dict[str, int] = {}
+    expected_tree: _CaptureCoverageMutation | None = (
+        _CaptureCoverageMutation(
+            connection,
+            project_id=project_id,
+            commitment=_CaptureCoverageCommitment(
+                _capture_coverage_empty_root(project_id),
+                0,
+            ),
+        )
+        if root6_start_project_commit == 0
+        else None
+    )
+    committed_roots: list[_CaptureCoverageCommitment] = []
+
+    def apply_count_changes(changes: Sequence[_CaptureCoverageChange]) -> None:
+        aggregated: dict[
+            tuple[str, str, int], tuple[int, bool]
+        ] = {}
+        for scope, delta, create in changes:
+            key = (
+                str(scope["mission_id"]),
+                str(scope["capture_id"]),
+                int(scope["artifact_ordinal"]),
+            )
+            prior_delta, prior_create = aggregated.get(key, (0, False))
+            if prior_create and create:
+                raise WorkspaceIntegrityError(
+                    "Capture coverage replay creates one artifact twice"
+                )
+            aggregated[key] = (prior_delta + delta, prior_create or create)
+        for key in sorted(
+            aggregated,
+            key=lambda item: _capture_coverage_scope_key(
+                project_id,
+                mission_id=item[0],
+                capture_id=item[1],
+                artifact_ordinal=item[2],
+            ),
+        ):
+            delta, create = aggregated[key]
+            if create:
+                if key in counts or key not in exact_artifact_scopes:
+                    raise WorkspaceIntegrityError(
+                        "Capture coverage replay has a duplicate or absent artifact"
+                    )
+                target = delta
+            else:
+                if key not in counts:
+                    raise WorkspaceIntegrityError(
+                        "Capture coverage replay changes an absent artifact"
+                    )
+                target = counts[key] + delta
+            if target < 0:
+                raise WorkspaceIntegrityError(
+                    "Capture coverage replay made a coverer count negative"
+                )
+            counts[key] = target
+
+    for journal in journal_index.journals:
+        commit_no = int(journal.row["project_commit_no"])
+        changes: list[_CaptureCoverageChange] = []
+        raw_capture_refs = tuple(
+            ref
+            for ref in journal.auxiliary_writes
+            if ref["table"] == AuxiliaryTable.RAW_CAPTURE.value
+        )
+        raw_artifact_refs = tuple(
+            ref
+            for ref in journal.auxiliary_writes
+            if ref["table"] == AuxiliaryTable.RAW_CAPTURE_ARTIFACT.value
+        )
+        if raw_capture_refs or raw_artifact_refs:
+            if len(raw_capture_refs) != 1 or not raw_artifact_refs:
+                raise WorkspaceIntegrityError(
+                    "Capture coverage replay found an incomplete raw Capture inventory"
+                )
+            capture_id = str(raw_capture_refs[0]["primary_key"]["capture_id"])
+            referenced_pairs: set[tuple[str, int]] = set()
+            for ref in raw_artifact_refs:
+                primary_key = ref["primary_key"]
+                pair = (
+                    str(primary_key["capture_id"]),
+                    int(primary_key["ordinal"]),
+                )
+                if pair[0] != capture_id or pair in referenced_pairs:
+                    raise WorkspaceIntegrityError(
+                        "Capture coverage replay mixed or repeated raw artifacts"
+                    )
+                referenced_pairs.add(pair)
+                artifact = artifact_scopes.get(pair)
+                if artifact is None:
+                    raise WorkspaceIntegrityError(
+                        "Capture coverage replay references an absent raw artifact"
+                    )
+                changes.append(
+                    (
+                        MappingProxyType(
+                            {
+                                "mission_id": artifact[0],
+                                "capture_id": artifact[1],
+                                "artifact_ordinal": artifact[2],
+                            }
+                        ),
+                        0,
+                        True,
+                    )
+                )
+            actual_pairs = artifact_pairs_by_capture.get(capture_id, set())
+            if referenced_pairs != actual_pairs:
+                raise WorkspaceIntegrityError(
+                    "Capture coverage replay raw artifact inventory is not exact"
+                )
+
+        for advance in journal.evidence_head_advances:
+            evidence_id = str(advance["evidence_id"])
+            old_revision = advance["expected_revision"]
+            target_revision = int(advance["target_revision"])
+            if evidence_heads.get(evidence_id) != old_revision:
+                raise WorkspaceIntegrityError(
+                    "Capture coverage replay Evidence predecessor is stale"
+                )
+            old_key = None if old_revision is None else (
+                evidence_id,
+                int(old_revision),
+            )
+            new_key = (evidence_id, target_revision)
+            if new_key not in evidence_scopes or (
+                old_key is not None and old_key not in evidence_scopes
+            ):
+                raise WorkspaceIntegrityError(
+                    "Capture coverage replay Evidence revision is absent"
+                )
+            if evidence_origin_commits[new_key] > commit_no or (
+                old_key is not None
+                and evidence_origin_commits[old_key] > commit_no
+            ):
+                raise WorkspaceIntegrityError(
+                    "Capture coverage replay selected future Evidence data"
+                )
+            old_scopes = set() if old_key is None else evidence_scopes[old_key]
+            new_scopes = evidence_scopes[new_key]
+            for artifact in sorted(old_scopes - new_scopes):
+                changes.append(
+                    (
+                        MappingProxyType(
+                            {
+                                "mission_id": artifact[0],
+                                "capture_id": artifact[1],
+                                "artifact_ordinal": artifact[2],
+                            }
+                        ),
+                        -1,
+                        False,
+                    )
+                )
+            for artifact in sorted(new_scopes - old_scopes):
+                changes.append(
+                    (
+                        MappingProxyType(
+                            {
+                                "mission_id": artifact[0],
+                                "capture_id": artifact[1],
+                                "artifact_ordinal": artifact[2],
+                            }
+                        ),
+                        1,
+                        False,
+                    )
+                )
+            evidence_heads[evidence_id] = target_revision
+
+        annotation_refs = tuple(
+            ref
+            for ref in journal.auxiliary_writes
+            if ref["table"]
+            == AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_REVISION.value
+        )
+        annotation_head_ids = {
+            str(ref["primary_key"]["annotation_id"])
+            for ref in journal.auxiliary_writes
+            if ref["table"] == AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_HEAD.value
+        }
+        for ref in annotation_refs:
+            primary_key = ref["primary_key"]
+            annotation_id = str(primary_key["annotation_id"])
+            revision = int(primary_key["revision"])
+            key = (annotation_id, revision)
+            predecessor = annotation_predecessors.get(key)
+            if (
+                key not in annotation_scopes
+                or annotation_heads.get(annotation_id) != predecessor
+                or annotation_id not in annotation_head_ids
+            ):
+                raise WorkspaceIntegrityError(
+                    "Capture coverage replay annotation predecessor or head is stale"
+                )
+            if (
+                predecessor is not None
+                and (annotation_id, predecessor) not in annotation_scopes
+            ):
+                raise WorkspaceIntegrityError(
+                    "Capture coverage replay annotation predecessor is absent"
+                )
+            old_scope = (
+                None
+                if predecessor is None
+                else annotation_scopes[(annotation_id, predecessor)]
+            )
+            new_scope = annotation_scopes[key]
+            if old_scope is not None and old_scope != new_scope:
+                changes.append(
+                    (
+                        MappingProxyType(
+                            {
+                                "mission_id": old_scope[0],
+                                "capture_id": old_scope[1],
+                                "artifact_ordinal": old_scope[2],
+                            }
+                        ),
+                        -1,
+                        False,
+                    )
+                )
+            if new_scope is not None and new_scope != old_scope:
+                changes.append(
+                    (
+                        MappingProxyType(
+                            {
+                                "mission_id": new_scope[0],
+                                "capture_id": new_scope[1],
+                                "artifact_ordinal": new_scope[2],
+                            }
+                        ),
+                        1,
+                        False,
+                    )
+                )
+            annotation_heads[annotation_id] = revision
+
+        apply_count_changes(changes)
+        if commit_no < root6_start_project_commit:
+            if (
+                journal.capture_coverage_root_digest is not None
+                or journal.capture_coverage_entry_count is not None
+            ):
+                raise WorkspaceIntegrityError(
+                    "pre-root6 journal invents a Capture coverage commitment"
+                )
+            continue
+        if (
+            journal.capture_coverage_root_digest is None
+            or journal.capture_coverage_entry_count is None
+        ):
+            raise WorkspaceIntegrityError(
+                "root6 journal lacks its Capture coverage commitment"
+            )
+        if expected_tree is None:
+            expected_tree = _CaptureCoverageMutation(
+                connection,
+                project_id=project_id,
+                commitment=_CaptureCoverageCommitment(
+                    _capture_coverage_empty_root(project_id),
+                    0,
+                ),
+            )
+            _apply_capture_coverage_changes(
+                expected_tree,
+                tuple(
+                    (
+                        MappingProxyType(
+                            {
+                                "mission_id": key[0],
+                                "capture_id": key[1],
+                                "artifact_ordinal": key[2],
+                            }
+                        ),
+                        count,
+                        True,
+                    )
+                    for key, count in counts.items()
+                ),
+            )
+        else:
+            _apply_capture_coverage_changes(expected_tree, changes)
+        expected_root = expected_tree.root_digest or expected_tree.empty_root
+        if (
+            expected_root != journal.capture_coverage_root_digest
+            or expected_tree.entry_count
+            != journal.capture_coverage_entry_count
+        ):
+            raise WorkspaceIntegrityError(
+                "Capture coverage commitment differs from semantic owner replay"
+            )
+        committed_roots.append(
+            _CaptureCoverageCommitment(
+                journal.capture_coverage_root_digest,
+                journal.capture_coverage_entry_count,
+            )
+        )
+
+    if set(counts) != set(exact_artifact_scopes):
+        raise WorkspaceIntegrityError(
+            "Capture coverage replay lacks an exact leaf for every raw artifact"
+        )
+    actual_evidence_heads: dict[str, int] = {}
+    for row in connection.execute(
+        "SELECT evidence_id, revision FROM evidence_item_head"
+    ):
+        if type(row["revision"]) is not int:
+            raise WorkspaceIntegrityError(
+                "Capture coverage audit found a non-integer Evidence head"
+            )
+        actual_evidence_heads[str(row["evidence_id"])] = row["revision"]
+    if actual_evidence_heads != evidence_heads:
+        raise WorkspaceIntegrityError(
+            "Capture coverage replay differs from current Evidence heads"
+        )
+    actual_annotation_heads: dict[str, int] = {}
+    for row in connection.execute(
+        "SELECT annotation_id, revision FROM capture_scope_annotation_head"
+    ):
+        if type(row["revision"]) is not int:
+            raise WorkspaceIntegrityError(
+                "Capture coverage audit found a non-integer annotation head"
+            )
+        actual_annotation_heads[str(row["annotation_id"])] = row["revision"]
+    if actual_annotation_heads != annotation_heads:
+        raise WorkspaceIntegrityError(
+            "Capture coverage replay differs from current annotation heads"
+        )
+
+    nodes: dict[str, _CaptureCoverageNode] = {}
+    for row in connection.execute(
+        "SELECT * FROM capture_artifact_coverage_node ORDER BY node_digest"
+    ):
+        node = _capture_coverage_node_from_row(project_id, row)
+        if node.node_digest in nodes:
+            raise WorkspaceIntegrityError(
+                "Capture coverage storage repeats a node digest"
+            )
+        nodes[node.node_digest] = node
+    memo: dict[str, tuple[int, int, str, str]] = {}
+    active: set[str] = set()
+
+    def validate_node(node_digest: str) -> tuple[int, int, str, str]:
+        cached = memo.get(node_digest)
+        if cached is not None:
+            return cached
+        if node_digest in active:
+            raise WorkspaceIntegrityError(
+                "Capture coverage storage contains a cycle"
+            )
+        node = nodes.get(node_digest)
+        if node is None:
+            raise WorkspaceIntegrityError(
+                "Capture coverage root references a missing node"
+            )
+        if (
+            node.mission_id,
+            node.capture_id,
+            node.artifact_ordinal,
+        ) not in exact_artifact_scopes:
+            raise WorkspaceIntegrityError(
+                "Capture coverage node crosses or lacks its raw artifact owner"
+            )
+        active.add(node_digest)
+        if node.left_node_digest is None:
+            left_height, left_count = 0, 0
+            minimum = node.scope_key
+        else:
+            left_height, left_count, left_minimum, left_maximum = validate_node(
+                node.left_node_digest
+            )
+            if left_maximum >= node.scope_key:
+                raise WorkspaceIntegrityError(
+                    "Capture coverage left subtree is globally unordered"
+                )
+            minimum = left_minimum
+        if node.right_node_digest is None:
+            right_height, right_count = 0, 0
+            maximum = node.scope_key
+        else:
+            right_height, right_count, right_minimum, right_maximum = validate_node(
+                node.right_node_digest
+            )
+            if right_minimum <= node.scope_key:
+                raise WorkspaceIntegrityError(
+                    "Capture coverage right subtree is globally unordered"
+                )
+            maximum = right_maximum
+        if (
+            node.left_height != left_height
+            or node.left_entry_count != left_count
+            or node.right_height != right_height
+            or node.right_entry_count != right_count
+            or node.height != 1 + max(left_height, right_height)
+            or node.subtree_entry_count != 1 + left_count + right_count
+            or abs(left_height - right_height) > 1
+        ):
+            raise WorkspaceIntegrityError(
+                "Capture coverage node has a stale structural summary"
+            )
+        active.remove(node_digest)
+        result = (node.height, node.subtree_entry_count, minimum, maximum)
+        memo[node_digest] = result
+        return result
+
+    empty_root = _capture_coverage_empty_root(project_id)
+    for commitment in committed_roots:
+        if commitment.root_digest == empty_root:
+            if commitment.entry_count != 0:
+                raise WorkspaceIntegrityError(
+                    "empty Capture coverage root has nonzero cardinality"
+                )
+            continue
+        _height, entry_count, _minimum, _maximum = validate_node(
+            commitment.root_digest
+        )
+        if entry_count != commitment.entry_count:
+            raise WorkspaceIntegrityError(
+                "Capture coverage root has the wrong exact cardinality"
+            )
+    if set(memo) != set(nodes):
+        raise WorkspaceIntegrityError(
+            "Capture coverage storage contains unreachable or extra nodes"
+        )
+
+
 def _pending_capture_locators_at_cut(
     connection: sqlite3.Connection,
     *,
@@ -17597,9 +20439,6 @@ def _pending_capture_locators_at_cut(
             raise WorkspaceIntegrityError(
                 "checkpoint-cut Evidence head revision is absent"
             )
-        subject = payload["record"].get("subject")
-        if not isinstance(subject, Mapping) or subject.get("mission_id") != mission_id:
-            continue
         for source in payload["sources"]:
             if _declares_complete_capture_artifact_scope(source["exact_scope"]):
                 covered.add(
@@ -18249,6 +21088,60 @@ def _expected_state(
         raise StaleCommandError("expected canonical authority digest is stale")
 
 
+def _validated_mission_host_store_cut(value: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Validate the private, closed Host authorization cut without creating authority."""
+
+    if not isinstance(value, Mapping) or set(value) != {
+        "project_commit",
+        "current_root_digest",
+        "transition_head_digest",
+        "canonical_authority_digest",
+    }:
+        raise ValueError("Mission Host expected Store cut has the wrong closed shape")
+    project_commit = value["project_commit"]
+    transition_head = value["transition_head_digest"]
+    if (
+        isinstance(project_commit, bool)
+        or not isinstance(project_commit, int)
+        or project_commit < 0
+        or not isinstance(value["current_root_digest"], str)
+        or re.fullmatch(r"[0-9a-f]{64}", value["current_root_digest"]) is None
+        or (
+            transition_head is not None
+            and (
+                not isinstance(transition_head, str)
+                or re.fullmatch(r"[0-9a-f]{64}", transition_head) is None
+            )
+        )
+        or not isinstance(value["canonical_authority_digest"], str)
+        or re.fullmatch(r"[0-9a-f]{64}", value["canonical_authority_digest"])
+        is None
+    ):
+        raise ValueError("Mission Host expected Store cut is invalid")
+    return deep_freeze(deep_thaw(value))
+
+
+def _require_mission_host_store_cut(
+    metadata: sqlite3.Row,
+    expected_cut: Mapping[str, Any],
+) -> None:
+    cut = _validated_mission_host_store_cut(expected_cut)
+    actual = {
+        "project_commit": int(metadata["current_project_commit"]),
+        "current_root_digest": str(metadata["current_root_digest"]),
+        "transition_head_digest": (
+            None
+            if metadata["transition_head_digest"] is None
+            else str(metadata["transition_head_digest"])
+        ),
+        "canonical_authority_digest": str(metadata["canonical_authority_digest"]),
+    }
+    if deep_thaw(cut) != actual:
+        raise MissionHostStoreCutStaleError(
+            "Mission Host expected Store cut is stale"
+        )
+
+
 def _reject_nonterminal_canonical_transaction(
     connection: sqlite3.Connection,
     *,
@@ -18540,6 +21433,495 @@ def _validated_writer_epoch_tail(
     except (KeyError, TypeError, ValueError, UnicodeDecodeError) as exc:
         raise WorkspaceIntegrityError("writer epoch tail is corrupt") from exc
     return row
+
+
+def _root_retrieval_route_from_connection(
+    connection: sqlite3.Connection,
+    metadata: sqlite3.Row,
+) -> str:
+    """Classify the exact Store authority route used by ordinary root retrieval."""
+
+    try:
+        if (
+            type(metadata["schema_version"]) is not int
+            or type(metadata["root_digest_version"]) is not int
+            or not isinstance(metadata["operating_mode"], str)
+        ):
+            raise ValueError("generation metadata fields have invalid types")
+        if (
+            metadata["schema_version"] == 10
+            and metadata["root_digest_version"] == 6
+            and metadata["operating_mode"] == "mission_runtime"
+        ):
+            transitions = tuple(
+                connection.execute(
+                    "SELECT transition_id FROM workspace_root_contract_transition "
+                    "WHERE target_schema_version = 10 LIMIT 2"
+                )
+            )
+            if len(transitions) > 1:
+                raise WorkspaceIntegrityError(
+                    "root retrieval found multiple schema10 transition owners"
+                )
+            if not transitions:
+                if connection.execute(
+                    "SELECT 1 FROM workspace_root_transition_retained_head LIMIT 1"
+                ).fetchone() is not None:
+                    raise WorkspaceIntegrityError(
+                        "native root retrieval found orphaned migrated retained heads"
+                    )
+                return "native_root6_indexed"
+            return "migrated_root5_exhaustive_compatibility"
+        return "legacy_root_exhaustive_compatibility"
+    except WorkspaceIntegrityError:
+        raise
+    except (KeyError, TypeError, ValueError, sqlite3.Error) as exc:
+        raise WorkspaceIntegrityError(
+            "root retrieval generation route is invalid: " + str(exc)
+        ) from exc
+
+
+def _require_root_retrieval_horizon(
+    value: Mapping[str, Any],
+) -> Mapping[str, int]:
+    if not isinstance(value, Mapping) or set(value) != set(
+        _ROOT_RETRIEVAL_HORIZON_KEYS
+    ):
+        raise ValueError("root retrieval horizon has the wrong closed shape")
+    result: dict[str, int] = {}
+    for key in _ROOT_RETRIEVAL_HORIZON_KEYS:
+        item = value[key]
+        if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+            raise ValueError("root retrieval horizon values must be nonnegative integers")
+        result[key] = item
+    return MappingProxyType(result)
+
+
+def _root_owner_record_at_cut_from_connection(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    kind: str,
+    identity: str,
+    cut_project_commit: int,
+) -> Mapping[str, Any] | None:
+    """Authenticate one current-owner identity as it stood at an exact cut.
+
+    This is the native root6 discovery primitive.  It reads only the selected
+    head/identity history and exact journal origins needed when the current
+    head postdates the cut.  Migrated generations use the separately labelled
+    exhaustive compatibility path instead.
+    """
+
+    if kind not in _ROOT_RETRIEVAL_OWNER_ORDER:
+        raise ValueError("root retrieval owner kind is unsupported")
+    identity = _require_text(identity, "root retrieval owner identity")
+    if (
+        isinstance(cut_project_commit, bool)
+        or not isinstance(cut_project_commit, int)
+        or cut_project_commit < 0
+    ):
+        raise ValueError("root retrieval cut must be nonnegative")
+
+    if kind == "evidence":
+        head = _validated_evidence_head_from_connection(connection, identity)
+        if head is None:
+            return None
+        latest_head_origin = connection.execute(
+            "SELECT project_commit_no FROM transition_journal "
+            "WHERE json_array_length(evidence_head_advances_json) = 1 "
+            "AND json_extract(evidence_head_advances_json, "
+            "'$[0].evidence_id') = ? "
+            "ORDER BY project_commit_no DESC LIMIT 1",
+            (identity,),
+        ).fetchone()
+        if latest_head_origin is None:
+            raise WorkspaceIntegrityError(
+                "root retrieval Evidence head has no latest indexed selection"
+            )
+        latest_head_commit = int(latest_head_origin["project_commit_no"])
+        latest_head_journal = _validated_commit_envelope(
+            connection,
+            project_id=project_id,
+            commit_no=latest_head_commit,
+        )
+        latest_head_advance = (
+            None
+            if latest_head_journal is None
+            else latest_head_journal.evidence_head_advances_by_id.get(identity)
+        )
+        if (
+            latest_head_advance is None
+            or int(head["project_commit_no"]) != latest_head_commit
+            or int(head["revision"])
+            != int(latest_head_advance["target_revision"])
+            or str(head["payload_digest"])
+            != str(latest_head_advance["target_payload_digest"])
+        ):
+            raise WorkspaceIntegrityError(
+                "root retrieval Evidence head is not the latest selected head"
+            )
+        if int(head["project_commit_no"]) <= cut_project_commit:
+            row = connection.execute(
+                "SELECT * FROM evidence_item_revision "
+                "WHERE evidence_id = ? AND revision = ?",
+                (identity, int(head["revision"])),
+            ).fetchone()
+            origin_commit = int(head["project_commit_no"])
+        else:
+            # Revision creation and head selection are different facts. Every
+            # native Evidence-owning command advances exactly one head, so the
+            # schema10 expression index selects the latest head event at the
+            # fixed cut without interpreting unrelated journal history.
+            origin = connection.execute(
+                "SELECT project_commit_no FROM transition_journal "
+                "WHERE json_array_length(evidence_head_advances_json) = 1 "
+                "AND json_extract(evidence_head_advances_json, "
+                "'$[0].evidence_id') = ? AND project_commit_no <= ? "
+                "ORDER BY project_commit_no DESC LIMIT 1",
+                (identity, cut_project_commit),
+            ).fetchone()
+            if origin is None:
+                return None
+            origin_commit = int(origin["project_commit_no"])
+            journal = _validated_commit_envelope(
+                connection,
+                project_id=project_id,
+                commit_no=origin_commit,
+            )
+            if journal is None:
+                raise WorkspaceIntegrityError(
+                    "root retrieval Evidence head has no exact transition"
+                )
+            advance = journal.evidence_head_advances_by_id.get(identity)
+            if advance is None:
+                raise WorkspaceIntegrityError(
+                    "root retrieval Evidence index selected another head"
+                )
+            row = connection.execute(
+                "SELECT * FROM evidence_item_revision "
+                "WHERE evidence_id = ? AND revision = ?",
+                (identity, int(advance["target_revision"])),
+            ).fetchone()
+            if row is None or str(row["payload_digest"]) != str(
+                advance["target_payload_digest"]
+            ):
+                raise WorkspaceIntegrityError(
+                    "root retrieval Evidence advance lost its selected revision"
+                )
+        if row is None:
+            raise WorkspaceIntegrityError(
+                "root retrieval Evidence head lost its selected revision"
+            )
+        if origin_commit > cut_project_commit:
+            return None
+        # Head selection and revision creation may be different transitions.
+        # Prove the exact selected revision/source inventory at its own origin
+        # before exposing metadata from either a current or historical head.
+        _require_historical_evidence_revision_origin(
+            connection,
+            project_id=project_id,
+            row=row,
+            allow_legacy_fallback=False,
+        )
+        selected_revision = int(row["revision"])
+        selected_payload = _successor_evidence_payload_from_connection(
+            connection,
+            evidence_id=identity,
+            revision=selected_revision,
+        )
+        if selected_payload is None:
+            raise WorkspaceIntegrityError(
+                "root retrieval Evidence payload disappeared"
+            )
+        document = deep_thaw(selected_payload["record"])
+        document["revision"] = selected_revision
+        if canonical_payload(document).sha256 != str(row["payload_digest"]):
+            raise WorkspaceIntegrityError(
+                "root retrieval Evidence document differs from its exact digest"
+            )
+        subject = document.get("subject")
+        mission_id = (
+            subject.get("mission_id") if isinstance(subject, Mapping) else None
+        )
+        recovery_internal = None
+        if (
+            mission_id is None
+            and document.get("subtype") == "purported_complete_route"
+            and isinstance(subject, Mapping)
+            and subject.get("kind") == "purported_complete_route"
+        ):
+            route = _validated_purported_complete_evidence(
+                connection,
+                evidence_id=identity,
+            )
+            candidate_rows = tuple(
+                connection.execute(
+                    "SELECT payload_json FROM candidate_revision "
+                    "WHERE object_id = ? AND payload_digest = ? "
+                    "ORDER BY revision LIMIT 2",
+                    (route["candidate_id"], route["artifact_sha256"]),
+                )
+            )
+            if len(candidate_rows) != 1:
+                raise WorkspaceIntegrityError(
+                    "root retrieval Candidate A1 Evidence has no exact Candidate"
+                )
+            candidate = loads_strict_json_object(
+                str(candidate_rows[0]["payload_json"])
+            )
+            mission_id = candidate.get("mission_id")
+            if mission_id is None and isinstance(candidate.get("author"), Mapping):
+                mission_id = candidate["author"].get("mission_id")
+            recovery_internal = "candidate_a1_preservation"
+        if not isinstance(mission_id, str) or not mission_id:
+            raise WorkspaceIntegrityError(
+                "root retrieval Evidence lacks its Mission identity"
+            )
+        owner = {
+            "mission_id": mission_id,
+            "reference": {
+                "kind": kind,
+                "identity": identity,
+                "revision": selected_revision,
+                "payload_sha256": str(row["payload_digest"]),
+            },
+            "document": document,
+        }
+        if recovery_internal is not None:
+            owner["recovery_internal"] = recovery_internal
+        return deep_freeze(
+            {
+                "kind": kind,
+                "identity": identity,
+                "revision": selected_revision,
+                "project_commit": origin_commit,
+                "payload_digest": str(row["payload_digest"]),
+                "owner": owner,
+                "capture_sources": deep_thaw(selected_payload["sources"]),
+            }
+        )
+
+    if kind == "capture-annotation":
+        head = _validated_annotation_head_from_connection(connection, identity)
+        if head is None:
+            return None
+        latest_revision = connection.execute(
+            "SELECT MAX(revision) FROM capture_scope_annotation_revision "
+            "WHERE annotation_id = ?",
+            (identity,),
+        ).fetchone()[0]
+        if latest_revision is None or int(head["revision"]) != int(latest_revision):
+            raise WorkspaceIntegrityError(
+                "root retrieval annotation head is not its latest atomic revision"
+            )
+        if int(head["project_commit_no"]) <= cut_project_commit:
+            row = connection.execute(
+                "SELECT * FROM capture_scope_annotation_revision "
+                "WHERE annotation_id = ? AND revision = ?",
+                (identity, int(head["revision"])),
+            ).fetchone()
+            origin_commit = int(head["project_commit_no"])
+        else:
+            low, high = 1, int(head["revision"])
+            row = None
+            origin_commit = -1
+            while low <= high:
+                probe_revision = (low + high) // 2
+                candidate = connection.execute(
+                    "SELECT * FROM capture_scope_annotation_revision "
+                    "WHERE annotation_id = ? AND revision = ?",
+                    (identity, probe_revision),
+                ).fetchone()
+                if candidate is None:
+                    raise WorkspaceIntegrityError(
+                        "root retrieval annotation revision chain is not contiguous"
+                    )
+                candidate_origin = _require_historical_annotation_revision_origin(
+                    connection,
+                    project_id=project_id,
+                    row=candidate,
+                )
+                if candidate_origin <= cut_project_commit:
+                    row = candidate
+                    origin_commit = candidate_origin
+                    low = probe_revision + 1
+                else:
+                    high = probe_revision - 1
+            if row is None:
+                return None
+        if row is None:
+            raise WorkspaceIntegrityError(
+                "root retrieval annotation head lost its selected revision"
+            )
+        document = _successor_annotation_payload_from_connection(
+            connection,
+            annotation_id=identity,
+            revision=int(row["revision"]),
+        )
+        if document is None:
+            raise WorkspaceIntegrityError(
+                "root retrieval annotation payload disappeared"
+            )
+        document = {
+            **deep_thaw(document),
+            "annotation_kind": str(row["annotation_kind"]),
+        }
+        capture = _validated_raw_capture_read_from_connection(
+            connection,
+            project_id=project_id,
+            capture_id=str(row["capture_id"]),
+        )
+        if capture is None:
+            raise WorkspaceIntegrityError(
+                "root retrieval annotation lost its exact Capture"
+            )
+        annotation_mission_id = capture["record"].get("mission_id")
+        if not isinstance(annotation_mission_id, str) or not annotation_mission_id:
+            raise WorkspaceIntegrityError(
+                "root retrieval annotation Capture lacks its Mission identity"
+            )
+        owner = {
+            "mission_id": annotation_mission_id,
+            "reference": {
+                "kind": kind,
+                "identity": identity,
+                "revision": int(row["revision"]),
+                "payload_sha256": str(row["payload_digest"]),
+            },
+            "document": document,
+        }
+        return deep_freeze(
+            {
+                "kind": kind,
+                "identity": identity,
+                "revision": int(row["revision"]),
+                "project_commit": origin_commit,
+                "payload_digest": str(row["payload_digest"]),
+                "document": document,
+                "owner": owner,
+            }
+        )
+
+    typed_kind = IdentityKind(kind)
+    object_id = TypedWorkspaceId(typed_kind, identity)
+    current_row = _typed_head_from_connection(connection, object_id)
+    if current_row is None:
+        return None
+    _revision_table, head_table = _REVISION_TABLES[typed_kind]
+    head = connection.execute(
+        f"SELECT * FROM {head_table} WHERE object_id = ?",
+        (identity,),
+    ).fetchone()
+    if head is None:
+        raise WorkspaceIntegrityError("root retrieval typed head disappeared")
+    latest_revision = connection.execute(
+        f"SELECT MAX(revision) FROM {_revision_table} WHERE object_id = ?",
+        (identity,),
+    ).fetchone()[0]
+    if latest_revision is None or int(head["revision"]) != int(latest_revision):
+        raise WorkspaceIntegrityError(
+            "root retrieval typed head is not its latest atomic revision"
+        )
+    if int(head["project_commit_no"]) <= cut_project_commit:
+        row = current_row
+        origin_commit = int(head["project_commit_no"])
+    else:
+        revision_table, _head_table = _REVISION_TABLES[typed_kind]
+        low, high = 1, int(head["revision"])
+        row = None
+        origin_commit = -1
+        while low <= high:
+            probe_revision = (low + high) // 2
+            candidate = connection.execute(
+                f"SELECT * FROM {revision_table} "
+                "WHERE object_id = ? AND revision = ?",
+                (identity, probe_revision),
+            ).fetchone()
+            if candidate is None:
+                raise WorkspaceIntegrityError(
+                    "root retrieval typed revision chain is not contiguous"
+                )
+            candidate_origin = _require_historical_typed_revision_origin(
+                connection,
+                project_id=project_id,
+                object_id=object_id,
+                row=candidate,
+                allow_legacy_fallback=False,
+            )
+            if candidate_origin <= cut_project_commit:
+                row = candidate
+                origin_commit = candidate_origin
+                low = probe_revision + 1
+            else:
+                high = probe_revision - 1
+        if row is None:
+            return None
+    document = loads_strict_json_object(str(row["payload_json"]))
+    if canonical_payload(document).sha256 != str(row["payload_digest"]):
+        raise WorkspaceIntegrityError(
+            "root retrieval typed owner differs from its exact digest"
+        )
+    owner_mission_id = document.get("mission_id")
+    if kind == "candidate" and owner_mission_id is None:
+        author = document.get("author")
+        owner_mission_id = (
+            author.get("mission_id") if isinstance(author, Mapping) else None
+        )
+    if not isinstance(owner_mission_id, str) or not owner_mission_id:
+        raise WorkspaceIntegrityError(
+            "root retrieval typed owner lacks its Mission identity"
+        )
+    owner = {
+        "mission_id": owner_mission_id,
+        "reference": {
+            "kind": kind,
+            "identity": identity,
+            "revision": int(row["revision"]),
+            "payload_sha256": str(row["payload_digest"]),
+        },
+        "document": document,
+    }
+    return deep_freeze(
+        {
+            "kind": kind,
+            "identity": identity,
+            "revision": int(row["revision"]),
+            "project_commit": origin_commit,
+            "payload_digest": str(row["payload_digest"]),
+            "owner": owner,
+        }
+    )
+
+
+def _require_root_retrieval_epoch_chain_origins(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    chain: Sequence[Mapping[str, Any]],
+) -> None:
+    """Bind the selected bounded Epoch chain to its exact journal rows."""
+
+    for item in chain:
+        row = connection.execute(
+            "SELECT * FROM executive_epoch_event "
+            "WHERE executive_epoch_id = ? AND event_ordinal = ?",
+            (item["executive_epoch_id"], item["event_ordinal"]),
+        ).fetchone()
+        journal = _validated_commit_envelope(
+            connection,
+            project_id=project_id,
+            commit_no=int(item["project_commit_no"]),
+        )
+        if row is None or journal is None:
+            raise WorkspaceIntegrityError(
+                "root retrieval Executive Epoch event lost its exact origin"
+            )
+        _require_auxiliary_reference(
+            journal,
+            AuxiliaryTable.EXECUTIVE_EPOCH_EVENT,
+            row,
+        )
 
 
 class WorkspaceStore:
@@ -18907,6 +22289,35 @@ class WorkspaceStore:
                 project_commit_no=commit_no,
                 journal=journal,
             )
+            if commit_no == 0:
+                if journal is not None or connection.execute(
+                    "SELECT 1 FROM capture_artifact_coverage_node LIMIT 1"
+                ).fetchone() is not None:
+                    raise WorkspaceIntegrityError(
+                        "fresh root6 genesis has Capture coverage state"
+                    )
+                coverage_commitment = _CaptureCoverageCommitment(
+                    _capture_coverage_empty_root(self.project_id),
+                    0,
+                )
+            else:
+                if (
+                    journal is None
+                    or journal.capture_coverage_root_digest is None
+                    or journal.capture_coverage_entry_count is None
+                ):
+                    raise WorkspaceIntegrityError(
+                        "current root6 transition lacks Capture coverage"
+                    )
+                coverage_commitment = _CaptureCoverageCommitment(
+                    journal.capture_coverage_root_digest,
+                    journal.capture_coverage_entry_count,
+                )
+            _CaptureCoverageMutation(
+                connection,
+                project_id=self.project_id,
+                commitment=coverage_commitment,
+            ).finish(persist=False)
             previous = None if commit_no == 0 else connection.execute(
                 "SELECT * FROM project_commit WHERE commit_no = ?", (commit_no - 1,),
             ).fetchone()
@@ -19353,6 +22764,1007 @@ class WorkspaceStore:
                 project_id=self.project_id,
                 cut_project_commit=cut_project_commit,
                 journal_index=journal_index,
+            )
+
+    def read_root_retrieval_cut(
+        self,
+        *,
+        cut_project_commit: int | None = None,
+    ) -> Mapping[str, Any]:
+        """Authenticate one root-retrieval cut and name its exact read route."""
+
+        if cut_project_commit is not None and (
+            isinstance(cut_project_commit, bool)
+            or not isinstance(cut_project_commit, int)
+            or cut_project_commit < 0
+        ):
+            raise ValueError("root retrieval cut must be nonnegative or None")
+        bound = self._direct_recovery_read_connection.get()
+        if bound is None:
+            raise WorkspaceIntegrityError(
+                "root retrieval cuts require direct_recovery_read_scope"
+            )
+        with self._connection(read_only=True) as connection:
+            if connection is not bound or not connection.in_transaction:
+                raise WorkspaceIntegrityError(
+                    "root retrieval cut lost its held SQLite snapshot"
+                )
+            metadata = self._metadata(connection)
+            route = _root_retrieval_route_from_connection(connection, metadata)
+            schema_contract: Mapping[str, Any] | None = None
+            if route == "native_root6_indexed":
+                schema_contract = self._verify_native_root6_retrieval_boundary(
+                    connection,
+                    metadata,
+                )
+            else:
+                self._verify_current_generation_if_required(connection, metadata)
+            observed_commit = int(metadata["current_project_commit"])
+            selected_commit = (
+                observed_commit
+                if cut_project_commit is None
+                else cut_project_commit
+            )
+            if selected_commit > observed_commit:
+                raise ValueError("root retrieval cut lies beyond the held Store state")
+            commit = connection.execute(
+                "SELECT * FROM project_commit WHERE commit_no = ?",
+                (selected_commit,),
+            ).fetchone()
+            if commit is None or str(commit["project_id"]) != self.project_id:
+                raise WorkspaceIntegrityError(
+                    "root retrieval cut has no exact project commit"
+                )
+            if schema_contract is None:
+                _validated_commit_envelope(
+                    connection,
+                    project_id=self.project_id,
+                    commit_no=selected_commit,
+                )
+            else:
+                _root6_transition_bindings_at_cut(
+                    connection,
+                    project_id=self.project_id,
+                    project_commit_no=selected_commit,
+                    schema_contract=schema_contract,
+                )
+            return deep_freeze(
+                {
+                    "route": route,
+                    "observed_project_commit": observed_commit,
+                    "project_commit": selected_commit,
+                    "root_digest": str(commit["root_digest"]),
+                    "transition_head_digest": (
+                        None
+                        if commit["transition_head_digest"] is None
+                        else str(commit["transition_head_digest"])
+                    ),
+                    "root_identity": str(metadata["root_identity"]),
+                    "canonical_authority_digest": str(
+                        commit["canonical_authority_digest"]
+                    ),
+                }
+            )
+
+    def _verify_native_root6_retrieval_boundary(
+        self,
+        connection: sqlite3.Connection,
+        metadata: sqlite3.Row,
+    ) -> Mapping[str, Any]:
+        """Authenticate the native current cut without replaying its large delta."""
+
+        try:
+            schema = verify_schema_contract(connection)
+            if any(type(metadata[key]) is not int for key in (
+                "singleton",
+                "schema_version",
+                "root_digest_version",
+                "current_project_commit",
+            )) or (
+                metadata["current_writer_epoch"] is not None
+                and type(metadata["current_writer_epoch"]) is not int
+            ) or any(
+                not isinstance(metadata[key], str) or not metadata[key]
+                for key in (
+                    "project_id",
+                    "application_version",
+                    "root_identity",
+                    "lifecycle",
+                    "canonical_authority_json",
+                    "canonical_authority_digest",
+                    "current_root_digest",
+                    "created_at",
+                    "updated_at",
+                    "operating_mode",
+                )
+            ):
+                raise WorkspaceIntegrityError(
+                    "native root retrieval metadata is not a strict Store envelope"
+                )
+            if (
+                schema.schema_version != 10
+                or int(metadata["schema_version"]) != 10
+                or int(metadata["root_digest_version"]) != 6
+                or str(metadata["operating_mode"]) != "mission_runtime"
+                or str(metadata["application_version"]) != APPLICATION_VERSION
+                or str(metadata["project_id"]) != self.project_id
+                or str(metadata["root_identity"]) != self.paths.root_identity
+                or str(metadata["lifecycle"])
+                not in {
+                    "offline",
+                    "recovering",
+                    "verified_read_only",
+                    "takeover_pending",
+                    "active",
+                    "draining",
+                    "quiesced",
+                    "blocked_read_only",
+                }
+            ):
+                raise WorkspaceIntegrityError(
+                    "native root retrieval metadata contract mismatch"
+                )
+            authority = _validated_current_canonical_authority_json(
+                str(metadata["canonical_authority_json"])
+            )
+            if canonical_payload(authority).sha256 != str(
+                metadata["canonical_authority_digest"]
+            ):
+                raise WorkspaceIntegrityError(
+                    "native root retrieval authority digest mismatch"
+                )
+            commit_no = int(metadata["current_project_commit"])
+            current = connection.execute(
+                "SELECT commit_no, project_id, root_digest, "
+                "canonical_authority_digest, transition_head_digest, command_id, "
+                "created_by, created_at FROM project_commit WHERE commit_no = ?",
+                (commit_no,),
+            ).fetchone()
+            tail = connection.execute(
+                "SELECT commit_no FROM project_commit ORDER BY commit_no DESC LIMIT 1"
+            ).fetchone()
+            if (
+                current is None
+                or tail is None
+                or int(tail["commit_no"]) != commit_no
+                or str(current["project_id"]) != self.project_id
+                or str(current["root_digest"]) != str(metadata["current_root_digest"])
+                or str(current["canonical_authority_digest"])
+                != str(metadata["canonical_authority_digest"])
+                or current["transition_head_digest"]
+                != metadata["transition_head_digest"]
+            ):
+                raise WorkspaceIntegrityError(
+                    "native root retrieval current commit differs from metadata"
+                )
+            schema_contract = {
+                "schema_version": 10,
+                "migration_set_digest": schema.migration_digest,
+                "schema_object_digest": schema.schema_object_digest,
+            }
+            bindings = _root6_transition_bindings_at_cut(
+                connection,
+                project_id=self.project_id,
+                project_commit_no=commit_no,
+                schema_contract=schema_contract,
+            )
+            tail_journal = connection.execute(
+                "SELECT sequence_no, digest_sha256 FROM transition_journal "
+                "ORDER BY sequence_no DESC LIMIT 1"
+            ).fetchone()
+            if (commit_no == 0 and tail_journal is not None) or (
+                commit_no > 0
+                and (
+                    tail_journal is None
+                    or int(tail_journal["sequence_no"]) != commit_no
+                    or str(tail_journal["digest_sha256"])
+                    != bindings.transition_digest
+                )
+            ):
+                raise WorkspaceIntegrityError(
+                    "native root retrieval current transition is not the journal tail"
+                )
+            projection = _current_dependency_projection_from_connection(
+                connection,
+                project_id=self.project_id,
+            )
+            if (
+                projection.current_project_commit != commit_no
+                or projection.root_digest
+                != bindings.current_dependency_root_digest
+                or projection.entry_count
+                != bindings.current_dependency_entry_count
+            ):
+                raise WorkspaceIntegrityError(
+                    "native root retrieval current dependency projection is stale"
+                )
+            if commit_no == 0 and (
+                projection.root_scope_key is not None
+                or connection.execute(
+                    "SELECT 1 FROM current_dependency_node LIMIT 1"
+                ).fetchone()
+                is not None
+                or connection.execute(
+                    "SELECT 1 FROM capture_artifact_coverage_node LIMIT 1"
+                ).fetchone()
+                is not None
+            ):
+                raise WorkspaceIntegrityError(
+                    "native root retrieval genesis has derived state"
+                )
+            _CaptureCoverageMutation(
+                connection,
+                project_id=self.project_id,
+                commitment=bindings.capture_coverage,
+            ).finish(persist=False)
+            current_writer = metadata["current_writer_epoch"]
+            active_writers = tuple(
+                connection.execute(
+                    "SELECT epoch FROM writer_epoch "
+                    "WHERE project_id = ? AND lifecycle = 'active' LIMIT 2",
+                    (self.project_id,),
+                )
+            )
+            if len(active_writers) > 1 or (
+                active_writers
+                and (
+                    current_writer is None
+                    or int(active_writers[0]["epoch"]) != int(current_writer)
+                )
+            ):
+                raise WorkspaceIntegrityError(
+                    "native root retrieval active writer differs from metadata"
+                )
+            if current_writer is not None:
+                writer = connection.execute(
+                    "SELECT * FROM writer_epoch WHERE epoch = ?",
+                    (int(current_writer),),
+                ).fetchone()
+                if writer is None or (
+                    str(writer["project_id"]) != self.project_id
+                    or str(writer["lifecycle"]) != str(metadata["lifecycle"])
+                    or str(writer["lifecycle"]) not in {"active", "draining"}
+                    or not str(writer["owner"])
+                    or _writer_digest(
+                        {key: writer[key] for key in _WRITER_DIGEST_COLUMNS}
+                    )
+                    != str(writer["row_digest"])
+                ):
+                    raise WorkspaceIntegrityError(
+                        "native root retrieval current writer is corrupt"
+                    )
+            elif str(metadata["lifecycle"]) in {"active", "draining"}:
+                raise WorkspaceIntegrityError(
+                    "native root retrieval active workspace lacks its writer"
+                )
+            return MappingProxyType(schema_contract)
+        except WorkspaceIntegrityError:
+            raise
+        except (
+            WorkspaceSchemaError,
+            sqlite3.Error,
+            KeyError,
+            TypeError,
+            ValueError,
+        ) as exc:
+            raise WorkspaceIntegrityError(
+                "native root retrieval boundary is invalid: " + str(exc)
+            ) from exc
+
+    def read_root_retrieval_horizon(
+        self,
+        *,
+        cut_project_commit: int,
+    ) -> Mapping[str, int]:
+        """Seal the finite current-key population for one native first page."""
+
+        if (
+            isinstance(cut_project_commit, bool)
+            or not isinstance(cut_project_commit, int)
+            or cut_project_commit < 0
+        ):
+            raise ValueError("root retrieval horizon cut must be nonnegative")
+        bound = self._direct_recovery_read_connection.get()
+        if bound is None:
+            raise WorkspaceIntegrityError(
+                "root retrieval horizons require direct_recovery_read_scope"
+            )
+        with self._connection(read_only=True) as connection:
+            if connection is not bound or not connection.in_transaction:
+                raise WorkspaceIntegrityError(
+                    "root retrieval horizon lost its held SQLite snapshot"
+                )
+            metadata = self._metadata(connection)
+            if (
+                _root_retrieval_route_from_connection(connection, metadata)
+                != "native_root6_indexed"
+                or cut_project_commit != int(metadata["current_project_commit"])
+            ):
+                raise WorkspaceIntegrityError(
+                    "native root retrieval horizon requires the exact current first-page cut"
+                )
+            horizon = {
+                kind: int(
+                    connection.execute(
+                        f"SELECT COALESCE(MAX(rowid), 0) FROM {table}"
+                    ).fetchone()[0]
+                )
+                for kind, (table, _column) in _ROOT_RETRIEVAL_HEAD_TABLES.items()
+            }
+            horizon["capture"] = int(
+                connection.execute(
+                    "SELECT COALESCE(MAX(rowid), 0) FROM raw_capture"
+                ).fetchone()[0]
+            )
+            return deep_freeze(horizon)
+
+    def read_root_owner_at_cut(
+        self,
+        *,
+        kind: str,
+        identity: str,
+        cut_project_commit: int,
+    ) -> Mapping[str, Any] | None:
+        """Authenticate one native current-owner identity at a fixed cut."""
+
+        bound = self._direct_recovery_read_connection.get()
+        if bound is None:
+            raise WorkspaceIntegrityError(
+                "root owner reads require direct_recovery_read_scope"
+            )
+        with self._connection(read_only=True) as connection:
+            if connection is not bound or not connection.in_transaction:
+                raise WorkspaceIntegrityError(
+                    "root owner read lost its held SQLite snapshot"
+                )
+            metadata = self._metadata(connection)
+            if _root_retrieval_route_from_connection(
+                connection,
+                metadata,
+            ) != "native_root6_indexed":
+                raise WorkspaceIntegrityError(
+                    "native root owner reads require a fresh schema10/root6 Store"
+                )
+            return _root_owner_record_at_cut_from_connection(
+                connection,
+                project_id=self.project_id,
+                kind=kind,
+                identity=identity,
+                cut_project_commit=cut_project_commit,
+            )
+
+    def read_root_owner_page(
+        self,
+        *,
+        kinds: Sequence[str],
+        cut_project_commit: int,
+        horizon: Mapping[str, Any],
+        after: Mapping[str, Any] | None,
+        limit: int,
+    ) -> Mapping[str, Any]:
+        """Seek current owner identities and authenticate only one bounded page."""
+
+        requested = tuple(kinds)
+        if (
+            not requested
+            or len(requested) != len(set(requested))
+            or any(kind not in _ROOT_RETRIEVAL_OWNER_ORDER for kind in requested)
+        ):
+            raise ValueError("root owner page kinds are invalid")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+            raise ValueError("root owner page limit must be between 1 and 1000")
+        bounded_horizon = _require_root_retrieval_horizon(horizon)
+        after_kind: str | None = None
+        after_rowid: int | None = None
+        after_identity: str | None = None
+        if after is not None:
+            if not isinstance(after, Mapping) or set(after) != {
+                "kind",
+                "rowid",
+                "identity",
+            }:
+                raise ValueError("root owner continuation has the wrong shape")
+            after_kind = _require_text(after["kind"], "root owner continuation kind")
+            after_rowid = after["rowid"]
+            if (
+                isinstance(after_rowid, bool)
+                or not isinstance(after_rowid, int)
+                or after_rowid < 1
+            ):
+                raise ValueError("root owner continuation rowid is invalid")
+            after_identity = _require_text(
+                after["identity"],
+                "root owner continuation identity",
+            )
+            if after_kind not in requested:
+                raise ValueError("root owner continuation is outside its kinds")
+
+        bound = self._direct_recovery_read_connection.get()
+        if bound is None:
+            raise WorkspaceIntegrityError(
+                "root owner pages require direct_recovery_read_scope"
+            )
+        with self._connection(read_only=True) as connection:
+            if connection is not bound or not connection.in_transaction:
+                raise WorkspaceIntegrityError(
+                    "root owner page lost its held SQLite snapshot"
+                )
+            metadata = self._metadata(connection)
+            observed_commit = int(metadata["current_project_commit"])
+            if not 0 <= cut_project_commit <= observed_commit:
+                raise ValueError("root owner cut lies beyond the held Store state")
+            if _root_retrieval_route_from_connection(
+                connection,
+                metadata,
+            ) != "native_root6_indexed":
+                raise WorkspaceIntegrityError(
+                    "native root owner pages require a fresh schema10/root6 Store"
+                )
+
+            if after_kind is not None:
+                table, column = _ROOT_RETRIEVAL_HEAD_TABLES[after_kind]
+                selected_after = connection.execute(
+                    f"SELECT {column} AS identity FROM {table} WHERE rowid = ?",
+                    (after_rowid,),
+                ).fetchone()
+                if (
+                    after_rowid > bounded_horizon[after_kind]
+                    or selected_after is None
+                    or str(selected_after["identity"]) != after_identity
+                ):
+                    raise WorkspaceIntegrityError(
+                        "root owner continuation left its sealed key horizon"
+                    )
+            candidates: list[tuple[str, int, str]] = []
+            start_ordinal = (
+                -1
+                if after_kind is None
+                else _ROOT_RETRIEVAL_OWNER_ORDER.index(after_kind)
+            )
+            for ordinal, kind in enumerate(_ROOT_RETRIEVAL_OWNER_ORDER):
+                if kind not in requested or ordinal < start_ordinal:
+                    continue
+                table, column = _ROOT_RETRIEVAL_HEAD_TABLES[kind]
+                same_kind = kind == after_kind
+                rows = connection.execute(
+                    f"SELECT rowid AS seek_rowid, {column} AS identity FROM {table} "
+                    "WHERE rowid <= ? "
+                    + ("AND rowid > ? " if same_kind else "")
+                    + "ORDER BY rowid LIMIT ?",
+                    (
+                        (
+                            bounded_horizon[kind],
+                            after_rowid,
+                            limit + 1 - len(candidates),
+                        )
+                        if same_kind
+                        else (
+                            bounded_horizon[kind],
+                            limit + 1 - len(candidates),
+                        )
+                    ),
+                )
+                candidates.extend(
+                    (kind, int(row["seek_rowid"]), str(row["identity"]))
+                    for row in rows
+                )
+                if len(candidates) > limit:
+                    break
+
+            examined = candidates[:limit]
+            records = []
+            for kind, _rowid, identity in examined:
+                record = _root_owner_record_at_cut_from_connection(
+                    connection,
+                    project_id=self.project_id,
+                    kind=kind,
+                    identity=identity,
+                    cut_project_commit=cut_project_commit,
+                )
+                if record is not None:
+                    records.append(record)
+            scanned_through = (
+                None
+                if not examined
+                else {
+                    "kind": examined[-1][0],
+                    "rowid": examined[-1][1],
+                    "identity": examined[-1][2],
+                }
+            )
+            return deep_freeze(
+                {
+                    "records": tuple(records),
+                    "scanned_through": scanned_through,
+                    "next_after": (
+                        scanned_through if len(candidates) > limit else None
+                    ),
+                }
+            )
+
+    def read_root_change_page(
+        self,
+        *,
+        mission_id: str,
+        baseline_project_commit: int,
+        cut_project_commit: int,
+        kinds: Sequence[str],
+        relations: Sequence[str],
+        horizon: Mapping[str, Any],
+        after: Mapping[str, Any] | None,
+        limit: int,
+    ) -> Mapping[str, Any]:
+        """Seek exact per-identity changes from a checkpoint to one fixed cut.
+
+        Fresh root6 has no runtime typed-head retirement command.  The change
+        candidate set is therefore the bounded set of current typed-head
+        identities, resumed by ``(kind, rowid, identity)`` beneath the sealed
+        first-page head horizon.  Each examined identity
+        is authenticated at both cuts and compared exactly; repeated retained
+        revisions never enlarge one page.  Migrated/legacy retirement meaning
+        remains on its explicit exhaustive compatibility route.
+        """
+
+        mission_id = _require_text(mission_id, "mission_id")
+        requested_kinds = tuple(kinds)
+        supported_kinds = frozenset((*_ROOT_RETRIEVAL_OWNER_ORDER, "capture"))
+        if (
+            not requested_kinds
+            or len(requested_kinds) != len(set(requested_kinds))
+            or any(kind not in supported_kinds for kind in requested_kinds)
+        ):
+            raise ValueError("root change kinds are invalid")
+        requested_relations = tuple(relations)
+        if (
+            not requested_relations
+            or len(requested_relations) != len(set(requested_relations))
+            or any(
+                relation not in {"new", "advanced", "retired"}
+                for relation in requested_relations
+            )
+        ):
+            raise ValueError("root change relations are invalid")
+        for label, value in (
+            ("baseline", baseline_project_commit),
+            ("cut", cut_project_commit),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"root change {label} must be nonnegative")
+        if baseline_project_commit > cut_project_commit:
+            raise ValueError("root change baseline lies beyond its cut")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+            raise ValueError("root change page limit must be between 1 and 1000")
+        bounded_horizon = _require_root_retrieval_horizon(horizon)
+        if after is not None:
+            if not isinstance(after, Mapping) or set(after) != {
+                "kind",
+                "rowid",
+                "identity",
+            }:
+                raise ValueError("root change continuation has the wrong shape")
+            after_kind = _require_text(after["kind"], "root change continuation kind")
+            after_rowid = after["rowid"]
+            if (
+                isinstance(after_rowid, bool)
+                or not isinstance(after_rowid, int)
+                or after_rowid < 1
+            ):
+                raise ValueError("root change continuation rowid is invalid")
+            _require_text(after["identity"], "root change continuation identity")
+            if after_kind not in requested_kinds:
+                raise ValueError("root change continuation is outside its kinds")
+
+        owner_kinds = tuple(
+            kind for kind in requested_kinds if kind in _ROOT_RETRIEVAL_OWNER_ORDER
+        )
+        capture_requested = "capture" in requested_kinds
+        profile = self.read_root_retrieval_cut()
+        if (
+            profile["route"] != "native_root6_indexed"
+            or cut_project_commit > int(profile["project_commit"])
+        ):
+            raise WorkspaceIntegrityError(
+                "native root change pages require a fresh schema10/root6 Store"
+            )
+        if baseline_project_commit == cut_project_commit or set(
+            requested_relations
+        ) == {"retired"}:
+            return deep_freeze(
+                {
+                    "records": (),
+                    "scanned_through": after,
+                    "next_after": None,
+                    "exhausted": True,
+                }
+            )
+
+        requested_relation_set = set(requested_relations)
+        after_kind = None if after is None else str(after["kind"])
+        if after_kind != "capture" and owner_kinds:
+            owner_after = after
+            if owner_after is not None and owner_after["kind"] not in owner_kinds:
+                raise ValueError("root change continuation is outside owner kinds")
+            page = self.read_root_owner_page(
+                kinds=owner_kinds,
+                cut_project_commit=cut_project_commit,
+                horizon=bounded_horizon,
+                after=owner_after,
+                limit=limit,
+            )
+            records: list[Mapping[str, Any]] = []
+            for current in page["records"]:
+                if (
+                    current["owner"].get("mission_id") != mission_id
+                    or current["owner"].get("recovery_internal") is not None
+                ):
+                    continue
+                kind = str(current["kind"])
+                identity = str(current["identity"])
+                before = self.read_root_owner_at_cut(
+                    kind=kind,
+                    identity=identity,
+                    cut_project_commit=baseline_project_commit,
+                )
+                if before is None:
+                    changes = ["new"]
+                    if int(current["revision"]) > 1:
+                        changes.append("advanced")
+                    before_handle = None
+                elif int(before["revision"]) != int(current["revision"]):
+                    changes = ["advanced"]
+                    before_handle = f"{kind}:{identity}@{int(before['revision'])}"
+                else:
+                    changes = []
+                    before_handle = None
+                if set(changes) & requested_relation_set:
+                    records.append(
+                        {
+                            "kind": kind,
+                            "id": f"{kind}:{identity}",
+                            "before_handle": before_handle,
+                            "current_handle": (
+                                f"{kind}:{identity}@{int(current['revision'])}"
+                            ),
+                            "changes": tuple(changes),
+                            "position": deep_thaw(page["scanned_through"]),
+                        }
+                    )
+            scanned = page["scanned_through"]
+            if scanned is not None:
+                has_more = page["next_after"] is not None or capture_requested
+                return deep_freeze(
+                    {
+                        "records": tuple(records),
+                        "scanned_through": scanned,
+                        "next_after": scanned if has_more else None,
+                        "exhausted": not has_more,
+                    }
+                )
+
+        if not capture_requested or "new" not in requested_relation_set:
+            return deep_freeze(
+                {
+                    "records": (),
+                    "scanned_through": after,
+                    "next_after": None,
+                    "exhausted": True,
+                }
+            )
+
+        capture_after = after if after is not None and after["kind"] == "capture" else None
+        bound = self._direct_recovery_read_connection.get()
+        if bound is None:
+            raise WorkspaceIntegrityError(
+                "root change pages require direct_recovery_read_scope"
+            )
+        with self._connection(read_only=True) as connection:
+            if connection is not bound or not connection.in_transaction:
+                raise WorkspaceIntegrityError(
+                    "root change page lost its held SQLite snapshot"
+                )
+            if capture_after is not None:
+                selected_after = connection.execute(
+                    "SELECT capture_id FROM raw_capture WHERE rowid = ?",
+                    (int(capture_after["rowid"]),),
+                ).fetchone()
+                if (
+                    int(capture_after["rowid"]) > bounded_horizon["capture"]
+                    or selected_after is None
+                    or str(selected_after["capture_id"])
+                    != str(capture_after["identity"])
+                ):
+                    raise WorkspaceIntegrityError(
+                        "root change Capture continuation left its sealed key horizon"
+                    )
+            candidates = tuple(
+                (int(row["seek_rowid"]), str(row["capture_id"]))
+                for row in connection.execute(
+                    "SELECT rowid AS seek_rowid, capture_id FROM raw_capture "
+                    "WHERE mission_id = ? AND rowid <= ? "
+                    + ("AND rowid > ? " if capture_after is not None else "")
+                    + "ORDER BY rowid LIMIT ?",
+                    (
+                        (
+                            mission_id,
+                            bounded_horizon["capture"],
+                            int(capture_after["rowid"]),
+                            limit + 1,
+                        )
+                        if capture_after is not None
+                        else (mission_id, bounded_horizon["capture"], limit + 1)
+                    ),
+                )
+            )
+            examined = candidates[:limit]
+            records = []
+            for capture_rowid, capture_id in examined:
+                selected = _validated_raw_capture_origin_row_from_connection(
+                    connection,
+                    project_id=self.project_id,
+                    capture_id=capture_id,
+                )
+                if selected is None:
+                    raise WorkspaceIntegrityError(
+                        "root change Capture disappeared after selection"
+                    )
+                row, origin = selected
+                if (
+                    str(row["mission_id"]) == mission_id
+                    and baseline_project_commit < origin <= cut_project_commit
+                    and "new" in requested_relation_set
+                ):
+                    handle = f"capture:{capture_id}"
+                    records.append(
+                        {
+                            "kind": "capture",
+                            "id": handle,
+                            "before_handle": None,
+                            "current_handle": handle,
+                            "changes": ("new",),
+                            "position": {
+                                "kind": "capture",
+                                "rowid": capture_rowid,
+                                "identity": capture_id,
+                            },
+                        }
+                    )
+            scanned = (
+                None
+                if not examined
+                else {
+                    "kind": "capture",
+                    "rowid": examined[-1][0],
+                    "identity": examined[-1][1],
+                }
+            )
+            return deep_freeze(
+                {
+                    "records": tuple(records),
+                    "scanned_through": scanned,
+                    "next_after": scanned if len(candidates) > limit else None,
+                    "exhausted": len(candidates) <= limit,
+                }
+            )
+
+    def read_root_capture_page(
+        self,
+        *,
+        mission_id: str,
+        cut_project_commit: int,
+        horizon: Mapping[str, Any],
+        after: Mapping[str, Any] | None,
+        limit: int,
+    ) -> Mapping[str, Any]:
+        """Seek and authenticate one set-based native Capture descriptor page."""
+
+        mission_id = _require_text(mission_id, "mission_id")
+        bounded_horizon = _require_root_retrieval_horizon(horizon)
+        if after is not None:
+            if not isinstance(after, Mapping) or set(after) != {"rowid", "identity"}:
+                raise ValueError("root Capture continuation has the wrong shape")
+            after_rowid = after["rowid"]
+            if (
+                isinstance(after_rowid, bool)
+                or not isinstance(after_rowid, int)
+                or after_rowid < 1
+            ):
+                raise ValueError("root Capture continuation rowid is invalid")
+            after_capture_id = _require_text(
+                after["identity"],
+                "root Capture continuation identity",
+            )
+        else:
+            after_rowid = None
+            after_capture_id = None
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+            raise ValueError("root Capture page limit must be between 1 and 1000")
+        bound = self._direct_recovery_read_connection.get()
+        if bound is None:
+            raise WorkspaceIntegrityError(
+                "root Capture pages require direct_recovery_read_scope"
+            )
+        with self._connection(read_only=True) as connection:
+            if connection is not bound or not connection.in_transaction:
+                raise WorkspaceIntegrityError(
+                    "root Capture page lost its held SQLite snapshot"
+                )
+            metadata = self._metadata(connection)
+            if not 0 <= cut_project_commit <= int(metadata["current_project_commit"]):
+                raise ValueError("root Capture cut lies beyond the held Store state")
+            if _root_retrieval_route_from_connection(
+                connection,
+                metadata,
+            ) != "native_root6_indexed":
+                raise WorkspaceIntegrityError(
+                    "native root Capture pages require a fresh schema10/root6 Store"
+                )
+            if after is not None:
+                selected_after = connection.execute(
+                    "SELECT capture_id FROM raw_capture WHERE rowid = ?",
+                    (after_rowid,),
+                ).fetchone()
+                if (
+                    after_rowid > bounded_horizon["capture"]
+                    or selected_after is None
+                    or str(selected_after["capture_id"]) != after_capture_id
+                ):
+                    raise WorkspaceIntegrityError(
+                        "root Capture continuation left its sealed key horizon"
+                    )
+            candidates = tuple(
+                (int(row["seek_rowid"]), str(row["capture_id"]))
+                for row in connection.execute(
+                    "SELECT rowid AS seek_rowid, capture_id FROM raw_capture "
+                    "WHERE mission_id = ? AND rowid <= ? "
+                    + ("AND rowid > ? " if after is not None else "")
+                    + "ORDER BY rowid LIMIT ?",
+                    (
+                        (
+                            mission_id,
+                            bounded_horizon["capture"],
+                            after_rowid,
+                            limit + 1,
+                        )
+                        if after is not None
+                        else (mission_id, bounded_horizon["capture"], limit + 1)
+                    ),
+                )
+            )
+            examined = candidates[:limit]
+            examined_ids = tuple(item[1] for item in examined)
+            payloads = _validated_raw_capture_reads_from_connection(
+                connection,
+                project_id=self.project_id,
+                capture_ids=examined_ids,
+            )
+            history_scope = _ACTIVE_EXPLICIT_HISTORY_READ_CACHE.get()
+            history_cache = (
+                history_scope[1]
+                if history_scope is not None and history_scope[0] is connection
+                else None
+            )
+            if history_cache is None:
+                raise WorkspaceIntegrityError(
+                    "root Capture page lost its selected-origin cache"
+                )
+
+            eligible: list[tuple[str, Mapping[str, Any], int]] = []
+            for _capture_rowid, capture_id in examined:
+                payload = payloads.get(capture_id)
+                origin = history_cache.get(
+                    ("raw_capture_origin", self.project_id, capture_id)
+                )
+                if payload is None or not isinstance(origin, int) or isinstance(origin, bool):
+                    raise WorkspaceIntegrityError(
+                        "root Capture page lost an authenticated selected origin"
+                    )
+                if origin <= cut_project_commit:
+                    eligible.append((capture_id, payload, origin))
+
+            coverage = _CaptureCoverageMutation(
+                connection,
+                project_id=self.project_id,
+                commitment=_capture_coverage_commitment_at_cut(
+                    connection,
+                    project_id=self.project_id,
+                    project_commit_no=cut_project_commit,
+                ),
+            )
+            covered: set[tuple[str, int]] = set()
+            for capture_id, payload, _origin in eligible:
+                if payload["record"].get("mission_id") != mission_id:
+                    raise WorkspaceIntegrityError(
+                        "root Capture page crossed its Mission boundary"
+                    )
+                for artifact in payload["artifacts"]:
+                    artifact_ordinal = int(artifact["ordinal"])
+                    count = coverage.lookup(
+                        mission_id=mission_id,
+                        capture_id=capture_id,
+                        artifact_ordinal=artifact_ordinal,
+                    )
+                    if count is None:
+                        raise WorkspaceIntegrityError(
+                            "root Capture artifact is absent from its exact-cut coverage projection"
+                        )
+                    if count > 0:
+                        covered.add((capture_id, artifact_ordinal))
+
+            epoch_ids = tuple(
+                sorted(
+                    {
+                        str(payload["record"]["executive_epoch_id"])
+                        for _capture_id, payload, _origin in eligible
+                        if payload["record"]["executive_epoch_id"] is not None
+                    }
+                )
+            )
+            terminals: dict[str, Mapping[str, Any]] = {}
+            for epoch_id in epoch_ids:
+                chain = _read_executive_epoch_events_from_connection(
+                    connection,
+                    executive_epoch_id=epoch_id,
+                    mission_id=mission_id,
+                )
+                _require_root_retrieval_epoch_chain_origins(
+                    connection,
+                    project_id=self.project_id,
+                    chain=chain,
+                )
+                terminal = next(
+                    (
+                        item
+                        for item in reversed(chain)
+                        if item["event_kind"]
+                        in {"checkpointed", "failed_before_checkpoint"}
+                        and int(item["project_commit_no"]) <= cut_project_commit
+                    ),
+                    None,
+                )
+                if terminal is not None:
+                    terminals[epoch_id] = terminal
+
+            records = []
+            for capture_id, payload, origin in eligible:
+                thawed = deep_thaw(payload)
+                records.append(
+                    {
+                        "capture_id": capture_id,
+                        "record": thawed["record"],
+                        "artifacts": [
+                            {
+                                **artifact,
+                                "pending": (
+                                    capture_id,
+                                    int(artifact["ordinal"]),
+                                )
+                                not in covered,
+                            }
+                            for artifact in thawed["artifacts"]
+                        ],
+                        "origin_project_commit": origin,
+                        "terminal": (
+                            None
+                            if thawed["record"]["executive_epoch_id"] is None
+                            else terminals.get(
+                                str(thawed["record"]["executive_epoch_id"])
+                            )
+                        ),
+                    }
+                )
+            scanned_through = (
+                None
+                if not examined
+                else {"rowid": examined[-1][0], "identity": examined[-1][1]}
+            )
+            return deep_freeze(
+                {
+                    "records": tuple(records),
+                    "scanned_through": scanned_through,
+                    "next_after": (
+                        scanned_through if len(candidates) > limit else None
+                    ),
+                }
             )
 
     def materialize_continuation_checkpoint_sections(
@@ -20079,6 +24491,114 @@ class WorkspaceStore:
                 f"ordinary {operation} is unavailable"
             )
 
+    def _claim_writer_in_transaction(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        owner: str,
+        creation_basis: str,
+        expected_project_commit: int,
+        expected_root_digest: str,
+        expected_canonical_authority_digest: str,
+        expected_current_epoch: int | None,
+        expected_mission_host_store_cut: Mapping[str, Any] | None,
+        now: str,
+    ) -> WriterLease:
+        """Insert one writer claim in the caller's already-exclusive transaction."""
+
+        owner = _require_text(owner, "owner")
+        creation_basis = _require_text(creation_basis, "creation_basis")
+        if not connection.in_transaction:
+            raise WorkspaceIntegrityError(
+                "writer claim requires an already-open immediate transaction"
+            )
+        metadata = self._metadata(connection)
+        self._verify_current_generation_if_required(connection, metadata)
+        if str(metadata["operating_mode"]) == "pre_cutover_observer":
+            raise WorkspaceIntegrityError(
+                "retired pre_cutover_observer workspaces are history-only"
+            )
+        if str(metadata["lifecycle"]) == "blocked_read_only":
+            raise StaleWriterError(
+                "blocked read-only workspace forbids a replacement writer"
+            )
+        if expected_mission_host_store_cut is None:
+            _expected_state(
+                metadata,
+                expected_project_commit=expected_project_commit,
+                expected_root_digest=expected_root_digest,
+                expected_canonical_authority_digest=(
+                    expected_canonical_authority_digest
+                ),
+            )
+        else:
+            expected_cut = _validated_mission_host_store_cut(
+                expected_mission_host_store_cut
+            )
+            if (
+                int(expected_cut["project_commit"]) != expected_project_commit
+                or str(expected_cut["current_root_digest"])
+                != expected_root_digest
+                or str(expected_cut["canonical_authority_digest"])
+                != expected_canonical_authority_digest
+            ):
+                raise ValueError(
+                    "writer claim expectations differ from the Mission Host Store cut"
+                )
+            _require_mission_host_store_cut(metadata, expected_cut)
+        current = metadata["current_writer_epoch"]
+        current_epoch = int(current) if current is not None else None
+        if current_epoch != expected_current_epoch:
+            raise StaleWriterError(
+                f"expected writer epoch {expected_current_epoch}, current is {current_epoch}"
+            )
+        if current_epoch is not None:
+            raise StaleWriterError(
+                "an active writer can be replaced only by activate_takeover(TakeoverPermit)"
+            )
+        tail = _validated_writer_epoch_tail(
+            connection,
+            project_id=self.project_id,
+        )
+        if tail is not None and str(tail["lifecycle"]) == "active":
+            raise WorkspaceIntegrityError(
+                "writer epoch tail is active outside the current envelope"
+            )
+        last_epoch = 0 if tail is None else int(tail["epoch"])
+        next_epoch = last_epoch + 1
+        predecessor_epoch = last_epoch or None
+        values = {
+            "epoch": next_epoch,
+            "project_id": self.project_id,
+            "owner": owner,
+            "lifecycle": "active",
+            "creation_basis": creation_basis,
+            "predecessor_epoch": predecessor_epoch,
+            "takeover_evidence_json": None,
+            "created_at": now,
+            "closed_at": None,
+        }
+        connection.execute(
+            "INSERT INTO writer_epoch("
+            "epoch, project_id, owner, lifecycle, creation_basis, predecessor_epoch, "
+            "takeover_evidence_json, created_at, closed_at, row_digest"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                *(values[column] for column in _WRITER_DIGEST_COLUMNS),
+                _writer_digest(values),
+            ),
+        )
+        connection.execute(
+            "UPDATE workspace_metadata SET current_writer_epoch = ?, lifecycle = 'active', "
+            "updated_at = ? WHERE singleton = 1",
+            (next_epoch, now),
+        )
+        return _issue_writer_lease(
+            project_id=self.project_id,
+            epoch=next_epoch,
+            owner=owner,
+        )
+
     def claim_writer(
         self,
         *,
@@ -20088,6 +24608,7 @@ class WorkspaceStore:
         expected_root_digest: str,
         expected_canonical_authority_digest: str,
         expected_current_epoch: int | None = None,
+        expected_mission_host_store_cut: Mapping[str, Any] | None = None,
     ) -> WriterLease:
         """Claim an unowned writer epoch; ordinary claims never replace writers."""
 
@@ -20098,68 +24619,20 @@ class WorkspaceStore:
             self.paths.revalidate_physical(require_root=True, require_database=True)
             connection.execute("BEGIN IMMEDIATE")
             try:
-                metadata = self._metadata(connection)
-                self._verify_current_generation_if_required(connection, metadata)
-                if str(metadata["operating_mode"]) == "pre_cutover_observer":
-                    raise WorkspaceIntegrityError(
-                        "retired pre_cutover_observer workspaces are history-only"
-                    )
-                if str(metadata["lifecycle"]) == "blocked_read_only":
-                    raise StaleWriterError(
-                        "blocked read-only workspace forbids a replacement writer"
-                    )
-                _expected_state(
-                    metadata,
+                lease = self._claim_writer_in_transaction(
+                    connection,
+                    owner=owner,
+                    creation_basis=creation_basis,
                     expected_project_commit=expected_project_commit,
                     expected_root_digest=expected_root_digest,
-                    expected_canonical_authority_digest=expected_canonical_authority_digest,
-                )
-                current = metadata["current_writer_epoch"]
-                current_epoch = int(current) if current is not None else None
-                if current_epoch != expected_current_epoch:
-                    raise StaleWriterError(
-                        f"expected writer epoch {expected_current_epoch}, current is {current_epoch}"
-                    )
-                if current_epoch is not None:
-                    raise StaleWriterError(
-                        "an active writer can be replaced only by activate_takeover(TakeoverPermit)"
-                    )
-                tail = _validated_writer_epoch_tail(
-                    connection,
-                    project_id=self.project_id,
-                )
-                if tail is not None and str(tail["lifecycle"]) == "active":
-                    raise WorkspaceIntegrityError(
-                        "writer epoch tail is active outside the current envelope"
-                    )
-                last_epoch = 0 if tail is None else int(tail["epoch"])
-                next_epoch = last_epoch + 1
-                predecessor_epoch = last_epoch or None
-                values = {
-                    "epoch": next_epoch,
-                    "project_id": self.project_id,
-                    "owner": owner,
-                    "lifecycle": "active",
-                    "creation_basis": creation_basis,
-                    "predecessor_epoch": predecessor_epoch,
-                    "takeover_evidence_json": None,
-                    "created_at": now,
-                    "closed_at": None,
-                }
-                connection.execute(
-                    "INSERT INTO writer_epoch("
-                    "epoch, project_id, owner, lifecycle, creation_basis, predecessor_epoch, "
-                    "takeover_evidence_json, created_at, closed_at, row_digest"
-                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        *(values[column] for column in _WRITER_DIGEST_COLUMNS),
-                        _writer_digest(values),
+                    expected_canonical_authority_digest=(
+                        expected_canonical_authority_digest
                     ),
-                )
-                connection.execute(
-                    "UPDATE workspace_metadata SET current_writer_epoch = ?, lifecycle = 'active', "
-                    "updated_at = ? WHERE singleton = 1",
-                    (next_epoch, now),
+                    expected_current_epoch=expected_current_epoch,
+                    expected_mission_host_store_cut=(
+                        expected_mission_host_store_cut
+                    ),
+                    now=now,
                 )
                 connection.execute("COMMIT")
             except BaseException:
@@ -20170,7 +24643,7 @@ class WorkspaceStore:
             EventKind.WRITER_EPOCH_CHANGED,
             {
                 "project_id": self.project_id,
-                "writer_epoch": next_epoch,
+                "writer_epoch": lease.epoch,
                 "status": "active",
             },
         )
@@ -20178,15 +24651,11 @@ class WorkspaceStore:
             EventKind.WRITER_LIFECYCLE_CHANGED,
             {
                 "project_id": self.project_id,
-                "writer_epoch": next_epoch,
+                "writer_epoch": lease.epoch,
                 "status": "active",
             },
         )
-        return _issue_writer_lease(
-            project_id=self.project_id,
-            epoch=next_epoch,
-            owner=owner,
-        )
+        return lease
 
     def reissue_writer_lease(
         self,
@@ -20428,7 +24897,7 @@ class WorkspaceStore:
         self,
         *,
         family: RevisionCommandFamily,
-        lease: WriterLease,
+        lease: WriterLease | None,
         command_id: str,
         actor: str,
         command_kind: str,
@@ -20443,12 +24912,26 @@ class WorkspaceStore:
         expected_target_payload_digest: str | None = None,
         dependency_heads: Mapping[str, tuple[int, str]] | None = None,
         expected_canonical_authority_digest: str,
+        atomic_writer_claim_owner: str | None = None,
+        atomic_writer_claim_creation_basis: str | None = None,
     ) -> CommandOutcome:
         """Use the sole command transaction with direct Mission target-local preconditions."""
 
         normalized_dependencies = _normalize_successor_dependency_heads(
             dependency_heads
         )
+        claim_parts = (
+            atomic_writer_claim_owner is not None,
+            atomic_writer_claim_creation_basis is not None,
+        )
+        if claim_parts[0] != claim_parts[1] or (lease is None) != all(claim_parts):
+            raise ValueError(
+                "a successor command requires either one active lease or one complete atomic writer claim"
+            )
+        if lease is None and command_kind != "authorize_executive_epoch":
+            raise ValueError(
+                "only direct Executive Epoch authorization may atomically claim a writer"
+            )
         source = _SuccessorStorageCommandSource(
             family=family,
             command_kind=command_kind,
@@ -20502,6 +24985,10 @@ class WorkspaceStore:
             expected_project_commit=_SUCCESSOR_LOCAL_PROJECT_COMMIT_SENTINEL,
             expected_root_digest=_SUCCESSOR_LOCAL_ROOT_DIGEST_SENTINEL,
             expected_canonical_authority_digest=(expected_canonical_authority_digest),
+            atomic_writer_claim_owner=atomic_writer_claim_owner,
+            atomic_writer_claim_creation_basis=(
+                atomic_writer_claim_creation_basis
+            ),
         )
 
     @staticmethod
@@ -20530,10 +25017,13 @@ class WorkspaceStore:
         mission_id: str,
         executive_epoch_id: str,
         event: object,
-        lease: WriterLease,
+        lease: WriterLease | None,
         command_id: str,
         actor: str,
         expected_canonical_authority_digest: str,
+        expected_mission_host_store_cut: Mapping[str, Any],
+        atomic_writer_claim_owner: str | None = None,
+        atomic_writer_claim_creation_basis: str | None = None,
     ) -> CommandOutcome:
         """Append one proof-neutral direct Executive Epoch authorization fact."""
 
@@ -20571,10 +25061,26 @@ class WorkspaceStore:
                 "mission_id": mission_id,
                 "executive_epoch_id": executive_epoch_id,
                 "event_digest": event_digest,
+                "expected_store_cut": deep_thaw(
+                    _validated_mission_host_store_cut(
+                        expected_mission_host_store_cut
+                    )
+                ),
             },
-            semantic_payload={"event": document},
+            semantic_payload={
+                "event": document,
+                "expected_store_cut": deep_thaw(
+                    _validated_mission_host_store_cut(
+                        expected_mission_host_store_cut
+                    )
+                ),
+            },
             auxiliary_writes=(auxiliary,),
             expected_canonical_authority_digest=(expected_canonical_authority_digest),
+            atomic_writer_claim_owner=atomic_writer_claim_owner,
+            atomic_writer_claim_creation_basis=(
+                atomic_writer_claim_creation_basis
+            ),
         )
 
     def bind_executive_epoch(
@@ -22253,6 +26759,7 @@ class WorkspaceStore:
                     auxiliary_writes = canonical_payload([])
                     evidence_advances = canonical_payload([])
                     dependency_projection: _CurrentDependencyProjection | None = None
+                    coverage_commitment: _CaptureCoverageCommitment | None = None
                     if int(metadata["root_digest_version"]) == 6:
                         dependency_projection = _apply_current_dependency_changes(
                             connection,
@@ -22266,6 +26773,15 @@ class WorkspaceStore:
                                 remove=candidate_ref,
                             ),
                         )
+                        coverage_commitment = _CaptureCoverageMutation(
+                            connection,
+                            project_id=self.project_id,
+                            commitment=_capture_coverage_commitment_at_cut(
+                                connection,
+                                project_id=self.project_id,
+                                project_commit_no=current_commit,
+                            ),
+                        ).finish(persist=True)
                     transition_body = {
                         "sequence_no": sequence_no,
                         "project_id": self.project_id,
@@ -22291,6 +26807,13 @@ class WorkspaceStore:
                         )
                         transition_body["current_dependency_entry_count"] = (
                             dependency_projection.entry_count
+                        )
+                        assert coverage_commitment is not None
+                        transition_body["capture_coverage_root_digest"] = (
+                            coverage_commitment.root_digest
+                        )
+                        transition_body["capture_coverage_entry_count"] = (
+                            coverage_commitment.entry_count
                         )
                     transition_digest = _digest(
                         canonical_json_bytes(transition_body)
@@ -22353,11 +26876,15 @@ class WorkspaceStore:
                         connection.execute(
                             "UPDATE transition_journal SET changed_head_rows_json = ?, "
                             "current_dependency_root_digest = ?, "
-                            "current_dependency_entry_count = ? WHERE command_id = ?",
+                            "current_dependency_entry_count = ?, "
+                            "capture_coverage_root_digest = ?, "
+                            "capture_coverage_entry_count = ? WHERE command_id = ?",
                             (
                                 changed_heads.text,
                                 dependency_projection.root_digest,
                                 dependency_projection.entry_count,
+                                coverage_commitment.root_digest,
+                                coverage_commitment.entry_count,
                                 command_id,
                             ),
                         )
@@ -22994,6 +27521,34 @@ class WorkspaceStore:
             if item["payload"].get("mission_id") == mission_id:
                 result.append(item)
         return tuple(result)
+
+    def read_current_mission_unresolved_owner_facts(
+        self,
+        mission_id: str,
+    ) -> tuple[Mapping[str, Any], ...]:
+        """Read explicit unresolved fields from exact current Candidate/Context heads.
+
+        This is the checkpoint writer's current-state projection.  It is valid
+        only inside the already-held checkpoint transaction and walks current
+        head keys in fixed-size index pages; it never traverses retained owner
+        revisions or creates a second unresolved-state authority.
+        """
+
+        mission_id = _require_text(mission_id, "mission_id")
+        checkpoint_connection = self._checkpoint_write_connection.get()
+        if checkpoint_connection is None:
+            raise WorkspaceIntegrityError(
+                "unresolved checkpoint facts require the active checkpoint write scope"
+            )
+        with self._connection(read_only=True) as connection:
+            if connection is not checkpoint_connection:
+                raise WorkspaceIntegrityError(
+                    "unresolved checkpoint facts escaped the checkpoint transaction"
+                )
+            return _current_mission_unresolved_owner_facts_from_connection(
+                connection,
+                mission_id=mission_id,
+            )
 
     def _commit_successor_direct_owner_revision(
         self,
@@ -24071,7 +28626,7 @@ class WorkspaceStore:
     def _apply_successor_storage_transaction(
         self,
         *,
-        lease: WriterLease,
+        lease: WriterLease | None,
         command_authority: RevisionCommandAuthority,
         command_id: str,
         actor: str,
@@ -24084,6 +28639,8 @@ class WorkspaceStore:
         expected_project_commit: int,
         expected_root_digest: str,
         expected_canonical_authority_digest: str,
+        atomic_writer_claim_owner: str | None = None,
+        atomic_writer_claim_creation_basis: str | None = None,
     ) -> CommandOutcome:
         """Apply one command while keeping observation downstream of authority."""
 
@@ -24102,6 +28659,10 @@ class WorkspaceStore:
                 expected_project_commit=expected_project_commit,
                 expected_root_digest=expected_root_digest,
                 expected_canonical_authority_digest=expected_canonical_authority_digest,
+                atomic_writer_claim_owner=atomic_writer_claim_owner,
+                atomic_writer_claim_creation_basis=(
+                    atomic_writer_claim_creation_basis
+                ),
             )
         except Exception as exc:
             commit_disposition: bool | None = None
@@ -24164,7 +28725,7 @@ class WorkspaceStore:
     def _apply_successor_storage_transaction_authoritative(
         self,
         *,
-        lease: WriterLease,
+        lease: WriterLease | None,
         command_authority: RevisionCommandAuthority,
         command_id: str,
         actor: str,
@@ -24177,6 +28738,8 @@ class WorkspaceStore:
         expected_project_commit: int,
         expected_root_digest: str,
         expected_canonical_authority_digest: str,
+        atomic_writer_claim_owner: str | None = None,
+        atomic_writer_claim_creation_basis: str | None = None,
     ) -> CommandOutcome:
         """Atomically append immutable revisions, heads, journal, and replay result."""
 
@@ -24295,6 +28858,80 @@ class WorkspaceStore:
                     request_digest=bound_request.sha256,
                 )
                 if replay is not None:
+                    if successor_source.command_kind == "authorize_executive_epoch":
+                        if lease is not None:
+                            self._assert_writer(connection, lease)
+                            if replay.writer_epoch != lease.epoch:
+                                raise StaleWriterError(
+                                    "replayed Host authorization belongs to another writer epoch"
+                                )
+                        else:
+                            if (
+                                atomic_writer_claim_owner is None
+                                or atomic_writer_claim_creation_basis is None
+                            ):
+                                raise WorkspaceIntegrityError(
+                                    "replayed atomic authorization lacks its writer identity"
+                                )
+                            replay_metadata = self._metadata(connection)
+                            current_writer_epoch = replay_metadata[
+                                "current_writer_epoch"
+                            ]
+                            if (
+                                current_writer_epoch is None
+                                or int(current_writer_epoch) != replay.writer_epoch
+                            ):
+                                raise StaleWriterError(
+                                    "replayed atomic authorization is not the active writer"
+                                )
+                            self._assert_writer(
+                                connection,
+                                _issue_writer_lease(
+                                    project_id=self.project_id,
+                                    epoch=replay.writer_epoch,
+                                    owner=atomic_writer_claim_owner,
+                                ),
+                            )
+                        event = successor_source.semantic_payload["event"]
+                        active_epochs = _operation_active_executive_epoch_chains(
+                            connection,
+                            str(event["mission_id"]),
+                        )
+                        if (
+                            len(active_epochs) != 1
+                            or tuple(
+                                str(item["event_kind"])
+                                for item in active_epochs[0]
+                            )
+                            != ("authorized",)
+                            or str(active_epochs[0][0]["executive_epoch_id"])
+                            != str(successor_source.executive_epoch_id)
+                        ):
+                            raise StaleCommandError(
+                                "replayed Host authorization is no longer the exact "
+                                "active pre-Goal Epoch"
+                            )
+                        replay_metadata = self._metadata(connection)
+                        if (
+                            int(replay_metadata["current_project_commit"])
+                            != replay.project_commit
+                            or str(replay_metadata["current_root_digest"])
+                            != replay.root_digest
+                            or (
+                                None
+                                if replay_metadata["transition_head_digest"] is None
+                                else str(replay_metadata["transition_head_digest"])
+                            )
+                            != replay.transition_digest
+                            or str(
+                                replay_metadata["canonical_authority_digest"]
+                            )
+                            != expected_canonical_authority_digest
+                        ):
+                            raise StaleCommandError(
+                                "replayed Host authorization no longer owns the "
+                                "current Store transition"
+                            )
                     connection.execute("ROLLBACK")
                     self._observe_event(
                         EventKind.COMMAND_REPLAYED,
@@ -24316,7 +28953,49 @@ class WorkspaceStore:
                     )
                     return replay
 
-                self._assert_writer(connection, lease)
+                writer_claimed = False
+                effective_lease = lease
+                if effective_lease is None:
+                    if (
+                        successor_source.command_kind
+                        != "authorize_executive_epoch"
+                        or atomic_writer_claim_owner is None
+                        or atomic_writer_claim_creation_basis is None
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "atomic writer claim escaped direct Epoch authorization"
+                        )
+                    claim_metadata = self._metadata(connection)
+                    expected_cut = _validated_mission_host_store_cut(
+                        successor_source.semantic_payload["expected_store_cut"]
+                    )
+                    _require_mission_host_store_cut(claim_metadata, expected_cut)
+                    if str(claim_metadata["lifecycle"]) != "quiesced":
+                        raise StaleWriterError(
+                            "explicit epoch authorization can claim only a cleanly quiesced Workspace"
+                        )
+                    effective_lease = self._claim_writer_in_transaction(
+                        connection,
+                        owner=atomic_writer_claim_owner,
+                        creation_basis=atomic_writer_claim_creation_basis,
+                        expected_project_commit=int(expected_cut["project_commit"]),
+                        expected_root_digest=str(expected_cut["current_root_digest"]),
+                        expected_canonical_authority_digest=str(
+                            expected_cut["canonical_authority_digest"]
+                        ),
+                        expected_current_epoch=None,
+                        expected_mission_host_store_cut=expected_cut,
+                        now=now,
+                    )
+                    writer_claimed = True
+                elif (
+                    atomic_writer_claim_owner is not None
+                    or atomic_writer_claim_creation_basis is not None
+                ):
+                    raise WorkspaceIntegrityError(
+                        "active writer authorization cannot also claim a writer"
+                    )
+                self._assert_writer(connection, effective_lease)
                 metadata = self._metadata(connection)
                 operating_mode = str(metadata["operating_mode"])
                 if operating_mode == "pre_cutover_observer":
@@ -24506,7 +29185,7 @@ class WorkspaceStore:
                     connection.execute("ROLLBACK")
                     return CommandOutcome(
                         command_id=command_id,
-                        writer_epoch=lease.epoch,
+                        writer_epoch=effective_lease.epoch,
                         replayed=True,
                         project_commit=current_commit,
                         root_digest=root_digest,
@@ -24687,6 +29366,14 @@ class WorkspaceStore:
                         (write.object_id.value, revision, payload.sha256, commit_no),
                     )
                 for auxiliary in prepared_auxiliary:
+                    if (
+                        auxiliary.table
+                        is AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_HEAD
+                    ):
+                        # Keep the predecessor head current until the root6
+                        # coverage delta has authenticated and compared both
+                        # exact annotation revisions below.
+                        continue
                     spec = write_auxiliary_specs[auxiliary.table]
                     persisted_columns = spec.columns + (
                         ("row_digest",) if spec.stored_row_digest else ()
@@ -24704,26 +29391,43 @@ class WorkspaceStore:
                         auxiliary_primary_key,
                     ) in reused_blob_rows:
                         continue
+                    connection.execute(
+                        f"INSERT INTO {auxiliary.table.value}({columns_sql}) "
+                        f"VALUES ({placeholders})",
+                        values_tuple,
+                    )
+                coverage_changes = (
+                    _capture_coverage_transaction_changes(
+                        connection,
+                        project_id=self.project_id,
+                        prepared_auxiliary=prepared_auxiliary,
+                        prepared_head_advances=prepared_head_advances,
+                    )
+                    if int(metadata["root_digest_version"]) == 6
+                    else ()
+                )
+                for auxiliary in prepared_auxiliary:
                     if (
                         auxiliary.table
-                        is AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_HEAD
+                        is not AuxiliaryTable.CAPTURE_SCOPE_ANNOTATION_HEAD
                     ):
-                        connection.execute(
-                            "INSERT INTO capture_scope_annotation_head("
-                            "annotation_id, revision, payload_digest, project_commit_no"
-                            ") VALUES (?, ?, ?, ?) "
-                            "ON CONFLICT(annotation_id) DO UPDATE SET "
-                            "revision = excluded.revision, "
-                            "payload_digest = excluded.payload_digest, "
-                            "project_commit_no = excluded.project_commit_no",
-                            values_tuple,
-                        )
-                    else:
-                        connection.execute(
-                            f"INSERT INTO {auxiliary.table.value}({columns_sql}) "
-                            f"VALUES ({placeholders})",
-                            values_tuple,
-                        )
+                        continue
+                    values_tuple = tuple(
+                        auxiliary.values[column]
+                        for column in write_auxiliary_specs[
+                            auxiliary.table
+                        ].columns
+                    )
+                    connection.execute(
+                        "INSERT INTO capture_scope_annotation_head("
+                        "annotation_id, revision, payload_digest, project_commit_no"
+                        ") VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(annotation_id) DO UPDATE SET "
+                        "revision = excluded.revision, "
+                        "payload_digest = excluded.payload_digest, "
+                        "project_commit_no = excluded.project_commit_no",
+                        values_tuple,
+                    )
                 for advance in prepared_head_advances:
                     connection.execute(
                         "INSERT INTO evidence_item_head("
@@ -24747,6 +29451,7 @@ class WorkspaceStore:
                 )
 
                 dependency_projection: _CurrentDependencyProjection | None = None
+                coverage_commitment: _CaptureCoverageCommitment | None = None
                 transition_body = {
                     "sequence_no": sequence_no,
                     "project_id": self.project_id,
@@ -24755,7 +29460,7 @@ class WorkspaceStore:
                     "command_kind": command_kind,
                     "request_digest": bound_request.sha256,
                     "actor": actor,
-                    "writer_epoch": lease.epoch,
+                    "writer_epoch": effective_lease.epoch,
                     "changed_heads": [reference.key for reference in changed_heads],
                     "auxiliary_writes_digest": auxiliary_writes_digest,
                     "evidence_head_advances_digest": (
@@ -24788,6 +29493,26 @@ class WorkspaceStore:
                     )
                     transition_body["current_dependency_entry_count"] = (
                         dependency_projection.entry_count
+                    )
+                    coverage_mutation = _CaptureCoverageMutation(
+                        connection,
+                        project_id=self.project_id,
+                        commitment=_capture_coverage_commitment_at_cut(
+                            connection,
+                            project_id=self.project_id,
+                            project_commit_no=current_commit,
+                        ),
+                    )
+                    _apply_capture_coverage_changes(
+                        coverage_mutation,
+                        coverage_changes,
+                    )
+                    coverage_commitment = coverage_mutation.finish(persist=True)
+                    transition_body["capture_coverage_root_digest"] = (
+                        coverage_commitment.root_digest
+                    )
+                    transition_body["capture_coverage_entry_count"] = (
+                        coverage_commitment.entry_count
                     )
                 transition_digest = _digest(canonical_json_bytes(transition_body))
                 connection.execute(
@@ -24835,7 +29560,7 @@ class WorkspaceStore:
                         command_kind,
                         bound_request.sha256,
                         actor,
-                        lease.epoch,
+                        effective_lease.epoch,
                         changed_heads_json.text,
                         auxiliary_writes_payload.text,
                         auxiliary_writes_digest,
@@ -24853,7 +29578,7 @@ class WorkspaceStore:
                     command_id=command_id,
                     actor=actor,
                     request_digest=bound_request.sha256,
-                    writer_epoch=lease.epoch,
+                    writer_epoch=effective_lease.epoch,
                     result_payload=result_payload,
                     project_commit_no=commit_no,
                     created_at=now,
@@ -24863,14 +29588,22 @@ class WorkspaceStore:
                         raise WorkspaceIntegrityError(
                             "root6 command lacks its current dependency projection"
                         )
+                    if coverage_commitment is None:
+                        raise WorkspaceIntegrityError(
+                            "root6 command lacks its Capture coverage projection"
+                        )
                     connection.execute(
                         "UPDATE transition_journal SET changed_head_rows_json = ?, "
                         "current_dependency_root_digest = ?, "
-                        "current_dependency_entry_count = ? WHERE command_id = ?",
+                        "current_dependency_entry_count = ?, "
+                        "capture_coverage_root_digest = ?, "
+                        "capture_coverage_entry_count = ? WHERE command_id = ?",
                         (
                             changed_head_rows.text,
                             dependency_projection.root_digest,
                             dependency_projection.entry_count,
+                            coverage_commitment.root_digest,
+                            coverage_commitment.entry_count,
                             command_id,
                         ),
                     )
@@ -24909,7 +29642,7 @@ class WorkspaceStore:
 
         outcome = CommandOutcome(
             command_id=command_id,
-            writer_epoch=lease.epoch,
+            writer_epoch=effective_lease.epoch,
             replayed=False,
             project_commit=commit_no,
             root_digest=root_digest,
@@ -24917,12 +29650,29 @@ class WorkspaceStore:
             changed_heads=changed_heads,
             result=_object_from_json(result_payload.text),
         )
+        if writer_claimed:
+            self._observe_event(
+                EventKind.WRITER_EPOCH_CHANGED,
+                {
+                    "project_id": self.project_id,
+                    "writer_epoch": effective_lease.epoch,
+                    "status": "active",
+                },
+            )
+            self._observe_event(
+                EventKind.WRITER_LIFECYCLE_CHANGED,
+                {
+                    "project_id": self.project_id,
+                    "writer_epoch": effective_lease.epoch,
+                    "status": "active",
+                },
+            )
         self._observe_event(
             EventKind.COMMAND_ACCEPTED,
             {
                 "project_id": self.project_id,
                 "command_id": command_id,
-                "writer_epoch": lease.epoch,
+                "writer_epoch": effective_lease.epoch,
                 "project_commit": commit_no,
                 "status": "accepted",
             },
@@ -24932,7 +29682,7 @@ class WorkspaceStore:
             {
                 "project_id": self.project_id,
                 "command_id": command_id,
-                "writer_epoch": lease.epoch,
+                "writer_epoch": effective_lease.epoch,
                 "project_commit": commit_no,
                 "root_digest": root_digest,
                 "status": "committed",
@@ -25935,6 +30685,22 @@ class WorkspaceStore:
                 }
             )
 
+
+    def validate_mission_host_store_cut(
+        self,
+        expected_cut: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Validate one private Host cut in a held, effect-free Store snapshot."""
+
+        cut = _validated_mission_host_store_cut(expected_cut)
+        with self._connection(read_only=True) as connection:
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
+            metadata = self._metadata(connection)
+            if int(metadata["root_digest_version"]) == 6:
+                self._verify_current_boundary(connection)
+            _require_mission_host_store_cut(metadata, cut)
+        return cut
 
     def read_metadata(self) -> Mapping[str, Any]:
         with self._connection(read_only=True) as connection:
@@ -28237,6 +33003,12 @@ class WorkspaceStore:
                         source_commit_no=None if root6_start == 0 else root6_start - 1,
                         root5_cutover_project_commit=root5_cutover_project_commit,
                     )
+                    _verify_capture_coverage_projection_full(
+                        connection,
+                        project_id=self.project_id,
+                        journal_index=journal_index,
+                        root6_start_project_commit=root6_start,
+                    )
                     current_commit_no = int(metadata["current_project_commit"])
                     current_dependency_journals = (
                         journal_index.journals_by_commit.get(
@@ -28283,10 +33055,14 @@ class WorkspaceStore:
                             is None
                             or validated_journal.current_dependency_entry_count
                             is None
+                            or validated_journal.capture_coverage_root_digest
+                            is None
+                            or validated_journal.capture_coverage_entry_count
+                            is None
                         )
                     ):
                         raise WorkspaceIntegrityError(
-                            "root6 transition lacks typed-row or current-dependency bindings"
+                            "root6 transition lacks an exact typed-row or derived binding"
                         )
                     for binding in validated_journal.changed_head_rows or ():
                         reference = _parse_journal_revision_reference(binding["reference"])

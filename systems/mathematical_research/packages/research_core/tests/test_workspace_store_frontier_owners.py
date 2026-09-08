@@ -157,6 +157,7 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
             ),
             predecessor_checkpoint=None,
         )
+        authorization_metadata = store.read_metadata()
         store.authorize_executive_epoch(
             mission_id="mission.1",
             executive_epoch_id=self.executive_epoch_id,
@@ -165,6 +166,14 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
             command_id=f"{self.executive_epoch_id}.authorize",
             actor="frontier-owner-test",
             expected_canonical_authority_digest=authority_digest,
+            expected_mission_host_store_cut={
+                "project_commit": int(authorization_metadata["current_project_commit"]),
+                "current_root_digest": str(authorization_metadata["current_root_digest"]),
+                "transition_head_digest": authorization_metadata["transition_head_digest"],
+                "canonical_authority_digest": str(
+                    authorization_metadata["canonical_authority_digest"]
+                ),
+            },
         )
         bound = prepare_direct_executive_epoch_bound_event(
             executive_epoch_id=self.executive_epoch_id,

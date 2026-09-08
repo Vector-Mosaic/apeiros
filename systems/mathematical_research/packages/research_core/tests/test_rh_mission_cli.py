@@ -208,6 +208,9 @@ class RhMissionCliTests(unittest.TestCase):
                 "authorize_executive_epoch": {
                     "owner_method": "authorize_executive_epoch_from_owner"
                 },
+                "validate_suspended_epoch_cut": {
+                    "owner_method": "validate_suspended_epoch_cut_from_owner"
+                },
                 "bind_executive_epoch": {
                     "owner_method": "bind_executive_epoch_from_owner"
                 },
@@ -1971,6 +1974,18 @@ class RhMissionCliTests(unittest.TestCase):
                 }
 
             @staticmethod
+            def validate_suspended_epoch_cut_from_owner(
+                value: object,
+            ) -> dict[str, object]:
+                calls.append(("validate_suspended", value))
+                return {
+                    "executive_epoch_id": epoch_handle,
+                    "root_thread_id": "thread.root",
+                    "state": "bound",
+                    "cut_validated": True,
+                }
+
+            @staticmethod
             def bind_executive_epoch_from_owner(value: object) -> dict[str, object]:
                 calls.append(("bind", value))
                 return {
@@ -2039,11 +2054,22 @@ class RhMissionCliTests(unittest.TestCase):
                 }
 
         facade = Facade()
-        authorize_payload: dict[str, object] = {}
+        authorize_payload: dict[str, object] = {
+            "expected_cut": {
+                "project_commit": 7,
+                "current_root_digest": "a" * 64,
+                "transition_head_digest": "b" * 64,
+                "canonical_authority_digest": "c" * 64,
+            }
+        }
         bind_payload: dict[str, object] = {
             "executiveEpochId": epoch_handle,
             "rootThreadId": "thread.root",
             "workspaceRoot": "C:\\rh-mission\\workspace",
+        }
+        suspended_payload: dict[str, object] = {
+            **bind_payload,
+            "expected_cut": authorize_payload["expected_cut"],
         }
         semantic_request = _request("orient", {})
         semantic_binding: dict[str, object] = {
@@ -2092,6 +2118,16 @@ class RhMissionCliTests(unittest.TestCase):
                 },
             ),
             (
+                "validate_suspended_epoch_cut",
+                suspended_payload,
+                {
+                    "executive_epoch_id": epoch_handle,
+                    "root_thread_id": "thread.root",
+                    "state": "bound",
+                    "cut_validated": True,
+                },
+            ),
+            (
                 "bind_executive_epoch",
                 bind_payload,
                 {"executive_epoch_id": epoch_handle, "state": "bound"},
@@ -2137,6 +2173,7 @@ class RhMissionCliTests(unittest.TestCase):
             calls,
             [
                 ("authorize", authorize_payload),
+                ("validate_suspended", suspended_payload),
                 ("bind", bind_payload),
                 (
                     "execute",
@@ -3436,7 +3473,17 @@ class RhMissionCliTests(unittest.TestCase):
     def test_host_snapshot_canonical_source_is_read_only_private_open_dependency(self) -> None:
         calls = []
         source = {"repo_root": str(REPO_ROOT.parent / ("b" * 40)), "release_sha": "b" * 40}
-        snapshot = {"schema_version": "mathematical_research.mission_host_snapshot.v2", "current_state": {"private": "unchanged"}, "executive_orientation": _orientation_result()["result"]["orientation"]}
+        snapshot = {
+            "schema_version": "mathematical_research.mission_host_snapshot.v3",
+            "authorization_cut": {
+                "project_commit": 7,
+                "current_root_digest": "a" * 64,
+                "transition_head_digest": "b" * 64,
+                "canonical_authority_digest": "c" * 64,
+            },
+            "current_state": {"private": "unchanged"},
+            "executive_orientation": _orientation_result()["result"]["orientation"],
+        }
         facade = SimpleNamespace(host_snapshot=lambda: calls.append("snapshot") or snapshot)
         with patch.object(TOOL, "load_canonical_snapshot") as loaded, patch.object(TOOL.MissionInterface, "open", return_value=facade) as opened:
             result = TOOL._dispatch_host_bridge_attempt(workspace_root="C:\\rh-mission\\workspace", project_id="project.rh", mission_id="mission.1", action="host_snapshot", payload={"canonical_source": source})

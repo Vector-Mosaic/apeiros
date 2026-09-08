@@ -37,8 +37,10 @@ import {
   type HistoricalReadGrantBinding,
   type DelegatedReadBinding,
   type JsonObject,
+  type MissionAuthorizationCut,
   type MissionOwnerBridge,
   type SemanticOperationBinding,
+  type SuspendedEpochCutInput,
 } from './mission-bridge.js'
 import {
   HOST_STATE_SCHEMA_VERSION,
@@ -643,7 +645,8 @@ class FakeOwnerBridge implements MissionOwnerBridge {
           authoring_epoch_id: checkpointDocument.authoring_epoch_id,
         }
     const snapshot = {
-      schema_version: 'mathematical_research.mission_host_snapshot.v2',
+      schema_version: 'mathematical_research.mission_host_snapshot.v3',
+      authorization_cut: this.currentAuthorizationCut(),
       current_state: {
         schema_version: 'mathematical_research.mission_host_current_state.v1',
         project_id: 'project.riemann_hypothesis',
@@ -689,6 +692,8 @@ class FakeOwnerBridge implements MissionOwnerBridge {
     return this.snapshotTransform?.(snapshot) ?? snapshot
   }
   readonly authorizations: string[] = []
+  readonly authorizationCuts: MissionAuthorizationCut[] = []
+  readonly suspendedCutValidations: SuspendedEpochCutInput[] = []
   readonly bindings: BindExecutiveEpochInput[] = []
   readonly bindingSignals: AbortSignal[] = []
   readonly semantics: Array<{ request: unknown; binding: SemanticOperationBinding }> = []
@@ -765,7 +770,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
   missionExecutionPolicy: JsonObject = structuredClone(MISSION_EXECUTION_POLICY)
   onReconstructStarted: (() => void) | null = null
   onHostSnapshotStarted: (() => void) | null = null
-  onAuthorize: (() => void) | null = null
+  onAuthorize: ((expectedCut: MissionAuthorizationCut) => void) | null = null
   onBind: ((input: BindExecutiveEpochInput) => void) | null = null
   formalAttemptState: 'succeeded' | 'failed' = 'succeeded'
   recoveryRawCaptures: JsonObject[] = []
@@ -795,8 +800,11 @@ class FakeOwnerBridge implements MissionOwnerBridge {
   ])
   private recoveryCut: JsonObject | null = null
   private latestExecutiveEpoch: JsonObject | null = null
+  private authorizationOriginCut: MissionAuthorizationCut | null = null
   private checkpointPreterminalEpoch: JsonObject | null = null
   private observedProjectCommit = 0
+  private currentRootDigest = 'd'.repeat(64)
+  private transitionHeadDigest: string | null = null
   private readonly missionReference: JsonObject = {
     kind: 'mission',
     identity: 'mission.example.rh.fixture6',
@@ -835,7 +843,31 @@ class FakeOwnerBridge implements MissionOwnerBridge {
 
   private nextProjectCommit(): number {
     this.observedProjectCommit += 1
+    this.currentRootDigest = createHash('sha256')
+      .update(`test-root:${this.observedProjectCommit}`)
+      .digest('hex')
+    this.transitionHeadDigest = createHash('sha256')
+      .update(`test-transition:${this.observedProjectCommit}`)
+      .digest('hex')
     return this.observedProjectCommit
+  }
+
+  private currentAuthorizationCut(): MissionAuthorizationCut {
+    return {
+      project_commit: this.observedProjectCommit,
+      current_root_digest: this.currentRootDigest,
+      transition_head_digest: this.transitionHeadDigest,
+      canonical_authority_digest: 'c'.repeat(64),
+    }
+  }
+
+  advanceStoreCut(): MissionAuthorizationCut {
+    this.nextProjectCommit()
+    return this.currentAuthorizationCut()
+  }
+
+  authorizationCut(): MissionAuthorizationCut {
+    return structuredClone(this.currentAuthorizationCut())
   }
 
   private requireExactSyntheticEvidenceRefs(
@@ -1081,10 +1113,33 @@ class FakeOwnerBridge implements MissionOwnerBridge {
     })
   }
 
-  async authorizeExecutiveEpoch(): Promise<JsonObject> {
-    this.onAuthorize?.()
+  async authorizeExecutiveEpoch(
+    expectedCut: MissionAuthorizationCut,
+  ): Promise<JsonObject> {
+    this.authorizationCuts.push(structuredClone(expectedCut))
+    if (
+      isRecordForTest(this.latestExecutiveEpoch) &&
+      this.latestExecutiveEpoch.state === 'authorized' &&
+      this.latestExecutiveEpoch.goal_thread_id === null &&
+      this.authorizationOriginCut !== null &&
+      stableJsonForTest(expectedCut) === stableJsonForTest(this.authorizationOriginCut)
+    ) {
+      return {
+        executive_epoch_id: String(this.latestExecutiveEpoch.executive_epoch_id),
+        state: 'authorized',
+      }
+    }
+    this.onAuthorize?.(expectedCut)
+    if (stableJsonForTest(expectedCut) !== stableJsonForTest(this.currentAuthorizationCut())) {
+      throw new MissionBridgeError(
+        'simulated stale Mission Host Store cut',
+        2,
+        [{ code: 'mission_host_store_cut_stale' }],
+      )
+    }
     const executiveEpochId = `epoch.${this.authorizations.length}`
     this.authorizations.push(executiveEpochId)
+    this.authorizationOriginCut = structuredClone(expectedCut)
     const projectCommit = this.nextProjectCommit()
     this.latestExecutiveEpoch = {
       executive_epoch_id: executiveEpochId,
@@ -1101,6 +1156,36 @@ class FakeOwnerBridge implements MissionOwnerBridge {
     return {
       executive_epoch_id: executiveEpochId,
       state: 'authorized',
+    }
+  }
+
+  async validateSuspendedEpochCut(input: SuspendedEpochCutInput): Promise<JsonObject> {
+    this.suspendedCutValidations.push(structuredClone(input))
+    const latest = this.latestExecutiveEpoch
+    const exactBinding = this.bindings.some((binding) =>
+      binding.executiveEpochId === input.executiveEpochId &&
+      binding.rootThreadId === input.rootThreadId &&
+      binding.workspaceRoot === input.workspaceRoot
+    )
+    if (
+      stableJsonForTest(input.expectedCut) !== stableJsonForTest(this.currentAuthorizationCut()) ||
+      !isRecordForTest(latest) ||
+      latest.state !== 'bound' ||
+      latest.executive_epoch_id !== input.executiveEpochId ||
+      latest.goal_thread_id !== input.rootThreadId ||
+      !exactBinding
+    ) {
+      throw new MissionBridgeError(
+        'simulated stale suspended Mission Host Store cut',
+        2,
+        [{ code: 'mission_host_store_cut_stale' }],
+      )
+    }
+    return {
+      executive_epoch_id: input.executiveEpochId,
+      root_thread_id: input.rootThreadId,
+      state: 'bound',
+      cut_validated: true,
     }
   }
 
@@ -4177,6 +4262,7 @@ class ScriptedBoundaryFactory implements CodexEpochBoundaryFactory {
   onLargePageDescriptor:
     ((descriptor: LargePageDescriptor) => Promise<void> | void) | null = null
   mutateDelegatedPageCustody: ((handle: string) => (() => void)) | null = null
+  onCreate: ((boundary: ScriptedBoundary) => void) | null = null
   private sequence = 0
 
   constructor(
@@ -4221,6 +4307,7 @@ class ScriptedBoundaryFactory implements CodexEpochBoundaryFactory {
       })
       return originalResume(threadId, request)
     }
+    this.onCreate?.(boundary)
     return boundary as unknown as CodexEpochBoundary
   }
 }
@@ -4988,6 +5075,7 @@ test('Host continuity excludes historical failure and output panoramas from the 
     const state = raw.current_state as JsonObject
     const baseline = (state.checkpoint as JsonObject).project_commit as number
     state.observed_project_commit = baseline + 20
+    ;(raw.authorization_cut as JsonObject).project_commit = baseline + 20
     state.latest_executive_epoch = { executive_epoch_id: 'epoch.failed.3',
       state: 'failed_before_checkpoint', goal_thread_id: 'thread.failed.3', last_event_project_commit: baseline + 3,
       checkpoint_ref: null, reconciliation: { stage: 'goal_runtime', failure_reason: 'operator_stop' } }
@@ -5239,17 +5327,9 @@ for (const mode of ['fresh', 'resume'] as const) {
   })
 }
 
-for (const mode of ['fresh', 'resume'] as const) {
-  test(`a stale ${mode} current-state cut is rejected before Goal allocation or boundary effects`, async () => {
-    const harness = await createHarness(
-      mode === 'resume'
-        ? [{ kind: 'usage_limited' }, { kind: 'semantic_stop' }]
-        : [{ kind: 'semantic_stop' }],
-    )
+test('a stale fresh current-state cut is rejected before Goal allocation or boundary effects', async () => {
+    const harness = await createHarness([{ kind: 'semantic_stop' }])
     try {
-      if (mode === 'resume') {
-        assert.equal((await createHost(harness).run()).status, 'usage_limited')
-      }
       const before = structuredClone(harness.store.state)
       const saves = harness.store.saves.length
       const allocations = harness.allocatedWorkspaces.length
@@ -5263,6 +5343,10 @@ for (const mode of ['fresh', 'resume'] as const) {
           const currentState = snapshot.current_state as JsonObject
           currentState.observed_project_commit =
             Number(currentState.observed_project_commit) + 1
+          const cut = snapshot.authorization_cut as JsonObject
+          cut.project_commit = Number(cut.project_commit) + 1
+          cut.current_root_digest = 'e'.repeat(64)
+          cut.transition_head_digest = 'f'.repeat(64)
         }
         return snapshot
       }
@@ -5280,14 +5364,197 @@ for (const mode of ['fresh', 'resume'] as const) {
       assert.equal(harness.boundaryFactory.resumeRequests.length, resumes)
       assert.deepEqual(harness.bridge.failures, [])
       assert.equal(harness.bridge.reconstructCalls, 0)
-      if (mode === 'resume') {
-        assert.equal(harness.store.state.activeGoal?.phase, 'suspended')
-      }
     } finally {
       await cleanup(harness)
     }
   })
-}
+
+test('a suspended cut that moves after boundary creation rebuilds once and resumes only the fresh request', async () => {
+  const harness = await createHarness([
+    { kind: 'usage_limited' },
+    { kind: 'semantic_stop' },
+  ])
+  try {
+    assert.equal((await createHost(harness).run()).status, 'usage_limited')
+    const allocations = harness.allocatedWorkspaces.length
+    const authorizations = harness.bridge.authorizations.length
+    const resumes = harness.boundaryFactory.resumeRequests.length
+    const validationStart = harness.bridge.suspendedCutValidations.length
+    const cutA = harness.bridge.authorizationCut()
+    let cutB: MissionAuthorizationCut | null = null
+    harness.boundaryFactory.onCreate = () => {
+      if (cutB === null) {
+        harness.bridge.setContinuation('pause')
+        cutB = harness.bridge.advanceStoreCut()
+      }
+    }
+
+    const result = await createHost(harness).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.ok(cutB !== null)
+    assert.deepEqual(
+      harness.bridge.suspendedCutValidations
+        .slice(validationStart)
+        .map(({ expectedCut }) => expectedCut),
+      [cutA, cutA, cutB, cutB],
+    )
+    assert.equal(harness.allocatedWorkspaces.length, allocations)
+    assert.equal(harness.bridge.authorizations.length, authorizations)
+    assert.equal(harness.boundaryFactory.resumeRequests.length, resumes + 1)
+    const resumed = harness.boundaryFactory.resumeRequests.at(-1)
+    assert.equal(
+      instructionJson(
+        String(resumed?.request.developerInstructions),
+        'executive_orientation',
+      ).current_strategy instanceof Object,
+      true,
+    )
+    assert.equal(
+      (instructionJson(
+        String(resumed?.request.developerInstructions),
+        'executive_orientation',
+      ).current_strategy as JsonObject).mission_continuation,
+      'pause',
+    )
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.deepEqual(harness.bridge.failures, [])
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('stale authorization cut discards only its local plan and retries once through ordinary gates', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  let attempts = 0
+  let cutB: MissionAuthorizationCut | null = null
+  harness.bridge.onAuthorize = () => {
+    attempts += 1
+    if (attempts === 1) {
+      harness.bridge.setContinuation('pause')
+      cutB = harness.bridge.advanceStoreCut()
+    }
+  }
+  try {
+    const result = await createHost(harness).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(harness.bridge.authorizationCuts.length, 2)
+    assert.notDeepEqual(
+      harness.bridge.authorizationCuts[0],
+      harness.bridge.authorizationCuts[1],
+    )
+    assert.deepEqual(harness.bridge.authorizationCuts[1], cutB)
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
+    assert.equal(harness.allocatedWorkspaces.length, 1)
+    assert.equal(harness.boundaryFactory.boundaries.length, 1)
+    const orientation = instructionJson(
+      String(harness.boundaryFactory.requests[0]?.developerInstructions),
+      'executive_orientation',
+    )
+    assert.equal(
+      (orientation.current_strategy as JsonObject).mission_continuation,
+      'pause',
+    )
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.deepEqual(harness.bridge.failures, [])
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('stale authorization cut stops after one ordinary fresh retry', async () => {
+  const harness = await createHarness([])
+  harness.bridge.onAuthorize = () => {
+    harness.bridge.advanceStoreCut()
+  }
+  try {
+    await assert.rejects(
+      createHost(harness).run(),
+      /changed again during the one ordinary pre-effect retry/,
+    )
+    assert.equal(harness.bridge.authorizationCuts.length, 2)
+    assert.deepEqual(harness.bridge.authorizations, [])
+    assert.deepEqual(harness.allocatedWorkspaces, [])
+    assert.deepEqual(harness.boundaryFactory.boundaries, [])
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.deepEqual(harness.bridge.failures, [])
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('stale authorization cut never adopts a concurrently active owner Epoch', async () => {
+  const harness = await createHarness([])
+  harness.bridge.onAuthorize = () => {
+    const cut = harness.bridge.advanceStoreCut()
+    harness.bridge.nextLatestExecutiveEpochOverride = {
+      executive_epoch_id: 'epoch.concurrent-owner',
+      state: 'authorized',
+      goal_thread_id: null,
+      last_event_project_commit: cut.project_commit,
+      checkpoint_ref: null,
+      reconciliation: null,
+    }
+  }
+  try {
+    await assert.rejects(
+      createHost(harness).run(),
+      /changed to an active Executive Epoch/,
+    )
+    assert.equal(harness.bridge.authorizationCuts.length, 1)
+    assert.deepEqual(harness.bridge.authorizations, [])
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.deepEqual(harness.allocatedWorkspaces, [])
+    assert.deepEqual(harness.boundaryFactory.boundaries, [])
+    assert.equal(harness.store.state.activeGoal, null)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('terminal owner history after a stale cut still permits the one fresh retry', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  let attempts = 0
+  harness.bridge.onAuthorize = () => {
+    attempts += 1
+    if (attempts === 1) {
+      harness.bridge.seedFailure(null, 'concurrent_terminal_history', 'epoch.concurrent-terminal')
+    }
+  }
+  try {
+    const result = await createHost(harness).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(harness.bridge.authorizationCuts.length, 2)
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
+    assert.equal(harness.allocatedWorkspaces.length, 1)
+    assert.equal(harness.boundaryFactory.boundaries.length, 1)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('a fresh closeout discovered after stale authorization stops before retry effects', async () => {
+  const harness = await createHarness([])
+  harness.bridge.onAuthorize = () => {
+    harness.bridge.onAuthorize = null
+    harness.bridge.setContinuation('closeout')
+    harness.bridge.advanceStoreCut()
+  }
+  try {
+    const result = await createHost(harness).run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(harness.bridge.authorizationCuts.length, 1)
+    assert.deepEqual(harness.bridge.authorizations, [])
+    assert.deepEqual(harness.allocatedWorkspaces, [])
+    assert.deepEqual(harness.boundaryFactory.boundaries, [])
+    assert.equal(harness.store.state.activeGoal, null)
+  } finally {
+    await cleanup(harness)
+  }
+})
 
 test('local compatibility uses exact catalog allowance and one resolved base template, not a tokenizer estimate', async () => {
   const harness = await createHarness([])
@@ -5369,7 +5636,7 @@ test('workspace allocation failure releases only its durable exact empty planned
   harness.allocateWorkspace = async (prospectivePath) => {
     assert.ok(prospectivePath)
     plannedWorkspace = await originalAllocate(prospectivePath)
-    assert.equal(harness.store.state.activeGoal?.phase, 'planned')
+    assert.equal(harness.store.state.activeGoal?.phase, 'authorized')
     assert.equal(harness.store.state.activeGoal?.workspaceRoot, plannedWorkspace)
     assert.deepEqual(await fs.promises.readdir(plannedWorkspace), [])
     throw new Error('simulated allocation failure after exact directory creation')
@@ -5383,7 +5650,7 @@ test('workspace allocation failure releases only its durable exact empty planned
     assert.ok(plannedWorkspace)
     assert.equal(fs.existsSync(plannedWorkspace), false)
     assert.equal(harness.store.state.activeGoal, null)
-    assert.deepEqual(harness.bridge.authorizations, [])
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
     assert.deepEqual(harness.boundaryFactory.boundaries, [])
   } finally {
     await cleanup(harness)
@@ -6074,8 +6341,8 @@ test('single-epoch canary rejects a stale predecessor terminal returned by an un
     assert.equal(result.status, 'stopped_semantically')
     assert.equal(consumeCalls, 0)
     assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
-    assert.equal(harness.allocatedWorkspaces.length, 1)
-    assert.equal(harness.boundaryFactory.boundaries.length, 1)
+    assert.equal(harness.allocatedWorkspaces.length, 0)
+    assert.equal(harness.boundaryFactory.boundaries.length, 0)
     assert.equal(harness.boundaryFactory.requests.length, 0)
     assert.equal(harness.store.state.activeGoal, null)
   } finally {
@@ -6503,6 +6770,151 @@ test('real TypeScript Host completes Python formal reconciliation before checkpo
   }
 })
 
+test('real TypeScript Host rejects Python cut A before allocation and launches only refreshed cut B', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  const pythonPath = resolvePythonExecutable()
+  const concurrentWorkspaceRoot = path.join(harness.root, 'concurrent-goal')
+  const strategyBMarker = 'Concurrent owner Strategy B is the only fresh launch ground.'
+  let cutB: MissionAuthorizationCut | null = null
+  let staleRejected = false
+  try {
+    await fs.promises.writeFile(
+      path.join(harness.config.repoRoot, '.vector-mosaic-rh-mission-release.json'),
+      JSON.stringify({
+        schema_version: 'wc.rh_mission_host_release.v1',
+        release_sha: harness.config.releaseSha,
+        bundle_sha256: '7'.repeat(64),
+        bundle_size: 4096,
+        node_version: process.version,
+        pnpm_version: '10.16.1',
+        codex_version: 'codex-cli 0.153.4',
+        service_package: '@workstation-control/rh-mission-host',
+      }),
+    )
+    await fs.promises.rmdir(harness.config.missionWorkspaceRoot)
+    await fs.promises.mkdir(concurrentWorkspaceRoot)
+    initializeRealMissionWorkspace(
+      pythonPath,
+      harness.config.missionWorkspaceRoot,
+      harness.config.projectId,
+      harness.config.missionId,
+      harness.config.releaseSha,
+    )
+    const config: MissionHostConfig = {
+      ...harness.config,
+      pythonPath,
+      codexCliPath: process.execPath,
+      missionScriptPath: path.join(SOURCE_REPO_ROOT, 'scripts', 'tools', 'rh_mission.py'),
+    }
+    const bridge = new PythonMissionBridge(config)
+    const authorize = bridge.authorizeExecutiveEpoch.bind(bridge)
+    let hostAuthorizationAttempts = 0
+    bridge.authorizeExecutiveEpoch = async (expectedCut, signal) => {
+      hostAuthorizationAttempts += 1
+      if (hostAuthorizationAttempts === 1) {
+        assert.equal(harness.store.state.activeGoal?.phase, 'planned')
+        assert.deepEqual(harness.allocatedWorkspaces, [])
+        assert.deepEqual(harness.boundaryFactory.boundaries, [])
+        assert.deepEqual(harness.boundaryFactory.requests, [])
+
+        const concurrent = await authorize(expectedCut)
+        const concurrentEpochId = String(concurrent.executive_epoch_id)
+        const concurrentRootThreadId = 'thread.concurrent-cut-b'
+        await bridge.bindExecutiveEpoch({
+          executiveEpochId: concurrentEpochId,
+          rootThreadId: concurrentRootThreadId,
+          workspaceRoot: concurrentWorkspaceRoot,
+        })
+        const binding = {
+          executiveEpochId: concurrentEpochId,
+          rootThreadId: concurrentRootThreadId,
+        }
+        const strategy = await bridge.executeSemanticOperation({
+          schema_version: 'mathematical_research.mission_semantic_request.v1',
+          operation: 'record_strategy',
+          input: {
+            mission_continuation: 'continue',
+            integrated_comparison: strategyBMarker,
+            reconsideration_conditions: [
+              { condition: 'Reconsider only if the exact current owner facts change.' },
+            ],
+          },
+        }, binding)
+        assert.equal(strategy.status, 'completed')
+        const checkpoint = await bridge.executeSemanticOperation({
+          schema_version: 'mathematical_research.mission_semantic_request.v1',
+          operation: 'checkpoint',
+          input: {},
+        }, binding)
+        assert.equal(checkpoint.status, 'completed')
+        const refreshed = await bridge.hostSnapshot()
+        cutB = refreshed.authorization_cut as MissionAuthorizationCut
+
+        try {
+          await authorize(expectedCut, signal)
+          assert.fail('cut A authorization unexpectedly succeeded after Strategy B')
+        } catch (error) {
+          assert.ok(error instanceof MissionBridgeError)
+          assert.deepEqual(
+            error.ownerErrors.map((item) => (item as Record<string, unknown>).code),
+            ['mission_host_store_cut_stale'],
+          )
+          const afterRejected = await bridge.hostSnapshot()
+          const latest = (afterRejected.current_state as JsonObject)
+            .latest_executive_epoch as JsonObject
+          assert.equal(latest.executive_epoch_id, concurrentEpochId)
+          assert.equal(latest.state, 'checkpointed')
+          assert.deepEqual(harness.allocatedWorkspaces, [])
+          assert.deepEqual(harness.boundaryFactory.boundaries, [])
+          assert.deepEqual(harness.boundaryFactory.requests, [])
+          staleRejected = true
+          throw error
+        }
+      }
+      assert.equal(staleRejected, true)
+      assert.deepEqual(expectedCut, cutB)
+      return authorize(expectedCut, signal)
+    }
+    harness.boundaryFactory.onCreate = () => {
+      assert.equal(staleRejected, true)
+    }
+    const allocateWorkspace = async (prospectivePath?: string): Promise<string> => {
+      assert.equal(staleRejected, true)
+      return harness.allocateWorkspace(prospectivePath)
+    }
+    const host = new MissionHost(
+      config,
+      () => bridge,
+      harness.boundaryFactory,
+      harness.store,
+      async () => {},
+      allocateWorkspace,
+    )
+
+    const result = await host.run()
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(hostAuthorizationAttempts, 2)
+    assert.equal(harness.allocatedWorkspaces.length, 1)
+    assert.equal(harness.boundaryFactory.boundaries.length, 1)
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+    const orientation = instructionJson(
+      String(harness.boundaryFactory.requests[0]?.developerInstructions),
+      'executive_orientation',
+    )
+    assert.equal(
+      (orientation.current_strategy as JsonObject).integrated_comparison,
+      strategyBMarker,
+    )
+    assert.equal(harness.store.state.activeGoal, null)
+  } finally {
+    if (process.platform === 'win32') {
+      await makeFixtureTreeWritable(harness.root)
+    }
+    await cleanup(harness)
+  }
+})
+
 test('Mission-selected capability families reach the Goal boundary exactly', async () => {
   const harness = await createHarness([{ kind: 'semantic_stop' }])
   try {
@@ -6858,7 +7270,7 @@ test('explicit Host start does not reopen a Strategy closeout', async () => {
 
 test('lost Host state terminalizes an owner-authorized epoch without inventing a Goal', async () => {
   const harness = await createHarness([])
-  await harness.bridge.authorizeExecutiveEpoch()
+  await harness.bridge.authorizeExecutiveEpoch(harness.bridge.authorizationCut())
   harness.bridge.setContinuation('closeout')
   try {
     const result = await createHost(harness).run()
@@ -6884,7 +7296,7 @@ test('restart recovers a materialized root from its unique Goal workspace before
     { kind: 'recovery', discoverMaterializedStart: true },
   ])
   const workspaceRoot = await harness.allocateWorkspace()
-  await harness.bridge.authorizeExecutiveEpoch()
+  await harness.bridge.authorizeExecutiveEpoch(harness.bridge.authorizationCut())
   harness.store.state.activeGoal = {
     phase: 'authorized',
     threadId: null,
@@ -6919,7 +7331,7 @@ test('restart recovers a materialized root from its unique Goal workspace before
 test('lost Host workspace refuses to launch over an already-bound owner epoch', async () => {
   const harness = await createHarness([])
   const workspaceRoot = await harness.allocateWorkspace()
-  await harness.bridge.authorizeExecutiveEpoch()
+  await harness.bridge.authorizeExecutiveEpoch(harness.bridge.authorizationCut())
   await harness.bridge.bindExecutiveEpoch({
     executiveEpochId: 'epoch.0',
     rootThreadId: 'thread.owner-bound',
@@ -6955,7 +7367,7 @@ test('inactive fenced Mission stops before Host plans or authorizes another epoc
 
 test('inactive Mission still terminalizes an authorization orphan before stopping', async () => {
   const harness = await createHarness([])
-  await harness.bridge.authorizeExecutiveEpoch()
+  await harness.bridge.authorizeExecutiveEpoch(harness.bridge.authorizationCut())
   harness.bridge.setMissionState('held', false, 'revoked')
   try {
     const result = await createHost(harness).run()
@@ -7813,6 +8225,31 @@ test('operator cancellation drains a blocked initial current-state snapshot with
   }
 })
 
+test('operator cancellation after the durable local plan stops before owner authorization or Goal allocation', async () => {
+  const harness = await createHarness([])
+  const controller = new AbortController()
+  harness.store.deferSaves = true
+  try {
+    const running = createHost(harness).run(controller.signal)
+    await harness.store.waitForDeferredSaveCount(1)
+    controller.abort('operator_stop')
+    harness.store.resolveLastDeferredSave()
+    await harness.store.waitForDeferredSaveCount(1)
+    harness.store.resolveLastDeferredSave()
+
+    const result = await running
+
+    assert.equal(result.status, 'operator_stopped')
+    assert.deepEqual(harness.bridge.authorizationCuts, [])
+    assert.deepEqual(harness.bridge.authorizations, [])
+    assert.deepEqual(harness.allocatedWorkspaces, [])
+    assert.deepEqual(harness.boundaryFactory.requests, [])
+    assert.equal(harness.store.state.activeGoal, null)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
 test('explicit force-stop reason remains distinct while draining an owner operation', async () => {
   const harness = await createHarness([])
   harness.bridge.blockHostSnapshotResponse = true
@@ -7839,7 +8276,7 @@ test('initial current-state snapshot cancellation suspends a persisted bound Goa
   const harness = await createHarness([])
   const threadId = 'thread.persisted-initial-stop'
   const workspaceRoot = await harness.allocateWorkspace()
-  const authorized = await harness.bridge.authorizeExecutiveEpoch()
+  const authorized = await harness.bridge.authorizeExecutiveEpoch(harness.bridge.authorizationCut())
   const executiveEpochId = String(authorized.executive_epoch_id)
   await harness.bridge.bindExecutiveEpoch({ executiveEpochId, rootThreadId: threadId, workspaceRoot })
   harness.store.state = {
@@ -7892,7 +8329,7 @@ test('force during initial current-state snapshot terminalizes the persisted bou
   const harness = await createHarness([])
   const threadId = 'thread.persisted-initial-force'
   const workspaceRoot = await harness.allocateWorkspace()
-  const authorized = await harness.bridge.authorizeExecutiveEpoch()
+  const authorized = await harness.bridge.authorizeExecutiveEpoch(harness.bridge.authorizationCut())
   const executiveEpochId = String(authorized.executive_epoch_id)
   await harness.bridge.bindExecutiveEpoch({ executiveEpochId, rootThreadId: threadId, workspaceRoot })
   harness.store.state = {
@@ -7950,7 +8387,7 @@ test('initial cancellation reconciles a late materialized root from persisted au
         { kind: 'recovery', discoverMaterializedStart: true },
       ])
       const workspaceRoot = await harness.allocateWorkspace()
-      const authorized = await harness.bridge.authorizeExecutiveEpoch()
+      const authorized = await harness.bridge.authorizeExecutiveEpoch(harness.bridge.authorizationCut())
       const executiveEpochId = String(authorized.executive_epoch_id)
       harness.store.state = {
         ...freshState(harness.config),
@@ -8012,7 +8449,7 @@ test('cancellation during persisted recovery boundary startup still suspends the
   const harness = await createHarness([])
   const threadId = 'thread.persisted-boundary-start'
   const workspaceRoot = await harness.allocateWorkspace()
-  const authorized = await harness.bridge.authorizeExecutiveEpoch()
+  const authorized = await harness.bridge.authorizeExecutiveEpoch(harness.bridge.authorizationCut())
   const executiveEpochId = String(authorized.executive_epoch_id)
   await harness.bridge.bindExecutiveEpoch({ executiveEpochId, rootThreadId: threadId, workspaceRoot })
   harness.store.state = {
@@ -8069,7 +8506,7 @@ test('cancellation during suspended exact-thread resume leaves that suspension i
   const harness = await createHarness([])
   const threadId = 'thread.persisted-resume-start'
   const workspaceRoot = await harness.allocateWorkspace()
-  const authorized = await harness.bridge.authorizeExecutiveEpoch()
+  const authorized = await harness.bridge.authorizeExecutiveEpoch(harness.bridge.authorizationCut())
   const executiveEpochId = String(authorized.executive_epoch_id)
   await harness.bridge.bindExecutiveEpoch({ executiveEpochId, rootThreadId: threadId, workspaceRoot })
   harness.store.state = {
@@ -8134,9 +8571,10 @@ test('operator cancellation reaches boundary startup and pre-identity Goal start
         assert.equal(result.status, 'operator_stopped')
         assert.equal(boundaryFactory.boundary?.stopCount, 1)
         assert.deepEqual(boundaryFactory.boundary?.stopCalls, [])
-        assert.equal(
-          harness.bridge.authorizations.length,
-          phase === 'start' ? 0 : 1,
+        assert.equal(harness.bridge.authorizations.length, 1)
+        assert.deepEqual(
+          harness.bridge.failures.map(({ reconciliation }) => reconciliation),
+          [{ stage: 'authorization_only', failure_reason: 'operator_stop' }],
         )
         assert.equal(harness.store.state.activeGoal, null)
       } finally {
@@ -8528,7 +8966,7 @@ test('a pending force marker terminalizes the retained suspension before a fresh
   const markerPath = path.join(harness.config.runtimeDir, 'force-stop.pending')
   const threadId = 'thread.pending-force-intent'
   const workspaceRoot = await harness.allocateWorkspace()
-  const authorized = await harness.bridge.authorizeExecutiveEpoch()
+  const authorized = await harness.bridge.authorizeExecutiveEpoch(harness.bridge.authorizationCut())
   const executiveEpochId = String(authorized.executive_epoch_id)
   await harness.bridge.bindExecutiveEpoch({ executiveEpochId, rootThreadId: threadId, workspaceRoot })
   harness.store.state = {
@@ -9732,7 +10170,7 @@ test('a later Host start resumes the exact operator-suspended thread and owner e
   try {
     const threadId = 'thread.operator-suspended'
     const workspaceRoot = await harness.allocateWorkspace()
-    const authorized = await harness.bridge.authorizeExecutiveEpoch()
+    const authorized = await harness.bridge.authorizeExecutiveEpoch(harness.bridge.authorizationCut())
     const executiveEpochId = String(authorized.executive_epoch_id)
     await harness.bridge.bindExecutiveEpoch({
       executiveEpochId,
@@ -9779,7 +10217,7 @@ test('restart preserves pre-marker crash-window pages and later resumes the exac
   try {
     const threadId = 'thread.interrupted-usage-suspension'
     const workspaceRoot = await harness.allocateWorkspace()
-    const authorized = await harness.bridge.authorizeExecutiveEpoch()
+    const authorized = await harness.bridge.authorizeExecutiveEpoch(harness.bridge.authorizationCut())
     const executiveEpochId = String(authorized.executive_epoch_id)
     await harness.bridge.bindExecutiveEpoch({
       executiveEpochId,
@@ -9931,7 +10369,7 @@ async function seedStoppedBoundEpoch(harness: Harness): Promise<{
 }> {
   const rootThreadId = 'thread.stopped-fatal-root'
   const workspaceRoot = await harness.allocateWorkspace()
-  const authorized = await harness.bridge.authorizeExecutiveEpoch()
+  const authorized = await harness.bridge.authorizeExecutiveEpoch(harness.bridge.authorizationCut())
   const executiveEpochId = String(authorized.executive_epoch_id)
   await harness.bridge.bindExecutiveEpoch({ executiveEpochId, rootThreadId, workspaceRoot })
   harness.store.state = {
@@ -9995,7 +10433,7 @@ test('real Python owner and Host preserve fatal history through explicit reautho
     }
     const predecessorWorkspace = await harness.allocateWorkspace()
     const predecessor = ownerFixture([
-      "epoch=interface.authorize_executive_epoch_from_owner({})['executive_epoch_id']",
+      "epoch=interface.authorize_executive_epoch_from_owner({'expected_cut':deep_thaw(interface.host_snapshot()['authorization_cut'])})['executive_epoch_id']",
       "interface.bind_executive_epoch_from_owner({'executiveEpochId':epoch,'rootThreadId':'thread.real-predecessor','workspaceRoot':input['workspace']})",
       "candidate=interface.execute_semantic_operation({'schema_version':'mathematical_research.mission_semantic_request.v1','operation':'record_candidate','input':{'candidate_id':'candidate:candidate.reauthorization-predecessor','proposal_kind':'lemma','exact_statement':'A synthetic retained predecessor has unchanged standing.','standing':{'status':'open','basis':'This provider-free fixture makes no proof claim.'}}},executive_epoch_id=epoch)",
       "assert candidate['status']=='completed', candidate",
@@ -10009,9 +10447,9 @@ test('real Python owner and Host preserve fatal history through explicit reautho
     let fences = 0
     let failedTerminals = 0
     const authorize = bridge.authorizeExecutiveEpoch.bind(bridge)
-    bridge.authorizeExecutiveEpoch = async (signal) => {
+    bridge.authorizeExecutiveEpoch = async (expectedCut, signal) => {
       authorizations += 1
-      return authorize(signal)
+      return authorize(expectedCut, signal)
     }
     const fence = bridge.fenceMission.bind(bridge)
     bridge.fenceMission = async (context, binding, signal) => {
@@ -10025,7 +10463,10 @@ test('real Python owner and Host preserve fatal history through explicit reautho
     }
     const rootThreadId = 'thread.real-held-revoked-root'
     const workspaceRoot = await harness.allocateWorkspace()
-    const authorization = await bridge.authorizeExecutiveEpoch()
+    const authorizationSnapshot = await bridge.hostSnapshot()
+    const authorization = await bridge.authorizeExecutiveEpoch(
+      authorizationSnapshot.authorization_cut as MissionAuthorizationCut,
+    )
     const executiveEpochId = String(authorization.executive_epoch_id)
     await bridge.bindExecutiveEpoch({ executiveEpochId, rootThreadId, workspaceRoot })
     const semanticRequest = (operation: string, input: JsonObject = {}): JsonObject => ({
@@ -10458,7 +10899,7 @@ test('restart reconciles an already-archived registered root and continues to a 
   ])
   const threadId = 'thread.archived-registered-root'
   const workspaceRoot = await harness.allocateWorkspace()
-  const authorized = await harness.bridge.authorizeExecutiveEpoch()
+  const authorized = await harness.bridge.authorizeExecutiveEpoch(harness.bridge.authorizationCut())
   const executiveEpochId = String(authorized.executive_epoch_id)
   await harness.bridge.bindExecutiveEpoch({ executiveEpochId, rootThreadId: threadId, workspaceRoot })
   harness.store.state = {
@@ -10576,7 +11017,7 @@ test('crash after Goal materialization but before owner bind contains the Goal a
   const harness = await createHarness([{ kind: 'recovery' }])
   const threadId = 'thread.pending-before-bind'
   const workspaceRoot = await harness.allocateWorkspace()
-  const authorized = await harness.bridge.authorizeExecutiveEpoch()
+  const authorized = await harness.bridge.authorizeExecutiveEpoch(harness.bridge.authorizationCut())
   const executiveEpochId = String(authorized.executive_epoch_id)
   harness.bridge.setContinuation('closeout')
   harness.store.state = {
@@ -10670,7 +11111,7 @@ test('restart recovers a durable Codex usage limit even when the Host marker was
   try {
     const threadId = 'thread.usage-crash'
     const workspaceRoot = await harness.allocateWorkspace()
-    const authorized = await harness.bridge.authorizeExecutiveEpoch()
+    const authorized = await harness.bridge.authorizeExecutiveEpoch(harness.bridge.authorizationCut())
     const executiveEpochId = String(authorized.executive_epoch_id)
     await harness.bridge.bindExecutiveEpoch({
       executiveEpochId,

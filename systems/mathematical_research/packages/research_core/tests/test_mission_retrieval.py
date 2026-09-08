@@ -6,6 +6,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
@@ -16,9 +17,17 @@ for path in (PACKAGE_ROOT, TEST_ROOT):
 
 import test_mission_interface_direct as fixtures
 from research_core.evidence_store import EvidenceCAS
+from research_core.json_support import canonical_json_bytes
+from research_core.mission_evidence import (
+    commit_capture_scope_annotation,
+    prepare_capture_scope_annotation,
+    read_capture_scope_annotation,
+)
 from research_core.mission_interface import MissionInterface
 from research_core.mission_operation_contract import (
-    CHECKPOINT, INTERPRET_MATERIAL, ORIENT, RECORD_STRATEGY, RETRIEVE, ROOT_RETRIEVE_MODES,
+    CHECKPOINT, INTERPRET_MATERIAL, ORIENT, RECORD_BRANCH, RECORD_CANDIDATE,
+    RECORD_CONTEXT,
+    RECORD_STRATEGY, RETRIEVE, ROOT_RETRIEVE_MODES,
     MissionOperationContractError, project_model_usage, validate_historical_read_request,
     validate_semantic_request, validate_semantic_result,
 )
@@ -107,6 +116,108 @@ class RootRetrievalTests(unittest.TestCase):
         self.assertEqual(observed, expected)
         self.assertEqual(result["completeness"], "exhausted")
 
+    def test_native_cursor_seals_owner_population_and_old_cut_across_later_writes(self):
+        epoch = self._start()
+        expected = self._query(epoch, "inventory")["items"]
+        result = self._query(epoch, "inventory", page_size=1)
+        observed = list(result["items"])
+
+        for candidate_id in ("candidate:aaa-after-cut", "candidate:zzz-after-cut"):
+            recorded = self._execute(
+                RECORD_CANDIDATE,
+                {
+                    "candidate_id": candidate_id,
+                    "proposal_kind": "lemma",
+                    "exact_statement": f"Later owner {candidate_id} is outside the cursor cut.",
+                    "standing": {
+                        "status": "open",
+                        "basis": "This fixture is created after the first retrieval page.",
+                    },
+                },
+                executive_epoch_id=epoch,
+            )
+            self.assertEqual(recorded["status"], "completed", recorded)
+        advanced = self._execute(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "continue",
+                "integrated_comparison": "Advance Strategy after the retrieval cut.",
+                "reconsideration_conditions": [
+                    {"condition": "Reconsider only on exact later evidence."}
+                ],
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(advanced["status"], "completed", advanced)
+
+        while result["next_cursor"] is not None:
+            result = self._query(
+                epoch,
+                "inventory",
+                page_size=1,
+                cursor=result["next_cursor"],
+            )
+            observed.extend(result["items"])
+        self.assertEqual(observed, expected)
+        self.assertNotIn(
+            "candidate:candidate.aaa-after-cut",
+            {item["id"] for item in observed},
+        )
+        self.assertNotIn(
+            "candidate:candidate.zzz-after-cut",
+            {item["id"] for item in observed},
+        )
+
+    def test_sparse_native_search_pages_count_returned_records_without_terminal_empty_page(self):
+        epoch = self._start()
+        expected_ids = []
+        for number in range(3):
+            recorded = self._execute(
+                RECORD_CANDIDATE,
+                {
+                    "candidate_id": f"candidate:candidate.sparse.{number}",
+                    "proposal_kind": "lemma",
+                    "exact_statement": f"sparse-page-needle-{number}",
+                    "standing": {
+                        "status": "open",
+                        "basis": "Exercise sparse returned-record paging.",
+                    },
+                },
+                executive_epoch_id=epoch,
+            )
+            self.assertEqual(recorded["status"], "completed", recorded)
+            expected_ids.append(f"candidate:candidate.sparse.{number}@1")
+
+        exact = self._query(
+            epoch,
+            "search",
+            query="sparse-page-needle",
+            page_size=3,
+        )
+        self.assertEqual([item["id"] for item in exact["items"]], expected_ids)
+        self.assertIsNone(exact["next_cursor"])
+
+        observed = []
+        page = self._query(
+            epoch,
+            "search",
+            query="sparse-page-needle",
+            page_size=1,
+        )
+        while True:
+            self.assertEqual(len(page["items"]), 1)
+            observed.extend(item["id"] for item in page["items"])
+            if page["next_cursor"] is None:
+                break
+            page = self._query(
+                epoch,
+                "search",
+                query="sparse-page-needle",
+                page_size=1,
+                cursor=page["next_cursor"],
+            )
+        self.assertEqual(observed, expected_ids)
+
     def test_capture_pagination_pins_first_page_even_when_more_matching_captures_arrive(self):
         epoch = self._start()
         expected = {self._capture(epoch, f"initial-{n}") for n in range(3)}
@@ -132,11 +243,40 @@ class RootRetrievalTests(unittest.TestCase):
         decoded = json.loads(base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)))
         decoded["cut"] -= 1
         tampered = base64.urlsafe_b64encode(json.dumps(decoded).encode()).decode().rstrip("=")
+
+        def tamper_native_position(*, field: str) -> str:
+            outer = json.loads(
+                base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+            )
+            opaque = str(outer["token"])
+            sealed = base64.urlsafe_b64decode(
+                opaque + "=" * (-len(opaque) % 4)
+            )
+            payload, tag = sealed[:-32], sealed[-32:]
+            document = json.loads(payload)
+            position = json.loads(document["position"])
+            if field == "last_key":
+                position["seek"]["after"]["rowid"] += 1
+            else:
+                position["horizon"]["candidate"] += 1
+            document["position"] = canonical_json_bytes(position).decode("utf-8")
+            altered_opaque = base64.urlsafe_b64encode(
+                canonical_json_bytes(document) + tag
+            ).decode("ascii").rstrip("=")
+            outer["token"] = altered_opaque
+            return base64.urlsafe_b64encode(
+                canonical_json_bytes(outer)
+            ).decode("ascii").rstrip("=")
+
+        tampered_last_key = tamper_native_position(field="last_key")
+        tampered_horizon = tamper_native_position(field="horizon")
         before = deep_thaw(self.store.read_metadata())
         for altered, key in [
             ({"page_size": 2, "cursor": cursor}, self.key),
             ({"page_size": 1, "cursor": cursor, "kinds": ["branch"]}, self.key),
             ({"page_size": 1, "cursor": tampered}, self.key),
+            ({"page_size": 1, "cursor": tampered_last_key}, self.key),
+            ({"page_size": 1, "cursor": tampered_horizon}, self.key),
             ({"page_size": 1, "cursor": cursor}, {"cursor_mac_key": "ef" * 32}),
         ]:
             response = self.interface.execute_semantic_operation(self._request(RETRIEVE, {"mode": "inventory", "purpose": "Deliberate test selection.", **altered}), executive_epoch_id=epoch, root_query_context=key)
@@ -176,20 +316,172 @@ class RootRetrievalTests(unittest.TestCase):
         self.assertNotIn("readable_content", result["items"][1])
         self.assertEqual(json.loads(result["items"][0]["readable_content"])["purpose"], self.genesis_seed["mission"]["purpose"])
 
-    def test_shared_integrity_failure_remains_operation_unavailable(self):
+    def test_native_inventory_avoids_recovery_materialization_and_reports_native_failure(self):
         epoch = self._start()
         before = deep_thaw(self.store.read_metadata())
         with mock.patch.object(self.store, "read_direct_recovery_facts", side_effect=WorkspaceIntegrityError("fixture integrity failure")):
+            response = self.interface.execute_semantic_operation(self._request(RETRIEVE, {"mode": "inventory", "purpose": "Read actual owners."}), executive_epoch_id=epoch, root_query_context=self.key)
+        self.assertEqual(response["status"], "completed", response)
+        self.assertEqual(response["result"]["scope"]["route"], "native_root6_indexed")
+        with mock.patch.object(self.store, "read_root_owner_page", side_effect=WorkspaceIntegrityError("fixture native integrity failure")):
             response = self.interface.execute_semantic_operation(self._request(RETRIEVE, {"mode": "inventory", "purpose": "Read actual owners."}), executive_epoch_id=epoch, root_query_context=self.key)
         self.assertEqual(response["status"], "unavailable", response)
         self.assertEqual(response["error"]["code"], "mission_operation_unavailable")
         self.assertEqual(before, deep_thaw(self.store.read_metadata()))
 
+    def test_all_native_collection_modes_reject_exhaustive_reconstruction_fallbacks(self):
+        first = self._start()
+        self._capture(first, "native-no-fallback")
+        checkpoint = self._execute(CHECKPOINT, {}, executive_epoch_id=first)
+        self.assertEqual(checkpoint["status"], "completed", checkpoint)
+        epoch = self._successor("native-no-fallback-successor")
+
+        forbidden = AssertionError("ordinary native retrieval reconstructed history")
+        with (
+            mock.patch.object(
+                self.store,
+                "read_direct_recovery_facts",
+                side_effect=forbidden,
+            ),
+            mock.patch(
+                "research_core.workspace_store._validated_journal_index",
+                side_effect=forbidden,
+            ),
+            mock.patch(
+                "research_core.workspace_store._direct_recovery_facts_from_connection",
+                side_effect=forbidden,
+            ),
+        ):
+            cases = (
+                ("inventory", {}),
+                ("search", {"query": "theta"}),
+                (
+                    "changes_since_checkpoint",
+                    {"checkpoint_id": checkpoint["result"]["checkpoint_id"]},
+                ),
+                ("hooks", {}),
+                ("captures", {}),
+            )
+            for mode, selection in cases:
+                with self.subTest(mode=mode):
+                    result = self._query(epoch, mode, **selection)
+                    self.assertEqual(result["scope"]["route"], "native_root6_indexed")
+
     def test_checkpoint_sections_pin_exact_cut_and_changes_preserve_advanced_identity(self):
         epoch = self._start()
+        unresolved = self._execute(
+            RECORD_CANDIDATE,
+            {
+                "candidate_id": "candidate:candidate.explicit-unresolved",
+                "proposal_kind": "lemma",
+                "exact_statement": "One exact obstruction remains unresolved.",
+                "standing": {
+                    "status": "open",
+                    "basis": "The stated objection remains to be discharged.",
+                },
+                "objections": ["The boundary term has no established sign."],
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(unresolved["status"], "completed", unresolved)
+        plain_open = self._execute(
+            RECORD_CANDIDATE,
+            {
+                "candidate_id": "candidate:candidate.plain-open",
+                "proposal_kind": "lemma",
+                "exact_statement": "Further work is pending on this open route.",
+                "standing": {
+                    "status": "open",
+                    "basis": "No accepted resolution has been recorded.",
+                },
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(plain_open["status"], "completed", plain_open)
+        context = self._execute(
+            RECORD_CONTEXT,
+            {
+                "context_id": "context:context.explicit-unresolved",
+                "subject": "Exact unresolved-context fixture",
+                "question": "Which named omission still needs attention?",
+                "material": [
+                    {
+                        "id": "candidate:candidate.explicit-unresolved",
+                        "why": "The current Candidate owns the exact unresolved objection.",
+                    }
+                ],
+                "known_omissions": ["The endpoint estimate has not been established."],
+                "restricted_uses": [],
+                "restrictions": [],
+                "dependencies": [],
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(context["status"], "completed", context)
+        branch = self._execute(
+            RECORD_BRANCH,
+            {
+                "branch_id": "branch:branch.revival-only",
+                "question": "Could a later estimate revive this route?",
+                "leverage_fingerprint": "revival-is-not-unresolved",
+                "target_hook": "Retain the explicit revival condition only.",
+                "revival_conditions": [
+                    {
+                        "condition": "Revive only if the missing estimate is proved.",
+                        "owner_refs": [],
+                    }
+                ],
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(branch["status"], "completed", branch)
+        strategy = self._execute(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "continue",
+                "integrated_comparison": (
+                    "Keep the explicit objection separate from lifecycle hooks."
+                ),
+                "reconsideration_conditions": [
+                    {"condition": "Reconsider if a sharper bound is established."}
+                ],
+                "revival_conditions": [
+                    {"condition": "Revive the discarded route only on exact evidence."}
+                ],
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(strategy["status"], "completed", strategy)
         self._capture_pending_material(epoch)
         checkpoint = self._execute(CHECKPOINT, {}, executive_epoch_id=epoch)
         self.assertEqual(checkpoint["status"], "completed", checkpoint)
+        reopened = MissionInterface.open(
+            self.store.paths.root,
+            "project.rh",
+            "mission.1",
+            canonical_snapshot=self.canonical,
+        )
+        self.interface = reopened
+        self.store = reopened._store
+        reconstruction = reopened.reconstruct()
+        reconstructed_unresolved = {
+            (item["retrieval_handle"], item["json_pointer"])
+            for item in reconstruction["recovery_opening"]["hooks"]["unresolved"]
+        }
+        self.assertIn(
+            (
+                "candidate:candidate.explicit-unresolved@1",
+                "/objections/0",
+            ),
+            reconstructed_unresolved,
+        )
+        self.assertIn(
+            (
+                "context:context.explicit-unresolved@1",
+                "/known_omissions/0",
+            ),
+            reconstructed_unresolved,
+        )
         epoch2 = self._authorize()
         self.goal_thread_id = "goal-thread:successor"
         self._bind(epoch2)
@@ -210,7 +502,30 @@ class RootRetrievalTests(unittest.TestCase):
                 checkpoint_id=baseline,
                 section="unresolved_pointers",
             )
-        self.assertEqual(unresolved["items"], [])
+        expected_unresolved = [
+                {
+                    "owner_handle": "candidate:candidate.explicit-unresolved@1",
+                    "json_pointer": "/objections/0",
+                },
+                {
+                    "owner_handle": "context:context.explicit-unresolved@1",
+                    "json_pointer": "/known_omissions/0",
+                },
+            ]
+        self.assertEqual(
+            unresolved["items"],
+            sorted(expected_unresolved, key=canonical_json_bytes),
+        )
+        self.assertNotIn(
+            "candidate:candidate.plain-open@1",
+            {item["owner_handle"] for item in unresolved["items"]},
+        )
+        self.assertTrue(
+            all(
+                not item["owner_handle"].startswith(("branch:", "strategy:"))
+                for item in unresolved["items"]
+            )
+        )
         result = self._query(epoch2, "checkpoint", section="transitive_owner_refs", page_size=1)
         self._capture(epoch2, "checkpoint-concurrent")
         if result["next_cursor"] is not None:
@@ -290,6 +605,99 @@ class RootRetrievalTests(unittest.TestCase):
         refreshed = self._query(epoch, "captures", pending_state="fully_covered")
         self.assertEqual([item["id"] for item in refreshed["items"]], [captures[1]])
 
+    def test_capture_continuation_preserves_as_of_coverage_after_last_coverer_removed(self):
+        epoch = self._start()
+        captures = [self._capture(epoch, f"covered-cut-{number}") for number in range(2)]
+        authority = self.interface._direct_epoch_authority(epoch)
+        self.assertIsNotNone(authority)
+        assert authority is not None
+        annotations = []
+        for number, capture_handle in enumerate(captures):
+            annotation = prepare_capture_scope_annotation(
+                authority=authority,
+                annotation_id=f"capture-annotation.covered-cut.{number}",
+                capture_id=capture_handle.removeprefix("capture:"),
+                exact_scope={
+                    "artifact_ordinal": 0,
+                    "coverage": "complete artifact",
+                },
+                lifecycle="active",
+            )
+            commit_capture_scope_annotation(
+                self.store,
+                record=annotation,
+                lease=self.interface._writer_lease(),
+                actor="coordinating-codex",
+            )
+            annotations.append(
+                read_capture_scope_annotation(
+                    self.store,
+                    annotation_id=annotation.annotation_id,
+                )
+            )
+
+        first = self._query(
+            epoch,
+            "captures",
+            pending_state="fully_covered",
+            page_size=1,
+        )
+        self.assertEqual([item["id"] for item in first["items"]], captures[:1])
+        self.assertIsNotNone(first["next_cursor"])
+
+        target = annotations[1]
+        removed = prepare_capture_scope_annotation(
+            authority=authority,
+            annotation_id=target.annotation_id,
+            capture_id=captures[1].removeprefix("capture:"),
+            exact_scope={
+                "artifact_ordinal": 0,
+                "coverage": "complete artifact",
+            },
+            lifecycle="removed",
+            expected_head_revision=target.revision,
+            expected_head_payload_digest=target.payload_digest,
+        )
+        commit_capture_scope_annotation(
+            self.store,
+            record=removed,
+            lease=self.interface._writer_lease(),
+            actor="coordinating-codex",
+        )
+
+        second = self._query(
+            epoch,
+            "captures",
+            pending_state="fully_covered",
+            page_size=1,
+            cursor=first["next_cursor"],
+        )
+        self.assertEqual([item["id"] for item in second["items"]], captures[1:])
+        self.assertEqual(second["items"][0]["pending_state"], "fully_covered")
+        self.assertIsNone(second["next_cursor"])
+        self.assertEqual(
+            [
+                item["id"]
+                for item in self._query(
+                    epoch,
+                    "captures",
+                    pending_state="fully_covered",
+                )["items"]
+            ],
+            captures[:1],
+        )
+        self.assertIn(
+            captures[1],
+            {
+                item["id"]
+                for item in self._query(
+                    epoch,
+                    "captures",
+                    pending_state="current_pending",
+                )["items"]
+            },
+        )
+
     def test_proof_projection_cursor_ignores_unrelated_writes_but_rejects_changed_attention(self):
         epoch = self._start()
         # This test isolates cursor behavior; actual A1 lifecycle/owner binding
@@ -319,6 +727,71 @@ class RootRetrievalTests(unittest.TestCase):
 
 
 class RootRetrievalContractTests(unittest.TestCase):
+    def test_exhaustive_compatibility_changes_include_capture_and_annotation(self):
+        from research_core.mission_retrieval import change_descriptors_in_snapshot
+
+        facts = {
+            "observed_project_commit": 6,
+            "head_history": [],
+            "retained_history": [
+                {
+                    "source_family": "capture_annotations",
+                    "identity": "annotation.legacy",
+                    "revision": 1,
+                    "project_commit": 3,
+                },
+                {
+                    "source_family": "capture_annotations",
+                    "identity": "annotation.legacy",
+                    "revision": 2,
+                    "project_commit": 5,
+                },
+            ],
+            "raw_capture_origins": [
+                {
+                    "capture_id": "capture.legacy",
+                    "mission_id": "mission.1",
+                    "project_commit": 4,
+                },
+                {
+                    "capture_id": "capture.foreign",
+                    "mission_id": "mission.other",
+                    "project_commit": 4,
+                },
+            ],
+            "post_cut_transitions": [],
+        }
+        service = SimpleNamespace(_mission_id="mission.1")
+        with mock.patch(
+            "research_core.mission_retrieval._owner",
+            return_value={"document": {}, "reference": {}},
+        ):
+            changes = change_descriptors_in_snapshot(
+                service,
+                facts,
+                baseline=2,
+                cut=6,
+            )
+        self.assertEqual(
+            changes,
+            [
+                {
+                    "kind": "capture",
+                    "id": "capture:capture.legacy",
+                    "before_handle": None,
+                    "current_handle": "capture:capture.legacy",
+                    "changes": ["new"],
+                },
+                {
+                    "kind": "capture-annotation",
+                    "id": "capture-annotation:annotation.legacy",
+                    "before_handle": None,
+                    "current_handle": "capture-annotation:annotation.legacy@2",
+                    "changes": ["new", "advanced"],
+                },
+            ],
+        )
+
     def test_validated_fact_classification_keeps_created_then_retired_identity(self):
         from research_core.mission_retrieval import _owners, change_descriptors_in_snapshot
         facts = {"observed_project_commit": 4, "head_history": [], "retained_history": [

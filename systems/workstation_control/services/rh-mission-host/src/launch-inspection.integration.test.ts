@@ -112,7 +112,7 @@ test('real owner snapshot and generated projection pass the compiled stopped ins
       'canonical=load_canonical_snapshot(selected, source_commit=sys.argv[3])',
       'assert canonical.ok and canonical.value is not None',
       "owner=MissionInterface.initialize_from_owner(workspace, project_id=project, mission_id=mission, canonical_snapshot=canonical.value, genesis_seed=_direct_genesis_fixture(project_id=project, mission_id=mission), owner_command_id='launch-inspection-open-a1-fixture')",
-      'authorized=owner.authorize_executive_epoch_from_owner({})',
+      "authorized=owner.authorize_executive_epoch_from_owner({'expected_cut':owner.host_snapshot()['authorization_cut']})",
       "assert authorized['state']=='authorized'",
       "epoch=authorized['executive_epoch_id']", "goal=workspace.parent/'goal-open-a1'", 'goal.mkdir()',
       "bound=owner.bind_executive_epoch_from_owner({'executiveEpochId':epoch,'rootThreadId':'goal-thread:launch-inspection-open-a1','workspaceRoot':str(goal.resolve())})",

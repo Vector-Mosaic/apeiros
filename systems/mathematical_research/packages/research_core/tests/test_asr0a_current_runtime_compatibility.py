@@ -166,9 +166,15 @@ class CurrentRuntimeBackupTests(unittest.TestCase):
         def after_cut(event, _path, _value):
             if event == "after_sqlite_snapshot" and not advances:
                 with patch.object(
-                    owner, "_writer_lease_for_epoch_authorization", return_value=lease
+                    owner,
+                    "_writer_lease_for_epoch_authorization",
+                    return_value=(lease, None),
                 ):
-                    advances.append(owner.authorize_executive_epoch_from_owner({}))
+                    advances.append(
+                        owner.authorize_executive_epoch_from_owner(
+                            {"expected_cut": owner.host_snapshot()["authorization_cut"]}
+                        )
+                    )
 
         with patch(
             "research_core.workspace_recovery._git_head",

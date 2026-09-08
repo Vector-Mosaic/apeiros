@@ -159,6 +159,7 @@ class CandidateA1TriageStoreTests(unittest.TestCase):
             ),
             predecessor_checkpoint=None,
         )
+        metadata = self.store.read_metadata()
         self.store.authorize_executive_epoch(
             mission_id="mission.1",
             executive_epoch_id=self.executive_epoch_id,
@@ -167,6 +168,14 @@ class CandidateA1TriageStoreTests(unittest.TestCase):
             command_id=f"{self.executive_epoch_id}.authorize",
             actor="candidate-a1-triage-store-test",
             expected_canonical_authority_digest=self.authority_digest,
+            expected_mission_host_store_cut={
+                "project_commit": int(metadata["current_project_commit"]),
+                "current_root_digest": str(metadata["current_root_digest"]),
+                "transition_head_digest": metadata["transition_head_digest"],
+                "canonical_authority_digest": str(
+                    metadata["canonical_authority_digest"]
+                ),
+            },
         )
         bound = prepare_direct_executive_epoch_bound_event(
             executive_epoch_id=self.executive_epoch_id,

@@ -2315,6 +2315,7 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
             ),
             predecessor_checkpoint=None,
         )
+        authorization_metadata = self.store.read_metadata()
         self.store.authorize_executive_epoch(
             mission_id=mission_id,
             executive_epoch_id=epoch_id,
@@ -2323,6 +2324,20 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
             command_id="migration.epoch.authorize",
             actor="test.migration.fixture",
             expected_canonical_authority_digest=authority_digest,
+            expected_mission_host_store_cut={
+                "project_commit": int(
+                    authorization_metadata["current_project_commit"]
+                ),
+                "current_root_digest": str(
+                    authorization_metadata["current_root_digest"]
+                ),
+                "transition_head_digest": authorization_metadata[
+                    "transition_head_digest"
+                ],
+                "canonical_authority_digest": str(
+                    authorization_metadata["canonical_authority_digest"]
+                ),
+            },
         )
         bound = prepare_direct_executive_epoch_bound_event(
             executive_epoch_id=epoch_id,
@@ -2671,6 +2686,10 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
             )
             for index_name in schema10_indexes:
                 connection.execute(f"DROP INDEX IF EXISTS {index_name}")
+            connection.execute(
+                "ALTER TABLE evidence_item_revision "
+                "DROP COLUMN project_commit_no"
+            )
             connection.execute("DROP TABLE admission_canonical_transaction")
             connection.execute("DROP TABLE admission_decision")
             connection.execute("DROP TABLE admission_review")
@@ -2685,6 +2704,7 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
             for table_name in (
                 "current_dependency_node",
                 "current_dependency_projection",
+                "capture_artifact_coverage_node",
                 "workspace_root_transition_retained_head",
                 "workspace_root_contract_transition",
                 "prepared_attempt_receipt",

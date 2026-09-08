@@ -230,6 +230,18 @@ its owners before checkpoint time, so checkpoint failure cannot erase already
 committed mathematics. The Store transition journal is factual recovery
 substrate; best-effort observability events are not checkpoint authority.
 
+For schema v2, the existing checkpoint owner derives `unresolved_pointers`
+mechanically from nonempty explicitly authored fields on the Mission's exact
+current Candidate and Context heads: Candidate `obligations`, `gaps`,
+`objections`, and `circularity_risks`, and Context `known_omissions`. Each
+pointer binds the exact current owner revision and payload digest and one exact
+array-element JSON pointer. The same checkpoint writer transaction validates
+every referenced owner and requires the declared pointers to equal the complete
+canonical projection before publication. An ordinary open Candidate or Branch,
+Strategy reconsideration or revival conditions, incomplete work, and pending
+captures do not imply an unresolved pointer. The model-facing checkpoint input
+remains empty; storage identity and JSON-pointer mechanics stay owner-derived.
+
 Explicit recovery or retrieval may compose the last valid checkpoint, required
 current and historical owner revisions, and the complete factual post-checkpoint
 interval. The checkpoint's transitive owner references, Strategy causal
@@ -353,7 +365,8 @@ revision lookup, and other mechanical substeps do not become model obligations
 when they support no separate research judgment. Controllers inject those
 facts, validate expected heads and authority, and persist idempotently; the
 executive supplies meaning. `checkpoint` is controller-constructed as the exact
-nine-field schema-v2 cut after unresolved pointers have been identified; its
+nine-field schema-v2 cut after the owner transaction derives explicit current
+Candidate/Context unresolved facts into exact pointers; its
 owner closure, causal pointers, and pending-capture locators remain explicit
 cut-scoped retrieval views rather than persisted fields. Opening an epoch,
 preserving native material, emergency fencing, and
@@ -1277,7 +1290,8 @@ the relation alters its causal comparison. A mere summary creates no state.
 ### O. Checkpoint, crash, and fresh successor
 
 A checkpoint persists the exact nine-field schema-v2 Mission/Strategy cut and
-current unresolved pointers without copying owner or capture meaning. Its
+the complete canonical pointer projection of explicit current Candidate and
+Context unresolved fields without copying owner or capture meaning. Its
 transitive owner, causal-pointer, and pending-capture sections are explicit
 cut-scoped retrieval views. Crashes after capture, after one sibling
 interpretation, after Strategy commit, and after checkpoint commit reconcile
@@ -1663,6 +1677,9 @@ controls rather than Strategy outcomes.
 The local Store candidate adds schema10/root6 for incremental current
 commitments, bounded routine trust, exact operation-local reads, and complete
 explicit integrity audit under the [Store trust boundary](Subsystems/research_workspace/Architecture.md#store-current-trust-and-complete-audit).
+Its Store-owned exact-cut Capture coverage projection preserves authenticated
+pending/covered status without repeated current Evidence-inventory scans and
+adds no semantic owner, review state, or lifecycle.
 Schema9/root5 remains readable and portably verifiable. Direct semantic owners,
 the lean exact-release canonical binding, version-aware offline recovery, the
 explicit historical `.6` successor conversion, and the separate formal-execution

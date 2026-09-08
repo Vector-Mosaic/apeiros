@@ -246,7 +246,9 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
 
     def _authorize(self) -> str:
-        result = self.interface.authorize_executive_epoch_from_owner({})
+        result = self.interface.authorize_executive_epoch_from_owner(
+            {"expected_cut": self.interface.host_snapshot()["authorization_cut"]}
+        )
         self.assertEqual(result["state"], "authorized")
         epoch_id = str(result["executive_epoch_id"])
         current = self.interface.current_epoch()
@@ -748,23 +750,75 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             "untrusted_mathematical_material",
         )
 
-        traversed = self.interface.execute_delegated_read(
-            self._request(
-                RETRIEVE,
-                {
-                    "mode": "history_traverse",
-                    "purpose": "Follow exact retained lineage and owner references.",
-                    "ids": ["branch:branch.history-lineage@2"],
-                    "relationship_kinds": [
-                        "revision_predecessor",
-                        "owner_reference",
-                    ],
-                },
-            ),
-            grant=grant,
-            binding=self._historical_execution_binding(binding, grant),
+        history_search_base = {
+            "mode": "history_search",
+            "purpose": "Page every retained branch revision by exact identity text.",
+            "source_families": ["branches"],
+            "query": "branch.history",
+            "fields": ["id"],
+            "page_size": 1,
+        }
+        search_items = []
+        search_cursor = None
+        search_first_cursor = None
+        while True:
+            search_input = dict(history_search_base)
+            if search_cursor is not None:
+                search_input["cursor"] = search_cursor
+            search_page = self.interface.execute_delegated_read(
+                self._request(RETRIEVE, search_input),
+                grant=grant,
+                binding=self._historical_execution_binding(binding, grant),
+            )["result"]
+            search_items.extend(search_page["items"])
+            search_cursor = search_page["next_cursor"]
+            if search_first_cursor is None:
+                search_first_cursor = search_cursor
+            if search_cursor is None:
+                break
+            self.assertEqual(len(search_page["items"]), 1)
+        self.assertEqual(
+            {item["id"] for item in search_items},
+            {
+                "branch:branch.history-lineage@1",
+                "branch:branch.history-lineage@2",
+                "branch:branch.history-overlooked@1",
+                "branch:branch.history-overlooked@2",
+            },
         )
-        traversed_ids = {item["id"] for item in traversed["result"]["items"]}
+        self.assertEqual(len(search_items), 4)
+        self.assertIsNotNone(search_first_cursor)
+
+        history_traverse_base = {
+            "mode": "history_traverse",
+            "purpose": "Follow exact retained lineage and owner references.",
+            "ids": ["branch:branch.history-lineage@2"],
+            "relationship_kinds": [
+                "revision_predecessor",
+                "owner_reference",
+            ],
+            "page_size": 1,
+        }
+        traversed_items = []
+        traverse_cursor = None
+        traverse_first_cursor = None
+        while True:
+            traverse_input = dict(history_traverse_base)
+            if traverse_cursor is not None:
+                traverse_input["cursor"] = traverse_cursor
+            traverse_page = self.interface.execute_delegated_read(
+                self._request(RETRIEVE, traverse_input),
+                grant=grant,
+                binding=self._historical_execution_binding(binding, grant),
+            )["result"]
+            traversed_items.extend(traverse_page["items"])
+            traverse_cursor = traverse_page["next_cursor"]
+            if traverse_first_cursor is None:
+                traverse_first_cursor = traverse_cursor
+            if traverse_cursor is None:
+                break
+            self.assertEqual(len(traverse_page["items"]), 1)
+        traversed_ids = {item["id"] for item in traversed_items}
         self.assertEqual(
             traversed_ids,
             {
@@ -772,12 +826,50 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 "candidate:candidate.history-source@1",
             },
         )
+        self.assertEqual(len(traversed_items), 2)
+        self.assertIsNotNone(traverse_first_cursor)
         edge_kinds = {
             edge["relationship_kind"]
-            for item in traversed["result"]["items"]
+            for item in traversed_items
             for edge in item["edge_provenance"]
         }
         self.assertEqual(edge_kinds, {"revision_predecessor", "owner_reference"})
+
+        before_cursor_tamper = int(
+            self.store.read_metadata()["current_project_commit"]
+        )
+        for base, valid_cursor in (
+            (history_search_base, search_first_cursor),
+            (history_traverse_base, traverse_first_cursor),
+        ):
+            with self.subTest(cursor_mac_tamper=base["mode"]):
+                assert isinstance(valid_cursor, str)
+                sealed = bytearray(
+                    base64.urlsafe_b64decode(
+                        valid_cursor + "=" * (-len(valid_cursor) % 4)
+                    )
+                )
+                sealed[-1] ^= 1
+                tampered_cursor = base64.urlsafe_b64encode(sealed).decode(
+                    "ascii"
+                ).rstrip("=")
+                tampered_input = dict(base)
+                tampered_input["cursor"] = tampered_cursor
+                with self.assertRaises(MissionInterfaceError) as raised:
+                    self.interface.execute_delegated_read(
+                        self._request(RETRIEVE, tampered_input),
+                        grant=grant,
+                        binding=self._historical_execution_binding(binding, grant),
+                    )
+                self.assertEqual(
+                    raised.exception.code,
+                    "historical_read_cursor_invalid",
+                )
+                self.assertIn("binding mismatch", str(raised.exception))
+        self.assertEqual(
+            int(self.store.read_metadata()["current_project_commit"]),
+            before_cursor_tamper,
+        )
 
         candidate_lineage = self.interface.execute_delegated_read(
             self._request(
@@ -1523,7 +1615,9 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 1,
             )
 
-        epoch = replay.authorize_executive_epoch_from_owner({})
+        epoch = replay.authorize_executive_epoch_from_owner(
+            {"expected_cut": replay.host_snapshot()["authorization_cut"]}
+        )
         self.assertEqual(epoch["state"], "authorized")
 
     def test_fresh_genesis_rejects_malformed_or_cross_bound_direct_seed(self) -> None:
@@ -1631,13 +1725,17 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             "research_core.mission_interface.attest_current_principal",
             return_value=foreign_principal,
         ), self.assertRaises(StaleWriterError):
-            initialized.authorize_executive_epoch_from_owner({})
+            initialized.authorize_executive_epoch_from_owner(
+                {"expected_cut": initialized.host_snapshot()["authorization_cut"]}
+            )
 
         with mock.patch(
             "research_core.mission_interface.attest_current_principal",
             return_value=principal,
         ):
-            authorized = initialized.authorize_executive_epoch_from_owner({})
+            authorized = initialized.authorize_executive_epoch_from_owner(
+                {"expected_cut": initialized.host_snapshot()["authorization_cut"]}
+            )
         self.assertEqual(authorized["state"], "authorized")
 
         with mock.patch(
@@ -3175,6 +3273,46 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             rebound_metadata["canonical_authority_digest"],
             rebound.target_canonical_authority_digest,
         )
+        rebound_cut = {
+            "project_commit": int(rebound_metadata["current_project_commit"]),
+            "current_root_digest": str(rebound_metadata["current_root_digest"]),
+            "transition_head_digest": str(
+                rebound_metadata["transition_head_digest"]
+            ),
+            "canonical_authority_digest": str(
+                rebound_metadata["canonical_authority_digest"]
+            ),
+        }
+        stale_authority_cut = {
+            **rebound_cut,
+            "canonical_authority_digest": source_authority_digest,
+        }
+        before_stale_authorization = dict(self.store.read_metadata())
+        before_stale_authorization_bytes = durable_workspace_bytes()
+        with (
+            mock.patch.object(
+                self.store,
+                "validate_mission_host_store_cut",
+                return_value=stale_authority_cut,
+            ),
+            self.assertRaises(MissionInterfaceError) as stale_authorization,
+        ):
+            self.interface.authorize_executive_epoch_from_owner(
+                {"expected_cut": stale_authority_cut}
+            )
+        self.assertEqual(
+            stale_authorization.exception.code,
+            "mission_host_store_cut_stale",
+        )
+        self.assertEqual(
+            dict(self.store.read_metadata()),
+            before_stale_authorization,
+        )
+        self.assertEqual(
+            durable_workspace_bytes(),
+            before_stale_authorization_bytes,
+        )
+        self.assertIsNone(self.store.read_active_executive_epoch("mission.1"))
         self.assertEqual(
             deep_thaw(self.store.read_admitted_result("mission.1")),
             admitted_result,
@@ -3450,13 +3588,15 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 ),
                 self.assertRaises(MissionInterfaceError) as raised,
             ):
-                self.interface.authorize_executive_epoch_from_owner({})
+                self.interface.authorize_executive_epoch_from_owner(
+                    {"expected_cut": self.interface.host_snapshot()["authorization_cut"]}
+                )
             self.assertEqual(
                 raised.exception.code,
                 "successor_mission_contract_invalid",
             )
 
-    def test_explicit_epoch_authorization_reclaims_quiesced_writer_and_replays_after_crash(
+    def test_explicit_epoch_authorization_atomically_claims_quiesced_writer_and_replays_after_crash(
         self,
     ) -> None:
         before = self.store.read_metadata()
@@ -3475,15 +3615,20 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertIsNone(quiesced["current_writer_epoch"])
         self.assertEqual(quiesced["lifecycle"], "quiesced")
 
+        expected_cut = self.interface.host_snapshot()["authorization_cut"]
         with (
             mock.patch.object(
                 self.store,
-                "authorize_executive_epoch",
-                side_effect=RuntimeError("simulated crash after writer claim"),
+                "_after_commit",
+                side_effect=RuntimeError(
+                    "simulated crash after atomic authorization commit"
+                ),
             ),
             self.assertRaisesRegex(RuntimeError, "simulated crash"),
         ):
-            self.interface.authorize_executive_epoch_from_owner({})
+            self.interface.authorize_executive_epoch_from_owner(
+                {"expected_cut": expected_cut}
+            )
 
         claimed = self.store.read_metadata()
         claimed_epoch = int(claimed["current_writer_epoch"])
@@ -3491,7 +3636,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertEqual(claimed["lifecycle"], "active")
         self.assertEqual(
             int(claimed["current_project_commit"]),
-            int(quiesced["current_project_commit"]),
+            int(quiesced["current_project_commit"]) + 1,
         )
         with self.store.snapshot_connection() as connection:
             writer = connection.execute(
@@ -3509,12 +3654,60 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             )
         )
 
-        authorized = self.interface.authorize_executive_epoch_from_owner({})
+        authorized = self.interface.authorize_executive_epoch_from_owner(
+            {"expected_cut": expected_cut}
+        )
         self.assertEqual(authorized["state"], "authorized")
         self.assertEqual(
             int(self.store.read_metadata()["current_writer_epoch"]),
             claimed_epoch,
         )
+
+    def test_quiesced_epoch_authorization_failure_rolls_back_tentative_writer_claim(
+        self,
+    ) -> None:
+        before = self.store.read_metadata()
+        self.store.release_writer(
+            self.store.reissue_writer_lease(attest_current_principal()),
+            expected_project_commit=int(before["current_project_commit"]),
+            expected_root_digest=str(before["current_root_digest"]),
+            expected_canonical_authority_digest=str(
+                before["canonical_authority_digest"]
+            ),
+            lifecycle="quiesced",
+        )
+        quiesced = dict(self.store.read_metadata())
+        expected_cut = self.interface.host_snapshot()["authorization_cut"]
+
+        def counts() -> tuple[int, int, int, int]:
+            with self.store.snapshot_connection() as connection:
+                return tuple(
+                    int(connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+                    for table in (
+                        "writer_epoch",
+                        "executive_epoch_event",
+                        "transition_journal",
+                        "command_result",
+                    )
+                )
+
+        before_counts = counts()
+        with (
+            mock.patch(
+                "research_core.workspace_store._validate_successor_epoch_transaction",
+                side_effect=RuntimeError(
+                    "simulated failure after tentative writer claim"
+                ),
+            ),
+            self.assertRaisesRegex(RuntimeError, "tentative writer claim"),
+        ):
+            self.interface.authorize_executive_epoch_from_owner(
+                {"expected_cut": expected_cut}
+            )
+
+        self.assertEqual(dict(self.store.read_metadata()), quiesced)
+        self.assertEqual(counts(), before_counts)
+        self.assertIsNone(self.store.read_active_executive_epoch("mission.1"))
 
     def test_explicit_epoch_authorization_does_not_reclaim_revoked_writer(
         self,
@@ -3535,7 +3728,9 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             StaleWriterError,
             "only a cleanly quiesced Workspace",
         ):
-            self.interface.authorize_executive_epoch_from_owner({})
+            self.interface.authorize_executive_epoch_from_owner(
+                {"expected_cut": self.interface.host_snapshot()["authorization_cut"]}
+            )
 
         blocked = self.store.read_metadata()
         self.assertEqual(blocked["lifecycle"], "blocked_read_only")
@@ -5584,12 +5779,18 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             mock.patch.object(
                 self.store, "read_metadata", wraps=self.store.read_metadata
             ) as metadata_reads,
+            mock.patch.object(
+                self.store,
+                "read_root_retrieval_cut",
+                wraps=self.store.read_root_retrieval_cut,
+            ) as retrieval_cut_reads,
         ):
             for request in operations:
                 with self.subTest(operation=request["operation"]):
                     before_mission = mission_reads.call_count
                     before_epoch = epoch_reads.call_count
                     before_metadata = metadata_reads.call_count
+                    before_retrieval_cut = retrieval_cut_reads.call_count
                     response = self.interface.execute_semantic_operation(
                         request,
                         executive_epoch_id=epoch_id,
@@ -5603,10 +5804,28 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                         mock.call("mission.1"),
                         epoch_reads.call_args_list[before_epoch:],
                     )
-                    self.assertIn(
-                        mock.call(),
-                        metadata_reads.call_args_list[before_metadata:],
-                    )
+                    if request["operation"] == RETRIEVE:
+                        self.assertIn(
+                            mock.call(),
+                            retrieval_cut_reads.call_args_list[
+                                before_retrieval_cut:
+                            ],
+                        )
+                        self.assertEqual(
+                            metadata_reads.call_args_list[before_metadata:],
+                            [],
+                        )
+                    else:
+                        self.assertIn(
+                            mock.call(),
+                            metadata_reads.call_args_list[before_metadata:],
+                        )
+                        self.assertEqual(
+                            retrieval_cut_reads.call_args_list[
+                                before_retrieval_cut:
+                            ],
+                            [],
+                        )
 
     @staticmethod
     def _argument_authority_candidate(candidate_id, authority_class, refs=None):

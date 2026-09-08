@@ -26,6 +26,17 @@ from research_core.mission_executive import (  # noqa: E402
     prepare_direct_executive_epoch_checkpointed_event,
 )
 from research_core.mission_interface import MissionInterface  # noqa: E402
+from research_core.mission_evidence import (  # noqa: E402
+    CaptureScope,
+    RawCaptureArtifactInput,
+    commit_capture_scope_annotation,
+    commit_evidence_meaning,
+    commit_raw_capture,
+    prepare_capture_scope_annotation,
+    prepare_evidence_meaning,
+    prepare_raw_capture,
+    read_evidence_meaning,
+)
 from research_core.evidence_store import (  # noqa: E402
     EvidenceItemRevision,
     prepare_evidence_security_disposition,
@@ -117,6 +128,23 @@ def initialize_schema9_fixture(paths, *, project_id, canonical_snapshot, actor, 
 
 
 class Schema10ContractTests(unittest.TestCase):
+    def test_migrations_0001_through_0009_remain_byte_frozen(self):
+        expected = {
+            1: "cf4f855aefb956c49b136d80d51ff4ad5b9bae1cf7a4eae04b36dfc4ab18a4b7",
+            2: "1d01f35fb0e7d4ea19ed4e9a8d06fa3cd17ee2d42496c70838e20658c5995558",
+            3: "24b59b9e82076b50ef8950ea2ce31de46e8de0403b4f991d3ac08ccbc26ab572",
+            4: "82b0a3d64e004ffc8797926fd8604eb3587973bf9141f8ca31433f53f5a29c69",
+            5: "dcc911051f148645eb533314065e1f0b25ca0323aa5300538a069a08e8cd7a13",
+            6: "1986e197826a1fc0b6dfa6ab03d0d6ae0221ff13290519e47fd2361f3b3a9767",
+            7: "6083884cf5ed700400dade29c1c932945af4084932b52116ac394b21b21d5b77",
+            8: "2246d7420b65c413b9a804faa33bc1e9073e05732dee1ec92af93c3885882c96",
+            9: "cd2b34758f9c4b45f4a49956af6fecb6998175e4301f5d57542a4ede06ed09de",
+        }
+        self.assertEqual(
+            {item.version: item.digest_sha256 for item in load_migrations()[:9]},
+            expected,
+        )
+
     def test_contract_validation_has_no_sqlite_or_foreign_key_scan(self):
         with tempfile.TemporaryDirectory(prefix="rh-schema10-contract-") as temporary:
             connection = _connect_workspace(Path(temporary) / "workspace.sqlite3")
@@ -215,6 +243,8 @@ class Schema10MigrationTests(unittest.TestCase):
                                "changed_head_rows_json",
                                "current_dependency_root_digest",
                                "current_dependency_entry_count",
+                               "capture_coverage_root_digest",
+                               "capture_coverage_entry_count",
                                "project_commit_no" if table == "evidence_item_revision" else "",
                            }]
                 selected = ", ".join(f'"{column}"' for column in columns)
@@ -599,6 +629,11 @@ class Schema10MigrationTests(unittest.TestCase):
 
     def test_schema9_backup_migration_rebackup_and_portable_verification(self):
         fixture = self.fixture
+        with fixture.store.direct_recovery_read_scope():
+            self.assertEqual(
+                fixture.store.read_root_retrieval_cut()["route"],
+                "legacy_root_exhaustive_compatibility",
+            )
         source = fixture.create_backup("schema9-source")
         source_hash = hashlib.sha256(source.path.joinpath("workspace.sqlite3").read_bytes()).hexdigest()
         portable9 = verify_portable_backup_set(source.path)
@@ -631,6 +666,19 @@ class Schema10MigrationTests(unittest.TestCase):
         self.assertEqual(migrated.manifest.store.project_commit_id, source.manifest.store.project_commit_id + 1)
         self.assertEqual(migrated.manifest.canonical, source.manifest.canonical)
         self.assertEqual(migrated.manifest.evidence_inventory, source.manifest.evidence_inventory)
+        with closing(sqlite3.connect(migrated.path / "workspace.sqlite3")) as connection:
+            connection.row_factory = sqlite3.Row
+            metadata = connection.execute(
+                "SELECT * FROM workspace_metadata WHERE singleton = 1"
+            ).fetchone()
+            self.assertIsNotNone(metadata)
+            self.assertEqual(
+                store_module._root_retrieval_route_from_connection(
+                    connection,
+                    metadata,
+                ),
+                "migrated_root5_exhaustive_compatibility",
+            )
         portable10 = verify_portable_backup_set(migrated.path)
         self.assertTrue(portable10.semantic_verification_passed)
         self.assertEqual(portable10.project_root_digest, migrated.manifest.store.project_root_digest)
@@ -659,6 +707,519 @@ class Schema10MigrationTests(unittest.TestCase):
                 self.assertEqual(after[table], rows, table)
         self.assertEqual(self._rows(fixture.paths.database), before)
         self.assertEqual(hashlib.sha256(source.path.joinpath("workspace.sqlite3").read_bytes()).hexdigest(), source_hash)
+
+    def test_schema9_capture_coverage_seeds_once_and_advances_under_root6(self):
+        fixture = self.fixture
+        metadata = fixture.store.read_metadata()
+        source_lease = fixture.store.claim_writer(
+            owner="test.schema10.coverage-source",
+            creation_basis="seed exact schema9 Capture coverage owners",
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=fixture.authority_digest,
+        )
+        try:
+            capture = prepare_raw_capture(
+                fixture.store,
+                mission_id=fixture.mission_id,
+                executive_epoch_id=fixture.epoch_id,
+                capture_kind="output",
+                observation_id="schema9.coverage-migration",
+                assignment_id="schema9.coverage-migration",
+                provenance={"kind": "schema9_migration_fixture"},
+                completion={"lifecycle": "completed"},
+                artifacts=(
+                    RawCaptureArtifactInput(
+                        role="first",
+                        logical_name="first.txt",
+                        content_bytes=b"first schema9 migration artifact",
+                    ),
+                    RawCaptureArtifactInput(
+                        role="second",
+                        logical_name="second.txt",
+                        content_bytes=b"second schema9 migration artifact",
+                    ),
+                ),
+            )
+            commit_raw_capture(
+                fixture.store,
+                cas=fixture.cas,
+                record=capture,
+                lease=source_lease,
+                actor="test.schema10.coverage-source",
+            )
+            first_scope = CaptureScope(
+                capture.capture_id,
+                0,
+                {"coverage": "complete artifact"},
+            )
+            source_evidence = prepare_evidence_meaning(
+                authority=fixture.epoch_authority,
+                evidence_id="evidence.schema9.coverage-migration",
+                statement="The first exact schema9 artifact was reviewed.",
+                exact_scope="the first exact schema9 Capture artifact",
+                strength="exact_finite_identity",
+                semantic_role="result",
+                authority_basis="direct review of exact captured material",
+                sources=(
+                    first_scope,
+                    first_scope,
+                    CaptureScope(
+                        capture.capture_id,
+                        1,
+                        {"coverage": "partial artifact"},
+                    ),
+                ),
+                non_inferences=("does not establish a mathematical theorem",),
+            )
+            commit_evidence_meaning(
+                fixture.store,
+                record=source_evidence,
+                lease=source_lease,
+                actor="test.schema10.coverage-source",
+            )
+            source_evidence_read = read_evidence_meaning(
+                fixture.store,
+                evidence_id=source_evidence.evidence_id,
+            )
+            persisted_target = prepare_evidence_meaning(
+                authority=fixture.epoch_authority,
+                evidence_id=source_evidence.evidence_id,
+                statement="The second exact schema9 artifact was reviewed.",
+                exact_scope="the second exact schema9 Capture artifact",
+                strength="exact_finite_identity",
+                semantic_role="result",
+                authority_basis="direct review of exact captured material",
+                sources=(
+                    CaptureScope(
+                        capture.capture_id,
+                        1,
+                        {"coverage": "complete artifact"},
+                    ),
+                ),
+                non_inferences=("does not establish a mathematical theorem",),
+                expected_head_revision=source_evidence_read.revision,
+                expected_head_payload_digest=source_evidence_read.payload_digest,
+            )
+            persisted_payload = persisted_target.evidence.to_payload()
+            persisted_digest = canonical_payload(persisted_payload).sha256
+            persisted_source = persisted_target.sources[0].to_payload(0)
+            persisted_record = dict(persisted_payload)
+            persisted_record.pop("revision")
+            persisted_semantic_payload = {
+                "record": persisted_record,
+                "sources": [persisted_source],
+                "interpreted_inputs": [],
+            }
+            persisted_auxiliary = (
+                store_module.AuxiliaryWrite(
+                    store_module.AuxiliaryTable.EVIDENCE_ITEM_REVISION,
+                    {
+                        "evidence_id": persisted_target.evidence_id,
+                        "revision": persisted_target.revision,
+                        "subtype": persisted_target.evidence.subtype,
+                        "subject_json": persisted_payload["subject"],
+                        "exact_scope_json": {
+                            "scope": persisted_target.evidence.exact_scope
+                        },
+                        "rigor": persisted_target.evidence.rigor,
+                        "limitations_json": list(
+                            persisted_target.evidence.limitations
+                        ),
+                        "non_inferences_json": list(
+                            persisted_target.evidence.non_inferences
+                        ),
+                        "security_json": {
+                            "classification": (
+                                persisted_target.evidence.security_classification
+                            )
+                        },
+                        "retention_json": {
+                            "policy": persisted_target.evidence.retention
+                        },
+                        "availability_state": (
+                            persisted_target.evidence.availability_state
+                        ),
+                        "payload_digest": persisted_digest,
+                    },
+                ),
+                store_module.AuxiliaryWrite(
+                    store_module.AuxiliaryTable.EVIDENCE_CAPTURE_SOURCE,
+                    {
+                        "evidence_id": persisted_target.evidence_id,
+                        "evidence_revision": persisted_target.revision,
+                        "source_ordinal": 0,
+                        "capture_id": persisted_source["capture_id"],
+                        "artifact_ordinal": persisted_source["artifact_ordinal"],
+                        "exact_scope_json": persisted_source["exact_scope"],
+                    },
+                ),
+            )
+            original_family_scope = store_module._validate_family_scope
+
+            def allow_legacy_persisted_revision(**scope):
+                if (
+                    scope["family"] is store_module.RevisionCommandFamily.EVIDENCE
+                    and scope["command_kind"]
+                    == "commit_evidence_meaning_revision"
+                    and not scope["evidence_head_advances"]
+                ):
+                    self.assertFalse(scope["writes"])
+                    self.assertEqual(
+                        {item.table for item in scope["auxiliary_writes"]},
+                        {
+                            store_module.AuxiliaryTable.EVIDENCE_ITEM_REVISION,
+                            store_module.AuxiliaryTable.EVIDENCE_CAPTURE_SOURCE,
+                        },
+                    )
+                    return
+                original_family_scope(**scope)
+
+            # Schema9 retained compatibility includes exact journaled revisions
+            # created before a later contiguous head advance.  Patch only the
+            # current ingress guard to reproduce that older valid stored state.
+            with patch.object(
+                store_module,
+                "_validate_family_scope",
+                side_effect=allow_legacy_persisted_revision,
+            ):
+                persisted_revision_outcome = (
+                    fixture.store._apply_successor_storage_command(
+                        family=store_module.RevisionCommandFamily.EVIDENCE,
+                        lease=source_lease,
+                        command_id="schema9.coverage.persist-target-revision",
+                        actor="test.schema10.coverage-source",
+                        command_kind="commit_evidence_meaning_revision",
+                        executive_epoch_id=fixture.epoch_id,
+                        request={
+                            "evidence_id": persisted_target.evidence_id,
+                            "historical_fixture": "persist_target_without_head",
+                        },
+                        semantic_payload=persisted_semantic_payload,
+                        auxiliary_writes=persisted_auxiliary,
+                        evidence_head_advances=(),
+                        target_head_key=(
+                            f"evidence:{source_evidence.evidence_id}"
+                        ),
+                        expected_target_revision=(
+                            source_evidence_read.revision
+                        ),
+                        expected_target_payload_digest=(
+                            source_evidence_read.payload_digest
+                        ),
+                        expected_canonical_authority_digest=(
+                            fixture.authority_digest
+                        ),
+                    )
+                )
+            persisted_revision_commit = int(
+                persisted_revision_outcome.project_commit
+            )
+            annotation = prepare_capture_scope_annotation(
+                authority=fixture.epoch_authority,
+                annotation_id="annotation.schema9.coverage-migration",
+                capture_id=capture.capture_id,
+                exact_scope={
+                    "artifact_ordinal": 0,
+                    "coverage": "complete artifact",
+                },
+                lifecycle="active",
+            )
+            commit_capture_scope_annotation(
+                fixture.store,
+                record=annotation,
+                lease=source_lease,
+                actor="test.schema10.coverage-source",
+            )
+        finally:
+            current = fixture.store.read_metadata()
+            if current["current_writer_epoch"] is not None:
+                fixture.store.release_writer(
+                    source_lease,
+                    expected_project_commit=int(current["current_project_commit"]),
+                    expected_root_digest=str(current["current_root_digest"]),
+                    expected_canonical_authority_digest=fixture.authority_digest,
+                )
+
+        source = fixture.create_backup("schema9-coverage-source")
+        source_database = source.path / "workspace.sqlite3"
+        source_sha256 = hashlib.sha256(source_database.read_bytes()).hexdigest()
+        source_rows = self._rows(source_database)
+        plan = prepare_offline_migration(
+            backup=source,
+            target_schema_version=10,
+            lifecycle=RecoveryLifecycle.QUIESCED,
+        )
+        result = execute_offline_migration(
+            plan=plan,
+            backup=source,
+            migration_id="schema10-coverage-migration",
+            actor="test.schema10",
+        )
+        self.assertEqual(
+            hashlib.sha256(source_database.read_bytes()).hexdigest(),
+            source_sha256,
+        )
+        self.assertEqual(self._rows(source_database), source_rows)
+        migrated_rows = self._rows(result.database)
+        for table in (
+            "raw_capture",
+            "raw_capture_artifact",
+            "evidence_item_revision",
+            "evidence_capture_source",
+            "evidence_item_head",
+            "capture_scope_annotation_revision",
+            "capture_scope_annotation_head",
+        ):
+            self.assertEqual(migrated_rows[table], source_rows[table], table)
+
+        def coverage_state(database):
+            with closing(sqlite3.connect(database)) as connection:
+                connection.row_factory = sqlite3.Row
+                metadata_row = connection.execute(
+                    "SELECT current_project_commit FROM workspace_metadata "
+                    "WHERE singleton = 1"
+                ).fetchone()
+                assert metadata_row is not None
+                current_commit = int(metadata_row["current_project_commit"])
+                journal = connection.execute(
+                    "SELECT capture_coverage_root_digest, "
+                    "capture_coverage_entry_count FROM transition_journal "
+                    "WHERE project_commit_no = ?",
+                    (current_commit,),
+                ).fetchone()
+                assert journal is not None
+                commitment = store_module._CaptureCoverageCommitment(
+                    str(journal["capture_coverage_root_digest"]),
+                    int(journal["capture_coverage_entry_count"]),
+                )
+                tree = store_module._CaptureCoverageMutation(
+                    connection,
+                    project_id=fixture.project_id,
+                    commitment=commitment,
+                )
+                counts = tuple(
+                    tree.lookup(
+                        mission_id=fixture.mission_id,
+                        capture_id=capture.capture_id,
+                        artifact_ordinal=ordinal,
+                    )
+                    for ordinal in (0, 1)
+                )
+                artifact_count = int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM raw_capture_artifact"
+                    ).fetchone()[0]
+                )
+                pre_root6_with_projection = int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM transition_journal "
+                        "WHERE project_commit_no < ? AND "
+                        "(capture_coverage_root_digest IS NOT NULL OR "
+                        "capture_coverage_entry_count IS NOT NULL)",
+                        (current_commit,),
+                    ).fetchone()[0]
+                )
+                return commitment, counts, artifact_count, pre_root6_with_projection
+
+        migrated_commitment, migrated_counts, artifact_count, pre_root6 = (
+            coverage_state(result.database)
+        )
+        self.assertEqual(migrated_counts, (2, 0))
+        self.assertEqual(migrated_commitment.entry_count, artifact_count)
+        self.assertEqual(pre_root6, 0)
+
+        source_uri = f"{result.database.resolve().as_uri()}?mode=ro"
+        with closing(
+            sqlite3.connect(source_uri, uri=True, isolation_level=None)
+        ) as source_connection, closing(
+            _connect_workspace(fixture.paths.database)
+        ) as target_connection:
+            source_connection.backup(target_connection)
+        migrated_store = WorkspaceStore.open(
+            fixture.paths,
+            expected_project_id=fixture.project_id,
+        )
+        fixture.store = migrated_store
+        metadata = migrated_store.read_metadata()
+        intervening_migration_commit = int(metadata["current_project_commit"])
+        headless_target_read = read_evidence_meaning(
+            migrated_store,
+            evidence_id=persisted_target.evidence_id,
+            revision=persisted_target.revision,
+        )
+        self.assertEqual(headless_target_read.payload_digest, persisted_digest)
+        successor_lease = migrated_store.claim_writer(
+            owner="test.schema10.coverage-successor",
+            creation_basis="advance one inherited Evidence coverage owner",
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=fixture.authority_digest,
+        )
+        try:
+            head_advance_outcome = migrated_store._apply_successor_storage_command(
+                family=store_module.RevisionCommandFamily.EVIDENCE,
+                lease=successor_lease,
+                command_id="schema10.coverage.first-inherited-advance",
+                actor="test.schema10.coverage-successor",
+                command_kind="commit_evidence_meaning_revision",
+                executive_epoch_id=fixture.epoch_id,
+                request={
+                    "evidence_id": persisted_target.evidence_id,
+                    "head_only": True,
+                },
+                semantic_payload=persisted_semantic_payload,
+                auxiliary_writes=(),
+                evidence_head_advances=(
+                    store_module.EvidenceHeadAdvance(
+                        evidence_id=persisted_target.evidence_id,
+                        target_revision=persisted_target.revision,
+                        target_payload_digest=persisted_digest,
+                        expected_revision=source_evidence_read.revision,
+                        expected_payload_digest=(
+                            source_evidence_read.payload_digest
+                        ),
+                    ),
+                ),
+                target_head_key=f"evidence:{persisted_target.evidence_id}",
+                expected_target_revision=source_evidence_read.revision,
+                expected_target_payload_digest=(
+                    source_evidence_read.payload_digest
+                ),
+                expected_canonical_authority_digest=fixture.authority_digest,
+            )
+            head_advance_commit = int(head_advance_outcome.project_commit)
+        finally:
+            current = migrated_store.read_metadata()
+            if current["current_writer_epoch"] is not None:
+                migrated_store.release_writer(
+                    successor_lease,
+                    expected_project_commit=int(current["current_project_commit"]),
+                    expected_root_digest=str(current["current_root_digest"]),
+                    expected_canonical_authority_digest=fixture.authority_digest,
+                )
+        successor_commitment, successor_counts, successor_artifacts, _ = (
+            coverage_state(fixture.paths.database)
+        )
+        self.assertEqual(successor_counts, (1, 1))
+        self.assertEqual(successor_commitment.entry_count, successor_artifacts)
+        self.assertNotEqual(
+            successor_commitment.root_digest,
+            migrated_commitment.root_digest,
+        )
+        successor_rows = self._rows(fixture.paths.database)
+        for table in (
+            "raw_capture",
+            "raw_capture_artifact",
+            "evidence_item_revision",
+            "evidence_capture_source",
+            "capture_scope_annotation_revision",
+        ):
+            self.assertEqual(successor_rows[table], migrated_rows[table], table)
+        migrated_store.verify_integrity()
+        with migrated_store._connection(read_only=True) as connection:
+            connection.execute("BEGIN")
+            journal_index = store_module._validated_journal_index(
+                connection,
+                project_id=fixture.project_id,
+            )
+            complete_facts = store_module._direct_recovery_facts_from_connection(
+                connection,
+                project_id=fixture.project_id,
+                cut_project_commit=None,
+                journal_index=journal_index,
+            )
+            cut_facts = store_module._direct_recovery_facts_from_connection(
+                connection,
+                project_id=fixture.project_id,
+                cut_project_commit=intervening_migration_commit,
+                journal_index=journal_index,
+            )
+
+            complete_head = next(
+                item
+                for item in complete_facts["head_history"]
+                if item["kind"] == "evidence"
+                and item["identity"] == persisted_target.evidence_id
+            )
+            retained_target = next(
+                item
+                for item in complete_facts["retained_history"]
+                if item["source_family"] == "evidence"
+                and item["identity"] == persisted_target.evidence_id
+                and int(item["revision"]) == persisted_target.revision
+            )
+            cut_head = next(
+                item
+                for item in cut_facts["head_history"]
+                if item["kind"] == "evidence"
+                and item["identity"] == persisted_target.evidence_id
+            )
+            retained_target_at_cut = next(
+                item
+                for item in cut_facts["retained_history"]
+                if item["source_family"] == "evidence"
+                and item["identity"] == persisted_target.evidence_id
+                and int(item["revision"]) == persisted_target.revision
+            )
+            selected_target = next(
+                item
+                for item in complete_head["revisions"]
+                if int(item["revision"]) == persisted_target.revision
+            )
+            self.assertEqual(
+                int(retained_target["project_commit"]),
+                persisted_revision_commit,
+            )
+            self.assertEqual(
+                int(retained_target_at_cut["project_commit"]),
+                persisted_revision_commit,
+            )
+            self.assertEqual(
+                int(selected_target["project_commit"]),
+                head_advance_commit,
+            )
+            self.assertEqual(
+                int(cut_head["at_cut_revision"]),
+                source_evidence_read.revision,
+            )
+            self.assertLess(
+                persisted_revision_commit,
+                intervening_migration_commit,
+            )
+            self.assertLess(intervening_migration_commit, head_advance_commit)
+
+        with closing(sqlite3.connect(fixture.paths.database)) as connection:
+            migrated_pointers = tuple(
+                connection.execute(
+                    "SELECT revision, project_commit_no "
+                    "FROM evidence_item_revision WHERE evidence_id = ? "
+                    "ORDER BY revision",
+                    (source_evidence.evidence_id,),
+                )
+            )
+            self.assertEqual(migrated_pointers, ((1, None), (2, None)))
+            original_pointer = migrated_pointers[0][1]
+            self.assertIsNone(original_pointer)
+            connection.execute(
+                "UPDATE evidence_item_revision SET project_commit_no = 1 "
+                "WHERE evidence_id = ? AND revision = 1",
+                (source_evidence.evidence_id,),
+            )
+            connection.commit()
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            "exact-origin pointer is invalid",
+        ):
+            migrated_store.verify_integrity()
+        with closing(sqlite3.connect(fixture.paths.database)) as connection:
+            connection.execute(
+                "UPDATE evidence_item_revision SET project_commit_no = NULL "
+                "WHERE evidence_id = ? AND revision = 1",
+                (source_evidence.evidence_id,),
+            )
+            connection.commit()
+        migrated_store.verify_integrity()
 
     def test_migrated_root5_strategy_origin_retains_exhaustive_source_authentication(self):
         fixture = self.fixture

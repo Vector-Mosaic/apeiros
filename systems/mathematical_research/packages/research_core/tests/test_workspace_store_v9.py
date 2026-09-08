@@ -639,11 +639,41 @@ class WorkspaceStoreV9Tests(unittest.TestCase):
                     }
                 return {**common, **specific}
 
+            checkpoint_epoch_id = "epoch.direct.1"
+            checkpoint_id = "checkpoint:" + hashlib.sha256(
+                canonical_json_bytes(
+                    {
+                        "mission_id": mission_id,
+                        "epoch_id": checkpoint_epoch_id,
+                    }
+                )
+            ).hexdigest()
             checkpoint_document = {
-                "frontier": {"strategy_id": "strategy.theta.1"}
+                "schema_version": 1,
+                "kind": "direct_continuation_checkpoint",
+                "checkpoint_id": checkpoint_id,
+                "mission_root": {
+                    "kind": "mission",
+                    "identity": mission_id,
+                    "revision": 1,
+                    "payload_sha256": "b" * 64,
+                },
+                "strategy_root": {
+                    "kind": "strategy",
+                    "identity": "strategy.theta.1",
+                    "revision": 1,
+                    "payload_sha256": "d" * 64,
+                },
+                "transitive_owner_refs": [],
+                "causal_pointers": [],
+                "unresolved_pointers": [],
+                "pending_capture_locators": [],
+                "predecessor_checkpoint": None,
+                "authoring_epoch_id": checkpoint_epoch_id,
+                "project_commit": 7,
             }
             checkpoint_ref = {
-                "checkpoint_id": "checkpoint.direct.1",
+                "checkpoint_id": checkpoint_id,
                 "payload_sha256": hashlib.sha256(
                     canonical_json_bytes(checkpoint_document)
                 ).hexdigest(),
@@ -752,9 +782,9 @@ class WorkspaceStoreV9Tests(unittest.TestCase):
 
             checkpoint = prepare(
                 _prepare_continuation_checkpoint_auxiliary(
-                    checkpoint_id="checkpoint.direct.1",
+                    checkpoint_id=checkpoint_id,
                     mission_id=mission_id,
-                    executive_epoch_id="epoch.direct.1",
+                    executive_epoch_id=checkpoint_epoch_id,
                     document=checkpoint_document,
                     created_actor="executive.owner",
                 ),
@@ -810,18 +840,18 @@ class WorkspaceStoreV9Tests(unittest.TestCase):
             self.assertEqual(events[2]["predecessor_event_digest"], events[1]["event_digest"])
             by_id = _read_continuation_checkpoint_from_connection(
                 schema9,
-                checkpoint_id="checkpoint.direct.1",
+                checkpoint_id=checkpoint_id,
                 mission_id=mission_id,
             )
             by_epoch = _read_continuation_checkpoint_from_connection(
                 schema9,
-                executive_epoch_id="epoch.direct.1",
+                executive_epoch_id=checkpoint_epoch_id,
             )
             self.assertEqual(by_id, by_epoch)
             assert by_id is not None
             self.assertEqual(
                 by_id["document"],
-                {"frontier": {"strategy_id": "strategy.theta.1"}},
+                checkpoint_document,
             )
             self.assertEqual(by_id["project_commit_no"], 7)
 
@@ -902,9 +932,19 @@ class WorkspaceStoreV9Tests(unittest.TestCase):
                     schema9,
                     executive_epoch_id="epoch.direct.1",
                 )
+            stale_checkpoint_document = {
+                **checkpoint_document,
+                "project_commit": 6,
+            }
             schema9.execute(
-                "UPDATE continuation_checkpoint SET document_json = '{}' "
-                "WHERE checkpoint_id = 'checkpoint.direct.1'"
+                "UPDATE continuation_checkpoint SET document_json = ? "
+                "WHERE checkpoint_id = ?",
+                (
+                    canonical_json_bytes(stale_checkpoint_document).decode(
+                        "utf-8"
+                    ),
+                    checkpoint_id,
+                ),
             )
             with self.assertRaisesRegex(
                 WorkspaceIntegrityError,
@@ -912,7 +952,7 @@ class WorkspaceStoreV9Tests(unittest.TestCase):
             ):
                 _read_continuation_checkpoint_from_connection(
                     schema9,
-                    checkpoint_id="checkpoint.direct.1",
+                    checkpoint_id=checkpoint_id,
                 )
 
 
