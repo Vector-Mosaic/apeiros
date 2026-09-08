@@ -217,6 +217,11 @@ export interface StoppedEpochReconciliationResult {
 
 type Sleep = (milliseconds: number) => Promise<void>
 type GoalWorkspaceAllocator = (workspaceRoot: string) => Promise<string>
+type GoalWorkspaceRelease =
+  | 'removed'
+  | 'already_absent'
+  | 'preserved_nonempty'
+  | 'preserved_unmanaged'
 export type CheckpointStopIntentConsumer = () => Promise<boolean>
 export type SingleEpochCanaryIntentConsumer = () => Promise<boolean>
 export type MissionOwnerBridgeFactory = () => MissionOwnerBridge
@@ -277,6 +282,7 @@ type OpenCandidateA1Attention = Readonly<{
   candidateReference: JsonObject
   retrievalHandle: string
   disposition: 'proof' | 'disproof' | 'legacy_unspecified'
+  triageAnchor: JsonObject | null
 }>
 
 class ValidatedCheckpointContainmentReadbackError extends Error {
@@ -789,6 +795,100 @@ async function requireFreshGoalWorkspace(config: MissionHostConfig, workspaceRoo
     (await fs.promises.readdir(workspaceRoot)).length !== 0
   ) {
     throw new Error('RH Goal workspace must be a fresh private directory inside the Goal root')
+  }
+}
+
+async function releaseEmptyTerminalGoalWorkspace(
+  config: MissionHostConfig,
+  workspaceRoot: string,
+): Promise<GoalWorkspaceRelease> {
+  if (
+    !path.isAbsolute(workspaceRoot) ||
+    pathKey(path.dirname(workspaceRoot)) !== pathKey(config.goalsRoot)
+  ) {
+    throw new Error('terminal Goal release requires one canonical direct-child identity')
+  }
+  if (
+    !/^epoch-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
+      path.basename(workspaceRoot),
+    )
+  ) {
+    // State written by older or injected allocators remains readable, but it
+    // is outside this producer's exact deletion grammar.
+    return 'preserved_unmanaged'
+  }
+  let workspaceStat: fs.Stats
+  try {
+    workspaceStat = await fs.promises.lstat(workspaceRoot)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return 'already_absent'
+    }
+    throw error
+  }
+  const rootStat = await fs.promises.lstat(config.goalsRoot)
+  const realGoalsRoot = await fs.promises.realpath(config.goalsRoot)
+  const realWorkspace = await fs.promises.realpath(workspaceRoot)
+  if (
+    !rootStat.isDirectory() ||
+    rootStat.isSymbolicLink() ||
+    (process.platform !== 'win32' && (rootStat.mode & 0o022) !== 0) ||
+    !workspaceStat.isDirectory() ||
+    workspaceStat.isSymbolicLink() ||
+    (process.platform !== 'win32' && (workspaceStat.mode & 0o022) !== 0) ||
+    !pathIsStrictlyWithin(realWorkspace, realGoalsRoot)
+  ) {
+    throw new Error('terminal Goal release requires one private ordinary workspace')
+  }
+  try {
+    await fs.promises.rmdir(workspaceRoot)
+    return 'removed'
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT') {
+      return 'already_absent'
+    }
+    if (code === 'ENOTEMPTY' || code === 'EEXIST') {
+      return 'preserved_nonempty'
+    }
+    throw error
+  }
+}
+
+async function canonicalTerminalGoalWorkspaceIsAbsent(
+  config: MissionHostConfig,
+  workspaceRoot: string,
+): Promise<boolean> {
+  if (
+    !path.isAbsolute(workspaceRoot) ||
+    pathKey(path.dirname(workspaceRoot)) !== pathKey(config.goalsRoot) ||
+    !/^epoch-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
+      path.basename(workspaceRoot),
+    )
+  ) {
+    return false
+  }
+  const rootStat = await fs.promises.lstat(config.goalsRoot)
+  const realGoalsRoot = await fs.promises.realpath(config.goalsRoot)
+  const realMissionWorkspace = await fs.promises.realpath(config.missionWorkspaceRoot)
+  if (
+    !rootStat.isDirectory() ||
+    rootStat.isSymbolicLink() ||
+    (process.platform !== 'win32' && (rootStat.mode & 0o022) !== 0) ||
+    pathKey(realGoalsRoot) === pathKey(realMissionWorkspace) ||
+    pathIsStrictlyWithin(realGoalsRoot, realMissionWorkspace) ||
+    pathIsStrictlyWithin(realMissionWorkspace, realGoalsRoot)
+  ) {
+    throw new Error('terminal Goal replay requires the intact private Goal root')
+  }
+  try {
+    await fs.promises.lstat(workspaceRoot)
+    return false
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      return true
+    }
+    throw error
   }
 }
 
@@ -1872,57 +1972,6 @@ function requireCheckpointReference(value: unknown, label: string): JsonObject {
   return value
 }
 
-function requireDirectCut(
-  value: unknown,
-  observedProjectCommit: number,
-): JsonObject | null {
-  if (value === null) {
-    return null
-  }
-  if (!isRecord(value) || !exactKeys(value, ['reference', 'document'])) {
-    throw new Error('recovery opening cut has the wrong direct shape')
-  }
-  const reference = requireCheckpointReference(value.reference, 'recovery cut.reference')
-  const document = value.document
-  if (!isRecord(document)) {
-    throw new Error('recovery opening cut document must be one owner checkpoint')
-  }
-  const checkpointId = requiredText(
-    document.checkpoint_id,
-    'recovery cut document checkpoint_id',
-  )
-  if (checkpointId !== reference.checkpoint_id) {
-    throw new Error('recovery cut document differs from its checkpoint reference')
-  }
-  requiredText(document.authoring_epoch_id, 'recovery cut document authoring_epoch_id')
-  const cutCommit = projectCommit(document.project_commit, 'recovery cut project_commit')
-  if (cutCommit > observedProjectCommit) {
-    throw new Error('recovery cut is later than the observed project commit')
-  }
-  return value
-}
-
-function requireOwnerDelta(value: unknown, label: string): JsonObject {
-  if (
-    !isRecord(value) ||
-    !exactKeys(value, [
-      'before_reference',
-      'current_reference',
-      'relation',
-      'retrieval_handle',
-      'decision_connections',
-      'summary',
-    ])
-  ) {
-    throw new Error(`${label} has the wrong direct owner-delta shape`)
-  }
-  const current = requireOwnerReference(value.current_reference, `${label}.current_reference`)
-  if (value.retrieval_handle !== exactOwnerRetrievalHandle(current)) {
-    throw new Error(`${label} does not expose its exact current retrieval handle`)
-  }
-  return value
-}
-
 function requireAdmittedResult(
   value: unknown,
   expectedMissionId: string,
@@ -1976,71 +2025,6 @@ function requireAdmittedResult(
     !SHA256.test(value.admission_decision_ref.digest_sha256)
   ) {
     throw new Error('Mission owner canonical admitted result has an invalid Admission Decision digest')
-  }
-  return value
-}
-
-function requireRecoveryOpening(
-  value: unknown,
-  expectedMissionId: string,
-  observedProjectCommit: number,
-): JsonObject {
-  if (
-    !isRecord(value) ||
-    !exactKeys(value, [
-      'cut',
-      'owner_deltas',
-      'hooks',
-      'opportunity_portfolio',
-      'open_candidate_a1',
-      'raw_captures',
-      'post_cut_transitions',
-      'admitted_result',
-    ]) ||
-    !Array.isArray(value.owner_deltas) ||
-    !isRecord(value.hooks) ||
-    !Array.isArray(value.open_candidate_a1) ||
-    !Array.isArray(value.raw_captures) ||
-    !Array.isArray(value.post_cut_transitions) ||
-    (value.opportunity_portfolio !== null && !isRecord(value.opportunity_portfolio))
-  ) {
-    throw new Error('Mission owner recovery opening has the wrong direct shape')
-  }
-  requireAdmittedResult(value.admitted_result, expectedMissionId)
-  requireDirectCut(value.cut, observedProjectCommit)
-  let missionCount = 0
-  let strategyCount = 0
-  for (const [index, item] of value.owner_deltas.entries()) {
-    const delta = requireOwnerDelta(item, `owner_deltas[${index}]`)
-    const current = delta.current_reference as JsonObject
-    if (current.kind === 'mission') {
-      missionCount += 1
-      if (current.identity !== expectedMissionId) {
-        throw new Error('recovery opening contains another Mission owner')
-      }
-      const summary = delta.summary
-      if (
-        !isRecord(summary) ||
-        typeof summary.effective !== 'boolean' ||
-        typeof summary.lifecycle !== 'string' ||
-        summary.lifecycle.length === 0
-      ) {
-        throw new Error('current Mission delta has no factual lifecycle/effective summary')
-      }
-    } else if (current.kind === 'strategy') {
-      strategyCount += 1
-      const summary = delta.summary
-      if (
-        !isRecord(summary) ||
-        !['continue', 'pause', 'closeout']
-          .includes(String(summary.mission_continuation))
-      ) {
-        throw new Error('current Strategy delta has no valid continuation summary')
-      }
-    }
-  }
-  if (missionCount !== 1 || strategyCount > 1) {
-    throw new Error('recovery opening does not contain unique current Mission/Strategy owners')
   }
   return value
 }
@@ -2129,49 +2113,6 @@ function sameCheckpointReference(left: JsonObject, right: JsonObject): boolean {
     left.payload_sha256 === right.payload_sha256
 }
 
-function requireDirectReconstruction(
-  reconstruction: JsonObject,
-  expectedProjectId: string,
-  expectedMissionId: string,
-): void {
-  if (
-    !exactKeys(reconstruction, [
-      'schema_version',
-      'project_id',
-      'mission_id',
-      'observed_project_commit',
-      'recovery_opening',
-      'latest_executive_epoch',
-    ]) ||
-    reconstruction.schema_version !== 'mathematical_research.direct_mission_reconstruction.v4' ||
-    reconstruction.project_id !== expectedProjectId ||
-    reconstruction.mission_id !== expectedMissionId
-  ) {
-    throw new Error('Mission owner reconstruction has the wrong direct shape')
-  }
-  const observed = projectCommit(
-    reconstruction.observed_project_commit,
-    'reconstruction observed_project_commit',
-  )
-  const opening = requireRecoveryOpening(
-    reconstruction.recovery_opening,
-    expectedMissionId,
-    observed,
-  )
-  requireCompactEpoch(
-    reconstruction.latest_executive_epoch,
-    opening.cut === null ? null : opening.cut as JsonObject,
-    observed,
-  )
-}
-
-function recoveryOpening(reconstruction: JsonObject): JsonObject {
-  if (!isRecord(reconstruction.recovery_opening)) {
-    throw new Error('Mission reconstruction has no recovery opening')
-  }
-  return reconstruction.recovery_opening
-}
-
 declare const validatedOrientation: unique symbol
 export interface ExecutiveOrientation {
   readonly [validatedOrientation]: true
@@ -2186,40 +2127,40 @@ export interface ExecutiveOrientation {
   readonly retrieval: Readonly<{ usage_call: JsonObject; available_modes: readonly string[]; recommended_calls: readonly JsonObject[] }>
 }
 
-export interface HostRecoveryFacts {
-  /** Private verified owner provenance; never part of Executive orientation or Host continuity. */
-  readonly canonical_authority?: Readonly<{
-    source_commit: string; canonical_state_sha256: string; canonical_authority_digest: string
-  }>
-  readonly checkpoint_project_commit: number | null
+export interface MissionHostCurrentState {
+  readonly schema_version: 'mathematical_research.mission_host_current_state.v1'
+  readonly project_id: string
+  readonly mission_id: string
   readonly observed_project_commit: number
-  readonly terminal_epochs: readonly Readonly<{
-    executive_epoch_id: string
-    terminal_kind: 'checkpointed' | 'failed_before_checkpoint'
+  readonly mission: Readonly<{ reference: JsonObject; summary: JsonObject }>
+  readonly strategy: Readonly<{ reference: JsonObject; summary: JsonObject }>
+  readonly checkpoint: null | Readonly<{
+    reference: Readonly<{ checkpoint_id: string; payload_sha256: string }>
     project_commit: number
-    reconciliation: null | Readonly<{ stage: 'authorization_only' | 'goal_runtime'; failure_reason: string }>
-  }>[]
-  readonly failed_output_attention: Readonly<{
-    state: 'none' | 'present'; capture_count: number; artifact_count: number; retrieve_call: JsonObject | null
+    authoring_epoch_id: string
+  }>
+  readonly latest_executive_epoch: JsonObject | null
+  readonly open_candidate_a1: readonly JsonObject[]
+  readonly admitted_result: JsonObject | null
+  /** Private verified owner provenance; never part of Executive orientation or Host continuity. */
+  readonly canonical_authority: Readonly<{
+    source_commit: string; canonical_state_sha256: string; canonical_authority_digest: string
   }>
 }
 
 export interface MissionHostSnapshot {
-  readonly schema_version: 'mathematical_research.mission_host_snapshot.v1'
-  readonly reconstruction: JsonObject
+  readonly schema_version: 'mathematical_research.mission_host_snapshot.v2'
+  readonly current_state: MissionHostCurrentState
   readonly executive_orientation: ExecutiveOrientation
-  readonly host_recovery_facts: HostRecoveryFacts
 }
 
 declare const validatedContinuity: unique symbol
 export interface HostContinuity {
   readonly [validatedContinuity]: true
-  readonly schema_version: 'workstation_control.rh_mission_host_continuity.v1'
+  readonly schema_version: 'workstation_control.rh_mission_host_continuity.v2'
   readonly launch_mode: 'fresh_successor' | 'reopen_historical_pause' | 'resume_suspended_goal' | 'canonical_closeout'
   readonly operational_effect_on_mathematics: 'none'
   readonly resumed_goal: null | Readonly<{ executive_epoch_id: string; root_thread_id: string; suspension_reason: string }>
-  readonly failed_epochs_since_checkpoint: Readonly<{ count: number; failure_reason_counts: readonly Readonly<{ reason: string; count: number }>[] }>
-  readonly retained_unintegrated_outputs: HostRecoveryFacts['failed_output_attention']
   readonly capture_recovery_required: readonly JsonObject[]
 }
 
@@ -2278,115 +2219,124 @@ export function requireExecutiveOrientation(value: unknown): ExecutiveOrientatio
 }
 
 export function requireMissionHostSnapshot(value: unknown, config: MissionHostConfig): MissionHostSnapshot {
-  const snapshot = closedRecord(value, ['schema_version', 'reconstruction', 'executive_orientation', 'host_recovery_facts'], 'Mission Host snapshot')
-  if (snapshot.schema_version !== 'mathematical_research.mission_host_snapshot.v1' || !isRecord(snapshot.reconstruction)) throw new Error('Mission Host snapshot is invalid')
-  requireDirectReconstruction(snapshot.reconstruction, config.projectId, config.missionId)
-  missionLaunchContract(snapshot.reconstruction, config)
+  const snapshot = closedRecord(value, ['schema_version', 'current_state', 'executive_orientation'], 'Mission Host snapshot')
+  if (snapshot.schema_version !== 'mathematical_research.mission_host_snapshot.v2') {
+    throw new Error('Mission Host snapshot is invalid')
+  }
+  const state = closedRecord(snapshot.current_state, [
+    'schema_version', 'project_id', 'mission_id', 'observed_project_commit',
+    'mission', 'strategy', 'checkpoint', 'latest_executive_epoch',
+    'open_candidate_a1', 'admitted_result', 'canonical_authority',
+  ], 'Mission Host current state') as unknown as MissionHostCurrentState
+  if (
+    state.schema_version !== 'mathematical_research.mission_host_current_state.v1' ||
+    state.project_id !== config.projectId || state.mission_id !== config.missionId
+  ) {
+    throw new Error('Mission Host current state has the wrong identity')
+  }
+  const observed = projectCommit(state.observed_project_commit, 'Host current-state observed commit')
+  const mission = closedRecord(state.mission, ['reference', 'summary'], 'Host current Mission')
+  const strategy = closedRecord(state.strategy, ['reference', 'summary'], 'Host current Strategy')
+  const missionReference = requireOwnerReference(mission.reference, 'Host current Mission reference')
+  const strategyReference = requireOwnerReference(strategy.reference, 'Host current Strategy reference')
+  if (missionReference.kind !== 'mission' || missionReference.identity !== config.missionId ||
+    strategyReference.kind !== 'strategy') {
+    throw new Error('Host current owner references are invalid')
+  }
+  const missionSummary = closedRecord(mission.summary, [
+    'lifecycle', 'effective', 'autonomous', 'fence_reason', 'fenced_at',
+    'strategy_ids', 'purpose', 'execution_policy',
+  ], 'Host current Mission summary')
+  if (typeof missionSummary.effective !== 'boolean' || typeof missionSummary.autonomous !== 'boolean' ||
+    !Array.isArray(missionSummary.strategy_ids) || !missionSummary.strategy_ids.includes(strategyReference.identity)) {
+    throw new Error('Host current Mission summary is invalid')
+  }
+  const strategySummary = closedRecord(strategy.summary, [
+    'mission_continuation', 'integrated_comparison', 'formal_requests',
+  ], 'Host current Strategy summary')
+  if (!['continue', 'pause', 'closeout'].includes(String(strategySummary.mission_continuation)) ||
+    !Array.isArray(strategySummary.formal_requests)) {
+    throw new Error('Host current Strategy summary is invalid')
+  }
   const orientation = requireExecutiveOrientation(snapshot.executive_orientation)
-  const ownerMission = uniqueOwnerDelta(snapshot.reconstruction, 'mission').summary as JsonObject
-  if (stableIdentityJson(orientation.mission.purpose) !== stableIdentityJson(ownerMission.purpose) ||
-    orientation.mission.handle !== uniqueOwnerDelta(snapshot.reconstruction, 'mission').retrieval_handle ||
-    orientation.mission.effective !== ownerMission.effective || orientation.mission.lifecycle !== ownerMission.lifecycle) {
+  const currentOpenCandidateA1 = openCandidateA1References(
+    state as unknown as JsonObject,
+  )
+  const orientedOpenCandidateA1 = executiveOpenCandidateA1References(orientation)
+  if (stableIdentityJson(orientation.mission.purpose) !== stableIdentityJson(missionSummary.purpose) ||
+    orientation.mission.handle !== exactOwnerRetrievalHandle(missionReference) ||
+    orientation.mission.effective !== missionSummary.effective || orientation.mission.lifecycle !== missionSummary.lifecycle) {
     throw new Error('Executive orientation differs from its exact private Mission owner')
   }
-  if (orientation.current_strategy.handle !== uniqueOwnerDelta(snapshot.reconstruction, 'strategy').retrieval_handle ||
-    orientation.current_strategy.mission_continuation !== missionContinuationFromReconstruction(snapshot.reconstruction) ||
-    stableIdentityJson(orientation.proof_attention.admitted_result) !== stableIdentityJson(recoveryOpening(snapshot.reconstruction).admitted_result)) {
-    throw new Error('Executive orientation differs from its exact Strategy or admitted result')
+  if (orientation.current_strategy.handle !== exactOwnerRetrievalHandle(strategyReference) ||
+    orientation.current_strategy.mission_continuation !== missionContinuationFromReconstruction(state as unknown as JsonObject) ||
+    stableIdentityJson(orientation.proof_attention.admitted_result) !== stableIdentityJson(state.admitted_result) ||
+    candidateA1AnchorSet(orientedOpenCandidateA1) !== candidateA1AnchorSet(currentOpenCandidateA1)) {
+    throw new Error('Executive orientation differs from its exact Strategy or proof attention')
   }
-  const factKeys = ['checkpoint_project_commit', 'observed_project_commit', 'terminal_epochs', 'failed_output_attention']
-  if (isRecord(snapshot.host_recovery_facts) && 'canonical_authority' in snapshot.host_recovery_facts) factKeys.push('canonical_authority')
-  const facts = closedRecord(snapshot.host_recovery_facts, factKeys, 'Host recovery facts')
-  if ('canonical_authority' in facts) {
-    const authority = closedRecord(facts.canonical_authority, ['source_commit', 'canonical_state_sha256', 'canonical_authority_digest'], 'Host canonical authority')
-    if (typeof authority.source_commit !== 'string' || !/^[0-9a-f]{40}$/.test(authority.source_commit) ||
-      typeof authority.canonical_state_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(authority.canonical_state_sha256) ||
-      typeof authority.canonical_authority_digest !== 'string' || !/^[0-9a-f]{64}$/.test(authority.canonical_authority_digest)) {
-      throw new Error('Host canonical authority identities are invalid')
+  requireAdmittedResult(state.admitted_result, config.missionId)
+  const authority = closedRecord(state.canonical_authority, ['source_commit', 'canonical_state_sha256', 'canonical_authority_digest'], 'Host canonical authority')
+  if (typeof authority.source_commit !== 'string' || !/^[0-9a-f]{40}$/.test(authority.source_commit) ||
+    typeof authority.canonical_state_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(authority.canonical_state_sha256) ||
+    typeof authority.canonical_authority_digest !== 'string' || !/^[0-9a-f]{64}$/.test(authority.canonical_authority_digest)) {
+    throw new Error('Host canonical authority identities are invalid')
+  }
+  if (state.checkpoint !== null) {
+    const checkpoint = closedRecord(state.checkpoint, ['reference', 'project_commit', 'authoring_epoch_id'], 'Host checkpoint')
+    const reference = closedRecord(checkpoint.reference, ['checkpoint_id', 'payload_sha256'], 'Host checkpoint reference')
+    requiredText(reference.checkpoint_id, 'Host checkpoint id')
+    if (typeof reference.payload_sha256 !== 'string' || !SHA256.test(reference.payload_sha256) ||
+      projectCommit(checkpoint.project_commit, 'Host checkpoint commit') > observed) {
+      throw new Error('Host checkpoint identity/cut is invalid')
     }
+    requiredText(checkpoint.authoring_epoch_id, 'Host checkpoint authoring epoch')
   }
-  const observed = projectCommit(facts.observed_project_commit, 'Host recovery observed commit')
-  if (observed !== snapshot.reconstruction.observed_project_commit) throw new Error('Host snapshot cuts differ')
-  const cut = recoveryOpening(snapshot.reconstruction).cut
-  const cutCommit = isRecord(cut) && isRecord(cut.document) ? cut.document.project_commit : null
-  if (facts.checkpoint_project_commit !== cutCommit) throw new Error('Host snapshot checkpoint cuts differ')
-  if (facts.checkpoint_project_commit !== null && projectCommit(facts.checkpoint_project_commit, 'Host recovery checkpoint commit') > observed) throw new Error('Host checkpoint cut is in the future')
-  if (!Array.isArray(facts.terminal_epochs)) throw new Error('Host terminal facts are invalid')
-  const identities = new Set<string>()
-  for (const value of facts.terminal_epochs) {
-    const terminal = closedRecord(value, ['executive_epoch_id', 'terminal_kind', 'project_commit', 'reconciliation'], 'Host terminal fact')
-    const id = requiredText(terminal.executive_epoch_id, 'Host terminal epoch')
-    if (identities.has(id) || projectCommit(terminal.project_commit, 'Host terminal commit') > observed) throw new Error('Host terminal identity/cut is invalid')
-    identities.add(id)
-    if (terminal.terminal_kind === 'checkpointed') {
-      if (terminal.reconciliation !== null) throw new Error('Checkpoint cannot carry failure reconciliation')
-    } else if (terminal.terminal_kind === 'failed_before_checkpoint') {
-      const reconciliation = closedRecord(terminal.reconciliation, ['stage', 'failure_reason'], 'Host failure reconciliation')
-      if (!['authorization_only', 'goal_runtime'].includes(String(reconciliation.stage)) ||
-        !(GOAL_STOP_REASONS.has(String(reconciliation.failure_reason)) ||
-          ['usageLimited', 'host_state_missing', 'unclassified_failure'].includes(String(reconciliation.failure_reason)))) throw new Error('Host failure classification is invalid')
-    } else throw new Error('Host terminal kind is invalid')
-  }
-  const attention = closedRecord(facts.failed_output_attention, ['state', 'capture_count', 'artifact_count', 'retrieve_call'], 'Host output attention')
-  if (!['none', 'present'].includes(String(attention.state)) || !Number.isSafeInteger(attention.capture_count) ||
-    !Number.isSafeInteger(attention.artifact_count) || (attention.capture_count as number) < 0 ||
-    (attention.artifact_count as number) < (attention.capture_count as number) ||
-    (attention.state === 'none' ? attention.capture_count !== 0 || attention.artifact_count !== 0 || attention.retrieve_call !== null
-      : (attention.capture_count as number) < 1 || !isRecord(attention.retrieve_call))) throw new Error('Host output attention is invalid')
-  if (attention.retrieve_call !== null) {
-    const call = closedRecord(attention.retrieve_call, ['operation', 'input'], 'Host output retrieval call')
-    const input = closedRecord(call.input, ['mode', 'purpose', 'view', 'page_size'], 'Host output retrieval input')
-    if (call.operation !== 'retrieve' || input.mode !== 'captures' || input.view !== 'failed_interval_or_late_output' ||
-      input.page_size !== 25 || input.purpose !== 'Inspect retained output relevant to failed-epoch continuity.') {
-      throw new Error('Host output retrieval route is invalid')
-    }
-  }
-  return { schema_version: 'mathematical_research.mission_host_snapshot.v1', reconstruction: snapshot.reconstruction,
-    executive_orientation: orientation, host_recovery_facts: structuredClone(facts) as unknown as HostRecoveryFacts }
+  if (!Array.isArray(state.open_candidate_a1)) throw new Error('Host OPEN A1 descriptors are invalid')
+  const compactCut = state.checkpoint === null
+    ? null
+    : {
+        reference: structuredClone(state.checkpoint.reference),
+        document: {
+          authoring_epoch_id: state.checkpoint.authoring_epoch_id,
+          project_commit: state.checkpoint.project_commit,
+        },
+      }
+  requireCompactEpoch(state.latest_executive_epoch, compactCut, observed)
+  epochFromReconstruction(state as unknown as JsonObject)
+  return { schema_version: 'mathematical_research.mission_host_snapshot.v2',
+    current_state: structuredClone(state), executive_orientation: orientation }
 }
 
 export function constructHostContinuity(snapshot: MissionHostSnapshot, hostState: MissionHostState | null): HostContinuity {
   const orientation = snapshot.executive_orientation
   const active = hostState?.activeGoal
   const resumed = active?.phase === 'suspended' ? active : null
-  const facts = snapshot.host_recovery_facts
   const closeoutOnly = orientation.proof_attention.admitted_result !== null
-  const failures = facts.terminal_epochs.filter((epoch) => epoch.terminal_kind === 'failed_before_checkpoint' &&
-    epoch.project_commit > (facts.checkpoint_project_commit ?? 0))
-  const counts = new Map<string, number>()
-  for (const failure of failures) {
-    const reason = failure.reconciliation!.failure_reason
-    counts.set(reason, (counts.get(reason) ?? 0) + 1)
-  }
   return {
-    schema_version: 'workstation_control.rh_mission_host_continuity.v1',
+    schema_version: 'workstation_control.rh_mission_host_continuity.v2',
     launch_mode: closeoutOnly ? 'canonical_closeout'
       : resumed !== null ? 'resume_suspended_goal'
         : orientation.current_strategy.mission_continuation === 'pause' ? 'reopen_historical_pause' : 'fresh_successor',
     operational_effect_on_mathematics: 'none',
     resumed_goal: resumed === null ? null : { executive_epoch_id: requiredText(resumed.executiveEpochId, 'resumed epoch'),
       root_thread_id: boundThreadId(resumed), suspension_reason: requiredText(resumed.failureReason, 'suspension reason') },
-    failed_epochs_since_checkpoint: { count: failures.length,
-      failure_reason_counts: [...counts].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([reason, count]) => ({ reason, count })) },
-    retained_unintegrated_outputs: { ...structuredClone(facts.failed_output_attention),
-      retrieve_call: closeoutOnly ? null : structuredClone(facts.failed_output_attention.retrieve_call) },
     capture_recovery_required: (hostState?.captureRecoveryRequired ?? []).map(modelCaptureRecoveryRequired),
   } as unknown as HostContinuity
 }
 
 function uniqueOwnerDelta(reconstruction: JsonObject, kind: 'mission' | 'strategy'): JsonObject {
-  const opening = recoveryOpening(reconstruction)
-  const deltas = opening.owner_deltas
-  const matches = Array.isArray(deltas)
-    ? deltas.filter((item) =>
-        isRecord(item) &&
-        isRecord(item.current_reference) &&
-        item.current_reference.kind === kind)
-    : []
-  if (matches.length !== 1) {
-    throw new Error(`recovery opening has no unique current ${kind} owner delta`)
+  if (reconstruction.schema_version !== 'mathematical_research.mission_host_current_state.v1') {
+    throw new Error('Host current state schema is unsupported')
   }
-  return matches[0] as JsonObject
+  const owner = closedRecord(reconstruction[kind], ['reference', 'summary'], `current ${kind}`)
+  const reference = requireOwnerReference(owner.reference, `current ${kind} reference`)
+  if (reference.kind !== kind) throw new Error(`Host current ${kind} reference has the wrong kind`)
+  if (!isRecord(owner.summary)) throw new Error(`current ${kind} summary is not an object`)
+  return {
+    current_reference: reference,
+    retrieval_handle: exactOwnerRetrievalHandle(reference),
+    summary: structuredClone(owner.summary),
+  }
 }
 
 function missionIsEffective(reconstruction: JsonObject): boolean {
@@ -2631,12 +2581,16 @@ function requireOpenCandidateA1Attention(
         'disposition',
         'hold_lifecycle',
       ]
+  const keysAreExact = isRecord(value) && (source === 'reconstruction'
+    ? expectedKeys.every((key) => Object.hasOwn(value, key)) &&
+      Object.keys(value).every((key) => [...expectedKeys, 'triage', 'admission_rejection'].includes(key))
+    : exactKeys(value, expectedKeys))
   const allowedDispositions = source === 'reconstruction'
     ? ['proof', 'disproof', 'legacy_unspecified']
     : ['proof', 'disproof']
   if (
     !isRecord(value) ||
-    !exactKeys(value, expectedKeys) ||
+    !keysAreExact ||
     value.classification !== 'purported_complete_rh_proof_or_disproof' ||
     !allowedDispositions.includes(String(value.disposition)) ||
     value.hold_lifecycle !== 'open' ||
@@ -2656,23 +2610,252 @@ function requireOpenCandidateA1Attention(
   ) {
     throw new Error(`${label} has inconsistent Candidate identity or retrieval custody`)
   }
+  let triageAnchor: JsonObject | null = null
+  if (source === 'reconstruction') {
+    if (Object.hasOwn(value, 'admission_rejection')) {
+      throw new Error(`${label} cannot retain a terminal Admission rejection while OPEN`)
+    }
+    if (Object.hasOwn(value, 'triage')) {
+      const triage = closedRecord(
+        value.triage,
+        ['disposition', 'evidence_ref', 'retrieval_handle'],
+        `${label}.triage`,
+      )
+      const evidenceReference = requireOwnerReference(
+        triage.evidence_ref,
+        `${label}.triage.evidence_ref`,
+      )
+      const triageHandle = requiredText(
+        triage.retrieval_handle,
+        `${label}.triage.retrieval_handle`,
+      )
+      if (
+        triage.disposition !== 'admission_ready' ||
+        evidenceReference.kind !== 'evidence' ||
+        !SHA256.test(String(evidenceReference.payload_sha256)) ||
+        triageHandle !== exactOwnerRetrievalHandle(evidenceReference)
+      ) {
+        throw new Error(`${label}.triage has inconsistent OPEN Evidence custody`)
+      }
+      triageAnchor = {
+        disposition: 'admission_ready',
+        evidence_ref: {
+          id: `evidence:${String(evidenceReference.identity)}`,
+          revision: evidenceReference.revision,
+        },
+        retrieval_handle: triageHandle,
+      }
+    }
+  }
   return {
     candidateReference,
     retrievalHandle,
     disposition: value.disposition as OpenCandidateA1Attention['disposition'],
+    triageAnchor,
   }
 }
 
 function openCandidateA1References(reconstruction: JsonObject): OpenCandidateA1Attention[] {
-  const openCandidateA1 = recoveryOpening(reconstruction).open_candidate_a1
+  const openCandidateA1 = reconstruction.open_candidate_a1
   if (!Array.isArray(openCandidateA1)) {
     throw new Error('recovery opening has no OPEN Candidate A1 inventory')
   }
-  return openCandidateA1.map((item, index) => requireOpenCandidateA1Attention(
+  const result = openCandidateA1.map((item, index) => requireOpenCandidateA1Attention(
     item,
     `open_candidate_a1[${index}]`,
     'reconstruction',
   ))
+  if (new Set(result.map((item) => exactOwnerRetrievalHandle(item.candidateReference))).size !== result.length) {
+    throw new Error('Host OPEN Candidate A1 inventory is duplicated')
+  }
+  return result
+}
+
+function executiveOpenCandidateA1References(
+  orientation: ExecutiveOrientation,
+): OpenCandidateA1Attention[] {
+  const admissionReference = (
+    value: unknown,
+    label: string,
+    allowedDispositions?: readonly string[],
+  ): JsonObject => {
+    const reference = closedRecord(
+      value,
+      allowedDispositions === undefined
+        ? ['id', 'revision', 'retrieval_handle']
+        : ['id', 'revision', 'retrieval_handle', 'disposition'],
+      label,
+    )
+    const id = requiredText(reference.id, `${label}.id`)
+    if (
+      !id.startsWith('evidence:') ||
+      id.length === 'evidence:'.length ||
+      !Number.isSafeInteger(reference.revision) ||
+      Number(reference.revision) < 1 ||
+      reference.retrieval_handle !== `${id}@${String(reference.revision)}` ||
+      (
+        allowedDispositions !== undefined &&
+        !allowedDispositions.includes(String(reference.disposition))
+      )
+    ) {
+      throw new Error(`${label} has inconsistent Evidence custody`)
+    }
+    return reference
+  }
+  const result = orientation.proof_attention.open_candidate_a1.map((value, index) => {
+    const label = `Executive proof_attention.open_candidate_a1[${index}]`
+    if (
+      !isRecord(value) ||
+      !exactKeys(value, [
+        'candidate_ref',
+        'retrieval_handle',
+        'claim_disposition',
+        'stage',
+        'triage',
+        'admission',
+      ])
+    ) {
+      throw new Error(`${label} has the wrong exact bounded shape`)
+    }
+    const candidate = closedRecord(
+      value.candidate_ref,
+      ['id', 'revision', 'payload_sha256'],
+      `${label}.candidate_ref`,
+    )
+    const id = requiredText(candidate.id, `${label}.candidate_ref.id`)
+    if (
+      !id.startsWith('candidate:') ||
+      id.length === 'candidate:'.length ||
+      !Number.isSafeInteger(candidate.revision) ||
+      Number(candidate.revision) < 1 ||
+      typeof candidate.payload_sha256 !== 'string' ||
+      !SHA256.test(candidate.payload_sha256) ||
+      !['proof', 'disproof', 'legacy_unspecified'].includes(String(value.claim_disposition))
+    ) {
+      throw new Error(`${label} is invalid`)
+    }
+    const candidateReference: JsonObject = {
+      kind: 'candidate',
+      identity: id.slice('candidate:'.length),
+      revision: Number(candidate.revision),
+      payload_sha256: candidate.payload_sha256,
+    }
+    const retrievalHandle = requiredText(
+      value.retrieval_handle,
+      `${label}.retrieval_handle`,
+    )
+    if (retrievalHandle !== exactOwnerRetrievalHandle(candidateReference)) {
+      throw new Error(`${label} has inconsistent Candidate identity or retrieval custody`)
+    }
+    let triageAnchor: JsonObject | null = null
+    if (value.triage !== null) {
+      const triage = closedRecord(
+        value.triage,
+        ['disposition', 'evidence_ref', 'retrieval_handle'],
+        `${label}.triage`,
+      )
+      const evidenceReference = closedRecord(
+        triage.evidence_ref,
+        ['id', 'revision'],
+        `${label}.triage.evidence_ref`,
+      )
+      const evidenceId = requiredText(
+        evidenceReference.id,
+        `${label}.triage.evidence_ref.id`,
+      )
+      const triageHandle = requiredText(
+        triage.retrieval_handle,
+        `${label}.triage.retrieval_handle`,
+      )
+      if (
+        triage.disposition !== 'admission_ready' ||
+        !evidenceId.startsWith('evidence:') ||
+        evidenceId.length === 'evidence:'.length ||
+        !Number.isSafeInteger(evidenceReference.revision) ||
+        Number(evidenceReference.revision) < 1 ||
+        triageHandle !== `${evidenceId}@${String(evidenceReference.revision)}`
+      ) {
+        throw new Error(`${label}.triage has inconsistent Evidence custody`)
+      }
+      triageAnchor = {
+        disposition: 'admission_ready',
+        evidence_ref: {
+          id: evidenceId,
+          revision: Number(evidenceReference.revision),
+        },
+        retrieval_handle: triageHandle,
+      }
+    }
+    let expectedStage: string
+    if (triageAnchor === null) {
+      if (value.admission !== null) {
+        throw new Error(`${label} cannot expose Admission without exact triage`)
+      }
+      expectedStage = 'awaiting_a1_review'
+    } else if (value.admission === null) {
+      expectedStage = 'awaiting_admission_case'
+    } else {
+      const admission = closedRecord(
+        value.admission,
+        ['case', 'review', 'decision'],
+        `${label}.admission`,
+      )
+      admissionReference(admission.case, `${label}.admission.case`)
+      if (admission.review === null) {
+        if (admission.decision !== null) {
+          throw new Error(`${label} cannot expose an Admission Decision without review`)
+        }
+        expectedStage = 'awaiting_admission_review'
+      } else {
+        const review = admissionReference(
+          admission.review,
+          `${label}.admission.review`,
+          ['no_material_objection', 'material_objection'],
+        )
+        if (admission.decision === null) {
+          expectedStage = 'awaiting_admission_decision'
+        } else {
+          admissionReference(
+            admission.decision,
+            `${label}.admission.decision`,
+            ['authorize_exact_delta'],
+          )
+          if (review.disposition !== 'no_material_objection') {
+            throw new Error(`${label} cannot authorize an exact delta over a material objection`)
+          }
+          expectedStage = 'awaiting_external_canonical_rebind'
+        }
+      }
+    }
+    if (value.stage !== expectedStage) {
+      throw new Error(`${label} stage differs from its exact triage/Admission chain`)
+    }
+    return {
+      candidateReference,
+      retrievalHandle,
+      disposition: value.claim_disposition as OpenCandidateA1Attention['disposition'],
+      triageAnchor,
+    }
+  })
+  if (new Set(result.map((item) => item.retrievalHandle)).size !== result.length) {
+    throw new Error('Executive OPEN Candidate A1 inventory is duplicated')
+  }
+  return result
+}
+
+function candidateA1AnchorSet(items: readonly OpenCandidateA1Attention[]): string {
+  return stableIdentityJson(
+    items
+      .map((item) => ({
+        candidate_ref: item.candidateReference,
+        retrieval_handle: item.retrievalHandle,
+        disposition: item.disposition,
+        triage: item.triageAnchor,
+      }))
+      .sort((left, right) =>
+        String(left.retrieval_handle).localeCompare(String(right.retrieval_handle)),
+      ),
+  )
 }
 
 function openCandidateA1FromSemanticResult(result: JsonObject): OpenCandidateA1Attention | null {
@@ -2721,8 +2904,7 @@ function epochFromReconstruction(reconstruction: JsonObject): ReconstructedEpoch
       ? null
       : requiredText(latest.goal_thread_id, 'reconstructed goal_thread_id')
   if (latest.state === 'checkpointed') {
-    const opening = recoveryOpening(reconstruction)
-    const cut = opening.cut
+    const cut = reconstruction.checkpoint
     const checkpoint = latest.checkpoint_ref
     if (
       !isRecord(cut) ||
@@ -3109,7 +3291,7 @@ export function constructMissionGoalRequest(
     developerInstructions: [
       'Act as the sole coordinating mathematical executive for this noncanonical research epoch.',
       'Honor the current Mission-owned purpose, proof standard, non-goals, and closeout conditions supplied in the Executive orientation. Begin undecided from current owner mathematics and exercise independent judgment, not an inherited epoch conclusion. The current Strategy remains active direction.',
-      'Host continuity is operational information with no mathematical effect. When host_continuity.retained_unintegrated_outputs.state is "present", inspect the relevant retained output before repeating its work, abandoning its affected line, or relying on it. Follow host_continuity.retained_unintegrated_outputs.retrieve_call only when it is nonnull, and inspect only the needed bodies; preserve supported meaning through ordinary owner operations. Unrelated research remains live. Failure does not mandate global recovery, a public lookup, a shell smoke test, or a checkpoint.',
+      'Host continuity is bounded current operational information with no mathematical effect. Resolve only an exact host_continuity.capture_recovery_required notice when one is present; historical failures and retained output remain available through deliberate retrieval and are not preloaded into launch context. Unrelated research remains live. Failure does not mandate global recovery, a public lookup, a shell smoke test, or a checkpoint.',
       'If launch_mode is reopen_historical_pause, this explicit operator start reopens work from a historical Strategy pause: reach a current mathematical continue or closeout decision before checkpoint. If launch_mode is resume_suspended_goal, continue the exact retained Goal objective and history; the new orientation does not erase earlier thread context. Researchers do not control runtime pause or suspension.',
       'orient refreshes the current Executive orientation: Mission, current Strategy, direct Strategy ground, proof attention, and formal attention; it is not a capture or all-owner inventory. Successful owner-write results supply newly written identities. Use bounded retrieve search, inventory, checkpoint, changes_since_checkpoint, hooks, captures, or proof_attention to select additional handles and descriptors, then read only the exact backing material needed. No orient refresh is required merely to perform another operation. Capture-recovery notices name exact custody gaps, not mathematical failures; a predecessor notice does not grant access to plaintext absent from this thread.',
       'This root executive creates branch researchers and remains the sole Mission owner. A branch researcher may create leaf helpers for its assigned branch, receives their results directly, and must synthesize those results before returning its branch conclusion; the root does not relay helper traffic.',
@@ -3197,13 +3379,13 @@ export function inspectMissionGoalLaunch(
   if (hostState !== null) assertMissionHostState(hostState, config)
   if (hostState?.activeGoal !== null && hostState?.activeGoal !== undefined) {
     const active = hostState.activeGoal
-    const epoch = epochFromReconstruction(snapshot.reconstruction)
+    const epoch = epochFromReconstruction(snapshot.current_state as unknown as JsonObject)
     if (active.phase !== 'suspended' || active.workspaceRoot !== workspaceRoot || epoch?.state !== 'bound' ||
       active.executiveEpochId !== epoch.executiveEpochId || active.threadId !== epoch.epochThreadId) {
       throw new Error('Launch inspection cannot identify the exact suspended Goal')
     }
   }
-  const contract = missionLaunchContract(snapshot.reconstruction, config)
+  const contract = missionLaunchContract(snapshot.current_state as unknown as JsonObject, config)
   const continuity = constructHostContinuity(snapshot, hostState)
   const built = constructMissionGoalRequest(contract, snapshot.executive_orientation, continuity, workspaceRoot, config)
   if (hostState?.activeGoal && hostState.activeGoal.objective !== built.request.objective) {
@@ -3250,6 +3432,7 @@ export class MissionHost {
   private bridge: MissionOwnerBridge | null = null
   private activeGoal: ActiveGoalState | null = null
   private activeBoundary: CodexEpochBoundary | null = null
+  private terminalGoalRelease: ActiveGoalState | null = null
   private operatorSignal: AbortSignal | undefined
   private usageLimitedGeneration = 0
   private explicitForceStopRequested = false
@@ -3384,7 +3567,7 @@ export class MissionHost {
     this.state = await this.stateStore.load()
     this.activeGoal = this.state.activeGoal
     this.bridge = this.bridgeFactory()
-    let reconstruction = await this.reconstruct()
+    let reconstruction = await this.readCurrentState()
     const requireExactEpoch = (value: JsonObject): ReconstructedEpoch => {
       const epoch = epochFromReconstruction(value)
       if (epoch?.executiveEpochId !== expected.executiveEpochId ||
@@ -3432,7 +3615,7 @@ export class MissionHost {
     }
     this.bridge = this.bridgeFactory()
     const active = this.requireActive()
-    const reconstruction = await this.reconstruct()
+    const reconstruction = await this.readCurrentState()
     const epoch = epochFromReconstruction(reconstruction)
     if (
       active.threadId !== null &&
@@ -3653,20 +3836,14 @@ export class MissionHost {
     return this.bridge
   }
 
-  private async reconstruct(signal?: AbortSignal): Promise<JsonObject> {
-    const reconstruction = await this.requireBridge().reconstruct(signal)
-    requireDirectReconstruction(
-      reconstruction,
-      this.config.projectId,
-      this.config.missionId,
-    )
-    this.publishOpenCandidateA1(reconstruction)
-    return reconstruction
+  private async readCurrentState(signal?: AbortSignal): Promise<JsonObject> {
+    const snapshot = await this.hostSnapshot(signal)
+    return structuredClone(snapshot.current_state) as unknown as JsonObject
   }
 
   private async hostSnapshot(signal?: AbortSignal): Promise<MissionHostSnapshot> {
     const snapshot = requireMissionHostSnapshot(await this.requireBridge().hostSnapshot(signal), this.config)
-    this.publishOpenCandidateA1(snapshot.reconstruction)
+    this.publishOpenCandidateA1(snapshot.current_state as unknown as JsonObject)
     return snapshot
   }
 
@@ -3742,6 +3919,53 @@ export class MissionHost {
     await this.serializeStatePersistence(async () => {
       await this.saveStateUnlocked()
     })
+  }
+
+  private sameGoalIdentity(left: ActiveGoalState, right: ActiveGoalState): boolean {
+    return left.workspaceRoot === right.workspaceRoot &&
+      left.threadId === right.threadId &&
+      left.executiveEpochId === right.executiveEpochId
+  }
+
+  private async completeArmedTerminalGoalRelease(): Promise<void> {
+    const pending = this.terminalGoalRelease
+    if (pending === null) {
+      return
+    }
+    const state = this.requireState()
+    const retained = state.activeGoal
+    if (
+      retained === null ||
+      this.activeGoal === null ||
+      !this.sameGoalIdentity(retained, pending) ||
+      !this.sameGoalIdentity(this.activeGoal, pending)
+    ) {
+      throw new Error('terminal Goal release lost its exact retained identity')
+    }
+    await releaseEmptyTerminalGoalWorkspace(this.config, pending.workspaceRoot)
+    state.activeGoal = null
+    try {
+      await this.saveState()
+    } catch (error) {
+      state.activeGoal = retained
+      this.activeGoal = retained
+      throw error
+    }
+    this.activeGoal = null
+    this.terminalGoalRelease = null
+  }
+
+  private async armTerminalGoalRelease(active: ActiveGoalState): Promise<void> {
+    if (
+      this.terminalGoalRelease !== null &&
+      !this.sameGoalIdentity(this.terminalGoalRelease, active)
+    ) {
+      throw new Error('terminal Goal release cannot cross active identities')
+    }
+    this.terminalGoalRelease = active
+    if (this.activeBoundary === null) {
+      await this.completeArmedTerminalGoalRelease()
+    }
   }
 
   private async persistCaptureRecoveryRequiredUnlocked(
@@ -4598,8 +4822,12 @@ export class MissionHost {
     let failed = false
     let failure: unknown
     let result!: T
+    let boundaryStarted = false
+    let fatalFenceCompleted = false
+    let boundaryStopped = false
     try {
       await boundary.start(signal)
+      boundaryStarted = true
       result = await run(boundary)
     } catch (error) {
       failed = true
@@ -4610,6 +4838,7 @@ export class MissionHost {
     // successor authorization or an unhandled process-level rejection.
     try {
       await boundary.waitForFatalBoundaryFence()
+      fatalFenceCompleted = true
     } catch (error) {
       failure = failed && failure !== error
         ? new AggregateError([failure, error], 'RH Mission operation and fatal containment failed')
@@ -4618,6 +4847,7 @@ export class MissionHost {
     }
     try {
       await boundary.stop()
+      boundaryStopped = true
     } catch (error) {
       failure = failed
         ? new AggregateError(
@@ -4628,6 +4858,32 @@ export class MissionHost {
       failed = true
     } finally {
       this.activeBoundary = null
+    }
+    if (
+      !boundaryStarted &&
+      fatalFenceCompleted &&
+      boundaryStopped &&
+      this.activeGoal?.phase === 'planned' &&
+      this.activeGoal.workspaceRoot === workspaceRoot
+    ) {
+      this.terminalGoalRelease = this.activeGoal
+    }
+    if (
+      this.terminalGoalRelease !== null &&
+      fatalFenceCompleted &&
+      boundaryStopped
+    ) {
+      try {
+        await this.completeArmedTerminalGoalRelease()
+      } catch (error) {
+        failure = failed
+          ? new AggregateError(
+              [failure, error],
+              'RH Mission Host operation failed and terminal Goal release did not complete',
+            )
+          : error
+        failed = true
+      }
     }
     if (failed) {
       throw failure
@@ -5340,6 +5596,7 @@ export class MissionHost {
           parentThreadId: historicalGrant.parentThreadId,
           depth: 1,
           turnId: requiredText(context.turnId, 'delegated historical-read turn id'),
+          grantId: historicalGrant.grantId,
         },
         operationSignal(this.operatorSignal, context),
       )
@@ -5651,7 +5908,7 @@ export class MissionHost {
         ? USAGE_LIMITED_REASON
         : ownerFailureReason
     const reconciliation = containedGoalReconciliation(factualFailureReason)
-    let reconstruction = await this.reconstruct()
+    let reconstruction = await this.readCurrentState()
     let epoch = epochFromReconstruction(reconstruction)
     const validatedOwnerCheckpoint =
       stopReason === 'owner_checkpoint' ||
@@ -5691,7 +5948,7 @@ export class MissionHost {
         requiredText(active.executiveEpochId, 'failed Executive Epoch id'),
         reconciliation,
       )
-      reconstruction = await this.reconstruct()
+      reconstruction = await this.readCurrentState()
       epoch = epochFromReconstruction(reconstruction)
       if (
         epoch?.state !== 'failed_before_checkpoint' ||
@@ -5701,10 +5958,8 @@ export class MissionHost {
         throw new Error('owner reconstruction did not retain the direct failed terminal')
       }
     }
-    this.requireState().activeGoal = null
     await this.cleanupPagedToolResults(active.threadId)
-    this.activeGoal = null
-    await this.saveState()
+    await this.armTerminalGoalRelease(active)
     return { reconstruction, terminal: epoch! }
   }
 
@@ -5739,7 +5994,7 @@ export class MissionHost {
     }
     const actualReason: GoalEpochSuspensionReason =
       suspendedGoal.status === 'usageLimited' ? 'usage_limited' : 'operator_stop'
-    const reconstruction = await this.reconstruct()
+    const reconstruction = await this.readCurrentState()
     const epoch = epochFromReconstruction(reconstruction)
     if (
       epoch?.state === 'checkpointed' &&
@@ -5791,7 +6046,7 @@ export class MissionHost {
         : { status: 'completed', reconstruction: forcedReconstruction }
     }
     const active = this.requireActive()
-    const reconstruction = await this.reconstruct()
+    const reconstruction = await this.readCurrentState()
     const epoch = epochFromReconstruction(reconstruction)
     if (
       epoch?.state === 'checkpointed' &&
@@ -5836,7 +6091,7 @@ export class MissionHost {
     if (active.threadId !== null || !['planned', 'authorized'].includes(active.phase)) {
       throw new Error('unmaterialized-start reconciliation received a bound Goal')
     }
-    const reconstruction = await this.reconstruct()
+    const reconstruction = await this.readCurrentState()
     const epoch = epochFromReconstruction(reconstruction)
     if (
       epoch === null ||
@@ -5848,18 +6103,14 @@ export class MissionHost {
       if (active.executiveEpochId !== null) {
         throw new Error('owner authorization disappeared during start reconciliation')
       }
-      this.requireState().activeGoal = null
-      this.activeGoal = null
-      await this.saveState()
+      await this.armTerminalGoalRelease(active)
       return { reconstruction, terminalized: false }
     }
     if (active.executiveEpochId !== null && active.executiveEpochId !== epoch.executiveEpochId) {
       throw new Error('Host planned start differs from owner authorization')
     }
     if (['checkpointed', 'failed_before_checkpoint'].includes(epoch.state)) {
-      this.requireState().activeGoal = null
-      this.activeGoal = null
-      await this.saveState()
+      await this.armTerminalGoalRelease(active)
       return { reconstruction, terminalized: true }
     }
     if (epoch.state !== 'authorized' || epoch.epochThreadId !== null) {
@@ -5872,7 +6123,7 @@ export class MissionHost {
       epoch.executiveEpochId,
       authorizationOnlyReconciliation(failureReason),
     )
-    const terminalReconstruction = await this.reconstruct()
+    const terminalReconstruction = await this.readCurrentState()
     const terminal = epochFromReconstruction(terminalReconstruction)
     if (
       terminal?.state !== 'failed_before_checkpoint' ||
@@ -5881,9 +6132,7 @@ export class MissionHost {
     ) {
       throw new Error('owner reconstruction did not retain the authorization-only failure')
     }
-    this.requireState().activeGoal = null
-    this.activeGoal = null
-    await this.saveState()
+    await this.armTerminalGoalRelease(active)
     return { reconstruction: terminalReconstruction, terminalized: true }
   }
 
@@ -5924,7 +6173,7 @@ export class MissionHost {
         observed.activeTurnId === null &&
         (observed.goal?.status === 'complete' || observed.goal?.status === 'blocked')
       ) {
-        const reconstruction = await this.reconstruct(this.operatorSignal)
+        const reconstruction = await this.readCurrentState(this.operatorSignal)
         const epoch = epochFromReconstruction(reconstruction)
         if (
           epoch !== null &&
@@ -5933,11 +6182,8 @@ export class MissionHost {
           epoch.epochThreadId === rootThreadId
         ) {
           await boundary.finalizeCompletedGoalEpoch(identity.threadId)
-          const state = this.requireState()
-          state.activeGoal = null
           await this.cleanupPagedToolResults(rootThreadId)
-          this.activeGoal = null
-          await this.saveState()
+          await this.armTerminalGoalRelease(active)
           return { status: 'completed', reconstruction }
         }
       }
@@ -5969,18 +6215,32 @@ export class MissionHost {
     const workspaceRoot = prospectiveGoalWorkspacePath(this.config, randomUUID())
     const launch = inspectMissionGoalLaunch(this.config, snapshot, workspaceRoot, this.requireState())
     requireMissionLaunchCompatibility(launch.compatibility)
-    if (snapshot.reconstruction.observed_project_commit !== reconstruction.observed_project_commit || this.requireState().activeGoal !== null) {
+    if (snapshot.current_state.observed_project_commit !== reconstruction.observed_project_commit || this.requireState().activeGoal !== null) {
       throw new Error('Mission launch changed during pre-effect construction')
     }
-    const allocated = await this.allocateGoalWorkspace(workspaceRoot)
-    if (allocated !== workspaceRoot) throw new Error('Goal allocator changed the measured prospective workspace')
-    await requireFreshGoalWorkspace(this.config, workspaceRoot)
     const objective = launch.request.objective
     this.closeoutOnly = launch.construction.closeout_only
+    const planned = await this.planEpoch(objective, workspaceRoot)
+    try {
+      const allocated = await this.allocateGoalWorkspace(workspaceRoot)
+      if (allocated !== workspaceRoot) {
+        throw new Error('Goal allocator changed the measured prospective workspace')
+      }
+      await requireFreshGoalWorkspace(this.config, workspaceRoot)
+    } catch (error) {
+      try {
+        await this.reconcileUnmaterializedStart(planned, 'turn_start_failure')
+      } catch (reconciliationError) {
+        throw new AggregateError(
+          [error, reconciliationError],
+          'Goal workspace allocation failed and exact planned-state reconciliation failed',
+        )
+      }
+      throw error
+    }
     let runExecutiveEpochId: string | null = null
     let runRootThreadId: string | null = null
     const result = await this.withBoundary<EpochMonitorResult>(workspaceRoot, async (boundary) => {
-      const planned = await this.planEpoch(objective, workspaceRoot)
       let identity: BoundedGoalEpochIdentity
       try {
         await this.authorizeEpoch(planned, signal)
@@ -6108,7 +6368,7 @@ export class MissionHost {
     const rootThreadId = boundThreadId(active)
     const executiveEpochId = requiredText(active.executiveEpochId, 'suspended executiveEpochId')
     const snapshot = await this.hostSnapshot(signal)
-    if (snapshot.reconstruction.observed_project_commit !== reconstruction.observed_project_commit) {
+    if (snapshot.current_state.observed_project_commit !== reconstruction.observed_project_commit) {
       throw new Error('Suspended Mission changed during pre-effect construction')
     }
     const epoch = epochFromReconstruction(reconstruction)
@@ -6398,6 +6658,34 @@ export class MissionHost {
     }, signal)
   }
 
+  private async releaseRecoveredTerminalGoal(
+    reconstruction: JsonObject,
+  ): Promise<void> {
+    const active = this.requireState().activeGoal
+    if (active === null || active.executiveEpochId === null) {
+      return
+    }
+    const epoch = epochFromReconstruction(reconstruction)
+    if (
+      epoch === null ||
+      !['checkpointed', 'failed_before_checkpoint'].includes(epoch.state) ||
+      (active.phase === 'checkpointed' && epoch.state !== 'checkpointed') ||
+      epoch.executiveEpochId !== active.executiveEpochId ||
+      ![active.threadId, null].includes(epoch.epochThreadId) ||
+      (epoch.state === 'checkpointed' && epoch.epochThreadId !== active.threadId)
+    ) {
+      return
+    }
+    if (!await canonicalTerminalGoalWorkspaceIsAbsent(this.config, active.workspaceRoot)) {
+      return
+    }
+    this.activeGoal = active
+    if (active.threadId !== null) {
+      await this.cleanupPagedToolResults(active.threadId)
+    }
+    await this.armTerminalGoalRelease(active)
+  }
+
   private async reconcilePersistedCancellation(
     signal: AbortSignal,
   ): Promise<MissionHostRunResult> {
@@ -6454,7 +6742,8 @@ export class MissionHost {
     this.activeGoal = this.state.activeGoal
     await this.cleanupStalePagedToolResults()
     this.bridge = this.bridgeFactory()
-    let reconstruction = await this.reconstruct(signal)
+    let reconstruction = await this.readCurrentState(signal)
+    await this.releaseRecoveredTerminalGoal(reconstruction)
     const initialEpoch = epochFromReconstruction(reconstruction)
     if (
       this.state.activeGoal?.phase === 'suspended' &&
@@ -6484,7 +6773,7 @@ export class MissionHost {
         currentEpoch.executiveEpochId,
         authorizationOnlyReconciliation('host_state_missing'),
       )
-      reconstruction = await this.reconstruct()
+      reconstruction = await this.readCurrentState()
       currentEpoch = epochFromReconstruction(reconstruction)
     }
     if (currentEpoch?.state === 'bound') {

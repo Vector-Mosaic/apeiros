@@ -840,19 +840,18 @@ is not an opening disposition gate, Host trigger, or automatic schedule. An
 absent trigger or valid no-delta return cannot block successor operation or
 unrelated research.
 
-A Continuation Checkpoint is an immutable proof-neutral handoff cut over the
-exact current owner revisions and pending captured material on which the next
-decision depends, exact pending-capture and unresolved-owner references, and one
-Store project-commit cut cursor. It points to already owner-authored connections
-that explain why references matter; it never states, copies, or reauthors their
+A Continuation Checkpoint is an immutable proof-neutral handoff cut. Schema v2
+persists exactly `schema_version`, `kind`, `checkpoint_id`, `mission_root`,
+`strategy_root`, `unresolved_pointers`, `predecessor_checkpoint`,
+`authoring_epoch_id`, and `project_commit`. It never states, copies, or reauthors
 Strategy, Branch, failure, Candidate, Context, Evidence, or relationship
 meaning. Before invoking it, the executive settles known consequential handoff
-meaning in the true owners and leaves genuinely unresolved material pending; the
-controller constructs the reference cut; and the Host transports and persists
-it. It is not a model-filled summary, transcript, closure manifest,
-completeness validator, or receipt. Recovery composes the last valid checkpoint
-or none, all current owner heads, and the complete factual post-checkpoint
-interval. An epoch may instead end with the factual failed-before-checkpoint
+meaning in the true owners and leaves genuinely unresolved pointers pending.
+Transitive owner references, Strategy causal pointers, and pending-capture
+locators are deterministic fixed-cut retrieval/reconstruction views rather than
+stored v2 fields; schema-v1 bodies remain exact-readable. A checkpoint is not a
+model-filled summary, transcript, closure manifest, completeness validator, or
+receipt. An epoch may instead end with the factual failed-before-checkpoint
 terminal and no fabricated cut. A successor epoch receives new authority, opens
 undecided, and may orient, retrieve, collide, synthesize, continue, revise, or
 stop without an opening disposition gate.
@@ -861,13 +860,14 @@ stop without an opening disposition gate.
 an Admission role, a process-health guarantee, or a transcript identity.
 Completing, resuming, or replacing an epoch changes no canonical mathematics.
 The predecessor transcript is provenance and is excluded from the successor's
-initial reconstruction. This creates no disposition prerequisite: authorized
-research material remains retrievable through the owner when useful.
+bounded current orientation. This creates no disposition prerequisite:
+authorized research material remains available through deliberate exact
+retrieval or reconstruction when useful.
 
 **Distinctions and relationships.** Mission owns the durable objective and
 operational envelope; the Executive Epoch temporarily exercises semantic
-control; Strategy owns attention; the Continuation Checkpoint carries the
-reconstructable owner cut but owns no semantic meaning; Mission Host owns only
+control; Strategy owns attention; the Continuation Checkpoint carries compact
+continuity anchors but owns no semantic meaning; Mission Host owns only
 lifecycle mechanics.
 
 **Applying owners.** [Architecture](Architecture.md) owns semantic authority

@@ -677,6 +677,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             predecessor_checkpoint=None,
             authoring_epoch_id=self.epoch_id,
             project_commit=int(current["current_project_commit"]) + 1,
+            schema_version=1,
         )
         chain = self.store.read_executive_epoch_events(
             executive_epoch_id=self.epoch_id,

@@ -428,17 +428,16 @@ advances while making repeated selected-row checks proportional to the one
 transition delta rather than multiplying its work. They are discarded on
 commit or rollback and create no persisted or cross-snapshot trust state.
 
-Current Candidate A1 and own-root Evidence closure reads use exact indexed
-Candidate/artifact and closure-root selectors. A current A1 closure binds to
-its verified Evidence head's originating commit. Closure security checks
-verify the private current-dependency projection for each exact Evidence and
-shared-Blob scope, then validate every selected disposition against its exact
-durable rows. Authenticated nonmembership, rather than an uncommitted selector
-hit, establishes a negative current result. Current A2 selection uses the same
-pattern for one exact scope. Explicit access to arbitrary retained non-A1
-closures may still derive one historical origin index; that access has no
-constant-work claim. A full audit reuses its existing origin index and one
-parsed security-scope map for all closures.
+[Private operational or separate-project material omitted.]
+
+Exact OPEN Candidate-A1 reads use the same projection without turning retained
+Candidate history into a routine input. One route binds the exact Candidate row,
+package, alert, hold, and their row digests. One always-present Mission member
+binds the OPEN-route count; Mission enumeration verifies that count and every
+located route. Candidate publication adds route plus count, while invalidating
+triage, rejecting Admission, and admitted-result rebind remove the exact route
+plus count atomically. Resolved history remains in its authoritative owners.
+These are private Store selectors, not another Mission operation or A1 owner.
 
 The same closed projection stores only the current Mission continuity anchors
 needed by routine Host-facing reads: latest Executive-Epoch tail, active Epoch
@@ -450,9 +449,15 @@ Complete audit reconstructs the entire projection from durable Store rows and
 compares exact membership and state. This derived projection is neither a
 semantic owner nor permission to trust unselected history.
 
-Still-current commit-zero typed heads inherited by verified offline9-to-10
-migration require an indexed member of that transition's authenticated cutover
-set. Routine exact access verifies only the selected Merkle proof; complete
+Still-current typed heads inherited by verified offline9-to-10 migration require
+an authenticated current `inherited_current_head` marker plus an indexed member
+of that transition's complete schema9 source-cut frontier. Each member binds its
+actual revision and source project commit. Routine exact access verifies the
+current AVL path and selected Merkle proof in
+`O(log N_current_dependency) + O(log R_migration)` work plus indexed point
+lookups, independent of retained-history cardinality `H`; advancing that head
+removes the current marker but
+retains the immutable frontier. Complete
 audit and explicit historical-prefix access retain the exhaustive source
 derivation and reuse one connection-bound snapshot index with no persistent
 trust state. Native root6 has no transition, witness, or root/count authority,
@@ -715,18 +720,16 @@ an automatic fifth attention state. `active`, `available`, `dormant`, and
 `superseded` are attention judgments, never truth, quality, allocation, or
 Branch lifecycle.
 
-The opportunity portfolio is a deletable read-only `orient` projection over
-current Strategy meaning, explicit revival, synthesis, and historical hooks,
-and exact owner deltas. It cannot invent relevance, orthogonality, or all-pairs
-synthesis. When supported by exact refs, it may expose selected bets, serious
-alternatives or complements, meaningful revival, explicit synthesis,
-orthogonal-program formation, and targeted historical recovery with their
-discriminator, decision relevance, obstruction, expected consequence, and
-reversal condition. Display grouping carries no priority meaning. It has no
-identity, stable semantic option id, write, queue,
-lifecycle, score, rank, probability, expected value, allocation, active cap,
-cooldown, rotation, forced diversity, exhaustive inventory, performance ledger,
-or automatic dispatch.
+Root `orient` is a bounded current projection over Mission, current Strategy
+meaning—including its authored serious opportunities—and selected
+ground/attention. It does not derive or scan a general opportunity portfolio.
+An authorized delegated historical `orient` may project one scoped fixed-cut
+portfolio for its exact assignment, while deliberate wider discovery uses the
+existing retrieval modes. Neither route may invent relevance, orthogonality,
+all-pairs synthesis, priority, or mathematical authority. Every projection has
+no identity, stable semantic option id, write, queue, lifecycle, score, rank,
+probability, expected value, allocation, active cap, cooldown, rotation, forced
+diversity, exhaustive inventory, performance ledger, or automatic dispatch.
 
 The single Strategy identity spans all Branches, Candidates, synthesis
 questions, and Executive Epochs. It never splits or merges, has no separate
@@ -752,22 +755,22 @@ was selected.
 A model-facing `checkpoint` request carries no semantic fields. After the
 executive has written every known consequential handoff judgment to its true
 owner and left genuinely unsettled material pending, the controller constructs
-one immutable proof-neutral cut inside the sole writer. The checkpoint binds:
+one immutable proof-neutral schema-v2 cut inside the sole writer. It persists
+exactly:
 
-- the Mission and authoring Executive Epoch;
-- the predecessor checkpoint when any;
-- the current Mission and Mission-wide Strategy roots;
-- controller-resolved exact transitive owner-revision references on which the
-  next decision depends, followed only through existing owner references, plus
-  pointers to already owner-authored causal connections;
-- exact pending-capture and unresolved-owner references; and
-- one Store project-commit cut cursor.
+- `schema_version`, `kind`, and `checkpoint_id`;
+- current `mission_root` and `strategy_root`;
+- current `unresolved_pointers`;
+- `predecessor_checkpoint` when any;
+- `authoring_epoch_id`; and
+- the exact `project_commit` cut.
 
 Causal basis, why a reference matters, reconsideration, reversal, failure,
-Context, Candidate, Evidence, and Strategy meaning remain solely in the
-referenced owner revisions. Traversal of their exact references is internal
-mechanical resolution, not a closure manifest, semantic-completeness validator,
-model assertion, or reason to invalidate unrelated committed meaning. The cut
+Context, Candidate, Evidence, and Strategy meaning remain solely in their
+owner revisions. Transitive owner references, Strategy causal pointers, and
+pending-capture locators are deterministic fixed-cut views materialized only by
+explicit reconstruction/retrieval; schema-v1 checkpoint bodies remain
+exact-readable. The cut
 owns no copied prose, strongest-item selection, progress verdict, resource
 posture, disposition, transcript, receipt, or observability-event cursor.
 Checkpoint validity never depends on filling a narrative dossier. The
@@ -919,10 +922,11 @@ retrieval, paging, streaming, or staged reasoning without silent truncation.
    multi-Branch comparison and is a no-op when its decision, material basis, and
    reconsideration conditions are unchanged. No-Result alone changes nothing.
 7. At an executive handoff or natural terminal boundary, all completed owner
-   meanings and consequential pending material are preserved before the
-   controller cuts one Continuation Checkpoint over exact heads. The next epoch
-   opens undecided and reconstructs without a predecessor transcript or
-   disposition gate.
+   meanings and consequential pending material are preserved in their owners
+   before the controller cuts one exact nine-field schema-v2 checkpoint. Its
+   transitive owner, causal-pointer, and pending-capture views are materialized
+   only by explicit retrieval. The next epoch opens undecided from bounded
+   current orientation without a predecessor transcript or disposition gate.
 
 Every mathematical synthesis input is an exact current or deliberately
 historical interpreted owner meaning. Raw or uninterpreted capture cannot
@@ -1041,10 +1045,12 @@ clears a hold, authorizes retry, supplies acceptance, or qualifies Admission.
 
 An epoch that dies before checkpoint receives only a factual
 failed-before-checkpoint terminal after writer, process, and effect
-reconciliation. It references the failed epoch, the last valid checkpoint when
-any, its complete durable interval, captured material, and factual uncertainty;
-it fabricates no checkpoint or semantic disposition. Every independently
-committed owner revision and capture survives.
+reconciliation. The terminal carries the common epoch/Mission identity and
+closed reconciliation `{stage, failure_reason}` only; it fabricates no checkpoint
+or semantic disposition. Restart recovery derives the last valid checkpoint,
+complete durable interval, captured material, and factual uncertainty from
+retained Store state. Every independently committed owner revision and capture
+survives.
 
 Restart recovery is readback-first and never dispatches, retries, interprets,
 synthesizes, changes Strategy, creates a checkpoint, or opens a successor. It
@@ -1084,23 +1090,28 @@ launches it; recovery itself never dispatches.
 ### Executive orientation and deliberate retrieval
 
 The [orientation decision](../../../../adr/20260902_mathematical_research_executive_orientation.md)
-preserves every existing owner and the complete
+preserves every existing owner and the complete explicit
 `mathematical_research.direct_mission_reconstruction.v4` result. A private
-`mathematical_research.mission_host_snapshot.v1` wrapper contains exactly
-`schema_version`, `reconstruction`, `executive_orientation` and
-`host_recovery_facts`. Its components are assembled under one held immutable
-Store read scope, without nested scopes, writer acquisition, migration or new
-persisted state. The old reconstruct action retains its v4 response and exact
-optional selected-readback meaning.
+`mathematical_research.mission_host_snapshot.v2` wrapper contains exactly
+`schema_version`, bounded `current_state`, and `executive_orientation`. Its
+components are assembled under one held immutable Store read scope, without
+nested scopes, writer acquisition, migration or new persisted state. The
+reconstruct action retains its v4 response and exact optional selected-readback
+meaning, but routine current, launch, and resume never build or fall back to it.
 
 For stopped candidate inspection, the physical canonical-byte source is the
 exact selected immutable release root. Canonical authority is instead the
 Workspace's persisted exact five-key `canonical_authority_json`, including its
 own `source_commit`; its persisted digest and the selected bytes must both
 verify under that same read scope. Candidate or selected runtime SHAs do not
-replace the authority commit. The private `host_recovery_facts` may carry the
+replace the authority commit. The private bounded `current_state` carries the
 verified authority commit, canonical-state hash and authority digest for
 inspection provenance; these facts are not model orientation or write authority.
+
+`mission_host_current_state.v1` contains only schema, project/Mission identity,
+observed commit, Mission and Strategy reference plus bounded summary, checkpoint
+summary, latest compact Epoch, OPEN A1s, admitted result, and canonical
+authority. It contains no complete owner, capture, or failed-interval panorama.
 
 The closed `mathematical_research.executive_orientation.v1` contains only
 `schema_version`, `target`, `mission`, `current_strategy`, `strategy_ground`,
@@ -1189,12 +1200,13 @@ Attempt/capture references. Historical open Sessions remain deliberately
 discoverable, not implicitly current formal work. No read dispatches an Attempt.
 
 Continuity contains only checkpoint identity and roots/predecessor; factual
-Mission/Strategy revision relations; per-kind new/advanced/retired identity
-counts; and bounded calls for actual nonempty change/unresolved-pointer
-attention. Created-then-retired identities remain represented. Counts may
-overlap and are not productivity. Genesis is explicit, never a fake checkpoint.
+Mission/Strategy revision relations; bounded Mission/Strategy root-change
+counts; and calls for actual nonempty root-change/unresolved-pointer attention.
+Counts are not productivity. Genesis is explicit, never a fake checkpoint.
 Global owner deltas, hooks, portfolios, closure/pointer lists, capture inventories
-and transition rows never enter default orientation. There is no numerical cap
+and transition rows never enter default orientation. Host continuity v2 is
+separate and contains only launch mode, no-mathematical-effect, optional resumed
+Goal, and current capture-recovery notices. There is no numerical cap
 on required Strategy, selected ground or OPEN A1; physical incompatibility is an
 operational outcome, not permission to truncate or weaken mathematics.
 
@@ -1215,9 +1227,12 @@ read/search request acceptance and adds closed, deliberately selected modes:
 - `inventory`: compact current owner descriptors including Mission/Session and
   optional Captures, never all owner bodies.
 - `checkpoint`: an exact Mission-scoped checkpoint ID, or latest pinned at the
-  first page, with summary/transitive-owner-ref/causal-pointer/unresolved-pointer/
-  pending-capture-locator sections. Checkpoints are selectors, not general read
-  handles. Pointers lead to exact owners and authoritative JSON pointers.
+  first page. Only the unresolved-pointer section reads compact stored v2 data
+  directly. The summary currently materializes all sections to compute its
+  counts, and the transitive-owner-ref, causal-pointer, and
+  pending-capture-locator sections are explicit fixed-cut materializations.
+  Checkpoints are selectors, not general read handles. Pointers lead to exact
+  owners and authoritative JSON pointers.
 - `changes_since_checkpoint`: validated new/advanced/retired per-identity facts
   including created-then-retired owners; no raw journal or unchanged owners.
 - `hooks`: current authored unresolved/revival/recombination/reconsideration/
@@ -1548,8 +1563,8 @@ The direct successor's current source route has:
   depth-three containment, researcher-owned helper synthesis, Context-owned
   relied-on questions and ground, and preservation of readable assignments plus
   attributable returned plaintext exposed by the pinned runtime;
-- direct owner-head orientation, retrieval, synthesis, Strategy, and
-  checkpoint/reconstruction;
+- bounded root current orientation, deliberate exact retrieval, synthesis and
+  Strategy, compact checkpoint v2, and separate explicit reconstruction;
 - Candidate A1 preservation for purported complete RH proof/disproof material;
 - the deployed exact-child Historical Opportunity Scout/Lifecycle Historian
   fixed-cut read path without changing the nine-operation root console;

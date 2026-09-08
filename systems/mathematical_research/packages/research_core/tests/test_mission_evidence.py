@@ -4,11 +4,13 @@ import hashlib
 import json
 import os
 import sqlite3
+import stat
 import sys
 import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
@@ -18,6 +20,7 @@ for value in (PACKAGE_ROOT, Path(__file__).resolve().parent):
         sys.path.insert(0, str(value))
 
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
+from research_core import workspace_store as store_module  # noqa: E402
 from research_core.evidence_store import (  # noqa: E402
     QUARANTINE_REASON_OPAQUE_RESTRICTED,
     EvidenceCAS,
@@ -722,6 +725,8 @@ class MissionNativeEvidenceTests(unittest.TestCase):
     def test_successor_evidence_meanings_are_independent_and_scope_capture_bytes(
         self,
     ) -> None:
+        fixed_time = "2026-09-07T00:00:00Z"
+        self.store._clock = lambda: fixed_time
         authority = self._open_direct_epoch()
         capture = prepare_raw_capture(
             self.store,
@@ -833,7 +838,7 @@ class MissionNativeEvidenceTests(unittest.TestCase):
                 )
             },
         )
-        commit_evidence_meaning(
+        corrected = commit_evidence_meaning(
             self.store,
             record=correction,
             lease=self.lease,
@@ -847,7 +852,43 @@ class MissionNativeEvidenceTests(unittest.TestCase):
             read_evidence_meaning(self.store, evidence_id=sibling.evidence_id).revision,
             1,
         )
+        with (
+            patch(
+                "research_core.workspace_store._validated_journal_index",
+                side_effect=AssertionError(
+                    "exact historical Evidence read built the complete journal index"
+                ),
+            ),
+            patch(
+                "research_core.workspace_store._validated_transition_journal_chain",
+                side_effect=AssertionError(
+                    "exact historical Evidence read scanned the journal"
+                ),
+            ),
+        ):
+            historical_first = read_evidence_meaning(
+                self.store,
+                evidence_id=first.evidence_id,
+                revision=1,
+            )
+        self.assertEqual(historical_first.revision, 1)
         with self.store.snapshot_connection() as connection:
+            origins = tuple(
+                tuple(row)
+                for row in connection.execute(
+                    "SELECT revision, created_at, project_commit_no "
+                    "FROM evidence_item_revision WHERE evidence_id = ? "
+                    "ORDER BY revision",
+                    (first.evidence_id,),
+                )
+            )
+            self.assertEqual(
+                origins,
+                (
+                    (1, fixed_time, committed.project_commit),
+                    (2, fixed_time, corrected.project_commit),
+                ),
+            )
             self.assertEqual(
                 connection.execute(
                     "SELECT COUNT(*) FROM evidence_blob WHERE evidence_id IN (?, ?)",
@@ -855,6 +896,33 @@ class MissionNativeEvidenceTests(unittest.TestCase):
                 ).fetchone()[0],
                 0,
             )
+
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute(
+                "UPDATE evidence_item_revision "
+                "SET project_commit_no = ? "
+                "WHERE evidence_id = ? AND revision = 1",
+                (
+                    corrected.project_commit,
+                    first.evidence_id,
+                ),
+            )
+            connection.commit()
+        with self.assertRaisesRegex(
+            store_module.WorkspaceIntegrityError,
+            "historical Evidence revision has no exact journaled origin",
+        ):
+            read_evidence_meaning(
+                self.store,
+                evidence_id=first.evidence_id,
+                revision=1,
+            )
+        with self.assertRaisesRegex(
+            store_module.WorkspaceIntegrityError,
+            "direct recovery auxiliary row differs from its journal origin",
+        ):
+            self.store.verify_integrity()
 
     def test_capture_scope_annotation_is_revisable_and_never_evidence(self) -> None:
         authority = self._open_direct_epoch()
@@ -932,12 +1000,24 @@ class MissionNativeEvidenceTests(unittest.TestCase):
             ).lifecycle,
             "removed",
         )
-        self.assertEqual(
-            read_capture_scope_annotation(
+        with (
+            patch(
+                "research_core.workspace_store._validated_journal_index",
+                side_effect=AssertionError(
+                    "exact historical annotation read built the complete journal index"
+                ),
+            ),
+            patch(
+                "research_core.workspace_store._validated_transition_journal_chain",
+                side_effect=AssertionError(
+                    "exact historical annotation read scanned the journal"
+                ),
+            ),
+        ):
+            historical_active = read_capture_scope_annotation(
                 self.store, annotation_id=active.annotation_id, revision=1
-            ).lifecycle,
-            "active",
-        )
+            )
+        self.assertEqual(historical_active.lifecycle, "active")
         with self.store.snapshot_connection() as connection:
             self.assertEqual(
                 connection.execute(
@@ -1034,6 +1114,101 @@ class MissionNativeEvidenceTests(unittest.TestCase):
             non_inferences=("does not extend beyond the stated finite scope",),
             expected_dependency_heads=dependencies,
         )
+        before_rejection = int(
+            self.store.read_metadata()["current_project_commit"]
+        )
+        first_blob = capture.artifacts[0].blob_sha256
+        first_blob_path = self.cas.path_for_digest(first_blob)
+        first_blob_bytes = first_blob_path.read_bytes()
+        first_blob_path.chmod(stat.S_IREAD | stat.S_IWRITE)
+        first_blob_path.unlink()
+        with self.assertRaisesRegex(
+            StaleCommandError,
+            "Blob bytes are unavailable or corrupt",
+        ):
+            commit_evidence_meaning(
+                self.store,
+                record=derived,
+                lease=self.lease,
+                actor="coordinating-codex",
+            )
+        self.assertEqual(
+            int(self.store.read_metadata()["current_project_commit"]),
+            before_rejection,
+        )
+        with self.store.snapshot_connection() as connection:
+            self.assertIsNone(
+                connection.execute(
+                    "SELECT 1 FROM evidence_item_revision WHERE evidence_id = ?",
+                    (derived.evidence_id,),
+                ).fetchone()
+            )
+        first_blob_path.write_bytes(first_blob_bytes)
+        first_blob_path.chmod(stat.S_IREAD)
+
+        observed_security_scopes = []
+        real_security_check = store_module._require_ordinary_security_availability
+
+        def reject_first_source(connection, **kwargs):
+            observed_security_scopes.append(
+                (
+                    tuple(kwargs["blob_sha256s"]),
+                    tuple(kwargs["evidence_references"]),
+                )
+            )
+            if first_blob in kwargs["blob_sha256s"]:
+                raise store_module._OrdinarySecurityDispositionError(
+                    "selected source is security-disposed"
+                )
+            return real_security_check(connection, **kwargs)
+
+        with (
+            patch.object(
+                store_module,
+                "_require_ordinary_security_availability",
+                side_effect=reject_first_source,
+            ),
+            patch.object(
+                store_module,
+                "_validated_journal_index",
+                side_effect=AssertionError(
+                    "derived Evidence validation built a full journal index"
+                ),
+            ),
+            patch.object(
+                store_module,
+                "_validated_transition_journal_chain",
+                side_effect=AssertionError(
+                    "derived Evidence validation scanned the journal"
+                ),
+            ),
+            self.assertRaisesRegex(StaleCommandError, "security-disposed"),
+        ):
+            commit_evidence_meaning(
+                self.store,
+                record=derived,
+                lease=self.lease,
+                actor="coordinating-codex",
+            )
+        self.assertTrue(
+            any(
+                first_blob in blob_sha256s
+                and evidence_references == (("evidence.synthesis.a", 1),)
+                for blob_sha256s, evidence_references in observed_security_scopes
+            )
+        )
+        self.assertEqual(
+            int(self.store.read_metadata()["current_project_commit"]),
+            before_rejection,
+        )
+        with self.store.snapshot_connection() as connection:
+            self.assertIsNone(
+                connection.execute(
+                    "SELECT 1 FROM evidence_item_revision WHERE evidence_id = ?",
+                    (derived.evidence_id,),
+                ).fetchone()
+            )
+
         committed = commit_evidence_meaning(
             self.store,
             record=derived,

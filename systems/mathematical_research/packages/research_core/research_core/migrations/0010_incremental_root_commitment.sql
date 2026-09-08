@@ -113,14 +113,15 @@ DROP TABLE workspace_root_contract_transition;
 ALTER TABLE workspace_root_contract_transition_v10
 RENAME TO workspace_root_contract_transition;
 
--- Immutable membership projection of the verified 9->10 source. Its sole
--- authority is the root/count in the existing transition-journal digest.
+-- Immutable membership projection of the exact typed heads current at the
+-- verified 9->10 source cut. Its sole authority is the root/count in the
+-- existing transition-journal digest; it is not a historical revision set.
 CREATE TABLE workspace_root_transition_retained_head (
     transition_id TEXT NOT NULL,
     kind TEXT NOT NULL,
     object_id TEXT NOT NULL,
-    revision INTEGER NOT NULL CHECK (revision = 1),
-    source_project_commit INTEGER NOT NULL CHECK (source_project_commit = 0),
+    revision INTEGER NOT NULL CHECK (revision >= 1),
+    source_project_commit INTEGER NOT NULL CHECK (source_project_commit >= 0),
     payload_digest TEXT NOT NULL CHECK (length(payload_digest) = 64),
     revision_row_digest TEXT NOT NULL CHECK (length(revision_row_digest) = 64),
     ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
@@ -135,6 +136,17 @@ CREATE TABLE workspace_root_transition_retained_head (
 -- journal. Historical journal rows retain NULL and their original digest body.
 ALTER TABLE transition_journal ADD COLUMN changed_head_rows_json TEXT;
 
+-- A revision-local pointer binds each native root6 Evidence row to its one
+-- existing transition-journal origin.  This is not a second journal or
+-- historical witness: the pointed-to journal envelope remains the authority,
+-- and root6 commits the pointer as part of the Evidence row itself.  Migrated
+-- root5 rows remain NULL and retain their explicit exhaustive compatibility
+-- validation path under their original row meaning.
+ALTER TABLE evidence_item_revision
+ADD COLUMN project_commit_no INTEGER
+    CHECK (project_commit_no IS NULL OR project_commit_no > 0)
+    REFERENCES project_commit(commit_no);
+
 -- One private, closed current-dependency projection supports authenticated
 -- positive and negative lookups without turning routine work into a retained-
 -- history scan.  It is an AVL search tree over only the Store-owned dependency
@@ -147,7 +159,10 @@ CREATE TABLE current_dependency_node (
         'security_evidence',
         'security_blob',
         'security_tombstone',
-        'mission_continuity'
+        'candidate_a1',
+        'candidate_a1_mission',
+        'mission_continuity',
+        'inherited_current_head'
     )),
     scope_json TEXT NOT NULL,
     state_json TEXT NOT NULL,
@@ -213,8 +228,43 @@ WHERE command_kind = 'commit_raw_capture';
 CREATE INDEX transition_journal_candidate_revision
 ON transition_journal(changed_heads_json, project_commit_no)
 WHERE command_kind = 'commit_candidate_revision';
+CREATE INDEX transition_journal_single_changed_head
+ON transition_journal(
+    json_extract(changed_heads_json, '$[0]'),
+    project_commit_no
+)
+WHERE json_array_length(changed_heads_json) = 1;
+-- Auxiliary rows receive the transition timestamp in the same transaction.
+-- This index lets an exact selected Evidence row recover the small set of
+-- candidate owner transitions without assuming that its closure advanced only
+-- one Evidence head or materializing a second historical-origin registry.
+CREATE INDEX transition_journal_auxiliary_created_at
+ON transition_journal(created_at, project_commit_no);
+CREATE INDEX transition_journal_annotation_revision
+ON transition_journal(
+    json_extract(auxiliary_writes_json, '$[0].primary_key.annotation_id'),
+    json_extract(auxiliary_writes_json, '$[0].primary_key.revision'),
+    project_commit_no
+)
+WHERE command_kind = 'commit_capture_scope_annotation_revision';
 CREATE UNIQUE INDEX command_result_project_commit
 ON command_result(project_commit_no);
+CREATE UNIQUE INDEX workspace_root_transition_retained_head_identity
+ON workspace_root_transition_retained_head(kind, object_id, revision);
+CREATE INDEX branch_revision_history_seek
+ON branch_revision(object_id || '@' || CAST(revision AS TEXT));
+CREATE INDEX candidate_revision_history_seek
+ON candidate_revision(object_id || '@' || CAST(revision AS TEXT));
+CREATE INDEX context_revision_history_seek
+ON context_revision(object_id || '@' || CAST(revision AS TEXT));
+CREATE INDEX strategy_revision_history_seek
+ON strategy_revision(object_id || '@' || CAST(revision AS TEXT));
+CREATE INDEX evidence_revision_history_seek
+ON evidence_item_revision(evidence_id || '@' || CAST(revision AS TEXT));
+CREATE INDEX capture_annotation_revision_history_seek
+ON capture_scope_annotation_revision(annotation_id || '@' || CAST(revision AS TEXT));
+CREATE INDEX raw_capture_artifact_history_seek
+ON raw_capture_artifact(capture_id || '#' || CAST(ordinal AS TEXT));
 CREATE INDEX continuation_checkpoint_mission_commit
 ON continuation_checkpoint(mission_id, project_commit_no, checkpoint_id);
 CREATE INDEX executive_epoch_event_mission_boundary
@@ -225,6 +275,8 @@ ON executive_epoch_event(
     executive_epoch_id,
     event_kind
 );
+CREATE INDEX raw_capture_mission_capture
+ON raw_capture(mission_id, capture_id);
 
 -- Candidate A1 reads select the exact canonical artifact through its existing
 -- Evidence subject. The index routes lookup; Evidence and closure checks prove it.
@@ -236,6 +288,17 @@ ON evidence_item_revision(
     revision
 )
 WHERE subtype = 'purported_complete_route';
+CREATE INDEX candidate_revision_payload
+ON candidate_revision(object_id, payload_digest, revision);
+CREATE INDEX hold_open_alert
+ON hold(lifecycle, alert_id, hold_id);
+CREATE INDEX current_dependency_candidate_a1_mission
+ON current_dependency_node(
+    family,
+    json_extract(scope_json, '$.mission_id'),
+    scope_key
+)
+WHERE family = 'candidate_a1';
 CREATE INDEX hold_resolution_hold
 ON hold_resolution(hold_id, resolution_id);
 

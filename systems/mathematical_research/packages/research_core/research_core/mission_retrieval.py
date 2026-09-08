@@ -91,14 +91,16 @@ def _owner(service: Any, kind: str, identity: str, revision: int | None) -> Mapp
     if kind not in OWNER_KINDS:
         return None
     if kind == "evidence":
-        row = service._store.read_evidence_meaning_revision(identity, revision=revision)
-        revision = int(row["record"]["revision"])
-    else:
+        if revision is None:
+            row = service._store.read_evidence_meaning_revision(identity)
+            revision = int(row["record"]["revision"])
+    elif revision is None:
         object_id = TypedWorkspaceId(IdentityKind(kind), identity)
-        stored = service._store.get_head(object_id) if revision is None else service._store.get_revision(RevisionRef(object_id, revision))
+        stored = service._store.get_head(object_id)
         if stored is None:
             return None
         revision = int(stored.reference.revision)
+    assert revision is not None
     owner = service._read_recovery_owner_revision(kind=kind, identity=identity, revision=revision)
     return owner if owner["mission_id"] == service._mission_id else None
 
@@ -112,13 +114,30 @@ def _exact_read(service: Any, requested: str) -> dict[str, Any]:
     kind, identity, revision = service._parse_retrieval_id(requested)
     try:
         if kind in OWNER_KINDS or kind == "capture-annotation":
-            owner = _owner(service, kind, identity, revision)
-            document = None if owner is None else _semantic_document(kind, owner["document"])
-            if owner is not None and kind == "strategy":
+            if kind == "strategy":
                 from .mission_frontier import read_strategy_revision
                 from .mission_interface import _formal_request_projection
-                exact_strategy = read_strategy_revision(service._store, mission_id=service._mission_id, strategy_id=identity, revision=int(owner["reference"]["revision"]))
-                document["formal_requests"] = _formal_request_projection(exact_strategy)
+                exact_strategy = read_strategy_revision(
+                    service._store,
+                    mission_id=service._mission_id,
+                    strategy_id=identity,
+                    revision=revision,
+                )
+                owner = {
+                    "reference": deep_thaw(exact_strategy.to_reference()),
+                    "document": deep_thaw(exact_strategy.record.document),
+                }
+                document = _semantic_document(kind, owner["document"])
+                document["formal_requests"] = _formal_request_projection(
+                    exact_strategy
+                )
+            else:
+                owner = _owner(service, kind, identity, revision)
+                document = (
+                    None
+                    if owner is None
+                    else _semantic_document(kind, owner["document"])
+                )
             item = None if owner is None else {
                 "id": _ref_handle(owner["reference"]), "kind": kind, "title": identity,
                 "readable_content": canonical_json_bytes(document).decode("utf-8"),
@@ -305,18 +324,40 @@ def _checkpoint_items(service: Any, checkpoint: Mapping[str, Any] | None, sectio
     if checkpoint is None:
         return
     document = checkpoint["document"]
+    if document["schema_version"] == 1:
+        sections = {
+            field: document[field]
+            for field in (
+                "transitive_owner_refs",
+                "causal_pointers",
+                "unresolved_pointers",
+                "pending_capture_locators",
+            )
+        }
+    elif section == "unresolved_pointers":
+        # Compact v2 carries this operative set directly.  The other sections
+        # are explicit historical reconstructions and are materialized only
+        # when the caller actually selects one of them (or their summary).
+        sections = {"unresolved_pointers": document["unresolved_pointers"]}
+    else:
+        sections = service._store.materialize_continuation_checkpoint_sections(
+            checkpoint,
+            recovery_facts=service._store.read_direct_recovery_facts(
+                cut_project_commit=int(checkpoint["project_commit_no"])
+            ),
+        )
     if section == "summary":
         yield {"checkpoint_id": checkpoint["checkpoint_id"], "mission_root_handle": _ref_handle(document["mission_root"]), "strategy_root_handle": _ref_handle(document["strategy_root"]),
                "predecessor_checkpoint_id": None if document["predecessor_checkpoint"] is None else document["predecessor_checkpoint"]["checkpoint_id"],
-               "counts": {field: len(document[field]) for field in ("transitive_owner_refs", "causal_pointers", "unresolved_pointers", "pending_capture_locators")}}
+               "counts": {field: len(sections[field]) for field in ("transitive_owner_refs", "causal_pointers", "unresolved_pointers", "pending_capture_locators")}}
     elif section == "transitive_owner_refs":
-        for ref in document[section]:
+        for ref in sections[section]:
             yield {"id": _handle(str(ref["kind"]), str(ref["identity"])), "revision": int(ref["revision"]), "handle": _ref_handle(ref)}
     elif section in {"causal_pointers", "unresolved_pointers"}:
-        for item in document[section]:
+        for item in sections[section]:
             yield {"owner_handle": _ref_handle(item["owner_ref"]), "json_pointer": item["json_pointer"]}
     else:
-        for item in document[section]:
+        for item in sections[section]:
             capture_id = str(item["capture_id"])
             capture = service._store.read_raw_capture(capture_id)
             if capture["record"]["mission_id"] != service._mission_id:
@@ -388,8 +429,7 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
         if mode == "read":
             return {"mode": mode, "purpose": selection["purpose"], "scope": {"basis": "exact_selection", "checkpoint_id": None, "selection": deep_thaw(selection)}, "completeness": "exhausted", "state": "present", "items": [_exact_read(service, value) for value in selection["ids"]], "next_cursor": None}
         query = _normalized(selection)
-        facts = service._store.read_direct_recovery_facts(cut_project_commit=None)
-        cut = int(facts["observed_project_commit"])
+        cut = int(service._store.read_metadata()["current_project_commit"])
         checkpoint = _checkpoint(service, selection.get("checkpoint_id"))
         checkpoint_id = None if checkpoint is None else str(checkpoint["checkpoint_id"])
         cursor = selection.get("cursor")
@@ -427,15 +467,27 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
             except (ValueError, TypeError):
                 _error("mission_retrieval_cursor_invalid", "The root query cursor no longer matches this exact query, authority or signing generation.")
         if mode in {"search", "inventory"}:
+            facts = service._store.read_direct_recovery_facts(
+                cut_project_commit=None
+            )
             rows = _discovery(service, query, facts, cut, checkpoint)
         elif mode == "checkpoint":
             rows = _checkpoint_items(service, checkpoint, str(query["section"]))
         elif mode == "changes_since_checkpoint":
+            facts = service._store.read_direct_recovery_facts(
+                cut_project_commit=None
+            )
             changes = [] if checkpoint is None else change_descriptors_in_snapshot(service, facts, cut=cut, baseline=int(checkpoint["project_commit_no"]))
             rows = (row for row in changes if row["kind"] in query["kinds"] and set(row["changes"]) & set(query["relations"]))
         elif mode == "hooks":
+            facts = service._store.read_direct_recovery_facts(
+                cut_project_commit=None
+            )
             rows = _hooks(service, query, facts, cut)
         elif mode == "captures":
+            facts = service._store.read_direct_recovery_facts(
+                cut_project_commit=None
+            )
             rows = _filtered_captures(service, query, facts, cut, checkpoint)
         else:
             rows = iter(proof["open_candidate_a1"])

@@ -9,6 +9,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from collections.abc import Mapping
 from contextlib import closing
 from pathlib import Path
 from unittest import mock
@@ -111,6 +112,7 @@ from research_core.workspace_store import (  # noqa: E402
     StaleCommandError,
     StaleWriterError,
     WorkspaceIntegrityError,
+    WorkspaceStore,
 )
 
 
@@ -207,6 +209,14 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             "operation": operation,
             "input": semantic_input,
         }
+
+    @staticmethod
+    def _historical_execution_binding(
+        binding: dict[str, object], grant: object
+    ) -> dict[str, object]:
+        if not isinstance(grant, Mapping):
+            raise AssertionError("historical grant fixture must be a mapping")
+        return {**binding, "expected_grant_id": grant["grant_id"]}
 
     @staticmethod
     def _linux_principal(*, uid: int = 1000):
@@ -357,6 +367,21 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             actor="direct-mission-interface-test",
         )
         return record.capture_id
+
+    def _checkpoint_sections(
+        self,
+        checkpoint: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        with self.store.direct_recovery_read_scope():
+            facts = self.store.read_direct_recovery_facts(
+                cut_project_commit=int(checkpoint["project_commit_no"])
+            )
+            return deep_thaw(
+                self.store.materialize_continuation_checkpoint_sections(
+                    checkpoint,
+                    recovery_facts=facts,
+                )
+            )
 
     def test_delegated_history_is_fixed_cut_scoped_and_cross_open_cursor_safe(
         self,
@@ -568,10 +593,75 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
         cut = int(grant["project_commit_cut"])
 
+        for field, forged_value in (
+            ("raw_body_policy", "allow_untrusted_material"),
+            ("project_commit_cut", 0),
+        ):
+            with self.subTest(rehashed_grant_field=field):
+                rehashed_tamper = deep_thaw(grant)
+                rehashed_tamper[field] = forged_value
+                rehashed_tamper["grant_id"] = (
+                    self.interface._historical_read_grant_id(
+                        {
+                            key: value
+                            for key, value in rehashed_tamper.items()
+                            if key != "grant_id"
+                        }
+                    )
+                )
+                with self.assertRaisesRegex(
+                    MissionInterfaceError, "owner binding is invalid"
+                ):
+                    self.interface.execute_delegated_read(
+                        self._request(ORIENT, {}),
+                        grant=rehashed_tamper,
+                        binding=self._historical_execution_binding(binding, grant),
+                    )
+
+        rehashed_scope_tamper = deep_thaw(grant)
+        rehashed_scope_tamper["source_families"] = ["branches", "candidates"]
+        rehashed_scope_tamper["grant_id"] = self.interface._historical_read_grant_id(
+            {
+                key: value
+                for key, value in rehashed_scope_tamper.items()
+                if key != "grant_id"
+            }
+        )
+        with self.assertRaisesRegex(MissionInterfaceError, "persisted Context scope"):
+            self.interface.execute_delegated_read(
+                self._request(ORIENT, {}),
+                grant=rehashed_scope_tamper,
+                binding=self._historical_execution_binding(
+                    binding, rehashed_scope_tamper
+                ),
+            )
+
+        rehashed_assignment_tamper = deep_thaw(grant)
+        rehashed_assignment_tamper["assignment_id"] = (
+            "historical-assignment:" + "0" * 64
+        )
+        rehashed_assignment_tamper["grant_id"] = (
+            self.interface._historical_read_grant_id(
+                {
+                    key: value
+                    for key, value in rehashed_assignment_tamper.items()
+                    if key != "grant_id"
+                }
+            )
+        )
+        with self.assertRaisesRegex(MissionInterfaceError, "assignment binding"):
+            self.interface.execute_delegated_read(
+                self._request(ORIENT, {}),
+                grant=rehashed_assignment_tamper,
+                binding=self._historical_execution_binding(
+                    binding, rehashed_assignment_tamper
+                ),
+            )
+
         oriented = self.interface.execute_delegated_read(
             self._request(ORIENT, {}),
             grant=grant,
-            binding=binding,
+            binding=self._historical_execution_binding(binding, grant),
         )
         self.assertEqual(oriented["status"], "completed", oriented)
         orientation = oriented["result"]["orientation"]
@@ -643,7 +733,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 },
             ),
             grant=grant,
-            binding=binding,
+            binding=self._historical_execution_binding(binding, grant),
         )
         self.assertEqual(
             [item["id"] for item in searched["result"]["items"]],
@@ -652,6 +742,10 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertEqual(
             searched["result"]["items"][0]["match_provenance"],
             [{"field": "content", "query": "historical-first-route-phrase"}],
+        )
+        self.assertEqual(
+            searched["result"]["items"][0]["trust_class"],
+            "untrusted_mathematical_material",
         )
 
         traversed = self.interface.execute_delegated_read(
@@ -668,7 +762,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 },
             ),
             grant=grant,
-            binding=binding,
+            binding=self._historical_execution_binding(binding, grant),
         )
         traversed_ids = {item["id"] for item in traversed["result"]["items"]}
         self.assertEqual(
@@ -696,7 +790,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 },
             ),
             grant=grant,
-            binding=binding,
+            binding=self._historical_execution_binding(binding, grant),
         )
         self.assertEqual(
             [item["id"] for item in candidate_lineage["result"]["items"]],
@@ -725,10 +819,14 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         first_page = self.interface.execute_delegated_read(
             inventory_request,
             grant=grant,
-            binding=binding,
+            binding=self._historical_execution_binding(binding, grant),
         )
         cursor = first_page["result"]["next_cursor"]
         self.assertIsInstance(cursor, str)
+        self.assertIn(
+            "next_cursor is null",
+            first_page["result"]["coverage"]["meaning"],
+        )
         reopened = MissionInterface.open(
             self.interface.workspace_root,
             expected_project_id="project.rh",
@@ -746,11 +844,34 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         second_page = reopened.execute_delegated_read(
             second_page_request,
             grant=grant,
-            binding=binding,
+            binding=self._historical_execution_binding(binding, grant),
         )
         self.assertNotEqual(
             first_page["result"]["items"][0]["id"],
             second_page["result"]["items"][0]["id"],
+        )
+        terminal_page = second_page["result"]
+        continuation_count = 1
+        while terminal_page["next_cursor"] is not None:
+            continuation_count += 1
+            self.assertLess(continuation_count, 20)
+            terminal_page = reopened.execute_delegated_read(
+                self._request(
+                    RETRIEVE,
+                    {
+                        "mode": "history_inventory",
+                        "purpose": "Exhaust the retained history page sequence.",
+                        "page_size": 1,
+                        "cursor": terminal_page["next_cursor"],
+                    },
+                ),
+                grant=grant,
+                binding=self._historical_execution_binding(binding, grant),
+            )["result"]
+        self.assertIsNone(terminal_page["next_cursor"])
+        self.assertIn(
+            "next_cursor is null",
+            terminal_page["coverage"]["meaning"],
         )
         with self.assertRaisesRegex(MissionInterfaceError, "binding mismatch"):
             reopened.execute_delegated_read(
@@ -764,7 +885,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     },
                 ),
                 grant=grant,
-                binding=binding,
+                binding=self._historical_execution_binding(binding, grant),
             )
 
         before_denials = int(self.store.read_metadata()["current_project_commit"])
@@ -780,13 +901,13 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     },
                 ),
                 grant=grant,
-                binding=binding,
+                binding=self._historical_execution_binding(binding, grant),
             )
         with self.assertRaises(MissionInterfaceError):
             reopened.execute_delegated_read(
                 self._request(RECORD_BRANCH, {}),
                 grant=grant,
-                binding=binding,
+                binding=self._historical_execution_binding(binding, grant),
             )
         self.assertEqual(
             int(self.store.read_metadata()["current_project_commit"]), before_denials
@@ -817,7 +938,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 },
             ),
             grant=raw_grant,
-            binding=binding,
+            binding=self._historical_execution_binding(binding, raw_grant),
         )
         raw_item = raw_read["result"]["items"][0]
         self.assertEqual(raw_item["trust_class"], "untrusted_mathematical_material")
@@ -853,7 +974,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 },
             ),
             grant=grant,
-            binding=binding,
+            binding=self._historical_execution_binding(binding, grant),
         )
         self.assertEqual(invisible["result"]["items"], [])
 
@@ -998,7 +1119,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         oriented = self.interface.execute_delegated_read(
             self._request(ORIENT, {}),
             grant=grant,
-            binding=binding,
+            binding=self._historical_execution_binding(binding, grant),
         )["result"]
         self.assertEqual(oriented["project_commit_cut"], expected_cut)
         self.assertEqual(
@@ -1032,7 +1153,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 },
             ),
             grant=grant,
-            binding=binding,
+            binding=self._historical_execution_binding(binding, grant),
         )["result"]
         self.assertEqual(searched["project_commit_cut"], expected_cut)
         self.assertEqual(searched["source_families"], ["strategies"])
@@ -1056,7 +1177,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 },
             ),
             grant=grant,
-            binding=binding,
+            binding=self._historical_execution_binding(binding, grant),
         )["result"]
         self.assertIsInstance(first_page["next_cursor"], str)
         second_page = self.interface.execute_delegated_read(
@@ -1071,7 +1192,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 },
             ),
             grant=grant,
-            binding=binding,
+            binding=self._historical_execution_binding(binding, grant),
         )["result"]
         self.assertNotEqual(
             first_page["items"][0]["id"],
@@ -1093,7 +1214,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 },
             ),
             grant=grant,
-            binding=binding,
+            binding=self._historical_execution_binding(binding, grant),
         )["result"]
         exact_content = {
             item["id"]: json.loads(item["readable_content"])[
@@ -1121,7 +1242,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 },
             ),
             grant=grant,
-            binding=binding,
+            binding=self._historical_execution_binding(binding, grant),
         )["result"]
         self.assertEqual(
             [item["id"] for item in lineage["items"]],
@@ -1142,7 +1263,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 },
             ),
             grant=grant,
-            binding=binding,
+            binding=self._historical_execution_binding(binding, grant),
         )["result"]
         classified = {
             item["id"]: item["edge_provenance"] for item in classified_refs["items"]
@@ -1851,17 +1972,50 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                         "resolved" if disposition == "reject" else "open",
                     )
                     self.assertIsNone(retained.admitted_result)
-                    stored_review = reopened._store.read_complete_claim_admission_review(
-                        AdmissionEvidenceRef(
-                            reviewed["record_ref"]["id"].removeprefix("evidence:"),
-                            1, reviewed["record_ref"]["payload_sha256"],
-                        )
+                    case_ref = AdmissionEvidenceRef(
+                        case["case_ref"]["id"].removeprefix("evidence:"),
+                        1,
+                        case["case_ref"]["payload_sha256"],
                     )
-                    stored_decision = reopened._store.read_complete_claim_admission_decision(
-                        AdmissionEvidenceRef(
-                            decided["record_ref"]["id"].removeprefix("evidence:"),
-                            1, decided["record_ref"]["payload_sha256"],
+                    review_ref = AdmissionEvidenceRef(
+                        reviewed["record_ref"]["id"].removeprefix("evidence:"),
+                        1,
+                        reviewed["record_ref"]["payload_sha256"],
+                    )
+                    decision_ref = AdmissionEvidenceRef(
+                        decided["record_ref"]["id"].removeprefix("evidence:"),
+                        1,
+                        decided["record_ref"]["payload_sha256"],
+                    )
+                    current_boundary = WorkspaceStore._verify_current_boundary
+                    boundary_calls = 0
+
+                    def verify_held_boundary(store, connection, *args, **kwargs):
+                        nonlocal boundary_calls
+                        self.assertTrue(connection.in_transaction)
+                        boundary_calls += 1
+                        return current_boundary(store, connection, *args, **kwargs)
+
+                    with mock.patch.object(
+                        WorkspaceStore,
+                        "_verify_current_boundary",
+                        new=verify_held_boundary,
+                    ):
+                        stored_case = (
+                            reopened._store.read_complete_claim_admission_case(case_ref)
                         )
+                        stored_review = (
+                            reopened._store.read_complete_claim_admission_review(review_ref)
+                        )
+                        stored_decision = (
+                            reopened._store.read_complete_claim_admission_decision(
+                                decision_ref
+                            )
+                        )
+                    self.assertEqual(boundary_calls, 3)
+                    self.assertEqual(
+                        stored_case.candidate_ref.digest_sha256,
+                        selector["payload_sha256"],
                     )
                     self.assertEqual(stored_review.reviewer.root_thread_id, reviewer_root)
                     self.assertEqual(
@@ -1881,6 +2035,38 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     self.assertEqual(
                         reopened._store.read_metadata()["canonical_authority_digest"],
                         canonical_before,
+                    )
+                    with closing(
+                        sqlite3.connect(reopened._store.paths.database)
+                    ) as connection:
+                        row = connection.execute(
+                            "SELECT artifact.blob_sha256 "
+                            "FROM evidence_capture_source AS source "
+                            "JOIN raw_capture_artifact AS artifact "
+                            "ON artifact.capture_id = source.capture_id "
+                            "AND artifact.ordinal = source.artifact_ordinal "
+                            "WHERE source.evidence_id = ? "
+                            "AND source.evidence_revision = ?",
+                            (review_ref.evidence_id, review_ref.revision),
+                        ).fetchone()
+                    self.assertIsNotNone(row)
+                    assert row is not None
+                    review_blob_path = EvidenceCAS(
+                        reopened._store.paths
+                    ).path_for_digest(str(row[0]))
+                    review_blob_path.chmod(0o600)
+                    review_blob_path.unlink()
+                    before_unavailable = dict(reopened._store.read_metadata())
+                    with self.assertRaisesRegex(
+                        StaleCommandError,
+                        "Blob bytes are unavailable or corrupt",
+                    ):
+                        reopened._store.read_complete_claim_admission_review(
+                            review_ref
+                        )
+                    self.assertEqual(
+                        before_unavailable,
+                        dict(reopened._store.read_metadata()),
                     )
 
     def test_candidate_a1_review_grant_is_transitive_bounded_and_replayable(
@@ -2072,19 +2258,34 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             "actual_parent_thread_id": self.goal_thread_id,
             "actual_depth": 1,
         }
-        grant = self.interface.issue_candidate_a1_review_grant(
-            {
-                "child_thread_id": child_thread_id,
-                "assignment": "Independently reconstruct the exact frozen A1.",
-                "context": {"id": "context:context.a1-review", "revision": 1},
-                "candidate_ref": {
-                    "id": "candidate:candidate.a1-complete",
-                    "revision": a1_ref["revision"],
-                    "payload_sha256": a1_ref["payload_sha256"],
+        with (
+            mock.patch.object(
+                self.store,
+                "list_mission_candidate_a1_bindings",
+                side_effect=AssertionError("exact Candidate A1 grant enumerated history"),
+            ),
+            mock.patch(
+                "research_core.workspace_store._validated_journal_index",
+                side_effect=AssertionError("exact Candidate A1 grant built a full journal index"),
+            ),
+            mock.patch(
+                "research_core.workspace_store._validated_transition_journal_chain",
+                side_effect=AssertionError("exact Candidate A1 grant scanned the journal"),
+            ),
+        ):
+            grant = self.interface.issue_candidate_a1_review_grant(
+                {
+                    "child_thread_id": child_thread_id,
+                    "assignment": "Independently reconstruct the exact frozen A1.",
+                    "context": {"id": "context:context.a1-review", "revision": 1},
+                    "candidate_ref": {
+                        "id": "candidate:candidate.a1-complete",
+                        "revision": a1_ref["revision"],
+                        "payload_sha256": a1_ref["payload_sha256"],
+                    },
                 },
-            },
-            binding=owner_binding,
-        )
+                binding=owner_binding,
+            )
         closure_ids = {
             f"{item['kind']}:{item['identity']}"
             for item in grant["source_closure"]
@@ -2141,11 +2342,26 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             "no_remaining_material_objection": True,
             "limitations": ["This triage has no canonical or public effect."],
         }
-        first = self.interface.execute_candidate_a1_review(
-            submission,
-            grant=grant,
-            binding=owner_binding,
-        )
+        with (
+            mock.patch.object(
+                self.store,
+                "list_mission_candidate_a1_bindings",
+                side_effect=AssertionError("exact Candidate A1 submit enumerated history"),
+            ),
+            mock.patch(
+                "research_core.workspace_store._validated_journal_index",
+                side_effect=AssertionError("exact Candidate A1 submit built a full journal index"),
+            ),
+            mock.patch(
+                "research_core.workspace_store._validated_transition_journal_chain",
+                side_effect=AssertionError("exact Candidate A1 submit scanned the journal"),
+            ),
+        ):
+            first = self.interface.execute_candidate_a1_review(
+                submission,
+                grant=grant,
+                binding=owner_binding,
+            )
         self.assertFalse(first["replayed"])
         triaged = next(
             item
@@ -2205,16 +2421,31 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             before_changed,
         )
 
-        admission_case = self.interface.open_complete_claim_admission_case(
-            {
-                "candidate_ref": {
-                    "id": "candidate:candidate.a1-complete",
-                    "revision": a1_ref["revision"],
-                    "payload_sha256": a1_ref["payload_sha256"],
-                }
-            },
-            executive_epoch_id=epoch_id,
-        )
+        with (
+            mock.patch.object(
+                self.store,
+                "list_mission_candidate_a1_bindings",
+                side_effect=AssertionError("exact Admission open enumerated A1 history"),
+            ),
+            mock.patch(
+                "research_core.workspace_store._validated_journal_index",
+                side_effect=AssertionError("exact Admission open built a full journal index"),
+            ),
+            mock.patch(
+                "research_core.workspace_store._validated_transition_journal_chain",
+                side_effect=AssertionError("exact Admission open scanned the journal"),
+            ),
+        ):
+            admission_case = self.interface.open_complete_claim_admission_case(
+                {
+                    "candidate_ref": {
+                        "id": "candidate:candidate.a1-complete",
+                        "revision": a1_ref["revision"],
+                        "payload_sha256": a1_ref["payload_sha256"],
+                    }
+                },
+                executive_epoch_id=epoch_id,
+            )
         self.assertEqual(admission_case["status"], "opened")
         self.assertEqual(admission_case["canonical_effect"], "none")
         replayed_case = self.interface.open_complete_claim_admission_case(
@@ -4670,8 +4901,11 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             ("authorized", "bound", "checkpointed"),
         )
         self.assertEqual(checkpoint["checkpoint_id"], checkpoint_id)
+        self.assertEqual(checkpoint["document"]["schema_version"], 2)
+        self.assertNotIn("pending_capture_locators", checkpoint["document"])
+        checkpoint_sections = self._checkpoint_sections(checkpoint)
         self.assertEqual(
-            checkpoint["document"]["pending_capture_locators"],
+            checkpoint_sections["pending_capture_locators"],
             [
                 {
                     "capture_id": pending_capture_id,
@@ -4852,6 +5086,69 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertEqual(
             stored_capture["artifacts"][0]["blob_sha256"],
             hashlib.sha256(b"").hexdigest(),
+        )
+
+    def test_checkpoint_replay_preserves_an_older_exact_cut_after_a_successor_cut(
+        self,
+    ) -> None:
+        first_epoch = self._authorize()
+        self._bind(first_epoch)
+        self._capture_pending_material(first_epoch)
+        first = self.interface.execute_semantic_operation(
+            self._request(CHECKPOINT, {}),
+            executive_epoch_id=first_epoch,
+        )
+        self.assertEqual(first["status"], "completed", first)
+
+        self.goal_thread_id = "goal-thread:checkpoint-replay-successor"
+        self.goal_workspace = (
+            Path(self.temporary.name) / "goal-workspaces" / "successor"
+        )
+        self.goal_workspace.mkdir(parents=True)
+        successor_epoch = self._authorize()
+        self._bind(successor_epoch)
+        advanced = self._execute(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "continue",
+                "integrated_comparison": (
+                    "The successor retains a distinct exact checkpoint cut."
+                ),
+                "reconsideration_conditions": [
+                    {
+                        "condition": (
+                            "Reconsider after exact new mathematical evidence."
+                        )
+                    }
+                ],
+            },
+            executive_epoch_id=successor_epoch,
+        )
+        self.assertEqual(advanced["status"], "completed", advanced)
+        successor = self.interface.execute_semantic_operation(
+            self._request(CHECKPOINT, {}),
+            executive_epoch_id=successor_epoch,
+        )
+        self.assertEqual(successor["status"], "completed", successor)
+        self.assertNotEqual(
+            successor["result"]["checkpoint_id"],
+            first["result"]["checkpoint_id"],
+        )
+
+        replay = self.interface.execute_semantic_operation(
+            self._request(CHECKPOINT, {}),
+            executive_epoch_id=first_epoch,
+        )
+        self.assertEqual(replay, first)
+        self.assertEqual(
+            tuple(
+                item["event_kind"]
+                for item in self.store.read_executive_epoch_events(
+                    executive_epoch_id=first_epoch,
+                    mission_id="mission.1",
+                )
+            ),
+            ("authorized", "bound", "checkpointed"),
         )
 
     def test_native_helper_lineage_survives_capture_retrieval_and_recovery(
@@ -5130,12 +5427,13 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertIsNotNone(checkpoint)
         assert checkpoint is not None
         unrelied_capture_id = str(unrelied["material_id"]).partition(":")[2]
+        checkpoint_sections = self._checkpoint_sections(checkpoint)
         self.assertEqual(
-            checkpoint["document"]["pending_capture_locators"],
+            checkpoint_sections["pending_capture_locators"],
             [{"capture_id": unrelied_capture_id, "artifact_ordinal": 0}],
         )
         self.assertEqual(
-            checkpoint["document"]["causal_pointers"],
+            checkpoint_sections["causal_pointers"],
             [
                 {
                     "owner_ref": checkpoint["document"]["strategy_root"],
@@ -5145,7 +5443,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
         transitive_kinds = {
             item["kind"]
-            for item in checkpoint["document"]["transitive_owner_refs"]
+            for item in checkpoint_sections["transitive_owner_refs"]
         }
         self.assertTrue({"context", "evidence"}.issubset(transitive_kinds))
 
@@ -6255,11 +6553,89 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertEqual(revision_one["result"]["revision"], 1)
         self.assertEqual(revision_two["result"]["revision"], 2)
 
+        for ordinal in range(12):
+            ordinary = self._execute(
+                RECORD_CANDIDATE,
+                {
+                    "candidate_id": (
+                        f"candidate:candidate.a1-unrelated-history.{ordinal:03d}"
+                    ),
+                    "proposal_kind": "lemma",
+                    "exact_statement": (
+                        f"Synthetic unrelated retained lemma {ordinal}."
+                    ),
+                    "standing": {
+                        "status": "open",
+                        "basis": "Candidate-heavy retained-history scaling fixture.",
+                    },
+                },
+                executive_epoch_id=epoch_id,
+            )
+            self.assertEqual(ordinary["status"], "completed", ordinary)
+            self.assertIsNone(ordinary["result"]["open_candidate_a1"])
+
         bindings = self.store.list_mission_candidate_a1_bindings("mission.1")
         self.assertEqual(
             [(item.candidate_revision, item.hold_lifecycle) for item in bindings],
             [(1, "open"), (2, "open")],
         )
+        review_context = self._execute(
+            RECORD_CONTEXT,
+            {
+                "context_id": "context:context.a1-historical-open-review",
+                "subject": "The earlier exact Candidate A1",
+                "question": "Does revision one survive independent review?",
+                "material": [{
+                    "id": "candidate:candidate.direct-complete-rh-history",
+                    "why": "Revision one remains an OPEN current restriction.",
+                }],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(review_context["status"], "completed", review_context)
+        first_ref = revision_one["result"]["open_candidate_a1"]["candidate_ref"]
+        historical_reviewer = "child-thread:a1-historical-open-reviewer"
+        historical_binding = {
+            "project_id": "project.rh",
+            "mission_id": "mission.1",
+            "executive_epoch_id": epoch_id,
+            "root_thread_id": self.goal_thread_id,
+            "actual_child_thread_id": historical_reviewer,
+            "actual_parent_thread_id": self.goal_thread_id,
+            "actual_depth": 1,
+        }
+        with (
+            mock.patch.object(
+                self.store,
+                "list_mission_candidate_a1_bindings",
+                side_effect=AssertionError("historical OPEN A1 enumerated Candidate history"),
+            ),
+            mock.patch(
+                "research_core.workspace_store._validated_journal_index",
+                side_effect=AssertionError("historical OPEN A1 built a full journal index"),
+            ),
+            mock.patch(
+                "research_core.workspace_store._validated_transition_journal_chain",
+                side_effect=AssertionError("historical OPEN A1 scanned the journal"),
+            ),
+        ):
+            historical_grant = self.interface.issue_candidate_a1_review_grant(
+                {
+                    "child_thread_id": historical_reviewer,
+                    "assignment": "Independently review exact Candidate revision one.",
+                    "context": {
+                        "id": "context:context.a1-historical-open-review",
+                        "revision": 1,
+                    },
+                    "candidate_ref": {
+                        "id": "candidate:candidate.direct-complete-rh-history",
+                        "revision": first_ref["revision"],
+                        "payload_sha256": first_ref["payload_sha256"],
+                    },
+                },
+                binding=historical_binding,
+            )
+        self.assertEqual(historical_grant["candidate_ref"]["revision"], 1)
         reconstruction = self.interface.reconstruct()
         open_a1 = reconstruction["recovery_opening"]["open_candidate_a1"]
         self.assertEqual(
@@ -6705,7 +7081,10 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
         self.assertIsNotNone(stored)
         assert stored is not None
-        self.assertEqual(stored["document"]["pending_capture_locators"], [])
+        self.assertEqual(
+            self._checkpoint_sections(stored)["pending_capture_locators"],
+            [],
+        )
         self.assertEqual(self.interface.current_epoch()["state"], "closed")
 
     def test_complete_neutral_capture_annotation_removes_only_its_artifact_from_pending(self) -> None:
@@ -6740,7 +7119,10 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
         self.assertIsNotNone(stored)
         assert stored is not None
-        self.assertEqual(stored["document"]["pending_capture_locators"], [])
+        self.assertEqual(
+            self._checkpoint_sections(stored)["pending_capture_locators"],
+            [],
+        )
 
     def test_explicit_complete_evidence_coverage_clears_pending_without_magic_prose(self) -> None:
         epoch_id = self._authorize()
@@ -6783,7 +7165,10 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         )
         self.assertIsNotNone(stored)
         assert stored is not None
-        self.assertEqual(stored["document"]["pending_capture_locators"], [])
+        self.assertEqual(
+            self._checkpoint_sections(stored)["pending_capture_locators"],
+            [],
+        )
 
     def test_interpretation_explicitly_adopts_root_material_before_evidence(self) -> None:
         epoch_id = self._authorize()

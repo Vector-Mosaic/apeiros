@@ -23,11 +23,28 @@ without completing retrieval would make meaningful state inaccessible.
 
 ## Decision
 
-Keep complete private reconstruction and all durable mathematics. Supply the
-Executive the complete current Strategy, exact one-hop authored ground,
+Keep complete reconstruction as an explicit exact fetch/forensic capability and
+keep all durable mathematics, but do not build that reconstruction for routine
+current, launch, or resume. Supply the Executive the complete current Strategy, exact one-hop authored ground,
 independent OPEN-A1 attention, current selected formal requests, compact factual
 continuity, and deliberate exact retrieval routes. The Research Workspace
 architecture owns the detailed closed projection and paging contract.
+
+The private Host snapshot contains one bounded current-state record and the
+Executive orientation assembled under one held Store read cut. Workstation
+continuity contains only current unresolved recovery conditions requiring
+immediate action. Historical or retired bodies, terminal-Epoch panoramas,
+generic failed-output summaries, complete proof packages, capture inventories,
+and resolved operational failures remain behind deliberate exact retrieval.
+
+Continuation checkpoint schema v2 persists only nine closed fields:
+`schema_version`, `kind`, `checkpoint_id`, `mission_root`, `strategy_root`,
+`unresolved_pointers`, `predecessor_checkpoint`, `authoring_epoch_id`, and
+`project_commit`. Transitive owner references, Strategy causal pointers, and
+pending-capture locators remain deterministic fixed-cut views materialized only
+by explicit reconstruction or retrieval. Schema-v1 checkpoint bodies remain
+exact-readable. Compact persistence is history-independent but may scale with
+the explicitly stored unresolved-pointer set.
 
 Historical Mission/Strategy references remain exact selected ground; exclude
 only the separately represented exact current revisions. Do not recursively
@@ -63,8 +80,11 @@ become a universal launch gate. Required material is not truncated to pass.
   history; compaction behavior still requires separately authorized observation.
 - Retrieval/projection/Host/inspector consumers must change together. No
   intermediate deployment or permanent all-owner fallback is part of this work.
-- Private reconstruction and historical inspection artifacts remain supported
-  for their distinct operational and forensic jobs.
+- Explicit reconstruction and historical inspection artifacts remain supported
+  for their distinct operational and forensic jobs; they are not launch inputs.
+- Compact checkpoint persistence does not become summary authority,
+  completeness proof, closure manifest, progress verdict, or permission to
+  discard owner history.
 
 ## Reversal Cost
 

@@ -77,14 +77,19 @@ class CanonicalInspectionTests(unittest.TestCase):
         self.assertEqual(scope.call_count, 1)
         self.assertTrue(reads)
         self.assertEqual(set(reads), {(self.byte_root, self.persisted["source_commit"])})
-        self.assertEqual(set(result), {"schema_version", "reconstruction", "executive_orientation", "host_recovery_facts"})
-        self.assertEqual(result["reconstruction"], self.interface.reconstruct())
-        self.assertIsNone(result["reconstruction"]["latest_executive_epoch"])
-        self.assertEqual(result["host_recovery_facts"]["canonical_authority"], {
+        self.assertEqual(set(result), {"schema_version", "current_state", "executive_orientation"})
+        self.assertEqual(
+            result["schema_version"],
+            "mathematical_research.mission_host_snapshot.v2",
+        )
+        self.assertIsNone(result["current_state"]["latest_executive_epoch"])
+        self.assertEqual(result["current_state"]["canonical_authority"], {
             "source_commit": self.persisted["source_commit"],
             "canonical_state_sha256": self.persisted["canonical_state_sha256"],
             "canonical_authority_digest": before[0]["canonical_authority_digest"],
         })
+        self.assertNotIn("reconstruction", result)
+        self.assertNotIn("host_recovery_facts", result)
         self.assertNotIn("canonical_authority", json.dumps(result["executive_orientation"]))
         self.assertEqual(self._state(), before)
 

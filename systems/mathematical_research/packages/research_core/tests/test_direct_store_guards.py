@@ -27,7 +27,11 @@ from research_core.mission_executive import (  # noqa: E402
     prepare_direct_executive_epoch_checkpointed_event,
     reissue_direct_executive_epoch_authority,
 )
-from research_core.mission_frontier import read_mission_strategy_head  # noqa: E402
+from research_core.mission_frontier import (  # noqa: E402
+    commit_strategy_revision,
+    prepare_strategy_revision,
+    read_mission_strategy_head,
+)
 from research_core.mission_interface import MissionInterface  # noqa: E402
 from research_core.research_model import deep_thaw  # noqa: E402
 from research_core.workspace_paths import attest_current_principal  # noqa: E402
@@ -63,15 +67,19 @@ class DirectStoreGuardTests(unittest.TestCase):
         )
         self.store = self.interface._store
 
-    def _bind(self):
+    def _bind(self, *, goal_name: str = "goal"):
         authorized = self.interface.authorize_executive_epoch_from_owner({})
         epoch_id = str(authorized["executive_epoch_id"])
-        goal_workspace = Path(self.temporary.name) / "goal"
+        goal_workspace = Path(self.temporary.name) / goal_name
         goal_workspace.mkdir()
         self.interface.bind_executive_epoch_from_owner(
             {
                 "executiveEpochId": epoch_id,
-                "rootThreadId": "goal-thread:store-guards",
+                "rootThreadId": (
+                    "goal-thread:store-guards"
+                    if goal_name == "goal"
+                    else f"goal-thread:store-guards:{goal_name}"
+                ),
                 "workspaceRoot": str(goal_workspace.resolve()),
             }
         )
@@ -104,6 +112,7 @@ class DirectStoreGuardTests(unittest.TestCase):
             predecessor_checkpoint=authority.predecessor_checkpoint,
             authoring_epoch_id=authority.executive_epoch_id,
             project_commit=int(metadata["current_project_commit"]) + 1,
+            schema_version=1,
         )
 
     def _commit_checkpoint(self, authority, checkpoint, *, lease, command_id: str):
@@ -121,6 +130,58 @@ class DirectStoreGuardTests(unittest.TestCase):
             expected_canonical_authority_digest=(
                 authority.canonical_authority_digest
             ),
+        )
+
+    def _v2_checkpoint(self, authority, *, unresolved_pointers=()):
+        strategy = read_mission_strategy_head(
+            self.store,
+            mission_id="mission.1",
+        )
+        strategy_root = OwnerRevisionRef(
+            "strategy",
+            str(strategy.record.document["strategy_id"]),
+            strategy.revision,
+            strategy.record.payload_sha256,
+        )
+        metadata = self.store.read_metadata()
+        return prepare_direct_continuation_checkpoint(
+            mission_root=owner_revision_ref_from_mapping(authority.mission_root),
+            strategy_root=strategy_root,
+            unresolved_pointers=unresolved_pointers,
+            predecessor_checkpoint=authority.predecessor_checkpoint,
+            authoring_epoch_id=authority.executive_epoch_id,
+            project_commit=int(metadata["current_project_commit"]) + 1,
+            schema_version=2,
+        )
+
+    def _advance_strategy(self, authority, *, command_id: str) -> None:
+        current = read_mission_strategy_head(
+            self.store,
+            mission_id="mission.1",
+        )
+        prepared = prepare_strategy_revision(
+            self.store,
+            project_id=authority.project_id,
+            mission_id=authority.mission_id,
+            strategy_id=str(current.record.document["strategy_id"]),
+            mission_continuation="continue",
+            integrated_comparison=(
+                "Advance the current Strategy while preserving exact prior history."
+            ),
+            reconsideration_conditions=(
+                {
+                    "condition": "Reconsider when exact new evidence is retained.",
+                    "owner_refs": (),
+                },
+            ),
+        )
+        commit_strategy_revision(
+            self.store,
+            authority=authority,
+            prepared=prepared,
+            lease=self.store.reissue_writer_lease(attest_current_principal()),
+            actor="direct-store-guard-test",
+            command_id=command_id,
         )
 
     def test_store_rejects_incomplete_or_unreachable_declared_checkpoint_cut(self) -> None:
@@ -206,6 +267,159 @@ class DirectStoreGuardTests(unittest.TestCase):
                     fabricated,
                     lease=lease,
                     command_id="checkpoint.fabricated-pointer-bypass",
+                )
+
+    def test_v2_unresolved_checkpoint_survives_historical_strategy_advance(
+        self,
+    ) -> None:
+        authority = self._bind(goal_name="checkpoint-goal")
+        strategy = read_mission_strategy_head(
+            self.store,
+            mission_id="mission.1",
+        )
+        strategy_root = OwnerRevisionRef(
+            "strategy",
+            str(strategy.record.document["strategy_id"]),
+            strategy.revision,
+            strategy.record.payload_sha256,
+        )
+        metadata = self.store.read_metadata()
+        checkpoint = prepare_direct_continuation_checkpoint(
+            mission_root=owner_revision_ref_from_mapping(authority.mission_root),
+            strategy_root=strategy_root,
+            unresolved_pointers=(
+                {
+                    "owner_ref": strategy_root.to_mapping(),
+                    "json_pointer": "/mission_continuation",
+                },
+            ),
+            predecessor_checkpoint=authority.predecessor_checkpoint,
+            authoring_epoch_id=authority.executive_epoch_id,
+            project_commit=int(metadata["current_project_commit"]) + 1,
+            schema_version=2,
+        )
+        checkpoint_lease = self.store.reissue_writer_lease(
+            attest_current_principal()
+        )
+        with self.store.direct_checkpoint_write_scope():
+            self._commit_checkpoint(
+                authority,
+                checkpoint,
+                lease=checkpoint_lease,
+                command_id="checkpoint.v2-unresolved",
+            )
+
+        successor = self._bind(goal_name="successor-goal")
+        self._advance_strategy(
+            successor,
+            command_id="strategy.after-v2-checkpoint",
+        )
+
+        self.store.verify_integrity()
+        stored = self.store.read_continuation_checkpoint(
+            checkpoint_id=str(checkpoint.document["checkpoint_id"])
+        )
+        self.assertIsNotNone(stored)
+        assert stored is not None
+        with self.store.direct_recovery_read_scope():
+            facts = self.store.read_direct_recovery_facts(
+                cut_project_commit=int(checkpoint.document["project_commit"])
+            )
+            sections = self.store.materialize_continuation_checkpoint_sections(
+                stored,
+                recovery_facts=facts,
+            )
+        self.assertEqual(
+            deep_thaw(sections["unresolved_pointers"]),
+            [
+                {
+                    "owner_ref": strategy_root.to_mapping(),
+                    "json_pointer": "/mission_continuation",
+                }
+            ],
+        )
+
+    def test_store_rejects_v2_unresolved_pointer_outside_exact_closure(self) -> None:
+        authority = self._bind()
+        checkpoint = self._v2_checkpoint(
+            authority,
+            unresolved_pointers=(
+                {
+                    "owner_ref": {
+                        "kind": "branch",
+                        "identity": "branch.unreachable",
+                        "revision": 1,
+                        "payload_sha256": "f" * 64,
+                    },
+                    "json_pointer": "",
+                },
+            ),
+        )
+        lease = self.store.reissue_writer_lease(attest_current_principal())
+        with self.store.direct_checkpoint_write_scope():
+            with self.assertRaisesRegex(
+                WorkspaceIntegrityError,
+                "leaves the Store closure",
+            ):
+                self._commit_checkpoint(
+                    authority,
+                    checkpoint,
+                    lease=lease,
+                    command_id="checkpoint.v2-unreachable",
+                )
+
+    def test_store_rejects_v2_unresolved_pointer_missing_from_exact_owner(self) -> None:
+        authority = self._bind()
+        checkpoint = self._v2_checkpoint(
+            authority,
+            unresolved_pointers=(
+                {
+                    "owner_ref": deep_thaw(
+                        self._v2_checkpoint(authority).document["strategy_root"]
+                    ),
+                    "json_pointer": "/fabricated",
+                },
+            ),
+        )
+        lease = self.store.reissue_writer_lease(attest_current_principal())
+        with self.store.direct_checkpoint_write_scope():
+            with self.assertRaisesRegex(
+                WorkspaceIntegrityError,
+                "does not resolve in its exact owner",
+            ):
+                self._commit_checkpoint(
+                    authority,
+                    checkpoint,
+                    lease=lease,
+                    command_id="checkpoint.v2-fabricated-pointer",
+                )
+
+    def test_store_rejects_v2_checkpoint_with_stale_strategy_root(self) -> None:
+        authority = self._bind()
+        checkpoint = self._v2_checkpoint(authority)
+        self._advance_strategy(
+            authority,
+            command_id="strategy.before-stale-v2-checkpoint",
+        )
+        stale_document = deep_thaw(checkpoint.document)
+        stale_document["project_commit"] = int(
+            self.store.read_metadata()["current_project_commit"]
+        ) + 1
+        checkpoint = DirectContinuationCheckpoint(
+            stale_document,
+            _digest(stale_document),
+        )
+        lease = self.store.reissue_writer_lease(attest_current_principal())
+        with self.store.direct_checkpoint_write_scope():
+            with self.assertRaisesRegex(
+                StaleCommandError,
+                "unique current Mission Strategy",
+            ):
+                self._commit_checkpoint(
+                    authority,
+                    checkpoint,
+                    lease=lease,
+                    command_id="checkpoint.v2-stale-strategy",
                 )
 
     def _candidate_payload(self, authority, candidate_id: str):

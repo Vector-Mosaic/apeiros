@@ -33,8 +33,10 @@ exact failure-before-checkpoint fact.
 
 A fresh Epoch starts undecided. It does not inherit a predecessor transcript,
 research score, receipt obligation, fixed worker choreography, or stopping
-budget. It reconstructs from current owner heads and the selected Continuation
-Checkpoint.
+budget. It receives bounded current orientation with the latest compact
+checkpoint/Epoch anchors and unresolved-pointer count, then deliberately
+retrieves checkpoint pointers or other exact owner and capture history required
+for its decision.
 
 ## Semantic operation behavior
 
@@ -70,10 +72,12 @@ A complete artifact may instead receive a
 review without pretending that the artifact is useless or mathematically
 false.
 
-Missing or corrupt bytes block only use of the affected material and
-demonstrated dependents. One invalid local capture does not discard unrelated
-output or checkpoint work. Shared Store/CAS failure blocks mutation until
-reconciled.
+Missing, corrupt, quarantined, or security-disposed bytes block only use of the
+affected material and demonstrated dependents. Exact-Evidence tombstones remain
+permanent; closing a directive releases an otherwise valid shared Blob but does
+not revive disposed Evidence. One invalid local capture does not discard
+unrelated output or checkpoint work. Shared Store/CAS failure blocks mutation
+until reconciled.
 
 ## Context, Candidate, Branch, and Strategy behavior
 
@@ -124,9 +128,11 @@ corrected retry is a new Attempt with an explicit correction basis.
 
 ## Checkpoint, stop, and recovery behavior
 
-A checkpoint preserves current owner heads plus a concise frontier,
-unresolved questions, risks, causal Strategy, next reassessment, and
-invalidation conditions. It is not an epoch receipt or transcript inventory.
+A checkpoint v2 preserves compact Mission/Strategy roots, unresolved pointers,
+predecessor, authoring Epoch, and exact project cut. All other handoff meaning
+stays in its owner; transitive/causal/pending-capture views are explicit
+materializations. It is not an epoch receipt, transcript inventory, summary
+authority, or completeness proof; schema-v1 checkpoints remain readable.
 
 Ordinary stop requests graceful cancellation, reconciles durable effects, and
 waits for verified exit without a hidden repository deadline. Explicit

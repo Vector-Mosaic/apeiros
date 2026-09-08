@@ -45,7 +45,6 @@ from research_core.json_support import (  # noqa: E402
 )
 from research_core.evidence_store import EvidenceCAS, IntegrityFreeze  # noqa: E402
 from research_core.mission_operation_contract import (  # noqa: E402
-    HISTORICAL_READ_OPERATIONS,
     MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
     MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
     MissionOperationContractError,
@@ -61,6 +60,7 @@ from research_core.mission_operation_contract import (  # noqa: E402
     validate_candidate_a1_review_grant_request,
     validate_candidate_a1_review_request,
     validate_historical_read_grant_request,
+    validate_historical_read_request,
     validate_semantic_request,
     validate_semantic_result,
 )
@@ -187,6 +187,7 @@ _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
             "parentThreadId",
             "depth",
             "turnId",
+            "grantId",
         },
     },
     "issue_candidate_a1_review_grant": {
@@ -1536,6 +1537,10 @@ def _validate_host_binding(
             "turnId",
         ):
             _require_host_text(value[key], location=f"payload.binding.{key}")
+        if action == "execute_delegated_read":
+            _require_host_text(
+                value["grantId"], location="payload.binding.grantId"
+            )
         if value["depth"] != 1:
             raise MissionInterfaceError(
                 "mission_host_bridge_binding_mismatch",
@@ -1932,10 +1937,7 @@ def _parse_host_bridge_request(
                 "Historical-read caller is not a direct child of the root executive.",
             )
         payload["request"] = deep_thaw(
-            validate_semantic_request(
-                payload["request"],
-                allowed_operations=HISTORICAL_READ_OPERATIONS,
-            )
+            validate_historical_read_request(payload["request"])
         )
         if not isinstance(payload["grant"], Mapping):
             raise MissionInterfaceError(
@@ -2224,6 +2226,7 @@ def _dispatch_host_bridge_attempt(
             "actual_child_thread_id": binding["callerThreadId"],
             "actual_parent_thread_id": binding["parentThreadId"],
             "actual_depth": binding["depth"],
+            "expected_grant_id": binding["grantId"],
         }
         result = method(
             attempt_payload["request"],

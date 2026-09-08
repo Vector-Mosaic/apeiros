@@ -362,10 +362,13 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
                 ).fetchone()
             )
 
+        current_strategy = self.store.read_mission_strategy_head("mission.1")
         self._commit_strategy(
-            strategy_id="strategy.mission-wide",
+            strategy_id="strategy.theta.1",
             meaning="unrelated Strategy owner",
-            command_id="strategy.create",
+            command_id="strategy.unrelated-update",
+            expected_revision=int(current_strategy["revision"]),
+            expected_digest=str(current_strategy["payload_digest"]),
         )
         self._commit_candidate(
             candidate_id="candidate.alpha",
@@ -519,13 +522,18 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
                 meaning="foreign Mission strategy",
                 command_id="strategy.foreign.create",
             )
-        self._commit_strategy(
-            strategy_id="strategy.ambiguous",
-            meaning="second current head must be diagnosed",
-            command_id="strategy.ambiguous.create",
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError, "sole current Mission-wide Strategy identity"
+        ):
+            self._commit_strategy(
+                strategy_id="strategy.ambiguous",
+                meaning="second current head must be rejected atomically",
+                command_id="strategy.ambiguous.create",
+            )
+        self.assertEqual(
+            self.store.read_mission_strategy_head("mission.1")["strategy_id"],
+            "strategy.theta.1",
         )
-        with self.assertRaisesRegex(WorkspaceIntegrityError, "ambiguous"):
-            self.store.read_mission_strategy_head("mission.1")
 
         with self.assertRaisesRegex(ValueError, "mission_id"):
             self.store.commit_branch_revision(
@@ -709,6 +717,27 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
         self.assertEqual(binding.canonical_effect, "none")
         self.assertEqual(binding.mathematical_effect, "none")
 
+        def open_candidate_keys():
+            return tuple(
+                (
+                    item.candidate_id,
+                    item.candidate_revision,
+                    item.candidate_digest,
+                )
+                for item in self.store._list_open_mission_candidate_a1_bindings(
+                    "mission.1"
+                )
+            )
+
+        expected_open = (
+            (
+                "candidate.complete-rh",
+                int(stored["revision"]),
+                str(stored["payload_digest"]),
+            ),
+        )
+        self.assertEqual(open_candidate_keys(), expected_open)
+
         with self.store.snapshot_connection() as connection:
             self.assertEqual(
                 int(
@@ -741,6 +770,7 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
         replay = self._commit_full_rh_candidate(command_id="candidate.a1.atomic")
         self.assertTrue(replay.replayed)
         self.assertEqual(replay.project_commit, created.project_commit)
+        self.assertEqual(open_candidate_keys(), expected_open)
 
         metadata_before_noop = self.store.read_metadata()
         with self.store.snapshot_connection() as connection:
@@ -775,6 +805,7 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
                     ("candidate.a1.semantic-noop",),
                 ).fetchone()
             )
+        self.assertEqual(open_candidate_keys(), expected_open)
 
     def test_v3_complete_claim_opens_a1_and_later_removal_preserves_history(
         self,
@@ -884,7 +915,9 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
         self.assertNotIn("complete_target_claim", current["payload"])
         retained = [
             binding
-            for binding in self.store.list_mission_candidate_a1_bindings("mission.1")
+            for binding in self.store._list_open_mission_candidate_a1_bindings(
+                "mission.1"
+            )
             if binding.candidate_id == candidate_id
         ]
         self.assertEqual(
@@ -899,7 +932,9 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
         )
         reconstructed = [
             binding
-            for binding in reopened.list_mission_candidate_a1_bindings("mission.1")
+            for binding in reopened._list_open_mission_candidate_a1_bindings(
+                "mission.1"
+            )
             if binding.candidate_id == candidate_id
         ]
         self.assertEqual(len(reconstructed), 1)
@@ -926,6 +961,18 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
                 )
                 for table in tracked_tables
             }
+            baseline_projection = tuple(
+                tuple(row)
+                for row in connection.execute(
+                    "SELECT * FROM current_dependency_projection"
+                )
+            )
+            baseline_nodes = tuple(
+                tuple(row)
+                for row in connection.execute(
+                    "SELECT * FROM current_dependency_node ORDER BY scope_key"
+                )
+            )
         payload = self._full_rh_candidate_payload()
         with self.assertRaisesRegex(WorkspaceIntegrityError, "requires atomic"):
             self.store.commit_candidate_revision(
@@ -973,6 +1020,24 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
                     baseline_counts[table],
                     table,
                 )
+            self.assertEqual(
+                tuple(
+                    tuple(row)
+                    for row in connection.execute(
+                        "SELECT * FROM current_dependency_projection"
+                    )
+                ),
+                baseline_projection,
+            )
+            self.assertEqual(
+                tuple(
+                    tuple(row)
+                    for row in connection.execute(
+                        "SELECT * FROM current_dependency_node ORDER BY scope_key"
+                    )
+                ),
+                baseline_nodes,
+            )
         recovered = self._commit_full_rh_candidate(
             command_id="candidate.a1.rollback"
         )
@@ -984,10 +1049,13 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
             meaning="branch revision one",
             command_id="branch.alpha.create",
         )
+        opening_strategy = self.store.read_mission_strategy_head("mission.1")
         self._commit_strategy(
-            strategy_id="strategy.one",
-            meaning="strategy revision one",
-            command_id="strategy.one.create",
+            strategy_id="strategy.theta.1",
+            meaning="strategy revision two",
+            command_id="strategy.theta.independent-update-one",
+            expected_revision=int(opening_strategy["revision"]),
+            expected_digest=str(opening_strategy["payload_digest"]),
         )
         branch_one = self.store.read_branch_revision(
             mission_id="mission.1",
@@ -995,7 +1063,7 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
         )
         strategy_one = self.store.read_strategy_revision(
             mission_id="mission.1",
-            strategy_id="strategy.one",
+            strategy_id="strategy.theta.1",
         )
         self._commit_branch(
             branch_id="branch.alpha",
@@ -1007,7 +1075,7 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
         self.assertEqual(
             self.store.read_strategy_revision(
                 mission_id="mission.1",
-                strategy_id="strategy.one",
+                strategy_id="strategy.theta.1",
             )["payload_digest"],
             strategy_one["payload_digest"],
         )
@@ -1016,9 +1084,9 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
             branch_id="branch.alpha",
         )
         self._commit_strategy(
-            strategy_id="strategy.one",
-            meaning="strategy revision two",
-            command_id="strategy.one.update",
+            strategy_id="strategy.theta.1",
+            meaning="strategy revision three",
+            command_id="strategy.theta.independent-update-two",
             expected_revision=int(strategy_one["revision"]),
             expected_digest=str(strategy_one["payload_digest"]),
         )
@@ -1033,10 +1101,10 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
         self.assertEqual(
             self.store.read_strategy_revision(
                 mission_id="mission.1",
-                strategy_id="strategy.one",
-                revision=1,
+                strategy_id="strategy.theta.1",
+                revision=2,
             )["payload"]["meaning"],
-            "strategy revision one",
+            "strategy revision two",
         )
         self.assertEqual(
             self.store.read_branch_revision(

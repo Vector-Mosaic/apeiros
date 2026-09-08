@@ -28,7 +28,11 @@ from .formal_session import (
     discover_formal_requests,
     read_formal_session_revision,
 )
-from .mission_frontier import read_mission_strategy_head, read_strategy_revision
+from .mission_frontier import (
+    PersistedStrategyRevision,
+    StrategyRevision,
+    read_strategy_revision,
+)
 from .json_support import canonical_json_bytes
 from .research_model import deep_thaw
 from .workspace_schema import IdentityKind, TypedWorkspaceId
@@ -40,7 +44,7 @@ from .workspace_store import (
 
 
 ORIENTATION_SCHEMA = "mathematical_research.executive_orientation.v1"
-HOST_SNAPSHOT_SCHEMA = "mathematical_research.mission_host_snapshot.v1"
+HOST_SNAPSHOT_SCHEMA = "mathematical_research.mission_host_snapshot.v2"
 _REF_KEYS = {"kind", "identity", "revision", "payload_sha256"}
 _STRATEGY_FIELDS = (
     "mission_continuation",
@@ -56,6 +60,32 @@ _STRATEGY_FIELDS = (
     "revival_conditions",
     "owner_refs",
 )
+
+
+def current_strategy_in_snapshot(
+    service: Any,
+    mission_owner: Mapping[str, Any],
+) -> PersistedStrategyRevision:
+    """Read the one Mission-selected current Strategy by exact indexed identity."""
+
+    document = mission_owner.get("document")
+    strategy_ids = (
+        None if not isinstance(document, Mapping) else document.get("strategy_ids")
+    )
+    if (
+        not isinstance(strategy_ids, (list, tuple))
+        or len(strategy_ids) != 1
+        or not isinstance(strategy_ids[0], str)
+        or not strategy_ids[0].strip()
+    ):
+        raise WorkspaceIntegrityError(
+            "current Mission does not bind one exact Strategy identity"
+        )
+    return read_strategy_revision(
+        service._store,
+        mission_id=service._mission_id,
+        strategy_id=strategy_ids[0],
+    )
 _BRANCH_FIELDS = (
     "question",
     "leverage_fingerprint",
@@ -482,12 +512,12 @@ def proof_attention_in_snapshot(
         admitted,
     )
     items: list[dict[str, Any]] = []
-    for binding in service._store.list_mission_candidate_a1_bindings(
+    for binding in service._store._list_open_mission_candidate_a1_bindings(
         service._mission_id
     ):
-        if binding.hold_lifecycle != "open":
-            continue
-        existing = service._candidate_a1_projection(binding)
+        existing = service._candidate_a1_projection(
+            binding, bounded_current=True
+        )
         candidate_ref = CandidateA1Ref(
             service._mission_id,
             binding.candidate_id,
@@ -904,16 +934,18 @@ def _relation(reference: Mapping[str, Any], current: Mapping[str, Any]) -> str:
 
 def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
     canonical_snapshot = canonical_snapshot_in_snapshot(service)
-    checkpoint, facts = _snapshot_facts(service)
+    # Authenticate the current root6 boundary before operation-local reads.
+    service._store.read_metadata()
+    checkpoint = service._store.read_current_mission_checkpoint_summary(
+        service._mission_id
+    )
     mission_ref, _ = service._resolve_owner_selector(
         {"id": f"mission:{service._mission_id}"}
     )
     mission = service._read_recovery_owner_revision(
         kind="mission", identity=service._mission_id, revision=mission_ref["revision"]
     )
-    strategy = read_mission_strategy_head(
-        service._store, mission_id=service._mission_id
-    )
+    strategy = current_strategy_in_snapshot(service, mission)
     strategy_ref = strategy.to_reference()
     proof = proof_attention_in_snapshot(service, canonical_snapshot=canonical_snapshot)
     open_a1 = {
@@ -926,28 +958,19 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
     }
     connections = strategy_connections(strategy.record.document)
     excluded = {reference_key(mission_ref), reference_key(strategy_ref)}
-    heads = {
-        (str(item["kind"]), str(item["identity"])): int(item["current_revision"])
-        for item in facts["head_history"]
-    }
-    # Retirement is a validated journal fact, not an inference from a missing head.
-    full_facts = (
-        facts
-        if facts["cut_project_commit"] is None
-        else service._store.read_direct_recovery_facts(cut_project_commit=None)
-    )
-    retired = {
-        (str(ref["kind"]), str(ref["object_id"]), int(ref["revision"]))
-        for transition in full_facts["post_cut_transitions"]
-        for ref in transition["retired_heads"]
-    }
     ground = []
     for key, selected_connections in connections.items():
         if key in excluded:
             continue
         kind, identity, revision, digest = key
-        owner = service._read_recovery_owner_revision(
-            kind=kind, identity=identity, revision=revision
+        selected_reference = {
+            "kind": kind,
+            "identity": identity,
+            "revision": revision,
+            "payload_sha256": digest,
+        }
+        owner = service._read_current_strategy_selected_owner(
+            selected_reference
         )
         if (
             owner["mission_id"] != service._mission_id
@@ -956,31 +979,8 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
             raise WorkspaceIntegrityError(
                 "Strategy ground differs from exact Mission-scoped selected owner"
             )
-        current_revision = heads.get((kind, identity))
-        retired_revisions = {
-            retired_revision
-            for retired_kind, retired_identity, retired_revision in retired
-            if (retired_kind, retired_identity) == (kind, identity)
-        }
-        if current_revision is None and not any(
-            value >= revision for value in retired_revisions
-        ):
-            raise WorkspaceIntegrityError(
-                "Selected ground has neither a verified current head nor retirement"
-            )
-        state = (
-            (
-                "retired_revision"
-                if revision in retired_revisions
-                else "historical_revision"
-            )
-            if current_revision is None
-            else (
-                "current_head"
-                if current_revision == revision
-                else "historical_revision"
-            )
-        )
+        state = str(owner["selected_revision_state"])
+        current_reference = owner["current_reference"]
         a1 = open_a1.get((f"{kind}:{identity}", revision, digest))
         summary = (
             {
@@ -991,11 +991,21 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
             else strategy_ground_document(kind, owner["document"])
         )
         if kind == "strategy":
-            selected_strategy = read_strategy_revision(
-                service._store,
-                mission_id=service._mission_id,
-                strategy_id=identity,
-                revision=revision,
+            provenance = owner["revision_provenance"]
+            if not isinstance(provenance, Mapping) or set(provenance) != {
+                "predecessor_revision",
+                "created_actor",
+                "created_at",
+            }:
+                raise WorkspaceIntegrityError(
+                    "selected Strategy lacks exact persisted revision provenance"
+                )
+            selected_strategy = PersistedStrategyRevision(
+                StrategyRevision(owner["document"], digest),
+                revision,
+                provenance["predecessor_revision"],
+                provenance["created_actor"],
+                provenance["created_at"],
             )
             summary["formal_requests"] = _formal_requests(selected_strategy)
         ground.append(
@@ -1004,8 +1014,8 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
                 "handle": retrieval_handle(owner["reference"]),
                 "selected_revision_state": state,
                 "current_head_handle": None
-                if current_revision is None
-                else f"{kind}:{identity}@{current_revision}",
+                if current_reference is None
+                else retrieval_handle(current_reference),
                 "strategy_connections": selected_connections,
                 "summary": summary,
             }
@@ -1015,19 +1025,28 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
         **semantic_owner_document("strategy", strategy.record.document),
         "formal_requests": _formal_requests(strategy),
     }
-    from .mission_retrieval import change_descriptors_in_snapshot
-
-    changes = (
-        [] if checkpoint is None else change_descriptors_in_snapshot(service, facts)
-    )
     counts: dict[str, dict[str, int]] = {}
-    for item in changes:
-        bucket = counts.setdefault(
-            item["kind"], {"new": 0, "advanced": 0, "retired": 0}
-        )
-        for change in item["changes"]:
-            bucket[change] += 1
-    document = None if checkpoint is None else checkpoint["document"]
+    document = checkpoint
+    root_changes = False
+    if document is not None:
+        for kind, before, current in (
+            ("mission", document["mission_root"], mission_ref),
+            ("strategy", document["strategy_root"], strategy_ref),
+        ):
+            if reference_key(before) == reference_key(current):
+                continue
+            root_changes = True
+            bucket = counts.setdefault(
+                kind, {"new": 0, "advanced": 0, "retired": 0}
+            )
+            if (before["kind"], before["identity"]) == (
+                current["kind"],
+                current["identity"],
+            ):
+                bucket["advanced"] += 1
+            else:
+                bucket["retired"] += 1
+                bucket["new"] += 1
     checkpoint_summary = (
         None
         if document is None
@@ -1040,7 +1059,9 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
             else document["predecessor_checkpoint"]["checkpoint_id"],
         }
     )
-    unresolved_count = 0 if document is None else len(document["unresolved_pointers"])
+    unresolved_count = (
+        0 if document is None else int(document["unresolved_pointer_count"])
+    )
     continuity = {
         "checkpoint": checkpoint_summary,
         "mission_relation_to_checkpoint": "no_checkpoint"
@@ -1052,14 +1073,14 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
         "owner_changes_since_checkpoint": {
             "state": "no_checkpoint"
             if document is None
-            else ("present" if changes else "none"),
+            else ("present" if root_changes else "none"),
             "counts_by_kind": counts,
             "retrieve_call": _call(
                 "changes_since_checkpoint",
                 "Inspect factual owner changes since the checkpoint.",
                 page_size=25,
             )
-            if changes
+            if root_changes
             else None,
         },
         "checkpoint_attention": {
@@ -1085,7 +1106,7 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
         continuity["checkpoint_attention"]["retrieve_call"] = None
     recommended = []
     if not closeout:
-        if changes:
+        if root_changes:
             recommended.append(
                 continuity["owner_changes_since_checkpoint"]["retrieve_call"]
             )

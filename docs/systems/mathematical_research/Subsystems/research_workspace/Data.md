@@ -45,6 +45,14 @@ root6's fixed incremental commitment, exact historical-generation support,
 and the offline9→10 transition. No mathematical owner payload or CAS binding
 changes meaning with the new root contract.
 
+The private root6 current-dependency projection is derived, replaceable Store
+integrity/continuity state. Candidate-A1 entries carry only exact current route
+identities and row digests plus one always-present per-Mission OPEN-route count;
+they do not copy proof bodies or own Candidate, A1, Admission, or canonical
+meaning. Durable revision, Evidence, alert, hold, resolution, and journal rows
+remain authoritative and retain exact history after a route leaves the current
+projection.
+
 Current source persists each private immutable complete-claim Admission Case,
 Review, and Decision as a reserved Evidence revision through the existing Raw
 Capture/CAS, owner-reference, command, and journal path. It adds no owner table,
@@ -69,10 +77,12 @@ summary contains only lifecycle, Goal thread, last project commit, checkpoint
 reference, and stored reconciliation. It does not return a transcript, prompt,
 tool output, or mathematical body.
 
-A Continuation Checkpoint binds current owner heads and a concise frontier:
-selected Evidence, causal Strategy, alternatives, unresolved questions, risks,
-next reassessment, and invalidation conditions. It does not copy the complete
-transcript or an operational receipt inventory.
+A Continuation Checkpoint v2 persists exactly schema/kind/identity, Mission and
+Strategy roots, unresolved pointers, predecessor checkpoint, authoring Epoch,
+and project-commit cut. Transitive owner references, Strategy causal pointers,
+and pending-capture locators are explicit fixed-cut retrieval views rather than
+stored fields. Schema-v1 bodies remain exact-readable. The checkpoint does not
+copy owner meaning, a transcript, or an operational receipt inventory.
 
 ## Context, capture, Evidence, Candidate, Branch, and Strategy data
 

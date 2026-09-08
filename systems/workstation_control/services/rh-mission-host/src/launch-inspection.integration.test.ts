@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { ModuleKind, ScriptTarget, transpileModule } from 'typescript'
 
 import { PINNED_MODEL_CATALOG_RELATIVE_PATH, readMissionHostConfig } from './config.js'
-import { inspectMissionGoalLaunch } from './mission-host.js'
+import { inspectMissionGoalLaunch, requireMissionHostSnapshot } from './mission-host.js'
 
 const SOURCE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../..')
 const BASELINE_SHA = '0000000000000000000000000000000000000000'
@@ -84,14 +84,14 @@ test('real owner snapshot and generated projection pass the compiled stopped ins
       ' MissionInterface.initialize_from_owner(workspace, project_id=project, mission_id=mission, canonical_snapshot=canonical.value,',
       "  genesis_seed=_direct_genesis_fixture(project_id=project, mission_id=mission), owner_command_id='launch-inspection-fixture')",
       'owner=MissionInterface.open(workspace, project, mission, canonical_repo_root=selected)',
-      "print(json.dumps({'host_snapshot':owner.host_snapshot(), 'projection':deep_thaw(project_mission_host_model_projection())}, ensure_ascii=False))",
+      "print(json.dumps({'host_snapshot':owner.host_snapshot(), 'explicit_reconstruction':deep_thaw(owner.reconstruct()), 'projection':deep_thaw(project_mission_host_model_projection())}, ensure_ascii=False))",
     ].join('\n')
     const source = JSON.parse(run(pythonPath, ['-B', '-c', code, SOURCE_ROOT, workspaceRoot, authoritySourceCommit, selectedRoot])) as {
-      host_snapshot: Record<string, unknown>; projection: Record<string, unknown>
+      host_snapshot: Record<string, unknown>; explicit_reconstruction: Record<string, unknown>; projection: Record<string, unknown>
     }
-    const authority = (source.host_snapshot.host_recovery_facts as {
-      canonical_authority: { source_commit: string; canonical_authority_digest: string; canonical_state_sha256: string }
-    }).canonical_authority
+    const authority = ((source.host_snapshot.current_state as Record<string, unknown>).canonical_authority as {
+      source_commit: string; canonical_authority_digest: string; canonical_state_sha256: string
+    })
     assert.equal(authority.source_commit, authoritySourceCommit)
     assert.equal(new Set([candidateSha, selectedSha, authority.source_commit]).size, 3)
     await fs.promises.writeFile(path.join(releaseRoot, '.vector-mosaic-rh-mission-model-projection.json'), JSON.stringify(source.projection))
@@ -99,6 +99,51 @@ test('real owner snapshot and generated projection pass the compiled stopped ins
       lockPath: path.join(temporaryRoot, 'runtime.lock'), pythonPath, codexCliPath: process.execPath }
     const config = readMissionHostConfig(missionId, configPaths)
     assert.equal(config.releaseSha, candidateSha)
+    const openA1WorkspaceRoot = path.join(temporaryRoot, 'mission-open-a1')
+    const openA1Code = [
+      'import json, sys', 'from pathlib import Path', 'repo=Path(sys.argv[1])', 'workspace=Path(sys.argv[2])',
+      "research=repo/'systems'/'mathematical_research'/'packages'/'research_core'",
+      "sys.path[:0]=[str(research), str(research/'tests')]",
+      'from research_core.canonical_snapshot import CANONICAL_STATE_REPO_PATH, load_canonical_snapshot',
+      'from research_core.mission_interface import MissionInterface',
+      'from test_mission_interface_direct import _direct_genesis_fixture',
+      'selected=Path(sys.argv[4]).resolve()',
+      "project='project.riemann_hypothesis'; mission='mission.example.rh.fixture6'",
+      'canonical=load_canonical_snapshot(selected, source_commit=sys.argv[3])',
+      'assert canonical.ok and canonical.value is not None',
+      "owner=MissionInterface.initialize_from_owner(workspace, project_id=project, mission_id=mission, canonical_snapshot=canonical.value, genesis_seed=_direct_genesis_fixture(project_id=project, mission_id=mission), owner_command_id='launch-inspection-open-a1-fixture')",
+      'authorized=owner.authorize_executive_epoch_from_owner({})',
+      "assert authorized['state']=='authorized'",
+      "epoch=authorized['executive_epoch_id']", "goal=workspace.parent/'goal-open-a1'", 'goal.mkdir()',
+      "bound=owner.bind_executive_epoch_from_owner({'executiveEpochId':epoch,'rootThreadId':'goal-thread:launch-inspection-open-a1','workspaceRoot':str(goal.resolve())})",
+      "assert bound['state']=='bound'",
+      "request={'schema_version':'mathematical_research.mission_semantic_request.v1','operation':'record_candidate','input':{",
+      " 'candidate_id':'candidate:candidate.launch-inspection-open-a1','proposal_kind':'proof_architecture',",
+      " 'exact_statement':'Every nontrivial zero of the Riemann zeta function lies on the critical line.',",
+      " 'mechanism':'A purported unconditional argument proves RH.',",
+      " 'scope_and_reach':'complete proof of the Riemann Hypothesis',",
+      " 'complete_target_claim':{'target':'riemann_hypothesis','disposition':'proof'},",
+      " 'standing':{'status':'open','basis':'The purported proof requires adversarial review.'},",
+      " 'non_inferences':['Do not infer that the purported proof has survived review.']}}",
+      'result=owner.execute_semantic_operation(request, executive_epoch_id=epoch)',
+      "assert result['status']=='completed' and result['result']['open_candidate_a1'] is not None",
+      'print(json.dumps(owner.host_snapshot(), ensure_ascii=False))',
+    ].join('\n')
+    const openA1Source = JSON.parse(run(pythonPath, [
+      '-B', '-c', openA1Code, SOURCE_ROOT, openA1WorkspaceRoot, authoritySourceCommit, selectedRoot,
+    ])) as Record<string, unknown>
+    const openA1Snapshot = requireMissionHostSnapshot(openA1Source, config)
+    const privateOpenA1 = openA1Snapshot.current_state.open_candidate_a1 as Array<Record<string, unknown>>
+    const orientedOpenA1 = openA1Snapshot.executive_orientation.proof_attention.open_candidate_a1 as Array<Record<string, unknown>>
+    assert.equal(privateOpenA1.length, 1)
+    assert.equal(orientedOpenA1.length, 1)
+    assert.notDeepEqual(privateOpenA1[0], orientedOpenA1[0])
+    const privateRef = privateOpenA1[0].candidate_ref as Record<string, unknown>
+    const orientedRef = orientedOpenA1[0].candidate_ref as Record<string, unknown>
+    assert.equal(orientedRef.id, `candidate:${String(privateRef.identity)}`)
+    assert.equal(orientedRef.revision, privateRef.revision)
+    assert.equal(orientedRef.payload_sha256, privateRef.payload_sha256)
+    assert.equal(orientedOpenA1[0].retrieval_handle, privateOpenA1[0].retrieval_handle)
     const before = fileDigests(workspaceRoot)
     const releaseBefore = fileDigests(releaseRoot)
     const selectedBefore = fileDigests(selectedRoot)
@@ -116,9 +161,9 @@ test('real owner snapshot and generated projection pass the compiled stopped ins
     assert.match(emitted.request.developerInstructions, /not a capture or all-owner inventory/)
     assert.match(emitted.request.developerInstructions, /retrieve mode=captures with exact thread_ids filters and page_size\/cursor paging/)
     assert.match(emitted.request.developerInstructions, /retrieve mode=read for only the exact selected capture artifacts/)
-    assert.match(emitted.request.developerInstructions, /When host_continuity\.retained_unintegrated_outputs\.state is "present"/)
-    assert.match(emitted.request.developerInstructions, /Follow host_continuity\.retained_unintegrated_outputs\.retrieve_call only when it is nonnull/)
-    assert.doesNotMatch(emitted.request.developerInstructions, /one intentional orient refresh can expose several capture descriptors|When retained_unintegrated_outputs is present/)
+    assert.match(emitted.request.developerInstructions, /Resolve only an exact host_continuity\.capture_recovery_required notice when one is present/)
+    assert.match(emitted.request.developerInstructions, /historical failures and retained output remain available through deliberate retrieval/)
+    assert.doesNotMatch(emitted.request.developerInstructions, /one intentional orient refresh can expose several capture descriptors|retained_unintegrated_outputs|failed_epochs_since_checkpoint/)
     const missionTool = emitted.request.dynamicTools!.find(({ name }) => name === 'rh_mission')!
     assert.deepEqual(missionTool.inputSchema, config.missionModelProjection.inputSchema)
     assert.match(missionTool.description, /orient refreshes the current Executive orientation/)
@@ -149,7 +194,7 @@ test('real owner snapshot and generated projection pass the compiled stopped ins
     assert.deepEqual(after.host_snapshot, source.host_snapshot)
     assert.deepEqual(fileDigests(workspaceRoot), before)
     assert.deepEqual(fileDigests(selectedRoot), selectedBefore)
-    assert.equal((source.host_snapshot.reconstruction as Record<string, unknown>).latest_executive_epoch, null)
+    assert.equal((source.host_snapshot.current_state as Record<string, unknown>).latest_executive_epoch, null)
 
     // Retained historical source is used only inside this disposable comparison.
     // No baseline fallback is shipped in the production constructor or inspector.
@@ -165,7 +210,7 @@ test('real owner snapshot and generated projection pass the compiled stopped ins
     await fs.promises.writeFile(baselinePath, baselineJs)
     const baseline = await import(pathToFileURL(baselinePath).href) as { inspectMissionGoalLaunch: (config: typeof configPaths,
       reconstruction: unknown, path: string) => { construction: { request_json: string }; request: { developerInstructions: string } } }
-    const previous = baseline.inspectMissionGoalLaunch(config, source.host_snapshot.reconstruction, emitted.workspace_root)
+    const previous = baseline.inspectMissionGoalLaunch(config, source.explicit_reconstruction, emitted.workspace_root)
     const metrics = { scope: 'same_state_disposable_genesis_fixture', baseline_sha: BASELINE_SHA,
       baseline_request_utf8_bytes: Buffer.byteLength(previous.construction.request_json, 'utf8'),
       current_request_utf8_bytes: Buffer.byteLength(emitted.construction.request_json, 'utf8'),
@@ -182,20 +227,20 @@ test('real owner snapshot and generated projection pass the compiled stopped ins
       'def forbid_network(*args, **kwargs): raise AssertionError("Local fixture exporter cannot use the network")',
       'socket.socket.connect=forbid_network',
       'data=json.loads(Path(sys.argv[3]).read_text(encoding="utf-8"))',
-      'snapshot=data["source"]["host_snapshot"]; reconstruction=snapshot["reconstruction"]',
-      'authority=snapshot["host_recovery_facts"]["canonical_authority"]',
+      'snapshot=data["source"]["host_snapshot"]; current_state=snapshot["current_state"]',
+      'authority=current_state["canonical_authority"]',
       'identities=data["fixture_identities"]',
       'assert Path(data["current"]["config_paths"]["repoRoot"]).name==identities["candidate_release_sha"]',
-      'provenance={"inspection_kind":"local_fixture_no_runtime", "mission_id":reconstruction["mission_id"],',
-      ' "observed_project_commit":reconstruction["observed_project_commit"], "inspection_release_sha":"local_fixture_uncommitted_worktree",',
+      'provenance={"inspection_kind":"local_fixture_no_runtime", "mission_id":current_state["mission_id"],',
+      ' "observed_project_commit":current_state["observed_project_commit"], "inspection_release_sha":"local_fixture_uncommitted_worktree",',
       ' "candidate_release_sha":identities["candidate_release_sha"], "selected_release_sha":identities["selected_release_sha"],',
       ' "canonical_byte_source_release_sha":identities["selected_release_sha"],',
       ' "canonical_authority_source_commit":authority["source_commit"], "canonical_authority_digest":authority["canonical_authority_digest"],',
       ' "canonical_state_sha256":authority["canonical_state_sha256"], "workspace_identity_allocated":False,',
       ' "epoch_id":None,"root_thread_id":None,"turn_id":None,',
-      ' "reconstruction_sha256":hashlib.sha256(_json_bytes(reconstruction)).hexdigest()}',
-      'current={**data["current"], "schema_version":"wc.rh_mission_launch_context.v2",',
-      ' "source_reconstruction":reconstruction,"source_host_snapshot":snapshot,"provenance":provenance}',
+      ' "current_state_sha256":hashlib.sha256(_json_bytes(current_state)).hexdigest()}',
+      'current={**data["current"], "schema_version":"wc.rh_mission_launch_context.v3",',
+      ' "source_current_state":current_state,"source_host_snapshot":snapshot,"provenance":provenance}',
       'controller={"scope":"local_fixture_only","git_clean_release_claimed":False,"runtime_control_exercised":False}',
       'saved=preserve_launch_context(Path(sys.argv[2]),current,controller)',
       'baseline={**data["baseline"],"model":current["model"],"schema_version":"wc.rh_mission_launch_context.v1"}',
@@ -220,15 +265,9 @@ test('real owner snapshot and generated projection pass the compiled stopped ins
     assert.equal(manifest.provenance.canonical_state_sha256, authority.canonical_state_sha256)
     assert.equal(manifest.provenance.inspection_kind, 'local_fixture_no_runtime')
     assert.equal(manifest.controller.git_clean_release_claimed, false)
-    const retentionRoot = path.join(SOURCE_ROOT, 'artifacts/workstation_control/rh_mission_host/executive-orientation-20260902/local-fixture')
-    const retained = path.join(retentionRoot, randomUUID())
-    await fs.promises.mkdir(retentionRoot, { recursive: true })
-    await fs.promises.cp(exportDirectory, retained, { recursive: true, errorOnExist: true, force: false })
-    await fs.promises.copyFile(fixtureInput, path.join(retained, 'fixture-input.json'))
-    const receipt = { ...metrics, ...analyzed, artifact_directory: retained, fixture_identities: fixtureIdentities,
+    const receipt = { ...metrics, ...analyzed, fixture_identities: fixtureIdentities,
       fixture_owner_unchanged: true, release_unchanged_during_inspection: true, selected_canonical_bytes_unchanged: true,
       no_epoch_thread_or_workspace_created: true }
-    await fs.promises.writeFile(path.join(retained, 'fixture-measurement.json'), JSON.stringify(receipt, null, 2), { flag: 'wx', mode: 0o600 })
     context.diagnostic(JSON.stringify(receipt))
   } finally {
     const resolved = await fs.promises.realpath(temporaryRoot)

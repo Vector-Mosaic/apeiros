@@ -165,6 +165,30 @@ class WorkspaceStoreLocalTrustTests(unittest.TestCase):
                 capture_id=capture_id, artifact_ordinal=0,
             )
 
+    def test_public_raw_capture_read_begins_before_current_boundary(self) -> None:
+        capture_id = self.fixture._commit_raw_capture(suffix="held-boundary")
+        current_boundary = WorkspaceStore._verify_current_boundary
+        boundary_calls = 0
+
+        def verify_held_boundary(store, connection, *args, **kwargs):
+            nonlocal boundary_calls
+            self.assertTrue(connection.in_transaction)
+            boundary_calls += 1
+            return current_boundary(store, connection, *args, **kwargs)
+
+        with patch.object(
+            WorkspaceStore,
+            "_verify_current_boundary",
+            new=verify_held_boundary,
+        ):
+            captures = self.store.list_mission_raw_captures(self.fixture.mission_id)
+
+        self.assertEqual(
+            tuple(item["record"]["capture_id"] for item in captures),
+            (capture_id,),
+        )
+        self.assertEqual(boundary_calls, 1)
+
     def test_capture_origin_index_selects_multiple_blobs_and_artifacts(self) -> None:
         cas = EvidenceCAS(self.store.paths)
         records = tuple(
@@ -235,13 +259,17 @@ class WorkspaceStoreA1LocalScalingTests(unittest.TestCase):
 
     def test_old_triage_and_admission_reader_reject_coordinated_evidence_forgery(self) -> None:
         fixture = self._a1_fixture()
-        candidate = fixture._commit_full_rh_candidate("candidate.triage-forgery")
+        support = fixture._commit_supporting_evidence("trust")
+        candidate = fixture._commit_full_rh_candidate(
+            "candidate.triage-forgery",
+            supporting_refs=(support,),
+        )
         record = candidate_fixtures.prepare_candidate_a1_triage(
             candidate_ref=fixture._candidate_ref(candidate),
             disposition=candidate_fixtures.CANDIDATE_A1_TRIAGE_ADMISSION_READY,
             reviewer=fixture._reviewer("trust"),
             review_finding="Independent reconstruction leaves no material objection to this exact claim.",
-            cited_basis=(fixture._commit_supporting_evidence("trust"),),
+            cited_basis=(support,),
             no_remaining_material_objection=True,
             limitations=("Admission authority remains separate",),
         )
@@ -360,7 +388,62 @@ class WorkspaceStoreA1LocalScalingTests(unittest.TestCase):
                 ))
                 self.assertIn(f"USING INDEX {index}", selected_plan)
 
-    def test_exact_candidate_a1_read_and_write_ignore_unrelated_route_history(self) -> None:
+    def test_verified_closure_rejects_mutated_or_extra_custody_rows(self) -> None:
+        scenarios = (
+            (
+                "provenance-body",
+                "UPDATE provenance_event SET origin_json = ? "
+                "WHERE evidence_id = ? AND evidence_revision = 1",
+                (canonical_payload({"tampered": True}).text,),
+            ),
+            (
+                "disclosure-body",
+                "UPDATE independence_disclosure SET model_json = ? "
+                "WHERE evidence_id = ? AND evidence_revision = 1",
+                (canonical_payload({"tampered": True}).text,),
+            ),
+            (
+                "extra-provenance-row",
+                "INSERT INTO provenance_event("
+                "provenance_id, evidence_id, evidence_revision, origin_json, "
+                "activity_json, agent_json, tool_json, input_json, "
+                "transformation_json, custody_json, created_at) "
+                "SELECT provenance_id || '.extra', evidence_id, "
+                "evidence_revision, origin_json, activity_json, agent_json, "
+                "tool_json, input_json, transformation_json, custody_json, "
+                "created_at FROM provenance_event WHERE evidence_id = ? "
+                "AND evidence_revision = 1",
+                (),
+            ),
+        )
+        for name, sql, prefix in scenarios:
+            with self.subTest(corruption=name):
+                fixture = self._a1_fixture()
+                target = self._a1_binding(
+                    fixture,
+                    fixture._commit_full_rh_candidate(
+                        f"candidate.closure-custody-{name}"
+                    ),
+                )
+                with sqlite3.connect(fixture.store.paths.database) as connection:
+                    connection.execute(sql, (*prefix, target.evidence_id))
+                cas = EvidenceCAS(fixture.store.paths)
+                with self.assertRaises((WorkspaceIntegrityError, EvidenceStoreError)):
+                    with fixture.store._connection(read_only=True) as connection:
+                        connection.execute("BEGIN")
+                        fixture.store._load_verified_closure_bundle_from_connection(
+                            connection,
+                            cas=cas,
+                            closure_id=target.closure_id,
+                            metadata=fixture.store._metadata(connection),
+                        )
+                with self.assertRaises((WorkspaceIntegrityError, EvidenceStoreError)):
+                    fixture.store.read_verified_evidence_revision(
+                        cas=cas,
+                        evidence_id=target.evidence_id,
+                    )
+
+    def test_exact_candidate_a1_read_and_write_scale_with_current_route_tree(self) -> None:
         fixture = self._a1_fixture()
         with (
             patch.object(store_module, "_validated_journal_index", side_effect=AssertionError("routine A1 built full journal index")),
@@ -385,9 +468,14 @@ class WorkspaceStoreA1LocalScalingTests(unittest.TestCase):
             _large_candidate, large_write = asymptotic_fixtures._measure(
                 lambda: fixture._commit_full_rh_candidate("candidate.probe.large"), routine=True,
             )
+        # These 24 routes are current OPEN restrictions, not retained-only
+        # history. Exact membership and updates may therefore grow with the
+        # logarithmic AVL path, but must not enumerate the route population.
+        self.assertLessEqual(len(large_read.statements), len(small_read.statements) + 32)
+        self.assertLessEqual(len(large_write.statements), len(small_write.statements) + 64)
+        self.assertLessEqual(large_read.vm_steps, small_read.vm_steps + 1000)
+        self.assertLessEqual(large_write.vm_steps, small_write.vm_steps + 4000)
         for small, large in ((small_read, large_read), (small_write, large_write)):
-            self.assertEqual(len(small.statements), len(large.statements))
-            self.assertLessEqual(large.vm_steps, small.vm_steps + 1000)
             self.assertFalse(any(
                 "FROM evidence_item_head h JOIN evidence_item_revision r" in statement
                 and "WHERE r.subtype = 'purported_complete_route' ORDER BY" in statement
@@ -450,6 +538,115 @@ class WorkspaceStoreA1LocalScalingTests(unittest.TestCase):
             "small_read": small_read.summary(), "large_read": large_read.summary(),
             "small_write": small_write.summary(), "large_write": large_write.summary(),
         })
+
+    def test_exact_candidate_a1_read_ignores_retained_non_a1_history(self) -> None:
+        fixture = self._a1_fixture()
+        target = fixture._commit_full_rh_candidate("candidate.fixed-open-set")
+
+        def read_target():
+            return fixture.store.read_candidate_a1_binding(
+                candidate_id=str(target["candidate_id"]),
+                candidate_revision=int(target["revision"]),
+                candidate_digest=str(target["payload_digest"]),
+            )
+
+        fixture._commit_supporting_evidence("history-before-small")
+        with (
+            patch.object(
+                store_module,
+                "_derive_current_dependency_entries",
+                side_effect=AssertionError("routine A1 read rederived current state"),
+            ),
+            patch.object(
+                store_module,
+                "_validated_journal_index",
+                side_effect=AssertionError("routine A1 read built full journal index"),
+            ),
+            patch.object(
+                store_module,
+                "_validated_transition_journal_chain",
+                side_effect=AssertionError("routine A1 read scanned full journal"),
+            ),
+        ):
+            small_binding, small = asymptotic_fixtures._measure(
+                read_target, routine=True
+            )
+            for ordinal in range(12):
+                fixture._commit_supporting_evidence(
+                    f"retained-history-{ordinal:03d}"
+                )
+            large_binding, large = asymptotic_fixtures._measure(
+                read_target, routine=True
+            )
+
+        self.assertEqual(small_binding.candidate_id, str(target["candidate_id"]))
+        self.assertEqual(large_binding.candidate_id, str(target["candidate_id"]))
+        self.assertEqual(len(small.statements), len(large.statements))
+        self.assertLessEqual(large.vm_steps, small.vm_steps + 1000)
+        for statement in large.statements:
+            self.assertNotIn(
+                "FROM candidate_revision ORDER BY object_id, revision",
+                statement,
+            )
+            self.assertNotIn(
+                "FROM hold h JOIN alert_event e",
+                statement,
+            )
+        print("A1 retained-history-independent read:", {
+            "small": small.summary(),
+            "large": large.summary(),
+        })
+
+    def test_full_audit_scales_linearly_with_candidate_a1_history(self) -> None:
+        fixture = self._a1_fixture()
+        observations = []
+        populated = 0
+        for size in (4, 16, 32):
+            while populated < size:
+                fixture._commit_full_rh_candidate(
+                    f"candidate.audit-scaling.{populated:03d}"
+                )
+                populated += 1
+            with patch.object(
+                store_module,
+                "_validated_transition_journal_chain",
+                wraps=store_module._validated_transition_journal_chain,
+            ) as chain:
+                report, work = asymptotic_fixtures._measure(
+                    fixture.store.verify_integrity,
+                    routine=False,
+                )
+            self.assertEqual(chain.call_count, 1)
+            self.assertEqual(
+                len(
+                    fixture.store._list_open_mission_candidate_a1_bindings(
+                        "mission.1"
+                    )
+                ),
+                size,
+            )
+            observations.append(
+                {
+                    "candidate_a1_count": size,
+                    "project_commit": report.current_project_commit,
+                    "work": work.summary(),
+                }
+            )
+
+        for metric in ("statements", "vm_steps_100_quantum"):
+            first, middle, last = (
+                item["work"][metric] for item in observations
+            )
+            early_slope = (middle - first) / (16 - 4)
+            late_slope = (last - middle) / (32 - 16)
+            self.assertGreater(early_slope, 0, (metric, observations))
+            self.assertGreater(late_slope, 0, (metric, observations))
+            self.assertLessEqual(
+                late_slope,
+                early_slope * 1.5,
+                (metric, observations),
+            )
+        print("A1 full-audit scaling:", observations)
 
 
 if __name__ == "__main__":

@@ -330,7 +330,17 @@ class RetainedHeadBindingTests(unittest.TestCase):
         for operation in ("open", "reissue", "target_write", "dependency_write"):
             statements = [item[operation]["statements"] for item in observations]
             steps = [item[operation]["vm_steps_100_quantum"] for item in observations]
-            self.assertEqual(min(statements), max(statements), (operation, observations))
+            if operation == "target_write":
+                # Each iteration removes one authenticated current marker from
+                # the fixed migration set, so bounded AVL rebalancing may vary
+                # by a few statements; retained-history size is irrelevant.
+                self.assertLessEqual(
+                    max(statements) - min(statements),
+                    8,
+                    (operation, observations),
+                )
+            else:
+                self.assertEqual(min(statements), max(statements), (operation, observations))
             self.assertLessEqual(max(steps), min(steps) * 1.15 + 1000, (operation, observations))
         for proof_key in ("target_proofs", "dependency_proofs"):
             self.assertEqual(len({item[proof_key] for item in observations}), 1, observations)
@@ -358,7 +368,12 @@ class RetainedHeadBindingTests(unittest.TestCase):
             binding = fixture.binding(count - 1)
             self.assertEqual(binding["ordinal"], count - 1)
             self.assertNotIn("member_count", binding)
-            self.assertEqual(len(json.loads(binding["proof_json"])["siblings"]), (count - 1).bit_length())
+            _root, total_count = fixture.commitment()
+            self.assertGreaterEqual(total_count, count)
+            self.assertEqual(
+                len(json.loads(binding["proof_json"])["siblings"]),
+                (total_count - 1).bit_length(),
+            )
             with closing(sqlite3.connect(fixture.paths.database)) as connection:
                 plan = [str(row[3]) for row in connection.execute(
                     f"EXPLAIN QUERY PLAN SELECT * FROM {_TABLE} "
@@ -367,7 +382,12 @@ class RetainedHeadBindingTests(unittest.TestCase):
                 )]
             observations.append({"binding_count": count, "proof_count": proofs, "work": work.summary(), "plan": plan})
         print("RETAINED_HEAD_SET_EVIDENCE=" + json.dumps(observations, sort_keys=True))
-        self.assertEqual(len({item["work"]["statements"] for item in observations}), 1, observations)
+        statement_counts = [item["work"]["statements"] for item in observations]
+        self.assertLessEqual(
+            max(statement_counts) - min(statement_counts),
+            2 * max(item["binding_count"].bit_length() for item in observations),
+            observations,
+        )
         steps = [item["work"]["vm_steps_100_quantum"] for item in observations]
         self.assertLessEqual(max(steps), min(steps) * 1.15 + 1000, observations)
 
@@ -431,6 +451,41 @@ class RetainedHeadBindingTests(unittest.TestCase):
         with self.assertRaises(WorkspaceIntegrityError):
             fixture.store.verify_integrity()
 
+    def test_missing_inherited_head_rejects_instead_of_returning_false_absence(self):
+        fixture = _RetainedFixture(self, member_count=2)
+        identity = fixture.retained_ids[0]
+        fixture.tamper(
+            "DELETE FROM branch_head WHERE object_id = ?",
+            (identity,),
+        )
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            "inherited current head is absent",
+        ):
+            _measure_retained(lambda: fixture.store.get_head(
+                TypedWorkspaceId(IdentityKind.BRANCH, identity)
+            ))
+        with self.assertRaises(WorkspaceIntegrityError):
+            fixture.store.verify_integrity()
+
+    def test_noninteger_head_ownership_rejects_routine_and_full_audit(self):
+        fixture = _RetainedFixture(self, member_count=2)
+        identity = fixture.retained_ids[0]
+        fixture.tamper(
+            "UPDATE branch_head SET project_commit_no = 0.5 "
+            "WHERE object_id = ?",
+            (identity,),
+        )
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            "invalid typed ownership fields",
+        ):
+            _measure_retained(lambda: fixture.store.get_head(
+                TypedWorkspaceId(IdentityKind.BRANCH, identity)
+            ))
+        with self.assertRaises(WorkspaceIntegrityError):
+            fixture.store.verify_integrity()
+
     def test_binding_identity_and_ordinal_duplicates_are_rejected_by_schema(self):
         fixture = _RetainedFixture(self, member_count=2)
         row = fixture.binding()
@@ -454,7 +509,12 @@ class RetainedHeadBindingTests(unittest.TestCase):
                 elif label == "changed_old_binding":
                     fixture.tamper(f"UPDATE {_TABLE} SET payload_digest = ? WHERE object_id = ?", ("0" * 64, fixture.retained_ids[0]))
                 else:
-                    extra = {**binding, "object_id": "branch.unaccounted", "ordinal": 3}
+                    _root, retained_count = fixture.commitment()
+                    extra = {
+                        **binding,
+                        "object_id": "branch.unaccounted",
+                        "ordinal": retained_count,
+                    }
                     columns = tuple(extra)
                     fixture.tamper(
                         f"INSERT INTO {_TABLE} ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})",
@@ -548,6 +608,57 @@ class RetainedHeadBindingTests(unittest.TestCase):
             ).fetchone())
         self.assertEqual(WorkspaceStore.open(fixture.paths).read_metadata()["root_digest_version"], 5)
 
+    def test_incomplete_inherited_current_projection_rejects_and_rolls_back(self):
+        fixture = _RetainedFixture(self, member_count=3, migrate=False)
+        original = store_module._derive_current_dependency_entries
+        calls = 0
+
+        def omit_first_inherited_marker(
+            connection, *, project_id, journal_index=None, cas=None
+        ):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                self.assertIsNotNone(journal_index)
+            entries = original(
+                connection,
+                project_id=project_id,
+                journal_index=journal_index,
+                cas=cas,
+            )
+            if calls != 1:
+                return entries
+            omitted = False
+            incomplete = []
+            for entry in entries:
+                if not omitted and entry[0] == "inherited_current_head":
+                    omitted = True
+                    continue
+                incomplete.append(entry)
+            self.assertTrue(omitted)
+            return tuple(incomplete)
+
+        with patch.object(
+            store_module,
+            "_derive_current_dependency_entries",
+            side_effect=omit_first_inherited_marker,
+        ):
+            with self.assertRaises(WorkspaceIntegrityError):
+                fixture.migrate()
+        self.assertGreaterEqual(calls, 2)
+        with closing(sqlite3.connect(fixture.paths.database)) as connection:
+            self.assertEqual(connection.execute("PRAGMA user_version").fetchone()[0], 9)
+            self.assertIsNone(
+                connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name='current_dependency_projection'"
+                ).fetchone()
+            )
+        self.assertEqual(
+            WorkspaceStore.open(fixture.paths).read_metadata()["root_digest_version"],
+            5,
+        )
+
     def test_inherited_schema9_backup_migration_rebackup_and_portable_verification(self):
         repo_root = asymptotic_fixture.REPO_ROOT
         source_commit, archive_bound = resolve_verified_test_source_commit(repo_root)
@@ -639,9 +750,22 @@ class RetainedHeadBindingTests(unittest.TestCase):
                     tuple(after.execute(f"SELECT * FROM {table} ORDER BY object_id")),
                     table,
                 )
-            self.assertEqual(tuple(after.execute(
-                f"SELECT kind, object_id, revision, source_project_commit FROM {_TABLE} ORDER BY kind, object_id"
-            )), tuple(("branch", identity, 1, 0) for identity in fixture.retained_ids))
+            expected_frontier = []
+            for kind, (_revision_table, head_table) in store_module._REVISION_TABLES.items():
+                expected_frontier.extend(
+                    (kind.value, object_id, revision, source_commit)
+                    for object_id, revision, source_commit in before.execute(
+                        f"SELECT object_id, revision, project_commit_no "
+                        f"FROM {head_table} ORDER BY object_id"
+                    )
+                )
+            self.assertEqual(
+                tuple(after.execute(
+                    f"SELECT kind, object_id, revision, source_project_commit "
+                    f"FROM {_TABLE} ORDER BY kind, object_id"
+                )),
+                tuple(sorted(expected_frontier)),
+            )
 
     def test_native_root6_genesis_has_no_retained_authority_and_forged_commit_zero_rejects(self):
         self.assertEqual(

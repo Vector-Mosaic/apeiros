@@ -239,6 +239,7 @@ type EpochScenario =
       transientBlockedSameTurnBeforeCheckpoint?: boolean
       recoverRejectedNativeMaterial?: boolean
       attemptPredecessorCaptureRecovery?: 'exact' | 'omitted_lineage' | 'wrong_channel'
+      leaveWorkspaceNonempty?: boolean
     }>
   | Readonly<{ kind: 'semantic_stop'; terminalGoalStatus?: 'complete' | 'blocked' }>
   | Readonly<{ kind: 'candidate_a1' }>
@@ -452,6 +453,7 @@ type SeededTerminal = Readonly<{
 class MemoryStateStore implements MissionHostStateStore {
   readonly saves: MissionHostState[] = []
   saveFailuresRemaining = 0
+  failTerminalGoalClearOnce = false
   deferSaves = false
   private readonly deferredSaves: Array<Readonly<{
     state: MissionHostState
@@ -470,6 +472,14 @@ class MemoryStateStore implements MissionHostStateStore {
   }
 
   async save(state: MissionHostState): Promise<void> {
+    if (
+      this.failTerminalGoalClearOnce &&
+      this.state.activeGoal !== null &&
+      state.activeGoal === null
+    ) {
+      this.failTerminalGoalClearOnce = false
+      throw new Error('simulated terminal Goal-clear save failure')
+    }
     if (this.saveFailuresRemaining > 0) {
       this.saveFailuresRemaining -= 1
       throw new Error('simulated durable Host-state save failure')
@@ -530,52 +540,151 @@ class MemoryStateStore implements MissionHostStateStore {
 class FakeOwnerBridge implements MissionOwnerBridge {
   snapshotTransform: ((snapshot: JsonObject) => JsonObject) | null = null
   readonly rootQueryContexts: Array<Readonly<{ cursor_mac_key: string }> | undefined> = []
+  hostSnapshotCalls = 0
+  reconstructCalls = 0
 
-  async hostSnapshot(): Promise<JsonObject> {
-    const reconstruction = await this.reconstruct()
-    const opening = reconstruction.recovery_opening as JsonObject
-    const deltas = opening.owner_deltas as JsonObject[]
-    const mission = deltas[0]!.summary as JsonObject
-    const portfolio = opening.opportunity_portfolio as JsonObject | null
+  private missionSummary(): JsonObject {
+    return {
+      lifecycle: this.missionLifecycle,
+      effective: this.missionEffective,
+      fence_reason: this.missionFenceReason,
+      fenced_at: this.missionFencedAt,
+      autonomous: true,
+      strategy_ids: this.strategyAvailable ? ['strategy.current'] : [],
+      purpose: structuredClone(this.missionPurpose),
+      execution_policy: structuredClone(this.missionExecutionPolicy),
+    }
+  }
+
+  private strategySummary(): JsonObject {
+    return {
+      mission_continuation: this.missionContinuation,
+      integrated_comparison: 'Current test Strategy comparison.',
+      formal_requests: [],
+    }
+  }
+
+  private orientationOpenCandidateA1(): JsonObject[] {
+    return this.openCandidateA1.map((item, index) => {
+      assert.ok(isRecordForTest(item.candidate_ref), `OPEN A1 ${index} has no Candidate reference`)
+      const candidate = item.candidate_ref
+      return {
+        candidate_ref: {
+          id: `candidate:${String(candidate.identity)}`,
+          revision: candidate.revision,
+          payload_sha256: candidate.payload_sha256,
+        },
+        retrieval_handle: item.retrieval_handle,
+        claim_disposition: item.disposition,
+        stage: 'awaiting_a1_review',
+        triage: null,
+        admission: null,
+      }
+    })
+  }
+
+  private readLatestExecutiveEpoch(): JsonObject | null {
+    let latestExecutiveEpoch = this.latestExecutiveEpoch
+    if (this.nextLatestExecutiveEpochOverride !== undefined) {
+      latestExecutiveEpoch = this.nextLatestExecutiveEpochOverride
+      this.nextLatestExecutiveEpochOverride = undefined
+    } else if (
+      this.checkpointPreterminalEpoch !== null &&
+      this.staleCheckpointReadbacksRemaining > 0
+    ) {
+      latestExecutiveEpoch = this.checkpointPreterminalEpoch
+      this.staleCheckpointReadbacksRemaining -= 1
+    } else if (
+      isRecordForTest(this.latestExecutiveEpoch) &&
+      this.failedCheckpointReadbacksRemaining > 0
+    ) {
+      latestExecutiveEpoch = {
+        ...this.latestExecutiveEpoch,
+        state: 'failed_before_checkpoint',
+        checkpoint_ref: null,
+        reconciliation: {
+          stage: 'goal_runtime',
+          failure_reason: 'boundary_failure',
+        },
+      }
+      this.failedCheckpointReadbacksRemaining -= 1
+    }
+    return structuredClone(latestExecutiveEpoch)
+  }
+
+  async hostSnapshot(signal?: AbortSignal): Promise<JsonObject> {
+    this.hostSnapshotCalls += 1
+    this.onHostSnapshotStarted?.()
+    if (this.blockHostSnapshotResponse) {
+      this.blockHostSnapshotResponse = false
+      await this.waitForCancellation(signal)
+    }
+    const mission = this.missionSummary()
+    const strategy = this.strategySummary()
     const currentStrategy: JsonObject = { handle: 'strategy:strategy.current@1', mission_continuation: this.missionContinuation,
       integrated_comparison: 'Current test Strategy comparison.', formal_requests: [] }
     for (const field of ['causal_inputs', 'serious_opportunities', 'selected_bets', 'attention_actions', 'context_treatment',
       'creativity_treatment', 'reconsideration_conditions', 'reversal_conditions', 'revival_conditions', 'owner_refs']) {
-      currentStrategy[field] = portfolio?.[field] ?? []
+      currentStrategy[field] = []
     }
-    const checkpointDocument = (opening.cut as JsonObject | null)?.document as JsonObject | undefined
+    currentStrategy.reconsideration_conditions = [
+      { condition: LEGACY_SMOKE_SHORTCUT, owner_refs: [] },
+    ]
+    const checkpointDocument = isRecordForTest(this.recoveryCut?.document)
+      ? this.recoveryCut.document
+      : null
     const handle = (reference: JsonObject) => `${String(reference.kind)}:${String(reference.identity)}@${String(reference.revision)}`
-    const latest = reconstruction.latest_executive_epoch as JsonObject | null
-    const terminals = latest !== null && ['checkpointed', 'failed_before_checkpoint'].includes(String(latest.state))
-      ? [{ executive_epoch_id: latest.executive_epoch_id, terminal_kind: latest.state,
-        project_commit: latest.last_event_project_commit, reconciliation: latest.reconciliation }] : []
-    const affected = (opening.raw_captures as JsonObject[]).filter((capture) => capture.capture_kind === 'output' &&
-      terminals.some((terminal) => terminal.terminal_kind === 'failed_before_checkpoint' && terminal.executive_epoch_id === capture.executive_epoch_id))
-    const pending = affected.map((capture) => (capture.artifacts as JsonObject[]).filter((artifact) => artifact.pending_current === true))
-    const captureCount = pending.filter((artifacts) => artifacts.length > 0).length
-    const artifactCount = pending.reduce((count, artifacts) => count + artifacts.length, 0)
+    const latest = this.readLatestExecutiveEpoch()
+    const checkpoint = checkpointDocument === null || !isRecordForTest(this.recoveryCut?.reference)
+      ? null
+      : {
+          reference: structuredClone(this.recoveryCut.reference),
+          project_commit: checkpointDocument.project_commit,
+          authoring_epoch_id: checkpointDocument.authoring_epoch_id,
+        }
     const snapshot = {
-      schema_version: 'mathematical_research.mission_host_snapshot.v1', reconstruction,
+      schema_version: 'mathematical_research.mission_host_snapshot.v2',
+      current_state: {
+        schema_version: 'mathematical_research.mission_host_current_state.v1',
+        project_id: 'project.riemann_hypothesis',
+        mission_id: 'mission.example.rh.fixture6',
+        observed_project_commit: this.observedProjectCommit,
+        mission: {
+          reference: structuredClone(this.missionReference),
+          summary: structuredClone(mission),
+        },
+        strategy: this.strategyAvailable
+          ? {
+              reference: structuredClone(this.strategyReference),
+              summary: structuredClone(strategy),
+            }
+          : null,
+        checkpoint,
+        latest_executive_epoch: latest,
+        open_candidate_a1: structuredClone(this.openCandidateA1),
+        admitted_result: structuredClone(this.admittedResult),
+        canonical_authority: {
+          source_commit: 'a'.repeat(40),
+          canonical_state_sha256: 'b'.repeat(64),
+          canonical_authority_digest: 'c'.repeat(64),
+        },
+      },
       executive_orientation: {
         schema_version: 'mathematical_research.executive_orientation.v1',
         target: { target: 'riemann_hypothesis', statement: 'Every nontrivial zero of the Riemann zeta function has real part one half.', canonical_status: isRecordForTest(this.admittedResult) ? this.admittedResult.disposition : 'open' },
         mission: { handle: 'mission:mission.example.rh.fixture6@1', lifecycle: mission.lifecycle, effective: mission.effective, autonomous: mission.autonomous, purpose: mission.purpose },
         current_strategy: currentStrategy, strategy_ground: [],
-        continuity: { checkpoint: checkpointDocument === undefined ? null : { checkpoint_id: checkpointDocument.checkpoint_id,
+        continuity: { checkpoint: checkpointDocument === null ? null : { checkpoint_id: checkpointDocument.checkpoint_id,
           mission_root_handle: handle(checkpointDocument.mission_root as JsonObject), strategy_root_handle: handle(checkpointDocument.strategy_root as JsonObject),
           predecessor_checkpoint_id: checkpointDocument.predecessor_checkpoint === null ? null : (checkpointDocument.predecessor_checkpoint as JsonObject).checkpoint_id },
-          mission_relation_to_checkpoint: checkpointDocument === undefined ? 'no_checkpoint' : 'same_revision',
-          strategy_relation_to_checkpoint: checkpointDocument === undefined ? 'no_checkpoint' : 'same_revision',
-          owner_changes_since_checkpoint: { state: checkpointDocument === undefined ? 'no_checkpoint' : 'none', counts_by_kind: {}, retrieve_call: null },
+          mission_relation_to_checkpoint: checkpointDocument === null ? 'no_checkpoint' : 'same_revision',
+          strategy_relation_to_checkpoint: checkpointDocument === null ? 'no_checkpoint' : 'same_revision',
+          owner_changes_since_checkpoint: { state: checkpointDocument === null ? 'no_checkpoint' : 'none', counts_by_kind: {}, retrieve_call: null },
           checkpoint_attention: { unresolved_pointer_count: 0, retrieve_call: null } },
-        proof_attention: { open_candidate_a1: structuredClone(this.openCandidateA1), admitted_result: structuredClone(this.admittedResult) },
+        proof_attention: { open_candidate_a1: this.orientationOpenCandidateA1(), admitted_result: structuredClone(this.admittedResult) },
         formal_attention: [], retrieval: { usage_call: { operation: 'usage', input: { for_operation: this.admittedResult === null ? 'retrieve' : 'checkpoint' } },
           available_modes: this.admittedResult === null ? ['read', 'search', 'inventory', 'checkpoint', 'changes_since_checkpoint', 'hooks', 'captures', 'proof_attention'] : [], recommended_calls: [] },
       },
-      host_recovery_facts: { checkpoint_project_commit: checkpointDocument?.project_commit ?? null,
-        observed_project_commit: reconstruction.observed_project_commit, terminal_epochs: terminals,
-        failed_output_attention: { state: captureCount === 0 ? 'none' : 'present', capture_count: captureCount, artifact_count: artifactCount,
-          retrieve_call: captureCount === 0 ? null : { operation: 'retrieve', input: { mode: 'captures', purpose: 'Inspect retained output relevant to failed-epoch continuity.', view: 'failed_interval_or_late_output', page_size: 25 } } } },
     }
     return this.snapshotTransform?.(snapshot) ?? snapshot
   }
@@ -644,6 +753,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
   candidateA1ReviewGrantEnvelopeMutator: ((envelope: JsonObject) => JsonObject) | null = null
   blockCheckpointResponse = false
   blockReconstructionResponse = false
+  blockHostSnapshotResponse = false
   blockSemanticResponse = false
   blockNativeMaterialResponse = false
   failAuthorizationResponseAfterCommit = false
@@ -654,6 +764,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
   missionPurpose: JsonObject = structuredClone(MISSION_PURPOSE)
   missionExecutionPolicy: JsonObject = structuredClone(MISSION_EXECUTION_POLICY)
   onReconstructStarted: (() => void) | null = null
+  onHostSnapshotStarted: (() => void) | null = null
   onAuthorize: (() => void) | null = null
   onBind: ((input: BindExecutiveEpochInput) => void) | null = null
   formalAttemptState: 'succeeded' | 'failed' = 'succeeded'
@@ -875,11 +986,12 @@ class FakeOwnerBridge implements MissionOwnerBridge {
     }
   }
 
-  async reconstruct(): Promise<JsonObject> {
+  async reconstruct(signal?: AbortSignal): Promise<JsonObject> {
+    this.reconstructCalls += 1
     this.onReconstructStarted?.()
     if (this.blockReconstructionResponse) {
       this.blockReconstructionResponse = false
-      await this.waitForCancellation()
+      await this.waitForCancellation(signal)
     }
     const cutDocument = isRecordForTest(this.recoveryCut?.document)
       ? this.recoveryCut.document
@@ -922,31 +1034,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
         },
       })
     }
-    let latestExecutiveEpoch = this.latestExecutiveEpoch
-    if (this.nextLatestExecutiveEpochOverride !== undefined) {
-      latestExecutiveEpoch = this.nextLatestExecutiveEpochOverride
-      this.nextLatestExecutiveEpochOverride = undefined
-    } else if (
-      this.checkpointPreterminalEpoch !== null &&
-      this.staleCheckpointReadbacksRemaining > 0
-    ) {
-      latestExecutiveEpoch = this.checkpointPreterminalEpoch
-      this.staleCheckpointReadbacksRemaining -= 1
-    } else if (
-      isRecordForTest(this.latestExecutiveEpoch) &&
-      this.failedCheckpointReadbacksRemaining > 0
-    ) {
-      latestExecutiveEpoch = {
-        ...this.latestExecutiveEpoch,
-        state: 'failed_before_checkpoint',
-        checkpoint_ref: null,
-        reconciliation: {
-          stage: 'goal_runtime',
-          failure_reason: 'boundary_failure',
-        },
-      }
-      this.failedCheckpointReadbacksRemaining -= 1
-    }
+    const latestExecutiveEpoch = this.readLatestExecutiveEpoch()
     return structuredClone({
       schema_version: 'mathematical_research.direct_mission_reconstruction.v4',
       project_id: 'project.riemann_hypothesis',
@@ -1232,21 +1320,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
       const candidateId = recordId.startsWith('candidate:')
         ? recordId.slice('candidate:'.length)
         : recordId
-      this.openCandidateA1 = this.malformedCandidateNotificationProjection
-        ? [{
-            candidate_ref: {
-              kind: 'candidate',
-              identity: candidateId,
-              revision: 'malformed-notification-only-revision',
-            },
-            retrieval_handle: `candidate:${candidateId}@1`,
-            classification: 'malformed-notification-only-classification',
-            disposition: 'proof',
-            hold_lifecycle: 'open',
-            canonical_effect: 'none',
-            mathematical_effect: 'none',
-          }]
-        : [{
+      this.openCandidateA1 = [{
         candidate_ref: {
           kind: 'candidate',
           identity: candidateId,
@@ -1817,6 +1891,7 @@ class ScriptedBoundary {
   }> = []
   readonly directChildThreadIds = new Set<string>()
   readonly installedHistoricalGrants: GoalEpochDescendantToolGrantBinding[] = []
+  workspacePresentAtStop: boolean | null = null
 
   constructor(
     readonly workspaceRoot: string,
@@ -1839,6 +1914,15 @@ class ScriptedBoundary {
   async waitForFatalBoundaryFence(): Promise<void> {}
 
   async stop(): Promise<void> {
+    try {
+      await fs.promises.lstat(this.workspaceRoot)
+      this.workspacePresentAtStop = true
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw error
+      }
+      this.workspacePresentAtStop = false
+    }
     if (this.scenario.kind === 'pre_identity_start_failure' && this.scenario.stopFailure) {
       throw new Error(this.scenario.stopFailure)
     }
@@ -3892,6 +3976,13 @@ class ScriptedBoundary {
       ) as JsonObject
       assert.equal(Array.isArray(unresolvedPayload.capture_recovery_required), true)
     }
+    if (this.scenario.leaveWorkspaceNonempty) {
+      await fs.promises.writeFile(
+        path.join(this.workspaceRoot, 'retained-owner-material.txt'),
+        'The Host must preserve this nonempty terminal workspace.\n',
+        { encoding: 'utf8', flag: 'wx' },
+      )
+    }
     await this.recordContinuation(this.scenario.missionContinuation, 'strategy')
     await this.requireSuccessfulToolCall(
       this.toolCall(
@@ -4889,35 +4980,157 @@ for (const openingKind of ['initial', 'failed_recovery', 'historical_pause', 'ca
   })
 }
 
-test('Host continuity covers the whole failed interval and separate older late-output attention', async () => {
+test('Host continuity excludes historical failure and output panoramas from the bounded launch cut', async () => {
   const harness = await createHarness([])
   try {
     harness.bridge.seedCheckpoint('thread.cut', 'continue', 'epoch.cut')
     const raw = await harness.bridge.hostSnapshot()
-    const facts = raw.host_recovery_facts as JsonObject
-    const baseline = facts.checkpoint_project_commit as number
-    ;(raw.reconstruction as JsonObject).observed_project_commit = baseline + 20
-    facts.observed_project_commit = baseline + 20
-    facts.terminal_epochs = [
-      { executive_epoch_id: 'epoch.old-late', terminal_kind: 'failed_before_checkpoint', project_commit: baseline - 1,
-        reconciliation: { stage: 'goal_runtime', failure_reason: 'boundary_failure' } },
-      ...[1, 2, 3].map((offset) => ({ executive_epoch_id: `epoch.failed.${offset}`, terminal_kind: 'failed_before_checkpoint',
-        project_commit: baseline + offset, reconciliation: { stage: 'goal_runtime', failure_reason: offset === 3 ? 'operator_stop' : 'boundary_failure' } })),
-    ]
-    ;(raw.reconstruction as JsonObject).latest_executive_epoch = { executive_epoch_id: 'epoch.failed.3',
+    const state = raw.current_state as JsonObject
+    const baseline = (state.checkpoint as JsonObject).project_commit as number
+    state.observed_project_commit = baseline + 20
+    state.latest_executive_epoch = { executive_epoch_id: 'epoch.failed.3',
       state: 'failed_before_checkpoint', goal_thread_id: 'thread.failed.3', last_event_project_commit: baseline + 3,
       checkpoint_ref: null, reconciliation: { stage: 'goal_runtime', failure_reason: 'operator_stop' } }
-    facts.failed_output_attention = { state: 'present', capture_count: 2, artifact_count: 3,
-      retrieve_call: { operation: 'retrieve', input: { mode: 'captures', purpose: 'Inspect retained output relevant to failed-epoch continuity.', view: 'failed_interval_or_late_output', page_size: 25 } } }
     const snapshot = requireMissionHostSnapshot(raw, harness.config)
     const continuity = constructHostContinuity(snapshot, harness.store.state)
-    assert.deepEqual(continuity.failed_epochs_since_checkpoint, { count: 3, failure_reason_counts: [
-      { reason: 'boundary_failure', count: 2 }, { reason: 'operator_stop', count: 1 },
-    ] })
-    assert.deepEqual(continuity.retained_unintegrated_outputs, facts.failed_output_attention)
+    assert.deepEqual(Object.keys(continuity).sort(), [
+      'capture_recovery_required', 'launch_mode', 'operational_effect_on_mathematics', 'resumed_goal', 'schema_version',
+    ])
+    assert.equal('reconstruction' in raw, false)
+    assert.equal('host_recovery_facts' in raw, false)
+    assert.equal('failed_epochs_since_checkpoint' in continuity, false)
+    assert.equal('retained_unintegrated_outputs' in continuity, false)
     assert.equal(continuity.operational_effect_on_mathematics, 'none')
     assert.deepEqual(harness.store.saves, [])
     assert.deepEqual(harness.bridge.semantics, [])
+  } finally { await cleanup(harness) }
+})
+
+test('nonempty OPEN A1 compares exact anchors across distinct private and model shapes', async () => {
+  const harness = await createHarness([])
+  try {
+    harness.bridge.openCandidateA1 = [{
+      candidate_ref: {
+        kind: 'candidate',
+        identity: 'complete-rh-snapshot',
+        revision: 3,
+        payload_sha256: '8'.repeat(64),
+      },
+      retrieval_handle: 'candidate:complete-rh-snapshot@3',
+      classification: 'purported_complete_rh_proof_or_disproof',
+      disposition: 'proof',
+      hold_lifecycle: 'open',
+      canonical_effect: 'none',
+      mathematical_effect: 'none',
+    }]
+    const raw = await harness.bridge.hostSnapshot()
+    const state = raw.current_state as JsonObject
+    const orientation = raw.executive_orientation as JsonObject
+    assert.notDeepEqual(
+      state.open_candidate_a1,
+      (orientation.proof_attention as JsonObject).open_candidate_a1,
+    )
+    const snapshot = requireMissionHostSnapshot(raw, harness.config)
+    assert.equal(snapshot.current_state.open_candidate_a1.length, 1)
+    assert.equal(snapshot.executive_orientation.proof_attention.open_candidate_a1.length, 1)
+
+    const mismatched = structuredClone(raw)
+    const mismatchedProof = (mismatched.executive_orientation as JsonObject)
+      .proof_attention as JsonObject
+    const mismatchedItem = (mismatchedProof.open_candidate_a1 as JsonObject[])[0]!
+    ;(mismatchedItem.candidate_ref as JsonObject).payload_sha256 = '7'.repeat(64)
+    assert.throws(
+      () => requireMissionHostSnapshot(mismatched, harness.config),
+      /proof attention/,
+    )
+
+    const triaged = structuredClone(raw)
+    const triagedStateItem = ((triaged.current_state as JsonObject).open_candidate_a1 as JsonObject[])[0]!
+    const triagedProofItem = (((triaged.executive_orientation as JsonObject)
+      .proof_attention as JsonObject).open_candidate_a1 as JsonObject[])[0]!
+    triagedStateItem.triage = {
+      disposition: 'admission_ready',
+      evidence_ref: {
+        kind: 'evidence',
+        identity: 'candidate-a1-triage.complete-rh-snapshot',
+        revision: 1,
+        payload_sha256: '6'.repeat(64),
+      },
+      retrieval_handle: 'evidence:candidate-a1-triage.complete-rh-snapshot@1',
+    }
+    triagedProofItem.triage = {
+      disposition: 'admission_ready',
+      evidence_ref: {
+        id: 'evidence:candidate-a1-triage.complete-rh-snapshot',
+        revision: 1,
+      },
+      retrieval_handle: 'evidence:candidate-a1-triage.complete-rh-snapshot@1',
+    }
+    triagedProofItem.stage = 'awaiting_admission_case'
+    assert.doesNotThrow(() => requireMissionHostSnapshot(triaged, harness.config))
+
+    const omittedTriage = structuredClone(triaged)
+    const omittedTriageItem = (((omittedTriage.executive_orientation as JsonObject)
+      .proof_attention as JsonObject).open_candidate_a1 as JsonObject[])[0]!
+    omittedTriageItem.triage = null
+    omittedTriageItem.stage = 'awaiting_a1_review'
+    assert.throws(
+      () => requireMissionHostSnapshot(omittedTriage, harness.config),
+      /proof attention/,
+    )
+
+    const caseReference = {
+      id: 'evidence:admission-case.complete-rh-snapshot',
+      revision: 1,
+      retrieval_handle: 'evidence:admission-case.complete-rh-snapshot@1',
+    }
+    const reviewReference = {
+      id: 'evidence:admission-review.complete-rh-snapshot',
+      revision: 1,
+      retrieval_handle: 'evidence:admission-review.complete-rh-snapshot@1',
+      disposition: 'no_material_objection',
+    }
+    const decisionReference = {
+      id: 'evidence:admission-decision.complete-rh-snapshot',
+      revision: 1,
+      retrieval_handle: 'evidence:admission-decision.complete-rh-snapshot@1',
+      disposition: 'authorize_exact_delta',
+    }
+    for (const [stage, admission] of [
+      ['awaiting_admission_review', { case: caseReference, review: null, decision: null }],
+      ['awaiting_admission_decision', { case: caseReference, review: reviewReference, decision: null }],
+      ['awaiting_external_canonical_rebind', {
+        case: caseReference,
+        review: reviewReference,
+        decision: decisionReference,
+      }],
+    ] as const) {
+      const staged = structuredClone(triaged)
+      const stagedItem = (((staged.executive_orientation as JsonObject)
+        .proof_attention as JsonObject).open_candidate_a1 as JsonObject[])[0]!
+      stagedItem.stage = stage
+      stagedItem.admission = admission
+      assert.doesNotThrow(() => requireMissionHostSnapshot(staged, harness.config))
+    }
+
+    const impossibleStage = structuredClone(triaged)
+    const impossibleStageItem = (((impossibleStage.executive_orientation as JsonObject)
+      .proof_attention as JsonObject).open_candidate_a1 as JsonObject[])[0]!
+    impossibleStageItem.stage = 'awaiting_external_canonical_rebind'
+    impossibleStageItem.admission = { case: caseReference, review: null, decision: decisionReference }
+    assert.throws(
+      () => requireMissionHostSnapshot(impossibleStage, harness.config),
+      /Admission|stage/,
+    )
+
+    const terminalPrivate = structuredClone(triaged)
+    const terminalPrivateItem = ((terminalPrivate.current_state as JsonObject)
+      .open_candidate_a1 as JsonObject[])[0]!
+    terminalPrivateItem.admission_rejection = {}
+    assert.throws(
+      () => requireMissionHostSnapshot(terminalPrivate, harness.config),
+      /terminal Admission rejection/,
+    )
   } finally { await cleanup(harness) }
 })
 
@@ -4953,16 +5166,16 @@ test('private canonical authority facts validate without changing any model laun
     const workspace = prospectiveGoalWorkspacePath(harness.config, 'feedface-7c76-4f3e-871a-3ceeb0d2d772')
     const baseline = inspectMissionGoalLaunch(harness.config, raw, workspace)
     const authority = { source_commit: 'a'.repeat(40), canonical_state_sha256: 'b'.repeat(64), canonical_authority_digest: 'c'.repeat(64) }
-    ;(raw.host_recovery_facts as JsonObject).canonical_authority = authority
+    ;(raw.current_state as JsonObject).canonical_authority = authority
     const snapshot = requireMissionHostSnapshot(raw, harness.config)
-    assert.deepEqual(snapshot.host_recovery_facts.canonical_authority, authority)
+    assert.deepEqual(snapshot.current_state.canonical_authority, authority)
     const enriched = inspectMissionGoalLaunch(harness.config, raw, workspace)
     assert.deepEqual(enriched, baseline)
     assert.doesNotMatch(JSON.stringify(enriched.request), /canonical_authority|canonical_state_sha256|source_commit/)
     for (const malformed of [null, { ...authority, source_commit: 'HEAD' },
       { ...authority, canonical_state_sha256: 'not-a-digest' },
       { ...authority, canonical_authority_digest: 'not-a-digest' }, { ...authority, extra: 'private' }]) {
-      ;(raw.host_recovery_facts as JsonObject).canonical_authority = malformed
+      ;(raw.current_state as JsonObject).canonical_authority = malformed
       assert.throws(() => requireMissionHostSnapshot(raw, harness.config), /Host canonical authority/)
     }
     assert.deepEqual(harness.store.saves, [])
@@ -4973,7 +5186,7 @@ test('private canonical authority facts validate without changing any model laun
   } finally { await cleanup(harness) }
 })
 
-test('the narrow constructor cannot accept private reconstruction and ignores unrelated private growth', async () => {
+test('the narrow constructor cannot accept private current state and ignores unrelated private growth', async () => {
   const harness = await createHarness([])
   try {
     const snapshot = requireMissionHostSnapshot(await harness.bridge.hostSnapshot(), harness.config)
@@ -4982,13 +5195,13 @@ test('the narrow constructor cannot accept private reconstruction and ignores un
       selectedCapabilities: { localRoots: [], mcpServers: [], apps: [], browser: null } }
     const workspace = prospectiveGoalWorkspacePath(harness.config, 'feedface-7c76-4f3e-871a-3ceeb0d2d772')
     const before = constructMissionGoalRequest(contract, snapshot.executive_orientation, continuity, workspace, harness.config)
-    snapshot.reconstruction.arbitrary_private_field = 'NEVER_MODEL_VISIBLE'.repeat(100000)
+    ;(snapshot.current_state as unknown as JsonObject).arbitrary_private_field = 'NEVER_MODEL_VISIBLE'.repeat(100000)
     const after = constructMissionGoalRequest(contract, snapshot.executive_orientation, continuity, workspace, harness.config)
     assert.deepEqual(after, before)
     assert.doesNotMatch(JSON.stringify(after), /NEVER_MODEL_VISIBLE|root_query_context|cursor_mac_key|strategic_recovery_opening/)
     if (false) {
-      // @ts-expect-error The full private reconstruction is not a validated Executive orientation.
-      constructMissionGoalRequest(contract, snapshot.reconstruction, continuity, workspace, harness.config)
+      // @ts-expect-error The private current state is not a validated Executive orientation.
+      constructMissionGoalRequest(contract, snapshot.current_state, continuity, workspace, harness.config)
     }
   } finally { await cleanup(harness) }
 })
@@ -5023,6 +5236,56 @@ for (const mode of ['fresh', 'resume'] as const) {
       assert.deepEqual(harness.bridge.failures, [])
       if (mode === 'resume') assert.equal(harness.store.state.activeGoal?.phase, 'suspended')
     } finally { await cleanup(harness) }
+  })
+}
+
+for (const mode of ['fresh', 'resume'] as const) {
+  test(`a stale ${mode} current-state cut is rejected before Goal allocation or boundary effects`, async () => {
+    const harness = await createHarness(
+      mode === 'resume'
+        ? [{ kind: 'usage_limited' }, { kind: 'semantic_stop' }]
+        : [{ kind: 'semantic_stop' }],
+    )
+    try {
+      if (mode === 'resume') {
+        assert.equal((await createHost(harness).run()).status, 'usage_limited')
+      }
+      const before = structuredClone(harness.store.state)
+      const saves = harness.store.saves.length
+      const allocations = harness.allocatedWorkspaces.length
+      const authorizations = harness.bridge.authorizations.length
+      const boundaries = harness.boundaryFactory.boundaries.length
+      const resumes = harness.boundaryFactory.resumeRequests.length
+      let currentStateReads = 0
+      harness.bridge.snapshotTransform = (snapshot) => {
+        currentStateReads += 1
+        if (currentStateReads === 2) {
+          const currentState = snapshot.current_state as JsonObject
+          currentState.observed_project_commit =
+            Number(currentState.observed_project_commit) + 1
+        }
+        return snapshot
+      }
+
+      await assert.rejects(
+        createHost(harness).run(),
+        /changed during pre-effect construction/,
+      )
+      assert.equal(currentStateReads, 2)
+      assert.deepEqual(harness.store.state, before)
+      assert.equal(harness.store.saves.length, saves)
+      assert.equal(harness.allocatedWorkspaces.length, allocations)
+      assert.equal(harness.bridge.authorizations.length, authorizations)
+      assert.equal(harness.boundaryFactory.boundaries.length, boundaries)
+      assert.equal(harness.boundaryFactory.resumeRequests.length, resumes)
+      assert.deepEqual(harness.bridge.failures, [])
+      assert.equal(harness.bridge.reconstructCalls, 0)
+      if (mode === 'resume') {
+        assert.equal(harness.store.state.activeGoal?.phase, 'suspended')
+      }
+    } finally {
+      await cleanup(harness)
+    }
   })
 }
 
@@ -5094,6 +5357,34 @@ test('prospective Goal workspace selection is pure and rejects noncanonical iden
     assert.deepEqual(harness.allocatedWorkspaces, [])
     assert.deepEqual(harness.bridge.authorizations, [])
     assert.deepEqual(harness.store.saves, [])
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('workspace allocation failure releases only its durable exact empty planned directory', async () => {
+  const harness = await createHarness([])
+  const originalAllocate = harness.allocateWorkspace
+  let plannedWorkspace: string | null = null
+  harness.allocateWorkspace = async (prospectivePath) => {
+    assert.ok(prospectivePath)
+    plannedWorkspace = await originalAllocate(prospectivePath)
+    assert.equal(harness.store.state.activeGoal?.phase, 'planned')
+    assert.equal(harness.store.state.activeGoal?.workspaceRoot, plannedWorkspace)
+    assert.deepEqual(await fs.promises.readdir(plannedWorkspace), [])
+    throw new Error('simulated allocation failure after exact directory creation')
+  }
+  try {
+    await assert.rejects(
+      createHost(harness).run(),
+      /simulated allocation failure after exact directory creation/,
+    )
+
+    assert.ok(plannedWorkspace)
+    assert.equal(fs.existsSync(plannedWorkspace), false)
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.deepEqual(harness.bridge.authorizations, [])
+    assert.deepEqual(harness.boundaryFactory.boundaries, [])
   } finally {
     await cleanup(harness)
   }
@@ -5283,9 +5574,9 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.match(prompt, /retrieve mode=read for only the exact selected capture artifacts/)
     assert.match(prompt, /orient refreshes the current Executive orientation/)
     assert.match(prompt, /not a capture or all-owner inventory/)
-    assert.match(prompt, /When host_continuity\.retained_unintegrated_outputs\.state is "present"/)
-    assert.match(prompt, /Follow host_continuity\.retained_unintegrated_outputs\.retrieve_call only when it is nonnull/)
-    assert.doesNotMatch(prompt, /When retained_unintegrated_outputs is present/)
+    assert.match(prompt, /Resolve only an exact host_continuity\.capture_recovery_required notice when one is present/)
+    assert.match(prompt, /historical failures and retained output remain available through deliberate retrieval/)
+    assert.doesNotMatch(prompt, /retained_unintegrated_outputs|failed_epochs_since_checkpoint/)
     assert.match(prompt, /one capture artifact is unavailable or quarantined/)
     assert.match(prompt, /continue with the other accepted readable outputs/)
     assert.match(prompt, /Do not repeat completed worker work/)
@@ -5450,6 +5741,8 @@ test('explicit checkpoint-stop intent exits after the committed checkpoint witho
   let pending = true
   let consumeCalls = 0
   try {
+    const sibling = path.join(harness.config.goalsRoot, 'owner-retained-sibling')
+    await fs.promises.mkdir(sibling)
     const result = await createHost(harness, null, async () => {
       consumeCalls += 1
       if (!pending) {
@@ -5465,9 +5758,76 @@ test('explicit checkpoint-stop intent exits after the committed checkpoint witho
     assert.equal(harness.bridge.authorizations.length, 1)
     assert.equal(harness.boundaryFactory.requests.length, 1)
     assert.equal(harness.store.state.activeGoal, null)
+    assert.equal(harness.boundaryFactory.boundaries[0]?.workspacePresentAtStop, true)
+    assert.equal(fs.existsSync(harness.allocatedWorkspaces[0]!), false)
+    assert.equal(fs.existsSync(sibling), true)
+    assert.deepEqual(await fs.promises.readdir(harness.config.goalsRoot), [
+      'owner-retained-sibling',
+    ])
     assert.deepEqual(harness.boundaryFactory.boundaries[0]?.checkpointTerminalHandoffs, [
       'owner_checkpoint',
     ])
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('terminal cleanup preserves a nonempty canonical Goal workspace without sweeping siblings', async () => {
+  const harness = await createHarness([{
+    kind: 'checkpoint',
+    workerCount: 0,
+    missionContinuation: 'closeout',
+    leaveWorkspaceNonempty: true,
+  }])
+  try {
+    const sibling = path.join(harness.config.goalsRoot, 'owner-retained-sibling')
+    await fs.promises.mkdir(sibling)
+
+    const result = await createHost(harness).run()
+    const workspace = harness.allocatedWorkspaces[0]!
+
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(harness.boundaryFactory.boundaries[0]?.workspacePresentAtStop, true)
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.equal(
+      await fs.promises.readFile(path.join(workspace, 'retained-owner-material.txt'), 'utf8'),
+      'The Host must preserve this nonempty terminal workspace.\n',
+    )
+    assert.equal(fs.existsSync(sibling), true)
+    assert.deepEqual((await fs.promises.readdir(harness.config.goalsRoot)).sort(), [
+      path.basename(workspace),
+      'owner-retained-sibling',
+    ].sort())
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('terminal cleanup retries an already-absent exact workspace after the Goal-clear save fails', async () => {
+  const harness = await createHarness([{
+    kind: 'checkpoint',
+    workerCount: 0,
+    missionContinuation: 'closeout',
+  }])
+  harness.store.failTerminalGoalClearOnce = true
+  try {
+    await assert.rejects(
+      createHost(harness).run(),
+      /simulated terminal Goal-clear save failure/,
+    )
+    const workspace = harness.allocatedWorkspaces[0]!
+
+    assert.equal(harness.boundaryFactory.boundaries[0]?.workspacePresentAtStop, true)
+    assert.equal(fs.existsSync(workspace), false)
+    assert.notEqual(harness.store.state.activeGoal, null)
+
+    const replay = await createHost(harness).run()
+
+    assert.equal(replay.status, 'stopped_semantically')
+    assert.equal(fs.existsSync(workspace), false)
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.equal(harness.boundaryFactory.boundaries.length, 1)
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
   } finally {
     await cleanup(harness)
   }
@@ -6198,7 +6558,7 @@ test('Mission purpose or execution-policy drift fails before epoch authorization
     delete purposeHarness.bridge.missionPurpose.proof_standard
     await assert.rejects(
       createHost(purposeHarness).run(),
-      /Mission purpose has the wrong closed launch shape/,
+      /Executive Mission purpose has the wrong closed shape/,
     )
     assert.deepEqual(purposeHarness.bridge.authorizations, [])
     assert.deepEqual(purposeHarness.boundaryFactory.requests, [])
@@ -6470,7 +6830,7 @@ test('explicit Host start reopens one reconsideration epoch after a failed termi
     const instructions = String(harness.boundaryFactory.requests[0]!.developerInstructions)
     assertHistoricalAdvisoryMaterialityContract(instructions)
     assert.doesNotMatch(instructions, /Recovery-first task|Before commissioning mathematically new work/)
-    assert.match(instructions, /before repeating its work, abandoning its affected line, or relying on it/)
+    assert.match(instructions, /historical failures and retained output remain available through deliberate retrieval/)
     assert.match(instructions, /Unrelated research remains live/)
     assert.match(instructions, /Failure does not mandate global recovery/)
     assert.doesNotMatch(instructions, /checkpoint, and pause/)
@@ -6581,7 +6941,6 @@ test('lost Host workspace refuses to launch over an already-bound owner epoch', 
 test('inactive fenced Mission stops before Host plans or authorizes another epoch', async () => {
   const harness = await createHarness([])
   harness.bridge.setMissionState('held', false, 'revoked')
-  harness.bridge.setStrategyAvailable(false)
   try {
     const result = await createHost(harness).run()
 
@@ -6964,7 +7323,8 @@ test('historical advisory grant stays exact-child read-only ephemeral and bridge
         binding.callerThreadId === 'thread.0.child.history' &&
         binding.parentThreadId === 'thread.0' &&
         binding.depth === 1 &&
-        binding.turnId === 'turn.thread.0.child.history'),
+        binding.turnId === 'turn.thread.0.child.history' &&
+        binding.grantId === 'f'.repeat(64)),
       true,
     )
     assert.equal(
@@ -7039,7 +7399,8 @@ test('named-decision Lifecycle Historian uses the positive Host grant-read-captu
         binding.executiveEpochId === 'epoch.0' &&
         binding.callerThreadId === 'thread.0.child.historian' &&
         binding.parentThreadId === 'thread.0' &&
-        binding.depth === 1),
+        binding.depth === 1 &&
+        binding.grantId === 'f'.repeat(64)),
       true,
     )
     const historicalRetrieve = harness.bridge.delegatedReads[1]?.request as JsonObject
@@ -7427,14 +7788,14 @@ test('Core Goal cancellation aborts and drains an active native-material owner c
   }
 })
 
-test('operator cancellation drains a blocked initial reconstruction without starting a Goal', async () => {
+test('operator cancellation drains a blocked initial current-state snapshot without starting a Goal', async () => {
   const harness = await createHarness([])
-  harness.bridge.blockReconstructionResponse = true
+  harness.bridge.blockHostSnapshotResponse = true
   let started!: () => void
   const reconstructStarted = new Promise<void>((resolve) => {
     started = resolve
   })
-  harness.bridge.onReconstructStarted = started
+  harness.bridge.onHostSnapshotStarted = started
   const controller = new AbortController()
   try {
     const running = createHost(harness).run(controller.signal)
@@ -7454,12 +7815,12 @@ test('operator cancellation drains a blocked initial reconstruction without star
 
 test('explicit force-stop reason remains distinct while draining an owner operation', async () => {
   const harness = await createHarness([])
-  harness.bridge.blockReconstructionResponse = true
+  harness.bridge.blockHostSnapshotResponse = true
   let started!: () => void
   const reconstructStarted = new Promise<void>((resolve) => {
     started = resolve
   })
-  harness.bridge.onReconstructStarted = started
+  harness.bridge.onHostSnapshotStarted = started
   const controller = new AbortController()
   try {
     const running = createHost(harness).run(controller.signal)
@@ -7474,7 +7835,7 @@ test('explicit force-stop reason remains distinct while draining an owner operat
   }
 })
 
-test('initial reconstruction cancellation suspends a persisted bound Goal instead of swallowing it', async () => {
+test('initial current-state snapshot cancellation suspends a persisted bound Goal instead of swallowing it', async () => {
   const harness = await createHarness([])
   const threadId = 'thread.persisted-initial-stop'
   const workspaceRoot = await harness.allocateWorkspace()
@@ -7492,12 +7853,12 @@ test('initial reconstruction cancellation suspends a persisted bound Goal instea
       failureReason: null,
     },
   }
-  harness.bridge.blockReconstructionResponse = true
+  harness.bridge.blockHostSnapshotResponse = true
   let started!: () => void
   const reconstructionStarted = new Promise<void>((resolve) => {
     started = resolve
   })
-  harness.bridge.onReconstructStarted = started
+  harness.bridge.onHostSnapshotStarted = started
   const boundaryFactory = new SignalBlockingBoundaryFactory('read')
   const controller = new AbortController()
   const host = new MissionHost(
@@ -7527,7 +7888,7 @@ test('initial reconstruction cancellation suspends a persisted bound Goal instea
   }
 })
 
-test('force during initial reconstruction terminalizes the persisted bound Goal', async () => {
+test('force during initial current-state snapshot terminalizes the persisted bound Goal', async () => {
   const harness = await createHarness([])
   const threadId = 'thread.persisted-initial-force'
   const workspaceRoot = await harness.allocateWorkspace()
@@ -7545,12 +7906,12 @@ test('force during initial reconstruction terminalizes the persisted bound Goal'
       failureReason: null,
     },
   }
-  harness.bridge.blockReconstructionResponse = true
+  harness.bridge.blockHostSnapshotResponse = true
   let started!: () => void
   const reconstructionStarted = new Promise<void>((resolve) => {
     started = resolve
   })
-  harness.bridge.onReconstructStarted = started
+  harness.bridge.onHostSnapshotStarted = started
   const boundaryFactory = new SignalBlockingBoundaryFactory('read')
   const controller = new AbortController()
   const host = new MissionHost(
@@ -7602,12 +7963,12 @@ test('initial cancellation reconciles a late materialized root from persisted au
           failureReason: null,
         },
       }
-      harness.bridge.blockReconstructionResponse = true
+      harness.bridge.blockHostSnapshotResponse = true
       let started!: () => void
       const reconstructionStarted = new Promise<void>((resolve) => {
         started = resolve
       })
-      harness.bridge.onReconstructStarted = started
+      harness.bridge.onHostSnapshotStarted = started
       const controller = new AbortController()
       const host = createHost(harness)
       try {
@@ -7881,6 +8242,9 @@ test('pre-identity Goal start failure is preserved when Boundary cleanup also fa
       harness.bridge.failures.map(({ reconciliation }) => reconciliation),
       [{ stage: 'authorization_only', failure_reason: 'turn_start_failure' }],
     )
+    const workspace = harness.allocatedWorkspaces[0]!
+    assert.equal(harness.store.state.activeGoal?.workspaceRoot, workspace)
+    assert.equal(fs.existsSync(workspace), true)
   } finally {
     await cleanup(harness)
   }
@@ -9296,6 +9660,7 @@ test('Host continues through checkpoints until one checkpoint semantically stops
     ])
 
     assert.equal(harness.boundaryFactory.requests.length, 3)
+    assert.equal(harness.bridge.reconstructCalls, 0)
   } finally {
     await cleanup(harness)
   }
@@ -9312,6 +9677,8 @@ test('provider usage limit suspends the exact bound epoch without a mathematical
     assert.equal(harness.store.state.activeGoal?.failureReason, 'usageLimited')
     assert.equal(harness.store.state.activeGoal?.threadId, 'thread.0')
     assert.equal(harness.store.state.activeGoal?.executiveEpochId, 'epoch.0')
+    assert.equal(harness.boundaryFactory.boundaries[0]?.workspacePresentAtStop, true)
+    assert.equal(fs.existsSync(harness.allocatedWorkspaces[0]!), true)
     const reconstruction = await harness.bridge.reconstruct()
     assert.equal((reconstruction.latest_executive_epoch as any)?.state, 'bound')
   } finally {
@@ -9327,6 +9694,7 @@ test('a later explicit Host start resumes the same suspended thread and owner ep
 
     assert.equal(first.status, 'usage_limited')
     assert.equal(suspended?.phase, 'suspended')
+    assert.equal(fs.existsSync(suspended!.workspaceRoot), true)
     const inspected = inspectMissionGoalLaunch(harness.config, await harness.bridge.hostSnapshot(),
       suspended!.workspaceRoot, harness.store.state)
     assert.equal(inspected.host_continuity.launch_mode, 'resume_suspended_goal')
@@ -9339,12 +9707,15 @@ test('a later explicit Host start resumes the same suspended thread and owner ep
 
     assert.equal(second.status, 'stopped_semantically')
     assert.equal(harness.store.state.activeGoal, null)
+    assert.equal(harness.boundaryFactory.boundaries[1]?.workspacePresentAtStop, true)
+    assert.equal(fs.existsSync(suspended!.workspaceRoot), false)
     assert.equal(harness.bridge.authorizations.length, 1)
     assert.equal(harness.boundaryFactory.requests.length, 1)
     assert.equal(harness.boundaryFactory.resumeRequests.length, 1)
     assert.equal(harness.boundaryFactory.resumeRequests[0]?.threadId, suspended?.threadId)
     assert.deepEqual(harness.boundaryFactory.resumeRequests[0]?.request, inspected.request)
     assert.equal(harness.bridge.failures.length, 0)
+    assert.equal(harness.bridge.reconstructCalls, 0)
     const reconstruction = await harness.bridge.reconstruct()
     assert.equal(
       (reconstruction.latest_executive_epoch as any)?.executive_epoch_id,
@@ -9683,11 +10054,17 @@ test('real Python owner and Host preserve fatal history through explicit reautho
     }, { ...binding, childThreadId, parentThreadId: rootThreadId, depth: 1 })
     const childBinding = {
       ...binding, callerThreadId: childThreadId, parentThreadId: rootThreadId,
-      depth: 1 as const, turnId: 'turn.real-incident-history',
+      depth: 1 as const, turnId: 'turn.real-incident-history', grantId: String(oldGrant.grant_id),
     }
-    assert.equal((await bridge.executeDelegatedRead(
-      semanticRequest('orient'), oldGrant, childBinding,
-    )).status, 'completed')
+    const historicalInventory = await bridge.executeDelegatedRead(
+      semanticRequest('retrieve', {
+        mode: 'history_inventory',
+        purpose: 'Review retained branches.',
+        page_size: 25,
+      }), oldGrant, childBinding,
+    )
+    assert.equal(historicalInventory.status, 'completed')
+    assert.equal((historicalInventory.result as JsonObject).mode, 'history_inventory')
     harness.store.state = {
       ...freshState(config),
       activeGoal: {
@@ -9783,7 +10160,7 @@ test('real Python owner and Host preserve fatal history through explicit reautho
       (beforeGrant.tables as JsonObject)[name] !== (migrated.tables as JsonObject)[name])
     assert.deepEqual(changedTables.sort(), [
       'mission_revision', 'mission_head', 'project_commit', 'transition_journal',
-      'command_result', 'workspace_metadata',
+      'command_result', 'current_dependency_projection', 'workspace_metadata',
     ].sort())
     assert.deepEqual(migrated.incident, beforeGrant.incident)
     assert.deepEqual(migrated.checkpoint, predecessor)
@@ -9823,7 +10200,7 @@ test('real Python owner and Host preserve fatal history through explicit reautho
     assert.notEqual(freshGrant.grant_id, oldGrant.grant_id)
     assert.equal((await bridge.executeDelegatedRead(semanticRequest('orient'), freshGrant, {
       ...freshBinding, callerThreadId: freshChild, parentThreadId: active.threadId,
-      depth: 1, turnId: 'turn.real-successor-history',
+      depth: 1, turnId: 'turn.real-successor-history', grantId: String(freshGrant.grant_id),
     })).status, 'completed')
     const historical = snapshot()
     assert.deepEqual(historical.incident, beforeGrant.incident)
@@ -10066,6 +10443,9 @@ test('Host delivers the retained Core fatal aggregate even after its boundary op
     assert.equal(harness.bridge.authorizations.length, 1)
     assert.equal(harness.boundaryFactory.requests.length, 1)
     assert.deepEqual(harness.boundaryFactory.resumeRequests, [])
+    const workspace = harness.allocatedWorkspaces[0]!
+    assert.equal(harness.store.state.activeGoal?.workspaceRoot, workspace)
+    assert.equal(fs.existsSync(workspace), true)
   } finally {
     await cleanup(harness)
   }
@@ -10664,12 +11044,12 @@ test('malformed notification-only Candidate projections cannot rewrite the commi
         isRecordForTest(request) && request.operation === 'record_candidate'),
       true,
     )
-    assert.equal(
-      notifications.notifications.some(
-        ({ title }) => title === 'RH Candidate A1 requires review',
-      ),
-      false,
+    const candidateNotices = notifications.notifications.filter(
+      ({ title }) => title === 'RH Candidate A1 requires review',
     )
+    assert.equal(candidateNotices.length, 1)
+    assert.match(candidateNotices[0]!.summary, /candidate:synthetic-distributed-rh@1/)
+    assert.doesNotMatch(candidateNotices[0]!.summary, /malformed-notification-only/)
   } finally {
     await cleanup(harness)
   }

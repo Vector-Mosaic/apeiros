@@ -158,10 +158,53 @@ def _prepare(
         predecessor_checkpoint=None,
         authoring_epoch_id=epoch,
         project_commit=17,
+        schema_version=1,
     )
 
 
 class DirectCheckpointTests(unittest.TestCase):
+    def test_compact_v2_retains_only_current_boundary_facts(self) -> None:
+        mission_ref, strategy_ref, _mission_row, _strategy_row = _root_rows()
+        checkpoint = prepare_direct_continuation_checkpoint(
+            mission_root=mission_ref,
+            strategy_root=strategy_ref,
+            unresolved_pointers=(),
+            predecessor_checkpoint=None,
+            authoring_epoch_id="epoch.compact",
+            project_commit=17,
+        )
+
+        self.assertEqual(checkpoint.document["schema_version"], 2)
+        self.assertEqual(
+            set(checkpoint.document),
+            {
+                "schema_version",
+                "kind",
+                "checkpoint_id",
+                "mission_root",
+                "strategy_root",
+                "unresolved_pointers",
+                "predecessor_checkpoint",
+                "authoring_epoch_id",
+                "project_commit",
+            },
+        )
+        self.assertLess(len(canonical_json_bytes(checkpoint.document)), 1024)
+        reconstructed = DirectContinuationCheckpoint(
+            deep_thaw(checkpoint.document),
+            checkpoint.digest_sha256,
+        )
+        self.assertEqual(reconstructed, checkpoint)
+        with self.assertRaisesRegex(ValueError, "derives closure"):
+            prepare_direct_continuation_checkpoint(
+                mission_root=mission_ref,
+                strategy_root=strategy_ref,
+                resolver=lambda _reference: None,
+                predecessor_checkpoint=None,
+                authoring_epoch_id="epoch.compact.invalid",
+                project_commit=18,
+            )
+
     def test_large_current_root_cut_is_proof_neutral_and_has_no_added_cap(self) -> None:
         evidence_rows: list[ResolvedOwnerRevision] = []
         evidence_refs: list[OwnerRevisionRef] = []
@@ -277,6 +320,7 @@ class DirectCheckpointTests(unittest.TestCase):
                 predecessor_checkpoint=None,
                 authoring_epoch_id="epoch.disconnected",
                 project_commit=2,
+                schema_version=1,
             )
         self.assertEqual(
             caught.exception.code,

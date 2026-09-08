@@ -57,8 +57,9 @@ The successor uses one owner per semantic job:
   bets, formal requests,
   creativity treatment, causal learning, reconsideration/reversal conditions,
   and Mission continuation.
-- Continuation Checkpoint owns one concise reconstruction from current owner
-  heads.
+- Continuation Checkpoint v2 owns exactly its schema/kind/identity, Mission and
+  Strategy roots, unresolved pointers, predecessor checkpoint, authoring Epoch,
+  and project-commit cut. Schema-v1 bodies remain exact-readable.
 - formal Session owns a frozen Strategy-selected semantic request; Workstation
   Control owns the concrete Attempt and provider effect.
 
@@ -91,7 +92,14 @@ state token; it is not a claim that unaccessed historical rows were just
 reaudited. [Data](Data.md#successor-mission-store) owns the fixed commitment and
 historical-generation compatibility; the [Store trust architecture](Subsystems/research_workspace/Architecture.md#store-current-trust-and-complete-audit)
 and [root6 ADR](../../adr/20260907_rh_store_incremental_root6.md) own the accepted
-boundary. The nine semantic operations and proof-recognition rules are unchanged.
+boundary. Routine current-dependency reads authenticate positive membership and
+exact negative nonmembership without reconstructing retained Mission history.
+OPEN Candidate-A1 reads additionally authenticate each exact route and the
+always-present Mission route count; terminal exact reads require authenticated
+nonmembership. The underlying Candidate, alert, hold, triage, Admission, and
+canonical records remain authoritative, and the projection adds no public or
+model-visible operation. The nine semantic operations and proof-recognition
+rules are unchanged.
 
 ## Exact Mission operation contract
 
@@ -141,14 +149,20 @@ artifacts. None of these operations requires a ceremonial orient refresh.
 
 The owner contract also closes the Executive orientation, private same-cut
 Host snapshot, and eight root retrieval variants. Root `orient` is not the
-historical specialist's inventory. The private wrapper contains exactly
-`schema_version`, `reconstruction`, `executive_orientation`, and
-`host_recovery_facts`; its full reconstruction remains version 4. The wrapper is
-assembled under one Store read transaction and adds no durable schema or
-semantic operation. Historical current-Strategy ground retains exact selected
+historical specialist's inventory. `mission_host_snapshot.v2` contains exactly
+`schema_version`, bounded `mission_host_current_state.v1`, and
+`executive_orientation`; it is assembled under one Store read transaction and
+adds no durable schema or semantic operation. Full
+`direct_mission_reconstruction.v4` remains the separate explicit reconstruction
+result and is never a routine snapshot fallback. Historical current-Strategy ground retains exact selected
 revision meaning and reports newer-head facts separately.
-The optional closed private `host_recovery_facts.canonical_authority` contains
-only the verified `source_commit`, `canonical_state_sha256` and
+The closed `mission_host_current_state.v1` fields are schema, project and
+Mission identity, observed commit, Mission and Strategy reference plus summary,
+checkpoint summary, latest compact Epoch, OPEN A1s, admitted result, and
+canonical authority. It contains no complete owner, capture, or failed-interval
+inventory.
+The closed current state's `canonical_authority` contains only the verified
+`source_commit`, `canonical_state_sha256` and
 `canonical_authority_digest`. Stopped inspection requires that fact, binding
 selected-release bytes to persisted Workspace authority rather than treating a
 runtime release SHA as the authority commit. Context startup cards have a
@@ -188,6 +202,28 @@ current Goal binding. Host lifecycle, raw-capture, reconstruction, failure,
 and formal-execution actions are operational plumbing and are not additional
 semantic operations.
 
+The repository implementation also projects a same-owner read-only alias,
+`rh_mission_history`, for an exact granted direct child, plus the root-only
+operational `rh_mission_history_grant` action. The [historical advisory
+materiality ADR](../../adr/20260831_mathematical_research_historical_advisory_materiality_obligation.md)
+preserves this access contract and separately owns the stronger decision-local
+action target. The alias exposes only `usage`, `orient`, and `retrieve`; its
+fixed-cut historical inventory, search, exact read, and explicit relationship
+traversal do not replace or widen the root `retrieve` contract. Tool visibility
+is not authority: Core and the Host bind the alias to the authenticated caller
+and a server-held grant. The semantic operation ID set remains exactly nine.
+Native root6 exact versioned reads authenticate selected rows/origins only;
+inventory and search use opaque v2 seek continuation, although search may scan
+its whole authorized candidate scope. Traversal authenticates and materializes
+its complete selected one-hop target set before page slicing and uses a native
+v1 integer continuation. Bare selectors, schema9/root5, migrated root5 rows,
+and explicit legacy compatibility routes retain exhaustive fallback. Root exact
+`read`, schema-v1 checkpoint sections, schema-v2 checkpoint
+`unresolved_pointers`, and `proof_attention` bypass complete recovery facts;
+root discovery/changes/hooks/captures, delegated historical orientation, and
+schema-v2 checkpoint summary/derived sections remain explicit materialization
+routes.
+
 [Private operational or separate-project material omitted.]
 
 ## Context contract
@@ -206,8 +242,11 @@ changes do not rewrite an already-created Session.
 
 Raw capture preserves readable artifacts and factual provenance without
 mathematical interpretation. CAS availability requires committed metadata,
-closure, and verified readback. Missing, corrupt, deleted, or quarantined bytes
-block use of the exact affected material.
+closure, verified readback, and no active dependency-scoped Blob disposition.
+Missing, corrupt, deleted, quarantined, or security-disposed bytes block use of
+the exact affected material. `security_disposed` is reported item-locally for
+raw-artifact readback; ordinary Evidence/closure/derived-Evidence use rejects
+disposed Evidence and active-disposition capture-source or role Blobs.
 
 `interpret_material` either creates an Evidence meaning revision over explicit
 capture scopes or records `reviewed_no_current_semantic_delta` for one complete
@@ -332,10 +371,12 @@ required. Optional `cited_basis` references may name only exact Evidence already
 inside the frozen Candidate-authored closure. `invalidated` resolves only that
 exact A1 revision. Neither disposition mutates the Candidate bytes or Strategy,
 and neither creates canonical, Admission, Mission-lifecycle, or public effect.
-The OPEN-A1 projection and exact Candidate A1 readback expose any committed
+The private root6 OPEN-A1 projection and exact Candidate A1 readback expose any committed
 triage disposition plus its exact Evidence reference and retrieval handle after
-restart; resolved invalidation history remains exact-readable by the same
-Candidate and Evidence handles.
+restart. An unresolved earlier Candidate revision remains current even after its
+Candidate head advances. Invalidation, a rejecting Admission Decision, or exact
+admitted-result rebind removes only that route from current membership while its
+Candidate/A1/Evidence history remains exact-readable by the same handles.
 
 ## Branch, synthesis, and Strategy contract
 
@@ -402,10 +443,14 @@ when it remains useful.
 
 ## Checkpoint and recovery contract
 
-A Continuation Checkpoint binds current owner heads and summarizes the frontier,
-selected Evidence, unresolved questions, risks, causal Strategy, next
-reassessment, and invalidation conditions. It is concise reconstruction, not a
-receipt inventory or transcript digest.
+A Continuation Checkpoint v2 persists exactly `schema_version`, `kind`,
+`checkpoint_id`, `mission_root`, `strategy_root`, `unresolved_pointers`,
+`predecessor_checkpoint`, `authoring_epoch_id`, and `project_commit`. Transitive
+owner references, Strategy causal pointers, and pending-capture locators are
+deterministic fixed-cut views materialized only by explicit reconstruction or
+retrieval. The underlying owners retain their meaning. The checkpoint is not a
+summary authority, completeness proof, closure manifest, receipt, progress
+verdict, or permission to discard history; schema-v1 bodies remain readable.
 
 Exact recovery readback preserves every requested handle in order. An exact
 owner handle remains readable after a later revision becomes current and is

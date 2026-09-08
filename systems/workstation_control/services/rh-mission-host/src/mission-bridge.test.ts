@@ -456,6 +456,7 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
     parentThreadId: 'thread.root',
     depth: 1,
     turnId: 'turn.history.1',
+    grantId: 'grant.history.1',
   })
   assert.deepEqual(capturedRequest, {
     schema_version: 'mathematical_research.mission_host_bridge_request.v1',
@@ -474,6 +475,7 @@ test('Python bridge invokes only host-bridge through an exact shell-free JSON-fi
         parentThreadId: 'thread.root',
         depth: 1,
         turnId: 'turn.history.1',
+        grantId: 'grant.history.1',
       },
     },
   })

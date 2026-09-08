@@ -23,12 +23,22 @@ for candidate in (PACKAGE_ROOT, TEST_ROOT):
 
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
 from research_core import workspace_store as store_module  # noqa: E402
+from research_core.candidate_revision import (  # noqa: E402
+    candidate_a1_requirement,
+    candidate_schema_digest_v3,
+)
 from research_core.evidence_store import EvidenceCAS  # noqa: E402
+from research_core.mission_interface import MissionInterface  # noqa: E402
+from research_core.mission_operation_contract import (  # noqa: E402
+    CHECKPOINT,
+    MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
+)
 from research_core.mission_executive import (  # noqa: E402
     OwnerRevisionRef,
     prepare_direct_executive_epoch_authorized_event,
     prepare_direct_executive_epoch_bound_event,
     prepare_direct_executive_epoch_failed_before_checkpoint_event,
+    reissue_direct_executive_epoch_authority,
 )
 from research_core.workspace_paths import (  # noqa: E402
     WorkspacePaths,
@@ -52,6 +62,7 @@ def _CLOCK():
 
 _HISTORY_TABLE = re.compile(
     r"\b(?:project_commit|transition_journal|command_result|writer_epoch|"
+    r"current_dependency_node|current_dependency_projection|"
     r"\w+_revision|\w+_head|"
     + "|".join(re.escape(table.value) for table in _AUXILIARY_SPECS)
     + r")\b",
@@ -125,6 +136,51 @@ class _HistoryFixture:
             actor="root6-fixture",
             expected_canonical_authority_digest=self.authority_digest,
         )
+        authority_sha256 = reissue_direct_executive_epoch_authority(
+            event_readbacks=self.store.read_active_executive_epoch("mission.1"),
+            project_id="project.rh",
+            root_identity=self.store.paths.root_identity,
+            canonical_authority_digest=self.authority_digest,
+        ).authority_sha256
+        candidate_id = "candidate.root6.current-a1"
+        candidate_payload = {
+            "schema_version": 3,
+            "kind": "candidate_revision",
+            "contract_schema_sha256": candidate_schema_digest_v3(REPO_ROOT),
+            "candidate_id": candidate_id,
+            "mission_id": "mission.1",
+            "proposal_kind": "mathematical_statement",
+            "exact_statement": "Synthetic complete-target Candidate for Store scaling only.",
+            "scope_and_reach": "synthetic complete unconditional proof of RH",
+            "complete_target_claim": {
+                "target": "riemann_hypothesis",
+                "disposition": "proof",
+            },
+            "standing": {
+                "status": "open",
+                "basis": "synthetic unverified complete-target Candidate",
+            },
+            "provenance": {
+                "kind": "native_executive_epoch",
+                "executive_epoch_id": self.epoch_id,
+                "executive_epoch_authority_sha256": authority_sha256,
+            },
+            "authority_class": "candidate_only",
+            "canonical_effect": "none",
+        }
+        self.store.commit_candidate_revision(
+            executive_epoch_id=self.epoch_id,
+            mission_id="mission.1",
+            candidate_id=candidate_id,
+            payload=candidate_payload,
+            expected_head_revision=None,
+            expected_head_payload_digest=None,
+            a1_requirement=candidate_a1_requirement(candidate_payload),
+            lease=self.lease,
+            command_id="root6.candidate.current-a1",
+            actor="root6-fixture",
+            expected_canonical_authority_digest=self.authority_digest,
+        )
         self.commit = int(self.store.read_metadata()["current_project_commit"])
         self.branches = []
         self.captures = []
@@ -140,7 +196,10 @@ class _HistoryFixture:
 
     def append_branch(self):
         suffix = f"{self.commit + 1:06d}"
-        branch_id = f"branch.root6.{suffix}"
+        return self.append_named_branch(f"branch.root6.{suffix}")
+
+    def append_named_branch(self, branch_id: str):
+        suffix = f"{self.commit + 1:06d}"
         result = self.store.commit_branch_revision(
             executive_epoch_id=self.epoch_id,
             mission_id="mission.1",
@@ -161,7 +220,7 @@ class _HistoryFixture:
         self.branches.append(result.changed_heads[0])
         return result
 
-    def append_capture(self):
+    def append_capture(self, *, artifact_count: int = 1):
         suffix = f"{self.commit + 1:06d}"
         observation_id = f"observation.root6.{suffix}"
         capture_id = canonical_raw_capture_id(
@@ -178,12 +237,15 @@ class _HistoryFixture:
                 "provenance": {"kind": "synthetic_store_scaling_fixture"},
                 "completion": {"lifecycle": "completed"},
             },
-            artifacts=({
-                "ordinal": 0,
-                "role": "result",
-                "logical_name": "observation.txt",
-                "blob_sha256": self.blob.sha256,
-            },),
+            artifacts=tuple(
+                {
+                    "ordinal": ordinal,
+                    "role": "result",
+                    "logical_name": f"observation-{ordinal}.txt",
+                    "blob_sha256": self.blob.sha256,
+                }
+                for ordinal in range(artifact_count)
+            ),
             blobs=(self.blob,),
             lease=self.lease,
             command_id=f"root6.capture.{suffix}",
@@ -191,6 +253,32 @@ class _HistoryFixture:
         )
         self.commit = result.project_commit
         self.captures.append(capture_id)
+        return result
+
+    def advance_branch(self, branch_id: str):
+        object_id = TypedWorkspaceId(IdentityKind.BRANCH, branch_id)
+        head = self.store.get_head(object_id)
+        assert head is not None
+        result = self.store.commit_branch_revision(
+            executive_epoch_id=self.epoch_id,
+            mission_id="mission.1",
+            branch_id=branch_id,
+            payload={
+                "branch_id": branch_id,
+                "mission_id": "mission.1",
+                "meaning": (
+                    "Synthetic advanced Store scaling fixture revision "
+                    f"{head.reference.revision + 1}; no claim."
+                ),
+            },
+            expected_head_revision=head.reference.revision,
+            expected_head_payload_digest=head.payload_digest,
+            lease=self.lease,
+            command_id=f"root6.branch.advance.{branch_id}.{self.commit + 1}",
+            actor="root6-fixture",
+            expected_canonical_authority_digest=self.authority_digest,
+        )
+        self.commit = result.project_commit
         return result
 
     def grow_to(self, project_commits: int):
@@ -271,7 +359,16 @@ class Root6AsymptoticTests(unittest.TestCase):
                     and not any("TEMP B-TREE" in plan.upper() for plan in plans)
                 )
                 scans = [plan for plan in plans if "SCAN " in plan.upper()]
-                self.assertTrue(not scans or endpoint, (statement, plans))
+                bounded_index_page = (
+                    bool(re.search(r"\bLIMIT\s+\d+\s*$", statement, re.I))
+                    and scans
+                    and all("USING" in plan.upper() and "INDEX" in plan.upper() for plan in scans)
+                    and not any("TEMP B-TREE" in plan.upper() for plan in plans)
+                )
+                self.assertTrue(
+                    not scans or endpoint or bounded_index_page,
+                    (statement, plans),
+                )
 
     def test_one_write_validates_each_shared_origin_delta_once(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -324,11 +421,359 @@ class Root6AsymptoticTests(unittest.TestCase):
             self.assertEqual(validated_commits.count(1), 1, validated_commits)
             self.assertIsNone(store_module._ACTIVE_COMMIT_ENVELOPE_CACHE.get())
 
+    def test_compact_checkpoint_creation_does_not_traverse_retained_history(self):
+        observations = []
+        with tempfile.TemporaryDirectory() as temporary:
+            for size in (16, 32, 64):
+                fixture = _HistoryFixture(
+                    Path(temporary) / f"workspace-{size}", self.canonical
+                )
+                fixture.grow_to(size)
+                interface = MissionInterface(
+                    store=fixture.store,
+                    cas=EvidenceCAS(fixture.paths),
+                    expected_mission_id="mission.1",
+                    canonical_snapshot=self.canonical,
+                )
+                request = {
+                    "schema_version": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
+                    "operation": CHECKPOINT,
+                    "input": {},
+                }
+                with (
+                    patch.object(
+                        interface,
+                        "_current_open_candidate_a1",
+                        return_value=(),
+                    ),
+                    patch.object(
+                        interface,
+                        "_pending_capture_locators",
+                        side_effect=AssertionError(
+                            "compact checkpoint enumerated Capture history"
+                        ),
+                    ),
+                    patch.object(
+                        interface,
+                        "_resolve_direct_checkpoint_owner",
+                        side_effect=AssertionError(
+                            "compact checkpoint traversed its owner closure"
+                        ),
+                    ),
+                    patch.object(
+                        store_module,
+                        "_validated_journal_index",
+                        side_effect=AssertionError(
+                            "compact checkpoint built the complete journal index"
+                        ),
+                    ),
+                ):
+                    result, work = _measure(
+                        lambda: interface.execute_semantic_operation(
+                            request,
+                            executive_epoch_id=fixture.epoch_id,
+                        ),
+                        routine=True,
+                    )
+                self.assertEqual(result["status"], "completed", result)
+                checkpoint = fixture.store.read_continuation_checkpoint(
+                    executive_epoch_id=fixture.epoch_id
+                )
+                self.assertIsNotNone(checkpoint)
+                assert checkpoint is not None
+                self.assertEqual(checkpoint["document"]["schema_version"], 2)
+                self.assertLess(
+                    len(json.dumps(checkpoint["document"], sort_keys=True)),
+                    1024,
+                )
+                fixture.store.verify_integrity()
+                self.assertFalse(
+                    any(
+                        "SELECT * FROM transition_journal ORDER BY sequence_no"
+                        in statement
+                        for statement in work.statements
+                    ),
+                    work.statements,
+                )
+                self._assert_routine_plans(fixture, work)
+                observations.append(work.summary())
+
+        statement_counts = [item["statements"] for item in observations]
+        # Authenticated AVL lookups may cross a few different tree levels; no
+        # statement family may scale with the retained transition population.
+        self.assertLessEqual(
+            max(statement_counts) - min(statement_counts),
+            6,
+            observations,
+        )
+        steps = [item["vm_steps_100_quantum"] for item in observations]
+        self.assertLessEqual(max(steps), min(steps) * 1.15 + 1000, observations)
+
+    def test_exact_historical_origin_and_seek_page_do_not_build_history_index(self):
+        observations = []
+        with tempfile.TemporaryDirectory() as temporary:
+            for size in (24, 64):
+                fixture = _HistoryFixture(
+                    Path(temporary) / f"retrieval-{size}", self.canonical
+                )
+                created = fixture.append_branch()
+                historical = created.changed_heads[0]
+                fixture.advance_branch(historical.object_id.value)
+                fixture.grow_to(size)
+
+                def retrieve():
+                    with fixture.store.direct_recovery_read_scope():
+                        exact = fixture.store.read_retained_history_record(
+                            source_family="branches",
+                            identity=historical.object_id.value,
+                            revision=historical.revision,
+                            cut_project_commit=fixture.commit,
+                        )
+                        first = fixture.store.read_retained_history_page(
+                            source_families=("branches", "captures"),
+                            cut_project_commit=fixture.commit,
+                            after=None,
+                            limit=2,
+                        )
+                        second = fixture.store.read_retained_history_page(
+                            source_families=("branches", "captures"),
+                            cut_project_commit=fixture.commit,
+                            after=first["next_after"],
+                            limit=2,
+                        )
+                    return exact, first, second
+
+                with (
+                    patch.object(
+                        store_module,
+                        "_validated_journal_index",
+                        side_effect=AssertionError(
+                            "targeted retrieval built the complete journal index"
+                        ),
+                    ),
+                    patch.object(
+                        store_module,
+                        "_validated_transition_journal_chain",
+                        side_effect=AssertionError(
+                            "targeted retrieval scanned the journal chain"
+                        ),
+                    ),
+                ):
+                    (exact, first, second), work = _measure(
+                        retrieve,
+                        routine=True,
+                    )
+                self.assertIsNotNone(exact)
+                self.assertEqual(exact["revision"], historical.revision)
+                self.assertEqual(len(first["records"]), 2)
+                self.assertEqual(len(second["records"]), 2)
+                self.assertTrue(
+                    set(
+                        (item["source_family"], item["identity"], item["revision"])
+                        for item in first["records"]
+                    ).isdisjoint(
+                        (item["source_family"], item["identity"], item["revision"])
+                        for item in second["records"]
+                    )
+                )
+                self.assertFalse(
+                    any(
+                        "SELECT * FROM transition_journal ORDER BY sequence_no"
+                        in statement
+                        for statement in work.statements
+                    ),
+                    work.statements,
+                )
+                self._assert_routine_plans(fixture, work)
+                observations.append(work.summary())
+
+        # The same exact record and two fixed-size pages perform the same
+        # statement families as unrelated retained history grows.
+        counts = [item["statements"] for item in observations]
+        self.assertLessEqual(max(counts) - min(counts), 8, observations)
+
+    def test_seek_page_preserves_legacy_serialized_order_and_uses_expression_index(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = _HistoryFixture(Path(temporary) / "workspace", self.canonical)
+            first = fixture.append_named_branch("branch.order")
+            fixture.append_named_branch("branch.order.more")
+            for _ in range(9):
+                fixture.advance_branch(first.changed_heads[0].object_id.value)
+            fixture.append_capture(artifact_count=12)
+            head = fixture.store.get_head(
+                TypedWorkspaceId(IdentityKind.BRANCH, "branch.order")
+            )
+            self.assertIsNotNone(head)
+            assert head is not None
+            self.assertEqual(head.reference.revision, 10)
+            self.assertEqual(
+                fixture.commit,
+                int(fixture.store.read_metadata()["current_project_commit"]),
+            )
+
+            with fixture.store.direct_recovery_read_scope():
+                for invalid_cut in (True, 1.5, "1", -1):
+                    with self.subTest(invalid_cut=invalid_cut):
+                        with self.assertRaises(ValueError):
+                            fixture.store.read_retained_history_page(
+                                source_families=("branches",),
+                                cut_project_commit=invalid_cut,
+                                after=None,
+                                limit=1,
+                            )
+
+            records = []
+            after = None
+            with fixture.store.direct_recovery_read_scope():
+                while True:
+                    page = fixture.store.read_retained_history_page(
+                        source_families=("branches",),
+                        cut_project_commit=fixture.commit,
+                        after=after,
+                        limit=1,
+                    )
+                    records.extend(page["records"])
+                    after = page["next_after"]
+                    if after is None:
+                        break
+
+            serialized = [
+                f"{item['identity']}@{item['revision']}" for item in records
+            ]
+            self.assertEqual(serialized, sorted(serialized))
+            self.assertLess(
+                serialized.index("branch.order.more@1"),
+                serialized.index("branch.order@1"),
+            )
+            self.assertIn("branch.order@10", serialized, serialized)
+            self.assertIn("branch.order@2", serialized, serialized)
+            self.assertLess(
+                serialized.index("branch.order@10"),
+                serialized.index("branch.order@2"),
+            )
+            self.assertEqual(len(serialized), len(set(serialized)))
+
+            with closing(sqlite3.connect(fixture.paths.database)) as connection:
+                plans = tuple(
+                    str(row[3])
+                    for row in connection.execute(
+                        "EXPLAIN QUERY PLAN "
+                        "SELECT object_id, revision FROM branch_revision "
+                        "WHERE object_id || '@' || CAST(revision AS TEXT) > ? "
+                        "ORDER BY object_id || '@' || CAST(revision AS TEXT) LIMIT ?",
+                        ("branch.order@1", 32),
+                    )
+                )
+            self.assertTrue(
+                any("branch_revision_history_seek" in plan for plan in plans),
+                plans,
+            )
+
+            artifact_records = []
+            after = None
+            with fixture.store.direct_recovery_read_scope():
+                while True:
+                    page = fixture.store.read_retained_history_page(
+                        source_families=("capture_artifacts",),
+                        cut_project_commit=fixture.commit,
+                        after=after,
+                        limit=1,
+                    )
+                    artifact_records.extend(page["records"])
+                    after = page["next_after"]
+                    if after is None:
+                        break
+            artifact_ids = [str(item["identity"]) for item in artifact_records]
+            self.assertEqual(artifact_ids, sorted(artifact_ids))
+            capture_id = fixture.captures[-1]
+            self.assertLess(
+                artifact_ids.index(f"{capture_id}#10"),
+                artifact_ids.index(f"{capture_id}#2"),
+            )
+            with closing(sqlite3.connect(fixture.paths.database)) as connection:
+                artifact_plans = tuple(
+                    str(row[3])
+                    for row in connection.execute(
+                        "EXPLAIN QUERY PLAN "
+                        "SELECT capture_id, ordinal FROM raw_capture_artifact "
+                        "WHERE capture_id || '#' || CAST(ordinal AS TEXT) > ? "
+                        "ORDER BY capture_id || '#' || CAST(ordinal AS TEXT) LIMIT ?",
+                        (f"{capture_id}#1", 32),
+                    )
+                )
+            self.assertTrue(
+                any("raw_capture_artifact_history_seek" in plan for plan in artifact_plans),
+                artifact_plans,
+            )
+
+    def test_capture_history_page_collects_rows_artifacts_and_origins_as_sets(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = _HistoryFixture(
+                Path(temporary) / "capture-page",
+                self.canonical,
+            )
+            for _ in range(6):
+                fixture.append_capture(artifact_count=2)
+
+            def retrieve():
+                with fixture.store.direct_recovery_read_scope():
+                    return fixture.store.read_retained_history_page(
+                        source_families=("captures",),
+                        cut_project_commit=fixture.commit,
+                        after=None,
+                        limit=4,
+                    )
+
+            page, work = _measure(retrieve, routine=True)
+            self.assertEqual(len(page["records"]), 4)
+            self.assertIsNotNone(page["next_after"])
+            statements = [statement.casefold() for statement in work.statements]
+            self.assertEqual(
+                sum(
+                    "select * from raw_capture where capture_id in (" in statement
+                    for statement in statements
+                ),
+                1,
+                work.statements,
+            )
+            self.assertEqual(
+                sum(
+                    "select * from raw_capture_artifact where capture_id in ("
+                    in statement
+                    for statement in statements
+                ),
+                1,
+                work.statements,
+            )
+            self.assertEqual(
+                sum(
+                    "as capture_id, project_commit_no from transition_journal"
+                    in statement
+                    and " in (" in statement
+                    for statement in statements
+                ),
+                1,
+                work.statements,
+            )
+            self.assertFalse(
+                any(
+                    "select * from raw_capture where capture_id =" in statement
+                    for statement in statements
+                ),
+                work.statements,
+            )
+
     def test_equal_delta_open_write_reissue_and_full_audit_at_three_history_sizes(self):
         """The 1000-commit probe is one sequential fixture, never a production root."""
         observations = []
         with tempfile.TemporaryDirectory() as temporary:
             fixture = _HistoryFixture(Path(temporary) / "workspace", self.canonical)
+            interface = MissionInterface(
+                store=fixture.store,
+                cas=EvidenceCAS(fixture.paths),
+                expected_mission_id="mission.1",
+                canonical_snapshot=self.canonical,
+            )
             self.assertEqual(
                 (fixture.store.read_metadata()["schema_version"], fixture.store.read_metadata()["root_digest_version"]),
                 (10, 6),
@@ -343,9 +788,29 @@ class Root6AsymptoticTests(unittest.TestCase):
                 self.assertEqual(len(outcome.changed_heads), 1)
                 _, capture_written = _measure(fixture.append_capture, routine=True)
                 _, capture_opened = _measure(lambda: WorkspaceStore.open(fixture.paths), routine=True)
+                snapshot, host_snapshot = _measure(
+                    interface.host_snapshot, routine=True
+                )
+                self.assertEqual(
+                    snapshot["current_state"]["observed_project_commit"], size + 2
+                )
+                self.assertEqual(
+                    tuple(
+                        item["candidate_ref"]["identity"]
+                        for item in snapshot["current_state"]["open_candidate_a1"]
+                    ),
+                    ("candidate.root6.current-a1",),
+                )
                 audited, audit = _measure(fixture.store.verify_integrity, routine=False)
                 self.assertEqual(audited.current_project_commit, size + 2)
-                for work in (opened, reissued, written, capture_written, capture_opened):
+                for work in (
+                    opened,
+                    reissued,
+                    written,
+                    capture_written,
+                    capture_opened,
+                    host_snapshot,
+                ):
                     self._assert_routine_plans(fixture, work)
                 counts = {}
                 with closing(sqlite3.connect(fixture.paths.database)) as connection:
@@ -359,6 +824,7 @@ class Root6AsymptoticTests(unittest.TestCase):
                     "write": written.summary(),
                     "capture_write": capture_written.summary(),
                     "capture_open": capture_opened.summary(),
+                    "host_snapshot": host_snapshot.summary(),
                     "audit": audit.summary(),
                 })
 
@@ -381,7 +847,14 @@ class Root6AsymptoticTests(unittest.TestCase):
             "measurements": observations,
             "exact_project_commit_query_plans": plans,
         }, sort_keys=True))
-        for operation in ("open", "reissue", "write", "capture_write", "capture_open"):
+        for operation in (
+            "open",
+            "reissue",
+            "write",
+            "capture_write",
+            "capture_open",
+            "host_snapshot",
+        ):
             statements = [item[operation]["statements"] for item in observations]
             steps = [item[operation]["vm_steps_100_quantum"] for item in observations]
             self.assertEqual(min(statements), max(statements), (operation, observations))
@@ -660,10 +1133,10 @@ class Root6TamperBoundaryTests(unittest.TestCase):
 
     def test_unaccessed_history_waits_for_full_audit_or_exact_access(self):
         changes = {
-            "old_revision": "UPDATE branch_revision SET payload_json = ? WHERE object_id = 'branch.root6.000004'",
+            "old_revision": "UPDATE branch_revision SET payload_json = ? WHERE object_id = 'branch.root6.000006'",
             "old_journal": "UPDATE transition_journal SET actor = ? WHERE project_commit_no = 4",
             "old_result": "UPDATE command_result SET result_json = ? WHERE project_commit_no = 4",
-            "old_head": "UPDATE branch_head SET payload_digest = ? WHERE object_id = 'branch.root6.000004'",
+            "old_head": "UPDATE branch_head SET payload_digest = ? WHERE object_id = 'branch.root6.000006'",
             "old_transition_predecessor": "UPDATE transition_journal SET predecessor_digest = ? WHERE project_commit_no = 4",
             "old_auxiliary": "UPDATE raw_capture SET provenance_json = ? WHERE observation_id = 'observation.root6.000005'",
             "old_foreign_key": "UPDATE raw_capture_artifact SET blob_sha256 = ? WHERE capture_id = (SELECT capture_id FROM raw_capture WHERE observation_id = 'observation.root6.000005')",
@@ -681,7 +1154,7 @@ class Root6TamperBoundaryTests(unittest.TestCase):
                             reopened.get_revision(fixture.branches[0])
                     if name == "old_head":
                         with self.assertRaises(WorkspaceIntegrityError):
-                            reopened.get_head(TypedWorkspaceId(IdentityKind.BRANCH, "branch.root6.000004"))
+                            reopened.get_head(TypedWorkspaceId(IdentityKind.BRANCH, "branch.root6.000006"))
 
 
 if __name__ == "__main__":

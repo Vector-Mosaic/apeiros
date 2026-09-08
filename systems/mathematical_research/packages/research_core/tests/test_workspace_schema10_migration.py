@@ -20,6 +20,12 @@ for candidate in (PACKAGE_ROOT, TEST_ROOT):
         sys.path.insert(0, str(candidate))
 
 from research_core.migration_executor import MigrationExecutionError, execute_offline_migration  # noqa: E402
+from research_core.mission_executive import (  # noqa: E402
+    OwnerRevisionRef,
+    prepare_direct_continuation_checkpoint,
+    prepare_direct_executive_epoch_checkpointed_event,
+)
+from research_core.mission_interface import MissionInterface  # noqa: E402
 from research_core.evidence_store import (  # noqa: E402
     EvidenceItemRevision,
     prepare_evidence_security_disposition,
@@ -209,6 +215,7 @@ class Schema10MigrationTests(unittest.TestCase):
                                "changed_head_rows_json",
                                "current_dependency_root_digest",
                                "current_dependency_entry_count",
+                               "project_commit_no" if table == "evidence_item_revision" else "",
                            }]
                 selected = ", ".join(f'"{column}"' for column in columns)
                 rows[table] = tuple(connection.execute(f'SELECT {selected} FROM "{table}" ORDER BY rowid'))
@@ -216,8 +223,72 @@ class Schema10MigrationTests(unittest.TestCase):
         finally:
             connection.close()
 
-    def _seed_legacy_current_dependencies(self, *, a2_scope_count=1):
+    def _advance_strategy_revision(
+        self,
+        store: WorkspaceStore,
+        *,
+        command_id: str,
+        marker: str,
+    ):
+        metadata = store.read_metadata()
+        lease = store.claim_writer(
+            owner=f"test.schema10.{marker}",
+            creation_basis=f"advance Strategy for {marker}",
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=self.fixture.authority_digest,
+        )
+        head = store.get_head(
+            store_module.TypedWorkspaceId(
+                store_module.IdentityKind.STRATEGY,
+                "strategy.recovery",
+            )
+        )
+        assert head is not None
+        payload = json.loads(store_module.canonical_json_bytes(head.payload))
+        payload["integrated_comparison"] = (
+            str(payload["integrated_comparison"]) + f" [{marker}]"
+        )
+        try:
+            store.commit_strategy_revision(
+                executive_epoch_id=self.fixture.epoch_id,
+                mission_id=self.fixture.mission_id,
+                strategy_id="strategy.recovery",
+                payload=payload,
+                expected_head_revision=head.reference.revision,
+                expected_head_payload_digest=head.payload_digest,
+                dependency_heads=None,
+                lease=lease,
+                command_id=command_id,
+                actor=f"test.schema10.{marker}",
+                expected_canonical_authority_digest=self.fixture.authority_digest,
+            )
+            return store.get_head(
+                store_module.TypedWorkspaceId(
+                    store_module.IdentityKind.STRATEGY,
+                    "strategy.recovery",
+                )
+            )
+        finally:
+            current = store.read_metadata()
+            if current["current_writer_epoch"] is not None:
+                store.release_writer(
+                    lease,
+                    expected_project_commit=int(current["current_project_commit"]),
+                    expected_root_digest=str(current["current_root_digest"]),
+                    expected_canonical_authority_digest=self.fixture.authority_digest,
+                )
+
+    def _seed_legacy_current_dependencies(
+        self,
+        *,
+        a2_scope_count=1,
+        directive_lifecycle="active",
+    ):
         """Add valid root5-only A2/security state and rebind its current root."""
+
+        if directive_lifecycle not in {"active", "closed"}:
+            raise ValueError("fixture directive lifecycle must be active or closed")
 
         fixture = self.fixture
         blob_record = replace(
@@ -339,8 +410,7 @@ class Schema10MigrationTests(unittest.TestCase):
             directive = disposition.directive
             tombstone = disposition.tombstone
             connection.execute(
-                "INSERT INTO deletion_directive VALUES "
-                "(?, ?, ?, 'active', 'fixture')",
+                "INSERT INTO deletion_directive VALUES (?, ?, ?, ?, 'fixture')",
                 (
                     directive.directive_id,
                     canonical_payload(
@@ -360,6 +430,7 @@ class Schema10MigrationTests(unittest.TestCase):
                             ],
                         }
                     ).text,
+                    directive_lifecycle,
                 ),
             )
             connection.execute(
@@ -534,6 +605,16 @@ class Schema10MigrationTests(unittest.TestCase):
         self.assertTrue(portable9.semantic_verification_passed)
         self.assertEqual(source.manifest.store.schema_version, 9)
         before = self._rows(fixture.paths.database)
+        with closing(sqlite3.connect(fixture.paths.database)) as connection:
+            self.assertNotIn(
+                "project_commit_no",
+                {
+                    str(row[1])
+                    for row in connection.execute(
+                        "PRAGMA table_info(evidence_item_revision)"
+                    )
+                },
+            )
         plan = prepare_offline_migration(
             backup=source, target_schema_version=10, lifecycle=RecoveryLifecycle.QUIESCED,
         )
@@ -558,8 +639,16 @@ class Schema10MigrationTests(unittest.TestCase):
             projections = tuple(connection.execute(
                 "SELECT changed_head_rows_json FROM transition_journal ORDER BY sequence_no"
             ))
+            migrated_evidence_origins = tuple(
+                connection.execute(
+                    "SELECT project_commit_no FROM evidence_item_revision "
+                    "ORDER BY evidence_id, revision"
+                )
+            )
         self.assertEqual(projections[:-1], ((None,),) * len(before["transition_journal"]))
         self.assertEqual(projections[-1], ("[]",))
+        self.assertTrue(migrated_evidence_origins)
+        self.assertTrue(all(row == (None,) for row in migrated_evidence_origins))
         appended = {"writer_epoch", "project_commit", "transition_journal", "command_result",
                     "migration_execution", "workspace_root_contract_transition"}
         for table, rows in before.items():
@@ -570,6 +659,382 @@ class Schema10MigrationTests(unittest.TestCase):
                 self.assertEqual(after[table], rows, table)
         self.assertEqual(self._rows(fixture.paths.database), before)
         self.assertEqual(hashlib.sha256(source.path.joinpath("workspace.sqlite3").read_bytes()).hexdigest(), source_hash)
+
+    def test_migrated_root5_strategy_origin_retains_exhaustive_source_authentication(self):
+        fixture = self.fixture
+        root5_revision = self._advance_strategy_revision(
+            fixture.store,
+            command_id="schema9.strategy.revision-2",
+            marker="root5-revision-2",
+        )
+        assert root5_revision is not None
+        self.assertEqual(root5_revision.reference.revision, 2)
+        with closing(sqlite3.connect(fixture.paths.database)) as connection:
+            root5_origin_commit = int(connection.execute(
+                "SELECT project_commit_no FROM strategy_head "
+                "WHERE object_id = 'strategy.recovery'"
+            ).fetchone()[0])
+        self.assertGreater(root5_origin_commit, 0)
+        source = fixture.create_backup("schema9-historical-origin-source")
+        plan = prepare_offline_migration(
+            backup=source,
+            target_schema_version=10,
+            lifecycle=RecoveryLifecycle.QUIESCED,
+        )
+        result = execute_offline_migration(
+            plan=plan,
+            backup=source,
+            migration_id="schema10-historical-origin",
+            actor="test.schema10",
+        )
+        # Materialize the verified executor image back into this test's exact
+        # disposable workspace root so physical-root and WAL bindings remain
+        # realistic. The immutable migration artifact itself stays untouched.
+        source_uri = f"{result.database.resolve().as_uri()}?mode=ro"
+        with closing(
+            sqlite3.connect(source_uri, uri=True, isolation_level=None)
+        ) as source_connection, closing(
+            _connect_workspace(fixture.paths.database)
+        ) as target_connection:
+            source_connection.backup(target_connection)
+        migrated = WorkspaceStore.open(
+            fixture.paths,
+            expected_project_id=fixture.project_id,
+        )
+        with closing(sqlite3.connect(fixture.paths.database)) as connection:
+            retained = connection.execute(
+                "SELECT revision, source_project_commit "
+                "FROM workspace_root_transition_retained_head "
+                "WHERE kind = 'strategy' AND object_id = 'strategy.recovery' "
+                "AND revision = 2"
+            ).fetchone()
+            superseded = connection.execute(
+                "SELECT 1 FROM workspace_root_transition_retained_head "
+                "WHERE kind = 'strategy' AND object_id = 'strategy.recovery' "
+                "AND revision = 1"
+            ).fetchone()
+        self.assertEqual(retained, (2, root5_origin_commit))
+        self.assertIsNone(superseded)
+
+        with (
+            patch.object(
+                store_module,
+                "_validated_journal_index",
+                side_effect=AssertionError("current inherited head indexed history"),
+            ),
+            patch.object(
+                store_module,
+                "_direct_recovery_facts_from_connection",
+                side_effect=AssertionError("current inherited head reconstructed history"),
+            ),
+        ):
+            current = migrated.get_head(store_module.TypedWorkspaceId(
+                store_module.IdentityKind.STRATEGY,
+                "strategy.recovery",
+            ))
+        assert current is not None
+        self.assertEqual(current.reference.revision, 2)
+        self.assertEqual(current.payload_digest, root5_revision.payload_digest)
+
+        with closing(sqlite3.connect(fixture.paths.database)) as connection:
+            connection.row_factory = sqlite3.Row
+            row = connection.execute(
+                "SELECT * FROM strategy_revision "
+                "WHERE object_id = 'strategy.recovery' AND revision = 2"
+            ).fetchone()
+            assert row is not None
+            original = dict(row)
+            forged_document = json.loads(str(row["payload_json"]))
+            forged_document["integrated_comparison"] = "coordinated current-head tamper"
+            forged_payload = canonical_payload(forged_document)
+            forged_values = {
+                column: row[column]
+                for column in store_module._REVISION_DIGEST_COLUMNS
+            }
+            forged_values["payload_json"] = forged_payload.text
+            forged_values["payload_digest"] = forged_payload.sha256
+            forged_row_digest = store_module._row_digest(
+                "strategy_revision",
+                forged_values,
+            )
+            connection.execute(
+                "UPDATE strategy_revision SET payload_json = ?, "
+                "payload_digest = ?, row_digest = ? "
+                "WHERE object_id = 'strategy.recovery' AND revision = 2",
+                (forged_payload.text, forged_payload.sha256, forged_row_digest),
+            )
+            connection.execute(
+                "UPDATE strategy_head SET payload_digest = ? "
+                "WHERE object_id = 'strategy.recovery'",
+                (forged_payload.sha256,),
+            )
+            connection.commit()
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            "not an authenticated current frontier member",
+        ):
+            migrated.get_head(store_module.TypedWorkspaceId(
+                store_module.IdentityKind.STRATEGY,
+                "strategy.recovery",
+            ))
+        with self.assertRaises(WorkspaceIntegrityError):
+            migrated.verify_integrity()
+        with closing(sqlite3.connect(fixture.paths.database)) as connection:
+            connection.execute(
+                "UPDATE strategy_revision SET payload_json = ?, "
+                "payload_digest = ?, row_digest = ? "
+                "WHERE object_id = 'strategy.recovery' AND revision = 2",
+                (
+                    original["payload_json"],
+                    original["payload_digest"],
+                    original["row_digest"],
+                ),
+            )
+            connection.execute(
+                "UPDATE strategy_head SET payload_digest = ? "
+                "WHERE object_id = 'strategy.recovery'",
+                (original["payload_digest"],),
+            )
+            connection.commit()
+        self.assertEqual(
+            migrated.get_head(store_module.TypedWorkspaceId(
+                store_module.IdentityKind.STRATEGY,
+                "strategy.recovery",
+            )).reference.revision,
+            2,
+        )
+
+        root6_revision = self._advance_strategy_revision(
+            migrated,
+            command_id="schema10.strategy.revision-3",
+            marker="root6-revision-3",
+        )
+        assert root6_revision is not None
+        self.assertEqual(root6_revision.reference.revision, 3)
+        with patch.object(
+            store_module,
+            "_validate_root6_retained_auxiliary_rows",
+            wraps=store_module._validate_root6_retained_auxiliary_rows,
+        ) as source_validation:
+            historical = migrated.read_strategy_revision(
+                mission_id=fixture.mission_id,
+                strategy_id="strategy.recovery",
+                revision=2,
+            )
+        self.assertEqual(historical["revision"], 2)
+        source_validation.assert_called_once()
+
+        with closing(sqlite3.connect(fixture.paths.database)) as connection:
+            marker = connection.execute(
+                "SELECT 1 FROM current_dependency_node "
+                "WHERE family = 'inherited_current_head' "
+                "AND json_extract(scope_json, '$.kind') = 'strategy' "
+                "AND json_extract(scope_json, '$.object_id') = 'strategy.recovery'"
+            ).fetchone()
+            root6_head = connection.execute(
+                "SELECT revision, payload_digest, project_commit_no "
+                "FROM strategy_head WHERE object_id = 'strategy.recovery'"
+            ).fetchone()
+            assert root6_head is not None
+            connection.execute(
+                "UPDATE strategy_head SET revision = 2, payload_digest = ?, "
+                "project_commit_no = ? WHERE object_id = 'strategy.recovery'",
+                (root5_revision.payload_digest, root5_origin_commit),
+            )
+            connection.commit()
+        self.assertIsNone(marker)
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            "not an authenticated current frontier member",
+        ):
+            migrated.get_head(store_module.TypedWorkspaceId(
+                store_module.IdentityKind.STRATEGY,
+                "strategy.recovery",
+            ))
+        with closing(sqlite3.connect(fixture.paths.database)) as connection:
+            connection.execute(
+                "UPDATE strategy_head SET revision = ?, payload_digest = ?, "
+                "project_commit_no = ? WHERE object_id = 'strategy.recovery'",
+                root6_head,
+            )
+            connection.commit()
+
+        with closing(sqlite3.connect(fixture.paths.database)) as connection:
+            connection.row_factory = sqlite3.Row
+            row = connection.execute(
+                "SELECT * FROM strategy_revision "
+                "WHERE object_id = 'strategy.recovery' AND revision = 2"
+            ).fetchone()
+            assert row is not None
+            document = json.loads(str(row["payload_json"]))
+            document["integrated_comparison"] = "coordinated historical tamper"
+            payload = canonical_payload(document)
+            revision_values = {
+                column: row[column]
+                for column in store_module._REVISION_DIGEST_COLUMNS
+            }
+            revision_values["payload_json"] = payload.text
+            revision_values["payload_digest"] = payload.sha256
+            row_digest = store_module._row_digest(
+                "strategy_revision",
+                revision_values,
+            )
+            connection.execute(
+                "UPDATE strategy_revision SET payload_json = ?, "
+                "payload_digest = ?, row_digest = ? "
+                "WHERE object_id = 'strategy.recovery' AND revision = 2",
+                (payload.text, payload.sha256, row_digest),
+            )
+            connection.commit()
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            "root5 source inventory commitment mismatch",
+        ):
+            migrated.read_strategy_revision(
+                mission_id=fixture.mission_id,
+                strategy_id="strategy.recovery",
+                revision=2,
+            )
+
+    def test_schema9_v1_checkpoint_migrates_and_precedes_a_root6_v2_checkpoint(self):
+        fixture = self.fixture
+        source_lease, checkpoint_v1 = fixture.complete_checkpoint_and_keep_writer()
+        self.assertEqual(checkpoint_v1.document["schema_version"], 1)
+        fixture.release_writer(source_lease)
+        source = fixture.create_backup("schema9-checkpoint-lineage-source")
+        plan = prepare_offline_migration(
+            backup=source,
+            target_schema_version=10,
+            lifecycle=RecoveryLifecycle.QUIESCED,
+        )
+        result = execute_offline_migration(
+            plan=plan,
+            backup=source,
+            migration_id="schema10-checkpoint-lineage",
+            actor="test.schema10",
+        )
+        source_uri = f"{result.database.resolve().as_uri()}?mode=ro"
+        with closing(
+            sqlite3.connect(source_uri, uri=True, isolation_level=None)
+        ) as source_connection, closing(
+            _connect_workspace(fixture.paths.database)
+        ) as target_connection:
+            source_connection.backup(target_connection)
+        migrated = WorkspaceStore.open(
+            fixture.paths,
+            expected_project_id=fixture.project_id,
+        )
+        fixture.store = migrated
+
+        retained_v1 = migrated.read_continuation_checkpoint(
+            checkpoint_id=str(checkpoint_v1.document["checkpoint_id"]),
+        )
+        assert retained_v1 is not None
+        self.assertEqual(retained_v1["document"]["schema_version"], 1)
+        with migrated.direct_recovery_read_scope():
+            v1_facts = migrated.read_direct_recovery_facts(
+                cut_project_commit=int(retained_v1["project_commit_no"]),
+            )
+            v1_sections = migrated.materialize_continuation_checkpoint_sections(
+                retained_v1,
+                recovery_facts=v1_facts,
+            )
+        self.assertEqual(
+            canonical_payload(v1_sections["transitive_owner_refs"]).text,
+            canonical_payload(
+                retained_v1["document"]["transitive_owner_refs"]
+            ).text,
+        )
+
+        metadata = migrated.read_metadata()
+        successor_lease = migrated.claim_writer(
+            owner="test.schema10.checkpoint-lineage",
+            creation_basis="write one v2 successor to a migrated v1 checkpoint",
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=fixture.authority_digest,
+        )
+        try:
+            successor_epoch = fixture.start_successor_epoch(
+                successor_lease,
+                checkpoint_v1,
+            )
+            mission = migrated.get_head(store_module.TypedWorkspaceId(
+                store_module.IdentityKind.MISSION,
+                fixture.mission_id,
+            ))
+            strategy = migrated.get_head(store_module.TypedWorkspaceId(
+                store_module.IdentityKind.STRATEGY,
+                "strategy.recovery",
+            ))
+            assert mission is not None and strategy is not None
+            current = migrated.read_metadata()
+            checkpoint_v2 = prepare_direct_continuation_checkpoint(
+                mission_root=OwnerRevisionRef(
+                    "mission",
+                    fixture.mission_id,
+                    mission.reference.revision,
+                    mission.payload_digest,
+                ),
+                strategy_root=OwnerRevisionRef(
+                    "strategy",
+                    "strategy.recovery",
+                    strategy.reference.revision,
+                    strategy.payload_digest,
+                ),
+                unresolved_pointers=(),
+                predecessor_checkpoint=checkpoint_v1.to_reference(),
+                authoring_epoch_id=successor_epoch,
+                project_commit=int(current["current_project_commit"]) + 1,
+                schema_version=2,
+            )
+            events = migrated.read_executive_epoch_events(
+                executive_epoch_id=successor_epoch,
+                mission_id=fixture.mission_id,
+            )
+            event = prepare_direct_executive_epoch_checkpointed_event(
+                checkpoint_v2
+            )
+            with migrated.direct_checkpoint_write_scope():
+                migrated.commit_direct_continuation_checkpoint(
+                    mission_id=fixture.mission_id,
+                    executive_epoch_id=successor_epoch,
+                    checkpoint_document=checkpoint_v2,
+                    event=event,
+                    expected_event_ordinal=int(events[-1]["event_ordinal"]),
+                    expected_event_digest=str(events[-1]["event_digest"]),
+                    lease=successor_lease,
+                    command_id="schema10.checkpoint-lineage.v2",
+                    actor="test.schema10",
+                    expected_canonical_authority_digest=fixture.authority_digest,
+                )
+        finally:
+            fixture.release_writer(successor_lease)
+
+        retained_v2 = migrated.read_continuation_checkpoint(
+            checkpoint_id=str(checkpoint_v2.document["checkpoint_id"]),
+        )
+        assert retained_v2 is not None
+        self.assertEqual(retained_v2["document"]["schema_version"], 2)
+        self.assertEqual(
+            retained_v2["document"]["predecessor_checkpoint"],
+            checkpoint_v1.to_reference(),
+        )
+        migrated.verify_integrity()
+        reconstruction = MissionInterface(
+            store=migrated,
+            cas=fixture.cas,
+            expected_mission_id=fixture.mission_id,
+        ).reconstruct()
+        self.assertEqual(
+            reconstruction["recovery_opening"]["cut"]["document"]["schema_version"],
+            2,
+        )
+        self.assertEqual(
+            reconstruction["recovery_opening"]["cut"]["document"]
+            ["predecessor_checkpoint"],
+            checkpoint_v1.to_reference(),
+        )
 
     def test_schema9_current_dependencies_migrate_to_authenticated_projection(self):
         fixture = self.fixture
@@ -611,9 +1076,27 @@ class Schema10MigrationTests(unittest.TestCase):
                 "FROM current_dependency_projection WHERE singleton = 1"
             ).fetchone()
             assert projection is not None
+            inherited_current_heads = int(connection.execute(
+                "SELECT COUNT(*) FROM current_dependency_node "
+                "WHERE family = 'inherited_current_head'"
+            ).fetchone()[0])
+            retained_frontier = int(connection.execute(
+                "SELECT COUNT(*) FROM workspace_root_transition_retained_head"
+            ).fetchone()[0])
+            self.assertEqual(inherited_current_heads, retained_frontier)
             self.assertEqual(
                 int(projection["entry_count"]),
-                len(scope_ids) + 4,
+                len(scope_ids) + 6 + inherited_current_heads,
+            )
+            candidate_routes = store_module._current_candidate_a1_projection_routes(
+                connection,
+                project_id=fixture.project_id,
+                mission_id=fixture.mission_id,
+            )
+            self.assertEqual(len(candidate_routes), 1)
+            self.assertEqual(
+                candidate_routes[0]["candidate_id"],
+                "candidate.recovery-closure",
             )
             root_node = connection.execute(
                 "SELECT height FROM current_dependency_node WHERE scope_key = ?",
@@ -670,6 +1153,42 @@ class Schema10MigrationTests(unittest.TestCase):
             )
             self.assertIsNotNone(continuity)
 
+            evidence_row = connection.execute(
+                "SELECT * FROM evidence_item_revision "
+                "WHERE evidence_id = ? AND revision = ?",
+                (evidence.evidence_id, evidence.revision),
+            ).fetchone()
+            evidence_head = connection.execute(
+                "SELECT * FROM evidence_item_head WHERE evidence_id = ?",
+                (evidence.evidence_id,),
+            ).fetchone()
+            assert evidence_row is not None and evidence_head is not None
+            owner_created_at = connection.execute(
+                "SELECT created_at FROM transition_journal "
+                "WHERE project_commit_no = ?",
+                (int(evidence_head["project_commit_no"]),),
+            ).fetchone()
+            assert owner_created_at is not None
+            self.assertNotEqual(
+                str(evidence_row["created_at"]),
+                str(owner_created_at["created_at"]),
+            )
+            with patch.object(
+                store_module,
+                "_validated_journal_index",
+                side_effect=AssertionError(
+                    "current migrated Evidence indexed complete history"
+                ),
+            ):
+                self.assertEqual(
+                    store_module._require_historical_evidence_revision_origin(
+                        connection,
+                        project_id=fixture.project_id,
+                        row=evidence_row,
+                    ),
+                    int(evidence_head["project_commit_no"]),
+                )
+
             node_selects = []
             connection.set_trace_callback(node_selects.append)
             _current_dependency_lookup(
@@ -688,6 +1207,98 @@ class Schema10MigrationTests(unittest.TestCase):
             self.assertTrue(
                 all("WHERE scope_key =" in statement for statement in proof_reads),
                 proof_reads,
+            )
+
+    def test_closed_security_directive_releases_shared_blob_but_not_tombstoned_evidence(self):
+        fixture = self.fixture
+        _scope_ids, evidence, blob_sha256, disposition = (
+            self._seed_legacy_current_dependencies(
+                directive_lifecycle="closed"
+            )
+        )
+        source = fixture.create_backup("schema9-closed-security-source")
+        plan = prepare_offline_migration(
+            backup=source,
+            target_schema_version=10,
+            lifecycle=RecoveryLifecycle.QUIESCED,
+        )
+        result = execute_offline_migration(
+            plan=plan,
+            backup=source,
+            migration_id="schema10-closed-security-migration",
+            actor="test.schema10",
+        )
+        with closing(sqlite3.connect(result.database)) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute("BEGIN")
+            metadata = connection.execute(
+                "SELECT current_project_commit FROM workspace_metadata "
+                "WHERE singleton = 1"
+            ).fetchone()
+            assert metadata is not None
+            current_commit = int(metadata["current_project_commit"])
+            _verify_current_dependency_projection_full(
+                connection,
+                project_id=fixture.project_id,
+                current_project_commit=current_commit,
+                current_journal=_validated_commit_envelope(
+                    connection,
+                    project_id=fixture.project_id,
+                    commit_no=current_commit,
+                ),
+            )
+            self.assertEqual(
+                _closure_security_records(
+                    connection,
+                    project_id=fixture.project_id,
+                    root_digest_version=6,
+                    blob_sha256s=(blob_sha256,),
+                    evidence_references=(),
+                    journal_index=None,
+                    auxiliary_specs=store_module._ROOT6_AUXILIARY_SPECS,
+                ),
+                ((), ()),
+            )
+            directives, tombstones = _closure_security_records(
+                connection,
+                project_id=fixture.project_id,
+                root_digest_version=6,
+                blob_sha256s=(),
+                evidence_references=((evidence.evidence_id, evidence.revision),),
+                journal_index=None,
+                auxiliary_specs=store_module._ROOT6_AUXILIARY_SPECS,
+            )
+            self.assertEqual(
+                tuple(item.directive_id for item in directives),
+                (disposition.directive.directive_id,),
+            )
+            self.assertEqual(directives[0].lifecycle, "closed")
+            self.assertEqual(
+                tuple(item.tombstone_id for item in tombstones),
+                (disposition.tombstone.tombstone_id,),
+            )
+            store_module._require_ordinary_security_availability(
+                connection,
+                project_id=fixture.project_id,
+                root_digest_version=6,
+                blob_sha256s=(blob_sha256,),
+            )
+            with self.assertRaises(store_module._OrdinarySecurityDispositionError):
+                store_module._require_ordinary_security_availability(
+                    connection,
+                    project_id=fixture.project_id,
+                    root_digest_version=6,
+                    evidence_references=(
+                        (evidence.evidence_id, evidence.revision),
+                    ),
+                )
+            self.assertIsNone(
+                _current_dependency_lookup(
+                    connection,
+                    project_id=fixture.project_id,
+                    family="security_blob",
+                    scope={"blob_sha256": blob_sha256},
+                )
             )
 
     def test_full_projection_audit_rejects_missing_extra_altered_and_wrong_state(self):
@@ -741,6 +1352,13 @@ class Schema10MigrationTests(unittest.TestCase):
                 for row in rows
                 if str(row["family"]) == "a2_scope"
             )
+            candidate_state_row = connection.execute(
+                "SELECT state_json FROM current_dependency_node "
+                "WHERE family = 'candidate_a1'"
+            ).fetchone()
+            assert candidate_state_row is not None
+            candidate_state = json.loads(str(candidate_state_row["state_json"]))
+            candidate_hold_id = candidate_state["hold_id"]
             scenarios = (
                 (
                     "missing",
@@ -757,6 +1375,11 @@ class Schema10MigrationTests(unittest.TestCase):
                     "wrongly-resolved",
                     "UPDATE hold SET lifecycle = 'resolved' WHERE hold_id = ?",
                     ("hold.legacy.a2",),
+                ),
+                (
+                    "candidate-wrongly-resolved",
+                    "UPDATE hold SET lifecycle = 'resolved' WHERE hold_id = ?",
+                    (candidate_hold_id,),
                 ),
             )
             for name, sql, parameters in scenarios:

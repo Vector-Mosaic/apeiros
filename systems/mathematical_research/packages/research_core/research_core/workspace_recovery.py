@@ -2234,8 +2234,10 @@ def _normalized_row(
     row: sqlite3.Row,
     *,
     json_columns: Iterable[str] = (),
+    excluded_columns: Iterable[str] = (),
 ) -> dict[str, Any]:
     json_names = set(json_columns)
+    excluded_names = set(excluded_columns)
     return {
         "table": table,
         "values": {
@@ -2243,6 +2245,7 @@ def _normalized_row(
             if key in json_names
             else row[key]
             for key in row.keys()
+            if key not in excluded_names
         },
     }
 
@@ -2568,6 +2571,10 @@ def _load_persisted_backup_evidence(
                         "security_json",
                         "retention_json",
                     ),
+                    # The root6-only project-commit pointer authenticates an
+                    # exact native row origin. It is deliberately absent for
+                    # migrated root5 rows and is not portable Evidence meaning.
+                    excluded_columns=("project_commit_no",),
                 )
             )
             bindings = tuple(

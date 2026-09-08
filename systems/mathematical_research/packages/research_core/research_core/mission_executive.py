@@ -54,12 +54,13 @@ def _require_nonnegative_int(value: Any, label: str) -> int:
 # Successor direct-checkpoint domain. Store integration selects current roots,
 # persists the cut, and validates predecessor and capture custody.
 
-DIRECT_CONTINUATION_CHECKPOINT_SCHEMA_VERSION = 1
+LEGACY_DIRECT_CONTINUATION_CHECKPOINT_SCHEMA_VERSION = 1
+DIRECT_CONTINUATION_CHECKPOINT_SCHEMA_VERSION = 2
 _DIRECT_OWNER_KINDS = frozenset(
     {"mission", "strategy", "branch", "context", "candidate", "evidence"}
 )
 _DIRECT_REF_KEYS = {"kind", "identity", "revision", "payload_sha256"}
-_DIRECT_CHECKPOINT_KEYS = {
+_DIRECT_CHECKPOINT_V1_KEYS = {
     "schema_version",
     "kind",
     "checkpoint_id",
@@ -69,6 +70,17 @@ _DIRECT_CHECKPOINT_KEYS = {
     "causal_pointers",
     "unresolved_pointers",
     "pending_capture_locators",
+    "predecessor_checkpoint",
+    "authoring_epoch_id",
+    "project_commit",
+}
+_DIRECT_CHECKPOINT_V2_KEYS = {
+    "schema_version",
+    "kind",
+    "checkpoint_id",
+    "mission_root",
+    "strategy_root",
+    "unresolved_pointers",
     "predecessor_checkpoint",
     "authoring_epoch_id",
     "project_commit",
@@ -232,6 +244,7 @@ def _owner_closure(
     resolver: Any,
     *,
     mission_id: str,
+    require_current_roots: bool = True,
 ) -> tuple[
     tuple[OwnerRevisionRef, ...],
     Mapping[tuple[str, str, int], ResolvedOwnerRevision],
@@ -282,7 +295,7 @@ def _owner_closure(
                 location,
                 f"does not belong to Mission {mission_id}",
             )
-        if key in root_keys and not resolved.is_current_head:
+        if require_current_roots and key in root_keys and not resolved.is_current_head:
             raise DirectCheckpointError(
                 "checkpoint_root_historical",
                 location,
@@ -388,14 +401,59 @@ def _normalize_direct_continuation_checkpoint(
 ) -> Mapping[str, Any]:
     if not isinstance(value, Mapping):
         raise TypeError("direct checkpoint must be an object")
+    schema_version = value.get("schema_version")
+    if schema_version == DIRECT_CONTINUATION_CHECKPOINT_SCHEMA_VERSION:
+        document = _direct_closed(
+            value,
+            _DIRECT_CHECKPOINT_V2_KEYS,
+            "direct checkpoint",
+        )
+        if document["kind"] != "direct_continuation_checkpoint":
+            raise ValueError("direct checkpoint identity is invalid")
+        mission = _owner_ref(document["mission_root"], "mission_root")
+        strategy = _owner_ref(document["strategy_root"], "strategy_root")
+        if (mission.kind, strategy.kind) != ("mission", "strategy"):
+            raise DirectCheckpointError(
+                "checkpoint_root_kind_invalid",
+                "checkpoint roots",
+                "require Mission and Strategy owner revisions",
+            )
+        epoch = _require_text(document["authoring_epoch_id"], "authoring_epoch_id")
+        checkpoint_id = _require_text(document["checkpoint_id"], "checkpoint_id")
+        if checkpoint_id != _checkpoint_id(mission.identity, epoch):
+            raise ValueError("direct checkpoint identifier is stale")
+        return deep_freeze(
+            {
+                "schema_version": DIRECT_CONTINUATION_CHECKPOINT_SCHEMA_VERSION,
+                "kind": "direct_continuation_checkpoint",
+                "checkpoint_id": checkpoint_id,
+                "mission_root": mission.to_mapping(),
+                "strategy_root": strategy.to_mapping(),
+                "unresolved_pointers": _checkpoint_pointers(
+                    document["unresolved_pointers"],
+                    "unresolved_pointers",
+                ),
+                "predecessor_checkpoint": _predecessor(
+                    document["predecessor_checkpoint"]
+                ),
+                "authoring_epoch_id": epoch,
+                "project_commit": _require_nonnegative_int(
+                    document["project_commit"],
+                    "project_commit",
+                ),
+            }
+        )
+    if schema_version != LEGACY_DIRECT_CONTINUATION_CHECKPOINT_SCHEMA_VERSION:
+        raise ValueError("direct checkpoint identity is invalid")
     document = _direct_closed(
         value,
-        _DIRECT_CHECKPOINT_KEYS,
+        _DIRECT_CHECKPOINT_V1_KEYS,
         "direct checkpoint",
     )
     if (
         type(document["schema_version"]) is not int
-        or document["schema_version"] != DIRECT_CONTINUATION_CHECKPOINT_SCHEMA_VERSION
+        or document["schema_version"]
+        != LEGACY_DIRECT_CONTINUATION_CHECKPOINT_SCHEMA_VERSION
         or document["kind"] != "direct_continuation_checkpoint"
     ):
         raise ValueError("direct checkpoint identity is invalid")
@@ -463,7 +521,7 @@ def _normalize_direct_continuation_checkpoint(
         raise ValueError("direct checkpoint identifier is stale")
     return deep_freeze(
         {
-            "schema_version": DIRECT_CONTINUATION_CHECKPOINT_SCHEMA_VERSION,
+            "schema_version": LEGACY_DIRECT_CONTINUATION_CHECKPOINT_SCHEMA_VERSION,
             "kind": "direct_continuation_checkpoint",
             "checkpoint_id": checkpoint_id,
             "mission_root": mission.to_mapping(),
@@ -518,15 +576,23 @@ def prepare_direct_continuation_checkpoint(
     *,
     mission_root: OwnerRevisionRef | Mapping[str, Any],
     strategy_root: OwnerRevisionRef | Mapping[str, Any],
-    resolver: Any,
+    resolver: Any = None,
     causal_pointers: Sequence[Mapping[str, Any]] = (),
     unresolved_pointers: Sequence[Mapping[str, Any]] = (),
     pending_capture_locators: Sequence[Mapping[str, Any]] = (),
     predecessor_checkpoint: Mapping[str, Any] | None,
     authoring_epoch_id: str,
     project_commit: int,
+    schema_version: int = DIRECT_CONTINUATION_CHECKPOINT_SCHEMA_VERSION,
 ) -> DirectContinuationCheckpoint:
-    """Build a current Mission + Strategy cut through explicit owner edges only."""
+    """Build one versioned current Mission + Strategy continuation cut.
+
+    Version 2 stores only the exact roots, current unresolved attention, and
+    factual Epoch/cut links.  Its transitive closure, Strategy causal pointers,
+    and pending Capture set are deterministic views materialized only by an
+    explicit history/reconstruction read.  Version 1 remains constructible for
+    immutable legacy fixtures and compatibility qualification.
+    """
 
     mission = _owner_ref(mission_root, "mission_root")
     strategy = _owner_ref(strategy_root, "strategy_root")
@@ -536,16 +602,47 @@ def prepare_direct_continuation_checkpoint(
             "checkpoint roots",
             "require Mission and Strategy owner revisions",
         )
+    unresolved = _checkpoint_pointers(
+        unresolved_pointers,
+        "unresolved_pointers",
+    )
+    epoch = _require_text(authoring_epoch_id, "authoring_epoch_id")
+    common = {
+        "kind": "direct_continuation_checkpoint",
+        "checkpoint_id": _checkpoint_id(mission.identity, epoch),
+        "mission_root": mission.to_mapping(),
+        "strategy_root": strategy.to_mapping(),
+        "unresolved_pointers": unresolved,
+        "predecessor_checkpoint": _predecessor(predecessor_checkpoint),
+        "authoring_epoch_id": epoch,
+        "project_commit": _require_nonnegative_int(
+            project_commit,
+            "project_commit",
+        ),
+    }
+    if schema_version == DIRECT_CONTINUATION_CHECKPOINT_SCHEMA_VERSION:
+        if resolver is not None or causal_pointers or pending_capture_locators:
+            raise ValueError(
+                "compact checkpoint derives closure, causal pointers, and pending "
+                "Capture custody only during explicit reconstruction"
+            )
+        document = deep_freeze(
+            {
+                "schema_version": DIRECT_CONTINUATION_CHECKPOINT_SCHEMA_VERSION,
+                **common,
+            }
+        )
+        return DirectContinuationCheckpoint(document, _sha256(document))
+    if schema_version != LEGACY_DIRECT_CONTINUATION_CHECKPOINT_SCHEMA_VERSION:
+        raise ValueError("unsupported direct checkpoint schema version")
+    if resolver is None:
+        raise ValueError("legacy checkpoint construction requires an owner resolver")
     closure, resolved = _owner_closure(
         (mission, strategy),
         resolver,
         mission_id=mission.identity,
     )
     causal = _checkpoint_pointers(causal_pointers, "causal_pointers")
-    unresolved = _checkpoint_pointers(
-        unresolved_pointers,
-        "unresolved_pointers",
-    )
     included = {item.revision_identity: item for item in closure}
     for location, pointers in (
         ("causal_pointers", causal),
@@ -576,24 +673,13 @@ def prepare_direct_continuation_checkpoint(
     transitive = [
         item.to_mapping() for item in closure if item.revision_identity not in root_keys
     ]
-    epoch = _require_text(authoring_epoch_id, "authoring_epoch_id")
     document = deep_freeze(
         {
-            "schema_version": DIRECT_CONTINUATION_CHECKPOINT_SCHEMA_VERSION,
-            "kind": "direct_continuation_checkpoint",
-            "checkpoint_id": _checkpoint_id(mission.identity, epoch),
-            "mission_root": mission.to_mapping(),
-            "strategy_root": strategy.to_mapping(),
+            "schema_version": LEGACY_DIRECT_CONTINUATION_CHECKPOINT_SCHEMA_VERSION,
+            **common,
             "transitive_owner_refs": transitive,
             "causal_pointers": causal,
-            "unresolved_pointers": unresolved,
             "pending_capture_locators": _pending_captures(pending_capture_locators),
-            "predecessor_checkpoint": _predecessor(predecessor_checkpoint),
-            "authoring_epoch_id": epoch,
-            "project_commit": _require_nonnegative_int(
-                project_commit,
-                "project_commit",
-            ),
         }
     )
     digest = _sha256(document)

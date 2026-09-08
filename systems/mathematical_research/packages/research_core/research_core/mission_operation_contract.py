@@ -1410,17 +1410,67 @@ _ROOT_RETRIEVAL_RESULT = {"oneOf": [
         **({"admitted_result": _nullable(_ADMITTED_RESULT)} if mode == "proof_attention" else {})})
     for mode in ROOT_RETRIEVE_MODES
 ]}
-_HOST_RECOVERY_FACTS = _closed({
-    "checkpoint_project_commit": _nullable({"type": "integer", "minimum": 0}), "observed_project_commit": {"type": "integer", "minimum": 0},
-    "terminal_epochs": _array(_closed({"executive_epoch_id": _TEXT, "terminal_kind": _enum("checkpointed", "failed_before_checkpoint"),
-        "project_commit": {"type": "integer", "minimum": 0}, "reconciliation": _nullable(_closed({"stage": _TEXT, "failure_reason": _TEXT}))})),
-    "failed_output_attention": _closed({"state": _enum("none", "present"), "capture_count": {"type": "integer", "minimum": 0}, "artifact_count": {"type": "integer", "minimum": 0}, "retrieve_call": _nullable(_RETRIEVE_CALL)}),
+_HOST_OWNER_REFERENCE = _closed({
+    "kind": _enum("mission", "strategy", "branch", "candidate", "context", "evidence", "session", "capture-annotation"),
+    "identity": _TEXT,
+    "revision": {"type": "integer", "minimum": 1},
+    "payload_sha256": _LOWER_SHA256,
+})
+_HOST_OPEN_A1 = _closed({
+    "candidate_ref": _HOST_OWNER_REFERENCE,
+    "retrieval_handle": _TEXT,
+    "classification": {"const": "purported_complete_rh_proof_or_disproof"},
+    "disposition": _enum("proof", "disproof", "legacy_unspecified"),
+    "hold_lifecycle": {"const": "open"},
+    "canonical_effect": {"const": "none"},
+    "mathematical_effect": {"const": "none"},
+    "triage": {},
+    "admission_rejection": {},
+}, required=("candidate_ref", "retrieval_handle", "classification", "disposition",
+             "hold_lifecycle", "canonical_effect", "mathematical_effect"))
+_HOST_CURRENT_STATE = _closed({
+    "schema_version": {"const": "mathematical_research.mission_host_current_state.v1"},
+    "project_id": _TEXT,
+    "mission_id": _TEXT,
+    "observed_project_commit": {"type": "integer", "minimum": 0},
+    "mission": _closed({
+        "reference": _HOST_OWNER_REFERENCE,
+        "summary": _closed({
+            "lifecycle": _TEXT, "effective": {"type": "boolean"},
+            "autonomous": {"type": "boolean"}, "fence_reason": {},
+            "fenced_at": {}, "strategy_ids": _array(_TEXT),
+            "purpose": {"type": "object"}, "execution_policy": {"type": "object"},
+        }),
+    }),
+    "strategy": _closed({
+        "reference": _HOST_OWNER_REFERENCE,
+        "summary": _closed({
+            "mission_continuation": _enum("continue", "pause", "closeout"),
+            "integrated_comparison": _TEXT,
+            "formal_requests": _array(_FORMAL_REQUEST),
+        }),
+    }),
+    "checkpoint": _nullable(_closed({
+        "reference": _closed({"checkpoint_id": _TEXT, "payload_sha256": _LOWER_SHA256}),
+        "project_commit": {"type": "integer", "minimum": 0},
+        "authoring_epoch_id": _TEXT,
+    })),
+    "latest_executive_epoch": _nullable(_closed({
+        "executive_epoch_id": _TEXT,
+        "state": _enum("authorized", "bound", "checkpointed", "failed_before_checkpoint"),
+        "goal_thread_id": _nullable(_TEXT),
+        "last_event_project_commit": {"type": "integer", "minimum": 0},
+        "checkpoint_ref": {},
+        "reconciliation": {},
+    })),
+    "open_candidate_a1": _array(_HOST_OPEN_A1),
+    "admitted_result": _nullable(_ADMITTED_RESULT),
     "canonical_authority": _closed({
         "source_commit": {"type": "string", "pattern": r"^[0-9a-f]{40}(?![\s\S])"},
         "canonical_state_sha256": _LOWER_SHA256,
         "canonical_authority_digest": _LOWER_SHA256,
     }),
-}, required=("checkpoint_project_commit", "observed_project_commit", "terminal_epochs", "failed_output_attention"))
+})
 
 
 def executive_orientation_schema() -> Mapping[str, Any]:
@@ -1428,8 +1478,8 @@ def executive_orientation_schema() -> Mapping[str, Any]:
 
 
 def mission_host_snapshot_schema() -> Mapping[str, Any]:
-    return deep_freeze(_closed({"schema_version": {"const": "mathematical_research.mission_host_snapshot.v1"},
-        "reconstruction": {"type": "object"}, "executive_orientation": _EXECUTIVE_ORIENTATION, "host_recovery_facts": _HOST_RECOVERY_FACTS}))
+    return deep_freeze(_closed({"schema_version": {"const": "mathematical_research.mission_host_snapshot.v2"},
+        "current_state": _HOST_CURRENT_STATE, "executive_orientation": _EXECUTIVE_ORIENTATION}))
 
 
 def validate_executive_orientation(value: Mapping[str, Any]) -> Mapping[str, Any]:

@@ -75,6 +75,7 @@ def _checkpoint(*, epoch_id: str = EPOCH_ID) -> DirectContinuationCheckpoint:
         predecessor_checkpoint=None,
         authoring_epoch_id=epoch_id,
         project_commit=9,
+        schema_version=1,
     )
 
 

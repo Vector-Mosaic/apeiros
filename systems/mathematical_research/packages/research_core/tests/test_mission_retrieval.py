@@ -197,6 +197,20 @@ class RootRetrievalTests(unittest.TestCase):
         for section in ("summary", "transitive_owner_refs", "causal_pointers", "unresolved_pointers", "pending_capture_locators"):
             result = self._query(epoch2, "checkpoint", checkpoint_id=baseline, section=section)
             self.assertEqual(result["scope"]["checkpoint_id"], baseline)
+        with mock.patch.object(
+            self.store,
+            "read_direct_recovery_facts",
+            side_effect=AssertionError(
+                "compact unresolved checkpoint retrieval reconstructed history"
+            ),
+        ):
+            unresolved = self._query(
+                epoch2,
+                "checkpoint",
+                checkpoint_id=baseline,
+                section="unresolved_pointers",
+            )
+        self.assertEqual(unresolved["items"], [])
         result = self._query(epoch2, "checkpoint", section="transitive_owner_refs", page_size=1)
         self._capture(epoch2, "checkpoint-concurrent")
         if result["next_cursor"] is not None:
@@ -281,7 +295,19 @@ class RootRetrievalTests(unittest.TestCase):
         # This test isolates cursor behavior; actual A1 lifecycle/owner binding
         # fixtures are exercised in test_executive_orientation.py.
         proof = {"open_candidate_a1": [{"candidate_ref": {"id": f"candidate:cursor-{number}", "revision": 1, "payload_sha256": "ab" * 32}, "retrieval_handle": f"candidate:cursor-{number}@1", "claim_disposition": "proof", "stage": "awaiting_a1_review", "triage": None, "admission": None} for number in range(2)], "admitted_result": None}
-        with mock.patch("research_core.executive_orientation.proof_attention_in_snapshot", return_value=proof):
+        with (
+            mock.patch(
+                "research_core.executive_orientation.proof_attention_in_snapshot",
+                return_value=proof,
+            ),
+            mock.patch.object(
+                self.store,
+                "read_direct_recovery_facts",
+                side_effect=AssertionError(
+                    "proof-attention retrieval reconstructed retained history"
+                ),
+            ),
+        ):
             first = self._query(epoch, "proof_attention", page_size=1)
             self._capture(epoch, "proof-unrelated")
             second = self._query(epoch, "proof_attention", page_size=1, cursor=first["next_cursor"])

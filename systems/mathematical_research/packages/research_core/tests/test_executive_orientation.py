@@ -17,6 +17,7 @@ import test_mission_interface_direct as direct_fixture
 from research_core.executive_orientation import (
     _canonical_status,
     failed_output_is_relevant,
+    recovery_facts_in_snapshot,
     semantic_owner_document,
     strategy_ground_document,
 )
@@ -400,9 +401,11 @@ class ExecutiveOrientationTests(unittest.TestCase):
         self.assertEqual(orientation["proof_attention"]["open_candidate_a1"], [])
         self.assertEqual(orientation["formal_attention"], [])
         self.assertEqual(
-            snapshot["reconstruction"]["schema_version"],
-            "mathematical_research.direct_mission_reconstruction.v4",
+            snapshot["current_state"]["schema_version"],
+            "mathematical_research.mission_host_current_state.v1",
         )
+        self.assertNotIn("reconstruction", snapshot)
+        self.assertNotIn("host_recovery_facts", snapshot)
         self.assertEqual(self._stored_state(), before)
 
     def test_reserved_evidence_startup_is_explicit_without_traversing_extra_fields(
@@ -551,29 +554,48 @@ class ExecutiveOrientationTests(unittest.TestCase):
                 },
             )
 
-    def test_wrapper_is_same_snapshot_v4_preserving_and_effect_free(self):
+    def test_host_snapshot_is_bounded_current_cut_and_effect_free(self):
         before = self._stored_state()
         v4 = self.interface.reconstruct()
-        with mock.patch.object(
-            self.store,
-            "direct_recovery_read_scope",
-            wraps=self.store.direct_recovery_read_scope,
-        ) as scope:
+        with (
+            mock.patch.object(
+                self.store,
+                "direct_recovery_read_scope",
+                wraps=self.store.direct_recovery_read_scope,
+            ) as scope,
+            mock.patch.object(
+                self.interface,
+                "reconstruct",
+                side_effect=AssertionError("reconstruct called"),
+            ),
+            mock.patch.object(
+                self.store,
+                "read_direct_recovery_facts",
+                side_effect=AssertionError("full recovery facts called"),
+            ),
+            mock.patch.object(
+                self.store,
+                "list_mission_candidate_a1_bindings",
+                side_effect=AssertionError("historical A1 inventory called"),
+            ),
+        ):
             wrapped = self.interface.host_snapshot()
         self.assertEqual(scope.call_count, 1)
         self.assertEqual(
             set(wrapped),
-            {
-                "schema_version",
-                "reconstruction",
-                "executive_orientation",
-                "host_recovery_facts",
-            },
+            {"schema_version", "current_state", "executive_orientation"},
         )
-        self.assertEqual(wrapped["reconstruction"], v4)
         self.assertEqual(
-            wrapped["host_recovery_facts"]["observed_project_commit"],
+            wrapped["schema_version"],
+            "mathematical_research.mission_host_snapshot.v2",
+        )
+        self.assertEqual(
+            wrapped["current_state"]["observed_project_commit"],
             v4["observed_project_commit"],
+        )
+        self.assertEqual(
+            wrapped["current_state"]["latest_executive_epoch"],
+            v4["latest_executive_epoch"],
         )
         self.assertEqual(self._stored_state(), before)
         self.assertFalse(hasattr(self.interface, "_direct_frontier_panorama_items"))
@@ -1297,7 +1319,10 @@ class ExecutiveOrientationTests(unittest.TestCase):
                 },
             }
         )
-        facts = self.interface.host_snapshot()["host_recovery_facts"]
+        snapshot = self.interface.host_snapshot()
+        self.assertNotIn("host_recovery_facts", snapshot)
+        with self.store.direct_recovery_read_scope():
+            facts = recovery_facts_in_snapshot(self.interface)
         self.assertEqual(
             [item["executive_epoch_id"] for item in facts["terminal_epochs"]],
             [first, second],
@@ -1452,7 +1477,7 @@ class ExecutiveOrientationTests(unittest.TestCase):
         self.assertTrue(json.loads(selected["readable_content"])["effective"])
         # This is owner-read addressability, not root authorization after fence.
 
-    def test_postcut_changes_count_without_copying_bodies(self):
+    def test_postcut_nonroot_change_is_omitted_until_deliberate_retrieval(self):
         epoch = self._epoch()
         self._strategy(
             epoch,
@@ -1478,12 +1503,25 @@ class ExecutiveOrientationTests(unittest.TestCase):
         orientation = self.interface.executive_orientation()
         self.assertEqual(orientation["strategy_ground"], before["strategy_ground"])
         self.assertEqual(
-            orientation["continuity"]["owner_changes_since_checkpoint"][
-                "counts_by_kind"
-            ]["candidate"]["new"],
-            1,
+            orientation["continuity"]["owner_changes_since_checkpoint"],
+            {"state": "none", "counts_by_kind": {}, "retrieve_call": None},
         )
         self.assertNotIn("postcut-private-mathematics", json.dumps(orientation))
+        changes = self._execute(
+            "retrieve",
+            {
+                "mode": "changes_since_checkpoint",
+                "purpose": "Read the exact omitted post-checkpoint change.",
+            },
+            executive_epoch_id=next_epoch,
+        )
+        self.assertEqual(changes["status"], "completed", changes)
+        candidate = next(
+            item
+            for item in changes["result"]["items"]
+            if item["kind"] == "candidate"
+        )
+        self.assertEqual(candidate["changes"], ["new"])
 
     def test_formal_attention_tracks_only_current_exact_request(self):
         from research_core.formal_session import (
@@ -1710,12 +1748,10 @@ class ExecutiveOrientationTests(unittest.TestCase):
             self._execute("checkpoint", {}, executive_epoch_id=second)["status"],
             "completed",
         )
-        self.assertEqual(
-            self.interface.host_snapshot()["host_recovery_facts"][
-                "failed_output_attention"
-            ]["state"],
-            "none",
-        )
+        self.assertNotIn("host_recovery_facts", self.interface.host_snapshot())
+        with self.store.direct_recovery_read_scope():
+            initial_facts = recovery_facts_in_snapshot(self.interface)
+        self.assertEqual(initial_facts["failed_output_attention"]["state"], "none")
         late = direct_fixture.prepare_raw_capture(
             self.store,
             mission_id=self.interface.mission_id,
@@ -1742,7 +1778,8 @@ class ExecutiveOrientationTests(unittest.TestCase):
             lease=self.interface._writer_lease(),
             actor="orientation-test",
         )
-        facts = self.interface.host_snapshot()["host_recovery_facts"]
+        with self.store.direct_recovery_read_scope():
+            facts = recovery_facts_in_snapshot(self.interface)
         self.assertEqual(facts["failed_output_attention"]["capture_count"], 1)
         self.assertEqual(facts["failed_output_attention"]["artifact_count"], 1)
         origin = next(

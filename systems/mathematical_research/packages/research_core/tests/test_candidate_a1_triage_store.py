@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
@@ -14,6 +17,7 @@ for candidate in (PACKAGE_ROOT, Path(__file__).resolve().parent):
     if str(candidate) not in sys.path:
         sys.path.insert(0, str(candidate))
 
+from research_core import workspace_store as store_module  # noqa: E402
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
 from research_core.candidate_a1_triage import (  # noqa: E402
     CANDIDATE_A1_TRIAGE_ADMISSION_READY,
@@ -211,8 +215,10 @@ class CandidateA1TriageStoreTests(unittest.TestCase):
     def _full_rh_candidate_payload(
         self,
         candidate_id: str,
+        *,
+        supporting_refs: tuple[EvidenceRevisionRef, ...] = (),
     ) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "schema_version": 3,
             "kind": "candidate_revision",
             "contract_schema_sha256": candidate_schema_digest_v3(REPO_ROOT),
@@ -239,9 +245,28 @@ class CandidateA1TriageStoreTests(unittest.TestCase):
             "authority_class": "candidate_only",
             "canonical_effect": "none",
         }
+        if supporting_refs:
+            payload["supporting_refs"] = [
+                {
+                    "kind": "evidence",
+                    "id": item.evidence_id,
+                    "revision": item.revision,
+                    "digest_sha256": item.digest_sha256,
+                }
+                for item in supporting_refs
+            ]
+        return payload
 
-    def _commit_full_rh_candidate(self, candidate_id: str) -> dict[str, object]:
-        payload = self._full_rh_candidate_payload(candidate_id)
+    def _commit_full_rh_candidate(
+        self,
+        candidate_id: str,
+        *,
+        supporting_refs: tuple[EvidenceRevisionRef, ...] = (),
+    ) -> dict[str, object]:
+        payload = self._full_rh_candidate_payload(
+            candidate_id,
+            supporting_refs=supporting_refs,
+        )
         requirement = candidate_a1_requirement(payload)
         self.assertIsNotNone(requirement)
         self.store.commit_candidate_revision(
@@ -257,12 +282,13 @@ class CandidateA1TriageStoreTests(unittest.TestCase):
             actor="candidate-a1-triage-store-test",
             expected_canonical_authority_digest=self.authority_digest,
         )
-        return dict(
+        stored = dict(
             self.store.read_candidate_revision(
                 mission_id="mission.1",
                 candidate_id=candidate_id,
             )
         )
+        return stored
 
     def _capture_output(
         self,
@@ -435,6 +461,161 @@ class CandidateA1TriageStoreTests(unittest.TestCase):
         self.assertEqual(len(matches), 1)
         return matches[0]
 
+    def test_current_projection_authenticates_open_membership_and_nonmembership(
+        self,
+    ) -> None:
+        with patch.object(
+            store_module,
+            "_derive_current_dependency_entries",
+            side_effect=AssertionError("routine A1 lookup ran full rederivation"),
+        ):
+            self.assertEqual(
+                self.store._list_open_mission_candidate_a1_bindings("mission.1"),
+                (),
+            )
+
+        stored = self._commit_full_rh_candidate("candidate.projected")
+        statements: list[str] = []
+        connect = sqlite3.connect
+
+        def instrumented_connect(*args, **kwargs):
+            connection = connect(*args, **kwargs)
+            connection.set_trace_callback(statements.append)
+            return connection
+
+        with (
+            patch.object(store_module.sqlite3, "connect", instrumented_connect),
+            patch.object(
+                store_module,
+                "_derive_current_dependency_entries",
+                side_effect=AssertionError("routine A1 lookup ran full rederivation"),
+            ),
+        ):
+            projected = self.store._list_open_mission_candidate_a1_bindings(
+                "mission.1"
+            )
+        self.assertEqual(
+            tuple((item.candidate_id, item.candidate_revision) for item in projected),
+            (("candidate.projected", int(stored["revision"])),),
+        )
+        current_dependency_lookup = store_module._current_dependency_lookup
+
+        def omit_exact_a1_route(connection, **kwargs):
+            if kwargs.get("family") == "candidate_a1":
+                return None
+            return current_dependency_lookup(connection, **kwargs)
+
+        with patch.object(
+            store_module,
+            "_current_dependency_lookup",
+            side_effect=omit_exact_a1_route,
+        ):
+            with self.assertRaisesRegex(
+                WorkspaceIntegrityError,
+                "exact authenticated projection",
+            ):
+                self.store.read_candidate_a1_binding(
+                    candidate_id="candidate.projected",
+                    candidate_revision=int(stored["revision"]),
+                    candidate_digest=str(stored["payload_digest"]),
+                )
+        candidate_reads = tuple(
+            statement
+            for statement in statements
+            if "FROM candidate_revision" in statement
+        )
+        self.assertTrue(candidate_reads)
+        self.assertTrue(
+            all(
+                "WHERE object_id =" in statement and "revision =" in statement
+                for statement in candidate_reads
+            ),
+            candidate_reads,
+        )
+        node_reads = tuple(
+            statement
+            for statement in statements
+            if "FROM current_dependency_node" in statement
+        )
+        self.assertTrue(node_reads)
+        locator_reads = tuple(
+            statement
+            for statement in node_reads
+            if "WHERE family = 'candidate_a1'" in statement
+        )
+        self.assertEqual(len(locator_reads), 1)
+        self.assertTrue(
+            all(
+                "WHERE scope_key =" in statement
+                for statement in node_reads
+                if statement not in locator_reads
+            ),
+            node_reads,
+        )
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            locator_plan = " ".join(
+                str(row[3])
+                for row in connection.execute(
+                    "EXPLAIN QUERY PLAN SELECT scope_json "
+                    "FROM current_dependency_node "
+                    "WHERE family = 'candidate_a1' "
+                    "AND json_extract(scope_json, '$.mission_id') = ? "
+                    "ORDER BY scope_key",
+                    ("mission.1",),
+                )
+            )
+        self.assertIn(
+            "USING INDEX current_dependency_candidate_a1_mission",
+            locator_plan,
+        )
+
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            changed = connection.execute(
+                "UPDATE current_dependency_node SET state_json = ? "
+                "WHERE family = 'candidate_a1'",
+                ('{}',),
+            ).rowcount
+            self.assertEqual(changed, 1)
+            connection.commit()
+        with self.assertRaises(WorkspaceIntegrityError):
+            self.store._list_open_mission_candidate_a1_bindings("mission.1")
+
+    def test_current_projection_binds_the_exact_alert_row(self) -> None:
+        stored = self._commit_full_rh_candidate("candidate.projected-alert-row")
+        binding = self.store.read_candidate_a1_binding(
+            candidate_id=str(stored["candidate_id"]),
+            candidate_revision=int(stored["revision"]),
+            candidate_digest=str(stored["payload_digest"]),
+        )
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            connection.row_factory = sqlite3.Row
+            row = connection.execute(
+                "SELECT * FROM alert_event WHERE alert_id = ?",
+                (binding.alert_id,),
+            ).fetchone()
+            self.assertIsNotNone(row)
+            assert row is not None
+            spec = store_module._AUXILIARY_SPECS[
+                store_module.AuxiliaryTable.ALERT_EVENT
+            ]
+            values = {column: row[column] for column in spec.columns}
+            values["created_at"] = "2030-01-01T00:00:00Z"
+            connection.execute(
+                "UPDATE alert_event SET created_at = ? WHERE alert_id = ?",
+                (values["created_at"], binding.alert_id),
+            )
+            connection.commit()
+
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            "current auxiliary row digest mismatch|exact authenticated projection",
+        ):
+            self.store.read_candidate_a1_binding(
+                candidate_id=str(stored["candidate_id"]),
+                candidate_revision=int(stored["revision"]),
+                candidate_digest=str(stored["payload_digest"]),
+            )
+
     def test_ordinary_evidence_writer_rejects_reserved_subtype_and_id(self) -> None:
         ordinary_fields = {
             "revision": 1,
@@ -484,6 +665,67 @@ class CandidateA1TriageStoreTests(unittest.TestCase):
                 expected_canonical_authority_digest=self.authority_digest,
             )
 
+    def test_triage_write_rejects_missing_selected_cited_evidence_bytes_without_commit(
+        self,
+    ) -> None:
+        support = self._commit_supporting_evidence("missing-cited-bytes")
+        stored = self._commit_full_rh_candidate(
+            "candidate.missing-cited-bytes",
+            supporting_refs=(support,),
+        )
+        record = prepare_candidate_a1_triage(
+            candidate_ref=self._candidate_ref(stored),
+            disposition=CANDIDATE_A1_TRIAGE_ADMISSION_READY,
+            reviewer=self._reviewer("missing-cited-bytes"),
+            review_finding="The exact cited basis supports the frozen Candidate.",
+            cited_basis=(support,),
+            no_remaining_material_objection=True,
+            limitations=("Admission remains a separate owner decision.",),
+        )
+        source = self._triage_source(
+            record=record,
+            suffix="missing-cited-bytes",
+        )
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            row = connection.execute(
+                "SELECT artifact.blob_sha256 "
+                "FROM evidence_capture_source AS source "
+                "JOIN raw_capture_artifact AS artifact "
+                "ON artifact.capture_id = source.capture_id "
+                "AND artifact.ordinal = source.artifact_ordinal "
+                "WHERE source.evidence_id = ? AND source.evidence_revision = ?",
+                (support.evidence_id, support.revision),
+            ).fetchone()
+        self.assertIsNotNone(row)
+        assert row is not None
+        cited_blob_path = EvidenceCAS(self.store.paths).path_for_digest(str(row[0]))
+        cited_blob_path.chmod(0o600)
+        cited_blob_path.unlink()
+        before = dict(self.store.read_metadata())
+
+        with self.assertRaisesRegex(
+            StaleCommandError,
+            "Blob bytes are unavailable or corrupt",
+        ):
+            self.store.commit_candidate_a1_triage_revision(
+                executive_epoch_id=self.executive_epoch_id,
+                record=record,
+                source=source,
+                lease=self.lease,
+                command_id="candidate.missing-cited-bytes.triage",
+                actor="worker.independent-reviewer.missing-cited-bytes",
+                expected_canonical_authority_digest=self.authority_digest,
+            )
+
+        self.assertEqual(before, dict(self.store.read_metadata()))
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            self.assertIsNone(
+                connection.execute(
+                    "SELECT 1 FROM evidence_item_revision WHERE evidence_id = ?",
+                    (record.evidence.evidence_id,),
+                ).fetchone()
+            )
+
     def test_invalidated_is_replayable_resolves_exact_a1_and_survives_restart(
         self,
     ) -> None:
@@ -513,6 +755,46 @@ class CandidateA1TriageStoreTests(unittest.TestCase):
             limitations=("review is limited to this exact Candidate revision",),
         )
         source = self._triage_source(record=record, suffix="invalidated")
+        current_dependency_lookup = store_module._current_dependency_lookup
+        projected_scope = {
+            "mission_id": record.candidate_ref.mission_id,
+            "candidate_id": record.candidate_ref.candidate_id,
+            "candidate_revision": record.candidate_ref.revision,
+            "candidate_digest": record.candidate_ref.digest_sha256,
+        }
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            connection.row_factory = sqlite3.Row
+            stale_projected_descriptor = current_dependency_lookup(
+                connection,
+                project_id="project.rh",
+                family="candidate_a1",
+                scope=projected_scope,
+            )
+        self.assertIsNotNone(stale_projected_descriptor)
+
+        def omit_exact_a1_route(connection, **kwargs):
+            if kwargs.get("family") == "candidate_a1":
+                return None
+            return current_dependency_lookup(connection, **kwargs)
+
+        with patch.object(
+            store_module,
+            "_current_dependency_lookup",
+            side_effect=omit_exact_a1_route,
+        ):
+            with self.assertRaisesRegex(
+                WorkspaceIntegrityError,
+                "exact authenticated projection",
+            ):
+                self.store.commit_candidate_a1_triage_revision(
+                    executive_epoch_id=self.executive_epoch_id,
+                    record=record,
+                    source=source,
+                    lease=self.lease,
+                    command_id="candidate.invalidated.missing-projection",
+                    actor="worker.independent-reviewer.invalidated",
+                    expected_canonical_authority_digest=self.authority_digest,
+                )
         first = self.store.commit_candidate_a1_triage_revision(
             executive_epoch_id=self.executive_epoch_id,
             record=record,
@@ -540,6 +822,39 @@ class CandidateA1TriageStoreTests(unittest.TestCase):
         self.assertEqual(binding.triage_evidence_id, record.evidence.evidence_id)
         self.assertEqual(binding.canonical_effect, "none")
         self.assertEqual(binding.mathematical_effect, "none")
+        self.assertFalse(
+            any(
+                item.candidate_id == record.candidate_ref.candidate_id
+                for item in self.store._list_open_mission_candidate_a1_bindings(
+                    "mission.1"
+                )
+            )
+        )
+
+        def retain_terminal_a1_route(connection, **kwargs):
+            if (
+                kwargs.get("family") == "candidate_a1"
+                and kwargs.get("scope") == projected_scope
+            ):
+                return stale_projected_descriptor
+            return current_dependency_lookup(connection, **kwargs)
+
+        with patch.object(
+            store_module,
+            "_current_dependency_lookup",
+            side_effect=retain_terminal_a1_route,
+        ):
+            with self.assertRaisesRegex(
+                WorkspaceIntegrityError,
+                "terminal Candidate A1 route remains",
+            ):
+                self.store._read_candidate_a1_binding(
+                    candidate_id=record.candidate_ref.candidate_id,
+                    candidate_revision=record.candidate_ref.revision,
+                    candidate_digest=record.candidate_ref.digest_sha256,
+                    require_current=False,
+                    require_open=False,
+                )
 
         ordinary_heads = self.store.list_mission_evidence_meaning_heads("mission.1")
         self.assertCountEqual(
@@ -584,6 +899,7 @@ class CandidateA1TriageStoreTests(unittest.TestCase):
             reconstructed.triage_disposition,
             CANDIDATE_A1_TRIAGE_INVALIDATED,
         )
+        reopened.verify_integrity()
         self.assertEqual(
             reopened.read_candidate_a1_triage_revision(
                 mission_id="mission.1",
@@ -596,8 +912,11 @@ class CandidateA1TriageStoreTests(unittest.TestCase):
 
     def test_admission_ready_stays_open_after_author_withdrawal(self) -> None:
         candidate_id = "candidate.admission-ready"
-        stored = self._commit_full_rh_candidate(candidate_id)
         support = self._commit_supporting_evidence("admission-ready")
+        stored = self._commit_full_rh_candidate(
+            candidate_id,
+            supporting_refs=(support,),
+        )
         reviewer = self._reviewer("admission-ready")
         record = prepare_candidate_a1_triage(
             candidate_ref=self._candidate_ref(stored),
@@ -630,6 +949,15 @@ class CandidateA1TriageStoreTests(unittest.TestCase):
         self.assertEqual(
             before_withdrawal.triage_disposition,
             CANDIDATE_A1_TRIAGE_ADMISSION_READY,
+        )
+        self.assertEqual(
+            tuple(
+                item.candidate_id
+                for item in self.store._list_open_mission_candidate_a1_bindings(
+                    "mission.1"
+                )
+            ),
+            (candidate_id,),
         )
 
         withdrawn = deep_thaw(stored["payload"])
@@ -667,7 +995,9 @@ class CandidateA1TriageStoreTests(unittest.TestCase):
         self.assertEqual(
             [
                 (item.candidate_id, item.candidate_revision, item.hold_lifecycle)
-                for item in self.store.list_mission_candidate_a1_bindings("mission.1")
+                for item in self.store._list_open_mission_candidate_a1_bindings(
+                    "mission.1"
+                )
                 if item.candidate_id == candidate_id
             ],
             [(candidate_id, record.candidate_ref.revision, "open")],

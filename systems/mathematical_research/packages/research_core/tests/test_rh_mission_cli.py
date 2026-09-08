@@ -2188,7 +2188,43 @@ class RhMissionCliTests(unittest.TestCase):
             "grant_id": "a" * 64,
             "assignment_id": "b" * 64,
         }
-        delegated_request = _request("orient", {})
+        delegated_requests = (
+            _request(
+                "retrieve",
+                {
+                    "mode": "history_inventory",
+                    "purpose": "Page the granted fixed-cut retained history.",
+                    "page_size": 25,
+                },
+            ),
+            _request(
+                "retrieve",
+                {
+                    "mode": "history_search",
+                    "purpose": "Search the granted fixed-cut retained history.",
+                    "query": "retained bridge",
+                    "fields": ["content"],
+                },
+            ),
+            _request(
+                "retrieve",
+                {
+                    "mode": "history_read",
+                    "purpose": "Read one exact granted historical owner.",
+                    "ids": ["branch:branch.history@1"],
+                    "include_raw_bodies": False,
+                },
+            ),
+            _request(
+                "retrieve",
+                {
+                    "mode": "history_traverse",
+                    "purpose": "Traverse one exact granted historical edge.",
+                    "ids": ["branch:branch.history@1"],
+                    "relationship_kinds": ["revision_predecessor"],
+                },
+            ),
+        )
         delegated_binding = {
             "rootThreadId": "thread.root",
             "executiveEpochId": epoch_handle,
@@ -2196,6 +2232,7 @@ class RhMissionCliTests(unittest.TestCase):
             "parentThreadId": "thread.root",
             "depth": 1,
             "turnId": "turn.history.1",
+            "grantId": "a" * 64,
         }
         grant_owner_binding = {
             "project_id": "project.rh",
@@ -2209,15 +2246,16 @@ class RhMissionCliTests(unittest.TestCase):
         delegated_owner_binding = {
             **grant_owner_binding,
             "actual_child_thread_id": "thread.history",
+            "expected_grant_id": "a" * 64,
         }
         delegated_result = {
             "schema_version": TOOL.MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
-            "operation": "orient",
+            "operation": "retrieve",
             "status": "completed",
             "result": {
                 "view": "historical",
                 "purpose": "Orient the bounded historical assignment.",
-                "mode": "orient",
+                "mode": "history_inventory",
                 "project_commit_cut": 7,
                 "source_families": ["branches", "evidence"],
                 "raw_body_policy": "metadata_only",
@@ -2301,7 +2339,9 @@ class RhMissionCliTests(unittest.TestCase):
                         {"request": request, "grant": grant, "binding": binding},
                     )
                 )
-                return delegated_result
+                response = json.loads(json.dumps(delegated_result))
+                response["result"]["mode"] = request["input"]["mode"]
+                return response
 
         exit_code, result = self._run_bridge(
             _bridge_request(
@@ -2313,19 +2353,32 @@ class RhMissionCliTests(unittest.TestCase):
         self.assertEqual(exit_code, 0, result)
         self.assertEqual(result["data"], grant)
 
-        exit_code, result = self._run_bridge(
-            _bridge_request(
-                "execute_delegated_read",
-                {
-                    "request": delegated_request,
-                    "grant": grant,
-                    "binding": delegated_binding,
-                },
-            ),
-            Facade(),
-        )
-        self.assertEqual(exit_code, 0, result)
-        self.assertEqual(result["data"], delegated_result)
+        for delegated_request in delegated_requests:
+            with self.subTest(mode=delegated_request["input"]["mode"]):
+                self.assertEqual(
+                    TOOL.deep_thaw(
+                        TOOL.validate_historical_read_request(delegated_request)
+                    ),
+                    delegated_request,
+                )
+                with self.assertRaises(TOOL.MissionOperationContractError):
+                    TOOL.validate_semantic_request(delegated_request)
+                exit_code, result = self._run_bridge(
+                    _bridge_request(
+                        "execute_delegated_read",
+                        {
+                            "request": delegated_request,
+                            "grant": grant,
+                            "binding": delegated_binding,
+                        },
+                    ),
+                    Facade(),
+                )
+                self.assertEqual(exit_code, 0, result)
+                self.assertEqual(
+                    result["data"]["result"]["mode"],
+                    delegated_request["input"]["mode"],
+                )
         self.assertEqual(
             calls,
             [
@@ -2333,15 +2386,37 @@ class RhMissionCliTests(unittest.TestCase):
                     "grant",
                     {"request": grant_request, "binding": grant_owner_binding},
                 ),
-                (
-                    "read",
-                    {
-                        "request": delegated_request,
-                        "grant": grant,
-                        "binding": delegated_owner_binding,
-                    },
+                *(
+                    (
+                        "read",
+                        {
+                            "request": delegated_request,
+                            "grant": grant,
+                            "binding": delegated_owner_binding,
+                        },
+                    )
+                    for delegated_request in delegated_requests
                 ),
             ],
+        )
+
+        missing_grant_identity = json.loads(
+            json.dumps(
+                {
+                    "request": delegated_requests[0],
+                    "grant": grant,
+                    "binding": delegated_binding,
+                }
+            )
+        )
+        del missing_grant_identity["binding"]["grantId"]
+        exit_code, result = self._run_bridge(
+            _bridge_request("execute_delegated_read", missing_grant_identity),
+            Facade(),
+        )
+        self.assertEqual(exit_code, 1)
+        self.assertEqual(
+            result["errors"][0]["code"], "mission_host_bridge_request_invalid"
         )
 
         wrong_child = json.loads(
@@ -3361,7 +3436,7 @@ class RhMissionCliTests(unittest.TestCase):
     def test_host_snapshot_canonical_source_is_read_only_private_open_dependency(self) -> None:
         calls = []
         source = {"repo_root": str(REPO_ROOT.parent / ("b" * 40)), "release_sha": "b" * 40}
-        snapshot = {"schema_version": "mathematical_research.mission_host_snapshot.v1", "reconstruction": {"private": "unchanged"}, "executive_orientation": _orientation_result()["result"]["orientation"], "host_recovery_facts": {"checkpoint_project_commit": None, "observed_project_commit": 1, "terminal_epochs": [], "failed_output_attention": {"state": "none", "capture_count": 0, "artifact_count": 0, "retrieve_call": None}}}
+        snapshot = {"schema_version": "mathematical_research.mission_host_snapshot.v2", "current_state": {"private": "unchanged"}, "executive_orientation": _orientation_result()["result"]["orientation"]}
         facade = SimpleNamespace(host_snapshot=lambda: calls.append("snapshot") or snapshot)
         with patch.object(TOOL, "load_canonical_snapshot") as loaded, patch.object(TOOL.MissionInterface, "open", return_value=facade) as opened:
             result = TOOL._dispatch_host_bridge_attempt(workspace_root="C:\\rh-mission\\workspace", project_id="project.rh", mission_id="mission.1", action="host_snapshot", payload={"canonical_source": source})
@@ -3428,9 +3503,18 @@ class RhMissionCliTests(unittest.TestCase):
         selected_bytes.write_bytes(fixture.canonical.authorized_path.read_bytes())
         snapshot = run("host_snapshot", {"canonical_source": {"repo_root": str(selected_root), "release_sha": selected_sha}})
         validate_mission_host_snapshot(snapshot)
-        self.assertEqual(snapshot["reconstruction"], deep_thaw(fixture.interface.reconstruct()))
+        self.assertEqual(
+            snapshot["current_state"]["schema_version"],
+            "mathematical_research.mission_host_current_state.v1",
+        )
+        self.assertEqual(
+            snapshot["current_state"]["latest_executive_epoch"],
+            deep_thaw(fixture.interface.reconstruct())["latest_executive_epoch"],
+        )
         self.assertEqual(snapshot["executive_orientation"], deep_thaw(fixture.interface.executive_orientation()))
-        self.assertEqual(snapshot["host_recovery_facts"]["canonical_authority"]["source_commit"], "a" * 40)
+        self.assertEqual(snapshot["current_state"]["canonical_authority"]["source_commit"], "a" * 40)
+        self.assertNotIn("reconstruction", snapshot)
+        self.assertNotIn("host_recovery_facts", snapshot)
 
     def test_host_bridge_requires_the_mapped_owner_method_to_be_callable(self) -> None:
         request = _bridge_request("reconstruct", {})

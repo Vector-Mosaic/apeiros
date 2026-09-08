@@ -109,6 +109,7 @@ export interface DelegatedReadBinding extends ExecutiveEpochBinding {
   parentThreadId: string
   depth: number
   turnId: string
+  grantId: string
 }
 
 export interface CandidateA1ReviewBinding extends ExecutiveEpochBinding {
@@ -669,6 +670,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         parentThreadId: binding.parentThreadId,
         depth: binding.depth,
         turnId: binding.turnId,
+        grantId: binding.grantId,
       },
     }, signal)
   }

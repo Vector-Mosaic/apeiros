@@ -38,13 +38,20 @@ class FullAuditIndexTests(unittest.TestCase):
         self.fixture.grow_to(10)
 
     def test_full_audit_validates_journal_chain_once(self):
-        with patch.object(
-            store_module, "_validated_transition_journal_chain",
-            wraps=store_module._validated_transition_journal_chain,
-        ) as chain:
+        with (
+            patch.object(
+                store_module, "_validated_transition_journal_chain",
+                wraps=store_module._validated_transition_journal_chain,
+            ) as chain,
+            patch.object(
+                store_module, "_closure_security_scope_index",
+                wraps=store_module._closure_security_scope_index,
+            ) as security_scope,
+        ):
             report = self.fixture.store.verify_integrity()
         self.assertEqual(report.current_project_commit, 10)
         self.assertEqual(chain.call_count, 1)
+        self.assertEqual(security_scope.call_count, 1)
 
     def test_all_exact_auxiliary_origins_reuse_one_validated_chain(self):
         with self.fixture.store._connection(read_only=True) as connection:
@@ -114,6 +121,54 @@ class FullAuditIndexTests(unittest.TestCase):
         reopened = WorkspaceStore.open(self.fixture.paths)
         with self.assertRaisesRegex(WorkspaceIntegrityError, "annotation current head differs"):
             reopened.verify_integrity()
+
+    def test_reused_audit_index_authenticates_historical_evidence_without_timestamp_rescans(self):
+        digests = self._advance_mutable_heads(1)
+        digests = self._advance_mutable_heads(2, *digests)
+        self._advance_mutable_heads(3, *digests)
+        with self.fixture.store._connection(read_only=True) as connection:
+            connection.execute("BEGIN")
+            with patch.object(
+                store_module,
+                "_validated_journal_index",
+                wraps=store_module._validated_journal_index,
+            ) as build_index:
+                index = store_module._validated_journal_index(
+                    connection,
+                    project_id=self.fixture.store.project_id,
+                )
+                token = store_module._ACTIVE_AUDIT_JOURNAL_INDEX.set(index)
+                statements = []
+                connection.set_trace_callback(statements.append)
+                try:
+                    rows = tuple(
+                        connection.execute(
+                            "SELECT * FROM evidence_item_revision "
+                            "WHERE evidence_id = 'evidence.audit-head' "
+                            "ORDER BY revision"
+                        )
+                    )
+                    origins = tuple(
+                        store_module._require_historical_evidence_revision_origin(
+                            connection,
+                            project_id=self.fixture.store.project_id,
+                            row=row,
+                        )
+                        for row in rows
+                    )
+                finally:
+                    connection.set_trace_callback(None)
+                    store_module._ACTIVE_AUDIT_JOURNAL_INDEX.reset(token)
+            self.assertEqual(build_index.call_count, 1)
+            self.assertEqual(len(origins), 3)
+            self.assertEqual(len(set(origins)), 3)
+            self.assertFalse(
+                any(
+                    "JSON_EACH(J.AUXILIARY_WRITES_JSON)" in statement.upper()
+                    for statement in statements
+                ),
+                statements,
+            )
 
     def test_full_audit_rejects_unrelated_evidence_head_commit_corruption(self):
         self._advance_mutable_heads(1)
@@ -202,11 +257,13 @@ class FullAuditIndexTests(unittest.TestCase):
             WorkspaceStore.open(self.fixture.paths)
 
     def test_old_delta_digest_binding_rejects_coordinated_checksum_forgery(self):
-        self._forge_branch_bytes_and_all_uncommitted_checksums("branch.root6.000004")
+        reference = self.fixture.branches[0]
+        self._forge_branch_bytes_and_all_uncommitted_checksums(
+            reference.object_id.value
+        )
         reopened = WorkspaceStore.open(self.fixture.paths)
         with self.assertRaisesRegex(WorkspaceIntegrityError, "journaled typed revision digest binding mismatch"):
             reopened.verify_integrity()
-        reference = self.fixture.branches[0]
         with self.assertRaises(WorkspaceIntegrityError):
             reopened.get_revision(reference)
         with self.assertRaises(WorkspaceIntegrityError):
@@ -238,7 +295,7 @@ class FullAuditIndexTests(unittest.TestCase):
                 "SELECT ?, byte_length, media_type, encoding, integrity_state, availability_state, "
                 "?, first_verified_at, last_verified_at, quarantine_state, quarantine_reason "
                 "FROM blob LIMIT 1",
-                ("b" * 64, "cas/sha256/bb/" + "b" * 64),
+                ("b" * 64, "cas/sha256/bb/" + "b" * 62),
             )
             connection.commit()
         reopened = WorkspaceStore.open(self.fixture.paths)
@@ -348,6 +405,81 @@ class FullAuditIndexTests(unittest.TestCase):
             )
             with self.assertRaises(WorkspaceIntegrityError):
                 self.fixture.store.verify_integrity()
+
+    def test_security_scope_parser_rejects_noncanonical_duplicate_and_malformed_state(self):
+        with closing(sqlite3.connect(self.fixture.paths.database)) as connection:
+            connection.row_factory = sqlite3.Row
+            self._insert_security_scope(connection, 0)
+            valid_scope = store_module.loads_strict_json_object(
+                str(
+                    connection.execute(
+                        "SELECT exact_scope_json FROM deletion_directive "
+                        "WHERE directive_id = 'security.directive.0'"
+                    ).fetchone()[0]
+                )
+            )
+            scenarios = (
+                (
+                    "duplicate-blob",
+                    "UPDATE deletion_directive SET exact_scope_json = ? "
+                    "WHERE directive_id = 'security.directive.0'",
+                    (
+                        store_module.canonical_payload(
+                            {
+                                **valid_scope,
+                                "blob_sha256s": [
+                                    valid_scope["blob_sha256s"][0],
+                                    valid_scope["blob_sha256s"][0],
+                                ],
+                            }
+                        ).text,
+                    ),
+                ),
+                (
+                    "malformed-evidence-reference",
+                    "UPDATE deletion_directive SET exact_scope_json = ? "
+                    "WHERE directive_id = 'security.directive.0'",
+                    (
+                        store_module.canonical_payload(
+                            {
+                                **valid_scope,
+                                "evidence_references": [["security.evidence.0"]],
+                            }
+                        ).text,
+                    ),
+                ),
+                (
+                    "noncanonical-directive-json",
+                    "UPDATE deletion_directive SET exact_scope_json = ? "
+                    "WHERE directive_id = 'security.directive.0'",
+                    (
+                        '{"reason": "Exact synthetic security disposition.", '
+                        '"blob_sha256s": ["' + valid_scope["blob_sha256s"][0]
+                        + '"], "evidence_references": [["security.evidence.0", 1]]}',
+                    ),
+                ),
+                (
+                    "malformed-tombstone-reason",
+                    "UPDATE evidence_tombstone SET reason_json = ? "
+                    "WHERE tombstone_id = 'security.tombstone.0'",
+                    (
+                        store_module.canonical_payload(
+                            {"reason_sha256": "a" * 64, "extra": True}
+                        ).text,
+                    ),
+                ),
+            )
+            for name, sql, parameters in scenarios:
+                with self.subTest(corruption=name):
+                    connection.execute("SAVEPOINT malformed_security")
+                    connection.execute(sql, parameters)
+                    with self.assertRaisesRegex(
+                        WorkspaceIntegrityError,
+                        "not an exact typed record",
+                    ):
+                        store_module._closure_security_scope_index(connection)
+                    connection.execute("ROLLBACK TO malformed_security")
+                    connection.execute("RELEASE malformed_security")
 
 
     def test_retained_genesis_heads_survive_cutover_and_schema10_migration(self):

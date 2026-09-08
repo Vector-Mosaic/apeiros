@@ -595,6 +595,7 @@ class SuccessorWorkspaceWriterTests(unittest.TestCase):
                 predecessor_checkpoint=None,
                 authoring_epoch_id=self.executive_epoch_id,
                 project_commit=expected_commit,
+                schema_version=1,
             )
 
         chain = self.store.read_executive_epoch_events(

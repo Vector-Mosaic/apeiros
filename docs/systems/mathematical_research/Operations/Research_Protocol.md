@@ -57,13 +57,14 @@ gate. The loop follows mathematical decision relevance.
 
 At the beginning of an Epoch or after a material result, use `orient` to view:
 
-- the canonical RH target and current dependency gap;
+- the canonical RH target;
 - current Mission purpose and proof standard;
-- Strategy and selected or rejected bets;
-- active, dormant, failed, related, and revival-eligible Branches;
-- Candidates, Candidate A1 holds, Evidence, Context, and open questions;
-- exact owner deltas since the checkpoint; and
-- a derived opportunity portfolio.
+- the current Strategy and its exact selected one-hop ground;
+- compact Mission/Strategy-root checkpoint continuity and unresolved-pointer
+  attention;
+- OPEN Candidate A1, admitted-result, and selected formal attention; and
+- deliberate retrieval calls for any wider owner, Branch, Evidence, Context,
+  capture, historical, hook, or portfolio material actually needed.
 
 The opportunity portfolio is a disposable comparison view, not a queue. It may
 include:
@@ -217,10 +218,11 @@ then read only the exact selected artifacts. `orient` refreshes current
 Executive orientation; it is neither a Capture nor an all-owner inventory.
 These are ordinary owner reads, not schema probes or a mandatory refresh ritual.
 
-When `host_continuity.retained_unintegrated_outputs.state` is `"present"`, follow
-its accompanying `retrieve_call` only when nonnull, and inspect the relevant
-retained output before repeating, abandoning or relying on that work. A `"none"`
-state or the container's mere existence does not call for retained-output work.
+When `host_continuity.capture_recovery_required` contains an unresolved notice,
+resolve only that exact notice before repeating, abandoning or relying on its
+affected work. Historical failures and retained output remain available through
+deliberate exact retrieval when an affected decision depends on them; routine
+launch does not enumerate the failed interval.
 
 Then use `interpret_material` to state exact scope, meaning, strength,
 limitations, and significance. Group by independently correctable mathematical
@@ -359,26 +361,18 @@ research.
 
 ## Checkpoint and successor
 
-Checkpoint when a concise reconstruction will preserve a consequential
-frontier, before an intentional handoff, or before a risky operational stop.
-The checkpoint should contain:
-
-- current owner heads;
-- strongest relevant Evidence and exact objections;
-- live and dormant Branch posture;
-- Candidate and Candidate A1 state;
-- causal Strategy and serious alternatives;
-- unresolved questions and discriminators;
-- risks and known omissions;
-- next reassessment; and
-- invalidation/reversal conditions.
-
-It is not a transcript, receipt set, hash inventory, worker census, or
-completed-epoch attestation.
-
-A fresh Executive Epoch begins undecided and reconstructs from these facts. It
-independently decides whether to continue, revise, redirect, or close
-out.
+Checkpoint when compact continuity anchors and unresolved pointers will
+preserve a consequential handoff, before an intentional handoff, or before a
+risky operational stop. First persist Evidence, Branch posture, Candidate/A1
+state, causal Strategy, alternatives, risks, omissions, reassessment, and
+invalidation meaning in their true owners. The model-facing `checkpoint` input
+remains empty; the owner writes only checkpoint-v2 Mission/Strategy roots,
+unresolved pointers, predecessor, authoring Epoch, and exact project cut.
+Transitive owner, causal-pointer, and pending-capture views are explicit
+retrieval materializations, not stored checkpoint fields. A checkpoint is not a
+transcript, receipt set, hash inventory, worker census, or completed-epoch
+attestation. A fresh Executive Epoch begins undecided from bounded orientation
+and retrieves additional exact facts only as needed.
 
 ## Potential proof or disproof
 

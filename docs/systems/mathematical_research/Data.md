@@ -80,9 +80,11 @@ because another owner advanced. Read-only panoramas and opportunity portfolios
 are regenerated from current heads and are not persisted as authority.
 
 Executive orientation is likewise an unpersisted read projection, not a new
-owner or index. The private same-snapshot wrapper retains the complete
-`direct_mission_reconstruction.v4` beside narrow model orientation and private
-Host recovery facts. Root collection pages reuse retained revision/journal
+owner or index. The private same-snapshot `mission_host_snapshot.v2` wrapper
+contains bounded `mission_host_current_state.v1` beside narrow model orientation.
+Complete `direct_mission_reconstruction.v4` remains a separate explicit
+fetch/forensic result and is not built for routine current, launch, or resume.
+Root collection pages reuse retained revision/journal
 history for an exact first-page cut; transient Host-owned cursor signing keys
 are transport mechanics and are neither Store state nor model authority.
 
@@ -93,11 +95,22 @@ canonical-authority digest, predecessor commit number/root digest, and
 predecessor/current transition-head digests. Predecessor fields and the
 transition head are null at genesis. There is no owner, Evidence, revision,
 auxiliary, capture, lifecycle, retained-head, or CAS inventory in this body.
+Its exact formula is `SHA256(ASCII("mathematical_research.workspace_root.v6")
+|| 0x00 || canonical_json_bytes(body))`, where `body` has exactly the ten keys
+`root_digest_version=6`, `project_id`, `operating_mode="mission_runtime"`,
+`schema_contract`, `project_commit_no`, `canonical_authority_digest`,
+`predecessor_project_commit_no`, `predecessor_root_digest`,
+`predecessor_transition_head_digest`, and `transition_head_digest`.
+`schema_contract` has exactly `schema_version=10`, `migration_set_digest`, and
+`schema_object_digest`; the separator is one NUL byte and canonical JSON fixes
+member ordering and encoding.
 The current transition digest binds the request, changed-head references,
 auxiliary and Evidence-head deltas, authorization, writer, command, canonical
-effect, predecessor transition, and timestamp. Root6 commits this transition
-history; only the complete audit establishes that all retained rows still
-match it.
+effect, predecessor transition, and timestamp. Root6 commits that one current
+transition and its predecessor chain, not a serialization of accumulated
+history. The current-dependency root/count enter through the transition-head
+digest rather than direct root fields. Only the complete audit establishes that
+all retained rows still match the chain.
 
 For root6 transitions, the existing journal also stores canonical
 `changed_head_rows_json`: the ordered changed revision references and their
@@ -122,34 +135,45 @@ canonical JSON. Each node hashes
 `mathematical_research.current_dependency.node.v1\0` plus canonical JSON of
 project ID, key, family, scope, state digest, height, and its nullable left/right
 `(scope_key, digest, height)` summaries. The empty root is SHA-256 of
-`mathematical_research.current_dependency.empty.v1\0`. Its five closed families
+`mathematical_research.current_dependency.empty.v1\0`. Its closed families
 are:
 
 - `a2_scope`: one scope ID to the sorted open-A2 hold descriptors and exact
   hold/alert row digests;
-- `security_evidence` and `security_blob`: one exact Evidence revision or Blob
-  digest to the sorted tombstone IDs that govern it;
+- `security_evidence`: one permanently disposed exact Evidence revision to the
+  sorted tombstone IDs that govern it;
+- `security_blob`: one Blob digest to sorted tombstone IDs only while the
+  governing directive remains active;
 - `security_tombstone`: one tombstone ID to its exact directive, tombstone,
   unavailable Evidence revision, and ordered Blob-link row digests; and
+- `candidate_a1`: one exact Mission/Candidate/revision/digest scope to the
+  Candidate row, package, alert, and hold identities and row digests;
+- `candidate_a1_mission`: one always-present Mission scope to its exact count of
+  currently OPEN Candidate-A1 routes; and
 - `mission_continuity`: one Mission ID to the latest Executive-Epoch tail,
-  active Epoch identity when any, and latest checkpoint anchor.
+  active Epoch identity when any, and latest checkpoint anchor; and
+- `inherited_current_head`: one migrated typed owner identity to the exact
+  immutable source-frontier member while it remains the selected current head.
 
 Routine membership and nonmembership traverse only a keyed authenticated path.
 A positive result then validates the exact durable rows named by that state; a
 negative result is accepted only when the committed path reaches an empty child.
 The verified schema9/root5→schema10/root6 migration derives the complete initial
-set once. Current supported root6 writers update only touched Mission continuity
-members; retained legacy A2 and security state has no new writer route. Full
+set once, including every operative A1 route and one Mission count. Current
+supported root6 writers update touched Mission continuity and Candidate-A1
+route/count members in the same transaction as their authoritative writes;
+they also remove an inherited-head marker when its root6 successor advances.
+Retained legacy A2 and security state has no new writer route. Full
 `verify_integrity()` validates the complete tree and independently rederives the
 closed set from durable rows, rejecting missing, extra, duplicate, altered, or
 wrongly resolved members.
 
-Still-current typed heads inherited at project commit zero use the immutable
+Typed heads current at the schema9 source cut use the immutable
 `workspace_root_transition_retained_head` child of the existing schema10 root
-transition. Verified offline9→10 migration captures precisely those heads and
-their exact revision-one rows; its existing journal authorization commits
+transition. Verified offline9→10 migration captures the complete frontier at
+each head's actual revision and source project commit; its existing journal authorization commits
 `retained_head_root` and `retained_head_count`. Each child binds transition ID,
-kind, object ID, revision, source project commit zero, payload digest, full
+kind, object ID, revision, source project commit, payload digest, full
 revision-row digest, zero-based ordinal, and canonical proof JSON.
 The composite primary key is `(transition_id, kind, object_id)`; transition and
 ordinal are also unique. There is no ordinary writer route for this projection.
@@ -166,9 +190,13 @@ SHA-256 of `mathematical_research.retained_head.empty.v1\0`. Proof JSON is
 are derived from ordinal/count rather than repeated in each proof; duplicated
 odd-level siblings must equal the current hash.
 
-Routine target/dependency checks select one binding, validate the existing
-transition with direct indexed lookups, and verify one proof in logarithmic
-binding-count work independent of retained history. Full audit reconstructs
+Routine target/dependency checks authenticate the current
+`inherited_current_head` AVL member, select its immutable binding, validate the
+existing transition with direct indexed lookups, and verify one proof in
+`O(log N_current_dependency) + O(log R_migration)` work plus indexed point
+lookups, independent of later retained-history cardinality `H`. Advancing the
+typed head removes only the current marker; the
+immutable migration frontier remains. Full audit reconstructs
 the authenticated root5 source once, derives its inherited current-head set,
 and requires exact equality of every child field and proof, including bindings
 whose heads subsequently advanced. Native root6 has no transition, witness, or
@@ -182,13 +210,15 @@ project-commit lookup indexes on
 `transition_journal(project_commit_no)` and
 `command_result(project_commit_no)`, plus current canonical-target, capture-origin,
 exact Candidate-revision origin, Executive-Epoch boundary, prior-checkpoint,
-Candidate/artifact, closure-root, and Evidence security
+Candidate/artifact, Candidate-A1 Mission-route, closure-root, and Evidence security
 dependency selectors at those existing owners. The one schema9/root5→schema10/root6
 transition uses `workspace_root_contract_transition`; prior migrations and
 historical mathematical bytes remain unchanged. No second journal, transition
 registry, audit cache, freshness record, or periodic audit owner is added. The
 [Store trust boundary](Subsystems/research_workspace/Architecture.md#store-current-trust-and-complete-audit)
 defines routine open, exact operation access, and complete audit separately.
+
+[Private operational or separate-project material omitted.]
 
 ## Historical advisory Context and fixed-cut reads
 
@@ -217,15 +247,18 @@ Context/grant envelope containing the exact project-commit read cut. Keeping
 the cut in that derived envelope avoids requiring Context to contain the commit
 that creates itself.
 
-The implementation reuses the existing Store, immutable revisions, CAS
-facts, owner references, and authoritative journal origins. Each delegated
-read opens a short verified Store snapshot, reconstructs the fixed cut, and
-exposes only revisions or captures whose authoritative origin is at or before
-that cut, including retired or headless history within scope. Later executive
-writes remain invisible to the grant. Deterministic Store scanning supplies
-paged inventory, search, exact reads, one-hop explicit relationship traversal,
-and a stable continuation cursor that is valid only with the same injected
-grant, query, and cut. Results carry exact handles, trust and match/edge
+The implementation reuses the existing Store, immutable revisions, CAS facts,
+owner references, and authoritative journal origins. Each delegated read opens
+a short verified Store snapshot and exposes only records whose authenticated
+origin is at or before the grant cut. Native root6 inventory and search use v2
+retained-key seek continuation, although search may scan its complete authorized
+candidate scope. Exact versioned reads authenticate only selected rows and
+origins. Traversal authenticates, materializes, and sorts its complete selected
+one-hop target set before slicing pages and emits its native v1 integer
+continuation. Revisionless selectors, schema9/root5, migrated root5 historical
+rows, and explicit legacy compatibility routes retain exhaustive fallback; an
+integer cursor by itself does not select that fallback.
+Later executive writes remain invisible to the grant. Results carry exact handles, trust and match/edge
 provenance, cut and scope, continuation, omissions, and bounded coverage
 meaning.
 
@@ -236,10 +269,14 @@ revocation removes future read authority, not that existing conversation
 history. Raw-body authorization therefore accepts the current thread-retention
 boundary as well as the grant's source and egress boundaries.
 
-This implementation adds no SQLite migration, second Store, historical service, FTS
-database, vector index, global graph, all-pairs scan, queue, ledger, or
-persisted advisory-role entity. Physical schema and owner authority remain
-unchanged; deployment and live activation remain separate decisions.
+Migration `0010` adds ordinary indexes for these existing authoritative rows;
+they are not another historical witness or query-state owner. The implementation
+adds no second Store, historical service, FTS database, vector index, global graph, all-pairs scan, queue, ledger, or
+persisted advisory-role entity. The physical schema changes only through
+migration `0010`'s root-contract widening, retained-head and current-dependency
+projections, journal commitment columns, nullable Evidence-origin field, and
+ordinary indexes; owner authority remains unchanged. Deployment and live
+activation remain separate decisions.
 
 ## Raw capture and Evidence CAS
 
@@ -279,10 +316,12 @@ Unrelated owner state does not depend on notice resolution. A Candidate or
 Admission case binds only exact material it actually relies upon, so additional
 unresolved notices do not enlarge that case or its readiness obligations.
 
-Availability requires committed metadata, a complete closure, and verified
-readback. Missing, corrupt, deleted, or quarantined content remains represented
-but cannot be used as available Evidence. Repair or replacement creates new
-facts; it does not silently change historical bytes.
+Availability requires committed metadata, a complete closure, verified
+readback, and absence of a governing security disposition. Missing, corrupt,
+deleted, quarantined, or security-disposed content remains represented but
+cannot be used as ordinary Evidence. Closing a directive releases an otherwise
+valid shared Blob while its exact Evidence tombstone remains permanent. Repair
+or replacement creates new facts; it does not silently change historical bytes.
 
 Recovery readback is compact by default. An exact retrieval handle emitted by
 that reconstruction can select a complete current owner document or one

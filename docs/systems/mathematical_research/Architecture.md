@@ -216,29 +216,31 @@ originate or rank Strategy,
 construct mathematical worker assignments, interpret Evidence, summarize a new
 research direction, choose continuation, or declare conclusions.
 
-Each epoch reads the durable Mission and every relevant current Branch,
-Strategy, Context, Evidence, Candidate, objection, and predecessor-checkpoint
-revision. A **Continuation Checkpoint** is an immutable, proof-neutral cut over
-exact owner revisions and pending captured material plus one Store
-project-commit cursor. It points to owner-authored causal connections explaining
-why references matter; it never authors or copies that explanation, ranks a
-strongest subset, inventories every owner, carries a disposition or progress
-verdict, dumps a transcript, or becomes a second Strategy, failure, Context, or
-truth ledger. Semantic state persists in its owners before checkpoint time, so
-checkpoint failure cannot erase already committed mathematics. The Store
-transition journal is factual recovery substrate; best-effort observability
-events are not checkpoint authority.
+Each epoch opens from bounded current Mission/Strategy orientation, selected
+ground and attention, the latest compact Epoch/checkpoint anchors, and current
+capture-recovery notices. Root `orient` does not read every current Branch,
+Context, Evidence, Candidate, objection, or retained revision. A schema-v2
+**Continuation Checkpoint** is an immutable, proof-neutral nine-field cut:
+`schema_version`, `kind`, `checkpoint_id`, `mission_root`, `strategy_root`,
+`unresolved_pointers`, `predecessor_checkpoint`, `authoring_epoch_id`, and
+`project_commit`. It never ranks a strongest subset, inventories every owner,
+carries a disposition or progress verdict, dumps a transcript, or becomes a
+second Strategy, failure, Context, or truth ledger. Semantic state persists in
+its owners before checkpoint time, so checkpoint failure cannot erase already
+committed mathematics. The Store transition journal is factual recovery
+substrate; best-effort observability events are not checkpoint authority.
 
-Recovery composes the last valid checkpoint, every current owner head, exact
-historical revisions needed to interpret them, and the complete factual
-post-checkpoint interval. Captured-but-uninterpreted material remains pending;
-interpreted-but-unsynthesized relations remain unresolved; process death
-invents no mathematical or Strategy meaning. A fresh successor receives new
-authority, opens undecided, and reconstructs through a decision-shaped Executive orientation
-plus lossless exact retrieval without requiring or initially importing the
-predecessor transcript. It may continue, revise, collide, synthesize, or stop
-through ordinary owner operations; no mandatory opening disposition gates
-research.
+Explicit recovery or retrieval may compose the last valid checkpoint, required
+current and historical owner revisions, and the complete factual post-checkpoint
+interval. The checkpoint's transitive owner references, Strategy causal
+pointers, and pending-capture locators are deterministic cut-scoped views, not
+persisted checkpoint fields. Captured-but-uninterpreted material remains
+pending; interpreted-but-unsynthesized relations remain unresolved; process
+death invents no mathematical or Strategy meaning. A fresh successor receives
+new authority, opens undecided, and uses bounded Executive orientation plus
+deliberate lossless retrieval without initially importing the predecessor
+transcript. It may continue, revise, collide, synthesize, or stop through
+ordinary owner operations; no mandatory opening disposition gates research.
 
 The Host may expose factual liveness, integrity, provider-capacity, resource,
 containment, cancellation, and uncertain-effect state. It cannot infer semantic
@@ -350,9 +352,11 @@ Storage reads, identity construction, hashing, encoding, clocks, custody,
 revision lookup, and other mechanical substeps do not become model obligations
 when they support no separate research judgment. Controllers inject those
 facts, validate expected heads and authority, and persist idempotently; the
-executive supplies meaning. `checkpoint` is controller-constructed from exact
-owner heads and pending captured material rather than model-authored empty
-forms. Opening an epoch, preserving native material, emergency fencing, and
+executive supplies meaning. `checkpoint` is controller-constructed as the exact
+nine-field schema-v2 cut after unresolved pointers have been identified; its
+owner closure, causal pointers, and pending-capture locators remain explicit
+cut-scoped retrieval views rather than persisted fields. Opening an epoch,
+preserving native material, emergency fencing, and
 concrete process stopping remain owner operations rather than semantic-console
 acts.
 
@@ -459,7 +463,7 @@ inference, the implementation defaults to a narrow same-owner alias such as
 `rh_mission_history` unless a focused protocol probe proves the same-name
 projection safe. Tool visibility is never authority.
 
-Delegated `orient` is an input-free, authorization-scoped panorama. At the
+Delegated `orient` is an input-free, authorization-scoped current lens. At the
 grant's fixed cut it presents the current question, bottleneck, definitions,
 proof boundary, portfolio, exclusions, exact Context, authorized source
 families, declared omissions, and retrieval routes. It must not seed the
@@ -474,11 +478,18 @@ bounded meaning of any coverage claim.
 Failed routes, residue, recombination interfaces, revival conditions, and
 reconsideration hooks remain fields of existing owners. Retrieval derives
 relationships on demand from those owners and immutable source/capture facts.
-The first implementation uses deterministic Store scanning and stable cursors
-bound to the same caller, grant, query, and cut;
-it adds no HistoricalRecovery entity, FTS database, vector index, global graph,
-all-pairs scan, second Store, queue, monitor, ledger, or automatic Strategy
-mutation.
+Native root6 inventory and search use retained-key seek continuation, although
+search may scan its complete authorized candidate scope. Exact versioned reads
+authenticate only selected rows and journal origins. One-hop traversal
+authenticates, materializes, and sorts its complete selected target set before
+page slicing and emits its native v1 integer continuation. Revisionless
+selectors, schema9/root5, migrated root5 historical rows, and explicit legacy
+compatibility routes retain exhaustive fallback; an integer cursor alone does
+not select that fallback.
+Every continuation remains bound to the same caller, grant, query and cut. The
+route adds no HistoricalRecovery entity, FTS database, vector index, global
+graph, all-pairs scan, second Store, queue, monitor, ledger, or automatic
+Strategy mutation.
 
 A delegated historical Context distinguishes:
 
@@ -492,19 +503,21 @@ Only current dependencies become mutable Store-head guards. Historical Context
 v1 remains readable. The exact project-commit cut belongs to the derived
 delegated Context/grant envelope assembled after the Context revision commits,
 so Context need not contain the commit that creates itself. Each delegated read
-opens a short verified Store snapshot and reconstructs that cut from
-authoritative journal origins. Later executive writes remain invisible to the
-grant and are reconciled only when the executive integrates the advice. Raw
-historical bodies are available only when authorized and remain untrusted
-mathematical material, never instructions.
+opens a short verified Store snapshot. Native exact reads authenticate selected
+root6 rows and journal origins; inventory/search use seek continuation, while
+search may scan candidates and traversal materializes its selected one-hop set.
+Delegated historical orientation and explicit legacy compatibility routes may
+derive the exhaustive historical view. Later executive
+writes remain invisible to the grant and are reconciled only when the executive
+integrates the advice. Raw historical bodies are available only when authorized
+and remain untrusted mathematical material, never instructions.
 
-The current implementation does not yet expose this delegated projection,
-grant, fixed-cut inventory/search/traversal, or expanded Context form. Current
-workers remain unable to call the root console, and current `retrieve.search`
-remains a current-panorama substring search plus exact known-handle reads.
-[Status](Status.md) owns that gap. Current Contracts, Behavior, Data, Security,
-Testing, Research Protocol, and Host runbooks remain authoritative until the
-cross-system implementation and focused verification establish the target.
+Repository source exposes this delegated projection, server-held grant,
+fixed-cut inventory/search/read/traversal, and logical Context v2. The child
+still cannot call the root console, and the root's ordinary current
+`retrieve.search` contract remains distinct. [Status](Status.md) separates
+source implementation, deployed release, actual role use, and live
+qualification.
 
 ### Property-local failure, correction, and salvage
 
@@ -1025,10 +1038,10 @@ staged reasoning rather than silent truncation or a false completeness label.
 
 Temporary isolation is limited to a named independence or anti-anchoring purpose
 and is followed by full-context collision. A fresh successor excludes the
-predecessor transcript from its initial reconstruction while receiving the
-current Executive orientation and exact access to the complete durable semantic
-frontier and underlying Evidence. This is not a
-first-call gate; authorized research material remains retrievable when useful.
+predecessor transcript from its bounded current orientation. It receives compact
+checkpoint/Epoch anchors and deliberate exact retrieval/reconstruction access
+to the complete durable semantic frontier and underlying Evidence. This is not
+a first-call gate; authorized research material remains retrievable when useful.
 
 Definitions, normalizations, candidate hypotheses, program structure,
 dependency verdicts, applicable counterexamples, source corrections, or
@@ -1263,11 +1276,13 @@ the relation alters its causal comparison. A mere summary creates no state.
 
 ### O. Checkpoint, crash, and fresh successor
 
-A checkpoint references every decision-relied-on owner revision and pending
-captured item without copying their meaning. Crashes after capture, after one
-sibling interpretation, after Strategy commit, and after checkpoint commit
-reconcile without duplicate or invented semantics. A fresh successor receives
-an undecided purpose-shaped panorama, can retrieve exact current and historical
+A checkpoint persists the exact nine-field schema-v2 Mission/Strategy cut and
+current unresolved pointers without copying owner or capture meaning. Its
+transitive owner, causal-pointer, and pending-capture sections are explicit
+cut-scoped retrieval views. Crashes after capture, after one sibling
+interpretation, after Strategy commit, and after checkpoint commit reconcile
+without duplicate or invented semantics. A fresh successor receives bounded
+undecided orientation, can deliberately retrieve exact current and historical
 revisions, and can use or challenge the state without the predecessor
 transcript.
 
@@ -1531,8 +1546,9 @@ executable:
 1. independent owner heads retain Mission purpose, Context, raw observations,
    Evidence meaning, Candidates, Branch genealogy and exact failures, one
    Mission-wide causal Strategy, checkpoints, and optional formal Sessions;
-2. `orient` derives an opportunity portfolio from the actual frontier rather
-   than a fixed work queue;
+2. root `orient` projects bounded current Mission/Strategy direction, authored
+   serious opportunities, selected ground and attention; a delegated historical
+   `orient` may derive one scoped fixed-cut opportunity portfolio;
 3. the executive chooses deliberately different branch researchers, each of
    which may create and synthesize an adaptive leaf-helper portfolio, without a
    lifetime worker-count ceiling;
@@ -1546,8 +1562,9 @@ executable:
 6. `synthesize` combines results across successful and failed branches;
 7. `record_strategy` updates both the mathematical frontier decision and the
    search policy, including creativity treatment and serious alternatives; and
-8. a fresh successor reconstructs from current owner heads and a concise
-   checkpoint rather than inheriting a transcript or repeating the previous
+8. a fresh successor starts from bounded current orientation and compact
+   checkpoint/Epoch anchors, using explicit reconstruction or retrieval only
+   when needed rather than inheriting a transcript or repeating the previous
    prompt.
 
 The root model-visible semantic surface is exactly `orient`, `retrieve`,

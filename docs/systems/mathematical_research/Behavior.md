@@ -44,12 +44,21 @@ uses that boundary plus exact writer checks. Operations still validate each
 head, revision, Evidence, writer, checkpoint, or CAS row and authority they
 consume; successful open is not a blanket row-trust flag.
 
-Current A2, closure-security, and Mission-continuity selectors use one private
-Store projection whose root/count are committed by the current journal. A
+Current A2, closure-security, Mission-continuity, exact OPEN Candidate-A1, and
+still-current inherited typed-head selectors use one private Store projection
+whose root/count are committed by the current journal. A
 positive lookup verifies an authenticated search path and then its exact
 durable rows; a negative lookup is accepted only through authenticated
-nonmembership. The projection advances atomically with each root6 command and
+nonmembership. Mission-wide OPEN-A1 enumeration verifies every route and an
+always-present authenticated Mission count, so zero and nonzero results do not
+depend on an ordinary empty SQL result. Publication and each terminal A1 outcome
+update the route and count in the same transaction. The projection advances
+atomically with each root6 command and
 has no mathematical, Candidate, Admission, canonical, or lifecycle authority.
+Exact-Evidence tombstones remain current permanently; shared-Blob membership
+exists only while its directive is active, so closing the directive releases an
+otherwise valid shared Blob without reviving disposed Evidence. A migrated
+typed-head marker remains only until that exact head advances.
 
 `verify_integrity()` remains the complete explicit Store audit and remains part
 of backup, restore, and migration. Unrelated unaccessed historical corruption
@@ -97,7 +106,7 @@ The model-visible semantic surface has exactly nine operations:
 | `record_branch` | Create, revise, split, merge, revive, link, or supersede one Discovery Branch. |
 | `synthesize` | Record a multi-input owner delta without inventing an aggregate lifecycle. |
 | `record_strategy` | Compare opportunities, select or reject bets, request formal work when useful, and decide continuation. |
-| `checkpoint` | End the current Executive Epoch with a concise handoff over current owner heads and unresolved decisions. |
+| `checkpoint` | End the current Executive Epoch with the compact nine-field Mission/Strategy cut and current unresolved pointers; wider closure is explicit retrieval. |
 
 There is no tenth semantic lifecycle, campaign coordinator, task-path
 qualification, completed-epoch receipt, worker-attestation inventory, score,
@@ -403,12 +412,15 @@ the operation remains warranted.
 
 ## Continuation, recovery, and stopping
 
-The executive checkpoints when a concise reconstruction will preserve a useful
-frontier or before an intentional handoff. A fresh Executive Epoch receives
-current owner heads, selected Evidence, Strategy, unresolved questions,
-reconsideration conditions, and the checkpoint—not the predecessor's entire
-transcript. It begins undecided and may continue, revise, redirect, or close out
-through ordinary Strategy and checkpoint semantics.
+The executive checkpoints when compact continuity anchors and unresolved
+pointers will preserve a useful handoff. Checkpoint v2 persists only Mission and
+Strategy roots, unresolved pointers, predecessor, authoring Epoch, and exact
+project cut; owner closure, Strategy causal pointers, and pending-capture
+locators are explicit fixed-cut retrieval views. A fresh Executive Epoch
+receives bounded current orientation and retrieval routes—not the predecessor's
+complete owner/capture map or transcript. It begins undecided and may continue,
+revise, redirect, or close out through ordinary Strategy and checkpoint
+semantics. Exact schema-v1 checkpoints remain readable.
 
 Retained historical Strategy `pause` stopped automatic successor epochs in the
 Host process that wrote it. Once that process has exited, a later explicit operator start may
@@ -439,18 +451,17 @@ ending an untouched epoch; it is not progress scoring, a minimum-work count, a
 completeness test, or a receipt. A permitted checkpoint may still represent
 zero RH progress.
 
-The default owner reconstruction is a raw-artifact-body-free, lossless map: it
-carries current strategic owners and the complete Raw Capture descriptor
-inventory, but not artifact bodies. The same reconstruction owner can receive exact handles
-from that map and append complete selected current-owner documents plus lossless
-text-or-base64 raw artifact content and its factual metadata. Operator fetch
-uses that selected route for a complete coherent snapshot. A Mission model is
-not given the wholesale descriptor inventory: its strategic opening retains
-owner deltas, hooks, opportunity portfolio, OPEN Candidate A1 records,
-post-cut transitions, checkpoint meaning without duplicate pending locators,
-and aggregate capture counts. It retrieves exact descriptors and bodies only as
-needed. Selection does not create another readback system, interpret raw
-material, or turn a full Mission dump into every successor's prompt.
+Explicit owner reconstruction is a raw-artifact-body-free, lossless map of
+strategic owners and the complete Raw Capture descriptor inventory. That
+separate operator/forensic route can append selected complete owner documents
+and lossless text-or-base64 raw artifact content. Routine launch and resume do
+not build it. `mission_host_snapshot.v2` instead carries only bounded
+`mission_host_current_state.v1` and Executive orientation; Host continuity v2
+adds only launch mode, the no-mathematical-effect marker, an optional resumed
+Goal, and current capture-recovery notices. Historical failures, all-owner
+deltas, hooks, portfolios, post-cut panoramas, and capture inventories remain
+behind deliberate retrieval. Selection does not create another readback system
+or interpret raw material.
 
 Crash recovery verifies the Store, Evidence custody, writer ownership, and
 durable in-flight Attempt state. It reissues authority from retained facts; it
