@@ -16727,6 +16727,16 @@ def _apply_schema_root_transition(
         or target_schema_digest != transition.target_schema_object_digest
     ):
         raise WorkspaceIntegrityError("schema transition target contract changed")
+    # The registered target mapping is exact migration authority, not a normal
+    # connection-profile proof: foreign-key enforcement remains suspended until
+    # the exclusive rebuild transaction commits.
+    target_schema_contract = MappingProxyType(
+        {
+            "schema_version": target_schema,
+            "migration_set_digest": target_migration_digest,
+            "schema_object_digest": target_schema_digest,
+        }
+    )
     projected_source_root = _workspace_root_digest_for_connection(
         connection,
         project_id=transition.project_id,
@@ -17150,6 +17160,9 @@ def _apply_schema_root_transition(
         connection,
         execution=transition.execution,
         target_schema_version=target_schema,
+        _precommit_schema_contract=(
+            target_schema_contract if target_root == 6 else None
+        ),
         validated_journals=transition.source_journals + (
             _validated_transition_journal_row(
                 connection.execute(
@@ -17169,6 +17182,7 @@ def _validated_schema_root_transition(
     *,
     execution: _OfflineMigrationExecution | None = None,
     target_schema_version: int,
+    _precommit_schema_contract: Mapping[str, Any] | None = None,
     validated_journals: tuple[_ValidatedTransitionJournalRow, ...] | None = None,
 ) -> _ValidatedSchemaV7RootTransition:
     """Validate one exact root-contract transition and its journal origin."""
@@ -17180,6 +17194,15 @@ def _validated_schema_root_transition(
     if execution is not None and type(execution) is not _OfflineMigrationExecution:
         raise TypeError(
             "schema transition validation requires exact execution authority"
+        )
+    if _precommit_schema_contract is not None and (
+        execution is None
+        or target_root != 6
+        or not connection.in_transaction
+        or int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) != 0
+    ):
+        raise WorkspaceIntegrityError(
+            "precommit schema contract requires the exact root6 rebuild transaction"
         )
     metadata = connection.execute(
         "SELECT * FROM workspace_metadata WHERE singleton = 1"
@@ -17244,6 +17267,23 @@ def _validated_schema_root_transition(
         != _expected_schema_object_digest_for_version(target_schema)
     ):
         raise WorkspaceIntegrityError(f"schema{target_schema}/root{target_root} transition row is stale")
+    if _precommit_schema_contract is not None:
+        exact_precommit_schema_contract = {
+            "schema_version": target_schema,
+            "migration_set_digest": str(row["target_migration_set_digest"]),
+            "schema_object_digest": str(row["target_schema_object_digest"]),
+        }
+        if (
+            set(_precommit_schema_contract)
+            != set(exact_precommit_schema_contract)
+            or any(
+                _precommit_schema_contract.get(key) != value
+                for key, value in exact_precommit_schema_contract.items()
+            )
+        ):
+            raise WorkspaceIntegrityError(
+                "precommit schema contract differs from the authenticated root6 transition"
+            )
     migration = connection.execute(
         "SELECT * FROM migration_execution WHERE execution_id = ? AND attempt_id = ?",
         (row["migration_execution_id"], row["migration_attempt_id"]),
@@ -17613,36 +17653,70 @@ def _validated_schema_root_transition(
         # Issuance/reconciliation is a full migration boundary. A self-consistent
         # subset commitment must fail here, before an exact migrated image can
         # be accepted. Ordinary selected reads never enter this branch.
-        index = _validated_journal_index(
-            connection, project_id=str(metadata["project_id"]), validated_journals=validated_journals,
+        history_cache_token = _ACTIVE_EXPLICIT_HISTORY_READ_CACHE.set(
+            (connection, {})
         )
-        facts = _direct_recovery_facts_from_connection(
-            connection, project_id=index.project_id, cut_project_commit=None, journal_index=index,
-        )
-        _validate_root6_retained_auxiliary_rows(
-            connection, journal_index=index, recovery_facts=facts,
-            source_commit_no=source_commit_no,
-            root5_cutover_project_commit=_root5_auxiliary_cutover_project_commit(index.journals),
-        )
-        _verify_capture_coverage_projection_full(
-            connection,
-            project_id=index.project_id,
-            journal_index=index,
-            root6_start_project_commit=transition_commit_no,
-        )
-        _verify_current_dependency_projection_full(
-            connection,
-            project_id=index.project_id,
-            current_project_commit=transition_commit_no,
-            current_journal=validated_journal,
-            journal_index=index,
-        )
-        _verify_root_hook_indexes_full(
-            connection,
-            project_id=index.project_id,
-            root6_start_project_commit=transition_commit_no,
-            journal_index=index,
-        )
+        commit_cache_token = _ACTIVE_COMMIT_ENVELOPE_CACHE.set((connection, {}))
+        audit_index_token = None
+        try:
+            if _precommit_schema_contract is None:
+                raise WorkspaceIntegrityError(
+                    "root6 migration validation lacks its precommit schema contract"
+                )
+            # Authenticate the exact current transition once before owner reads;
+            # its scoped alias prevents those reads from re-entering the ordinary
+            # FK-on schema verifier during the exclusive rebuild transaction.
+            _root6_transition_bindings_at_cut(
+                connection,
+                project_id=str(metadata["project_id"]),
+                project_commit_no=transition_commit_no,
+                schema_contract=_precommit_schema_contract,
+            )
+            index = _validated_journal_index(
+                connection,
+                project_id=str(metadata["project_id"]),
+                validated_journals=validated_journals,
+            )
+            audit_index_token = _ACTIVE_AUDIT_JOURNAL_INDEX.set(index)
+            facts = _direct_recovery_facts_from_connection(
+                connection,
+                project_id=index.project_id,
+                cut_project_commit=None,
+                journal_index=index,
+            )
+            _validate_root6_retained_auxiliary_rows(
+                connection,
+                journal_index=index,
+                recovery_facts=facts,
+                source_commit_no=source_commit_no,
+                root5_cutover_project_commit=(
+                    _root5_auxiliary_cutover_project_commit(index.journals)
+                ),
+            )
+            _verify_capture_coverage_projection_full(
+                connection,
+                project_id=index.project_id,
+                journal_index=index,
+                root6_start_project_commit=transition_commit_no,
+            )
+            _verify_current_dependency_projection_full(
+                connection,
+                project_id=index.project_id,
+                current_project_commit=transition_commit_no,
+                current_journal=validated_journal,
+                journal_index=index,
+            )
+            _verify_root_hook_indexes_full(
+                connection,
+                project_id=index.project_id,
+                root6_start_project_commit=transition_commit_no,
+                journal_index=index,
+            )
+        finally:
+            if audit_index_token is not None:
+                _ACTIVE_AUDIT_JOURNAL_INDEX.reset(audit_index_token)
+            _ACTIVE_COMMIT_ENVELOPE_CACHE.reset(commit_cache_token)
+            _ACTIVE_EXPLICIT_HISTORY_READ_CACHE.reset(history_cache_token)
     return validated_transition
 
 

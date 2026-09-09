@@ -3324,9 +3324,9 @@ class RootRetrievalTests(unittest.TestCase):
         second_annotation = prepare_capture_scope_annotation(
             authority=authority,
             annotation_id="old-replay-effect",
-            capture_id=second_capture_id,
+            capture_id=first_capture_id,
             exact_scope=annotation_scope,
-            lifecycle="active",
+            lifecycle="removed",
             expected_head_revision=first_annotation.revision,
             expected_head_payload_digest=first_annotation.payload_digest,
         )

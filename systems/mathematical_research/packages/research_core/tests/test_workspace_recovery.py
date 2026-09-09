@@ -1617,7 +1617,11 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             verify_backup_set(backup.path)
         self.assertEqual(
             unsealed.exception.code,
-            "restore_not_physically_read_only",
+            (
+                "restore_not_physically_read_only"
+                if os.name == "nt"
+                else "recovery_tree_mutable"
+            ),
         )
 
         _remove_windows_write_deny(backup.path, recursive=True)

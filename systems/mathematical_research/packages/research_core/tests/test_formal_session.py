@@ -1387,13 +1387,18 @@ class FormalSessionContractTests(unittest.TestCase):
                 actor="formal-session-test",
                 command_id=terminal_command_id,
             )
-            terminal_exact_replay = terminate_formal_session(
-                store,
-                authority=authority,
-                verified_result=verified_result,
+            terminal_exact_replay = store.commit_formal_session_revision(
+                executive_epoch_id=epoch_id,
+                mission_id=MISSION_ID,
+                session_id=session_id,
+                payload=terminal_payload,
+                expected_head_revision=1,
+                expected_head_payload_digest=prepared.record.payload_sha256,
+                dependency_heads=terminal_dependencies,
                 lease=lease,
-                actor="formal-session-test",
                 command_id=terminal_command_id,
+                actor="formal-session-test",
+                expected_canonical_authority_digest=authority_digest,
             )
             terminal_replay = terminate_formal_session(
                 store,

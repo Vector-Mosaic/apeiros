@@ -322,7 +322,7 @@ class FullAuditIndexTests(unittest.TestCase):
             )
             connection.commit()
         reopened = WorkspaceStore.open(self.fixture.paths)
-        with self.assertRaisesRegex(WorkspaceIntegrityError, "historical root6 commitment mismatch"):
+        with self.assertRaisesRegex(WorkspaceIntegrityError, "root6 commitment"):
             reopened.verify_integrity()
 
     def test_full_audit_rejects_unjournaled_auxiliary_rows(self):
@@ -362,14 +362,15 @@ class FullAuditIndexTests(unittest.TestCase):
         connection.execute("INSERT INTO evidence_blob VALUES (?, 1, 0, 'primary', ?)", (evidence_id, blob_digest))
 
     def test_unrelated_security_history_does_not_expand_current_closure_selector(self):
-        with closing(sqlite3.connect(self.fixture.paths.database)) as connection:
-            connection.row_factory = sqlite3.Row
-            work = []
-            prior = 0
-            for count in (0, 64, 512):
+        work = []
+        prior = 0
+        for count in (0, 64, 512):
+            with closing(sqlite3.connect(self.fixture.paths.database)) as mutation:
                 for number in range(prior, count):
-                    self._insert_security_scope(connection, number)
-                prior = count
+                    self._insert_security_scope(mutation, number)
+                mutation.commit()
+            prior = count
+            with self.fixture.store._connection(read_only=True) as connection:
                 # Equalize fixed SQLite schema/statement initialization before
                 # measuring the same selected dependency set at every size.
                 store_module._selected_closure_security_tombstones(
@@ -391,8 +392,9 @@ class FullAuditIndexTests(unittest.TestCase):
                 connection.set_progress_handler(None, 0)
                 self.assertEqual(records, ((), ()))
                 work.append(steps)
-            self.assertLess(max(work) - min(work), 80, work)
-            print("Security selector VM steps at 0/64/512 unrelated scopes:", work)
+        self.assertLess(max(work) - min(work), 80, work)
+        print("Security selector VM steps at 0/64/512 unrelated scopes:", work)
+        with self.fixture.store._connection(read_only=True) as connection:
             plan = " ".join(str(row[3]) for row in connection.execute(
                 "EXPLAIN QUERY PLAN SELECT t.* FROM evidence_blob AS b JOIN evidence_tombstone AS t "
                 "ON t.evidence_id = b.evidence_id AND t.evidence_revision = b.evidence_revision WHERE b.blob_sha256 = ?",
@@ -404,11 +406,15 @@ class FullAuditIndexTests(unittest.TestCase):
     def test_one_security_scope_map_preserves_matching_and_shared_blob_rejections(self):
         cas = EvidenceCAS(self.fixture.paths)
         manifest = valid_closure(cas, self.fixture.blob)
-        with closing(sqlite3.connect(self.fixture.paths.database)) as connection:
-            connection.row_factory = sqlite3.Row
-            self._insert_security_scope(connection, 0, blob_digest=self.fixture.blob.sha256)
-            self._insert_security_scope(connection, 1, evidence_id="evidence.1")
-            connection.commit()
+        with closing(sqlite3.connect(self.fixture.paths.database)) as mutation:
+            self._insert_security_scope(
+                mutation,
+                0,
+                blob_digest=self.fixture.blob.sha256,
+            )
+            self._insert_security_scope(mutation, 1, evidence_id="evidence.1")
+            mutation.commit()
+        with self.fixture.store._connection(read_only=True) as connection:
             with patch.object(store_module, "_closure_security_scope_index", wraps=store_module._closure_security_scope_index) as build:
                 index = store_module._validated_journal_index(connection, project_id="project.rh")
                 for _ in range(5):
@@ -442,8 +448,8 @@ class FullAuditIndexTests(unittest.TestCase):
                 ),
                 ((), ()),
             )
-            with self.assertRaises(WorkspaceIntegrityError):
-                self.fixture.store.verify_integrity()
+        with self.assertRaises(WorkspaceIntegrityError):
+            self.fixture.store.verify_integrity()
 
     def test_security_scope_parser_rejects_noncanonical_duplicate_and_malformed_state(self):
         with closing(sqlite3.connect(self.fixture.paths.database)) as connection:

@@ -1425,7 +1425,7 @@ class MissionOperationContractTests(unittest.TestCase):
         empty_search["result"]["mode"] = "search"
         empty_search["result"]["purpose"] = "No authorized material matched."
         empty_search["result"]["state"] = "none"
-        empty_search["result"]["scope"] = {"basis": "current_at_first_page", "checkpoint_id": None, "selection": {"mode": "search", "purpose": "No authorized material matched.", "query": "absent"}}
+        empty_search["result"]["scope"] = {"basis": "current_at_first_page", "route": "native_root6_indexed", "checkpoint_id": None, "selection": {"mode": "search", "purpose": "No authorized material matched.", "query": "absent"}}
         empty_search["result"]["items"] = []
         self.assertEqual(
             deep_thaw(validate_semantic_result(RETRIEVE, empty_search)),

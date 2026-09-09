@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -1602,7 +1603,7 @@ class Root6AsymptoticTests(unittest.TestCase):
                 _, opened = _measure(lambda: WorkspaceStore.open(fixture.paths), routine=True)
                 opened_interface, interface_opened = _measure(
                     lambda: MissionInterface.open(
-                        fixture.paths,
+                        fixture.paths.root,
                         expected_project_id="project.rh",
                         expected_mission_id="mission.1",
                         canonical_snapshot=self.canonical,
@@ -1864,7 +1865,13 @@ class Root6TamperBoundaryTests(unittest.TestCase):
 
     def test_native_root6_route_rejects_orphan_schema10_execution_at_any_cut(self):
         with tempfile.TemporaryDirectory() as temporary:
-            for name in ("genesis", "later"):
+            for name, expected_message in (
+                ("genesis", "orphaned schema10 migration witness"),
+                (
+                    "later",
+                    "native root6 command envelope has orphaned migration state",
+                ),
+            ):
                 with self.subTest(generation=name):
                     root = Path(temporary) / name
                     if name == "genesis":
@@ -1906,7 +1913,7 @@ class Root6TamperBoundaryTests(unittest.TestCase):
                     ):
                         with self.assertRaisesRegex(
                             WorkspaceIntegrityError,
-                            "orphaned schema10 migration witness",
+                            expected_message,
                         ):
                             WorkspaceStore.open(
                                 store.paths,
@@ -2851,8 +2858,7 @@ class Root6TamperBoundaryTests(unittest.TestCase):
                 actor="root6-fixture",
             )
             fixture.append_branch()
-            with closing(sqlite3.connect(fixture.paths.database)) as connection:
-                connection.row_factory = sqlite3.Row
+            with fixture.store._connection() as connection:
                 journal_index = store_module._validated_journal_index(
                     connection,
                     project_id="project.rh",
