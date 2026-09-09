@@ -17659,19 +17659,26 @@ def _validated_schema_root_transition(
         commit_cache_token = _ACTIVE_COMMIT_ENVELOPE_CACHE.set((connection, {}))
         audit_index_token = None
         try:
-            if _precommit_schema_contract is None:
+            if (
+                _precommit_schema_contract is None
+                and int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) == 0
+            ):
                 raise WorkspaceIntegrityError(
-                    "root6 migration validation lacks its precommit schema contract"
+                    "root6 migration validation under disabled foreign keys "
+                    "lacks its precommit schema contract"
                 )
-            # Authenticate the exact current transition once before owner reads;
-            # its scoped alias prevents those reads from re-entering the ordinary
-            # FK-on schema verifier during the exclusive rebuild transaction.
-            _root6_transition_bindings_at_cut(
-                connection,
-                project_id=str(metadata["project_id"]),
-                project_commit_no=transition_commit_no,
-                schema_contract=_precommit_schema_contract,
-            )
+            if _precommit_schema_contract is not None:
+                # Authenticate the exact current transition once before owner
+                # reads. Its scoped alias prevents those reads from re-entering
+                # the ordinary FK-on schema verifier during the exclusive
+                # rebuild transaction. Post-commit reconciliation deliberately
+                # has no override and uses the normal verified schema contract.
+                _root6_transition_bindings_at_cut(
+                    connection,
+                    project_id=str(metadata["project_id"]),
+                    project_commit_no=transition_commit_no,
+                    schema_contract=_precommit_schema_contract,
+                )
             index = _validated_journal_index(
                 connection,
                 project_id=str(metadata["project_id"]),
