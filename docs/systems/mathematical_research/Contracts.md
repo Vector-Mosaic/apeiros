@@ -94,6 +94,13 @@ historical-generation compatibility; the [Store trust architecture](Subsystems/r
 and [root6 ADR](../../adr/20260907_rh_store_incremental_root6.md) own the accepted
 boundary. Routine current-dependency reads authenticate positive membership and
 exact negative nonmembership without reconstructing retained Mission history.
+Native schema10/root6 classification additionally requires no target-schema10
+migration transition or execution witness, no retained-head child, and the
+authentic commit-zero root6 formula. The migrated route requires exactly one
+linked transition/execution pair with matching identities. Extra, orphaned,
+stale, mismatched, or deleted provenance fails closed; a pre-root6 full audit
+rejects any target-schema10 witness, and offline reconciliation classifies any
+extra target execution as ambiguous.
 OPEN Candidate-A1 reads additionally authenticate each exact route and the
 always-present Mission route count; terminal exact reads require authenticated
 nonmembership. The underlying Candidate, alert, hold, triage, Admission, and
@@ -232,16 +239,30 @@ traversal do not replace or widen the root `retrieve` contract. Tool visibility
 is not authority: Core and the Host bind the alias to the authenticated caller
 and a server-held grant. The semantic operation ID set remains exactly nine.
 Native root6 exact versioned reads authenticate selected rows/origins only;
-inventory and search use opaque v2 seek continuation, although search may scan
-its whole authorized candidate scope. Traversal authenticates and materializes
-its complete selected one-hop target set before page slicing and uses a native
-v1 integer continuation. Bare selectors, schema9/root5, migrated root5 rows,
-and explicit legacy compatibility routes retain exhaustive fallback. Root exact
-`read`, schema-v1 checkpoint sections, schema-v2 checkpoint
-`unresolved_pointers`, and `proof_attention` bypass complete recovery facts;
-root discovery/changes/hooks/captures, delegated historical orientation, and
-schema-v2 checkpoint summary/derived sections remain explicit materialization
-routes.
+inventory, search, changes, hooks, and Captures share examination quantum
+`Q=256`. A response consumes at most 256 candidate positions and may pull one
+additional unconsumed lookahead only to establish continuation. `page_size`
+limits matches, so a sparse page may be empty with `state=none`,
+`completeness=page`, and a cursor. Only `completeness=exhausted` with a null
+cursor proves the fixed cut exhausted; resume begins after the last consumed
+position and replays the lookahead. Native changes
+and Capture discovery use their own fixed-cut indexed/set-based reads. Native
+hooks enumerate exact Branch/Strategy/Candidate/Context owner revisions selected
+at the fixed cut by seek, load and derive each complete owner document once
+when first encountered, then page through the root6-bound revision-local hook
+and Strategy-connection indexes. Candidate genealogy indexes only authored
+`relation == "recombines"` entries under dense eligible keys; each value retains
+the original source index plus exact authored item, and retrieval emits the
+original `/genealogy/<index>` pointer. Every keyed lookup reauthenticates the exact
+origin-transition binding; the cursor is transport, never authority. Traversal authenticates and materializes its
+complete selected one-hop target set before page slicing and uses a native v1
+integer continuation. Bare selectors, schema9/root5, migrated root5 rows, and
+explicit legacy compatibility routes retain exhaustive fallback. Root exact
+`read`, native root6 discovery/changes/hooks/captures, schema-v1 checkpoint
+sections, schema-v2 checkpoint `unresolved_pointers`, and `proof_attention`
+bypass complete recovery facts. Delegated historical orientation and schema-v2
+checkpoint summary/transitive-owner/causal-pointer/pending-capture sections
+remain explicit materialization routes.
 
 [Private operational or separate-project material omitted.]
 
@@ -266,6 +287,12 @@ Missing, corrupt, deleted, quarantined, or security-disposed bytes block use of
 the exact affected material. `security_disposed` is reported item-locally for
 raw-artifact readback; ordinary Evidence/closure/derived-Evidence use rejects
 disposed Evidence and active-disposition capture-source or role Blobs.
+`executive_epoch_id` may be null for retained compatible facts. A non-null value
+must resolve to one authenticated same-Mission chain with exactly one `bound`
+event, strictly ordered authorization before binding before Capture origin.
+Later terminal state is allowed for authentic late output. Write, semantic
+no-op, replay, selected read/discovery/change/reconstruction, and full audit all
+fail closed if that exact Capture/Epoch/artifact custody is absent or corrupt.
 
 `interpret_material` either creates an Evidence meaning revision over explicit
 capture scopes or records `reviewed_no_current_semantic_delta` for one complete

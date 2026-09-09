@@ -1398,7 +1398,7 @@ class MissionOperationContractTests(unittest.TestCase):
             "result": {
                 "mode": "read",
                 "purpose": "Read exact material.",
-                "scope": {"basis": "exact_selection", "checkpoint_id": None, "selection": {"mode": "read", "purpose": "Read exact material.", "ids": ["evidence:evidence.1"]}},
+                "scope": {"basis": "exact_selection", "route": "direct_exact_read", "checkpoint_id": None, "selection": {"mode": "read", "purpose": "Read exact material.", "ids": ["evidence:evidence.1"]}},
                 "state": "present", "completeness": "exhausted", "next_cursor": None,
                 "items": [
                     {

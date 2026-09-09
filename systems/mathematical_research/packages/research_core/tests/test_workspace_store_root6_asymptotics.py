@@ -54,12 +54,21 @@ from research_core.workspace_paths import (  # noqa: E402
     attest_current_principal,
     stable_principal_owner_binding,
 )
-from research_core.workspace_schema import IdentityKind, TypedWorkspaceId  # noqa: E402
+from research_core.workspace_schema import (  # noqa: E402
+    IdentityKind,
+    TypedWorkspaceId,
+    canonical_payload,
+)
 from research_core.workspace_store import (  # noqa: E402
     _AUXILIARY_SPECS,
     WorkspaceIntegrityError,
     WorkspaceStore,
     canonical_raw_capture_id,
+)
+from research_core_test_support import (  # noqa: E402
+    independent_root6_body_at_commit,
+    independent_root6_digest,
+    independent_root6_member_mutations,
 )
 from test_workspace_store_successor_writes import _direct_genesis_fixture  # noqa: E402
 
@@ -72,7 +81,7 @@ def _CLOCK():
 _HISTORY_TABLE = re.compile(
     r"\b(?:project_commit|transition_journal|command_result|writer_epoch|"
     r"current_dependency_node|current_dependency_projection|"
-    r"capture_artifact_coverage_node|"
+    r"capture_artifact_coverage_node|root_hook_index_node|"
     r"\w+_revision|\w+_head|"
     + "|".join(re.escape(table.value) for table in _AUXILIARY_SPECS)
     + r")\b",
@@ -400,6 +409,65 @@ class Root6AsymptoticTests(unittest.TestCase):
             raise AssertionError(loaded.failure)
         cls.canonical = loaded.value
 
+    def test_ordinary_write_matches_literal_ten_key_root6_formula(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = _HistoryFixture(
+                Path(temporary) / "ordinary-root6-formula",
+                self.canonical,
+            )
+            outcome = fixture.append_branch()
+            with fixture.store._connection(read_only=True) as connection:
+                contract = store_module.verify_schema_contract(
+                    connection,
+                    schema_version=10,
+                )
+                body, stored_root = independent_root6_body_at_commit(
+                    connection,
+                    schema_contract={
+                        "schema_version": contract.schema_version,
+                        "migration_set_digest": contract.migration_digest,
+                        "schema_object_digest": contract.schema_object_digest,
+                    },
+                    project_commit_no=outcome.project_commit,
+                )
+                journal_digest = connection.execute(
+                    "SELECT digest_sha256 FROM transition_journal "
+                    "WHERE project_commit_no = ?",
+                    (outcome.project_commit,),
+                ).fetchone()
+
+            self.assertEqual(len(body), 10)
+            self.assertEqual(
+                body["predecessor_project_commit_no"],
+                outcome.project_commit - 1,
+            )
+            self.assertIsNotNone(body["predecessor_root_digest"])
+            self.assertIsNotNone(body["predecessor_transition_head_digest"])
+            self.assertIsNotNone(body["transition_head_digest"])
+            self.assertIsNotNone(journal_digest)
+            assert journal_digest is not None
+            self.assertEqual(body["transition_head_digest"], journal_digest[0])
+            self.assertEqual(independent_root6_digest(body), stored_root)
+
+            nulled_members = set()
+            for member, mutation in independent_root6_member_mutations(body):
+                with self.subTest(member=member):
+                    self.assertNotEqual(
+                        independent_root6_digest(mutation),
+                        stored_root,
+                    )
+                if mutation[member] is None:
+                    nulled_members.add(member)
+            self.assertEqual(
+                nulled_members,
+                {
+                    "predecessor_project_commit_no",
+                    "predecessor_root_digest",
+                    "predecessor_transition_head_digest",
+                    "transition_head_digest",
+                },
+            )
+
     def _assert_routine_plans(self, fixture: _HistoryFixture, work: _SqlWork):
         forbidden = [
             statement for statement in work.statements
@@ -653,8 +721,8 @@ class Root6AsymptoticTests(unittest.TestCase):
         counts = [item["statements"] for item in observations]
         self.assertLessEqual(max(counts) - min(counts), 8, observations)
 
-    def test_native_owner_seek_pages_scale_near_linearly_at_required_sizes(self):
-        """Measure the real Store seek query without fabricating semantic history."""
+    def test_root_owner_head_seek_sql_microbenchmark_has_bounded_page_cost(self):
+        """Measure only the unauthenticated head-table seek SQL primitive."""
 
         measurements = []
         with tempfile.TemporaryDirectory() as temporary:
@@ -814,7 +882,7 @@ class Root6AsymptoticTests(unittest.TestCase):
                     smaller["statements"] * size_ratio + 10,
                     selected,
                 )
-        print("ROOT6_ROOT_RETRIEVAL_MEASUREMENTS=" + json.dumps(measurements))
+        print("ROOT6_HEAD_SEEK_SQL_MICROBENCHMARK=" + json.dumps(measurements))
 
     def test_native_capture_coverage_work_is_fixed_by_first_page_head_horizon(self):
         """Post-cut linked owners cannot enlarge later Capture-page work."""
@@ -923,12 +991,6 @@ class Root6AsymptoticTests(unittest.TestCase):
                 Path(temporary) / "public-capture-coverage-scale",
                 self.canonical,
             )
-            interface = MissionInterface(
-                store=fixture.store,
-                cas=EvidenceCAS(fixture.paths),
-                expected_mission_id="mission.1",
-                canonical_snapshot=self.canonical,
-            )
             original_validate = store_module._validated_transition_journal_row
             for size in (100, 300, 1_000):
                 while len(fixture.captures) < size:
@@ -951,6 +1013,12 @@ class Root6AsymptoticTests(unittest.TestCase):
                     observed = []
                     pages = 0
                     while True:
+                        interface = MissionInterface(
+                            store=fixture.store,
+                            cas=EvidenceCAS(fixture.paths),
+                            expected_mission_id="mission.1",
+                            canonical_snapshot=self.canonical,
+                        )
                         selection = {
                             "mode": "captures",
                             "purpose": "Verify exact bounded Capture coverage.",
@@ -1111,6 +1179,116 @@ class Root6AsymptoticTests(unittest.TestCase):
             "ROOT6_PUBLIC_CAPTURE_COVERAGE_MEASUREMENTS="
             + json.dumps(measurements, sort_keys=True)
         )
+
+    def test_capture_coverage_full_audit_is_linear_for_one_large_source_set(self):
+        source_count = 512
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = _HistoryFixture(
+                Path(temporary) / "coverage-full-audit-large-source-set",
+                self.canonical,
+            )
+            fixture.append_capture(artifact_count=source_count)
+            capture_id = fixture.captures[-1]
+            record = prepare_evidence_meaning(
+                authority=fixture.authority,
+                evidence_id="evidence.root6.large-current-source-set",
+                statement="Every exact artifact in one Capture was reviewed.",
+                exact_scope="all exact artifacts in one synthetic Capture",
+                strength="exact_finite_identity",
+                semantic_role="result",
+                authority_basis="direct review of every exact artifact",
+                sources=tuple(
+                    CaptureScope(
+                        capture_id,
+                        ordinal,
+                        {"coverage": "complete artifact"},
+                    )
+                    for ordinal in range(source_count)
+                ),
+                non_inferences=("does not establish a mathematical theorem",),
+            )
+            commit_evidence_meaning(
+                fixture.store,
+                record=record,
+                lease=fixture.lease,
+                actor="root6-fixture",
+            )
+            fixture.commit = int(
+                fixture.store.read_metadata()["current_project_commit"]
+            )
+
+            set_calls: list[dict[str, object]] = []
+            original_set_count = store_module._CaptureCoverageMutation.set_count
+
+            def counted_set_count(mutation, **kwargs):
+                set_calls.append(dict(kwargs))
+                return original_set_count(mutation, **kwargs)
+
+            with (
+                patch.object(
+                    store_module,
+                    "_verify_capture_coverage_projection_full",
+                    wraps=store_module._verify_capture_coverage_projection_full,
+                ) as coverage_audit,
+                patch.object(
+                    store_module,
+                    "_declares_complete_capture_artifact_scope",
+                    wraps=store_module._declares_complete_capture_artifact_scope,
+                ) as classifications,
+                patch.object(
+                    store_module._CaptureCoverageMutation,
+                    "set_count",
+                    new=counted_set_count,
+                ),
+            ):
+                report, work = _measure(
+                    fixture.store.verify_integrity,
+                    routine=False,
+                )
+
+            coverage_audit.assert_called_once()
+            self.assertEqual(classifications.call_count, source_count)
+            self.assertEqual(len(set_calls), 2 * source_count)
+            self.assertEqual(report.current_project_commit, fixture.commit)
+            for ordinal in range(source_count):
+                sequence = [
+                    (call["coverer_count"], call["require_absent"])
+                    for call in set_calls
+                    if call["artifact_ordinal"] == ordinal
+                ]
+                self.assertEqual(sequence, [(0, True), (1, False)])
+
+            source_queries = [
+                " ".join(statement.lower().split())
+                for statement in work.statements
+                if "evidence_capture_source" in statement.lower()
+            ]
+            unfiltered = [
+                statement for statement in source_queries
+                if " where " not in statement
+            ]
+            exact_reads = [
+                statement for statement in source_queries
+                if " where " in statement and "source_ordinal =" in statement
+            ]
+            revision_reads = [
+                statement for statement in source_queries
+                if " where " in statement and "source_ordinal =" not in statement
+            ]
+            self.assertEqual(len(unfiltered), 2, source_queries[:10])
+            # The authoritative auxiliary-origin audit and the independent
+            # root6 retained-row audit each authenticate every source once.
+            # Capture-coverage replay itself is the single unfiltered pass
+            # measured above; no source count is multiplied by another
+            # retained-history dimension.
+            self.assertEqual(
+                len(exact_reads), 2 * source_count, source_queries[:10]
+            )
+            self.assertEqual(len(revision_reads), 2, revision_reads)
+            self.assertEqual(
+                len(source_queries),
+                len(unfiltered) + len(exact_reads) + len(revision_reads),
+            )
 
     def test_capture_coverage_storage_grows_only_with_changed_paths(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1422,6 +1600,16 @@ class Root6AsymptoticTests(unittest.TestCase):
             for size in (16, 128, 1000):
                 fixture.grow_to(size)
                 _, opened = _measure(lambda: WorkspaceStore.open(fixture.paths), routine=True)
+                opened_interface, interface_opened = _measure(
+                    lambda: MissionInterface.open(
+                        fixture.paths,
+                        expected_project_id="project.rh",
+                        expected_mission_id="mission.1",
+                        canonical_snapshot=self.canonical,
+                    ),
+                    routine=True,
+                )
+                self.assertEqual(opened_interface._mission_id, "mission.1")
                 _, reissued = _measure(
                     lambda: fixture.store.reissue_writer_lease(fixture.principal), routine=True
                 )
@@ -1446,6 +1634,7 @@ class Root6AsymptoticTests(unittest.TestCase):
                 self.assertEqual(audited.current_project_commit, size + 2)
                 for work in (
                     opened,
+                    interface_opened,
                     reissued,
                     written,
                     capture_written,
@@ -1461,6 +1650,7 @@ class Root6AsymptoticTests(unittest.TestCase):
                     "retained_project_commits_before_write": size,
                     "rows_after_write": counts,
                     "open": opened.summary(),
+                    "interface_open": interface_opened.summary(),
                     "reissue": reissued.summary(),
                     "write": written.summary(),
                     "capture_write": capture_written.summary(),
@@ -1502,6 +1692,7 @@ class Root6AsymptoticTests(unittest.TestCase):
         }, sort_keys=True))
         for operation in (
             "open",
+            "interface_open",
             "reissue",
             "write",
             "capture_open",
@@ -1567,6 +1758,327 @@ class Root6TamperBoundaryTests(unittest.TestCase):
             connection.execute(sql, parameters)
             connection.commit()
 
+    def test_native_root6_commit_zero_rejects_forged_schema10_transition(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            paths = WorkspacePaths.from_root(
+                Path(temporary) / "native-commit-zero"
+            )
+            store = WorkspaceStore.initialize_direct_mission_workspace(
+                paths,
+                project_id="project.rh",
+                canonical_snapshot=self.canonical,
+                actor="root6-fixture",
+                clock=_CLOCK,
+            )
+            paths = store.paths
+            before = store.read_metadata()
+            self.assertEqual(before["current_project_commit"], 0)
+            self.assertIsNone(before["transition_head_digest"])
+
+            with closing(
+                store_module._connect_workspace(store.paths.database)
+            ) as connection:
+                contract = store_module.verify_schema_contract(
+                    connection, schema_version=10
+                )
+                # Deliberately bypass the FK only to create a transition whose
+                # missing migration witness must be caught by routine route
+                # provenance validation rather than a complete FK scan.
+                connection.execute("PRAGMA foreign_keys = OFF")
+                execution_id = "migration.execution.forged-commit-zero"
+                attempt_id = "migration.attempt.forged-commit-zero"
+                values = {
+                    "transition_id": (
+                        f"workspace-root-contract.{execution_id}"
+                    ),
+                    "command_id": (
+                        f"workspace-schema-root-transition.{attempt_id}"
+                    ),
+                    "writer_epoch": 1,
+                    "migration_execution_id": execution_id,
+                    "migration_attempt_id": attempt_id,
+                    "plan_sha256": "1" * 64,
+                    "verified_backup_manifest_sha256": "2" * 64,
+                    "source_project_commit": 0,
+                    "source_root_digest": before["current_root_digest"],
+                    "source_transition_head_digest": None,
+                    "canonical_authority_digest": (
+                        before["canonical_authority_digest"]
+                    ),
+                    "source_schema_version": 9,
+                    "target_schema_version": 10,
+                    "source_root_digest_version": 5,
+                    "target_root_digest_version": 6,
+                    "target_migration_set_digest": contract.migration_digest,
+                    "target_schema_object_digest": contract.schema_object_digest,
+                    "canonical_effect": "none",
+                    "created_at": _CLOCK(),
+                }
+                row_digest = store_module._row_digest(
+                    "workspace_root_contract_transition", values
+                )
+                connection.execute(
+                    "INSERT INTO workspace_root_contract_transition("
+                    + ", ".join((*values, "row_digest"))
+                    + ") VALUES ("
+                    + ", ".join("?" for _ in range(len(values) + 1))
+                    + ")",
+                    (*values.values(), row_digest),
+                )
+                connection.commit()
+
+            with patch.object(
+                WorkspaceStore,
+                "verify_integrity",
+                side_effect=AssertionError(
+                    "native routine open entered full audit"
+                ),
+            ):
+                with self.assertRaisesRegex(
+                    WorkspaceIntegrityError, "migration witness"
+                ):
+                    WorkspaceStore.open(
+                        store.paths, expected_project_id="project.rh"
+                    )
+
+            with closing(sqlite3.connect(store.paths.database)) as connection:
+                self.assertEqual(
+                    connection.execute(
+                        "SELECT current_project_commit FROM workspace_metadata "
+                        "WHERE singleton = 1"
+                    ).fetchone()[0],
+                    0,
+                )
+                self.assertEqual(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM transition_journal"
+                    ).fetchone()[0],
+                    0,
+                )
+                self.assertEqual(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM command_result"
+                    ).fetchone()[0],
+                    0,
+                )
+
+    def test_native_root6_route_rejects_orphan_schema10_execution_at_any_cut(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            for name in ("genesis", "later"):
+                with self.subTest(generation=name):
+                    root = Path(temporary) / name
+                    if name == "genesis":
+                        paths = WorkspacePaths.from_root(root)
+                        store = WorkspaceStore.initialize_direct_mission_workspace(
+                            paths,
+                            project_id="project.rh",
+                            canonical_snapshot=self.canonical,
+                            actor="root6-fixture",
+                            clock=_CLOCK,
+                        )
+                    else:
+                        store = self._fixture(root).store
+                    with closing(sqlite3.connect(store.paths.database)) as connection:
+                        connection.execute(
+                            "INSERT INTO migration_execution("
+                            "execution_id, attempt_id, source_schema_version, "
+                            "target_schema_version, verified_backup_manifest_sha256, "
+                            "applied_history_sha256, plan_sha256, started_at, "
+                            "completed_at, status, canonical_effect) "
+                            "VALUES (?, ?, 9, 10, ?, ?, ?, ?, ?, 'applied', 'none')",
+                            (
+                                f"migration.execution.orphan-{name}",
+                                f"migration.attempt.orphan-{name}",
+                                "1" * 64,
+                                "2" * 64,
+                                "3" * 64,
+                                _CLOCK(),
+                                _CLOCK(),
+                            ),
+                        )
+                        connection.commit()
+                    with patch.object(
+                        WorkspaceStore,
+                        "verify_integrity",
+                        side_effect=AssertionError(
+                            "native routine open entered full audit"
+                        ),
+                    ):
+                        with self.assertRaisesRegex(
+                            WorkspaceIntegrityError,
+                            "orphaned schema10 migration witness",
+                        ):
+                            WorkspaceStore.open(
+                                store.paths,
+                                expected_project_id="project.rh",
+                            )
+
+    def test_native_root6_genesis_rejects_every_command_result(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            for project_commit_no in (0, 1):
+                with self.subTest(project_commit_no=project_commit_no):
+                    paths = WorkspacePaths.from_root(
+                        Path(temporary) / f"result-at-{project_commit_no}"
+                    )
+                    store = WorkspaceStore.initialize_direct_mission_workspace(
+                        paths,
+                        project_id="project.rh",
+                        canonical_snapshot=self.canonical,
+                        actor="root6-fixture",
+                        clock=_CLOCK,
+                    )
+                    paths = store.paths
+                    result = canonical_payload(
+                        {"result": "forged genesis result"}
+                    )
+                    with closing(sqlite3.connect(paths.database)) as connection:
+                        connection.execute("PRAGMA foreign_keys = OFF")
+                        connection.execute(
+                            "INSERT INTO command_result("
+                            "command_id, actor, request_digest, writer_epoch, "
+                            "result_digest, result_json, project_commit_no, "
+                            "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                f"command.forged-result-{project_commit_no}",
+                                "root6-fixture",
+                                "1" * 64,
+                                1,
+                                result.sha256,
+                                result.text,
+                                project_commit_no,
+                                _CLOCK(),
+                            ),
+                        )
+                        connection.commit()
+                    with patch.object(
+                        WorkspaceStore,
+                        "verify_integrity",
+                        side_effect=AssertionError(
+                            "native routine open entered full audit"
+                        ),
+                    ):
+                        with self.assertRaisesRegex(
+                            WorkspaceIntegrityError,
+                            "genesis commit must be command-free",
+                        ):
+                            WorkspaceStore.open(
+                                paths, expected_project_id="project.rh"
+                            )
+
+    def test_native_root6_genesis_rejects_every_typed_owner_head(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            for kind, (revision_table, head_table) in (
+                store_module._REVISION_TABLES.items()
+            ):
+                with self.subTest(kind=kind.value):
+                    paths = WorkspacePaths.from_root(
+                        Path(temporary) / kind.value
+                    )
+                    store = WorkspaceStore.initialize_direct_mission_workspace(
+                        paths,
+                        project_id="project.rh",
+                        canonical_snapshot=self.canonical,
+                        actor="root6-fixture",
+                        clock=_CLOCK,
+                    )
+                    paths = store.paths
+                    object_id = f"{kind.value}.forged-genesis"
+                    payload = canonical_payload(
+                        {"kind": kind.value, "id": object_id}
+                    )
+                    values = {
+                        "object_id": object_id,
+                        "revision": 1,
+                        "payload_json": payload.text,
+                        "payload_digest": payload.sha256,
+                        "predecessor_revision": None,
+                        "created_actor": "root6-fixture",
+                        "created_session_id": None,
+                        "created_evidence_id": None,
+                        "authorization_json": "{}",
+                        "terminal_history_json": "[]",
+                        "created_at": _CLOCK(),
+                    }
+                    with closing(sqlite3.connect(paths.database)) as connection:
+                        connection.execute(
+                            f"INSERT INTO {revision_table}("
+                            + ", ".join((*values, "row_digest"))
+                            + ") VALUES ("
+                            + ", ".join("?" for _ in range(len(values) + 1))
+                            + ")",
+                            (
+                                *values.values(),
+                                store_module._row_digest(
+                                    revision_table, values
+                                ),
+                            ),
+                        )
+                        connection.execute(
+                            f"INSERT INTO {head_table}("
+                            "object_id, revision, payload_digest, project_commit_no) "
+                            "VALUES (?, 1, ?, 0)",
+                            (object_id, payload.sha256),
+                        )
+                        connection.commit()
+                    with patch.object(
+                        WorkspaceStore,
+                        "verify_integrity",
+                        side_effect=AssertionError(
+                            "native routine open entered full audit"
+                        ),
+                    ):
+                        with self.assertRaisesRegex(
+                            WorkspaceIntegrityError,
+                            "fresh root6 genesis has a current owner head",
+                        ):
+                            WorkspaceStore.open(
+                                paths, expected_project_id="project.rh"
+                            )
+
+    def test_native_root6_genesis_rejects_auxiliary_owner_heads(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            for family, head_table, identity_column in (
+                ("evidence", "evidence_item_head", "evidence_id"),
+                (
+                    "capture-annotation",
+                    "capture_scope_annotation_head",
+                    "annotation_id",
+                ),
+            ):
+                with self.subTest(family=family):
+                    paths = WorkspacePaths.from_root(Path(temporary) / family)
+                    store = WorkspaceStore.initialize_direct_mission_workspace(
+                        paths,
+                        project_id="project.rh",
+                        canonical_snapshot=self.canonical,
+                        actor="root6-fixture",
+                        clock=_CLOCK,
+                    )
+                    paths = store.paths
+                    with closing(sqlite3.connect(paths.database)) as connection:
+                        connection.execute("PRAGMA foreign_keys = OFF")
+                        connection.execute(
+                            f"INSERT INTO {head_table}("
+                            f"{identity_column}, revision, payload_digest, "
+                            "project_commit_no) VALUES (?, 1, ?, 0)",
+                            (f"{family}.forged-genesis", "1" * 64),
+                        )
+                        connection.commit()
+                    with patch.object(
+                        WorkspaceStore,
+                        "verify_integrity",
+                        side_effect=AssertionError(
+                            "native routine open entered full audit"
+                        ),
+                    ):
+                        with self.assertRaisesRegex(
+                            WorkspaceIntegrityError,
+                            "fresh root6 genesis has a current owner head",
+                        ):
+                            WorkspaceStore.open(
+                                paths, expected_project_id="project.rh"
+                            )
+
     def test_routine_open_rejects_corruption_of_the_current_envelope(self):
         changes = {
             "metadata": "UPDATE workspace_metadata SET current_root_digest = ?",
@@ -1587,6 +2099,158 @@ class Root6TamperBoundaryTests(unittest.TestCase):
                     with self.assertRaises(WorkspaceIntegrityError):
                         WorkspaceStore.open(fixture.paths)
 
+    def test_root6_rejects_coordinated_semantic_result_tampering(self):
+        """A recomputed replay-envelope self-hash cannot replace owner meaning."""
+
+        with tempfile.TemporaryDirectory() as temporary:
+            for verification, commit_no in (
+                ("routine_open", 10),
+                ("full_audit", 2),
+                ("historical_replay", 2),
+                ("historical_replay_root_mismatch", 2),
+            ):
+                with self.subTest(verification=verification):
+                    fixture = self._fixture(Path(temporary) / verification)
+                    with closing(sqlite3.connect(fixture.paths.database)) as connection:
+                        connection.row_factory = sqlite3.Row
+                        result_row = connection.execute(
+                            "SELECT r.command_id, r.actor, r.request_digest, "
+                            "r.result_json, j.result_payload_digest "
+                            "FROM command_result r JOIN transition_journal j "
+                            "ON j.project_commit_no = r.project_commit_no "
+                            "WHERE r.project_commit_no = ?",
+                            (commit_no,),
+                        ).fetchone()
+                        self.assertIsNotNone(result_row)
+                        assert result_row is not None
+                        document = json.loads(str(result_row["result_json"]))
+                        self.assertEqual(
+                            result_row["result_payload_digest"],
+                            canonical_payload(document["result"]).sha256,
+                        )
+                        document["result"] = {"tampered": True}
+                        if verification == "historical_replay_root_mismatch":
+                            journal = connection.execute(
+                                "SELECT * FROM transition_journal "
+                                "WHERE project_commit_no = ?",
+                                (commit_no,),
+                            ).fetchone()
+                            self.assertIsNotNone(journal)
+                            assert journal is not None
+                            semantic_result_digest = canonical_payload(
+                                document["result"]
+                            ).sha256
+                            journal_body = {
+                                "sequence_no": int(journal["sequence_no"]),
+                                "project_id": str(journal["project_id"]),
+                                "project_commit_no": int(
+                                    journal["project_commit_no"]
+                                ),
+                                "command_id": str(journal["command_id"]),
+                                "command_kind": str(journal["command_kind"]),
+                                "request_digest": str(journal["request_digest"]),
+                                "actor": str(journal["actor"]),
+                                "writer_epoch": int(journal["writer_epoch"]),
+                                "changed_heads": json.loads(
+                                    str(journal["changed_heads_json"])
+                                ),
+                                "auxiliary_writes_digest": str(
+                                    journal["auxiliary_writes_digest"]
+                                ),
+                                "evidence_head_advances_digest": str(
+                                    journal["evidence_head_advances_digest"]
+                                ),
+                                "authorization_digest": canonical_payload(
+                                    json.loads(str(journal["authorization_json"]))
+                                ).sha256,
+                                "canonical_effect": str(
+                                    journal["canonical_effect"]
+                                ),
+                                "predecessor_digest": journal[
+                                    "predecessor_digest"
+                                ],
+                                "created_at": str(journal["created_at"]),
+                                "changed_head_rows_digest": canonical_payload(
+                                    json.loads(
+                                        str(journal["changed_head_rows_json"])
+                                    )
+                                ).sha256,
+                                "result_payload_digest": semantic_result_digest,
+                                "current_dependency_root_digest": str(
+                                    journal["current_dependency_root_digest"]
+                                ),
+                                "current_dependency_entry_count": int(
+                                    journal["current_dependency_entry_count"]
+                                ),
+                                "capture_coverage_root_digest": str(
+                                    journal["capture_coverage_root_digest"]
+                                ),
+                                "capture_coverage_entry_count": int(
+                                    journal["capture_coverage_entry_count"]
+                                ),
+                            }
+                            rewritten_transition_digest = hashlib.sha256(
+                                store_module.canonical_json_bytes(journal_body)
+                            ).hexdigest()
+                            document["transition_digest"] = (
+                                rewritten_transition_digest
+                            )
+                            connection.execute(
+                                "UPDATE transition_journal SET "
+                                "result_payload_digest = ?, digest_sha256 = ? "
+                                "WHERE project_commit_no = ?",
+                                (
+                                    semantic_result_digest,
+                                    rewritten_transition_digest,
+                                    commit_no,
+                                ),
+                            )
+                            connection.execute(
+                                "UPDATE project_commit SET "
+                                "transition_head_digest = ? WHERE commit_no = ?",
+                                (rewritten_transition_digest, commit_no),
+                            )
+                        rewritten = canonical_payload(document)
+                        connection.execute(
+                            "UPDATE command_result SET result_json = ?, "
+                            "result_digest = ? WHERE project_commit_no = ?",
+                            (rewritten.text, rewritten.sha256, commit_no),
+                        )
+                        connection.commit()
+
+                    if verification == "routine_open":
+                        with self.assertRaisesRegex(
+                            WorkspaceIntegrityError,
+                            "semantic-result|command result",
+                        ):
+                            WorkspaceStore.open(fixture.paths)
+                    else:
+                        if verification == "full_audit":
+                            with self.assertRaisesRegex(
+                                WorkspaceIntegrityError,
+                                "command result envelope",
+                            ):
+                                fixture.store.verify_integrity()
+                        else:
+                            with fixture.store._connection() as connection:
+                                with self.assertRaisesRegex(
+                                    WorkspaceIntegrityError,
+                                    (
+                                        "root6 commitment|command result"
+                                        if verification
+                                        == "historical_replay_root_mismatch"
+                                        else "command result"
+                                    ),
+                                ):
+                                    fixture.store._replay_if_present(
+                                        connection,
+                                        command_id=str(result_row["command_id"]),
+                                        actor=str(result_row["actor"]),
+                                        request_digest=str(
+                                            result_row["request_digest"]
+                                        ),
+                                    )
+
     def test_routine_open_rejects_current_delta_auxiliary_corruption(self):
         with tempfile.TemporaryDirectory() as temporary:
             for table, column in (("raw_capture", "provenance_json"), ("raw_capture_artifact", "logical_name")):
@@ -1600,6 +2264,72 @@ class Root6TamperBoundaryTests(unittest.TestCase):
                     )
                     with self.assertRaises(WorkspaceIntegrityError):
                         WorkspaceStore.open(fixture.paths)
+
+    def test_capture_coverage_journal_fields_are_physically_authenticated(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            for field in (
+                "capture_coverage_root_digest",
+                "capture_coverage_entry_count",
+            ):
+                with self.subTest(field=field):
+                    fixture = self._fixture(Path(temporary) / field)
+                    fixture.append_capture()
+                    fixture.cover_capture_prefix(1)
+                    cut = fixture.commit
+                    fixture.store.verify_integrity()
+
+                    with fixture.store.direct_recovery_read_scope():
+                        horizon = fixture.store.read_root_retrieval_horizon(
+                            cut_project_commit=cut
+                        )
+
+                    with closing(
+                        sqlite3.connect(fixture.paths.database)
+                    ) as connection:
+                        connection.row_factory = sqlite3.Row
+                        row = connection.execute(
+                            "SELECT capture_coverage_root_digest, "
+                            "capture_coverage_entry_count "
+                            "FROM transition_journal WHERE project_commit_no = ?",
+                            (cut,),
+                        ).fetchone()
+                        self.assertIsNotNone(row)
+                        assert row is not None
+                        if field == "capture_coverage_root_digest":
+                            replacement = next(
+                                value
+                                for value in ("0" * 64, "f" * 64)
+                                if value != str(row[field])
+                            )
+                            connection.execute(
+                                "UPDATE transition_journal SET "
+                                "capture_coverage_root_digest = ? "
+                                "WHERE project_commit_no = ?",
+                                (replacement, cut),
+                            )
+                        else:
+                            connection.execute(
+                                "UPDATE transition_journal SET "
+                                "capture_coverage_entry_count = "
+                                "capture_coverage_entry_count + 1 "
+                                "WHERE project_commit_no = ?",
+                                (cut,),
+                            )
+                        connection.commit()
+
+                    with self.assertRaises(WorkspaceIntegrityError):
+                        WorkspaceStore.open(fixture.paths)
+                    with self.assertRaises(WorkspaceIntegrityError):
+                        with fixture.store.direct_recovery_read_scope():
+                            fixture.store.read_root_capture_page(
+                                mission_id="mission.1",
+                                cut_project_commit=cut,
+                                horizon=horizon,
+                                after=None,
+                                limit=1,
+                            )
+                    with self.assertRaises(WorkspaceIntegrityError):
+                        fixture.store.verify_integrity()
 
     def test_schema10_writer_routes_do_not_trust_downgraded_metadata(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1674,6 +2404,85 @@ class Root6TamperBoundaryTests(unittest.TestCase):
                                         fixture.authority_digest
                                     ),
                                 )
+
+    def test_native_root6_rejects_unowned_schema10_migration_provenance(self):
+        operations = ("open", "read", "write")
+        with tempfile.TemporaryDirectory() as temporary:
+            for operation in operations:
+                with self.subTest(operation=operation):
+                    fixture = self._fixture(Path(temporary) / operation)
+                    before = fixture.store.read_metadata()
+                    with closing(
+                        sqlite3.connect(fixture.paths.database)
+                    ) as connection:
+                        connection.execute(
+                            "INSERT INTO workspace_root_contract_transition("
+                            "transition_id, command_id, writer_epoch, "
+                            "migration_execution_id, migration_attempt_id, "
+                            "plan_sha256, verified_backup_manifest_sha256, "
+                            "source_project_commit, source_root_digest, "
+                            "source_transition_head_digest, "
+                            "canonical_authority_digest, source_schema_version, "
+                            "target_schema_version, source_root_digest_version, "
+                            "target_root_digest_version, "
+                            "target_migration_set_digest, "
+                            "target_schema_object_digest, canonical_effect, "
+                            "created_at, row_digest"
+                            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 9, 10, "
+                            "5, 6, ?, ?, 'none', ?, ?)",
+                            (
+                                "workspace-root-contract.orphan",
+                                "workspace-schema-root-transition.orphan",
+                                fixture.lease.epoch,
+                                "migration.execution.orphan",
+                                "migration.attempt.orphan",
+                                "1" * 64,
+                                "2" * 64,
+                                int(before["current_project_commit"]),
+                                str(before["current_root_digest"]),
+                                before["transition_head_digest"],
+                                fixture.authority_digest,
+                                "3" * 64,
+                                "4" * 64,
+                                _CLOCK(),
+                                "5" * 64,
+                            ),
+                        )
+                        connection.commit()
+
+                    with self.assertRaises(WorkspaceIntegrityError):
+                        if operation == "open":
+                            WorkspaceStore.open(fixture.paths)
+                        elif operation == "read":
+                            with fixture.store.direct_recovery_read_scope():
+                                fixture.store.read_root_retrieval_cut()
+                        else:
+                            fixture.append_branch()
+
+                    with closing(
+                        sqlite3.connect(fixture.paths.database)
+                    ) as connection:
+                        after_commit = connection.execute(
+                            "SELECT current_project_commit FROM workspace_metadata "
+                            "WHERE singleton = 1"
+                        ).fetchone()
+                        self.assertIsNotNone(after_commit)
+                        assert after_commit is not None
+                        self.assertEqual(
+                            int(after_commit[0]),
+                            int(before["current_project_commit"]),
+                        )
+                        command_id = (
+                            f"root6.branch."
+                            f"{int(before['current_project_commit']) + 1:06d}"
+                        )
+                        self.assertIsNone(
+                            connection.execute(
+                                "SELECT 1 FROM command_result "
+                                "WHERE command_id = ?",
+                                (command_id,),
+                            ).fetchone()
+                        )
 
     def test_claim_writer_validates_the_exact_predecessor_epoch_row(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1760,6 +2569,240 @@ class Root6TamperBoundaryTests(unittest.TestCase):
                         "SELECT 1 FROM command_result "
                         "WHERE command_id = 'root6.branch.000011'"
                     ).fetchone()
+                )
+
+    def test_hook_index_write_rolls_back_and_the_same_request_can_retry(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self._fixture(Path(temporary) / "workspace")
+
+            def snapshot():
+                with closing(sqlite3.connect(fixture.paths.database)) as connection:
+                    return {
+                        "metadata": connection.execute(
+                            "SELECT current_project_commit, current_root_digest, "
+                            "transition_head_digest FROM workspace_metadata"
+                        ).fetchall(),
+                        "branch_revision": connection.execute(
+                            "SELECT * FROM branch_revision ORDER BY object_id, revision"
+                        ).fetchall(),
+                        "branch_head": connection.execute(
+                            "SELECT * FROM branch_head ORDER BY object_id"
+                        ).fetchall(),
+                        "hook_nodes": connection.execute(
+                            "SELECT * FROM root_hook_index_node ORDER BY node_digest"
+                        ).fetchall(),
+                        "commits": connection.execute(
+                            "SELECT * FROM project_commit ORDER BY commit_no"
+                        ).fetchall(),
+                        "journals": connection.execute(
+                            "SELECT * FROM transition_journal ORDER BY sequence_no"
+                        ).fetchall(),
+                        "results": connection.execute(
+                            "SELECT * FROM command_result ORDER BY command_id"
+                        ).fetchall(),
+                        "dependency_nodes": connection.execute(
+                            "SELECT * FROM current_dependency_node "
+                            "ORDER BY scope_key"
+                        ).fetchall(),
+                        "dependency_projection": connection.execute(
+                            "SELECT * FROM current_dependency_projection"
+                        ).fetchall(),
+                        "coverage_nodes": connection.execute(
+                            "SELECT * FROM capture_artifact_coverage_node "
+                            "ORDER BY node_digest"
+                        ).fetchall(),
+                    }
+
+            branch_id = "branch.root6.hook-index-rollback"
+            command_id = "root6.branch.hook-index-rollback"
+
+            def write():
+                return fixture.store.commit_branch_revision(
+                    executive_epoch_id=fixture.epoch_id,
+                    mission_id="mission.1",
+                    branch_id=branch_id,
+                    payload={
+                        "branch_id": branch_id,
+                        "mission_id": "mission.1",
+                        "meaning": "Exercise atomic hook-index persistence.",
+                        "recombination_interfaces": (
+                            {"interface": "One exact rollback test interface."},
+                        ),
+                    },
+                    expected_head_revision=None,
+                    expected_head_payload_digest=None,
+                    lease=fixture.lease,
+                    command_id=command_id,
+                    actor="root6-fixture",
+                    expected_canonical_authority_digest=fixture.authority_digest,
+                )
+
+            before = snapshot()
+            original = store_module._persist_root_hook_indexes
+
+            def fail_after_hook_nodes(connection, **kwargs):
+                original(connection, **kwargs)
+                self.assertGreater(
+                    int(
+                        connection.execute(
+                            "SELECT COUNT(*) FROM root_hook_index_node"
+                        ).fetchone()[0]
+                    ),
+                    len(before["hook_nodes"]),
+                )
+                raise RuntimeError("injected post-hook-index fault")
+
+            with patch.object(
+                store_module,
+                "_persist_root_hook_indexes",
+                side_effect=fail_after_hook_nodes,
+            ):
+                with self.assertRaisesRegex(
+                    RuntimeError, "post-hook-index fault"
+                ):
+                    write()
+            self.assertEqual(snapshot(), before)
+
+            outcome = write()
+            self.assertEqual(outcome.changed_heads[0].object_id.value, branch_id)
+            self.assertGreater(len(snapshot()["hook_nodes"]), len(before["hook_nodes"]))
+            with closing(sqlite3.connect(fixture.paths.database)) as connection:
+                bound = json.loads(
+                    str(
+                        connection.execute(
+                            "SELECT changed_head_rows_json FROM transition_journal "
+                            "WHERE command_id = ?",
+                            (command_id,),
+                        ).fetchone()[0]
+                    )
+                )[0]
+            self.assertEqual(
+                set(bound["root_hook_indexes"]),
+                {"hook_item", "strategy_connection"},
+            )
+            fixture.store.verify_integrity()
+
+    def test_hook_index_full_audit_rejects_missing_altered_extra_and_cross_project_nodes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            fixture = self._fixture(Path(temporary) / "workspace")
+            fixture.store.verify_integrity()
+            with closing(sqlite3.connect(fixture.paths.database)) as connection:
+                connection.row_factory = sqlite3.Row
+                columns = [
+                    str(row["name"])
+                    for row in connection.execute(
+                        "PRAGMA table_info(root_hook_index_node)"
+                    )
+                ]
+                self.assertEqual(columns[-1], "value_json")
+                self.assertTrue(
+                    all(
+                        columns.index(column) < columns.index("value_json")
+                        for column in (
+                            "value_digest",
+                            "left_node_digest",
+                            "left_height",
+                            "left_entry_count",
+                            "right_node_digest",
+                            "right_height",
+                            "right_entry_count",
+                            "height",
+                            "subtree_entry_count",
+                        )
+                    )
+                )
+                base = connection.execute(
+                    "SELECT * FROM root_hook_index_node ORDER BY node_digest LIMIT 1"
+                ).fetchone()
+                self.assertIsNotNone(base)
+                assert base is not None
+                journal_index = store_module._validated_journal_index(
+                    connection,
+                    project_id="project.rh",
+                )
+
+                for name, sql, parameters in (
+                    (
+                        "missing",
+                        "DELETE FROM root_hook_index_node WHERE node_digest = ?",
+                        (str(base["node_digest"]),),
+                    ),
+                    (
+                        "altered-value",
+                        "UPDATE root_hook_index_node SET value_json = ? "
+                        "WHERE node_digest = ?",
+                        ('"altered"', str(base["node_digest"])),
+                    ),
+                    (
+                        "cross-project",
+                        "UPDATE root_hook_index_node SET project_id = ? "
+                        "WHERE node_digest = ?",
+                        ("project.poison", str(base["node_digest"])),
+                    ),
+                ):
+                    with self.subTest(corruption=name):
+                        connection.execute("SAVEPOINT root_hook_index_tamper")
+                        connection.execute(sql, parameters)
+                        with self.assertRaises(WorkspaceIntegrityError):
+                            store_module._verify_root_hook_indexes_full(
+                                connection,
+                                project_id="project.rh",
+                                root6_start_project_commit=0,
+                                journal_index=journal_index,
+                            )
+                        connection.execute("ROLLBACK TO root_hook_index_tamper")
+                        connection.execute("RELEASE root_hook_index_tamper")
+
+                owner_reference = {
+                    "kind": str(base["owner_kind"]),
+                    "identity": str(base["owner_identity"]),
+                    "revision": int(base["owner_revision"]),
+                    "payload_sha256": str(base["owner_payload_digest"]),
+                }
+                _commitment, extra_nodes = store_module._build_root_hook_index(
+                    project_id="project.rh",
+                    owner_reference=owner_reference,
+                    index_family="hook_item",
+                    entries=((
+                        {
+                            "hook_class": "unresolved",
+                            "semantic_field": "obligations",
+                            "item_index": 999_999,
+                        },
+                        "cryptographically valid but unreachable extra node",
+                    ),),
+                )
+                extra = next(iter(extra_nodes.values()))
+                connection.execute("SAVEPOINT root_hook_index_extra")
+                connection.execute(
+                    "INSERT INTO root_hook_index_node("
+                    + ", ".join(store_module._ROOT_HOOK_NODE_COLUMNS)
+                    + ") VALUES ("
+                    + ", ".join("?" for _ in store_module._ROOT_HOOK_NODE_COLUMNS)
+                    + ")",
+                    tuple(
+                        getattr(extra, column)
+                        for column in store_module._ROOT_HOOK_NODE_COLUMNS
+                    ),
+                )
+                with self.assertRaisesRegex(
+                    WorkspaceIntegrityError,
+                    "missing, extra, altered, or unreachable",
+                ):
+                    store_module._verify_root_hook_indexes_full(
+                        connection,
+                        project_id="project.rh",
+                        root6_start_project_commit=0,
+                        journal_index=journal_index,
+                    )
+                connection.execute("ROLLBACK TO root_hook_index_extra")
+                connection.execute("RELEASE root_hook_index_extra")
+
+                store_module._verify_root_hook_indexes_full(
+                    connection,
+                    project_id="project.rh",
+                    root6_start_project_commit=0,
+                    journal_index=journal_index,
                 )
 
     def test_capture_coverage_full_audit_rejects_projection_tampering(self):

@@ -935,8 +935,8 @@ def _inspect_database(
     if marker_table is not None:
         execution_rows = tuple(
             connection.execute(
-                "SELECT * FROM migration_execution WHERE execution_id = ?",
-                (f"migration.{state['migration_id']}",),
+                "SELECT * FROM migration_execution WHERE target_schema_version = ?",
+                (plan.target_schema_version,),
             )
         )
     if (

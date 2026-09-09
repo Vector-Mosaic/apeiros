@@ -53,6 +53,18 @@ meaning. Durable revision, Evidence, alert, hold, resolution, and journal rows
 remain authoritative and retain exact history after a route leaves the current
 projection.
 
+The separate `root_hook_index_node` projection is immutable and revision-local,
+not a current-owner map. Native root6 Branch, Strategy, Candidate, and Context
+revisions receive `hook_item` and `strategy_connection` Merkle roots/counts
+nested in their existing changed-head transition binding; the Strategy-
+connection family is nonempty only for Strategy, and hook-item summaries
+also bind exact per-field counts. Nodes contain canonical keys and authored
+values under the exact project/owner revision and payload digest. The cursor
+carries only authenticated index descriptors and seek positions, while the
+Store reauthenticates the origin transition on every use and each lookup
+traverses at most one keyed path. Migrated root5 compatibility writes retain
+the exhaustive owner-derived route and do not populate this table.
+
 Current source persists each private immutable complete-claim Admission Case,
 Review, and Decision as a reserved Evidence revision through the existing Raw
 Capture/CAS, owner-reference, command, and journal path. It adds no owner table,
@@ -64,10 +76,11 @@ authoritative seeds for the new route.
 ## Mission and checkpoint data
 
 Mission records purpose, proof standard, non-goals, closeout conditions,
-lifecycle, Strategy-head identity, fixed Sol/Ultra/no-fallback policy, baseline
-capabilities, deliberate optional selections, secretless public-egress policy,
-and protected filesystem/network/credential exclusions. It contains no
-repository research budget or hidden expiry.
+lifecycle, Strategy-head identity, the fixed `gpt-6-astra`/`ultra`/no-fallback
+policy, baseline capabilities, deliberate optional selections, secretless
+public-egress policy, and protected filesystem/network/credential exclusions.
+Historical Sol/ultra revisions remain exact history. The Mission record contains
+no repository research budget or hidden expiry.
 
 Executive Epoch events retain authorization, Goal/workspace binding,
 checkpointed terminal, or exact failure-before-checkpoint fact. Owner

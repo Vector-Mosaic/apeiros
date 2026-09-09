@@ -136,6 +136,15 @@ CREATE TABLE workspace_root_transition_retained_head (
 -- journal. Historical journal rows retain NULL and their original digest body.
 ALTER TABLE transition_journal ADD COLUMN changed_head_rows_json TEXT;
 
+-- Root6 binds the command's semantic result separately from the persisted
+-- replay envelope.  The envelope also contains the resulting transition/root
+-- digests, so binding its complete bytes would be circular.  Historical
+-- pre-root6 journals remain NULL and retain their original digest meaning.
+ALTER TABLE transition_journal
+ADD COLUMN result_payload_digest TEXT CHECK (
+    result_payload_digest IS NULL OR length(result_payload_digest) = 64
+);
+
 -- A revision-local pointer binds each native root6 Evidence row to its one
 -- existing transition-journal origin.  This is not a second journal or
 -- historical witness: the pointed-to journal envelope remains the authority,
@@ -277,6 +286,68 @@ CREATE TABLE capture_artifact_coverage_node (
     )
 );
 
+-- Immutable, revision-local Merkle search nodes let ordinary root hook
+-- pagination resume inside one authored owner without reparsing that owner's
+-- complete JSON document on every transport page.  Each fixed-size family
+-- root/count summary is committed by the owner's existing root6 changed-head
+-- transition; the authenticated stateless cursor only transports that bound
+-- selector.  These rows are therefore a disposable/rebuildable read index,
+-- not a second semantic owner, journal, lifecycle, or query-session cache.
+CREATE TABLE root_hook_index_node (
+    node_digest TEXT PRIMARY KEY CHECK (length(node_digest) = 64),
+    project_id TEXT NOT NULL,
+    owner_kind TEXT NOT NULL CHECK (owner_kind IN (
+        'mission', 'branch', 'strategy', 'context', 'session', 'candidate'
+    )),
+    owner_identity TEXT NOT NULL,
+    owner_revision INTEGER NOT NULL CHECK (
+        typeof(owner_revision) = 'integer' AND owner_revision >= 1
+    ),
+    owner_payload_digest TEXT NOT NULL CHECK (
+        length(owner_payload_digest) = 64
+    ),
+    index_family TEXT NOT NULL CHECK (index_family IN (
+        'hook_item', 'strategy_connection'
+    )),
+    key_json TEXT NOT NULL,
+    value_digest TEXT NOT NULL CHECK (length(value_digest) = 64),
+    left_node_digest TEXT CHECK (
+        left_node_digest IS NULL OR length(left_node_digest) = 64
+    ),
+    left_height INTEGER NOT NULL CHECK (
+        typeof(left_height) = 'integer' AND left_height >= 0
+    ),
+    left_entry_count INTEGER NOT NULL CHECK (
+        typeof(left_entry_count) = 'integer' AND left_entry_count >= 0
+    ),
+    right_node_digest TEXT CHECK (
+        right_node_digest IS NULL OR length(right_node_digest) = 64
+    ),
+    right_height INTEGER NOT NULL CHECK (
+        typeof(right_height) = 'integer' AND right_height >= 0
+    ),
+    right_entry_count INTEGER NOT NULL CHECK (
+        typeof(right_entry_count) = 'integer' AND right_entry_count >= 0
+    ),
+    height INTEGER NOT NULL CHECK (
+        typeof(height) = 'integer' AND height > 0
+    ),
+    subtree_entry_count INTEGER NOT NULL CHECK (
+        typeof(subtree_entry_count) = 'integer' AND subtree_entry_count > 0
+    ),
+    value_json TEXT NOT NULL,
+    CHECK (
+        (left_node_digest IS NULL AND left_height = 0 AND left_entry_count = 0)
+        OR
+        (left_node_digest IS NOT NULL AND left_height > 0 AND left_entry_count > 0)
+    ),
+    CHECK (
+        (right_node_digest IS NULL AND right_height = 0 AND right_entry_count = 0)
+        OR
+        (right_node_digest IS NOT NULL AND right_height > 0 AND right_entry_count > 0)
+    )
+);
+
 ALTER TABLE transition_journal
 ADD COLUMN capture_coverage_root_digest TEXT CHECK (
     capture_coverage_root_digest IS NULL
@@ -334,6 +405,8 @@ ON transition_journal(
 WHERE json_array_length(evidence_head_advances_json) = 1;
 CREATE UNIQUE INDEX command_result_project_commit
 ON command_result(project_commit_no);
+CREATE INDEX migration_execution_target_schema
+ON migration_execution(target_schema_version, execution_id);
 CREATE UNIQUE INDEX workspace_root_transition_retained_head_identity
 ON workspace_root_transition_retained_head(kind, object_id, revision);
 CREATE INDEX branch_revision_history_seek
@@ -362,6 +435,12 @@ ON executive_epoch_event(
 );
 CREATE INDEX raw_capture_mission_capture
 ON raw_capture(mission_id, capture_id);
+-- SQLite appends rowid to this non-unique index.  Keeping capture_id out of the
+-- declared key lets native root Capture pagination seek the exact Mission and
+-- bounded rowid interval in rowid order without sorting or rescanning the
+-- Mission's retained Capture population on every continuation page.
+CREATE INDEX raw_capture_mission_rowid_seek
+ON raw_capture(mission_id);
 
 -- Candidate A1 reads select the exact canonical artifact through its existing
 -- Evidence subject. The index routes lookup; Evidence and closure checks prove it.

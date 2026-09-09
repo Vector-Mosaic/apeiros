@@ -630,7 +630,7 @@ class SuccessorWorkspaceWriterTests(unittest.TestCase):
                 actor="successor-writer-test",
                 expected_canonical_authority_digest=self.authority_digest,
             )
-        with self.assertRaisesRegex(StaleCommandError, "pending capture"):
+        with self.assertRaisesRegex(StaleCommandError, "pending [Cc]apture"):
             with self.store.direct_checkpoint_write_scope():
                 bad_checkpoint = checkpoint_for("capture:absent")
                 bad_event = prepare_direct_executive_epoch_checkpointed_event(
@@ -713,6 +713,133 @@ class SuccessorWorkspaceWriterTests(unittest.TestCase):
             "checkpointed",
         )
         self.store.verify_integrity()
+
+    def test_v1_checkpoint_read_and_replay_authenticate_pending_capture_custody(
+        self,
+    ) -> None:
+        capture_id = self._commit_raw_capture(suffix="checkpoint-custody")
+        mission_stored = self.store.get_head(
+            TypedWorkspaceId(IdentityKind.MISSION, self.mission_id)
+        )
+        branch_stored = self.store.get_head(
+            TypedWorkspaceId(IdentityKind.BRANCH, "branch.theta")
+        )
+        strategy = self.store.read_mission_strategy_head(self.mission_id)
+        self.assertIsNotNone(mission_stored)
+        self.assertIsNotNone(branch_stored)
+        assert mission_stored is not None and branch_stored is not None
+        mission_root = OwnerRevisionRef(
+            "mission",
+            self.mission_id,
+            mission_stored.reference.revision,
+            mission_stored.payload_digest,
+        )
+        strategy_root = OwnerRevisionRef(
+            "strategy",
+            str(strategy["strategy_id"]),
+            int(strategy["revision"]),
+            str(strategy["payload_digest"]),
+        )
+        branch_root = OwnerRevisionRef(
+            "branch",
+            "branch.theta",
+            branch_stored.reference.revision,
+            branch_stored.payload_digest,
+        )
+        resolved = {
+            mission_root.revision_identity: ResolvedOwnerRevision(
+                reference=mission_root,
+                mission_id=self.mission_id,
+                validated_document=mission_stored.payload,
+                is_current_head=True,
+            ),
+            strategy_root.revision_identity: ResolvedOwnerRevision(
+                reference=strategy_root,
+                mission_id=self.mission_id,
+                validated_document=strategy["payload"],
+                outgoing_refs=(branch_root,),
+                is_current_head=True,
+            ),
+            branch_root.revision_identity: ResolvedOwnerRevision(
+                reference=branch_root,
+                mission_id=self.mission_id,
+                validated_document=branch_stored.payload,
+                is_current_head=True,
+            ),
+        }
+        expected_commit = int(
+            self.store.read_metadata()["current_project_commit"]
+        ) + 1
+        checkpoint = prepare_direct_continuation_checkpoint(
+            mission_root=mission_root,
+            strategy_root=strategy_root,
+            resolver=lambda reference: resolved.get(reference.revision_identity),
+            pending_capture_locators=(
+                {"capture_id": capture_id, "artifact_ordinal": 0},
+            ),
+            predecessor_checkpoint=None,
+            authoring_epoch_id=self.executive_epoch_id,
+            project_commit=expected_commit,
+            schema_version=1,
+        )
+        event = prepare_direct_executive_epoch_checkpointed_event(checkpoint)
+        chain = self.store.read_executive_epoch_events(
+            executive_epoch_id=self.executive_epoch_id,
+            mission_id=self.mission_id,
+        )
+        command_id = "epoch.checkpoint.capture-custody"
+        with self.store.direct_checkpoint_write_scope():
+            self.store.commit_direct_continuation_checkpoint(
+                mission_id=self.mission_id,
+                executive_epoch_id=self.executive_epoch_id,
+                checkpoint_document=checkpoint,
+                event=event,
+                expected_event_ordinal=int(chain[-1]["event_ordinal"]),
+                expected_event_digest=str(chain[-1]["event_digest"]),
+                lease=self.lease,
+                command_id=command_id,
+                actor="successor-writer-test",
+                expected_canonical_authority_digest=self.authority_digest,
+            )
+        metadata_before = dict(self.store.read_metadata())
+
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            row = connection.execute(
+                "SELECT auxiliary_writes_json FROM transition_journal "
+                "WHERE command_id = 'capture.checkpoint-custody'"
+            ).fetchone()
+            self.assertIsNotNone(row)
+            auxiliary = json.loads(str(row[0]))
+            capture_reference = next(
+                item for item in auxiliary if item["table"] == "raw_capture"
+            )
+            capture_reference["row_digest"] = "f" * 64
+            connection.execute(
+                "UPDATE transition_journal SET auxiliary_writes_json = ? "
+                "WHERE command_id = 'capture.checkpoint-custody'",
+                (canonical_json_bytes(auxiliary).decode("utf-8"),),
+            )
+            connection.commit()
+
+        with self.assertRaises(WorkspaceIntegrityError):
+            self.store.read_continuation_checkpoint(
+                executive_epoch_id=self.executive_epoch_id
+            )
+        with self.assertRaises(WorkspaceIntegrityError):
+            with self.store.direct_checkpoint_write_scope():
+                self.store.commit_direct_continuation_checkpoint(
+                    mission_id=self.mission_id,
+                    executive_epoch_id=self.executive_epoch_id,
+                    checkpoint_document=checkpoint,
+                    event=event,
+                    expected_event_ordinal=int(chain[-1]["event_ordinal"]),
+                    expected_event_digest=str(chain[-1]["event_digest"]),
+                    lease=self.lease,
+                    command_id=command_id,
+                    actor="successor-writer-test",
+                    expected_canonical_authority_digest=self.authority_digest,
+                )
+        self.assertEqual(dict(self.store.read_metadata()), metadata_before)
 
     def test_failure_is_terminal_but_late_raw_capture_remains_capturable(self) -> None:
         chain = self.store.read_executive_epoch_events(

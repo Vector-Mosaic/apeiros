@@ -25,8 +25,10 @@ but are not accepted command sources or compatibility writers.
 
 ## Mission and Executive Epoch behavior
 
-Mission owns purpose, proof standard, non-goals, closeout conditions, fixed
-Sol/Ultra/no-fallback execution policy, selected capabilities, and lifecycle.
+Mission owns purpose, proof standard, non-goals, closeout conditions, the fixed
+current `gpt-6-astra`/`ultra`/no-fallback execution policy, selected
+capabilities, and lifecycle. Historical Sol/ultra revisions remain exact
+history; policy presence does not establish a successful Astra outcome.
 An Executive Epoch receives explicit authority for one current Mission
 revision, binds one Goal thread/workspace, and ends with a checkpoint or an
 exact failure-before-checkpoint fact.

@@ -479,6 +479,31 @@ native root6 genesis uses the project-bound empty root. This derived custody
 projection is not Evidence, mathematical state, a readiness/review result,
 checkpoint state, or another journal/lifecycle.
 
+Root hook paging uses a different, revision-local projection because the
+returned unit is one authored array item rather than current Capture custody.
+For every native root6 Branch, Strategy, Candidate, or Context write, the Store
+derives a balanced immutable `hook_item` tree and a
+`strategy_connection` tree, which is nonempty only for Strategy. It nests each
+family's root/count, plus exact hook
+field counts, in that revision's `changed_head_rows_json` entry. The entry's
+digest already participates in the journal transition and root6 chain; there
+is no root6-body change, second transition table, or separately advancing
+authority.
+
+When hook discovery first reaches an owner, it authenticates the exact
+fixed-cut revision and its origin-transition binding, loads and derives the
+complete owner document once, and carries only authenticated index descriptors
+and seek positions in the opaque continuation. Further pages revalidate the
+origin binding; each selected hook item or Strategy-relation membership query
+performs at most one logarithmic content-addressed path lookup without reopening
+or hashing the complete owner document. This preserves exact old-cut values after later
+head changes. Only Candidate genealogy entries authored as `recombines` are
+eligible; no generic openness or inferred relevance is indexed. Full audit
+rederives each native revision's two trees once and compares the complete node
+union and transition summaries. The migrated root5 route remains explicit and
+exhaustive and receives neither nodes nor synthetic bindings, including for its
+later compatibility writes.
+
 Still-current typed heads inherited by verified offline9-to-10 migration require
 an authenticated current `inherited_current_head` marker plus an indexed member
 of that transition's complete schema9 source-cut frontier. Each member binds its
@@ -496,7 +521,9 @@ so every commit-zero owner head is invalid.
 Root6 is one incremental authenticated transition commitment and stale-state
 token. Its fixed-size body binds current metadata, the previous project root,
 and the current transition digest; that transition digest binds the current
-dependency and Capture-coverage roots/counts. Genesis, ordinary commits,
+dependency and Capture-coverage roots/counts and, through
+`changed_head_rows_digest`, any changed native revision's hook-index summaries.
+Genesis, ordinary commits,
 canonical rebind,
 and the schema/root transition use that same meaning without an owner or
 auxiliary inventory in the root body. The existing project commits,
@@ -1291,8 +1318,10 @@ restart. Each later page still validates live root/epoch authority, normalized
 filters, page size and transient Host signing generation. Immutable checkpoint
 pages bind the checkpoint, not the latest Store commit. No cursor itself is
 authority. Reuse private MAC serialization with one transient Host-instance key
-passed only in the private bridge envelope; no persisted session/table/index,
-model-visible key, proof body, arbitrary path or child-grant substitution.
+passed only in the private bridge envelope; no cursor-specific persisted
+session, table, or cache, model-visible key, proof body, arbitrary path, or
+child-grant substitution. The revision-local Store hook index is committed
+owner-derived data and never cursor state.
 
 Recommended calls arise only from specific nonempty attention. Pending capture
 coverage is custody, not mathematical uncertainty or mandatory review debt.
@@ -1635,4 +1664,6 @@ present in current selected/bound release
 their use, a dedicated live canary, or a canonical result. Public disclosure
 remains unavailable to the Mission. The historical-read projection was first
 deployed and canaried in release
-`0000000000000000000000000000000000000000` and is also present in `00000000...`.
+`0000000000000000000000000000000000000000`, remained present in
+`0000000000000000000000000000000000000000`, and is present in current
+`0000000000000000000000000000000000000000`.

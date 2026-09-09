@@ -2705,6 +2705,7 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
                 "current_dependency_node",
                 "current_dependency_projection",
                 "capture_artifact_coverage_node",
+                "root_hook_index_node",
                 "workspace_root_transition_retained_head",
                 "workspace_root_contract_transition",
                 "prepared_attempt_receipt",

@@ -3,12 +3,14 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import sqlite3
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Mapping, Sequence
+from unittest import mock
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +21,7 @@ for value in (PACKAGE_ROOT, TEST_ROOT):
         sys.path.insert(0, str(value))
 
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
+import research_core.workspace_store as workspace_store_module  # noqa: E402
 from research_core.context_revision import (  # noqa: E402
     PersistedContextRevision,
     commit_context_revision,
@@ -30,6 +33,7 @@ from research_core.formal_session import (  # noqa: E402
     PersistedFormalSessionRevision,
     VerifiedFormalSessionResult,
     _issue_verified_formal_session_result,
+    _terminal_dependency_heads,
     commit_formal_session_creation,
     discover_formal_requests,
     prepare_formal_session_creation,
@@ -1228,6 +1232,61 @@ class FormalSessionContractTests(unittest.TestCase):
                 lease=lease,
                 actor="formal-session-test",
             )
+            wrong_assignment_capture = prepare_raw_capture(
+                store,
+                mission_id=MISSION_ID,
+                executive_epoch_id=epoch_id,
+                capture_kind="output",
+                observation_id="observation:formal-result:wrong-assignment",
+                assignment_id="session.formal.other",
+                provenance={
+                    "kind": "workstation_attempt_result",
+                    "attempt_id": "attempt.formal.wrong-assignment",
+                },
+                artifacts=(
+                    RawCaptureArtifactInput(
+                        role="worker_output",
+                        logical_name="wrong-assignment.txt",
+                        content_bytes=b"valid output for another Session",
+                        media_type="text/plain",
+                        encoding="utf-8",
+                    ),
+                ),
+                completion={"state": "returned"},
+            )
+            commit_raw_capture(
+                store,
+                cas=cas,
+                record=wrong_assignment_capture,
+                lease=lease,
+                actor="formal-session-test",
+            )
+            wrong_kind_capture = prepare_raw_capture(
+                store,
+                mission_id=MISSION_ID,
+                executive_epoch_id=epoch_id,
+                capture_kind="assignment",
+                observation_id="observation:formal-result:wrong-kind",
+                assignment_id=session_id,
+                provenance={"kind": "formal_assignment_fixture"},
+                artifacts=(
+                    RawCaptureArtifactInput(
+                        role="assignment",
+                        logical_name="assignment.txt",
+                        content_bytes=b"valid assignment, not an output",
+                        media_type="text/plain",
+                        encoding="utf-8",
+                    ),
+                ),
+                completion=None,
+            )
+            commit_raw_capture(
+                store,
+                cas=cas,
+                record=wrong_kind_capture,
+                lease=lease,
+                actor="formal-session-test",
+            )
             verified_result = _issue_verified_formal_session_result(
                 session_id=session_id,
                 attempt_id="attempt.formal.real.1",
@@ -1236,12 +1295,105 @@ class FormalSessionContractTests(unittest.TestCase):
                 raw_capture_id=capture.capture_id,
                 raw_capture_digest_sha256=capture.digest_sha256,
             )
+            terminal_payload = deep_thaw(prepared.record.document)
+            terminal_payload["lifecycle"] = "terminal"
+            terminal_payload["terminal_binding"] = deep_thaw(
+                verified_result.terminal_binding
+            )
+            terminal_dependencies = _terminal_dependency_heads(
+                store,
+                authority=authority,
+                document=terminal_payload,
+            )
+            before_rejected_bindings = dict(store.read_metadata())
+            invalid_ref_kind = copy.deepcopy(terminal_payload)
+            invalid_ref_kind["terminal_binding"]["raw_capture_ref"]["kind"] = (
+                "capture"
+            )
+            with self.assertRaisesRegex(
+                WorkspaceIntegrityError,
+                "invalid at the Store boundary",
+            ):
+                store.commit_formal_session_revision(
+                    executive_epoch_id=epoch_id,
+                    mission_id=MISSION_ID,
+                    session_id=session_id,
+                    payload=invalid_ref_kind,
+                    expected_head_revision=1,
+                    expected_head_payload_digest=prepared.record.payload_sha256,
+                    dependency_heads=terminal_dependencies,
+                    lease=lease,
+                    command_id="formal.invalid-terminal.ref-kind",
+                    actor="formal-session-test",
+                    expected_canonical_authority_digest=authority_digest,
+                )
+            self.assertEqual(
+                dict(store.read_metadata()),
+                before_rejected_bindings,
+            )
+            invalid_capture_refs = {
+                "missing_capture": {
+                    "kind": "raw_capture",
+                    "capture_id": "capture.missing",
+                    "capture_digest_sha256": "9" * 64,
+                },
+                "stale_digest": {
+                    "kind": "raw_capture",
+                    "capture_id": capture.capture_id,
+                    "capture_digest_sha256": "0" * 64,
+                },
+                "wrong_assignment": {
+                    "kind": "raw_capture",
+                    "capture_id": wrong_assignment_capture.capture_id,
+                    "capture_digest_sha256": wrong_assignment_capture.digest_sha256,
+                },
+                "wrong_kind": {
+                    "kind": "raw_capture",
+                    "capture_id": wrong_kind_capture.capture_id,
+                    "capture_digest_sha256": wrong_kind_capture.digest_sha256,
+                },
+            }
+            for label, invalid_ref in invalid_capture_refs.items():
+                with self.subTest(invalid_terminal_capture=label):
+                    invalid_terminal = copy.deepcopy(terminal_payload)
+                    invalid_terminal["terminal_binding"]["raw_capture_ref"] = invalid_ref
+                    with self.assertRaisesRegex(
+                        WorkspaceIntegrityError,
+                        "exact raw Capture|exact prior output custody",
+                    ):
+                        store.commit_formal_session_revision(
+                            executive_epoch_id=epoch_id,
+                            mission_id=MISSION_ID,
+                            session_id=session_id,
+                            payload=invalid_terminal,
+                            expected_head_revision=1,
+                            expected_head_payload_digest=prepared.record.payload_sha256,
+                            dependency_heads=terminal_dependencies,
+                            lease=lease,
+                            command_id=f"formal.invalid-terminal.{label}",
+                            actor="formal-session-test",
+                            expected_canonical_authority_digest=authority_digest,
+                        )
+                    self.assertEqual(
+                        dict(store.read_metadata()),
+                        before_rejected_bindings,
+                    )
+            terminal_command_id = "formal.real.terminal"
             terminal = terminate_formal_session(
                 store,
                 authority=authority,
                 verified_result=verified_result,
                 lease=lease,
                 actor="formal-session-test",
+                command_id=terminal_command_id,
+            )
+            terminal_exact_replay = terminate_formal_session(
+                store,
+                authority=authority,
+                verified_result=verified_result,
+                lease=lease,
+                actor="formal-session-test",
+                command_id=terminal_command_id,
             )
             terminal_replay = terminate_formal_session(
                 store,
@@ -1253,6 +1405,11 @@ class FormalSessionContractTests(unittest.TestCase):
             )
 
             self.assertFalse(terminal.replayed)
+            self.assertTrue(terminal_exact_replay.replayed)
+            self.assertEqual(
+                terminal_exact_replay.project_commit,
+                terminal.project_commit,
+            )
             self.assertTrue(terminal_replay.replayed)
             sessions = store.list_mission_formal_session_heads(MISSION_ID)
             self.assertEqual(len(sessions), 1)
@@ -1291,6 +1448,65 @@ class FormalSessionContractTests(unittest.TestCase):
                     ),
                     0,
                 )
+            with store.direct_recovery_read_scope():
+                retrieval_cut = store.read_root_retrieval_cut()
+                terminal_cut = int(retrieval_cut["project_commit"])
+            with mock.patch.object(
+                workspace_store_module,
+                "_require_formal_session_capture_dependency",
+                wraps=workspace_store_module._require_formal_session_capture_dependency,
+            ) as formal_dependency_check:
+                store.verify_integrity()
+            self.assertGreater(formal_dependency_check.call_count, 0)
+
+            with sqlite3.connect(store.paths.database) as connection:
+                connection.execute(
+                    "UPDATE raw_capture SET assignment_id = ? WHERE capture_id = ?",
+                    ("session.formal.corrupt", capture.capture_id),
+                )
+            with self.assertRaises(WorkspaceIntegrityError):
+                read_formal_session_revision(
+                    store,
+                    mission_id=MISSION_ID,
+                    session_id=session_id,
+                )
+            with self.assertRaises(WorkspaceIntegrityError):
+                read_formal_session_revision(
+                    store,
+                    mission_id=MISSION_ID,
+                    session_id=session_id,
+                    revision=2,
+                )
+            session_object_id = TypedWorkspaceId(IdentityKind.SESSION, session_id)
+            with self.assertRaises(WorkspaceIntegrityError):
+                store.get_head(session_object_id)
+            with self.assertRaises(WorkspaceIntegrityError):
+                store.get_revision(RevisionRef(session_object_id, 2))
+            with self.assertRaises(WorkspaceIntegrityError):
+                store.list_mission_formal_session_heads(MISSION_ID)
+            with store.direct_recovery_read_scope():
+                with self.assertRaises(WorkspaceIntegrityError):
+                    store.read_root_owner_at_cut(
+                        kind="session",
+                        identity=session_id,
+                        cut_project_commit=terminal_cut,
+                    )
+            with self.assertRaises(WorkspaceIntegrityError):
+                store.commit_formal_session_revision(
+                    executive_epoch_id=epoch_id,
+                    mission_id=MISSION_ID,
+                    session_id=session_id,
+                    payload=terminal_payload,
+                    expected_head_revision=1,
+                    expected_head_payload_digest=prepared.record.payload_sha256,
+                    dependency_heads=terminal_dependencies,
+                    lease=lease,
+                    command_id=terminal_command_id,
+                    actor="formal-session-test",
+                    expected_canonical_authority_digest=authority_digest,
+                )
+            with self.assertRaises(WorkspaceIntegrityError):
+                store.verify_integrity()
 
 
 if __name__ == "__main__":

@@ -3,8 +3,14 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
+import re
+import sqlite3
 import sys
+import time
 import unittest
+from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -16,11 +22,16 @@ for path in (PACKAGE_ROOT, TEST_ROOT):
         sys.path.insert(0, str(path))
 
 import test_mission_interface_direct as fixtures
+from research_core import mission_retrieval as retrieval_module
+from research_core import workspace_store as store_module
 from research_core.evidence_store import EvidenceCAS
 from research_core.json_support import canonical_json_bytes
 from research_core.mission_evidence import (
+    CaptureScope,
     commit_capture_scope_annotation,
+    commit_evidence_meaning,
     prepare_capture_scope_annotation,
+    prepare_evidence_meaning,
     read_capture_scope_annotation,
 )
 from research_core.mission_interface import MissionInterface
@@ -32,7 +43,12 @@ from research_core.mission_operation_contract import (
     validate_semantic_request, validate_semantic_result,
 )
 from research_core.research_model import deep_thaw
-from research_core.workspace_store import RawCaptureArtifactUnavailableError, WorkspaceIntegrityError
+from research_core.workspace_store import (
+    RawCaptureArtifactUnavailableError,
+    StaleCommandError,
+    WorkspaceIntegrityError,
+    canonical_raw_capture_id,
+)
 
 
 class RootRetrievalTests(unittest.TestCase):
@@ -168,55 +184,252 @@ class RootRetrievalTests(unittest.TestCase):
             {item["id"] for item in observed},
         )
 
-    def test_sparse_native_search_pages_count_returned_records_without_terminal_empty_page(self):
+    def test_sparse_native_search_bounds_examinations_and_preserves_fixed_cut(self):
         epoch = self._start()
-        expected_ids = []
-        for number in range(3):
-            recorded = self._execute(
-                RECORD_CANDIDATE,
-                {
-                    "candidate_id": f"candidate:candidate.sparse.{number}",
-                    "proposal_kind": "lemma",
-                    "exact_statement": f"sparse-page-needle-{number}",
-                    "standing": {
-                        "status": "open",
-                        "basis": "Exercise sparse returned-record paging.",
-                    },
-                },
-                executive_epoch_id=epoch,
-            )
-            self.assertEqual(recorded["status"], "completed", recorded)
-            expected_ids.append(f"candidate:candidate.sparse.{number}@1")
-
-        exact = self._query(
-            epoch,
-            "search",
-            query="sparse-page-needle",
-            page_size=3,
+        lease = self.interface._writer_lease()
+        authority_digest = str(
+            self.store.read_metadata()["canonical_authority_digest"]
         )
-        self.assertEqual([item["id"] for item in exact["items"]], expected_ids)
-        self.assertIsNone(exact["next_cursor"])
+        self.assertEqual(retrieval_module._NATIVE_EXAMINATION_QUANTUM, 256)
+        # branch.theta is already the first Branch candidate.  These 256 rows
+        # therefore put the matching Branch at generator pull 257: the exact
+        # unadvanced lookahead that must be replayed on continuation.
+        for number in range(retrieval_module._NATIVE_EXAMINATION_QUANTUM):
+            branch_id = f"branch.sparse.{number:04d}"
+            outcome = self.store.commit_branch_revision(
+                executive_epoch_id=epoch,
+                mission_id="mission.1",
+                branch_id=branch_id,
+                payload={
+                    "branch_id": branch_id,
+                    "mission_id": "mission.1",
+                    "question": (
+                        "sparse-page-needle"
+                        if number
+                        == retrieval_module._NATIVE_EXAMINATION_QUANTUM - 1
+                        else f"nonmatching sparse owner {number:04d}"
+                    ),
+                },
+                expected_head_revision=None,
+                expected_head_payload_digest=None,
+                lease=lease,
+                command_id=f"sparse-search.branch.{number:04d}",
+                actor="coordinating-codex",
+                expected_canonical_authority_digest=authority_digest,
+            )
+            self.assertEqual(len(outcome.changed_heads), 1)
+        expected_id = (
+            f"branch:branch.sparse."
+            f"{retrieval_module._NATIVE_EXAMINATION_QUANTUM - 1:04d}@1"
+        )
 
         observed = []
-        page = self._query(
-            epoch,
-            "search",
-            query="sparse-page-needle",
-            page_size=1,
-        )
-        while True:
-            self.assertEqual(len(page["items"]), 1)
-            observed.extend(item["id"] for item in page["items"])
-            if page["next_cursor"] is None:
-                break
+        with mock.patch.object(
+            self.store,
+            "read_root_owner_page",
+            wraps=self.store.read_root_owner_page,
+        ) as owner_reads:
             page = self._query(
                 epoch,
                 "search",
                 query="sparse-page-needle",
+                kinds=["branch"],
                 page_size=1,
-                cursor=page["next_cursor"],
             )
-        self.assertEqual(observed, expected_ids)
+        self.assertEqual(
+            owner_reads.call_count,
+            retrieval_module._NATIVE_EXAMINATION_QUANTUM + 1,
+        )
+        self.assertEqual(page["items"], [])
+        self.assertEqual(page["state"], "none")
+        self.assertEqual(page["completeness"], "page")
+        self.assertIsNotNone(page["next_cursor"])
+
+        post_cut_id = "branch.sparse.post-cut"
+        self.store.commit_branch_revision(
+            executive_epoch_id=epoch,
+            mission_id="mission.1",
+            branch_id=post_cut_id,
+            payload={
+                "branch_id": post_cut_id,
+                "mission_id": "mission.1",
+                "question": "sparse-page-needle after the fixed cut",
+            },
+            expected_head_revision=None,
+            expected_head_payload_digest=None,
+            lease=lease,
+            command_id="sparse-search.branch.post-cut",
+            actor="coordinating-codex",
+            expected_canonical_authority_digest=authority_digest,
+        )
+
+        while True:
+            observed.extend(item["id"] for item in page["items"])
+            if page["next_cursor"] is None:
+                break
+            fresh = MissionInterface(
+                store=self.store,
+                cas=EvidenceCAS(self.store.paths),
+                expected_mission_id="mission.1",
+                canonical_snapshot=self.canonical,
+            )
+            with mock.patch.object(
+                self.store,
+                "read_root_owner_page",
+                wraps=self.store.read_root_owner_page,
+            ) as owner_reads:
+                page = self._query(
+                    epoch,
+                    "search",
+                    query="sparse-page-needle",
+                    kinds=["branch"],
+                    page_size=1,
+                    cursor=page["next_cursor"],
+                    service=fresh,
+                )
+            self.assertLessEqual(
+                owner_reads.call_count,
+                retrieval_module._NATIVE_EXAMINATION_QUANTUM + 1,
+            )
+        self.assertEqual(observed, [expected_id])
+        self.assertNotIn(f"branch:{post_cut_id}@1", observed)
+
+        refreshed = []
+        cursor = None
+        while True:
+            fresh = MissionInterface(
+                store=self.store,
+                cas=EvidenceCAS(self.store.paths),
+                expected_mission_id="mission.1",
+                canonical_snapshot=self.canonical,
+            )
+            selection = {
+                "query": "sparse-page-needle",
+                "kinds": ["branch"],
+                "page_size": 1,
+            }
+            if cursor is not None:
+                selection["cursor"] = cursor
+            page = self._query(
+                epoch,
+                "search",
+                service=fresh,
+                **selection,
+            )
+            refreshed.extend(item["id"] for item in page["items"])
+            cursor = page["next_cursor"]
+            if cursor is None:
+                break
+        self.assertEqual(refreshed, [expected_id, f"branch:{post_cut_id}@1"])
+
+    def test_shared_native_examination_quantum_counts_filtered_candidates(self):
+        first_epoch = self._start()
+        strategy = self._execute(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "continue",
+                "integrated_comparison": "Establish the sparse-mode checkpoint cut.",
+                "reconsideration_conditions": [
+                    {"condition": "Reconsider only on exact later evidence."}
+                ],
+            },
+            executive_epoch_id=first_epoch,
+        )
+        self.assertEqual(strategy["status"], "completed", strategy)
+        checkpoint = self._execute(CHECKPOINT, {}, executive_epoch_id=first_epoch)
+        self.assertEqual(checkpoint["status"], "completed", checkpoint)
+        checkpoint_id = str(checkpoint["result"]["checkpoint_id"])
+        epoch = self._successor("shared-native-examination-quantum")
+        for number in range(3):
+            recorded = self._execute(
+                RECORD_BRANCH,
+                {
+                    "branch_id": f"branch:branch.filtered-quantum.{number}",
+                    "question": f"Filtered examination fixture {number}.",
+                    "leverage_fingerprint": f"filtered-quantum-{number}",
+                    "target_hook": "Remain outside the selected relation.",
+                },
+                executive_epoch_id=epoch,
+            )
+            self.assertEqual(recorded["status"], "completed", recorded)
+            self._capture(epoch, f"filtered-quantum-{number}")
+        candidate = self._execute(
+            RECORD_CANDIDATE,
+            {
+                "candidate_id": "candidate:candidate.filtered-quantum",
+                "proposal_kind": "lemma",
+                "exact_statement": "Three exact hooks exercise a filtered page quantum.",
+                "standing": {
+                    "status": "open",
+                    "basis": "Bound the shared native collector.",
+                },
+                "obligations": [
+                    f"filtered-hook-{number}" for number in range(3)
+                ],
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(candidate["status"], "completed", candidate)
+
+        cases = (
+            (
+                "changes_since_checkpoint",
+                {
+                    "checkpoint_id": checkpoint_id,
+                    "kinds": ["branch"],
+                    "relations": ["advanced"],
+                },
+            ),
+            (
+                "hooks",
+                {
+                    "query": "never-matching-hook-query",
+                    "owner_kinds": ["candidate"],
+                    "hook_classes": ["unresolved"],
+                },
+            ),
+            (
+                "captures",
+                {"pending_state": "fully_covered"},
+            ),
+        )
+        with mock.patch.object(
+            retrieval_module, "_NATIVE_EXAMINATION_QUANTUM", 2
+        ):
+            for mode, selection in cases:
+                with self.subTest(mode=mode):
+                    page = self._query(
+                        epoch,
+                        mode,
+                        page_size=1,
+                        **selection,
+                    )
+                    self.assertEqual(page["items"], [])
+                    self.assertEqual(page["state"], "none")
+                    self.assertEqual(page["completeness"], "page")
+                    self.assertIsNotNone(page["next_cursor"])
+                    pages = 1
+                    while page["next_cursor"] is not None:
+                        fresh = MissionInterface(
+                            store=self.store,
+                            cas=EvidenceCAS(self.store.paths),
+                            expected_mission_id="mission.1",
+                            canonical_snapshot=self.canonical,
+                        )
+                        page = self._query(
+                            epoch,
+                            mode,
+                            page_size=1,
+                            cursor=page["next_cursor"],
+                            service=fresh,
+                            **selection,
+                        )
+                        self.assertEqual(page["items"], [])
+                        pages += 1
+                    self.assertLess(pages, 20)
+                    self.assertEqual(page["completeness"], "exhausted")
+                    self.assertEqual(page["state"], "none")
+                    self.assertIsNone(page["next_cursor"])
 
     def test_capture_pagination_pins_first_page_even_when_more_matching_captures_arrive(self):
         epoch = self._start()
@@ -235,8 +448,154 @@ class RootRetrievalTests(unittest.TestCase):
         self.assertTrue(all(item["pending_state"] == "current_pending" for item in first["items"]))
         self.assertGreater(len(self._query(epoch, "captures")["items"]), 3)
 
+    def test_changes_cursor_pins_new_owner_revisions_across_matching_later_writes(self):
+        first_epoch = self._start()
+        strategy = self._execute(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "continue",
+                "integrated_comparison": (
+                    "Establish the exact pre-change continuation boundary."
+                ),
+                "reconsideration_conditions": [
+                    {"condition": "Reconsider only on exact later evidence."}
+                ],
+            },
+            executive_epoch_id=first_epoch,
+        )
+        self.assertEqual(strategy["status"], "completed", strategy)
+        checkpoint = self._execute(CHECKPOINT, {}, executive_epoch_id=first_epoch)
+        self.assertEqual(checkpoint["status"], "completed", checkpoint)
+        baseline = str(checkpoint["result"]["checkpoint_id"])
+        epoch = self._successor("changes-fixed-cut")
+        branch_ids = []
+        for number in range(3):
+            branch_id = f"branch:branch.changes-fixed-cut.{number}"
+            recorded = self._execute(
+                RECORD_BRANCH,
+                {
+                    "branch_id": branch_id,
+                    "question": f"Which fixed-cut change is number {number}?",
+                    "leverage_fingerprint": f"changes-fixed-cut-{number}",
+                    "target_hook": "Exercise exact changes seek continuation.",
+                },
+                executive_epoch_id=epoch,
+            )
+            self.assertEqual(recorded["status"], "completed", recorded)
+            branch_ids.append(branch_id)
+
+        selection = {
+            "checkpoint_id": baseline,
+            "kinds": ["branch"],
+            "relations": ["new"],
+        }
+        expected = self._query(
+            epoch,
+            "changes_since_checkpoint",
+            page_size=100,
+            **selection,
+        )["items"]
+        page = self._query(
+            epoch,
+            "changes_since_checkpoint",
+            page_size=1,
+            **selection,
+        )
+        observed = list(page["items"])
+        self.assertIsNotNone(page["next_cursor"])
+
+        advanced = self._execute(
+            RECORD_BRANCH,
+            {
+                "branch_id": branch_ids[1],
+                "question": "Which fixed-cut change is number 1?",
+                "leverage_fingerprint": "changes-fixed-cut-1",
+                "target_hook": "Exercise exact changes seek continuation.",
+                "revival_conditions": [
+                    {
+                        "condition": "Remain outside the already issued cursor cut.",
+                        "owner_refs": [],
+                    }
+                ],
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(advanced["status"], "completed", advanced)
+        added = self._execute(
+            RECORD_BRANCH,
+            {
+                "branch_id": "branch:branch.changes-fixed-cut.after",
+                "question": "Which matching owner was added after the cursor cut?",
+                "leverage_fingerprint": "changes-fixed-cut-after",
+                "target_hook": "Remain outside the already issued cursor horizon.",
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(added["status"], "completed", added)
+
+        continued_handles = []
+        while page["next_cursor"] is not None:
+            fresh = MissionInterface(
+                store=self.store,
+                cas=EvidenceCAS(self.store.paths),
+                expected_mission_id="mission.1",
+                canonical_snapshot=self.canonical,
+            )
+            page = self._query(
+                epoch,
+                "changes_since_checkpoint",
+                page_size=1,
+                cursor=page["next_cursor"],
+                service=fresh,
+                **selection,
+            )
+            observed.extend(page["items"])
+            continued_handles.extend(
+                item["current_handle"] for item in page["items"]
+            )
+        self.assertEqual(observed, expected)
+        self.assertIn(
+            "branch:branch.changes-fixed-cut.1@1",
+            continued_handles,
+        )
+        self.assertNotIn(
+            "branch:branch.changes-fixed-cut.1@2",
+            continued_handles,
+        )
+
+        current = self._query(
+            epoch,
+            "changes_since_checkpoint",
+            page_size=100,
+            **selection,
+        )["items"]
+        self.assertEqual(len(current), len(expected) + 1)
+        self.assertIn(
+            "branch:branch.changes-fixed-cut.1@2",
+            {item["current_handle"] for item in current},
+        )
+        self.assertIn(
+            "branch:branch.changes-fixed-cut.after@1",
+            {item["current_handle"] for item in current},
+        )
+
     def test_scope_tamper_filter_page_size_key_and_authority_changes_reject_without_writes(self):
         epoch = self._start()
+        hook_fixture = self._execute(
+            RECORD_CANDIDATE,
+            {
+                "candidate_id": "candidate:candidate.cursor-tamper-hooks",
+                "proposal_kind": "lemma",
+                "exact_statement": "Two authored obligations force a hook continuation.",
+                "standing": {
+                    "status": "open",
+                    "basis": "Exercise closed, MAC-protected hook cursor fields.",
+                },
+                "obligations": ["cursor-hook-one", "cursor-hook-two"],
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(hook_fixture["status"], "completed", hook_fixture)
         first = self._query(epoch, "inventory", page_size=1)
         cursor = first["next_cursor"]
         self.assertIsNotNone(cursor)
@@ -244,9 +603,11 @@ class RootRetrievalTests(unittest.TestCase):
         decoded["cut"] -= 1
         tampered = base64.urlsafe_b64encode(json.dumps(decoded).encode()).decode().rstrip("=")
 
-        def tamper_native_position(*, field: str) -> str:
+        def tamper_native_position(source_cursor: str, *, field: str) -> str:
             outer = json.loads(
-                base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+                base64.urlsafe_b64decode(
+                    source_cursor + "=" * (-len(source_cursor) % 4)
+                )
             )
             opaque = str(outer["token"])
             sealed = base64.urlsafe_b64decode(
@@ -257,8 +618,39 @@ class RootRetrievalTests(unittest.TestCase):
             position = json.loads(document["position"])
             if field == "last_key":
                 position["seek"]["after"]["rowid"] += 1
-            else:
+            elif field == "horizon":
                 position["horizon"]["candidate"] += 1
+            elif field == "hook_root":
+                position["seek"]["hook_after"]["descriptor"]["root_digest"] = (
+                    "0" * 64
+                )
+            elif field == "hook_owner_reference":
+                position["seek"]["hook_after"]["descriptor"][
+                    "owner_reference"
+                ]["payload_sha256"] = "0" * 64
+            elif field == "hook_origin":
+                position["seek"]["hook_after"]["descriptor"][
+                    "origin_project_commit"
+                ] += 1
+            elif field == "hook_count":
+                position["seek"]["hook_after"]["descriptor"][
+                    "entry_count"
+                ] += 1
+            elif field == "hook_field_count":
+                counts = position["seek"]["hook_after"]["descriptor"][
+                    "field_counts"
+                ]
+                counts[next(iter(sorted(counts)))] += 1
+            elif field == "strategy_root":
+                position["seek"]["strategy"]["connection_index"][
+                    "root_digest"
+                ] = "0" * 64
+            elif field == "strategy_origin":
+                position["seek"]["strategy"]["connection_index"][
+                    "origin_project_commit"
+                ] += 1
+            else:
+                raise AssertionError(field)
             document["position"] = canonical_json_bytes(position).decode("utf-8")
             altered_opaque = base64.urlsafe_b64encode(
                 canonical_json_bytes(document) + tag
@@ -268,8 +660,8 @@ class RootRetrievalTests(unittest.TestCase):
                 canonical_json_bytes(outer)
             ).decode("ascii").rstrip("=")
 
-        tampered_last_key = tamper_native_position(field="last_key")
-        tampered_horizon = tamper_native_position(field="horizon")
+        tampered_last_key = tamper_native_position(cursor, field="last_key")
+        tampered_horizon = tamper_native_position(cursor, field="horizon")
         before = deep_thaw(self.store.read_metadata())
         for altered, key in [
             ({"page_size": 2, "cursor": cursor}, self.key),
@@ -283,6 +675,76 @@ class RootRetrievalTests(unittest.TestCase):
             self.assertEqual(response["status"], "rejected", response)
             self.assertEqual(response["error"]["code"], "mission_retrieval_cursor_invalid")
             self.assertNotIn(key["cursor_mac_key"], json.dumps(deep_thaw(response)))
+
+        search = self._query(epoch, "search", query="theta", page_size=1)
+        self.assertIsNotNone(search["next_cursor"])
+        changed_query = self.interface.execute_semantic_operation(
+            self._request(
+                RETRIEVE,
+                {
+                    "mode": "search",
+                    "purpose": "Deliberate test selection.",
+                    "query": "changed-query",
+                    "page_size": 1,
+                    "cursor": search["next_cursor"],
+                },
+            ),
+            executive_epoch_id=epoch,
+            root_query_context=self.key,
+        )
+        self.assertEqual(changed_query["status"], "rejected", changed_query)
+        self.assertEqual(
+            changed_query["error"]["code"], "mission_retrieval_cursor_invalid"
+        )
+
+        hook = self._query(epoch, "hooks", page_size=1)
+        self.assertIsNotNone(hook["next_cursor"])
+        hook_cursor = str(hook["next_cursor"])
+        for field in (
+            "hook_root",
+            "hook_owner_reference",
+            "hook_origin",
+            "hook_count",
+            "hook_field_count",
+            "strategy_root",
+            "strategy_origin",
+        ):
+            altered_cursor = tamper_native_position(hook_cursor, field=field)
+            rejected = self.interface.execute_semantic_operation(
+                self._request(
+                    RETRIEVE,
+                    {
+                        "mode": "hooks",
+                        "purpose": "Deliberate test selection.",
+                        "page_size": 1,
+                        "cursor": altered_cursor,
+                    },
+                ),
+                executive_epoch_id=epoch,
+                root_query_context=self.key,
+            )
+            self.assertEqual(rejected["status"], "rejected", (field, rejected))
+            self.assertEqual(
+                rejected["error"]["code"], "mission_retrieval_cursor_invalid"
+            )
+        changed_relation = self.interface.execute_semantic_operation(
+            self._request(
+                RETRIEVE,
+                {
+                    "mode": "hooks",
+                    "purpose": "Deliberate test selection.",
+                    "page_size": 1,
+                    "strategy_relation": "not_directly_referenced",
+                    "cursor": hook_cursor,
+                },
+            ),
+            executive_epoch_id=epoch,
+            root_query_context=self.key,
+        )
+        self.assertEqual(changed_relation["status"], "rejected", changed_relation)
+        self.assertEqual(
+            changed_relation["error"]["code"], "mission_retrieval_cursor_invalid"
+        )
         with mock.patch.object(self.interface, "_direct_epoch_authority", return_value=None):
             denied = self.interface.execute_semantic_operation(self._request(RETRIEVE, {"mode": "inventory", "purpose": "Deliberate test selection.", "page_size": 1, "cursor": cursor}), executive_epoch_id=epoch, root_query_context=self.key)
         self.assertEqual(denied["status"], "rejected", denied)
@@ -384,6 +846,16 @@ class RootRetrievalTests(unittest.TestCase):
             executive_epoch_id=epoch,
         )
         self.assertEqual(unresolved["status"], "completed", unresolved)
+        unresolved_owner = self.store.read_candidate_revision(
+            mission_id="mission.1",
+            candidate_id="candidate.explicit-unresolved",
+        )
+        exact_unresolved_ref = {
+            "kind": "candidate",
+            "identity": "candidate.explicit-unresolved",
+            "revision": unresolved_owner["revision"],
+            "payload_sha256": unresolved_owner["payload_digest"],
+        }
         plain_open = self._execute(
             RECORD_CANDIDATE,
             {
@@ -398,6 +870,26 @@ class RootRetrievalTests(unittest.TestCase):
             executive_epoch_id=epoch,
         )
         self.assertEqual(plain_open["status"], "completed", plain_open)
+        incomplete_work = self._execute(
+            RECORD_CANDIDATE,
+            {
+                "candidate_id": "candidate:candidate.incomplete-work-only",
+                "proposal_kind": "lemma",
+                "exact_statement": "The checked finite cases do not settle the general claim.",
+                "standing": {
+                    "status": "open",
+                    "basis": "The general argument has not been completed.",
+                },
+                "limitations": [
+                    "Only the explicitly checked finite cases are currently supported."
+                ],
+                "non_inferences": [
+                    "Do not infer the general claim from the checked finite cases."
+                ],
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(incomplete_work["status"], "completed", incomplete_work)
         context = self._execute(
             RECORD_CONTEXT,
             {
@@ -418,6 +910,17 @@ class RootRetrievalTests(unittest.TestCase):
             executive_epoch_id=epoch,
         )
         self.assertEqual(context["status"], "completed", context)
+        plain_branch = self._execute(
+            RECORD_BRANCH,
+            {
+                "branch_id": "branch:branch.plain-open",
+                "question": "Can this ordinary open route be completed?",
+                "leverage_fingerprint": "plain-open-is-not-unresolved",
+                "target_hook": "Continue ordinary work without an unresolved fact.",
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(plain_branch["status"], "completed", plain_branch)
         branch = self._execute(
             RECORD_BRANCH,
             {
@@ -452,9 +955,27 @@ class RootRetrievalTests(unittest.TestCase):
             executive_epoch_id=epoch,
         )
         self.assertEqual(strategy["status"], "completed", strategy)
-        self._capture_pending_material(epoch)
-        checkpoint = self._execute(CHECKPOINT, {}, executive_epoch_id=epoch)
+        pending_capture_id = self._capture_pending_material(epoch)
+        checkpoint_model_input = {}
+        checkpoint = self._execute(
+            CHECKPOINT,
+            checkpoint_model_input,
+            executive_epoch_id=epoch,
+        )
         self.assertEqual(checkpoint["status"], "completed", checkpoint)
+        baseline = checkpoint["result"]["checkpoint_id"]
+        stored_checkpoint = self.store.read_continuation_checkpoint(
+            checkpoint_id=baseline
+        )
+        self.assertIsNotNone(stored_checkpoint)
+        assert stored_checkpoint is not None
+        self.assertIn(
+            {
+                "owner_ref": exact_unresolved_ref,
+                "json_pointer": "/objections/0",
+            },
+            deep_thaw(stored_checkpoint["document"]["unresolved_pointers"]),
+        )
         reopened = MissionInterface.open(
             self.store.paths.root,
             "project.rh",
@@ -465,7 +986,7 @@ class RootRetrievalTests(unittest.TestCase):
         self.store = reopened._store
         reconstruction = reopened.reconstruct()
         reconstructed_unresolved = {
-            (item["retrieval_handle"], item["json_pointer"])
+            (item["retrieval_handle"], item["json_pointer"]): item
             for item in reconstruction["recovery_opening"]["hooks"]["unresolved"]
         }
         self.assertIn(
@@ -474,6 +995,15 @@ class RootRetrievalTests(unittest.TestCase):
                 "/objections/0",
             ),
             reconstructed_unresolved,
+        )
+        self.assertEqual(
+            reconstructed_unresolved[
+                (
+                    "candidate:candidate.explicit-unresolved@1",
+                    "/objections/0",
+                )
+            ]["owner_ref"],
+            exact_unresolved_ref,
         )
         self.assertIn(
             (
@@ -485,7 +1015,6 @@ class RootRetrievalTests(unittest.TestCase):
         epoch2 = self._authorize()
         self.goal_thread_id = "goal-thread:successor"
         self._bind(epoch2)
-        baseline = checkpoint["result"]["checkpoint_id"]
         for section in ("summary", "transitive_owner_refs", "causal_pointers", "unresolved_pointers", "pending_capture_locators"):
             result = self._query(epoch2, "checkpoint", checkpoint_id=baseline, section=section)
             self.assertEqual(result["scope"]["checkpoint_id"], baseline)
@@ -520,11 +1049,35 @@ class RootRetrievalTests(unittest.TestCase):
             "candidate:candidate.plain-open@1",
             {item["owner_handle"] for item in unresolved["items"]},
         )
-        self.assertTrue(
-            all(
-                not item["owner_handle"].startswith(("branch:", "strategy:"))
-                for item in unresolved["items"]
-            )
+        unresolved_owner_handles = {
+            item["owner_handle"] for item in unresolved["items"]
+        }
+        excluded_owner_handles = {
+            "ordinary open Candidate": (
+                f"{plain_open['result']['record_id']}@"
+                f"{plain_open['result']['revision']}"
+            ),
+            "generic incomplete work": (
+                f"{incomplete_work['result']['record_id']}@"
+                f"{incomplete_work['result']['revision']}"
+            ),
+            "ordinary open Branch": (
+                f"{plain_branch['result']['record_id']}@"
+                f"{plain_branch['result']['revision']}"
+            ),
+            "revival condition": (
+                f"{branch['result']['record_id']}@{branch['result']['revision']}"
+            ),
+            "Strategy reconsideration and revival conditions": (
+                f"{strategy['result']['record_id']}@{strategy['result']['revision']}"
+            ),
+        }
+        for category, owner_handle in excluded_owner_handles.items():
+            with self.subTest(non_unresolved_category=category):
+                self.assertNotIn(owner_handle, unresolved_owner_handles)
+        self.assertNotIn(
+            pending_capture_id,
+            canonical_json_bytes(unresolved["items"]).decode("utf-8"),
         )
         result = self._query(epoch2, "checkpoint", section="transitive_owner_refs", page_size=1)
         self._capture(epoch2, "checkpoint-concurrent")
@@ -593,13 +1146,1276 @@ class RootRetrievalTests(unittest.TestCase):
         self.assertTrue(all(not item["strategy_connections"] for item in other))
         self.assertEqual(len(hooks), len(direct) + len(other))
 
+    def test_candidate_hook_index_excludes_other_genealogy_and_preserves_source_indices(self):
+        synthetic_genealogy = [
+            {
+                "relation": "derived_from",
+                "candidate_ref": {
+                    "candidate_id": f"synthetic.nonrecombining.{index:04d}",
+                    "revision": 1,
+                    "digest_sha256": "1" * 64,
+                },
+            }
+            for index in range(1_024)
+        ]
+        synthetic_genealogy.insert(
+            777,
+            {
+                "relation": "recombines",
+                "candidate_ref": {
+                    "candidate_id": "synthetic.recombining",
+                    "revision": 1,
+                    "digest_sha256": "2" * 64,
+                },
+            },
+        )
+        entries = store_module._root_hook_entries(
+            "candidate", {"genealogy": synthetic_genealogy}
+        )
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0][0]["item_index"], 0)
+        self.assertEqual(entries[0][1]["source_item_index"], 777)
+        self.assertEqual(
+            entries[0][1]["authored_value"]["relation"], "recombines"
+        )
+
+        epoch = self._start()
+        source_ids = [
+            f"candidate:candidate.genealogy-source-{suffix}"
+            for suffix in ("a", "b", "c")
+        ]
+        for source_id in source_ids:
+            created = self._execute(
+                RECORD_CANDIDATE,
+                {
+                    "candidate_id": source_id,
+                    "proposal_kind": "lemma",
+                    "exact_statement": f"Source fixture {source_id}.",
+                    "standing": {
+                        "status": "open",
+                        "basis": "Exact genealogy-index source fixture.",
+                    },
+                },
+                executive_epoch_id=epoch,
+            )
+            self.assertEqual(created["status"], "completed", created)
+
+        target_id = "candidate:candidate.genealogy-index-target"
+        genealogy = [
+            {"relation": relation, "candidate": {"id": source_id}}
+            for relation, source_id in (
+                ("derived_from", source_ids[0]),
+                ("recombines", source_ids[1]),
+                ("repair_of", source_ids[2]),
+                ("alternative_to", source_ids[0]),
+                ("recombines", source_ids[2]),
+                ("split_from", source_ids[1]),
+            )
+        ]
+        created = self._execute(
+            RECORD_CANDIDATE,
+            {
+                "candidate_id": target_id,
+                "proposal_kind": "lemma",
+                "exact_statement": "Only explicit recombinations are root hooks.",
+                "standing": {
+                    "status": "open",
+                    "basis": "Exercise filtered revision-local hook indexing.",
+                },
+                "genealogy": genealogy,
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(created["status"], "completed", created)
+        exact = json.loads(
+            self._query(epoch, "read", ids=[target_id])["items"][0][
+                "readable_content"
+            ]
+        )
+        expected = [
+            (f"/genealogy/{index}", value)
+            for index, value in enumerate(exact["genealogy"])
+            if value["relation"] == "recombines"
+        ]
+        self.assertEqual(len(expected), 2)
+
+        page = self._query(
+            epoch,
+            "hooks",
+            query="candidate.genealogy-source-",
+            owner_kinds=["candidate"],
+            hook_classes=["recombination"],
+            page_size=1,
+        )
+        observed = [
+            (page["items"][0]["json_pointer"], page["items"][0]["value"])
+        ]
+        self.assertIsNotNone(page["next_cursor"])
+
+        revised = self._execute(
+            RECORD_CANDIDATE,
+            {
+                "candidate_id": target_id,
+                "proposal_kind": "lemma",
+                "exact_statement": "Only explicit recombinations are root hooks.",
+                "standing": {
+                    "status": "open",
+                    "basis": "Exercise filtered revision-local hook indexing.",
+                },
+                "genealogy": [
+                    {"relation": "derived_from", "candidate": {"id": source_ids[0]}}
+                ],
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(revised["status"], "completed", revised)
+        while page["next_cursor"] is not None:
+            fresh = MissionInterface(
+                store=self.store,
+                cas=EvidenceCAS(self.store.paths),
+                expected_mission_id="mission.1",
+                canonical_snapshot=self.canonical,
+            )
+            page = self._query(
+                epoch,
+                "hooks",
+                query="candidate.genealogy-source-",
+                owner_kinds=["candidate"],
+                hook_classes=["recombination"],
+                page_size=1,
+                cursor=page["next_cursor"],
+                service=fresh,
+            )
+            observed.extend(
+                (item["json_pointer"], item["value"])
+                for item in page["items"]
+            )
+        self.assertEqual(observed, expected)
+        self.assertEqual(
+            self._query(
+                epoch,
+                "hooks",
+                query="candidate.genealogy-source-",
+                owner_kinds=["candidate"],
+                hook_classes=["recombination"],
+            )["items"],
+            [],
+        )
+
+    def test_hook_cursor_authenticates_one_large_owner_once_and_resumes_its_index(self):
+        epoch = self._start()
+        hook_count = 128
+        candidate_id = "candidate:candidate.hook-index-scale"
+        values = [f"hook-index-scale-{index:04d}" for index in range(hook_count)]
+        recorded = self._execute(
+            RECORD_CANDIDATE,
+            {
+                "candidate_id": candidate_id,
+                "proposal_kind": "lemma",
+                "exact_statement": "A synthetic owner exercises indexed hook paging.",
+                "standing": {
+                    "status": "open",
+                    "basis": "This is a retrieval-only scaling fixture.",
+                },
+                "obligations": values,
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(recorded["status"], "completed", recorded)
+        strategy = self._execute(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "continue",
+                "integrated_comparison": (
+                    "Bind the exact first Candidate revision for fixed-cut paging."
+                ),
+                "reconsideration_conditions": [
+                    {"condition": "Reconsider after the Candidate advances."}
+                ],
+                "owner_refs": [{"id": candidate_id}],
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(strategy["status"], "completed", strategy)
+        cut = int(self.store.read_metadata()["current_project_commit"])
+
+        original = store_module._root_hook_entries
+        original_strategy = store_module._root_strategy_connection_entries
+        candidate_projections = []
+        strategy_projections = []
+        observe_derivations = True
+
+        def observed(kind, document):
+            if observe_derivations and kind == "candidate" and document.get("candidate_id") == (
+                "candidate.hook-index-scale"
+            ):
+                candidate_projections.append(len(canonical_json_bytes(document)))
+            return original(kind, document)
+
+        def observed_strategy(kind, document):
+            if observe_derivations and kind == "strategy":
+                strategy_projections.append(len(canonical_json_bytes(document)))
+            return original_strategy(kind, document)
+
+        forbidden = (
+            "read_direct_recovery_facts",
+            "_validated_journal_index",
+            "_direct_recovery_facts_from_connection",
+        )
+        patches = [
+            mock.patch.object(
+                self.store,
+                forbidden[0],
+                side_effect=AssertionError("complete recovery called"),
+            ),
+            mock.patch.object(
+                store_module,
+                forbidden[1],
+                side_effect=AssertionError("journal reconstruction called"),
+            ),
+            mock.patch.object(
+                store_module,
+                forbidden[2],
+                side_effect=AssertionError("panorama reconstruction called"),
+            ),
+            mock.patch.object(
+                store_module,
+                "_root_hook_entries",
+                side_effect=observed,
+            ),
+            mock.patch.object(
+                store_module,
+                "_root_strategy_connection_entries",
+                side_effect=observed_strategy,
+            ),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        page = self._query(
+            epoch,
+            "hooks",
+            query="hook-index-scale-",
+            owner_kinds=["candidate"],
+            hook_classes=["unresolved"],
+            strategy_relation="directly_referenced",
+            page_size=1,
+        )
+        first_cursor = page["next_cursor"]
+        self.assertIsNotNone(first_cursor)
+        outer = json.loads(
+            base64.urlsafe_b64decode(
+                first_cursor + "=" * (-len(first_cursor) % 4)
+            )
+        )
+        self.assertEqual(outer["cut"], cut)
+
+        observe_derivations = False
+        new_values = [
+            f"hook-index-scale-new-{index:04d}" for index in range(hook_count)
+        ]
+        later = self._execute(
+            RECORD_CANDIDATE,
+            {
+                "candidate_id": candidate_id,
+                "proposal_kind": "lemma",
+                "exact_statement": "A synthetic owner exercises indexed hook paging.",
+                "standing": {
+                    "status": "open",
+                    "basis": "This is a retrieval-only scaling fixture.",
+                },
+                "obligations": new_values,
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(later["status"], "completed", later)
+        later_strategy = self._execute(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "continue",
+                "integrated_comparison": (
+                    "The successor Strategy deliberately drops the prior direct ref."
+                ),
+                "reconsideration_conditions": [
+                    {"condition": "Reconsider on exact later evidence."}
+                ],
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(later_strategy["status"], "completed", later_strategy)
+        observe_derivations = True
+
+        items = list(page["items"])
+        pages = 1
+        while page["next_cursor"] is not None:
+            fresh = MissionInterface(
+                store=self.store,
+                cas=EvidenceCAS(self.store.paths),
+                expected_mission_id="mission.1",
+                canonical_snapshot=self.canonical,
+            )
+            page = self._query(
+                epoch,
+                "hooks",
+                query="hook-index-scale-",
+                owner_kinds=["candidate"],
+                hook_classes=["unresolved"],
+                strategy_relation="directly_referenced",
+                page_size=1,
+                cursor=page["next_cursor"],
+                service=fresh,
+            )
+            pages += 1
+            items.extend(page["items"])
+
+        self.assertEqual(pages, hook_count)
+        self.assertEqual(
+            [item["json_pointer"] for item in items],
+            [f"/obligations/{index}" for index in range(hook_count)],
+        )
+        self.assertEqual([item["value"] for item in items], values)
+        self.assertTrue(all(item["strategy_connections"] for item in items))
+        self.assertTrue(
+            all(
+                item["strategy_connections"] == items[0]["strategy_connections"]
+                for item in items
+            )
+        )
+        self.assertEqual(
+            len({(item["owner_handle"], item["json_pointer"]) for item in items}),
+            hook_count,
+        )
+        self.assertEqual(len(candidate_projections), 1, candidate_projections)
+        self.assertEqual(len(strategy_projections), 1, strategy_projections)
+
+        observe_derivations = False
+        fresh_direct = self._query(
+            epoch,
+            "hooks",
+            query="hook-index-scale-new-",
+            owner_kinds=["candidate"],
+            hook_classes=["unresolved"],
+            strategy_relation="directly_referenced",
+        )
+        self.assertEqual(fresh_direct["items"], [])
+        fresh_other = self._query(
+            epoch,
+            "hooks",
+            query="hook-index-scale-new-",
+            owner_kinds=["candidate"],
+            hook_classes=["unresolved"],
+            strategy_relation="not_directly_referenced",
+            page_size=100,
+        )
+        fresh_other_items = list(fresh_other["items"])
+        while fresh_other["next_cursor"] is not None:
+            fresh_other = self._query(
+                epoch,
+                "hooks",
+                query="hook-index-scale-new-",
+                owner_kinds=["candidate"],
+                hook_classes=["unresolved"],
+                strategy_relation="not_directly_referenced",
+                page_size=100,
+                cursor=fresh_other["next_cursor"],
+            )
+            fresh_other_items.extend(fresh_other["items"])
+        self.assertEqual(
+            [item["owner_handle"] for item in fresh_other_items],
+            ["candidate:candidate.hook-index-scale@2"] * hook_count,
+        )
+        self.assertEqual(
+            [item["value"] for item in fresh_other_items], new_values
+        )
+        self.assertTrue(
+            all(not item["strategy_connections"] for item in fresh_other_items)
+        )
+
+    @unittest.skipUnless(
+        os.environ.get("RH_ROOT6_PUBLIC_RETRIEVAL_SCALE_QUALIFICATION") == "1",
+        "explicit non-default native root6 public retrieval scale qualification",
+    )
+    def test_native_root6_public_retrieval_scale_qualification(self):
+        """Exercise the real semantic facade without an exhaustive fallback.
+
+        One staged native schema10/root6 workspace supplies the same Branch
+        corpus to inventory, search, changes-since-checkpoint, and hooks.  A
+        parallel Capture corpus exercises the route-specific coverage seek.
+        The explicit environment gate keeps roughly sixty-five thousand
+        semantic continuation requests out of ordinary local and CI runs.
+        """
+
+        epoch = self._start()
+        strategy = self._execute(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "continue",
+                "integrated_comparison": (
+                    "Establish the exact pre-scale continuation boundary."
+                ),
+                "reconsideration_conditions": [
+                    {"condition": "Reconsider only on exact later evidence."}
+                ],
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(strategy["status"], "completed", strategy)
+        checkpoint = self._execute(CHECKPOINT, {}, executive_epoch_id=epoch)
+        self.assertEqual(checkpoint["status"], "completed", checkpoint)
+        checkpoint_id = str(checkpoint["result"]["checkpoint_id"])
+        epoch = self._successor("root-retrieval-scale")
+
+        generated_branches: list[str] = []
+        generated_captures: list[str] = []
+        measurements: list[dict[str, object]] = []
+        original_connect = sqlite3.connect
+        original_owner_record = store_module._root_owner_record_at_cut_from_connection
+        original_hook_entries = store_module._root_hook_entries
+        original_strategy_entries = store_module._root_strategy_connection_entries
+        cursor_key = {"cursor_mac_key": "dc" * 32}
+        authority = self.interface._direct_epoch_authority(epoch)
+        self.assertIsNotNone(authority)
+        assert authority is not None
+        lease = self.interface._writer_lease()
+        authority_digest = str(
+            self.store.read_metadata()["canonical_authority_digest"]
+        )
+        branch_template = None
+        shared_blob = replace(
+            EvidenceCAS(self.store.paths).ingest_bytes(
+                b"Exact bounded public-retrieval scale observation.",
+                original_name="root-retrieval-scale.txt",
+                media_type="text/plain",
+                encoding="utf-8",
+            ).record,
+            availability_state="verified_available",
+        )
+
+        def grow_branches(size: int) -> None:
+            nonlocal branch_template
+            while len(generated_branches) < size:
+                ordinal = len(generated_branches)
+                identity = f"branch.root-retrieval-scale.{ordinal:05d}"
+                semantic_input = {
+                    "branch_id": f"branch:{identity}",
+                    "question": (
+                        "Which exact bounded retrieval row is selected for "
+                        f"qualification ordinal {ordinal:05d}?"
+                    ),
+                    "leverage_fingerprint": f"root-retrieval-scale-{ordinal:05d}",
+                    "target_hook": "Retain one explicit, constant-size revival hook.",
+                    "revival_conditions": [
+                        {
+                            "condition": (
+                                "root-retrieval-scale-hook-" f"{ordinal:05d}"
+                            ),
+                            "owner_refs": [],
+                        }
+                    ],
+                }
+                if branch_template is None:
+                    result = self._execute(
+                        RECORD_BRANCH,
+                        semantic_input,
+                        executive_epoch_id=epoch,
+                    )
+                    self.assertEqual(result["status"], "completed", result)
+                    branch_template = deep_thaw(
+                        self.store.read_branch_revision(
+                            mission_id="mission.1",
+                            branch_id=identity,
+                        )["payload"]
+                    )
+                else:
+                    payload = deep_thaw(branch_template)
+                    payload.update(
+                        {
+                            "branch_id": identity,
+                            "question": semantic_input["question"],
+                            "leverage_fingerprint": semantic_input[
+                                "leverage_fingerprint"
+                            ],
+                            "revival_conditions": semantic_input[
+                                "revival_conditions"
+                            ],
+                        }
+                    )
+                    outcome = self.store.commit_branch_revision(
+                        executive_epoch_id=epoch,
+                        mission_id="mission.1",
+                        branch_id=identity,
+                        payload=payload,
+                        expected_head_revision=None,
+                        expected_head_payload_digest=None,
+                        lease=lease,
+                        command_id=f"root6-public-scale.branch.{ordinal:05d}",
+                        actor="root6-public-scale-fixture",
+                        expected_canonical_authority_digest=authority_digest,
+                    )
+                    self.assertEqual(outcome.changed_heads[0].object_id.value, identity)
+                generated_branches.append(identity)
+                if len(generated_branches) % 1_000 == 0:
+                    print(
+                        "ROOT6_PUBLIC_SCALE_PROGRESS="
+                        + json.dumps(
+                            {
+                                "phase": "branch_setup",
+                                "records": len(generated_branches),
+                            },
+                            sort_keys=True,
+                        ),
+                        flush=True,
+                    )
+
+        def grow_captures(size: int) -> None:
+            while len(generated_captures) < size:
+                ordinal = len(generated_captures)
+                observation_id = f"observation.root-retrieval-scale.{ordinal:05d}"
+                capture_id = canonical_raw_capture_id(
+                    project_id="project.rh",
+                    capture_kind="output",
+                    observation_id=observation_id,
+                )
+                self.store.commit_raw_capture(
+                    record={
+                        "capture_id": capture_id,
+                        "mission_id": "mission.1",
+                        "executive_epoch_id": epoch,
+                        "capture_kind": "output",
+                        "observation_id": observation_id,
+                        "assignment_id": (
+                            f"assignment.root-retrieval-scale.{ordinal:05d}"
+                        ),
+                        "provenance": {
+                            "kind": "synthetic_public_retrieval_scale_fixture"
+                        },
+                        "completion": {"lifecycle": "completed"},
+                    },
+                    artifacts=(
+                        {
+                            "ordinal": 0,
+                            "role": "result",
+                            "logical_name": "root-retrieval-scale.txt",
+                            "blob_sha256": shared_blob.sha256,
+                        },
+                    ),
+                    blobs=(shared_blob,),
+                    lease=lease,
+                    command_id=f"root6-public-scale.capture.{ordinal:05d}",
+                    actor="root6-public-scale-fixture",
+                )
+                generated_captures.append(f"capture:{capture_id}")
+                if len(generated_captures) % 1_000 == 0:
+                    print(
+                        "ROOT6_PUBLIC_SCALE_PROGRESS="
+                        + json.dumps(
+                            {
+                                "phase": "capture_setup",
+                                "records": len(generated_captures),
+                            },
+                            sort_keys=True,
+                        ),
+                        flush=True,
+                    )
+
+        def selection_for(mode: str, page_size: int) -> dict[str, object]:
+            common: dict[str, object] = {
+                "mode": mode,
+                "purpose": "Measure exact native root6 seek pagination.",
+                "page_size": page_size,
+            }
+            if mode == "inventory":
+                return {**common, "kinds": ["branch"]}
+            if mode == "search":
+                return {
+                    **common,
+                    "query": "root-retrieval-scale-hook-",
+                    "kinds": ["branch"],
+                    "fields": ["content"],
+                }
+            if mode == "changes_since_checkpoint":
+                return {
+                    **common,
+                    "checkpoint_id": checkpoint_id,
+                    "kinds": ["branch"],
+                    "relations": ["new"],
+                }
+            if mode == "hooks":
+                return {
+                    **common,
+                    "query": "root-retrieval-scale-hook-",
+                    "hook_classes": ["revival"],
+                    "owner_kinds": ["branch"],
+                    "strategy_relation": "not_directly_referenced",
+                }
+            if mode == "captures":
+                return common
+            raise AssertionError(mode)
+
+        def expected_count(mode: str, size: int) -> int:
+            return size + 1 if mode == "inventory" else size
+
+        def assert_item(mode: str, item: dict[str, object], ordinal: int) -> None:
+            if mode == "inventory":
+                if ordinal == 0:
+                    expected_handle = "branch:branch.theta@1"
+                else:
+                    expected_handle = (
+                        f"branch:{generated_branches[ordinal - 1]}@1"
+                    )
+                self.assertEqual(item["id"], expected_handle)
+                self.assertEqual(item["kind"], "branch")
+                return
+            if mode == "captures":
+                self.assertEqual(item["id"], generated_captures[ordinal])
+                self.assertEqual(item["kind"], "capture")
+                return
+            identity = generated_branches[ordinal]
+            handle = f"branch:{identity}@1"
+            if mode == "search":
+                self.assertEqual(item["id"], handle)
+                self.assertEqual(
+                    item["match_provenance"],
+                    [
+                        {
+                            "field": "content",
+                            "query": "root-retrieval-scale-hook-",
+                        }
+                    ],
+                )
+                return
+            if mode == "changes_since_checkpoint":
+                self.assertEqual(item["kind"], "branch")
+                self.assertEqual(item["before_handle"], None)
+                self.assertEqual(item["current_handle"], handle)
+                self.assertEqual(item["changes"], ["new"])
+                return
+            self.assertEqual(mode, "hooks")
+            self.assertEqual(item["owner_handle"], handle)
+            self.assertEqual(item["hook_class"], "revival")
+            self.assertEqual(item["semantic_field"], "revival_conditions")
+            self.assertEqual(item["json_pointer"], "/revival_conditions/0")
+            self.assertEqual(
+                item["value"],
+                {
+                    "condition": f"root-retrieval-scale-hook-{ordinal:05d}",
+                    "owner_refs": [],
+                },
+            )
+            self.assertEqual(item["strategy_connections"], [])
+
+        def exhaust(mode: str, *, size: int, page_size: int) -> dict[str, object]:
+            expected = expected_count(mode, size)
+            expected_pages = (expected + page_size - 1) // page_size
+            meter = {
+                "connections": 0,
+                "statements": 0,
+                "vm_steps": 0,
+                "owner_reads": 0,
+                "hook_derivations": 0,
+                "strategy_derivations": 0,
+                "violations": [],
+            }
+            totals = {
+                "pages": 0,
+                "items": 0,
+                "statements": 0,
+                "vm_steps": 0,
+                "owner_reads": 0,
+                "hook_derivations": 0,
+                "strategy_derivations": 0,
+                "min_page_statements": None,
+                "max_page_statements": 0,
+                "min_page_vm_steps": None,
+                "max_page_vm_steps": 0,
+                "first_quarter_max_statements": 0,
+                "last_quarter_max_statements": 0,
+                "first_quarter_max_vm_steps": 0,
+                "last_quarter_max_vm_steps": 0,
+            }
+            exact_database_uri = self.store.paths.database.resolve().as_uri()
+            expected_database_target = exact_database_uri + "?mode=ro"
+
+            def instrumented_connect(*args, **kwargs):
+                connection = original_connect(*args, **kwargs)
+                target = str(args[0]) if args else str(kwargs.get("database", ""))
+                meter["connections"] += 1
+                if not (
+                    kwargs.get("uri") is True
+                    and target == expected_database_target
+                ):
+                    meter["violations"].append(
+                        "unexpected SQLite target or access mode"
+                    )
+
+                # Meter every connection, including an accidental ordinary or
+                # alternate-target connection, so no same-request SQL/VM work
+                # can escape the structural qualification.
+                def trace(statement: str) -> None:
+                    meter["statements"] += 1
+                    if re.match(
+                        r"\s*(?:INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|"
+                        r"VACUUM|REINDEX|ATTACH|DETACH)\b",
+                        statement,
+                        re.I,
+                    ):
+                        meter["violations"].append("write SQL during retrieval")
+                    if re.search(
+                        r"PRAGMA\s+(?:\w+\.)?(?:integrity_check|foreign_key_check)\b",
+                        statement,
+                        re.I,
+                    ):
+                        meter["violations"].append("complete integrity PRAGMA")
+
+                def progress() -> int:
+                    meter["vm_steps"] += 100
+                    return 0
+
+                connection.set_trace_callback(trace)
+                connection.set_progress_handler(progress, 100)
+                return connection
+
+            def observed_owner(*args, **kwargs):
+                meter["owner_reads"] += 1
+                return original_owner_record(*args, **kwargs)
+
+            def observed_hooks(*args, **kwargs):
+                meter["hook_derivations"] += 1
+                return original_hook_entries(*args, **kwargs)
+
+            def observed_strategy(*args, **kwargs):
+                meter["strategy_derivations"] += 1
+                return original_strategy_entries(*args, **kwargs)
+
+            before_metadata = deep_thaw(self.store.read_metadata())
+            cursor = None
+            first_cut = int(before_metadata["current_project_commit"])
+            selection = selection_for(mode, page_size)
+            started = time.perf_counter()
+            forbidden = AssertionError(
+                f"native {mode} retrieval selected an exhaustive helper"
+            )
+            with (
+                mock.patch.object(sqlite3, "connect", new=instrumented_connect),
+                mock.patch.object(
+                    self.store,
+                    "read_direct_recovery_facts",
+                    side_effect=forbidden,
+                ),
+                mock.patch.object(
+                    self.store,
+                    "read_raw_capture_artifact_bytes",
+                    side_effect=forbidden,
+                ),
+                mock.patch.object(
+                    self.store,
+                    "read_metadata",
+                    side_effect=forbidden,
+                ),
+                mock.patch.object(
+                    self.interface,
+                    "reconstruct",
+                    side_effect=forbidden,
+                ),
+                mock.patch.object(
+                    type(self.store),
+                    "_verify_current_boundary",
+                    side_effect=forbidden,
+                ),
+                mock.patch.object(
+                    type(self.store),
+                    "verify_integrity",
+                    side_effect=forbidden,
+                ),
+                mock.patch.object(
+                    store_module,
+                    "_validated_journal_index",
+                    side_effect=forbidden,
+                ),
+                mock.patch.object(
+                    store_module,
+                    "_validated_transition_journal_chain",
+                    side_effect=forbidden,
+                ),
+                mock.patch.object(
+                    store_module,
+                    "_direct_recovery_facts_from_connection",
+                    side_effect=forbidden,
+                ),
+                mock.patch.object(
+                    store_module,
+                    "_capture_coverage_current_entries",
+                    side_effect=forbidden,
+                ),
+                mock.patch.object(
+                    store_module,
+                    "_capture_coverage_evidence_scopes_from_connection",
+                    side_effect=forbidden,
+                ),
+                mock.patch.object(
+                    store_module,
+                    "_root_owner_record_at_cut_from_connection",
+                    new=observed_owner,
+                ),
+                mock.patch.object(
+                    store_module,
+                    "_root_hook_entries",
+                    new=observed_hooks,
+                ),
+                mock.patch.object(
+                    store_module,
+                    "_root_strategy_connection_entries",
+                    new=observed_strategy,
+                ),
+                mock.patch.object(
+                    retrieval_module,
+                    "_discovery",
+                    side_effect=forbidden,
+                ),
+                mock.patch.object(
+                    retrieval_module,
+                    "_hooks",
+                    side_effect=forbidden,
+                ),
+                mock.patch.object(
+                    retrieval_module,
+                    "_filtered_captures",
+                    side_effect=forbidden,
+                ),
+                mock.patch.object(
+                    retrieval_module,
+                    "change_descriptors_in_snapshot",
+                    side_effect=forbidden,
+                ),
+            ):
+                while True:
+                    page_before = {
+                        key: int(meter[key])
+                        for key in (
+                            "connections",
+                            "statements",
+                            "vm_steps",
+                            "owner_reads",
+                            "hook_derivations",
+                            "strategy_derivations",
+                        )
+                    }
+                    request_selection = dict(selection)
+                    if cursor is not None:
+                        request_selection["cursor"] = cursor
+                    response = self.interface.execute_semantic_operation(
+                        self._request(RETRIEVE, request_selection),
+                        executive_epoch_id=epoch,
+                        root_query_context=cursor_key,
+                    )
+                    self.assertEqual(response["status"], "completed", response)
+                    page = deep_thaw(response["result"])
+                    page_no = int(totals["pages"]) + 1
+                    items = list(page["items"])
+                    remaining = expected - int(totals["items"])
+                    self.assertEqual(len(items), min(page_size, remaining))
+                    self.assertTrue(items)
+                    for item in items:
+                        assert_item(mode, item, int(totals["items"]))
+                        totals["items"] = int(totals["items"]) + 1
+
+                    page_cost = {
+                        key: int(meter[key]) - page_before[key]
+                        for key in page_before
+                    }
+                    self.assertEqual(page_cost["connections"], 1, page_cost)
+                    if mode == "hooks":
+                        self.assertLessEqual(
+                            page_cost["hook_derivations"],
+                            len(items) + 2,
+                            page_cost,
+                        )
+                        self.assertLessEqual(
+                            page_cost["strategy_derivations"],
+                            1 if page_no == 1 else 0,
+                            page_cost,
+                        )
+                    else:
+                        self.assertEqual(page_cost["hook_derivations"], 0, page_cost)
+                        self.assertEqual(
+                            page_cost["strategy_derivations"], 0, page_cost
+                        )
+                    if mode == "search":
+                        self.assertLessEqual(
+                            page_cost["owner_reads"], len(items) + 2, page_cost
+                        )
+
+                    for key in (
+                        "statements",
+                        "vm_steps",
+                        "owner_reads",
+                        "hook_derivations",
+                        "strategy_derivations",
+                    ):
+                        totals[key] = int(totals[key]) + page_cost[key]
+                    for key in ("statements", "vm_steps"):
+                        minimum = f"min_page_{key}"
+                        maximum = f"max_page_{key}"
+                        totals[minimum] = (
+                            page_cost[key]
+                            if totals[minimum] is None
+                            else min(int(totals[minimum]), page_cost[key])
+                        )
+                        totals[maximum] = max(int(totals[maximum]), page_cost[key])
+                    quarter = max(1, expected_pages // 4)
+                    if page_no <= quarter:
+                        totals["first_quarter_max_statements"] = max(
+                            int(totals["first_quarter_max_statements"]),
+                            page_cost["statements"],
+                        )
+                        totals["first_quarter_max_vm_steps"] = max(
+                            int(totals["first_quarter_max_vm_steps"]),
+                            page_cost["vm_steps"],
+                        )
+                    if page_no > expected_pages - quarter:
+                        totals["last_quarter_max_statements"] = max(
+                            int(totals["last_quarter_max_statements"]),
+                            page_cost["statements"],
+                        )
+                        totals["last_quarter_max_vm_steps"] = max(
+                            int(totals["last_quarter_max_vm_steps"]),
+                            page_cost["vm_steps"],
+                        )
+
+                    self.assertEqual(page["mode"], mode)
+                    self.assertEqual(page["scope"]["basis"], "current_at_first_page")
+                    self.assertEqual(page["scope"]["route"], "native_root6_indexed")
+                    self.assertEqual(page["scope"]["checkpoint_id"], checkpoint_id)
+                    cursor = page["next_cursor"]
+                    totals["pages"] = page_no
+                    if page_no < expected_pages:
+                        self.assertEqual(page["completeness"], "page")
+                        self.assertIsNotNone(cursor)
+                        outer = json.loads(
+                            base64.urlsafe_b64decode(
+                                str(cursor) + "=" * (-len(str(cursor)) % 4)
+                            )
+                        )
+                        self.assertEqual(set(outer), {"cut", "checkpoint_id", "token"})
+                        self.assertEqual(outer["cut"], first_cut)
+                        self.assertEqual(outer["checkpoint_id"], checkpoint_id)
+                    else:
+                        self.assertEqual(page["completeness"], "exhausted")
+                        self.assertIsNone(cursor)
+                        break
+
+            elapsed = time.perf_counter() - started
+            self.assertEqual(meter["violations"], [], meter["violations"])
+            self.assertEqual(int(totals["pages"]), expected_pages)
+            self.assertEqual(int(totals["items"]), expected)
+            self.assertEqual(
+                deep_thaw(self.store.read_metadata()), before_metadata
+            )
+            self.assertLessEqual(
+                int(totals["last_quarter_max_statements"]),
+                int(totals["first_quarter_max_statements"]) * 1.35 + 32,
+                totals,
+            )
+            self.assertLessEqual(
+                int(totals["last_quarter_max_vm_steps"]),
+                int(totals["first_quarter_max_vm_steps"]) * 1.50 + 5_000,
+                totals,
+            )
+            result = {
+                "mode": mode,
+                "records": size,
+                "page_size": page_size,
+                **totals,
+                "elapsed_seconds": round(elapsed, 6),
+                "vm_step_quantum": 100,
+                "cut": first_cut,
+            }
+            print(
+                "ROOT6_PUBLIC_SCALE_CELL="
+                + json.dumps(result, sort_keys=True),
+                flush=True,
+            )
+            return result
+
+        for size in (100, 300, 1_000, 10_000):
+            if size != 300:
+                grow_branches(size)
+            grow_captures(size)
+            modes = (
+                ("inventory", "search", "changes_since_checkpoint", "hooks", "captures")
+                if size != 300
+                else ("captures",)
+            )
+            page_sizes = (25, 8, 1) if size != 300 else (1,)
+            for mode in modes:
+                for page_size in page_sizes:
+                    measurements.append(
+                        exhaust(mode, size=size, page_size=page_size)
+                    )
+
+        for mode in (
+            "inventory",
+            "search",
+            "changes_since_checkpoint",
+            "hooks",
+            "captures",
+        ):
+            for page_size in (1, 8, 25):
+                selected = [
+                    item
+                    for item in measurements
+                    if item["mode"] == mode
+                    and item["page_size"] == page_size
+                    and item["records"] in {100, 1_000, 10_000}
+                ]
+                self.assertEqual(
+                    [item["records"] for item in selected],
+                    [100, 1_000, 10_000],
+                    selected,
+                )
+                for smaller, larger in zip(selected, selected[1:]):
+                    smaller_count = int(smaller["items"])
+                    larger_count = int(larger["items"])
+                    near_linear_ratio = (
+                        larger_count * larger_count.bit_length()
+                    ) / (smaller_count * smaller_count.bit_length())
+                    self.assertLessEqual(
+                        int(larger["statements"]),
+                        int(smaller["statements"])
+                        * near_linear_ratio
+                        * 1.35
+                        + 1_000,
+                        selected,
+                    )
+                    self.assertLessEqual(
+                        int(larger["vm_steps"]),
+                        int(smaller["vm_steps"])
+                        * near_linear_ratio
+                        * 1.65
+                        + 10_000,
+                        selected,
+                    )
+                    logarithmic_ratio = (
+                        larger_count.bit_length() / smaller_count.bit_length()
+                    )
+                    self.assertLessEqual(
+                        int(larger["max_page_statements"]),
+                        int(smaller["max_page_statements"])
+                        * logarithmic_ratio
+                        * 1.35
+                        + 32,
+                        selected,
+                    )
+                    # VM work includes both the authenticated projection path
+                    # and SQLite's growing digest-index path.  A squared-log
+                    # per-page envelope still rejects any linear scan of N.
+                    self.assertLessEqual(
+                        int(larger["max_page_vm_steps"]),
+                        int(smaller["max_page_vm_steps"])
+                        * logarithmic_ratio**2
+                        * 1.50
+                        + 5_000,
+                        selected,
+                    )
+
+        for mode in (
+            "inventory",
+            "search",
+            "changes_since_checkpoint",
+            "hooks",
+            "captures",
+        ):
+            for size in (100, 1_000, 10_000):
+                selected = {
+                    int(item["page_size"]): item
+                    for item in measurements
+                    if item["mode"] == mode and item["records"] == size
+                }
+                self.assertEqual(set(selected), {1, 8, 25})
+                one = selected[1]
+                for page_size in (8, 25):
+                    larger_page = selected[page_size]
+                    self.assertLessEqual(
+                        int(larger_page["max_page_statements"]),
+                        int(one["max_page_statements"]) * (page_size + 2) + 32,
+                        selected,
+                    )
+                    self.assertLessEqual(
+                        int(larger_page["max_page_vm_steps"]),
+                        int(one["max_page_vm_steps"]) * (page_size + 2) + 5_000,
+                        selected,
+                    )
+
+        print(
+            "ROOT6_PUBLIC_RETRIEVAL_SCALE_QUALIFICATION="
+            + json.dumps(measurements, sort_keys=True),
+            flush=True,
+        )
+
+    def test_hook_projection_is_root6_bound_and_full_audit_rederives_its_owner(self):
+        epoch = self._start()
+        candidate_id = "candidate:candidate.hook-transition-binding"
+        values = ["bound-hook-zero", "bound-hook-one", "bound-hook-two"]
+        recorded = self._execute(
+            RECORD_CANDIDATE,
+            {
+                "candidate_id": candidate_id,
+                "proposal_kind": "lemma",
+                "exact_statement": "The hook projection has one exact root6 origin.",
+                "standing": {
+                    "status": "open",
+                    "basis": "Exercise transition-bound indexed continuation.",
+                },
+                "obligations": values,
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(recorded["status"], "completed", recorded)
+        later = self._execute(
+            RECORD_BRANCH,
+            {
+                "branch_id": "branch:branch.after-hook-binding",
+                "question": "Can the exact prior projection remain independently bound?",
+                "leverage_fingerprint": "hook-transition-binding",
+                "target_hook": "Leave the Candidate origin behind the current cut.",
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(later["status"], "completed", later)
+
+        first = self._query(
+            epoch,
+            "hooks",
+            query="bound-hook-",
+            owner_kinds=["candidate"],
+            hook_classes=["unresolved"],
+            page_size=1,
+        )
+        self.assertEqual(len(first["items"]), 1)
+        self.assertIn(first["items"][0]["value"], values)
+        first_value = first["items"][0]["value"]
+        self.assertIsNotNone(first["next_cursor"])
+        outer = json.loads(
+            base64.urlsafe_b64decode(
+                first["next_cursor"] + "=" * (-len(first["next_cursor"]) % 4)
+            )
+        )
+        opaque = str(outer["token"])
+        sealed = base64.urlsafe_b64decode(
+            opaque + "=" * (-len(opaque) % 4)
+        )
+        cursor_document = json.loads(sealed[:-32])
+        position = json.loads(cursor_document["position"])
+        descriptor = position["seek"]["hook_after"]["descriptor"]
+        strategy_descriptor = position["seek"]["strategy"]["connection_index"]
+        with self.store.direct_recovery_read_scope():
+            hook_mutations = {
+                "root": lambda value: value.__setitem__(
+                    "root_digest", "0" * 64
+                ),
+                "owner": lambda value: value["owner_reference"].__setitem__(
+                    "payload_sha256", "0" * 64
+                ),
+                "origin": lambda value: value.__setitem__(
+                    "origin_project_commit", value["origin_project_commit"] + 1
+                ),
+                "entry-count": lambda value: value.__setitem__(
+                    "entry_count", value["entry_count"] + 1
+                ),
+                "field-count": lambda value: value["field_counts"].__setitem__(
+                    "obligations", value["field_counts"]["obligations"] + 1
+                ),
+            }
+            for name, mutate in hook_mutations.items():
+                with self.subTest(direct_hook_descriptor=name):
+                    altered = json.loads(json.dumps(descriptor))
+                    mutate(altered)
+                    with self.assertRaises(WorkspaceIntegrityError):
+                        self.store.read_root_hook_item(
+                            descriptor=altered,
+                            hook_class="unresolved",
+                            semantic_field="obligations",
+                            item_index=1,
+                        )
+
+            for name, mutate in (
+                (
+                    "root",
+                    lambda value: value.__setitem__(
+                        "root_digest", "0" * 64
+                    ),
+                ),
+                (
+                    "owner",
+                    lambda value: value["owner_reference"].__setitem__(
+                        "payload_sha256", "0" * 64
+                    ),
+                ),
+                (
+                    "origin",
+                    lambda value: value.__setitem__(
+                        "origin_project_commit",
+                        value["origin_project_commit"] + 1,
+                    ),
+                ),
+                (
+                    "entry-count",
+                    lambda value: value.__setitem__(
+                        "entry_count", value["entry_count"] + 1
+                    ),
+                ),
+            ):
+                with self.subTest(direct_strategy_descriptor=name):
+                    altered = json.loads(json.dumps(strategy_descriptor))
+                    mutate(altered)
+                    with self.assertRaises(WorkspaceIntegrityError):
+                        self.store.read_root_strategy_connections(
+                            descriptor=altered,
+                            owner_reference=descriptor["owner_reference"],
+                        )
+
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            connection.execute(
+                "UPDATE candidate_revision SET payload_json = '{}' "
+                "WHERE object_id = ? AND revision = 1",
+                (candidate_id.removeprefix("candidate:"),),
+            )
+            connection.commit()
+        second = self._query(
+            epoch,
+            "hooks",
+            query="bound-hook-",
+            owner_kinds=["candidate"],
+            hook_classes=["unresolved"],
+            page_size=1,
+            cursor=first["next_cursor"],
+        )
+        self.assertEqual(len(second["items"]), 1)
+        self.assertIn(second["items"][0]["value"], values)
+        self.assertNotEqual(second["items"][0]["value"], first_value)
+        with self.assertRaises(WorkspaceIntegrityError):
+            self.store.verify_integrity()
+
     def test_capture_continuation_preserves_as_of_pending_coverage(self):
         epoch = self._start()
         captures = sorted(self._capture(epoch, f"coverage-{number}") for number in range(2))
         first = self._query(epoch, "captures", page_size=1)
         covered = self._execute(INTERPRET_MATERIAL, {"judgment": "reviewed_no_current_semantic_delta", "annotation_id": "capture-annotation:later-coverage", "captured_material_id": captures[1], "artifact_ordinal": 0, "exact_scope": "The exact complete artifact.", "coverage": "complete_artifact", "lifecycle": "active"}, executive_epoch_id=epoch)
         self.assertEqual(covered["status"], "completed", covered)
-        second = self._query(epoch, "captures", page_size=1, cursor=first["next_cursor"])
+        fresh = MissionInterface(
+            store=self.store,
+            cas=EvidenceCAS(self.store.paths),
+            expected_mission_id="mission.1",
+            canonical_snapshot=self.canonical,
+        )
+        second = self._query(
+            epoch,
+            "captures",
+            page_size=1,
+            cursor=first["next_cursor"],
+            service=fresh,
+        )
         self.assertEqual(second["items"][0]["id"], captures[1])
         self.assertEqual(second["items"][0]["pending_state"], "current_pending")
         refreshed = self._query(epoch, "captures", pending_state="fully_covered")
@@ -665,12 +2481,19 @@ class RootRetrievalTests(unittest.TestCase):
             actor="coordinating-codex",
         )
 
+        fresh = MissionInterface(
+            store=self.store,
+            cas=EvidenceCAS(self.store.paths),
+            expected_mission_id="mission.1",
+            canonical_snapshot=self.canonical,
+        )
         second = self._query(
             epoch,
             "captures",
             pending_state="fully_covered",
             page_size=1,
             cursor=first["next_cursor"],
+            service=fresh,
         )
         self.assertEqual([item["id"] for item in second["items"]], captures[1:])
         self.assertEqual(second["items"][0]["pending_state"], "fully_covered")
@@ -697,6 +2520,925 @@ class RootRetrievalTests(unittest.TestCase):
                 )["items"]
             },
         )
+
+    def test_capture_is_fully_covered_only_after_every_artifact_is_covered(self):
+        epoch = self._start()
+        blob = replace(
+            self.cas.ingest_bytes(
+                b"Two-artifact Capture coverage fixture.",
+                original_name="two-artifact.txt",
+                media_type="text/plain",
+                encoding="utf-8",
+            ).record,
+            availability_state="verified_available",
+        )
+        capture_id = canonical_raw_capture_id(
+            project_id="project.rh",
+            capture_kind="output",
+            observation_id="observation.coverage.two-artifact",
+        )
+        self.store.commit_raw_capture(
+            record={
+                "capture_id": capture_id,
+                "mission_id": "mission.1",
+                "executive_epoch_id": epoch,
+                "capture_kind": "output",
+                "observation_id": "observation.coverage.two-artifact",
+                "assignment_id": "assignment.coverage.two-artifact",
+                "provenance": {"kind": "direct_retrieval_test_fixture"},
+                "completion": {"lifecycle": "completed"},
+            },
+            artifacts=tuple(
+                {
+                    "ordinal": ordinal,
+                    "role": "result",
+                    "logical_name": f"artifact-{ordinal}.txt",
+                    "blob_sha256": blob.sha256,
+                }
+                for ordinal in (0, 1)
+            ),
+            blobs=(blob,),
+            lease=self.interface._writer_lease(),
+            command_id="capture.coverage.two-artifact",
+            actor="coordinating-codex",
+        )
+        capture_handle = f"capture:{capture_id}"
+
+        def selected(state: str) -> list[dict]:
+            return self._query(
+                epoch,
+                "captures",
+                query=capture_id,
+                pending_state=state,
+            )["items"]
+
+        self.assertEqual([item["id"] for item in selected("current_pending")], [capture_handle])
+        self.assertEqual(selected("fully_covered"), [])
+        for ordinal in (0, 1):
+            covered = self._execute(
+                INTERPRET_MATERIAL,
+                {
+                    "judgment": "reviewed_no_current_semantic_delta",
+                    "annotation_id": f"capture-annotation:two-artifact-{ordinal}",
+                    "captured_material_id": capture_handle,
+                    "artifact_ordinal": ordinal,
+                    "exact_scope": f"The exact complete artifact {ordinal}.",
+                    "coverage": "complete_artifact",
+                    "lifecycle": "active",
+                },
+                executive_epoch_id=epoch,
+            )
+            self.assertEqual(covered["status"], "completed", covered)
+            if ordinal == 0:
+                self.assertEqual(
+                    [item["id"] for item in selected("current_pending")],
+                    [capture_handle],
+                )
+                self.assertEqual(selected("fully_covered"), [])
+
+        self.assertEqual(selected("current_pending"), [])
+        fully_covered = selected("fully_covered")
+        self.assertEqual([item["id"] for item in fully_covered], [capture_handle])
+        self.assertEqual(
+            [artifact["pending"] for artifact in fully_covered[0]["artifacts"]],
+            [False, False],
+        )
+
+        removed = self._execute(
+            INTERPRET_MATERIAL,
+            {
+                "judgment": "reviewed_no_current_semantic_delta",
+                "annotation_id": "capture-annotation:two-artifact-0",
+                "captured_material_id": capture_handle,
+                "artifact_ordinal": 0,
+                "exact_scope": "The exact complete artifact 0.",
+                "coverage": "complete_artifact",
+                "lifecycle": "removed",
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(removed["status"], "completed", removed)
+        partial = selected("current_pending")
+        self.assertEqual([item["id"] for item in partial], [capture_handle])
+        self.assertEqual(
+            [artifact["pending"] for artifact in partial[0]["artifacts"]],
+            [True, False],
+        )
+        self.assertEqual(selected("fully_covered"), [])
+
+    def test_capture_retrieval_rejects_an_absent_selected_epoch_chain(self):
+        source_epoch = self._start()
+        capture_handle = self._capture(source_epoch, "missing-epoch-chain")
+        self._fail(source_epoch)
+        active_epoch = self._successor("after-missing-capture-epoch")
+        cut_project_commit = int(
+            self.store.read_metadata()["current_project_commit"]
+        )
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            connection.execute(
+                "DELETE FROM executive_epoch_event WHERE executive_epoch_id = ?",
+                (source_epoch,),
+            )
+            connection.commit()
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            "journal reference has no persisted row|prior bound Executive Epoch",
+        ):
+            with self.store.direct_recovery_read_scope():
+                self.store.read_direct_recovery_facts(
+                    cut_project_commit=cut_project_commit
+                )
+        response = self.interface.execute_semantic_operation(
+            self._request(
+                RETRIEVE,
+                {
+                    "mode": "captures",
+                    "purpose": "Reject a Capture whose exact Epoch was removed.",
+                    "query": capture_handle.removeprefix("capture:"),
+                },
+            ),
+            executive_epoch_id=active_epoch,
+            root_query_context=self.key,
+        )
+        self.assertEqual(response["status"], "unavailable", response)
+        self.assertRegex(
+            response["error"]["message"],
+            "exact origin|prior (?:bound )?Executive Epoch",
+        )
+
+    def test_capture_change_rejects_an_absent_selected_epoch_chain(self):
+        checkpoint_epoch = self._start()
+        self._capture_pending_material(checkpoint_epoch)
+        checkpoint = self._execute(
+            CHECKPOINT,
+            {},
+            executive_epoch_id=checkpoint_epoch,
+        )
+        self.assertEqual(checkpoint["status"], "completed", checkpoint)
+        checkpoint_id = checkpoint["result"]["checkpoint_id"]
+        source_epoch = self._successor("capture-change-source")
+        self._capture(source_epoch, "capture-change-missing-epoch")
+        self._fail(source_epoch)
+        active_epoch = self._successor("capture-change-query")
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            connection.execute(
+                "DELETE FROM executive_epoch_event WHERE executive_epoch_id = ?",
+                (source_epoch,),
+            )
+            connection.commit()
+        response = self.interface.execute_semantic_operation(
+            self._request(
+                RETRIEVE,
+                {
+                    "mode": "changes_since_checkpoint",
+                    "purpose": "Reject a changed Capture whose Epoch was removed.",
+                    "checkpoint_id": checkpoint_id,
+                    "kinds": ["capture"],
+                    "relations": ["new"],
+                },
+            ),
+            executive_epoch_id=active_epoch,
+            root_query_context=self.key,
+        )
+        self.assertEqual(response["status"], "unavailable", response)
+        self.assertRegex(
+            response["error"]["message"],
+            "exact origin|prior (?:bound )?Executive Epoch",
+        )
+
+    def test_raw_capture_writer_rejects_an_authorized_but_unbound_epoch(self):
+        epoch = self._authorize()
+        blob = replace(
+            EvidenceCAS(self.store.paths).ingest_bytes(
+                b"An unbound epoch cannot own this synthetic result.",
+                original_name="unbound-result.txt",
+                media_type="text/plain",
+                encoding="utf-8",
+            ).record,
+            availability_state="verified_available",
+        )
+        observation_id = "observation.unbound-epoch"
+        capture_id = canonical_raw_capture_id(
+            project_id="project.rh",
+            capture_kind="output",
+            observation_id=observation_id,
+        )
+        before = deep_thaw(self.store.read_metadata())
+        with self.assertRaisesRegex(
+            StaleCommandError,
+            "was not bound before capture",
+        ):
+            self.store.commit_raw_capture(
+                record={
+                    "capture_id": capture_id,
+                    "mission_id": "mission.1",
+                    "executive_epoch_id": epoch,
+                    "capture_kind": "output",
+                    "observation_id": observation_id,
+                    "assignment_id": "assignment.unbound-epoch",
+                    "provenance": {"kind": "synthetic_unbound_epoch_fixture"},
+                    "completion": {"lifecycle": "completed"},
+                },
+                artifacts=(
+                    {
+                        "ordinal": 0,
+                        "role": "result",
+                        "logical_name": "unbound-result.txt",
+                        "blob_sha256": blob.sha256,
+                    },
+                ),
+                blobs=(blob,),
+                lease=self.interface._writer_lease(),
+                command_id="capture.unbound-epoch",
+                actor="coordinating-codex",
+            )
+        self.assertEqual(deep_thaw(self.store.read_metadata()), before)
+
+    def test_capture_epoch_binding_rejects_nonmonotonic_terminal_history(self):
+        impossible_chain = (
+            {
+                "mission_id": "mission.1",
+                "event_kind": "authorized",
+                "project_commit_no": 10,
+            },
+            {
+                "mission_id": "mission.1",
+                "event_kind": "bound",
+                "project_commit_no": 20,
+            },
+            {
+                "mission_id": "mission.1",
+                "event_kind": "failed_before_checkpoint",
+                "project_commit_no": 15,
+            },
+        )
+        with (
+            closing(sqlite3.connect(":memory:")) as connection,
+            mock.patch.object(
+                store_module,
+                "_read_executive_epoch_events_from_connection",
+                return_value=impossible_chain,
+            ),
+            mock.patch.object(
+                store_module,
+                "_require_root_retrieval_epoch_chain_origins",
+            ),
+            self.assertRaisesRegex(
+                WorkspaceIntegrityError,
+                "prior bound Executive Epoch",
+            ),
+        ):
+            store_module._require_raw_capture_epoch_before_origin(
+                connection,
+                project_id="project.rh",
+                mission_id="mission.1",
+                executive_epoch_id="epoch.impossible",
+                origin_commit=25,
+                stale=False,
+            )
+
+    def test_exact_capture_read_and_replay_require_the_prior_bound_epoch(self):
+        epoch = self._start()
+        blob = replace(
+            EvidenceCAS(self.store.paths).ingest_bytes(
+                b"Exact replay must retain its bound Epoch lineage.",
+                original_name="bound-replay.txt",
+                media_type="text/plain",
+                encoding="utf-8",
+            ).record,
+            availability_state="verified_available",
+        )
+        observation_id = "observation.bound-replay"
+        capture_id = canonical_raw_capture_id(
+            project_id="project.rh",
+            capture_kind="output",
+            observation_id=observation_id,
+        )
+        record = {
+            "capture_id": capture_id,
+            "mission_id": "mission.1",
+            "executive_epoch_id": epoch,
+            "capture_kind": "output",
+            "observation_id": observation_id,
+            "assignment_id": "assignment.bound-replay",
+            "provenance": {"kind": "synthetic_bound_replay_fixture"},
+            "completion": {"lifecycle": "completed"},
+        }
+        artifacts = (
+            {
+                "ordinal": 0,
+                "role": "result",
+                "logical_name": "bound-replay.txt",
+                "blob_sha256": blob.sha256,
+            },
+        )
+        command_id = "capture.bound-replay"
+        self.store.commit_raw_capture(
+            record=record,
+            artifacts=artifacts,
+            blobs=(blob,),
+            lease=self.interface._writer_lease(),
+            command_id=command_id,
+            actor="coordinating-codex",
+        )
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            connection.execute(
+                "DELETE FROM executive_epoch_event WHERE executive_epoch_id = ?",
+                (epoch,),
+            )
+            connection.commit()
+
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            "prior bound Executive Epoch",
+        ):
+            self.store.read_raw_capture(capture_id)
+        before_replay = deep_thaw(self.store.read_metadata())
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            "prior bound Executive Epoch",
+        ):
+            self.store.commit_raw_capture(
+                record=record,
+                artifacts=artifacts,
+                blobs=(blob,),
+                lease=self.interface._writer_lease(),
+                command_id=command_id,
+                actor="coordinating-codex",
+            )
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            "prior bound Executive Epoch",
+        ):
+            self.store.commit_raw_capture(
+                record=record,
+                artifacts=artifacts,
+                blobs=(blob,),
+                lease=self.interface._writer_lease(),
+                command_id=f"{command_id}.semantic-noop",
+                actor="coordinating-codex",
+            )
+        self.assertEqual(deep_thaw(self.store.read_metadata()), before_replay)
+
+    def test_raw_capture_semantic_noop_authenticates_its_historical_origin(self):
+        epoch = self._start()
+        blob = replace(
+            EvidenceCAS(self.store.paths).ingest_bytes(
+                b"A semantic no-op still depends on exact historical custody.",
+                original_name="capture-noop-origin.txt",
+                media_type="text/plain",
+                encoding="utf-8",
+            ).record,
+            availability_state="verified_available",
+        )
+        observation_id = "observation.capture-noop-origin"
+        capture_id = canonical_raw_capture_id(
+            project_id="project.rh",
+            capture_kind="output",
+            observation_id=observation_id,
+        )
+        record = {
+            "capture_id": capture_id,
+            "mission_id": "mission.1",
+            "executive_epoch_id": epoch,
+            "capture_kind": "output",
+            "observation_id": observation_id,
+            "assignment_id": "assignment.capture-noop-origin",
+            "provenance": {"kind": "semantic_noop_origin_fixture"},
+            "completion": {"lifecycle": "completed"},
+        }
+        artifacts = (
+            {
+                "ordinal": 0,
+                "role": "result",
+                "logical_name": "capture-noop-origin.txt",
+                "blob_sha256": blob.sha256,
+            },
+        )
+        created = self.store.commit_raw_capture(
+            record=record,
+            artifacts=artifacts,
+            blobs=(blob,),
+            lease=self.interface._writer_lease(),
+            command_id="capture.noop-origin.created",
+            actor="coordinating-codex",
+        )
+        self._capture(epoch, "capture-noop-origin-later")
+        before_healthy_noop = deep_thaw(self.store.read_metadata())
+        healthy_noop_command = "capture.noop-origin.healthy-different-command"
+        healthy_noop = self.store.commit_raw_capture(
+            record=record,
+            artifacts=artifacts,
+            blobs=(blob,),
+            lease=self.interface._writer_lease(),
+            command_id=healthy_noop_command,
+            actor="coordinating-codex",
+        )
+        self.assertTrue(healthy_noop.replayed)
+        self.assertTrue(healthy_noop.result["semantic_noop"])
+        self.assertEqual(
+            deep_thaw(self.store.read_metadata()),
+            before_healthy_noop,
+        )
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            self.assertEqual(
+                int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM command_result WHERE command_id = ?",
+                        (healthy_noop_command,),
+                    ).fetchone()[0]
+                ),
+                0,
+            )
+            stored_writes = json.loads(
+                str(
+                    connection.execute(
+                        "SELECT auxiliary_writes_json FROM transition_journal "
+                        "WHERE project_commit_no = ?",
+                        (created.project_commit,),
+                    ).fetchone()[0]
+                )
+            )
+            next(
+                item for item in stored_writes if item["table"] == "raw_capture"
+            )["row_digest"] = "f" * 64
+            connection.execute(
+                "UPDATE transition_journal SET auxiliary_writes_json = ? "
+                "WHERE project_commit_no = ?",
+                (
+                    canonical_json_bytes(stored_writes).decode("utf-8"),
+                    created.project_commit,
+                ),
+            )
+            connection.commit()
+
+        before_noop = deep_thaw(self.store.read_metadata())
+        failed_noop_command = "capture.noop-origin.after-corruption"
+        with self.assertRaises(WorkspaceIntegrityError):
+            self.store.commit_raw_capture(
+                record=record,
+                artifacts=artifacts,
+                blobs=(blob,),
+                lease=self.interface._writer_lease(),
+                command_id=failed_noop_command,
+                actor="coordinating-codex",
+            )
+        self.assertEqual(deep_thaw(self.store.read_metadata()), before_noop)
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            self.assertEqual(
+                int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM command_result WHERE command_id = ?",
+                        (failed_noop_command,),
+                    ).fetchone()[0]
+                ),
+                0,
+            )
+
+    def test_capture_dependent_reads_writes_noops_and_replays_require_exact_custody(self):
+        source_epoch = self._start()
+        capture_id = self._capture(
+            source_epoch,
+            "dependent-custody",
+        ).removeprefix("capture:")
+        self._fail(source_epoch)
+        active_epoch = self._successor("dependent-custody-active")
+        replacement_capture_id = self._capture(
+            active_epoch,
+            "dependent-custody-replacement",
+        ).removeprefix("capture:")
+        authority = self.interface._direct_epoch_authority(active_epoch)
+        self.assertIsNotNone(authority)
+        assert authority is not None
+        scope = {
+            "artifact_ordinal": 0,
+            "coverage": "complete artifact",
+            "description": "The exact Capture artifact under test.",
+        }
+        annotation = prepare_capture_scope_annotation(
+            authority=authority,
+            annotation_id="dependent-custody",
+            capture_id=capture_id,
+            exact_scope=scope,
+            lifecycle="active",
+        )
+        annotation_command = "capture-annotation.dependent-custody"
+        commit_capture_scope_annotation(
+            self.store,
+            record=annotation,
+            lease=self.interface._writer_lease(),
+            actor="coordinating-codex",
+            command_id=annotation_command,
+        )
+        evidence = prepare_evidence_meaning(
+            authority=authority,
+            evidence_id="dependent-custody",
+            statement="One exact Capture is retained for the custody regression.",
+            exact_scope="The exact Capture artifact only.",
+            strength="heuristic",
+            semantic_role="result",
+            authority_basis="current executive interpretation",
+            sources=(
+                CaptureScope(
+                    capture_id=capture_id,
+                    artifact_ordinal=0,
+                    exact_scope={
+                        "description": "The exact Capture artifact under test.",
+                        "coverage": "complete artifact",
+                    },
+                ),
+            ),
+            non_inferences=("No general result follows from this fixture.",),
+            limitations=("This is a custody regression fixture.",),
+        )
+        evidence_command = "evidence.dependent-custody"
+        commit_evidence_meaning(
+            self.store,
+            record=evidence,
+            lease=self.interface._writer_lease(),
+            actor="coordinating-codex",
+            command_id=evidence_command,
+        )
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            connection.execute(
+                "DELETE FROM executive_epoch_event WHERE executive_epoch_id = ?",
+                (source_epoch,),
+            )
+            connection.commit()
+        before = deep_thaw(self.store.read_metadata())
+
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            "prior bound Executive Epoch|journal reference has no persisted row",
+        ):
+            self.store.read_capture_scope_annotation("dependent-custody")
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            "prior bound Executive Epoch|journal reference has no persisted row",
+        ):
+            self.store.list_mission_capture_scope_annotation_heads("mission.1")
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            "prior bound Executive Epoch|journal reference has no persisted row",
+        ):
+            with self.store.direct_recovery_read_scope():
+                self.store.read_root_owner_at_cut(
+                    kind="evidence",
+                    identity=evidence.evidence.evidence_id,
+                    cut_project_commit=int(before["current_project_commit"]),
+                )
+        for record, command_id, commit in (
+            (annotation, annotation_command, commit_capture_scope_annotation),
+            (evidence, evidence_command, commit_evidence_meaning),
+        ):
+            with self.subTest(replay=command_id), self.assertRaisesRegex(
+                WorkspaceIntegrityError,
+                "prior bound Executive Epoch|journal reference has no persisted row",
+            ):
+                commit(
+                    self.store,
+                    record=record,
+                    lease=self.interface._writer_lease(),
+                    actor="coordinating-codex",
+                    command_id=command_id,
+                )
+            with self.subTest(noop=command_id), self.assertRaisesRegex(
+                WorkspaceIntegrityError,
+                "prior bound Executive Epoch|journal reference has no persisted row",
+            ):
+                commit(
+                    self.store,
+                    record=record,
+                    lease=self.interface._writer_lease(),
+                    actor="coordinating-codex",
+                    command_id=f"{command_id}.semantic-noop",
+                )
+
+        new_annotation = prepare_capture_scope_annotation(
+            authority=authority,
+            annotation_id="dependent-custody-new",
+            capture_id=capture_id,
+            exact_scope=scope,
+            lifecycle="active",
+        )
+        new_evidence = prepare_evidence_meaning(
+            authority=authority,
+            evidence_id="dependent-custody-new",
+            statement="A new interpretation cannot rely on corrupted custody.",
+            exact_scope="The exact Capture artifact only.",
+            strength="heuristic",
+            semantic_role="result",
+            authority_basis="current executive interpretation",
+            sources=(
+                CaptureScope(
+                    capture_id=capture_id,
+                    artifact_ordinal=0,
+                    exact_scope={
+                        "description": "The exact Capture artifact under test.",
+                        "coverage": "complete artifact",
+                    },
+                ),
+            ),
+            non_inferences=("No general result follows from this fixture.",),
+            limitations=("This is a custody regression fixture.",),
+        )
+        for record, command_id, commit in (
+            (
+                new_annotation,
+                "capture-annotation.dependent-custody-new",
+                commit_capture_scope_annotation,
+            ),
+            (
+                new_evidence,
+                "evidence.dependent-custody-new",
+                commit_evidence_meaning,
+            ),
+        ):
+            with self.subTest(new_write=command_id), self.assertRaisesRegex(
+                WorkspaceIntegrityError,
+                "prior bound Executive Epoch|journal reference has no persisted row",
+            ):
+                commit(
+                    self.store,
+                    record=record,
+                    lease=self.interface._writer_lease(),
+                    actor="coordinating-codex",
+                    command_id=command_id,
+                )
+
+        moved_evidence = prepare_evidence_meaning(
+            authority=authority,
+            evidence_id=evidence.evidence.evidence_id,
+            statement="The replacement Capture would supersede the first source.",
+            exact_scope="The exact replacement Capture artifact only.",
+            strength="heuristic",
+            semantic_role="result",
+            authority_basis="current executive interpretation",
+            sources=(
+                CaptureScope(
+                    capture_id=replacement_capture_id,
+                    artifact_ordinal=0,
+                    exact_scope={
+                        "description": "The exact replacement Capture artifact.",
+                        "coverage": "complete artifact",
+                    },
+                ),
+            ),
+            non_inferences=("No general result follows from this fixture.",),
+            limitations=("This is a custody regression fixture.",),
+            expected_head_revision=evidence.evidence.revision,
+            expected_head_payload_digest=evidence.payload_digest,
+        )
+        for record, command_id, commit in (
+            (
+                moved_evidence,
+                "evidence.dependent-custody-move",
+                commit_evidence_meaning,
+            ),
+        ):
+            with self.subTest(move=command_id), self.assertRaisesRegex(
+                WorkspaceIntegrityError,
+                "prior bound Executive Epoch|journal reference has no persisted row",
+            ):
+                commit(
+                    self.store,
+                    record=record,
+                    lease=self.interface._writer_lease(),
+                    actor="coordinating-codex",
+                    command_id=command_id,
+                )
+        self.assertEqual(deep_thaw(self.store.read_metadata()), before)
+
+    def test_old_evidence_and_annotation_replays_authenticate_the_original_effect(self):
+        epoch = self._start()
+        first_capture_id = self._capture(
+            epoch,
+            "old-replay-effect-first",
+        ).removeprefix("capture:")
+        second_capture_id = self._capture(
+            epoch,
+            "old-replay-effect-second",
+        ).removeprefix("capture:")
+        authority = self.interface._direct_epoch_authority(epoch)
+        self.assertIsNotNone(authority)
+        assert authority is not None
+
+        def evidence_revision(
+            capture_id: str,
+            *,
+            expected_revision: int | None = None,
+            expected_digest: str | None = None,
+        ):
+            return prepare_evidence_meaning(
+                authority=authority,
+                evidence_id="old-replay-effect",
+                statement=f"Exact replay source is {capture_id}.",
+                exact_scope="One exact Capture artifact.",
+                strength="heuristic",
+                semantic_role="result",
+                authority_basis="current executive interpretation",
+                sources=(
+                    CaptureScope(
+                        capture_id=capture_id,
+                        artifact_ordinal=0,
+                        exact_scope={
+                            "description": "The exact replay Capture artifact.",
+                            "coverage": "complete artifact",
+                        },
+                    ),
+                ),
+                non_inferences=("No broader result follows.",),
+                limitations=("Replay-effect custody fixture only.",),
+                expected_head_revision=expected_revision,
+                expected_head_payload_digest=expected_digest,
+            )
+
+        first_evidence = evidence_revision(first_capture_id)
+        evidence_command = "evidence.old-replay-effect"
+        first_evidence_outcome = commit_evidence_meaning(
+            self.store,
+            record=first_evidence,
+            lease=self.interface._writer_lease(),
+            actor="coordinating-codex",
+            command_id=evidence_command,
+        )
+        second_evidence = evidence_revision(
+            second_capture_id,
+            expected_revision=first_evidence.evidence.revision,
+            expected_digest=first_evidence.payload_digest,
+        )
+        commit_evidence_meaning(
+            self.store,
+            record=second_evidence,
+            lease=self.interface._writer_lease(),
+            actor="coordinating-codex",
+            command_id="evidence.old-replay-effect.advance",
+        )
+        before_evidence_replay = deep_thaw(self.store.read_metadata())
+        evidence_replay = commit_evidence_meaning(
+            self.store,
+            record=first_evidence,
+            lease=self.interface._writer_lease(),
+            actor="coordinating-codex",
+            command_id=evidence_command,
+        )
+        self.assertTrue(evidence_replay.replayed)
+        self.assertEqual(
+            evidence_replay.project_commit,
+            first_evidence_outcome.project_commit,
+        )
+        self.assertEqual(
+            deep_thaw(self.store.read_metadata()),
+            before_evidence_replay,
+        )
+        self.assertEqual(
+            self.store.read_evidence_meaning_revision(
+                first_evidence.evidence.evidence_id
+            )["record"]["revision"],
+            2,
+        )
+
+        annotation_scope = {
+            "artifact_ordinal": 0,
+            "coverage": "complete artifact",
+            "description": "The exact replay annotation scope.",
+        }
+        first_annotation = prepare_capture_scope_annotation(
+            authority=authority,
+            annotation_id="old-replay-effect",
+            capture_id=first_capture_id,
+            exact_scope=annotation_scope,
+            lifecycle="active",
+        )
+        annotation_command = "capture-annotation.old-replay-effect"
+        first_annotation_outcome = commit_capture_scope_annotation(
+            self.store,
+            record=first_annotation,
+            lease=self.interface._writer_lease(),
+            actor="coordinating-codex",
+            command_id=annotation_command,
+        )
+        second_annotation = prepare_capture_scope_annotation(
+            authority=authority,
+            annotation_id="old-replay-effect",
+            capture_id=second_capture_id,
+            exact_scope=annotation_scope,
+            lifecycle="active",
+            expected_head_revision=first_annotation.revision,
+            expected_head_payload_digest=first_annotation.payload_digest,
+        )
+        commit_capture_scope_annotation(
+            self.store,
+            record=second_annotation,
+            lease=self.interface._writer_lease(),
+            actor="coordinating-codex",
+            command_id="capture-annotation.old-replay-effect.advance",
+        )
+        before_annotation_replay = deep_thaw(self.store.read_metadata())
+        annotation_replay = commit_capture_scope_annotation(
+            self.store,
+            record=first_annotation,
+            lease=self.interface._writer_lease(),
+            actor="coordinating-codex",
+            command_id=annotation_command,
+        )
+        self.assertTrue(annotation_replay.replayed)
+        self.assertEqual(
+            annotation_replay.project_commit,
+            first_annotation_outcome.project_commit,
+        )
+        self.assertEqual(
+            deep_thaw(self.store.read_metadata()),
+            before_annotation_replay,
+        )
+        self.assertEqual(
+            self.store.read_capture_scope_annotation(
+                first_annotation.annotation_id
+            )["revision"],
+            2,
+        )
+
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            connection.execute(
+                "DELETE FROM evidence_capture_source "
+                "WHERE evidence_id = ? AND evidence_revision = 1",
+                (first_evidence.evidence.evidence_id,),
+            )
+            connection.execute(
+                "DELETE FROM capture_scope_annotation_revision "
+                "WHERE annotation_id = ? AND revision = 1",
+                (first_annotation.annotation_id,),
+            )
+            connection.commit()
+        before_failed_replays = deep_thaw(self.store.read_metadata())
+        for record, command_id, commit in (
+            (first_evidence, evidence_command, commit_evidence_meaning),
+            (first_annotation, annotation_command, commit_capture_scope_annotation),
+        ):
+            with self.subTest(command_id=command_id), self.assertRaises(
+                WorkspaceIntegrityError
+            ):
+                commit(
+                    self.store,
+                    record=record,
+                    lease=self.interface._writer_lease(),
+                    actor="coordinating-codex",
+                    command_id=command_id,
+                )
+            self.assertEqual(
+                deep_thaw(self.store.read_metadata()),
+                before_failed_replays,
+            )
+        self.assertEqual(
+            self.store.read_evidence_meaning_revision(
+                first_evidence.evidence.evidence_id
+            )["record"]["revision"],
+            2,
+        )
+        self.assertEqual(
+            self.store.read_capture_scope_annotation(
+                first_annotation.annotation_id
+            )["revision"],
+            2,
+        )
+
+    def test_direct_recovery_rejects_an_unjournaled_capture_artifact(self):
+        epoch = self._start()
+        capture_id = self._capture(
+            epoch,
+            "extra-artifact",
+        ).removeprefix("capture:")
+        cut_project_commit = int(
+            self.store.read_metadata()["current_project_commit"]
+        )
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            artifact = connection.execute(
+                "SELECT role, logical_name, blob_sha256 "
+                "FROM raw_capture_artifact WHERE capture_id = ? AND ordinal = 0",
+                (capture_id,),
+            ).fetchone()
+            self.assertIsNotNone(artifact)
+            assert artifact is not None
+            connection.execute(
+                "INSERT INTO raw_capture_artifact("
+                "capture_id, ordinal, role, logical_name, blob_sha256"
+                ") VALUES (?, 1, ?, ?, ?)",
+                (
+                    capture_id,
+                    str(artifact[0]),
+                    f"extra-{artifact[1]}",
+                    str(artifact[2]),
+                ),
+            )
+            connection.commit()
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            "artifact inventory differs from authoritative journal history",
+        ):
+            with self.store.direct_recovery_read_scope():
+                self.store.read_direct_recovery_facts(
+                    cut_project_commit=cut_project_commit
+                )
 
     def test_proof_projection_cursor_ignores_unrelated_writes_but_rejects_changed_attention(self):
         epoch = self._start()

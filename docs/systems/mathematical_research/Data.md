@@ -108,12 +108,15 @@ Its exact formula is `SHA256(ASCII("mathematical_research.workspace_root.v6")
 `schema_object_digest`; the separator is one NUL byte and canonical JSON fixes
 member ordering and encoding.
 The current transition digest binds the request, changed-head references,
-auxiliary and Evidence-head deltas, authorization, writer, command, canonical
-effect, predecessor transition, and timestamp. Root6 commits that one current
-transition and its predecessor chain, not a serialization of accumulated
-history. The current-dependency and Capture-artifact coverage roots/counts enter
-through the transition-head digest rather than direct root fields. Only the
-complete audit establishes that all retained rows still match the chain.
+auxiliary and Evidence-head deltas, the command's canonical semantic-result
+digest, authorization, writer, command, canonical effect, predecessor
+transition, and timestamp. The complete replay envelope contains the resulting
+root and transition digests, so only its inner semantic result is bound here to
+avoid a cycle. Root6 commits that one current transition and its predecessor
+chain, not a serialization of accumulated history. The current-dependency and
+Capture-artifact coverage roots/counts enter through the transition-head digest
+rather than direct root fields. Only the complete audit establishes that all
+retained rows still match the chain.
 
 For root6 transitions, the existing journal also stores canonical
 `changed_head_rows_json`: the ordered changed revision references and their
@@ -121,7 +124,44 @@ payload and full-row digests. Its digest participates in the transition body.
 This binds typed bytes to the commitment even if an altered row's local
 checksums and head projection are rewritten together. Historical journals keep
 this new column null and retain their original digest meaning; an empty root6
-delta binds `[]`. Public changed-head/result envelopes remain unchanged.
+delta binds `[]`. The adjacent nullable `result_payload_digest` is populated
+only for root6 transitions and authenticates the exact canonical value under
+the replay envelope's `result` key. Public changed-head/result envelopes remain
+unchanged.
+
+For a native root6 Branch, Strategy, Candidate, or Context revision,
+`changed_head_rows_json` also nests two fixed-size revision-local search-index
+commitments: `hook_item` and `strategy_connection`. Each binds a root digest and
+entry count; `hook_item` additionally binds exact counts for every supported
+authored hook field. The changed-head digest therefore binds these summaries
+through the existing transition head and root6 chain without adding a root6
+body field or another journal. Migrated root5 history has no such nested
+binding, including later writes on that migrated compatibility route.
+
+`root_hook_index_node` stores immutable content-addressed balanced Merkle search
+nodes. Every node digest binds project ID, exact owner reference and payload
+digest, family, canonical key, value digest, child summaries, height, and
+subtree cardinality. `hook_item` keys are
+`(hook_class, semantic_field, item_index)` and values are the exact authored
+items except for Candidate genealogy. There, only authored
+`relation == "recombines"` entries are eligible, `item_index` is the dense
+eligible ordinal, and the value is
+`{"source_item_index": <original genealogy index>, "authored_value": <exact authored relation>}`.
+The bound genealogy field count is the eligible recombination count, and
+retrieval unwraps the authored value while emitting
+`/genealogy/<source_item_index>`. `strategy_connection` keys are exact owner revision references and
+values are their authored Strategy connection pointers and roles; this family
+is nonempty only for a Strategy revision. Empty-family
+roots are domain-separated by project, owner reference, and family. The first
+encounter of each owner validates its exact row and nested origin-transition
+commitment; later pages validate that origin again, and each hook-item or
+Strategy-connection lookup traverses at most one keyed path. The opaque cursor
+transports only authenticated index descriptors and seek positions, never an
+owner body, query result, or cache. Full
+`verify_integrity()` independently rederives both families once for every
+native hook-capable revision and requires exact node-union and journal-binding
+equality. The table is a derived read projection, not owner meaning, a query
+result cache, or cursor-session state.
 
 The journal additionally binds `current_dependency_root_digest` and
 `current_dependency_entry_count` for one private Store-owned authenticated
@@ -200,16 +240,7 @@ nodes. Prior immutable roots remain addressable at their exact project-commit
 cut, so authenticated absence means corrupt or missing projection data rather
 than pending status.
 
-Verified schema9/root5-to-schema10/root6 migration derives the initial complete
-coverage map once while the source already undergoes complete verification;
-native root6 genesis has an actually empty domain. Full `verify_integrity()`
-independently parses raw artifacts, Evidence sources and annotation revisions
-once, replays head transitions, compares every committed coverage root/count,
-and validates the union of structurally shared nodes for content digest,
-ownership, global ordering, balance, summaries, exact cardinality,
-reachability, and absence of extras. This projection is derived Capture custody
-only, not Evidence, mathematical state, readiness, a review result, or another
-lifecycle.
+[Private operational or separate-project material omitted.]
 
 Typed heads current at the schema9 source cut use the immutable
 `workspace_root_transition_retained_head` child of the existing schema10 root
@@ -249,18 +280,33 @@ no inherited current heads. Explicit historical revision reads
 retain the existing complete source derivation when needed.
 
 Migration `0010` adds the private current-dependency tables, the persistent
-Capture-artifact coverage node table, nullable coverage root/count journal
-bindings, and exact project-commit lookup indexes on
+Capture-artifact coverage node table, the revision-local
+`root_hook_index_node` table, nullable coverage root/count journal bindings,
+root-hook summaries nested in changed-head journal entries, and exact
+project-commit lookup indexes on
 `transition_journal(project_commit_no)` and
-`command_result(project_commit_no)`, plus current canonical-target, capture-origin,
-exact Candidate-revision origin, Executive-Epoch boundary, prior-checkpoint,
-Candidate/artifact, Candidate-A1 Mission-route, closure-root, and Evidence security
-dependency selectors at those existing owners. The one schema9/root5→schema10/root6
+`command_result(project_commit_no)`, exact migration-execution lookup on
+`migration_execution(target_schema_version, execution_id)`, plus current canonical-target, capture-origin,
+Capture Mission/rowid seek, exact Candidate-revision origin, Executive-Epoch
+boundary, prior-checkpoint, Candidate/artifact, Candidate-A1 Mission-route,
+closure-root, and Evidence security dependency selectors at those existing
+owners. The one schema9/root5→schema10/root6
 transition uses `workspace_root_contract_transition`; prior migrations and
 historical mathematical bytes remain unchanged. No second journal, transition
 registry, audit cache, freshness record, or periodic audit owner is added. The
 [Store trust boundary](Subsystems/research_workspace/Architecture.md#store-current-trust-and-complete-audit)
 defines routine open, exact operation access, and complete audit separately.
+
+The schema10 route is closed. Native root6 requires zero target-schema10 root-
+transition rows, zero target-schema10 migration-execution witnesses, no
+migrated retained-head children, and the authentic commit-zero root6 formula.
+The migrated compatibility route requires exactly one target-schema10
+transition and exactly one linked execution with identical execution/attempt
+identity. Extra, orphaned, stale, mismatched, or deleted provenance fails;
+deleting a migrated transition/execution cannot reclassify the database as
+native. A pre-root6 full audit rejects any target-schema10 witness, and offline
+reconciliation examines every execution for its target schema so extras are
+ambiguous rather than silently ignored.
 
 [Private operational or separate-project material omitted.]
 
@@ -270,9 +316,10 @@ The bounded direct-child historical-read data path carried forward by the
 [historical advisory materiality ADR](../../adr/20260831_mathematical_research_historical_advisory_materiality_obligation.md)
 is implemented in repository source, was first deployed in exact release
 `0000000000000000000000000000000000000000`, and is present in current
-selected/bound release `0000000000000000000000000000000000000000`.
-Repository source now expresses the ADR's stronger positive-materiality action
-obligation in the Mission Host developer contract. That semantic correction
+selected/bound release `0000000000000000000000000000000000000000` through
+ancestor `0000000000000000000000000000000000000000`.
+That deployed source expresses the ADR's stronger positive-materiality action
+obligation in the Mission Host developer contract. The semantic correction
 uses this existing data path and adds no relevance record, no-trigger receipt,
 checkpoint field, queue, or mutable owner.
 
@@ -295,8 +342,14 @@ The implementation reuses the existing Store, immutable revisions, CAS facts,
 owner references, and authoritative journal origins. Each delegated read opens
 a short verified Store snapshot and exposes only records whose authenticated
 origin is at or before the grant cut. Native root6 inventory and search use v2
-retained-key seek continuation, although search may scan its complete authorized
-candidate scope. Exact versioned reads authenticate only selected rows and
+retained-key seek continuation with a shared examination quantum `Q=256`.
+One response consumes at most 256 candidate positions and may pull one
+additional unconsumed lookahead solely to prove continuation. `page_size`
+limits returned matches, not examined candidates; a sparse filter may therefore
+return `items=[]`, `state=none`, `completeness=page`, and a non-null cursor.
+Only `completeness=exhausted` with `next_cursor=null` proves the fixed cut is
+exhausted. Continuation resumes after the last consumed position, so the
+lookahead is replayed and neither skipped nor duplicated. Exact versioned reads authenticate only selected rows and
 origins. Traversal authenticates, materializes, and sorts its complete selected
 one-hop target set before slicing pages and emits its native v1 integer
 continuation. Revisionless selectors, schema9/root5, migrated root5 historical
@@ -318,7 +371,7 @@ they are not another historical witness or query-state owner. The implementation
 adds no second Store, historical service, FTS database, vector index, global graph, all-pairs scan, queue, ledger, or
 persisted advisory-role entity. The physical schema changes only through
 migration `0010`'s root-contract widening, retained-head, current-dependency,
-and Capture-coverage projections, journal commitment columns, nullable
+Capture-coverage, and revision-local root-hook projections, journal commitment columns, nullable
 Evidence-origin field, and
 ordinary indexes; owner authority remains unchanged. Deployment and live
 activation remain separate decisions.
@@ -329,6 +382,15 @@ A raw capture contains factual provenance and one or more readable artifacts.
 Artifact bytes are content-addressed. A digest deduplicates bytes only; it does
 not merge provenance, authorship, independence, interpretation, or Candidate
 genealogy.
+
+`executive_epoch_id` may be null for retained compatible facts. When non-null,
+the exact Capture must resolve to one authenticated same-Mission event chain
+with exactly one `bound` event: authorization precedes binding, and binding
+strictly precedes the Capture's project-commit origin. The chain may later be
+terminal, so authentic output arriving after failure remains capturable. Writer,
+semantic no-op, exact replay, exact read, discovery, changes-since-checkpoint,
+reconstruction, and full audit fail closed if this bounded lineage or the exact
+Capture/artifact origin is absent or corrupt.
 
 Explicitly adopted root material uses this same owner and CAS. Its raw-capture
 identity binds the Mission, Executive Epoch, bound root thread, declared

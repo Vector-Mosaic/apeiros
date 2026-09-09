@@ -271,6 +271,7 @@ _SCHEMA10_REQUIRED_TABLES = frozenset(
         "current_dependency_node",
         "current_dependency_projection",
         "capture_artifact_coverage_node",
+        "root_hook_index_node",
     }
 )
 

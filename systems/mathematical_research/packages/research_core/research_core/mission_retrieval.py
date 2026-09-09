@@ -17,7 +17,12 @@ from typing import Any
 from .json_support import canonical_json_bytes
 from .research_model import deep_thaw
 from .workspace_schema import IdentityKind, RevisionRef, TypedWorkspaceId
-from .workspace_store import RawCaptureArtifactUnavailableError, StaleCommandError, WorkspaceIntegrityError
+from .workspace_store import (
+    RawCaptureArtifactUnavailableError,
+    StaleCommandError,
+    WorkspaceIntegrityError,
+    _ROOT_HOOK_FIELD_CLASSES,
+)
 
 
 OWNER_KINDS = ("mission", "strategy", "branch", "candidate", "context", "evidence", "session")
@@ -463,6 +468,7 @@ _NATIVE_OWNER_ORDER = (
     "strategy",
 )
 _NATIVE_HORIZON_KEYS = (*_NATIVE_OWNER_ORDER, "capture")
+_NATIVE_EXAMINATION_QUANTUM = 256
 
 
 def _native_position(
@@ -905,13 +911,83 @@ def _native_hooks(
     horizon: Mapping[str, int],
     position: Mapping[str, Any] | None,
 ) -> Iterator[tuple[dict[str, Any] | None, Mapping[str, Any]]]:
-    """Seek current authored hooks by owner, semantic field, and item index."""
+    """Seek authenticated hook items without reopening an active owner."""
 
-    from .executive_orientation import strategy_connections
+    def valid_reference(value: Any, *, kind: str | None = None) -> bool:
+        return (
+            isinstance(value, Mapping)
+            and set(value) == {"kind", "identity", "revision", "payload_sha256"}
+            and (kind is None or value.get("kind") == kind)
+            and isinstance(value.get("kind"), str)
+            and isinstance(value.get("identity"), str)
+            and bool(value.get("identity"))
+            and not isinstance(value.get("revision"), bool)
+            and isinstance(value.get("revision"), int)
+            and value["revision"] >= 1
+            and isinstance(value.get("payload_sha256"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", value["payload_sha256"]) is not None
+        )
+
+    hook_fields = {
+        field
+        for specifications in _ROOT_HOOK_FIELD_CLASSES.values()
+        for _hook_class, field in specifications
+    }
+
+    def valid_descriptor(value: Any, *, family: str) -> bool:
+        keys = {
+            "owner_reference",
+            "origin_project_commit",
+            "root_digest",
+            "entry_count",
+        }
+        if family == "hook_item":
+            keys.add("field_counts")
+        return (
+            isinstance(value, Mapping)
+            and set(value) == keys
+            and valid_reference(
+                value.get("owner_reference"),
+                kind="strategy" if family == "strategy_connection" else None,
+            )
+            and isinstance(value.get("root_digest"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", value["root_digest"]) is not None
+            and not isinstance(value.get("origin_project_commit"), bool)
+            and isinstance(value.get("origin_project_commit"), int)
+            and 1 <= value["origin_project_commit"] <= cut
+            and not isinstance(value.get("entry_count"), bool)
+            and isinstance(value.get("entry_count"), int)
+            and value["entry_count"] >= 0
+            and (
+                family != "hook_item"
+                or isinstance(value.get("field_counts"), Mapping)
+                and set(value["field_counts"]) == hook_fields
+                and all(
+                    not isinstance(count, bool)
+                    and isinstance(count, int)
+                    and count >= 0
+                    for count in value["field_counts"].values()
+                )
+                and sum(value["field_counts"].values()) == value["entry_count"]
+            )
+        )
+
+    def valid_owner_key(value: Any) -> bool:
+        return (
+            isinstance(value, Mapping)
+            and set(value) == {"kind", "rowid", "identity"}
+            and value.get("kind") in set(selection["owner_kinds"])
+            and not isinstance(value.get("rowid"), bool)
+            and isinstance(value.get("rowid"), int)
+            and value["rowid"] >= 1
+            and isinstance(value.get("identity"), str)
+            and bool(value.get("identity"))
+        )
 
     if position is not None and (
-        set(position) != {"phase", "after", "hook_after"}
-        or position["phase"] != "hooks"
+        not isinstance(position, Mapping)
+        or set(position) != {"phase", "after", "hook_after", "strategy"}
+        or position.get("phase") != "hooks"
     ):
         _error(
             "mission_retrieval_cursor_invalid",
@@ -919,165 +995,116 @@ def _native_hooks(
         )
     after = None if position is None else position["after"]
     hook_after = None if position is None else position["hook_after"]
-    if after is not None and (
-        not isinstance(after, Mapping)
-        or set(after) != {"kind", "rowid", "identity"}
-        or after["kind"] not in set(selection["owner_kinds"])
-        or isinstance(after["rowid"], bool)
-        or not isinstance(after["rowid"], int)
-        or after["rowid"] < 1
-        or not isinstance(after["identity"], str)
-        or not after["identity"]
-    ):
+    strategy = (
+        deep_thaw(
+            service._store.read_root_hook_strategy_descriptor(
+                mission_id=service._mission_id,
+                cut_project_commit=cut,
+            )
+        )
+        if position is None
+        else position["strategy"]
+    )
+    if after is not None and not valid_owner_key(after):
         _error(
             "mission_retrieval_cursor_invalid",
             "The root hook owner continuation is invalid.",
         )
+    if (
+        not isinstance(strategy, Mapping)
+        or set(strategy) != {"mission_reference", "connection_index"}
+        or not valid_reference(strategy.get("mission_reference"), kind="mission")
+        or strategy["mission_reference"].get("identity") != service._mission_id
+        or not valid_descriptor(
+            strategy.get("connection_index"), family="strategy_connection"
+        )
+    ):
+        _error(
+            "mission_retrieval_cursor_invalid",
+            "The root hook Strategy continuation is invalid.",
+        )
     if hook_after is not None and (
         not isinstance(hook_after, Mapping)
         or set(hook_after)
-        != {"owner", "hook_class", "semantic_field", "item_index"}
-        or not isinstance(hook_after["owner"], Mapping)
-        or set(hook_after["owner"]) != {"kind", "rowid", "identity"}
-        or hook_after["owner"].get("kind") not in set(selection["owner_kinds"])
-        or isinstance(hook_after["owner"].get("rowid"), bool)
-        or not isinstance(hook_after["owner"].get("rowid"), int)
-        or hook_after["owner"]["rowid"] < 1
-        or not isinstance(hook_after["owner"].get("identity"), str)
-        or not hook_after["owner"]["identity"]
-        or hook_after["hook_class"] not in set(selection["hook_classes"])
-        or not isinstance(hook_after["semantic_field"], str)
-        or not hook_after["semantic_field"]
-        or isinstance(hook_after["item_index"], bool)
-        or not isinstance(hook_after["item_index"], int)
-        or hook_after["item_index"] < 0
+        != {"owner", "descriptor", "hook_class", "semantic_field", "item_index"}
+        or not valid_owner_key(hook_after.get("owner"))
+        or not valid_descriptor(hook_after.get("descriptor"), family="hook_item")
+        or hook_after["descriptor"]["owner_reference"].get("kind")
+        != hook_after["owner"].get("kind")
+        or hook_after["descriptor"]["owner_reference"].get("identity")
+        != hook_after["owner"].get("identity")
+        or hook_after.get("hook_class") not in set(selection["hook_classes"])
+        or not isinstance(hook_after.get("semantic_field"), str)
+        or isinstance(hook_after.get("item_index"), bool)
+        or not isinstance(hook_after.get("item_index"), int)
+        or hook_after["item_index"] < -1
     ):
         _error(
             "mission_retrieval_cursor_invalid",
             "The root hook item continuation is invalid.",
         )
 
-    mission_record = service._store.read_root_owner_at_cut(
-        kind="mission",
-        identity=service._mission_id,
-        cut_project_commit=cut,
-    )
-    if mission_record is None:
-        raise WorkspaceIntegrityError("Root hook query has no Mission at its cut")
-    mission = deep_thaw(mission_record["owner"])
-    if mission.get("mission_id") != service._mission_id:
-        raise WorkspaceIntegrityError("Root hook query crossed its Mission boundary")
-    strategies = set(mission["document"]["strategy_ids"])
-    current = []
-    for strategy_id in strategies:
-        record = service._store.read_root_owner_at_cut(
-            kind="strategy",
-            identity=str(strategy_id),
-            cut_project_commit=cut,
+    def owner_rows(
+        *, continuation: Mapping[str, Any] | None,
+    ) -> Iterator[tuple[Mapping[str, Any] | None, Mapping[str, Any]]]:
+        requested = tuple(
+            kind for kind in _NATIVE_OWNER_ORDER
+            if kind in set(selection["owner_kinds"])
+            and kind in _ROOT_HOOK_FIELD_CLASSES
         )
-        if record is not None:
-            owner = deep_thaw(record["owner"])
-            if owner.get("mission_id") == service._mission_id:
-                current.append(owner)
-    if len(current) != 1:
-        raise WorkspaceIntegrityError(
-            "Root hook query requires one current Mission Strategy"
-        )
-    connections = strategy_connections(current[0]["document"])
-
-    field_classes: dict[str, tuple[tuple[str, str], ...]] = {
-        "branch": (
-            ("revival", "revival_conditions"),
-            ("recombination", "composition_interfaces"),
-            ("recombination", "recombination_interfaces"),
-        ),
-        "strategy": (
-            ("revival", "revival_conditions"),
-            ("reconsideration", "reconsideration_conditions"),
-            ("reversal", "reversal_conditions"),
-        ),
-        "candidate": (
-            ("recombination", "genealogy"),
-            ("unresolved", "obligations"),
-            ("unresolved", "gaps"),
-            ("unresolved", "objections"),
-            ("unresolved", "circularity_risks"),
-        ),
-        "context": (("unresolved", "known_omissions"),),
-    }
-    consumed_after = after
-    first_owner = True
-    continuation_owner_consumed = hook_after is None
-    for owner, key in _native_owner_candidates(
-        service,
-        kinds=set(selection["owner_kinds"]),
-        cut=cut,
-        horizon=horizon,
-        after=after,
-    ):
-        if owner is None:
-            if first_owner and hook_after is not None:
-                _error(
-                    "mission_retrieval_cursor_invalid",
-                    "The root hook continuation lost its selected owner.",
-                )
-            yield None, {
-                "phase": "hooks",
-                "after": key,
-                "hook_after": None,
+        while requested:
+            page = service._store.read_root_owner_page(
+                kinds=requested,
+                cut_project_commit=cut,
+                horizon=horizon,
+                after=continuation,
+                limit=1,
+                include_hook_index=True,
+            )
+            scanned = page["scanned_through"]
+            if scanned is None:
+                return
+            key = {
+                "kind": str(scanned["kind"]),
+                "rowid": int(scanned["rowid"]),
+                "identity": str(scanned["identity"]),
             }
-            consumed_after = key
-            first_owner = False
-            continue
+            selected = None
+            for record in page["records"]:
+                owner = deep_thaw(record["owner"])
+                if (
+                    owner.get("mission_id") == service._mission_id
+                    and owner.get("recovery_internal") is None
+                    and "hook_index" in record
+                ):
+                    selected = {
+                        "owner": owner,
+                        "descriptor": deep_thaw(record["hook_index"]),
+                    }
+            yield selected, key
+            continuation = page["next_after"]
+            if continuation is None:
+                return
 
-        ref = owner["reference"]
-        ref_key = (
-            str(ref["kind"]),
-            str(ref["identity"]),
-            int(ref["revision"]),
-            str(ref["payload_sha256"]),
-        )
-        links = connections.get(ref_key, [])
-        relation_excluded = (
-            selection["strategy_relation"] == "directly_referenced" and not links
-        ) or (
-            selection["strategy_relation"] == "not_directly_referenced" and links
-        )
-        if relation_excluded:
-            if first_owner and hook_after is not None:
-                _error(
-                    "mission_retrieval_cursor_invalid",
-                    "The root hook continuation no longer matches its Strategy relation.",
-                )
-            yield None, {
-                "phase": "hooks",
-                "after": key,
-                "hook_after": None,
-            }
-            consumed_after = key
-            first_owner = False
-            continue
+    query = selection.get("query", "").casefold()
 
-        projected = _semantic_document(ref_key[0], owner["document"])
+    def project_owner(
+        *, key: Mapping[str, Any], descriptor: Mapping[str, Any],
+        start: tuple[str, str, int] | None,
+    ) -> Iterator[tuple[dict[str, Any] | None, Mapping[str, Any]]]:
+        reference = descriptor["owner_reference"]
+        owner_kind = str(reference["kind"])
         specs = tuple(
             (hook_class, field)
             for hook_class in selection["hook_classes"]
-            for candidate_class, field in field_classes.get(ref_key[0], ())
+            for candidate_class, field in _ROOT_HOOK_FIELD_CLASSES.get(
+                owner_kind, ()
+            )
             if candidate_class == hook_class
         )
-        start_spec = 0
-        start_index = 0
-        if first_owner and hook_after is not None:
-            if dict(hook_after["owner"]) != key:
-                _error(
-                    "mission_retrieval_cursor_invalid",
-                    "The root hook continuation selected another owner.",
-                )
-            continuation_owner_consumed = True
-            target = (
-                str(hook_after["hook_class"]),
-                str(hook_after["semantic_field"]),
-            )
+        start_spec, start_index = 0, 0
+        if start is not None:
+            target = (start[0], start[1])
             try:
                 start_spec = specs.index(target)
             except ValueError:
@@ -1085,74 +1112,149 @@ def _native_hooks(
                     "mission_retrieval_cursor_invalid",
                     "The root hook continuation selected an unavailable field.",
                 )
-            values = projected.get(target[1], ())
-            if (
-                not isinstance(values, (list, tuple))
-                or int(hook_after["item_index"]) >= len(values)
-            ):
+            field_count = int(descriptor["field_counts"][target[1]])
+            if start[2] >= field_count:
                 _error(
                     "mission_retrieval_cursor_invalid",
                     "The root hook continuation lies beyond its selected field.",
                 )
-            start_index = int(hook_after["item_index"]) + 1
+            start_index = start[2] + 1
 
-        query = selection.get("query", "").casefold()
+        links = service._store.read_root_strategy_connections(
+            descriptor=strategy["connection_index"],
+            owner_reference=reference,
+        )
+        relation_excluded = (
+            selection["strategy_relation"] == "directly_referenced" and not links
+        ) or (
+            selection["strategy_relation"] == "not_directly_referenced" and links
+        )
+        if relation_excluded:
+            if start is not None:
+                _error(
+                    "mission_retrieval_cursor_invalid",
+                    "The root hook continuation no longer matches its Strategy relation.",
+                )
+            return
+
+        if start is None:
+            first = next(
+                (
+                    (hook_class, field)
+                    for hook_class, field in specs
+                    if int(descriptor["field_counts"][field]) > 0
+                ),
+                None,
+            )
+            if first is not None:
+                yield None, {
+                    "phase": "hooks",
+                    "after": after,
+                    "hook_after": {
+                        "owner": deep_thaw(key),
+                        "descriptor": deep_thaw(descriptor),
+                        "hook_class": first[0],
+                        "semantic_field": first[1],
+                        "item_index": -1,
+                    },
+                    "strategy": deep_thaw(strategy),
+                }
+
         for spec_ordinal, (hook_class, field) in enumerate(
             specs[start_spec:], start=start_spec
         ):
-            values = projected.get(field, ())
-            if not isinstance(values, (list, tuple)):
-                raise WorkspaceIntegrityError(
-                    "root hook owner field is not an authored sequence"
-                )
             index_start = start_index if spec_ordinal == start_spec else 0
-            for index in range(index_start, len(values)):
-                value = deep_thaw(values[index])
-                item_position = {
-                    "owner": key,
-                    "hook_class": hook_class,
-                    "semantic_field": field,
-                    "item_index": index,
-                }
-                eligible = not (
-                    ref_key[0] == "candidate"
-                    and field == "genealogy"
-                    and (
-                        not isinstance(value, Mapping)
-                        or value.get("relation") != "recombines"
+            for item_index in range(
+                index_start, int(descriptor["field_counts"][field])
+            ):
+                value = deep_thaw(
+                    service._store.read_root_hook_item(
+                        descriptor=descriptor,
+                        hook_class=hook_class,
+                        semantic_field=field,
+                        item_index=item_index,
                     )
                 )
+                source_item_index = item_index
+                if owner_kind == "candidate" and field == "genealogy":
+                    if (
+                        not isinstance(value, Mapping)
+                        or set(value) != {"source_item_index", "authored_value"}
+                        or isinstance(value["source_item_index"], bool)
+                        or not isinstance(value["source_item_index"], int)
+                        or value["source_item_index"] < 0
+                        or not isinstance(value["authored_value"], Mapping)
+                        or value["authored_value"].get("relation") != "recombines"
+                    ):
+                        raise WorkspaceIntegrityError(
+                            "Candidate recombination hook index value is invalid"
+                        )
+                    source_item_index = int(value["source_item_index"])
+                    value = deep_thaw(value["authored_value"])
                 row = None
-                if eligible and query in canonical_json_bytes(value).decode(
+                if query in canonical_json_bytes(value).decode(
                     "utf-8"
                 ).casefold():
                     row = {
                         "hook_class": hook_class,
-                        "owner_handle": f"{ref_key[0]}:{ref_key[1]}@{ref_key[2]}",
+                        "owner_handle": (
+                            f"{owner_kind}:{reference['identity']}@"
+                            f"{reference['revision']}"
+                        ),
                         "semantic_field": field,
-                        "json_pointer": f"/{field}/{index}",
+                        "json_pointer": f"/{field}/{source_item_index}",
                         "value": value,
                         "strategy_connections": deep_thaw(links),
                     }
                 yield row, {
                     "phase": "hooks",
-                    "after": consumed_after,
-                    "hook_after": item_position,
+                    "after": after,
+                    "hook_after": {
+                        "owner": deep_thaw(key),
+                        "descriptor": deep_thaw(descriptor),
+                        "hook_class": hook_class,
+                        "semantic_field": field,
+                        "item_index": item_index,
+                    },
+                    "strategy": deep_thaw(strategy),
                 }
 
-        yield None, {
-            "phase": "hooks",
-            "after": key,
-            "hook_after": None,
-        }
-        consumed_after = key
-        first_owner = False
-        hook_after = None
-    if not continuation_owner_consumed:
-        _error(
-            "mission_retrieval_cursor_invalid",
-            "The root hook continuation lost its selected owner.",
+    if hook_after is not None:
+        if dict(hook_after["owner"]) == after:
+            _error(
+                "mission_retrieval_cursor_invalid",
+                "The root hook continuation already consumed its owner.",
+            )
+        yield from project_owner(
+            key=hook_after["owner"],
+            descriptor=hook_after["descriptor"],
+            start=(
+                str(hook_after["hook_class"]),
+                str(hook_after["semantic_field"]),
+                int(hook_after["item_index"]),
+            ),
         )
+        after = hook_after["owner"]
+        yield None, {
+            "phase": "hooks", "after": deep_thaw(after),
+            "hook_after": None, "strategy": deep_thaw(strategy),
+        }
+
+    for selected, key in owner_rows(continuation=after):
+        if selected is not None:
+            descriptor = selected["descriptor"]
+            if not valid_descriptor(descriptor, family="hook_item"):
+                raise WorkspaceIntegrityError(
+                    "root hook owner lost its derived index commitment"
+                )
+            yield from project_owner(
+                key=key, descriptor=descriptor, start=None,
+            )
+        after = key
+        yield None, {
+            "phase": "hooks", "after": deep_thaw(after),
+            "hook_after": None, "strategy": deep_thaw(strategy),
+        }
 
 def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch_id: str, root_query_context: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Execute a validated model query under one read snapshot, with live authority."""
@@ -1311,7 +1413,15 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
                     )
                 )
             last_examined = seek
-            for row, row_position in native_rows:
+            examination_budget = _NATIVE_EXAMINATION_QUANTUM
+            examined = 0
+            rows = iter(native_rows)
+            while examined < examination_budget:
+                try:
+                    row, row_position = next(rows)
+                except StopIteration:
+                    break
+                examined += 1
                 if row is not None and len(page) == query["page_size"]:
                     if last_examined is None:
                         raise WorkspaceIntegrityError(
@@ -1323,6 +1433,18 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
                 last_examined = row_position
                 if row is not None:
                     page.append(deep_thaw(row))
+            else:
+                try:
+                    row, row_position = next(rows)
+                except StopIteration:
+                    pass
+                else:
+                    if last_examined is None:
+                        raise WorkspaceIntegrityError(
+                            "native root pagination lost its examination seek position"
+                        )
+                    next_position = _seal_native_position(horizon, last_examined)
+                    more = True
         else:
             if position is None:
                 ordinal_position = 0

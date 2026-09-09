@@ -489,16 +489,25 @@ match or edge provenance, cut and scope, continuation, omissions, and the
 bounded meaning of any coverage claim.
 
 Failed routes, residue, recombination interfaces, revival conditions, and
-reconsideration hooks remain fields of existing owners. Retrieval derives
-relationships on demand from those owners and immutable source/capture facts.
-Native root6 inventory and search use retained-key seek continuation, although
-search may scan its complete authorized candidate scope. Exact versioned reads
-authenticate only selected rows and journal origins. One-hop traversal
-authenticates, materializes, and sorts its complete selected target set before
-page slicing and emits its native v1 integer continuation. Revisionless
-selectors, schema9/root5, migrated root5 historical rows, and explicit legacy
-compatibility routes retain exhaustive fallback; an integer cursor alone does
-not select that fallback.
+reconsideration hooks remain fields of existing owners. Native root6 inventory,
+search, changes, hooks, and Capture discovery use route-specific Store reads at
+one exact cut rather than complete recovery reconstruction. Inventory, search,
+changes, and Capture discovery advance by authenticated retained keys; search
+may still scan its complete authorized candidate scope once across all pages.
+Hook discovery derives only authored fields of exact Branch, Strategy,
+Candidate, and Context revisions. The native writer stores immutable
+revision-local hook-item and Strategy-connection Merkle search nodes and binds
+their fixed-size roots/counts through the changed revision's existing journal
+delta and root6 transition. First encounter authenticates the exact owner row
+and that origin binding; the cursor thereafter transports the bound selector,
+and each value or positive/negative Strategy relation verifies the origin plus
+one logarithmic path without reparsing the complete owner. Exact versioned
+reads authenticate only selected rows and journal origins. One-hop delegated
+traversal authenticates, materializes, and sorts its complete selected target
+set before page slicing and emits its native v1 integer continuation.
+Revisionless selectors, schema9/root5, migrated root5 historical rows, and
+explicit legacy compatibility routes retain exhaustive fallback; a cursor
+shape alone does not select that fallback.
 Every continuation remains bound to the same caller, grant, query and cut. The
 route adds no HistoricalRecovery entity, FTS database, vector index, global
 graph, all-pairs scan, second Store, queue, monitor, ledger, or automatic
@@ -1589,13 +1598,14 @@ path gives an exact authorized direct child only its caller-bound read
 projection. Current repository source expresses the stronger materiality-
 triggered direct-retrieval-or-dispatch obligation above in every ordinary root
 developer contract and preserves the advisory-free canonical closeout branch.
-The selected/bound release `0000000000000000000000000000000000000000`
-still requires private successor relevance evaluation but phrases post-judgment
-specialist creation as conditional, so the source correction is not deployed.
-Current source and that release also contain the separate exact-child A1 triage
-projection described above; no inspected evidence establishes actual advisory
-or A1-review use or a dedicated live canary there, and neither adds a semantic
-Mission operation.
+The selected/bound release `0000000000000000000000000000000000000000`,
+through ancestor `0000000000000000000000000000000000000000`, expresses
+that same stronger materiality-triggered direct-retrieval-or-dispatch
+obligation. Its presence does not establish actual advisory use or universal
+private executive compliance. Current source and that release also contain the
+separate exact-child A1 triage projection described above; no inspected
+evidence establishes actual A1-review use or a dedicated live canary there,
+and neither adds a semantic Mission operation.
 Formal execution is one separate narrow Host action selected only by current
 Strategy. The formal controller persists the deterministic Session and concrete
 Workstation Attempt before effect, stages exact Context/CAS files, preserves
@@ -1605,7 +1615,10 @@ Attempt.
 
 The implementation contains no repository token, elapsed-time, epoch, worker,
 Attempt, Context, objective, tool, payload, output, cumulative-compute, or
-shutdown research ceiling. Fixed `gpt-5.6-sol` / `ultra` has no fallback.
+shutdown research ceiling. Current execution policy fixes `gpt-6-astra` /
+`ultra` with no fallback. Historical Sol/ultra revisions remain exact history,
+and policy or source presence does not establish a successful Astra research
+outcome.
 Public egress, hosted search, and local computation run from a secretless
 workspace; credential inheritance, repository writes, inbound access,
 loopback, private/internal, link-local, and cloud-metadata destinations remain
@@ -1680,6 +1693,10 @@ explicit integrity audit under the [Store trust boundary](Subsystems/research_wo
 Its Store-owned exact-cut Capture coverage projection preserves authenticated
 pending/covered status without repeated current Evidence-inventory scans and
 adds no semantic owner, review state, or lifecycle.
+Its revision-local hook projection likewise prevents later pages from
+reopening one large authored owner while preserving exact fixed-cut values and
+Strategy relations; its roots/counts remain nested in the existing changed-head
+transition commitment rather than the root6 body.
 Schema9/root5 remains readable and portably verifiable. Direct semantic owners,
 the lean exact-release canonical binding, version-aware offline recovery, the
 explicit historical `.6` successor conversion, and the separate formal-execution

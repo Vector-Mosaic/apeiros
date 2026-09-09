@@ -103,6 +103,7 @@ from research_core.workspace_schema import (  # noqa: E402
     IdentityKind,
     TypedWorkspaceId,
     canonical_payload,
+    verify_schema_contract,
 )
 from research_core.workspace_store import (  # noqa: E402
     CommandConflictError,
@@ -113,6 +114,11 @@ from research_core.workspace_store import (  # noqa: E402
     StaleWriterError,
     WorkspaceIntegrityError,
     WorkspaceStore,
+)
+from research_core_test_support import (  # noqa: E402
+    independent_root6_body_at_commit,
+    independent_root6_digest,
+    independent_root6_member_mutations,
 )
 
 
@@ -765,7 +771,16 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             search_input = dict(history_search_base)
             if search_cursor is not None:
                 search_input["cursor"] = search_cursor
-            search_page = self.interface.execute_delegated_read(
+            search_reader = (
+                self.interface
+                if search_cursor is None
+                else MissionInterface.open(
+                    self.interface.workspace_root,
+                    expected_project_id="project.rh",
+                    expected_mission_id="mission.1",
+                )
+            )
+            search_page = search_reader.execute_delegated_read(
                 self._request(RETRIEVE, search_input),
                 grant=grant,
                 binding=self._historical_execution_binding(binding, grant),
@@ -806,7 +821,16 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             traverse_input = dict(history_traverse_base)
             if traverse_cursor is not None:
                 traverse_input["cursor"] = traverse_cursor
-            traverse_page = self.interface.execute_delegated_read(
+            traverse_reader = (
+                self.interface
+                if traverse_cursor is None
+                else MissionInterface.open(
+                    self.interface.workspace_root,
+                    expected_project_id="project.rh",
+                    expected_mission_id="mission.1",
+                )
+            )
+            traverse_page = traverse_reader.execute_delegated_read(
                 self._request(RETRIEVE, traverse_input),
                 grant=grant,
                 binding=self._historical_execution_binding(binding, grant),
@@ -834,6 +858,66 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             for edge in item["edge_provenance"]
         }
         self.assertEqual(edge_kinds, {"revision_predecessor", "owner_reference"})
+
+        alternate_binding = {
+            **binding,
+            "actual_child_thread_id": "child-thread:history-scout-alternate",
+        }
+        alternate_reader = MissionInterface.open(
+            self.interface.workspace_root,
+            expected_project_id="project.rh",
+            expected_mission_id="mission.1",
+        )
+        alternate_grant = alternate_reader.issue_historical_read_grant(
+            {
+                "child_thread_id": alternate_binding["actual_child_thread_id"],
+                "assignment_mode": "historical_opportunity_scout",
+                "assignment": (
+                    "Find an overlooked retained bridge for the current branch."
+                ),
+                "context": {"id": context_id, "revision": 1},
+                "source_families": [
+                    "branches",
+                    "candidates",
+                    "capture_artifacts",
+                ],
+                "raw_body_policy": "metadata_only",
+            },
+            binding=alternate_binding,
+        )
+        self.assertNotEqual(alternate_grant["grant_id"], grant["grant_id"])
+        self.assertEqual(
+            int(alternate_grant["project_commit_cut"]),
+            int(grant["project_commit_cut"]),
+        )
+        alternate_execution_binding = self._historical_execution_binding(
+            alternate_binding, alternate_grant
+        )
+        alternate_oriented = alternate_reader.execute_delegated_read(
+            self._request(ORIENT, {}),
+            grant=alternate_grant,
+            binding=alternate_execution_binding,
+        )
+        self.assertEqual(alternate_oriented["status"], "completed")
+        for base, grant_a_cursor in (
+            (history_search_base, search_first_cursor),
+            (history_traverse_base, traverse_first_cursor),
+        ):
+            with self.subTest(cursor_cross_grant_replay=base["mode"]):
+                assert isinstance(grant_a_cursor, str)
+                replay_input = dict(base)
+                replay_input["cursor"] = grant_a_cursor
+                with self.assertRaises(MissionInterfaceError) as raised:
+                    alternate_reader.execute_delegated_read(
+                        self._request(RETRIEVE, replay_input),
+                        grant=alternate_grant,
+                        binding=alternate_execution_binding,
+                    )
+                self.assertEqual(
+                    raised.exception.code,
+                    "historical_read_cursor_invalid",
+                )
+                self.assertIn("binding mismatch", str(raised.exception))
 
         before_cursor_tamper = int(
             self.store.read_metadata()["current_project_commit"]
@@ -3272,6 +3356,97 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertEqual(
             rebound_metadata["canonical_authority_digest"],
             rebound.target_canonical_authority_digest,
+        )
+        with self.store._connection(read_only=True) as connection:
+            contract = verify_schema_contract(connection, schema_version=10)
+            rebind_root6_body, persisted_rebind_root = (
+                independent_root6_body_at_commit(
+                    connection,
+                    schema_contract={
+                        "schema_version": contract.schema_version,
+                        "migration_set_digest": contract.migration_digest,
+                        "schema_object_digest": contract.schema_object_digest,
+                    },
+                    project_commit_no=rebound.project_commit,
+                )
+            )
+            rebind_result_row = connection.execute(
+                "SELECT j.result_payload_digest, r.result_json "
+                "FROM transition_journal j JOIN command_result r "
+                "ON r.project_commit_no = j.project_commit_no "
+                "WHERE j.project_commit_no = ?",
+                (rebound.project_commit,),
+            ).fetchone()
+        self.assertIsNotNone(rebind_result_row)
+        assert rebind_result_row is not None
+        rebind_result_document = json.loads(str(rebind_result_row["result_json"]))
+        self.assertEqual(
+            rebind_result_row["result_payload_digest"],
+            canonical_payload(rebind_result_document["result"]).sha256,
+        )
+        self.assertEqual(len(rebind_root6_body), 10)
+        self.assertEqual(
+            rebind_root6_body,
+            {
+                "root_digest_version": 6,
+                "project_id": rebound.project_id,
+                "operating_mode": "mission_runtime",
+                "schema_contract": {
+                    "schema_version": contract.schema_version,
+                    "migration_set_digest": contract.migration_digest,
+                    "schema_object_digest": contract.schema_object_digest,
+                },
+                "project_commit_no": rebound.project_commit,
+                "canonical_authority_digest": (
+                    rebound.target_canonical_authority_digest
+                ),
+                "predecessor_project_commit_no": int(
+                    quiesced_metadata["current_project_commit"]
+                ),
+                "predecessor_root_digest": str(
+                    quiesced_metadata["current_root_digest"]
+                ),
+                "predecessor_transition_head_digest": str(
+                    quiesced_metadata["transition_head_digest"]
+                ),
+                "transition_head_digest": rebound.transition_digest,
+            },
+        )
+        for chain_member in (
+            "predecessor_project_commit_no",
+            "predecessor_root_digest",
+            "predecessor_transition_head_digest",
+            "transition_head_digest",
+        ):
+            self.assertIsNotNone(rebind_root6_body[chain_member])
+        self.assertEqual(
+            independent_root6_digest(rebind_root6_body),
+            persisted_rebind_root,
+        )
+        self.assertEqual(persisted_rebind_root, rebound.root_digest)
+        self.assertEqual(
+            persisted_rebind_root,
+            rebound_metadata["current_root_digest"],
+        )
+        nulled_rebind_members = set()
+        for member, mutation in independent_root6_member_mutations(
+            rebind_root6_body
+        ):
+            with self.subTest(rebind_root6_member=member):
+                self.assertNotEqual(
+                    independent_root6_digest(mutation),
+                    persisted_rebind_root,
+                )
+            if mutation[member] is None:
+                nulled_rebind_members.add(member)
+        self.assertEqual(
+            nulled_rebind_members,
+            {
+                "predecessor_project_commit_no",
+                "predecessor_root_digest",
+                "predecessor_transition_head_digest",
+                "transition_head_digest",
+            },
         )
         rebound_cut = {
             "project_commit": int(rebound_metadata["current_project_commit"]),

@@ -288,8 +288,8 @@ interpretation in the direct workspace. [Security](Security.md) owns
 sensitive-proof handling. [Testing](Testing.md) owns what executable Evidence
 can and cannot establish.
 
-**Intentionally deferred.** Admission use, canonical promotion, and public
-disclosure remain unavailable. This entry chooses no mass retention/deletion
+**Authority boundary.** Evidence does not itself authorize Admission, canonical
+promotion, or public disclosure. This entry chooses no mass retention/deletion
 policy and authorizes no migration from historical sources, receipts, or raw
 output merely to satisfy a new shape.
 
@@ -482,8 +482,8 @@ continuation, dormancy, revival, and supersession meaning. [Contracts](Contracts
 Strategy persistence. [Reference Model Qualification](Reference_Model_Qualification.md)
 preserves only historical synthetic assurance.
 
-**Intentionally deferred.** Admission, canonical mutation, and public effect
-remain unavailable. This entry creates no SearchPolicy entity,
+**Authority boundary.** Strategy does not itself authorize Admission, canonical
+mutation, or public effect. This entry creates no SearchPolicy entity,
 lesson registry, transition ledger, scoring formula, proof-progress percentage,
 allocation ratio, active-slot cap, rotation rule, cooldown, or performance
 table.
@@ -551,7 +551,10 @@ Qualification](Reference_Model_Qualification.md) preserves only historical
 synthetic assurance. [Security](Security.md) owns sensitive potential-proof
 handling.
 
-[Private operational or separate-project material omitted.]
+**Authority boundary.** No automatic completeness classifier or public-release
+workflow is established by this entry. [Status](Status.md) owns current source,
+selected-release, use, and outcome truth for Candidate A1 triage and the
+complete-claim Admission route.
 
 ### Context
 
@@ -788,7 +791,7 @@ time, epoch, worker, attempt, Branch, Context-size, objective-length, tool-count
 payload, RPC, or shutdown research ceiling. Strategy autonomously owns
 integrated Branch attention inside the envelope; a formal Session owns only one
 conditionally selected assignment; Workstation Control owns Attempts; Admission
-would own any future promotion membrane. Historical Campaign v4 is not a
+alone owns the canonical-promotion membrane. Historical Campaign v4 is not a
 current coordinator or fallback.
 
 The coordinating Codex task exercises Strategy inside the Mission envelope.
@@ -807,7 +810,8 @@ implementation and activation truth.
 
 **Current activation boundary.** Source integration or deployment alone does
 not activate a long RH Mission. [Status](Status.md) owns exact runtime truth.
-Canonical admission and public effect remain separately unavailable.
+Canonical Admission and public effect remain separate owner boundaries and are
+not implied by Mission activation.
 Historical Campaign/Card 11 roots are provenance, not effective Mission roots
 or runtime dependencies.
 

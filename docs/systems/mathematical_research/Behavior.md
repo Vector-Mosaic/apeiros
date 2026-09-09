@@ -74,6 +74,25 @@ after later owner changes without rescanning the current Evidence inventory.
 The projection is custody status only and creates no Evidence, review,
 readiness, checkpoint, or Mission lifecycle meaning.
 
+Native root6 hook discovery uses a revision-local Store projection for only the
+authored hook fields of Branch, Strategy, Candidate, and Context and for exact
+current-Strategy connections to those owner revisions. Each changed native
+revision derives both fixed root/count commitments and persists the immutable
+content-addressed search nodes of any nonempty trees inside the same owner
+transaction; the summaries are nested in that
+revision's changed-head journal binding and therefore in the existing
+transition/root6 chain. The first encounter authenticates the exact owner and
+origin transition. A stateless continuation carries only that authenticated
+selector, and later pages revalidate the origin binding and selected Merkle
+path without reparsing the complete owner. Candidate genealogy contributes
+only authored `recombines` relations: dense eligible keys retain each original
+genealogy index and exact authored value, and retrieval emits the original JSON
+pointer. Ordinary openness, missing work, or
+generic relevance never becomes a hook. Migrated root5 history retains its
+explicit exhaustive route and has no synthetic hook-index binding. Full audit
+independently rederives every native revision-local index once and rejects any
+missing, extra, altered, cross-project, or wrongly bound node.
+
 `verify_integrity()` remains the complete explicit Store audit and remains part
 of backup, restore, and migration. Unrelated unaccessed historical corruption
 may be discovered only by exact access or this audit. Historical audit failure
@@ -140,7 +159,12 @@ surface, not a second model opening.
 Root `retrieve` supplies `read`, `search`, `inventory`, `checkpoint`,
 `changes_since_checkpoint`, `hooks`, `captures`, and `proof_attention`.
 Discovery returns selected, paged descriptors; exact bodies require deliberate
-reads. A page reports its actual current/as-of scope and never claims wider
+reads. Native root6 discovery shares examination quantum `Q=256`; one response
+consumes at most 256 candidate positions and may fetch one unconsumed lookahead
+only to establish continuation. Because `page_size` limits matches, sparse
+filters may return an empty nonterminal page with `state=none`,
+`completeness=page`, and a cursor. Only exhausted/null ends the fixed cut, and
+resume replays the lookahead after the last consumed position. A page reports its actual current/as-of scope and never claims wider
 coverage. Unrelated writes do not restart a pinned query; current authority is
 still checked on every call. Artifact-local unreadability is reported per item
 without erasing readable siblings or weakening shared integrity checks. The
@@ -168,13 +192,13 @@ zero workers is valid when no positive three-predicate historical trigger
 applies or when direct retrieval of already-selected exact material satisfies
 that trigger. A positive trigger with an unselected historical relationship or
 record requires the bounded Scout or Historian dispatch before the affected
-decision is resolved. Current repository source expresses that obligation in
-the ordinary root developer contract and provider-free tests exercise known-
+decision is resolved. Current selected/bound release
+`0000000000000000000000000000000000000000`, through ancestor
+`0000000000000000000000000000000000000000`, expresses that obligation in
+the ordinary root developer contract, and provider-free tests exercise known-
 exact retrieval, Scout discovery, and named-decision Historian routing without
-Host auto-spawn. Current selected/bound release
-`0000000000000000000000000000000000000000` still carries the superseded
-discretionary wording, so source implementation does not establish deployment,
-actual use, or universal private executive compliance. Multiple branch
+Host auto-spawn. Deployment does not establish actual use or universal private
+executive compliance. Multiple branch
 researchers are valid. For a serious branch, one researcher plus an alternative
 constructor and hostile checker that it creates as leaf helpers is the ordinary
 functional pod, not a quota. The researcher may adapt that helper portfolio,
@@ -257,6 +281,14 @@ through the same raw-capture/CAS path before the Evidence revision. This is
 selective adoption, not automatic collection of tool output, transcripts,
 hidden reasoning, or every observed result. Capture does not infer correctness,
 applicability, importance, or proof status.
+
+A retained compatible Capture may have no Executive Epoch. A non-null Epoch
+must be one authenticated same-Mission chain with exactly one bound event and
+strict authorization-before-binding-before-Capture-origin order. Later terminal
+state remains valid for authentic late output. Normal write, no-op, replay,
+read, discovery, change retrieval, reconstruction, and full audit all reject a
+missing or corrupt Capture/Epoch/artifact dependency without committing a
+partial coverage or owner change.
 
 Evidence is grouped by independently correctable meaning, not by worker or
 artifact count; one Evidence revision may cite several selected capture scopes.
