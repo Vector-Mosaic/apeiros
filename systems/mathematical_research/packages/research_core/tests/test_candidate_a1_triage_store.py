@@ -50,7 +50,11 @@ from research_core.mission_executive import (  # noqa: E402
 )
 from research_core.research_model import deep_thaw  # noqa: E402
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
-from research_core.workspace_schema import IdentityKind, TypedWorkspaceId  # noqa: E402
+from research_core.workspace_schema import (  # noqa: E402
+    IdentityKind,
+    TypedWorkspaceId,
+    open_snapshot_connection,
+)
 from research_core.workspace_store import (  # noqa: E402
     CommandConflictError,
     StaleCommandError,
@@ -771,8 +775,7 @@ class CandidateA1TriageStoreTests(unittest.TestCase):
             "candidate_revision": record.candidate_ref.revision,
             "candidate_digest": record.candidate_ref.digest_sha256,
         }
-        with closing(sqlite3.connect(self.store.paths.database)) as connection:
-            connection.row_factory = sqlite3.Row
+        with closing(open_snapshot_connection(self.store.paths.database)) as connection:
             stale_projected_descriptor = current_dependency_lookup(
                 connection,
                 project_id="project.rh",

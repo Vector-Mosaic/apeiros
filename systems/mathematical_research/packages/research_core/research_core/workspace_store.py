@@ -5757,8 +5757,6 @@ def _require_historical_evidence_revision_origin(
     row: sqlite3.Row,
     journal_index: "_ValidatedJournalIndex | None" = None,
     allow_legacy_fallback: bool = True,
-    verified_schema: SchemaContractVerification | SchemaVerification | None = None,
-    _allow_sealed_delete: bool = False,
 ) -> int:
     """Authenticate one Evidence revision at its exact creating transition.
 
@@ -5783,11 +5781,7 @@ def _require_historical_evidence_revision_origin(
     root_digest_version = int(metadata["root_digest_version"])
     if (
         allow_legacy_fallback
-        and _root_retrieval_route_from_connection(
-            connection,
-            metadata,
-            schema=verified_schema,
-        )
+        and _root_retrieval_route_from_connection(connection, metadata)
         == "native_root6_indexed"
     ):
         allow_legacy_fallback = False
@@ -5808,21 +5802,13 @@ def _require_historical_evidence_revision_origin(
         raise WorkspaceIntegrityError(
             "Evidence origin index belongs to another snapshot"
         )
-    head = _validated_evidence_head_from_connection(
-        connection,
-        evidence_id,
-        _allow_sealed_delete=_allow_sealed_delete,
-    )
+    head = _validated_evidence_head_from_connection(connection, evidence_id)
     if (
         head is not None
         and int(head["revision"]) == revision
         and str(head["payload_digest"]) == payload_digest
     ):
-        head_journal = _head_owner_journal(
-            connection,
-            head,
-            _allow_sealed_delete=_allow_sealed_delete,
-        )
+        head_journal = _head_owner_journal(connection, head)
         if identity in head_journal.auxiliary_writes_by_identity:
             # _validated_evidence_head_from_connection authenticated this row,
             # its source inventory, and the exact head-owner envelope.
@@ -5865,7 +5851,6 @@ def _require_historical_evidence_revision_origin(
             connection,
             project_id=project_id,
             commit_no=origin_commit,
-            _allow_sealed_delete=_allow_sealed_delete,
         )
         if journal is None:
             raise WorkspaceIntegrityError(
@@ -5889,7 +5874,6 @@ def _require_historical_evidence_revision_origin(
             connection,
             project_id=project_id,
             commit_no=origin_commit,
-            _allow_sealed_delete=_allow_sealed_delete,
         )
         if journal is None or identity not in journal.auxiliary_writes_by_identity:
             raise WorkspaceIntegrityError(
@@ -5937,7 +5921,6 @@ def _require_historical_evidence_revision_origin(
                 connection,
                 project_id=project_id,
                 commit_no=origin_commit,
-                _allow_sealed_delete=_allow_sealed_delete,
             )
             if journal is None:
                 raise WorkspaceIntegrityError(
@@ -5963,7 +5946,6 @@ def _require_historical_evidence_revision_origin(
             connection,
             project_id=project_id,
             commit_no=origin_commit,
-            _allow_sealed_delete=_allow_sealed_delete,
         )
         if journal is None:
             raise WorkspaceIntegrityError(
@@ -7276,6 +7258,23 @@ def _require_typed_revision_binding(
 _ACTIVE_AUDIT_JOURNAL_INDEX: ContextVar[_ValidatedJournalIndex | None] = ContextVar(
     "workspace_store_active_audit_journal_index", default=None
 )
+
+
+def _active_audit_verified_schema(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+) -> SchemaContractVerification | SchemaVerification | None:
+    """Reuse only the schema proof owned by this exact active audit snapshot."""
+
+    index = _ACTIVE_AUDIT_JOURNAL_INDEX.get()
+    if (
+        index is not None
+        and index.connection is connection
+        and index.project_id == project_id
+    ):
+        return index.verified_schema
+    return None
 
 
 _RETAINED_HEAD_EMPTY_ROOT = hashlib.sha256(
@@ -12976,8 +12975,6 @@ def _candidate_a1_material(
     auxiliary_specs: Mapping[AuxiliaryTable, _AuxiliarySpec] = _AUXILIARY_SPECS,
     physical_closure_ids: frozenset[str] | None = None,
     journal_index: _ValidatedJournalIndex | None = None,
-    verified_schema: SchemaContractVerification | SchemaVerification | None = None,
-    _allow_sealed_delete: bool = False,
 ) -> dict[str, Any]:
     """Reconstruct one exact Candidate artifact -> incumbent A1 chain."""
 
@@ -13056,8 +13053,6 @@ def _candidate_a1_material(
             auxiliary_specs=auxiliary_specs,
             journal_index=journal_index,
             origin_project_commit_no=validated["origin_project_commit_no"],
-            verified_schema=verified_schema,
-            _allow_sealed_delete=_allow_sealed_delete,
         )
         physical_digest = physical.manifest.manifest_sha256
     else:
@@ -13067,7 +13062,6 @@ def _candidate_a1_material(
             auxiliary_specs=auxiliary_specs,
             journal_index=journal_index,
             project_commit_no=validated["origin_project_commit_no"],
-            _allow_sealed_delete=_allow_sealed_delete,
         ).closure_digest
     if physical_digest != validated["closure_manifest_sha256"]:
         raise WorkspaceIntegrityError(
@@ -13924,8 +13918,6 @@ def _validate_durable_candidate_document(
     auxiliary_specs: Mapping[AuxiliaryTable, _AuxiliarySpec] = _AUXILIARY_SPECS,
     physical_closure_ids: frozenset[str] | None = None,
     journal_index: _ValidatedJournalIndex | None = None,
-    verified_schema: SchemaContractVerification | SchemaVerification | None = None,
-    _allow_sealed_delete: bool = False,
 ) -> dict[str, Any] | None:
     """Validate direct Candidate meaning and retain neutral Candidate-v1 A1 history."""
 
@@ -14012,8 +14004,6 @@ def _validate_durable_candidate_document(
         auxiliary_specs=auxiliary_specs,
         journal_index=journal_index,
         physical_closure_ids=physical_closure_ids,
-        verified_schema=verified_schema,
-        _allow_sealed_delete=_allow_sealed_delete,
     )
 
 
@@ -15697,12 +15687,23 @@ def _root6_transition_bindings_at_cut(
         or project_commit_no < 0
     ):
         raise ValueError("Capture coverage cut must be nonnegative")
-    verified_schema: SchemaContractVerification | None = None
+    verified_schema: SchemaContractVerification | SchemaVerification | None = None
     if schema_contract is None:
-        verified_schema = verify_schema_contract(
+        active_schema = _active_audit_verified_schema(
             connection,
-            allow_sealed_delete=_allow_sealed_delete,
+            project_id=project_id,
         )
+        if active_schema is not None:
+            if active_schema.schema_version != 10:
+                raise WorkspaceIntegrityError(
+                    "root6 audit schema proof names another generation"
+                )
+            verified_schema = active_schema
+        else:
+            verified_schema = verify_schema_contract(
+                connection,
+                allow_sealed_delete=_allow_sealed_delete,
+            )
         schema_contract = {
             "schema_version": verified_schema.schema_version,
             "migration_set_digest": verified_schema.migration_digest,
@@ -20627,6 +20628,7 @@ class _ValidatedJournalIndex:
         tuple[str, bytes],
         tuple[tuple[_ValidatedTransitionJournalRow, Mapping[str, Any]], ...],
     ]
+    verified_schema: SchemaContractVerification | SchemaVerification | None = None
     candidate_a1_routes: Mapping[tuple[str, str], tuple[dict[str, Any], ...]] | None = None
     admitted_results: dict[str, Mapping[str, Any] | None] = field(default_factory=dict)
     annotation_head_projections: dict[tuple[int, str], Mapping[str, Any]] = field(default_factory=dict)
@@ -20639,6 +20641,7 @@ def _validated_journal_index(
     *,
     project_id: str,
     validated_journals: tuple[_ValidatedTransitionJournalRow, ...] | None = None,
+    verified_schema: SchemaContractVerification | SchemaVerification | None = None,
 ) -> _ValidatedJournalIndex:
     """Build temporary exact indexes; callers keep the owning snapshot open."""
 
@@ -20701,6 +20704,7 @@ def _validated_journal_index(
         candidate_revisions=MappingProxyType({k: tuple(v) for k, v in candidate_revisions.items()}),
         security_scopes=_closure_security_scope_index(connection),
         auxiliary_origins=MappingProxyType({k: tuple(v) for k, v in origins.items()}),
+        verified_schema=verified_schema,
     )
 
 
@@ -23592,9 +23596,18 @@ def _root_retrieval_route_from_connection(
                         "native root retrieval found orphaned migrated retained heads"
                     )
                 if schema is None:
+                    schema = _active_audit_verified_schema(
+                        connection,
+                        project_id=str(metadata["project_id"]),
+                    )
+                if schema is None:
                     schema = verify_schema_contract(
                         connection,
                         schema_version=10,
+                    )
+                elif schema.schema_version != 10:
+                    raise WorkspaceIntegrityError(
+                        "native root retrieval schema proof names another generation"
                     )
                 _validated_commit_envelope(
                     connection,
@@ -34114,8 +34127,6 @@ class WorkspaceStore:
         auxiliary_specs: Mapping[AuxiliaryTable, _AuxiliarySpec] = _AUXILIARY_SPECS,
         journal_index: _ValidatedJournalIndex | None = None,
         origin_project_commit_no: int | None = None,
-        verified_schema: SchemaContractVerification | SchemaVerification | None = None,
-        _allow_sealed_delete: bool = False,
     ) -> VerifiedEvidenceClosureBundle:
         closure_row = connection.execute(
             "SELECT * FROM closure_manifest WHERE closure_id = ?",
@@ -34146,7 +34157,6 @@ class WorkspaceStore:
                 auxiliary_specs=auxiliary_specs,
                 journal_index=journal_index,
                 project_commit_no=origin_project_commit_no,
-                _allow_sealed_delete=_allow_sealed_delete,
             )
             expected_authority_digest = origin.canonical_authority_digest
             persisted_origin_commit = origin.project_commit_no
@@ -34163,7 +34173,6 @@ class WorkspaceStore:
                     connection,
                     project_id=self.project_id,
                     commit_no=persisted_origin_commit,
-                    _allow_sealed_delete=_allow_sealed_delete,
                 )
             if persisted_origin_journal is None:
                 raise WorkspaceIntegrityError(
@@ -34238,7 +34247,6 @@ class WorkspaceStore:
                 _validated_evidence_head_from_connection(
                     connection,
                     evidence_member.member_id,
-                    _allow_sealed_delete=_allow_sealed_delete,
                 )
                 if pending_canonical_authority_digest is None
                 else connection.execute(
@@ -34262,14 +34270,11 @@ class WorkspaceStore:
                     project_id=self.project_id,
                     row=evidence_row,
                     journal_index=journal_index,
-                    verified_schema=verified_schema,
-                    _allow_sealed_delete=_allow_sealed_delete,
                 )
                 evidence_origin_journal = _validated_commit_envelope(
                     connection,
                     project_id=self.project_id,
                     commit_no=evidence_origin_commit,
-                    _allow_sealed_delete=_allow_sealed_delete,
                 )
                 if evidence_origin_journal is None:
                     raise WorkspaceIntegrityError(
@@ -35368,7 +35373,11 @@ class WorkspaceStore:
                     raise WorkspaceIntegrityError(
                         "historical recovery snapshot is not quiesced"
                     )
-                journal_index = _validated_journal_index(connection, project_id=self.project_id)
+                journal_index = _validated_journal_index(
+                    connection,
+                    project_id=self.project_id,
+                    verified_schema=schema,
+                )
                 audit_index_token = _ACTIVE_AUDIT_JOURNAL_INDEX.set(journal_index)
                 validated_journals = journal_index.journals
                 integrity_auxiliary_specs = (
@@ -35480,8 +35489,6 @@ class WorkspaceStore:
                         metadata=metadata,
                         auxiliary_specs=integrity_auxiliary_specs,
                         journal_index=journal_index,
-                        verified_schema=schema,
-                        _allow_sealed_delete=_allow_sealed_delete,
                     )
                     if verified_scope.manifest != _backup_scope_override.closure:
                         raise WorkspaceIntegrityError(
@@ -35714,8 +35721,6 @@ class WorkspaceStore:
                             auxiliary_specs=integrity_auxiliary_specs,
                             journal_index=journal_index,
                             physical_closure_ids=physical_closure_ids,
-                            verified_schema=schema,
-                            _allow_sealed_delete=_allow_sealed_delete,
                         )
 
                 revision_count = 0
