@@ -660,6 +660,44 @@ class CandidateA1TriageStoreTests(unittest.TestCase):
                 expected_canonical_authority_digest=self.authority_digest,
             )
 
+        purported_subtype = EvidenceItemRevision(
+            evidence_id="evidence.ordinary-purported-subtype",
+            subtype=store_module._PURPORTED_COMPLETE_EVIDENCE_SUBTYPE,
+            **ordinary_fields,
+        )
+        with self.assertRaisesRegex(ValueError, "dedicated role-separated route"):
+            self.store.commit_evidence_meaning_revision(
+                executive_epoch_id=self.executive_epoch_id,
+                record=purported_subtype,
+                sources=(),
+                expected_head_revision=None,
+                expected_head_payload_digest=None,
+                lease=self.lease,
+                command_id="purported-subtype.rejected",
+                actor="candidate-a1-triage-store-test",
+                expected_canonical_authority_digest=self.authority_digest,
+            )
+
+        purported_id = EvidenceItemRevision(
+            evidence_id=(
+                f"{store_module._PURPORTED_COMPLETE_EVIDENCE_PREFIX}{'b' * 64}"
+            ),
+            subtype="evidence_meaning",
+            **ordinary_fields,
+        )
+        with self.assertRaisesRegex(ValueError, "dedicated role-separated route"):
+            self.store.commit_evidence_meaning_revision(
+                executive_epoch_id=self.executive_epoch_id,
+                record=purported_id,
+                sources=(),
+                expected_head_revision=None,
+                expected_head_payload_digest=None,
+                lease=self.lease,
+                command_id="purported-id.rejected",
+                actor="candidate-a1-triage-store-test",
+                expected_canonical_authority_digest=self.authority_digest,
+            )
+
         reserved_id = EvidenceItemRevision(
             evidence_id=f"{CANDIDATE_A1_TRIAGE_EVIDENCE_ID_PREFIX}{'a' * 64}",
             subtype="evidence_meaning",
@@ -834,6 +872,19 @@ class CandidateA1TriageStoreTests(unittest.TestCase):
         self.assertEqual(binding.triage_evidence_id, record.evidence.evidence_id)
         self.assertEqual(binding.canonical_effect, "none")
         self.assertEqual(binding.mathematical_effect, "none")
+        preserved = self.store.read_evidence_meaning_revision(
+            binding.evidence_id,
+            binding.evidence_revision,
+        )
+        self.assertEqual(
+            preserved["record"]["subtype"],
+            store_module._PURPORTED_COMPLETE_EVIDENCE_SUBTYPE,
+        )
+        self.assertNotIn("mission_id", preserved["record"]["subject"])
+        self.assertEqual(
+            preserved["payload_digest"],
+            binding.evidence_payload_digest,
+        )
         self.assertFalse(
             any(
                 item.candidate_id == record.candidate_ref.candidate_id

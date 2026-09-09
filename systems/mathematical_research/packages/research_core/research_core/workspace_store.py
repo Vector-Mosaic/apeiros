@@ -12509,9 +12509,48 @@ def _mission_aggregate_head_revisions(
 
 
 
+_PURPORTED_COMPLETE_EVIDENCE_SUBTYPE = "purported_complete_route"
 _PURPORTED_COMPLETE_EVIDENCE_PREFIX = "evidence:purported-complete:"
 _PURPORTED_COMPLETE_ALERT_PREFIX = "alert:purported-complete:"
 _PURPORTED_COMPLETE_ARTIFACT_ROLE = "purported_complete_route_artifact"
+
+_CANDIDATE_A1_RESERVED_EVIDENCE_SUBTYPES = frozenset(
+    {_PURPORTED_COMPLETE_EVIDENCE_SUBTYPE, CANDIDATE_A1_TRIAGE_EVIDENCE_SUBTYPE}
+)
+_CANDIDATE_A1_RESERVED_EVIDENCE_ID_PREFIXES = (
+    _PURPORTED_COMPLETE_EVIDENCE_PREFIX,
+    CANDIDATE_A1_TRIAGE_EVIDENCE_ID_PREFIX,
+)
+
+
+def _requires_candidate_a1_evidence_route(
+    *,
+    evidence_id: str,
+    subtype: str,
+) -> bool:
+    """Identify Evidence identities owned by the Candidate A1 routes."""
+
+    return (
+        subtype in _CANDIDATE_A1_RESERVED_EVIDENCE_SUBTYPES
+        or evidence_id.startswith(_CANDIDATE_A1_RESERVED_EVIDENCE_ID_PREFIXES)
+    )
+
+
+def _requires_dedicated_role_evidence_route(
+    *,
+    evidence_id: str,
+    subtype: str,
+) -> bool:
+    """Identify Evidence identities owned by Candidate A1 or Admission routes."""
+
+    return (
+        _requires_candidate_a1_evidence_route(
+            evidence_id=evidence_id,
+            subtype=subtype,
+        )
+        or subtype in ADMISSION_RESERVED_SUBTYPES
+        or evidence_id.startswith(ADMISSION_RESERVED_PREFIXES)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -19225,7 +19264,17 @@ def _require_exact_ordinary_evidence_dependency(
         capture_ids=tuple(str(item["capture_id"]) for item in source_rows),
         journal_index=journal_index,
     )
-    subject_mission_id = str(evidence_payload["subject"]["mission_id"])
+    subject_mission_id: str | None = None
+    if source_rows:
+        subject = evidence_payload.get("subject")
+        selected_mission_id = (
+            subject.get("mission_id") if isinstance(subject, Mapping) else None
+        )
+        if not isinstance(selected_mission_id, str) or not selected_mission_id:
+            raise WorkspaceIntegrityError(
+                f"{label} with Capture sources lacks its exact subject Mission"
+            )
+        subject_mission_id = selected_mission_id
     source_blob_sha256s: set[str] = set()
     for source_row in source_rows:
         capture_id = str(source_row["capture_id"])
@@ -28383,11 +28432,9 @@ class WorkspaceStore:
 
         if type(record) is not EvidenceItemRevision:
             raise TypeError("Evidence meaning requires an exact EvidenceItemRevision")
-        if (
-            record.subtype == CANDIDATE_A1_TRIAGE_EVIDENCE_SUBTYPE
-            or record.evidence_id.startswith(CANDIDATE_A1_TRIAGE_EVIDENCE_ID_PREFIX)
-            or record.subtype in ADMISSION_RESERVED_SUBTYPES
-            or record.evidence_id.startswith(ADMISSION_RESERVED_PREFIXES)
+        if _requires_dedicated_role_evidence_route(
+            evidence_id=record.evidence_id,
+            subtype=record.subtype,
         ):
             raise ValueError(
                 "reserved Candidate/Admission Evidence requires its dedicated role-separated route"
@@ -29653,7 +29700,20 @@ class WorkspaceStore:
                 project_id=self.project_id,
                 capture_ids=capture_ids,
             )
-            subject_mission_id = str(payload["record"]["subject"]["mission_id"])
+            subject_mission_id: str | None = None
+            if payload["sources"]:
+                subject = payload["record"].get("subject")
+                selected_mission_id = (
+                    subject.get("mission_id")
+                    if isinstance(subject, Mapping)
+                    else None
+                )
+                if not isinstance(selected_mission_id, str) or not selected_mission_id:
+                    raise WorkspaceIntegrityError(
+                        "Evidence meaning with Capture sources lacks its exact "
+                        "subject Mission"
+                    )
+                subject_mission_id = selected_mission_id
             for source in payload["sources"]:
                 capture = captures.get(str(source["capture_id"]))
                 if (
@@ -29763,17 +29823,15 @@ class WorkspaceStore:
             heads = tuple(
                 (str(row["evidence_id"]), int(row["revision"]))
                 for row in connection.execute(
-                    "SELECT h.evidence_id, h.revision FROM evidence_item_head h "
+                    "SELECT h.evidence_id, h.revision, r.subtype "
+                    "FROM evidence_item_head h "
                     "JOIN evidence_item_revision r ON r.evidence_id = h.evidence_id "
                     "AND r.revision = h.revision "
-                    "WHERE r.subtype != ? "
-                    "AND substr(h.evidence_id, 1, ?) != ? "
-                    "ORDER BY h.evidence_id",
-                    (
-                        CANDIDATE_A1_TRIAGE_EVIDENCE_SUBTYPE,
-                        len(CANDIDATE_A1_TRIAGE_EVIDENCE_ID_PREFIX),
-                        CANDIDATE_A1_TRIAGE_EVIDENCE_ID_PREFIX,
-                    ),
+                    "ORDER BY h.evidence_id"
+                )
+                if not _requires_candidate_a1_evidence_route(
+                    evidence_id=str(row["evidence_id"]),
+                    subtype=str(row["subtype"]),
                 )
             )
         result: list[Mapping[str, Any]] = []
