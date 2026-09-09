@@ -15670,15 +15670,16 @@ def _root6_transition_bindings_at_cut(
         or project_commit_no < 0
     ):
         raise ValueError("Capture coverage cut must be nonnegative")
+    verified_schema: SchemaContractVerification | None = None
     if schema_contract is None:
-        schema = verify_schema_contract(
+        verified_schema = verify_schema_contract(
             connection,
             allow_sealed_delete=_allow_sealed_delete,
         )
         schema_contract = {
-            "schema_version": schema.schema_version,
-            "migration_set_digest": schema.migration_digest,
-            "schema_object_digest": schema.schema_object_digest,
+            "schema_version": verified_schema.schema_version,
+            "migration_set_digest": verified_schema.migration_digest,
+            "schema_object_digest": verified_schema.schema_object_digest,
         }
     try:
         schema_contract_digest = canonical_payload(schema_contract).sha256
@@ -15857,7 +15858,11 @@ def _root6_transition_bindings_at_cut(
             "Capture coverage cut has no matching Store metadata"
         )
     native_generation = (
-        _root_retrieval_route_from_connection(connection, metadata)
+        _root_retrieval_route_from_connection(
+            connection,
+            metadata,
+            schema=verified_schema,
+        )
         == "native_root6_indexed"
     )
     if any(
