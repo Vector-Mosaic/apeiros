@@ -6317,7 +6317,7 @@ def _require_replayed_successor_effect(
             )
             for source_row in connection.execute(
                 "SELECT * FROM evidence_capture_source "
-                "WHERE evidence_id = ? AND revision = ? "
+                "WHERE evidence_id = ? AND evidence_revision = ? "
                 "ORDER BY source_ordinal",
                 (evidence_id, target_revision),
             )
@@ -22610,6 +22610,7 @@ def _pending_capture_locators_at_cut(
 def _materialize_continuation_checkpoint_sections_from_connection(
     connection: sqlite3.Connection,
     *,
+    project_id: str,
     checkpoint: Mapping[str, Any],
     recovery_facts: Mapping[str, Any],
 ) -> Mapping[str, Any]:
@@ -22681,7 +22682,7 @@ def _materialize_continuation_checkpoint_sections_from_connection(
             "unresolved_pointers": deep_thaw(document["unresolved_pointers"]),
             "pending_capture_locators": _pending_capture_locators_at_cut(
                 connection,
-                project_id=str(checkpoint["project_id"]),
+                project_id=project_id,
                 mission_id=mission_id,
                 cut_project_commit=cut,
                 recovery_facts=recovery_facts,
@@ -26298,6 +26299,7 @@ class WorkspaceStore:
                 )
             return _materialize_continuation_checkpoint_sections_from_connection(
                 connection,
+                project_id=self.project_id,
                 checkpoint=checkpoint,
                 recovery_facts=recovery_facts,
             )
