@@ -3220,6 +3220,7 @@ def _read_continuation_checkpoint_from_connection(
     checkpoint_id: str | None = None,
     executive_epoch_id: str | None = None,
     mission_id: str | None = None,
+    _journal_origin_project_id: str | None = None,
 ) -> Mapping[str, Any] | None:
     """Read and validate one immutable checkpoint selected by one exact identity."""
 
@@ -3275,6 +3276,32 @@ def _read_continuation_checkpoint_from_connection(
     ):
         raise WorkspaceIntegrityError(
             "continuation checkpoint payload or row digest is invalid"
+        )
+    if _journal_origin_project_id is not None:
+        project_id = _require_text(
+            _journal_origin_project_id,
+            "checkpoint journal-origin project_id",
+        )
+        origin = _validated_commit_envelope(
+            connection,
+            project_id=project_id,
+            commit_no=int(row["project_commit_no"]),
+        )
+        if (
+            origin is None
+            or int(origin.row["project_commit_no"])
+            != int(row["project_commit_no"])
+            or str(origin.row["command_kind"])
+            != "checkpoint_executive_epoch"
+            or str(origin.row["canonical_effect"]) != "none"
+        ):
+            raise WorkspaceIntegrityError(
+                "continuation checkpoint has no exact neutral checkpoint origin"
+            )
+        _require_auxiliary_reference(
+            origin,
+            AuxiliaryTable.CONTINUATION_CHECKPOINT,
+            row,
         )
     return MappingProxyType(
         {
@@ -5573,7 +5600,7 @@ def _require_formal_session_capture_dependency(
     mission_id: str,
     session_id: str,
     document: Mapping[str, Any],
-    owner_origin_commit: int | None = None,
+    owner_origin_commit: int,
     journal_index: _ValidatedJournalIndex | None = None,
 ) -> Mapping[str, Any]:
     """Authenticate one terminal Session's exact output-Capture custody.
@@ -5609,6 +5636,22 @@ def _require_formal_session_capture_dependency(
     if raw_capture_ref is None:
         return normalized
 
+    attempt_result_ref = terminal_binding["attempt_result_ref"]
+    genesis = connection.execute(
+        "SELECT * FROM session_revision WHERE object_id = ? AND revision = 1",
+        (session_id,),
+    ).fetchone()
+    if genesis is None:
+        raise WorkspaceIntegrityError(
+            "terminal formal Session lost its authenticated genesis"
+        )
+    genesis_origin_commit = _require_historical_typed_revision_origin(
+        connection,
+        project_id=project_id,
+        object_id=TypedWorkspaceId(IdentityKind.SESSION, session_id),
+        row=genesis,
+    )
+
     capture_id = str(raw_capture_ref["capture_id"])
     capture = _validated_raw_capture_read_from_connection(
         connection,
@@ -5631,16 +5674,42 @@ def _require_formal_session_capture_dependency(
         "artifacts": deep_thaw(capture["artifacts"]),
     }
     record = capture["record"]
+    expected_provenance = {
+        "kind": attempt_result_ref["kind"],
+        "attempt_id": attempt_result_ref["attempt_id"],
+        "result_digest_sha256": attempt_result_ref["result_digest_sha256"],
+        "session_id": attempt_result_ref["session_id"],
+        "session_digest_sha256": str(genesis["payload_digest"]),
+    }
+    expected_observation_id = "formal-attempt-result:" + _digest(
+        canonical_json_bytes(
+            {
+                "domain": "mathematical_research.formal_attempt_observation.v1",
+                "attempt_id": attempt_result_ref["attempt_id"],
+                "result_digest_sha256": attempt_result_ref[
+                    "result_digest_sha256"
+                ],
+            }
+        )
+    )
+    completion = record.get("completion")
     if (
         canonical_payload(flattened_capture).sha256
         != raw_capture_ref["capture_digest_sha256"]
         or record.get("mission_id") != mission_id
         or record.get("capture_kind") != "output"
         or record.get("assignment_id") != session_id
-        or (
-            owner_origin_commit is not None
-            and origin[1] >= owner_origin_commit
-        )
+        or record.get("observation_id") != expected_observation_id
+        or record.get("provenance") != expected_provenance
+        or not isinstance(completion, Mapping)
+        or set(completion) != {
+            "attempt_state",
+            "provider_effect_certainty",
+        }
+        or completion.get("attempt_state") != attempt_result_ref["attempt_state"]
+        or completion.get("provider_effect_certainty") not in {"none", "known"}
+        or genesis_origin_commit >= origin[1]
+        or origin[1] >= owner_origin_commit
     ):
         raise WorkspaceIntegrityError(
             "terminal formal Session raw Capture is not its exact prior output custody"
@@ -13370,6 +13439,16 @@ def _candidate_a1_material(
                 raise StaleCommandError(
                     "Candidate A1 binding intersects an unresolved A2 integrity hold"
                 )
+    elif journal_index is not None:
+        a2_by_scope = _full_current_a2_holds_by_scope(
+            connection,
+            project_id=store.project_id,
+            journal_index=journal_index,
+        )
+        if any(scope_id in a2_by_scope for scope_id in scope):
+            raise StaleCommandError(
+                "Candidate A1 binding intersects an unresolved A2 integrity hold"
+            )
     else:
         scope_set = set(scope)
         for row in connection.execute(
@@ -19619,6 +19698,50 @@ def _current_a2_scope_holds(
     return tuple(actual)
 
 
+def _full_current_a2_holds_by_scope(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    journal_index: "_ValidatedJournalIndex | None" = None,
+) -> Mapping[str, tuple[Mapping[str, Any], ...]]:
+    """Derive the complete current A2 scope map once per audit snapshot."""
+
+    if journal_index is not None:
+        if (
+            journal_index.connection is not connection
+            or journal_index.project_id != project_id
+        ):
+            raise WorkspaceIntegrityError(
+                "current A2 journal index belongs to another snapshot"
+            )
+        if journal_index.current_a2_holds_by_scope is not None:
+            return journal_index.current_a2_holds_by_scope
+    by_scope: dict[str, list[Mapping[str, Any]]] = {}
+    for row in connection.execute(
+        "SELECT h.hold_id FROM hold h "
+        "JOIN alert_event e ON e.alert_id = h.alert_id "
+        "WHERE e.severity = 'A2' AND h.lifecycle = 'open' "
+        "AND NOT EXISTS("
+        "SELECT 1 FROM hold_resolution r WHERE r.hold_id = h.hold_id"
+        ") ORDER BY h.hold_id"
+    ):
+        descriptor, scope = _a2_scope_descriptor(
+            connection,
+            hold_id=str(row["hold_id"]),
+        )
+        for scope_id in scope:
+            by_scope.setdefault(scope_id, []).append(descriptor)
+    result = MappingProxyType(
+        {
+            scope_id: tuple(by_scope[scope_id])
+            for scope_id in sorted(by_scope)
+        }
+    )
+    if journal_index is not None:
+        journal_index.current_a2_holds_by_scope = result
+    return result
+
+
 def _security_tombstone_projection(
     connection: sqlite3.Connection,
     *,
@@ -20284,27 +20407,17 @@ def _derive_current_dependency_entries(
         connection,
         project_id=project_id,
     ))
-    a2_by_scope: dict[str, list[Mapping[str, Any]]] = {}
-    for row in connection.execute(
-        "SELECT h.hold_id FROM hold h "
-        "JOIN alert_event e ON e.alert_id = h.alert_id "
-        "WHERE e.severity = 'A2' AND h.lifecycle = 'open' "
-        "AND NOT EXISTS("
-        "SELECT 1 FROM hold_resolution r WHERE r.hold_id = h.hold_id"
-        ") ORDER BY h.hold_id"
-    ):
-        descriptor, scope = _a2_scope_descriptor(
-            connection,
-            hold_id=str(row["hold_id"]),
-        )
-        for scope_id in scope:
-            a2_by_scope.setdefault(scope_id, []).append(descriptor)
-    for scope_id in sorted(a2_by_scope):
+    a2_by_scope = _full_current_a2_holds_by_scope(
+        connection,
+        project_id=project_id,
+        journal_index=journal_index,
+    )
+    for scope_id, holds in a2_by_scope.items():
         entries.append(
             (
                 "a2_scope",
                 {"scope_id": scope_id},
-                {"holds": a2_by_scope[scope_id]},
+                {"holds": holds},
             )
         )
 
@@ -20810,6 +20923,9 @@ class _ValidatedJournalIndex:
     verified_schema: SchemaContractVerification | SchemaVerification | None = None
     schema_v10_root_transition: _ValidatedSchemaV7RootTransition | None = None
     candidate_a1_routes: Mapping[tuple[str, str], tuple[dict[str, Any], ...]] | None = None
+    current_a2_holds_by_scope: Mapping[
+        str, tuple[Mapping[str, Any], ...]
+    ] | None = None
     admitted_results: dict[str, Mapping[str, Any] | None] = field(default_factory=dict)
     annotation_head_projections: dict[tuple[int, str], Mapping[str, Any]] = field(default_factory=dict)
     legacy_prefix_digests: Mapping[tuple[IdentityKind, str, int], str] | None = None
@@ -28168,6 +28284,7 @@ class WorkspaceStore:
                     connection,
                     checkpoint_id=checkpoint_id,
                     executive_epoch_id=executive_epoch_id,
+                    _journal_origin_project_id=self.project_id,
                 )
             if checkpoint is not None:
                 _require_checkpoint_capture_dependencies(

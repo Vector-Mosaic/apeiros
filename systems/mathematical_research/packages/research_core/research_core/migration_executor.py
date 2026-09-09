@@ -1777,7 +1777,6 @@ def execute_offline_migration(
         )
 
         connection = None
-        migration_committed = False
         passed_state_persisted = False
         pre_logical_sha256 = source_logical_sha256
         try:
@@ -1818,7 +1817,6 @@ def execute_offline_migration(
                 capability=capability,
                 fault_hook=fault_hook,
             )
-            migration_committed = True
             if fault_hook is not None:
                 fault_hook(
                     "after_migration_commit",
@@ -1936,13 +1934,43 @@ def execute_offline_migration(
                     "migration passed durably but closed-tree protection was interrupted",
                     artifact=artifact,
                 ) from exc
-            if migration_committed:
-                if connection is not None:
-                    try:
-                        _seal_database(connection, artifact=artifact)
-                    finally:
-                        connection.close()
-                        connection = None
+            if connection is not None:
+                try:
+                    if connection.in_transaction:
+                        connection.execute("ROLLBACK")
+                finally:
+                    connection.close()
+                    connection = None
+
+            classified: _DatabaseReconciliation | None = None
+            current_version = -1
+            classification_error: BaseException | None = None
+            try:
+                recovery_connection = _connect_workspace(database)
+                try:
+                    classified = _inspect_database(
+                        recovery_connection,
+                        state=state,
+                        plan=plan,
+                        verified=verified,
+                        plan_sha256=plan_sha256,
+                    )
+                    current_version = int(
+                        recovery_connection.execute("PRAGMA user_version").fetchone()[0]
+                    )
+                    _seal_database(recovery_connection, artifact=artifact)
+                finally:
+                    recovery_connection.close()
+            except BaseException as recovery_exc:
+                classification_error = recovery_exc
+
+            if classified is None or classified.classification not in {
+                "exact_source",
+                "exact_commit",
+            }:
+                current_logical = (
+                    "" if classified is None else classified.logical_sha256
+                )
                 _replace_state(
                     artifact / "migration_state.json",
                     {
@@ -1951,6 +1979,8 @@ def execute_offline_migration(
                         "active_attempt_id": None,
                         "status": "reconciliation_required",
                         "last_attempt_id": attempt_id,
+                        "pre_logical_sha256": pre_logical_sha256,
+                        "post_logical_sha256": current_logical,
                         "selected_live_root": False,
                         "mission_auto_resume": False,
                         "canonical_effect": "none",
@@ -1972,37 +2002,52 @@ def execute_offline_migration(
                 )
                 raise MigrationExecutionError(
                     "migration_reconciliation_required",
-                    "migration committed but post-commit finalization did not complete",
+                    "failed migration image could not be classified as the exact source or target",
+                    artifact=artifact,
+                ) from (classification_error or exc)
+
+            if classified.classification == "exact_commit":
+                _replace_state(
+                    artifact / "migration_state.json",
+                    {
+                        **state,
+                        "attempt_count": attempt_number,
+                        "active_attempt_id": None,
+                        "status": "reconciliation_required",
+                        "last_attempt_id": attempt_id,
+                        "pre_logical_sha256": pre_logical_sha256,
+                        "post_logical_sha256": classified.logical_sha256,
+                        "selected_live_root": False,
+                        "mission_auto_resume": False,
+                        "canonical_effect": "none",
+                    },
+                )
+                emit_event_safely(
+                    observer,
+                    kind=EventKind.MIGRATION_CHANGED,
+                    occurred_at=_now(),
+                    level=ObservationLevel.ERROR,
+                    environment=observation_environment,
+                    attributes={
+                        "migration_id": migration_id,
+                        "attempt_id": attempt_id,
+                        "stage": "execution",
+                        "status": "reconciliation_required",
+                        "reason_code": error_code,
+                    },
+                )
+                raise MigrationExecutionError(
+                    "migration_reconciliation_required",
+                    "migration committed exactly; the next exact invocation will finalize its result",
                     artifact=artifact,
                 ) from exc
 
-            current_logical = ""
-            current_version = -1
-            rollback_exact = False
-            if connection is not None:
-                try:
-                    if connection.in_transaction:
-                        connection.execute("ROLLBACK")
-                    rolled_back = _inspect_database(
-                        connection,
-                        state=state,
-                        plan=plan,
-                        verified=verified,
-                        plan_sha256=plan_sha256,
-                    )
-                    current_logical = rolled_back.logical_sha256
-                    current_version = int(
-                        connection.execute("PRAGMA user_version").fetchone()[0]
-                    )
-                    rollback_exact = rolled_back.classification == "exact_source"
-                    _seal_database(connection, artifact=artifact)
-                finally:
-                    connection.close()
-                    connection = None
+            current_logical = classified.logical_sha256
+            rollback_exact = True
             outcome = {
                 **started,
                 "completed_at": _now(),
-                "status": "failed" if rollback_exact else "reconciliation_required",
+                "status": "failed",
                 "error_code": error_code,
                 "error_type": type(exc).__name__,
                 "rollback_exact": rollback_exact,
@@ -2018,9 +2063,7 @@ def execute_offline_migration(
                     **state,
                     "attempt_count": attempt_number,
                     "active_attempt_id": None,
-                    "status": "retryable"
-                    if rollback_exact
-                    else "reconciliation_required",
+                    "status": "retryable",
                     "last_attempt_id": attempt_id,
                     "pre_logical_sha256": pre_logical_sha256,
                     "post_logical_sha256": current_logical,
@@ -2039,16 +2082,10 @@ def execute_offline_migration(
                     "migration_id": migration_id,
                     "attempt_id": attempt_id,
                     "stage": "execution",
-                    "status": "failed" if rollback_exact else "reconciliation_required",
+                    "status": "failed",
                     "reason_code": error_code,
                 },
             )
-            if not rollback_exact:
-                raise MigrationExecutionError(
-                    "migration_rollback_unverified",
-                    "failed migration did not restore the exact source logical state",
-                    artifact=artifact,
-                ) from exc
             raise MigrationExecutionError(
                 error_code, str(exc), artifact=artifact
             ) from exc

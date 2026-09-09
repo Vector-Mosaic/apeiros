@@ -1168,6 +1168,24 @@ class FormalSessionContractTests(unittest.TestCase):
                 formal_request=formal_request,
             )
             session_id = str(prepared.record.document["session_id"])
+
+            def attempt_observation_id(attempt: str, digest: str) -> str:
+                return (
+                    "formal-attempt-result:"
+                    + hashlib.sha256(
+                        canonical_json_bytes(
+                            {
+                                "domain": (
+                                    "mathematical_research."
+                                    "formal_attempt_observation.v1"
+                                ),
+                                "attempt_id": attempt,
+                                "result_digest_sha256": digest,
+                            }
+                        )
+                    ).hexdigest()
+                )
+
             malformed_payloads = []
             extra_field = deep_thaw(prepared.record.document)
             extra_field["receipt"] = "not part of the Session contract"
@@ -1194,6 +1212,57 @@ class FormalSessionContractTests(unittest.TestCase):
                             actor="formal-session-test",
                             expected_canonical_authority_digest=authority_digest,
                         )
+            cas = EvidenceCAS(store.paths)
+            early_attempt_id = "attempt.formal.before-session-genesis"
+            early_result_digest = "5" * 64
+            early_capture = prepare_raw_capture(
+                store,
+                mission_id=MISSION_ID,
+                executive_epoch_id=epoch_id,
+                capture_kind="output",
+                observation_id=attempt_observation_id(
+                    early_attempt_id,
+                    early_result_digest,
+                ),
+                assignment_id=session_id,
+                provenance={
+                    "kind": "workstation_attempt_result",
+                    "attempt_id": early_attempt_id,
+                    "result_digest_sha256": early_result_digest,
+                    "session_id": session_id,
+                    "session_digest_sha256": prepared.record.payload_sha256,
+                },
+                artifacts=(
+                    RawCaptureArtifactInput(
+                        role="worker_output",
+                        logical_name="before-session-genesis.txt",
+                        content_bytes=b"output predating its claimed Session",
+                        media_type="text/plain",
+                        encoding="utf-8",
+                    ),
+                ),
+                completion={
+                    "attempt_state": "succeeded",
+                    "provider_effect_certainty": "known",
+                },
+            )
+            commit_raw_capture(
+                store,
+                cas=cas,
+                record=early_capture,
+                lease=lease,
+                actor="formal-session-test",
+            )
+            refreshed_prepared = prepare_formal_session_creation(
+                store,
+                authority=authority,
+                formal_request=formal_request,
+            )
+            self.assertEqual(
+                refreshed_prepared.record.payload_sha256,
+                prepared.record.payload_sha256,
+            )
+            prepared = refreshed_prepared
             commit_formal_session_creation(
                 store,
                 authority=authority,
@@ -1202,17 +1271,22 @@ class FormalSessionContractTests(unittest.TestCase):
                 actor="formal-session-test",
             )
 
-            cas = EvidenceCAS(store.paths)
+            attempt_id = "attempt.formal.real.1"
+            result_digest = "8" * 64
+            observation_id = attempt_observation_id(attempt_id, result_digest)
             capture = prepare_raw_capture(
                 store,
                 mission_id=MISSION_ID,
                 executive_epoch_id=epoch_id,
                 capture_kind="output",
-                observation_id="observation:formal-result:1",
+                observation_id=observation_id,
                 assignment_id=session_id,
                 provenance={
                     "kind": "workstation_attempt_result",
-                    "attempt_id": "attempt.formal.real.1",
+                    "attempt_id": attempt_id,
+                    "result_digest_sha256": result_digest,
+                    "session_id": session_id,
+                    "session_digest_sha256": prepared.record.payload_sha256,
                 },
                 artifacts=(
                     RawCaptureArtifactInput(
@@ -1223,7 +1297,10 @@ class FormalSessionContractTests(unittest.TestCase):
                         encoding="utf-8",
                     ),
                 ),
-                completion={"state": "returned"},
+                completion={
+                    "attempt_state": "succeeded",
+                    "provider_effect_certainty": "known",
+                },
             )
             commit_raw_capture(
                 store,
@@ -1232,16 +1309,144 @@ class FormalSessionContractTests(unittest.TestCase):
                 lease=lease,
                 actor="formal-session-test",
             )
+            mismatch_captures = {}
+            for label, other_attempt_id, other_result_digest, other_state in (
+                (
+                    "wrong_attempt",
+                    "attempt.formal.real.2",
+                    result_digest,
+                    "succeeded",
+                ),
+                ("wrong_result_digest", attempt_id, "6" * 64, "succeeded"),
+                ("wrong_attempt_state", attempt_id, result_digest, "failed"),
+            ):
+                mismatch_observation_id = attempt_observation_id(
+                    other_attempt_id,
+                    other_result_digest,
+                )
+                mismatch_capture = prepare_raw_capture(
+                    store,
+                    mission_id=MISSION_ID,
+                    executive_epoch_id=epoch_id,
+                    capture_kind="output",
+                    observation_id=mismatch_observation_id,
+                    assignment_id=session_id,
+                    provenance={
+                        "kind": "workstation_attempt_result",
+                        "attempt_id": other_attempt_id,
+                        "result_digest_sha256": other_result_digest,
+                        "session_id": session_id,
+                        "session_digest_sha256": prepared.record.payload_sha256,
+                    },
+                    artifacts=(
+                        RawCaptureArtifactInput(
+                            role="worker_output",
+                            logical_name=f"{label}.txt",
+                            content_bytes=label.encode("utf-8"),
+                            media_type="text/plain",
+                            encoding="utf-8",
+                        ),
+                    ),
+                    completion={
+                        "attempt_state": other_state,
+                        "provider_effect_certainty": "known",
+                    },
+                )
+                commit_raw_capture(
+                    store,
+                    cas=cas,
+                    record=mismatch_capture,
+                    lease=lease,
+                    actor="formal-session-test",
+                )
+                mismatch_captures[label] = mismatch_capture
+            base_provenance = {
+                "kind": "workstation_attempt_result",
+                "attempt_id": attempt_id,
+                "result_digest_sha256": result_digest,
+                "session_id": session_id,
+                "session_digest_sha256": prepared.record.payload_sha256,
+            }
+            for (
+                label,
+                variant_observation_id,
+                provenance_changes,
+                provider_effect_certainty,
+            ) in (
+                (
+                    "wrong_observation_id",
+                    "formal-attempt-result:" + "0" * 64,
+                    {},
+                    "known",
+                ),
+                (
+                    "wrong_provenance_session",
+                    observation_id,
+                    {"session_id": "session.formal.other"},
+                    "known",
+                ),
+                (
+                    "wrong_session_digest",
+                    observation_id,
+                    {"session_digest_sha256": "0" * 64},
+                    "known",
+                ),
+                (
+                    "wrong_provider_effect_certainty",
+                    observation_id,
+                    {},
+                    "unknown",
+                ),
+            ):
+                variant_provenance = {**base_provenance, **provenance_changes}
+                mismatch_capture = prepare_raw_capture(
+                    store,
+                    mission_id=MISSION_ID,
+                    executive_epoch_id=epoch_id,
+                    capture_kind="output",
+                    observation_id=variant_observation_id,
+                    assignment_id=session_id,
+                    provenance=variant_provenance,
+                    artifacts=(
+                        RawCaptureArtifactInput(
+                            role="worker_output",
+                            logical_name=f"{label}.txt",
+                            content_bytes=label.encode("utf-8"),
+                            media_type="text/plain",
+                            encoding="utf-8",
+                        ),
+                    ),
+                    completion={
+                        "attempt_state": "succeeded",
+                        "provider_effect_certainty": provider_effect_certainty,
+                    },
+                )
+                commit_raw_capture(
+                    store,
+                    cas=cas,
+                    record=mismatch_capture,
+                    lease=lease,
+                    actor="formal-session-test",
+                )
+                mismatch_captures[label] = mismatch_capture
+            wrong_assignment_attempt_id = "attempt.formal.wrong-assignment"
+            wrong_assignment_result_digest = "4" * 64
             wrong_assignment_capture = prepare_raw_capture(
                 store,
                 mission_id=MISSION_ID,
                 executive_epoch_id=epoch_id,
                 capture_kind="output",
-                observation_id="observation:formal-result:wrong-assignment",
+                observation_id=attempt_observation_id(
+                    wrong_assignment_attempt_id,
+                    wrong_assignment_result_digest,
+                ),
                 assignment_id="session.formal.other",
                 provenance={
                     "kind": "workstation_attempt_result",
-                    "attempt_id": "attempt.formal.wrong-assignment",
+                    "attempt_id": wrong_assignment_attempt_id,
+                    "result_digest_sha256": wrong_assignment_result_digest,
+                    "session_id": session_id,
+                    "session_digest_sha256": prepared.record.payload_sha256,
                 },
                 artifacts=(
                     RawCaptureArtifactInput(
@@ -1252,7 +1457,10 @@ class FormalSessionContractTests(unittest.TestCase):
                         encoding="utf-8",
                     ),
                 ),
-                completion={"state": "returned"},
+                completion={
+                    "attempt_state": "succeeded",
+                    "provider_effect_certainty": "known",
+                },
             )
             commit_raw_capture(
                 store,
@@ -1261,14 +1469,25 @@ class FormalSessionContractTests(unittest.TestCase):
                 lease=lease,
                 actor="formal-session-test",
             )
+            wrong_kind_attempt_id = "attempt.formal.wrong-kind"
+            wrong_kind_result_digest = "3" * 64
             wrong_kind_capture = prepare_raw_capture(
                 store,
                 mission_id=MISSION_ID,
                 executive_epoch_id=epoch_id,
                 capture_kind="assignment",
-                observation_id="observation:formal-result:wrong-kind",
+                observation_id=attempt_observation_id(
+                    wrong_kind_attempt_id,
+                    wrong_kind_result_digest,
+                ),
                 assignment_id=session_id,
-                provenance={"kind": "formal_assignment_fixture"},
+                provenance={
+                    "kind": "workstation_attempt_result",
+                    "attempt_id": wrong_kind_attempt_id,
+                    "result_digest_sha256": wrong_kind_result_digest,
+                    "session_id": session_id,
+                    "session_digest_sha256": prepared.record.payload_sha256,
+                },
                 artifacts=(
                     RawCaptureArtifactInput(
                         role="assignment",
@@ -1289,9 +1508,9 @@ class FormalSessionContractTests(unittest.TestCase):
             )
             verified_result = _issue_verified_formal_session_result(
                 session_id=session_id,
-                attempt_id="attempt.formal.real.1",
+                attempt_id=attempt_id,
                 attempt_state="succeeded",
-                result_digest_sha256="8" * 64,
+                result_digest_sha256=result_digest,
                 raw_capture_id=capture.capture_id,
                 raw_capture_digest_sha256=capture.digest_sha256,
             )
@@ -1300,6 +1519,45 @@ class FormalSessionContractTests(unittest.TestCase):
             terminal_payload["terminal_binding"] = deep_thaw(
                 verified_result.terminal_binding
             )
+
+            def terminal_payload_for_capture(
+                *,
+                linked_attempt_id: str,
+                linked_result_digest: str,
+                linked_capture,
+            ) -> dict:
+                linked_result = _issue_verified_formal_session_result(
+                    session_id=session_id,
+                    attempt_id=linked_attempt_id,
+                    attempt_state="succeeded",
+                    result_digest_sha256=linked_result_digest,
+                    raw_capture_id=linked_capture.capture_id,
+                    raw_capture_digest_sha256=linked_capture.digest_sha256,
+                )
+                payload = deep_thaw(prepared.record.document)
+                payload["lifecycle"] = "terminal"
+                payload["terminal_binding"] = deep_thaw(
+                    linked_result.terminal_binding
+                )
+                return payload
+
+            isolated_invalid_terminals = {
+                "capture_before_session_genesis": terminal_payload_for_capture(
+                    linked_attempt_id=early_attempt_id,
+                    linked_result_digest=early_result_digest,
+                    linked_capture=early_capture,
+                ),
+                "wrong_assignment": terminal_payload_for_capture(
+                    linked_attempt_id=wrong_assignment_attempt_id,
+                    linked_result_digest=wrong_assignment_result_digest,
+                    linked_capture=wrong_assignment_capture,
+                ),
+                "wrong_kind": terminal_payload_for_capture(
+                    linked_attempt_id=wrong_kind_attempt_id,
+                    linked_result_digest=wrong_kind_result_digest,
+                    linked_capture=wrong_kind_capture,
+                ),
+            }
             terminal_dependencies = _terminal_dependency_heads(
                 store,
                 authority=authority,
@@ -1342,21 +1600,42 @@ class FormalSessionContractTests(unittest.TestCase):
                     "capture_id": capture.capture_id,
                     "capture_digest_sha256": "0" * 64,
                 },
-                "wrong_assignment": {
-                    "kind": "raw_capture",
-                    "capture_id": wrong_assignment_capture.capture_id,
-                    "capture_digest_sha256": wrong_assignment_capture.digest_sha256,
-                },
-                "wrong_kind": {
-                    "kind": "raw_capture",
-                    "capture_id": wrong_kind_capture.capture_id,
-                    "capture_digest_sha256": wrong_kind_capture.digest_sha256,
+                **{
+                    label: {
+                        "kind": "raw_capture",
+                        "capture_id": mismatch_capture.capture_id,
+                        "capture_digest_sha256": mismatch_capture.digest_sha256,
+                    }
+                    for label, mismatch_capture in mismatch_captures.items()
                 },
             }
             for label, invalid_ref in invalid_capture_refs.items():
                 with self.subTest(invalid_terminal_capture=label):
                     invalid_terminal = copy.deepcopy(terminal_payload)
                     invalid_terminal["terminal_binding"]["raw_capture_ref"] = invalid_ref
+                    with self.assertRaisesRegex(
+                        WorkspaceIntegrityError,
+                        "exact raw Capture|exact prior output custody",
+                    ):
+                        store.commit_formal_session_revision(
+                            executive_epoch_id=epoch_id,
+                            mission_id=MISSION_ID,
+                            session_id=session_id,
+                            payload=invalid_terminal,
+                            expected_head_revision=1,
+                            expected_head_payload_digest=prepared.record.payload_sha256,
+                            dependency_heads=terminal_dependencies,
+                            lease=lease,
+                            command_id=f"formal.invalid-terminal.{label}",
+                            actor="formal-session-test",
+                            expected_canonical_authority_digest=authority_digest,
+                        )
+                    self.assertEqual(
+                        dict(store.read_metadata()),
+                        before_rejected_bindings,
+                    )
+            for label, invalid_terminal in isolated_invalid_terminals.items():
+                with self.subTest(invalid_terminal_capture=label):
                     with self.assertRaisesRegex(
                         WorkspaceIntegrityError,
                         "exact raw Capture|exact prior output custody",
@@ -1453,6 +1732,17 @@ class FormalSessionContractTests(unittest.TestCase):
                     ),
                     0,
                 )
+            reopened_store = WorkspaceStore.open(store.paths)
+            reopened_session = read_formal_session_revision(
+                reopened_store,
+                mission_id=MISSION_ID,
+                session_id=session_id,
+            )
+            self.assertEqual(reopened_session.revision, 2)
+            self.assertEqual(
+                reopened_session.record.document["terminal_binding"],
+                verified_result.terminal_binding,
+            )
             with store.direct_recovery_read_scope():
                 retrieval_cut = store.read_root_retrieval_cut()
                 terminal_cut = int(retrieval_cut["project_commit"])

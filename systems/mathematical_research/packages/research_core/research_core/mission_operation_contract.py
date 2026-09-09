@@ -1405,7 +1405,6 @@ _ROOT_QUERY_ITEMS = {
 _ROOT_RETRIEVAL_RESULT = {"oneOf": [
     _closed({"mode": {"const": mode}, "purpose": _TEXT,
         "scope": _closed({"basis": _enum("exact_selection", "immutable_checkpoint", "current_at_first_page", "live_proof_attention"),
-                          "route": _enum("direct_exact_read", "native_root6_indexed", "migrated_root5_exhaustive_compatibility", "legacy_root_exhaustive_compatibility", "checkpoint_compact_direct", "checkpoint_explicit_materialization", "live_proof_projection"),
                           "checkpoint_id": _nullable(_TEXT), "selection": _ROOT_RETRIEVE_INPUT_SCHEMA}),
         "completeness": _enum("page", "exhausted"), "state": _enum("no_checkpoint", "none", "present"),
         "items": _array(_ROOT_QUERY_ITEMS[mode]), "next_cursor": _nullable(_TEXT),

@@ -1277,7 +1277,7 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
         if authority is None:
             _error("executive_epoch_unavailable", "No current Executive Epoch authorizes retrieval.")
         if mode == "read":
-            return {"mode": mode, "purpose": selection["purpose"], "scope": {"basis": "exact_selection", "route": "direct_exact_read", "checkpoint_id": None, "selection": deep_thaw(selection)}, "completeness": "exhausted", "state": "present", "items": [_exact_read(service, value) for value in selection["ids"]], "next_cursor": None}
+            return {"mode": mode, "purpose": selection["purpose"], "scope": {"basis": "exact_selection", "checkpoint_id": None, "selection": deep_thaw(selection)}, "completeness": "exhausted", "state": "present", "items": [_exact_read(service, value) for value in selection["ids"]], "next_cursor": None}
         query = _normalized(selection)
         cut = int(cut_profile["project_commit"])
         checkpoint = _checkpoint(service, selection.get("checkpoint_id"))
@@ -1312,7 +1312,7 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
             basis = "live_proof_attention"
         store_route = str(cut_profile["route"])
         if mode == "checkpoint":
-            result_route = (
+            cursor_route = (
                 "checkpoint_compact_direct"
                 if checkpoint is not None
                 and checkpoint["document"].get("schema_version") == 2
@@ -1320,16 +1320,16 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
                 else "checkpoint_explicit_materialization"
             )
         elif mode == "proof_attention":
-            result_route = "live_proof_projection"
+            cursor_route = "live_proof_projection"
         else:
-            result_route = store_route
+            cursor_route = store_route
         scope = {"mission_id": service._mission_id, "epoch_id": authority.executive_epoch_id, "root_thread_id": authority.goal_thread_id,
                  "bound_event_digest": authority.bound_event_digest, "mission_root": deep_thaw(authority.mission_root),
                  "query": query, "cut": cut, "cut_binding": {
                      "root_digest": cut_profile["root_digest"],
                      "transition_head_digest": cut_profile["transition_head_digest"],
                      "canonical_authority_digest": cut_profile["canonical_authority_digest"],
-                 }, "route": result_route, "checkpoint_id": checkpoint_id, "proof_fingerprint": proof_fingerprint}
+                 }, "route": cursor_route, "checkpoint_id": checkpoint_id, "proof_fingerprint": proof_fingerprint}
         position: int | str | None = None
         if token is not None:
             try:
@@ -1499,7 +1499,7 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
                 )
             sealed = service._store.issue_historical_read_cursor(grant_id="root-query:" + key, scope=scope, position=next_position)
             next_cursor = base64.urlsafe_b64encode(canonical_json_bytes({"cut": cut, "checkpoint_id": checkpoint_id, "token": sealed})).decode("ascii").rstrip("=")
-        result = {"mode": mode, "purpose": query["purpose"], "scope": {"basis": basis, "route": result_route, "checkpoint_id": checkpoint_id, "selection": query},
+        result = {"mode": mode, "purpose": query["purpose"], "scope": {"basis": basis, "checkpoint_id": checkpoint_id, "selection": query},
                   "completeness": "page" if more else "exhausted", "state": "no_checkpoint" if checkpoint is None and mode in {"checkpoint", "changes_since_checkpoint"} else "present" if page else "none",
                   "items": page, "next_cursor": next_cursor}
         if proof is not None:

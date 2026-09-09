@@ -532,6 +532,13 @@ provider source, staged Context/CAS material, journal, process identity,
 terminal or unknown effect state, output, scratch custody, cancellation, and
 force-stop facts.
 
+When a terminal Session names output custody, its exact raw Capture retains the
+same Mission, Session assignment, Attempt/result identity, producer-derived
+observation and provenance, Session-genesis digest, terminal state, and
+provider-effect certainty. The Capture's authenticated origin must fall
+strictly after Session genesis and before the terminal Session revision. These
+are existing owner facts and journal/CAS bindings, not a second result ledger.
+
 No cumulative research-budget record or repository deadline controls these
 records. A corrected retry is a new Attempt with an explicit correction basis;
 the original Attempt and its unknown or terminal state remain immutable.

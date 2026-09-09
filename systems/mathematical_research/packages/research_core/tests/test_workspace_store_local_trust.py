@@ -634,6 +634,13 @@ class WorkspaceStoreA1LocalScalingTests(unittest.TestCase):
                     routine=False,
                 )
             self.assertEqual(chain.call_count, 1)
+            a2_full_enumerations = sum(
+                "FROM hold h JOIN alert_event e" in statement
+                and "e.severity = 'A2'" in statement
+                and "h.lifecycle = 'open'" in statement
+                for statement in work.statements
+            )
+            self.assertEqual(a2_full_enumerations, 1, work.statements)
             self.assertEqual(
                 len(
                     fixture.store._list_open_mission_candidate_a1_bindings(
@@ -646,6 +653,7 @@ class WorkspaceStoreA1LocalScalingTests(unittest.TestCase):
                 {
                     "candidate_a1_count": size,
                     "project_commit": report.current_project_commit,
+                    "a2_full_enumerations": a2_full_enumerations,
                     "work": work.summary(),
                 }
             )

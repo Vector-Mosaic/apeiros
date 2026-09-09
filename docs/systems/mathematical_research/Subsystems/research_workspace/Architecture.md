@@ -541,6 +541,13 @@ audit failure does not itself downgrade or fence the Mission. There is no audit
 receipt, freshness threshold, periodic audit requirement, persistent audit
 cache, or background service.
 
+Candidate-A1 audit reuses one current A2-by-scope projection for the entire
+snapshot. It makes one pass over the retained Candidates' total A1 scope
+memberships, using a constant-time map lookup for each scope instead of
+enumerating every open A2 hold again. The same projection feeds
+current-dependency rederivation, preserving complete audit coverage without an
+A1-history × A2 cross-product.
+
 Schema9/root5 retains its full legacy open path and exact portable backup
 verification; historical schema6/root3 and schema7–8/root4 remain exact.
 Migration 9→10 is an offline, quiesced, fully verified copy through the existing

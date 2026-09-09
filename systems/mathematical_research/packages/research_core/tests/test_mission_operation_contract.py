@@ -1398,7 +1398,7 @@ class MissionOperationContractTests(unittest.TestCase):
             "result": {
                 "mode": "read",
                 "purpose": "Read exact material.",
-                "scope": {"basis": "exact_selection", "route": "direct_exact_read", "checkpoint_id": None, "selection": {"mode": "read", "purpose": "Read exact material.", "ids": ["evidence:evidence.1"]}},
+                "scope": {"basis": "exact_selection", "checkpoint_id": None, "selection": {"mode": "read", "purpose": "Read exact material.", "ids": ["evidence:evidence.1"]}},
                 "state": "present", "completeness": "exhausted", "next_cursor": None,
                 "items": [
                     {
@@ -1415,6 +1415,11 @@ class MissionOperationContractTests(unittest.TestCase):
             "error": None,
         }
         self.assertEqual(deep_thaw(validate_semantic_result(RETRIEVE, result)), result)
+        unversioned_route = json.loads(json.dumps(result))
+        unversioned_route["result"]["scope"]["route"] = "direct_exact_read"
+        with self.assertRaises(MissionOperationContractError) as caught:
+            validate_semantic_result(RETRIEVE, unversioned_route)
+        self.assertEqual(caught.exception.code, "mission_operation_result_invalid")
         encoded = json.loads(json.dumps(result))
         encoded["result"]["items"][0]["content_base64"] = "QQ=="
         with self.assertRaises(MissionOperationContractError) as caught:
@@ -1425,7 +1430,7 @@ class MissionOperationContractTests(unittest.TestCase):
         empty_search["result"]["mode"] = "search"
         empty_search["result"]["purpose"] = "No authorized material matched."
         empty_search["result"]["state"] = "none"
-        empty_search["result"]["scope"] = {"basis": "current_at_first_page", "route": "native_root6_indexed", "checkpoint_id": None, "selection": {"mode": "search", "purpose": "No authorized material matched.", "query": "absent"}}
+        empty_search["result"]["scope"] = {"basis": "current_at_first_page", "checkpoint_id": None, "selection": {"mode": "search", "purpose": "No authorized material matched.", "query": "absent"}}
         empty_search["result"]["items"] = []
         self.assertEqual(
             deep_thaw(validate_semantic_result(RETRIEVE, empty_search)),

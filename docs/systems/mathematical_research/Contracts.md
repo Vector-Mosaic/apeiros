@@ -476,6 +476,16 @@ and returns a typed terminal or unsettled result. The repository adds no token,
 runtime, Attempt-chain, attachment-count, output-size, payload, cumulative-cost,
 or research deadline.
 
+A non-null terminal `raw_capture_ref` is accepted only when its exact
+journal-authenticated output Capture predates the terminal Session revision and
+postdates that Session's genesis. The Capture must bind the same Mission,
+Session assignment, Attempt id, result digest, deterministic observation id,
+genesis Session digest, terminal Attempt state, and closed provider-effect
+certainty. The real Attempt producer authors those facts; a generic output,
+ordinary assignment, stale digest, later Capture, or merely similar provenance
+cannot terminalize the Session. A null reference remains valid for a truthful
+settleable result with no output Capture.
+
 Restart reconciliation never relaunches an Attempt whose effect is unknown.
 `UNKNOWN` is nonsettlement. Unknown, late, mismatched, or unverifiable output
 is preservable only as a factual raw capture until explicit interpretation. A
@@ -497,6 +507,13 @@ deterministic fixed-cut views materialized only by explicit reconstruction or
 retrieval. The underlying owners retain their meaning. The checkpoint is not a
 summary authority, completeness proof, closure manifest, receipt, progress
 verdict, or permission to discard history; schema-v1 bodies remain readable.
+
+Every exact `checkpoint_id` or `executive_epoch_id` read authenticates its
+complete creating project-commit/result/writer/root envelope and the exact
+neutral `checkpoint_executive_epoch` auxiliary-row binding through indexed
+point lookups. A latest-Mission read instead authenticates the root-version-owned
+current Mission/checkpoint projection. Neither route trusts a self-consistent
+checkpoint row or scans the complete journal or retained history.
 
 The model-facing schema-v2 `checkpoint` request is the closed empty object.
 `unresolved_pointers` is instead the complete canonical transaction-local
@@ -718,6 +735,11 @@ there is no repository lifetime worker-count ceiling.
 Tool Handshake `usage` is always read-only. `validate_mathematical_research.py`
 is the canonical-state validator. `rh_mission.py` is the sole Mission facade.
 The remote interpreters classify exact retained finite evidence only.
+The current remote-attempt interpreter accepts the live-accepted
+profile-version-1/operational-version-2 research family. The separate
+profile-version-2 `rh_store_focused` route emits operational version-3 evidence;
+Workstation collection validation of that evidence is not Math-owned
+interpretation, and no profile-version-2 live acceptance is currently claimed.
 
 The local stdio MCP server exposes exactly:
 
@@ -738,6 +760,9 @@ meaning. The older remote execution/verification profiles and receipts are
 standalone finite-computation evidence mechanisms. Their selectors, process
 timeouts, and collection semantics do not constrain autonomous Mission work or
 Strategy-selected formal Attempts and cannot establish a theorem or RH.
+The Store-focused profile similarly owns only one fixed repository regression
+target; it is not a shell, arbitrary test selector, Mission operation, or
+mathematical evidence promotion route.
 
 ## Compatibility and proof-strength boundary
 

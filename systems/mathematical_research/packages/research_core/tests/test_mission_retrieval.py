@@ -784,7 +784,10 @@ class RootRetrievalTests(unittest.TestCase):
         with mock.patch.object(self.store, "read_direct_recovery_facts", side_effect=WorkspaceIntegrityError("fixture integrity failure")):
             response = self.interface.execute_semantic_operation(self._request(RETRIEVE, {"mode": "inventory", "purpose": "Read actual owners."}), executive_epoch_id=epoch, root_query_context=self.key)
         self.assertEqual(response["status"], "completed", response)
-        self.assertEqual(response["result"]["scope"]["route"], "native_root6_indexed")
+        self.assertEqual(
+            set(response["result"]["scope"]),
+            {"basis", "checkpoint_id", "selection"},
+        )
         with mock.patch.object(self.store, "read_root_owner_page", side_effect=WorkspaceIntegrityError("fixture native integrity failure")):
             response = self.interface.execute_semantic_operation(self._request(RETRIEVE, {"mode": "inventory", "purpose": "Read actual owners."}), executive_epoch_id=epoch, root_query_context=self.key)
         self.assertEqual(response["status"], "unavailable", response)
@@ -827,7 +830,10 @@ class RootRetrievalTests(unittest.TestCase):
             for mode, selection in cases:
                 with self.subTest(mode=mode):
                     result = self._query(epoch, mode, **selection)
-                    self.assertEqual(result["scope"]["route"], "native_root6_indexed")
+                    self.assertEqual(
+                        set(result["scope"]),
+                        {"basis", "checkpoint_id", "selection"},
+                    )
 
     def test_checkpoint_sections_pin_exact_cut_and_changes_preserve_advanced_identity(self):
         epoch = self._start()
@@ -1090,6 +1096,177 @@ class RootRetrievalTests(unittest.TestCase):
         strategy = next(item for item in changes["items"] if item["kind"] == "strategy")
         self.assertEqual(strategy["changes"], ["advanced"])
         self.assertNotEqual(strategy["before_handle"], strategy["current_handle"])
+
+        later_checkpoint_result = self._execute(
+            CHECKPOINT,
+            {},
+            executive_epoch_id=epoch2,
+        )
+        self.assertEqual(later_checkpoint_result["status"], "completed")
+        later_checkpoint_id = later_checkpoint_result["result"]["checkpoint_id"]
+        later_checkpoint = self.store.read_continuation_checkpoint(
+            checkpoint_id=later_checkpoint_id
+        )
+        self.assertIsNotNone(later_checkpoint)
+        assert later_checkpoint is not None
+        epoch3 = self._successor("checkpoint-origin-authentication")
+
+        with (
+            mock.patch(
+                "research_core.workspace_store._validated_journal_index",
+                side_effect=AssertionError("exact checkpoint read built a journal index"),
+            ),
+            mock.patch(
+                "research_core.workspace_store._validated_transition_journal_chain",
+                side_effect=AssertionError("exact checkpoint read traversed the journal"),
+            ),
+            mock.patch(
+                "research_core.workspace_store._direct_recovery_facts_from_connection",
+                side_effect=AssertionError("exact checkpoint read materialized history"),
+            ),
+        ):
+            exact_baseline = self.store.read_continuation_checkpoint(
+                checkpoint_id=baseline
+            )
+        self.assertIsNotNone(exact_baseline)
+
+        checkpoint_table = store_module.AuxiliaryTable.CONTINUATION_CHECKPOINT
+        checkpoint_spec = store_module._AUXILIARY_SPECS[checkpoint_table]
+        with sqlite3.connect(self.store.paths.database) as connection:
+            connection.row_factory = sqlite3.Row
+            original_row = connection.execute(
+                "SELECT * FROM continuation_checkpoint WHERE checkpoint_id = ?",
+                (baseline,),
+            ).fetchone()
+            assert original_row is not None
+            original_values = {
+                column: original_row[column]
+                for column in checkpoint_spec.columns
+            }
+            forged_document = json.loads(str(original_row["document_json"]))
+            forged_document["unresolved_pointers"][0]["json_pointer"] = (
+                "/objections/999"
+            )
+            forged_json = canonical_json_bytes(forged_document).decode("utf-8")
+            forged_values = {
+                **original_values,
+                "document_json": forged_json,
+                "payload_digest": hashlib.sha256(
+                    forged_json.encode("utf-8")
+                ).hexdigest(),
+            }
+            forged_row_digest = store_module._row_digest(
+                checkpoint_table.value,
+                forged_values,
+            )
+            connection.execute(
+                "UPDATE continuation_checkpoint SET document_json = ?, "
+                "payload_digest = ?, row_digest = ? WHERE checkpoint_id = ?",
+                (
+                    forged_values["document_json"],
+                    forged_values["payload_digest"],
+                    forged_row_digest,
+                    baseline,
+                ),
+            )
+
+        reopened = MissionInterface.open(
+            self.store.paths.root,
+            "project.rh",
+            "mission.1",
+            canonical_snapshot=self.canonical,
+        )
+        self.interface = reopened
+        self.store = reopened._store
+        before_rejected_reads = deep_thaw(self.store.read_metadata())
+        self.assertEqual(
+            self.store.read_continuation_checkpoint(
+                checkpoint_id=later_checkpoint_id
+            )["checkpoint_id"],
+            later_checkpoint_id,
+        )
+        for selector in (
+            {"checkpoint_id": baseline},
+            {"executive_epoch_id": stored_checkpoint["executive_epoch_id"]},
+        ):
+            with self.subTest(checkpoint_selector=selector):
+                with self.assertRaises(WorkspaceIntegrityError):
+                    self.store.read_continuation_checkpoint(**selector)
+        rejected = self.interface.execute_semantic_operation(
+            self._request(
+                RETRIEVE,
+                {
+                    "mode": "checkpoint",
+                    "purpose": "Reject a checkpoint with no exact origin.",
+                    "checkpoint_id": baseline,
+                    "section": "unresolved_pointers",
+                },
+            ),
+            executive_epoch_id=epoch3,
+            root_query_context=self.key,
+        )
+        self.assertEqual(rejected["status"], "unavailable", rejected)
+        self.assertEqual(
+            rejected["error"]["code"],
+            "mission_operation_unavailable",
+        )
+        self.assertEqual(before_rejected_reads, deep_thaw(self.store.read_metadata()))
+
+        rebound_values = {
+            **original_values,
+            "project_commit_no": later_checkpoint["project_commit_no"],
+        }
+        rebound_row_digest = store_module._row_digest(
+            checkpoint_table.value,
+            rebound_values,
+        )
+        with sqlite3.connect(self.store.paths.database) as connection:
+            connection.execute(
+                "UPDATE continuation_checkpoint SET project_commit_no = ?, "
+                "document_json = ?, payload_digest = ?, row_digest = ? "
+                "WHERE checkpoint_id = ?",
+                (
+                    rebound_values["project_commit_no"],
+                    rebound_values["document_json"],
+                    rebound_values["payload_digest"],
+                    rebound_row_digest,
+                    baseline,
+                ),
+            )
+        with self.assertRaises(WorkspaceIntegrityError):
+            self.store.read_continuation_checkpoint(checkpoint_id=baseline)
+        self.assertEqual(before_rejected_reads, deep_thaw(self.store.read_metadata()))
+
+        with sqlite3.connect(self.store.paths.database) as connection:
+            connection.execute(
+                "UPDATE project_commit SET created_by = ? WHERE commit_no = ?",
+                (
+                    "forged-checkpoint-origin",
+                    later_checkpoint["project_commit_no"],
+                ),
+            )
+        for selector in (
+            {"checkpoint_id": later_checkpoint_id},
+            {"executive_epoch_id": later_checkpoint["executive_epoch_id"]},
+        ):
+            with self.subTest(checkpoint_origin_selector=selector):
+                with self.assertRaises(WorkspaceIntegrityError):
+                    self.store.read_continuation_checkpoint(**selector)
+        rejected_origin = self.interface.execute_semantic_operation(
+            self._request(
+                RETRIEVE,
+                {
+                    "mode": "checkpoint",
+                    "purpose": "Reject a checkpoint with a corrupt commit origin.",
+                    "checkpoint_id": later_checkpoint_id,
+                    "section": "unresolved_pointers",
+                },
+            ),
+            executive_epoch_id=epoch3,
+            root_query_context=self.key,
+        )
+        self.assertEqual(rejected_origin["status"], "unavailable", rejected_origin)
+        self.assertEqual(before_rejected_reads, deep_thaw(self.store.read_metadata()))
 
     def test_failed_interval_keeps_earlier_output_when_latest_failure_has_none(self):
         first = self._start()
@@ -2088,7 +2265,10 @@ class RootRetrievalTests(unittest.TestCase):
 
                     self.assertEqual(page["mode"], mode)
                     self.assertEqual(page["scope"]["basis"], "current_at_first_page")
-                    self.assertEqual(page["scope"]["route"], "native_root6_indexed")
+                    self.assertEqual(
+                        set(page["scope"]),
+                        {"basis", "checkpoint_id", "selection"},
+                    )
                     self.assertEqual(page["scope"]["checkpoint_id"], checkpoint_id)
                     cursor = page["next_cursor"]
                     totals["pages"] = page_no

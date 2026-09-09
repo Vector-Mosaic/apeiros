@@ -531,8 +531,9 @@ def _apply_offline_migration_plan(
     The executor intentionally accepts only the closed suffix already bound by
     an ``OfflineMigrationPlan``.  Every DDL statement, the applied-history row,
     workspace metadata, user version, and successful execution marker commit
-    together.  A raised fault therefore restores the exact pre-upgrade logical
-    schema and leaves retry to the recovery owner.
+    together.  A fault raised before ``COMMIT`` therefore restores the exact
+    pre-upgrade logical schema.  A post-commit fault is classified from a fresh
+    connection by the migration recovery owner before exact replay.
     """
 
     if type(capability) is not _MigrationCapability or not capability.offline_proof:
@@ -752,6 +753,16 @@ def _apply_offline_migration_plan(
                     "offline Mission runtime migration produced a foreign-key violation"
                 )
         connection.execute("COMMIT")
+        if fault_hook is not None:
+            fault_hook(
+                "after_migration_commit_before_return",
+                {
+                    "execution_id": execution.execution_id,
+                    "attempt_id": execution.attempt_id,
+                    "source_schema_version": execution.source_schema_version,
+                    "target_schema_version": execution.target_schema_version,
+                },
+            )
     except BaseException:
         if connection.in_transaction:
             connection.execute("ROLLBACK")
