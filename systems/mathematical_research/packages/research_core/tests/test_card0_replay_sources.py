@@ -124,30 +124,29 @@ class Card0HistoricalReplayTests(unittest.TestCase):
 
     @staticmethod
     def _binding_path(binding: dict[str, Any]) -> Path:
-        relative = binding.get("fixture_path") or binding.get("source_path")
+        relative = binding.get("fixture_path")
         if relative is None:
-            raise AssertionError("source binding has no fixture_path or source_path")
-        if binding.get("fixture_path") and len(Path(relative).parts) == 1:
+            raise AssertionError("source binding has no authoritative fixture_path")
+        if len(Path(relative).parts) == 1:
             return FIXTURE_ROOT / relative
         return REPO_ROOT / relative
 
     def _assert_binding(self, binding: dict[str, Any]) -> bytes:
         source_path = self._binding_path(binding)
-        current_bytes = source_path.read_bytes()
+        fixture_bytes = source_path.read_bytes()
         git_path = binding.get("original_source_path") or binding.get("source_path")
         blob = None
         if git_path and binding.get("source_commit"):
             blob = _git_blob(binding["source_commit"], git_path)
-        source_bytes = blob if blob is not None else current_bytes
+        source_bytes = fixture_bytes
         self.assertEqual(
             hashlib.sha256(source_bytes).hexdigest(),
             binding["whole_source_sha256"],
         )
-        if "fixture_byte_sha256" in binding:
-            self.assertEqual(
-                hashlib.sha256(source_bytes).hexdigest(),
-                binding["fixture_byte_sha256"],
-            )
+        self.assertEqual(
+            hashlib.sha256(source_bytes).hexdigest(),
+            binding["fixture_byte_sha256"],
+        )
 
         if binding.get("source_schema_version") is not None:
             parsed = json.loads(source_bytes)
@@ -161,8 +160,8 @@ class Card0HistoricalReplayTests(unittest.TestCase):
                 binding["campaign_schema_version"],
             )
 
-        if blob is not None and binding.get("source_class") == "historical_fixture":
-            self.assertEqual(blob, current_bytes)
+        if blob is not None:
+            self.assertEqual(blob, fixture_bytes)
         return source_bytes
 
     def _assert_case_sources_and_slices(self, case: dict[str, Any]) -> None:
@@ -223,6 +222,14 @@ class Card0HistoricalReplayTests(unittest.TestCase):
                 self.assertEqual(case["expected_projection"]["canonical_effect"], "none")
                 self.assertIs(case["no_historical_backfill"], True)
                 self.assertTrue(case["missing_metadata_disclosures"])
+                for binding in case["source_bindings"].values():
+                    self.assertEqual(binding["source_class"], "historical_fixture")
+                    self.assertTrue(binding["fixture_path"])
+                    self.assertTrue(binding["original_source_path"])
+                    self.assertEqual(
+                        binding["whole_source_sha256"],
+                        binding["fixture_byte_sha256"],
+                    )
                 self._assert_case_sources_and_slices(case)
 
     def test_c05_preserves_a_conditional_supporting_lemma_not_a_bridge(self) -> None:
