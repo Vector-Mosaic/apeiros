@@ -977,12 +977,6 @@ def _inspect_database(
                     _validated_schema_v7_root_transition,
                     _validated_schema_v10_root_transition,
                 )
-                validate_transition = (
-                    _validated_schema_v7_root_transition
-                    if plan.target_schema_version == 7 else
-                    _validated_schema_v10_root_transition
-                )
-
                 persisted_execution = _OfflineMigrationExecution(
                     execution_id=str(row["execution_id"]),
                     attempt_id=str(row["attempt_id"]),
@@ -996,9 +990,17 @@ def _inspect_database(
                     started_at=str(row["started_at"]),
                     completed_at=str(row["completed_at"]),
                 )
-                transition = validate_transition(
-                    connection,
-                    execution=persisted_execution,
+                transition = (
+                    _validated_schema_v7_root_transition(
+                        connection,
+                        execution=persisted_execution,
+                    )
+                    if plan.target_schema_version == 7
+                    else _validated_schema_v10_root_transition(
+                        connection,
+                        execution=persisted_execution,
+                        _verified_schema=verification,
+                    )
                 )
                 source_store = verified.manifest.store
                 if metadata_row is None or (
