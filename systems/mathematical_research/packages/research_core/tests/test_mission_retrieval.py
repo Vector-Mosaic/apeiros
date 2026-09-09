@@ -9,7 +9,7 @@ import sqlite3
 import sys
 import time
 import unittest
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -1896,7 +1896,7 @@ class RootRetrievalTests(unittest.TestCase):
             forbidden = AssertionError(
                 f"native {mode} retrieval selected an exhaustive helper"
             )
-            with (
+            patches = (
                 mock.patch.object(sqlite3, "connect", new=instrumented_connect),
                 mock.patch.object(
                     self.store,
@@ -1988,7 +1988,10 @@ class RootRetrievalTests(unittest.TestCase):
                     "change_descriptors_in_snapshot",
                     side_effect=forbidden,
                 ),
-            ):
+            )
+            with ExitStack() as stack:
+                for patch in patches:
+                    stack.enter_context(patch)
                 while True:
                     page_before = {
                         key: int(meter[key])
