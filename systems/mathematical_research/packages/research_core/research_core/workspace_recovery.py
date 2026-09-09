@@ -2434,6 +2434,7 @@ def _load_persisted_backup_evidence(
             closure_origin = _validated_persisted_closure_authority_at_write(
                 connection,
                 closure_id=closure_id,
+                _allow_sealed_delete=True,
             )
         except WorkspaceIntegrityError as exc:
             raise RecoveryError("backup_closure_invalid", str(exc)) from exc

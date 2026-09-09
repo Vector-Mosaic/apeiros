@@ -7208,6 +7208,8 @@ def _validate_typed_revision_row(
 def _head_owner_journal(
     connection: sqlite3.Connection,
     head: sqlite3.Row,
+    *,
+    _allow_sealed_delete: bool = False,
 ) -> _ValidatedTransitionJournalRow:
     metadata = connection.execute(
         "SELECT project_id, current_project_commit FROM workspace_metadata WHERE singleton = 1"
@@ -7223,6 +7225,7 @@ def _head_owner_journal(
         connection,
         project_id=str(metadata["project_id"]),
         commit_no=head["project_commit_no"],
+        _allow_sealed_delete=_allow_sealed_delete,
     )
     if journal is None:
         raise WorkspaceIntegrityError("owner head has no exact journaled project commit")
@@ -10864,6 +10867,8 @@ def _require_auxiliary_reference(
 def _validated_evidence_head_from_connection(
     connection: sqlite3.Connection,
     evidence_id: str,
+    *,
+    _allow_sealed_delete: bool = False,
 ) -> sqlite3.Row | None:
     head = connection.execute(
         "SELECT * FROM evidence_item_head WHERE evidence_id = ?", (evidence_id,)
@@ -10876,7 +10881,11 @@ def _validated_evidence_head_from_connection(
     ).fetchone()
     if row is None or str(head["payload_digest"]) != str(row["payload_digest"]):
         raise WorkspaceIntegrityError("Evidence head does not bind its exact revision")
-    journal = _head_owner_journal(connection, head)
+    journal = _head_owner_journal(
+        connection,
+        head,
+        _allow_sealed_delete=_allow_sealed_delete,
+    )
     advance = journal.evidence_head_advances_by_id.get(evidence_id)
     if advance is None or (
         advance["target_revision"] != int(head["revision"])
@@ -15483,6 +15492,7 @@ def _validated_commit_envelope(
     project_id: str,
     commit_no: int,
     _validate_root6_generation: bool = True,
+    _allow_sealed_delete: bool = False,
 ) -> _ValidatedTransitionJournalRow | None:
     """Check an exact commit/result/journal and its immediate predecessor.
 
@@ -15499,7 +15509,7 @@ def _validated_commit_envelope(
         )
         else None
     )
-    cache_key = (project_id, commit_no)
+    cache_key = (project_id, commit_no, _allow_sealed_delete)
     if cache is not None and cache_key in cache:
         return cache[cache_key]
     commit = connection.execute(
@@ -15626,6 +15636,7 @@ def _validated_commit_envelope(
                     connection,
                     project_id=project_id,
                     project_commit_no=commit_no,
+                    _allow_sealed_delete=_allow_sealed_delete,
                 )
                 if bindings.transition_digest != str(journal["digest_sha256"]):
                     raise WorkspaceIntegrityError(
@@ -15642,6 +15653,7 @@ def _root6_transition_bindings_at_cut(
     project_id: str,
     project_commit_no: int,
     schema_contract: Mapping[str, Any] | None = None,
+    _allow_sealed_delete: bool = False,
 ) -> _Root6TransitionBindings:
     """Authenticate one fixed-size root6 transition and projection bindings.
 
@@ -15659,7 +15671,10 @@ def _root6_transition_bindings_at_cut(
     ):
         raise ValueError("Capture coverage cut must be nonnegative")
     if schema_contract is None:
-        schema = verify_schema_contract(connection)
+        schema = verify_schema_contract(
+            connection,
+            allow_sealed_delete=_allow_sealed_delete,
+        )
         schema_contract = {
             "schema_version": schema.schema_version,
             "migration_set_digest": schema.migration_digest,
@@ -18115,7 +18130,7 @@ class _ValidatedTransitionJournalRow:
 _ACTIVE_COMMIT_ENVELOPE_CACHE: ContextVar[
     tuple[
         sqlite3.Connection,
-        dict[tuple[str, int], _ValidatedTransitionJournalRow | None],
+        dict[tuple[str, int, bool], _ValidatedTransitionJournalRow | None],
     ]
     | None
 ] = ContextVar("workspace_store_active_commit_envelope_cache", default=None)
@@ -23031,6 +23046,7 @@ def _validated_persisted_closure_authority_at_write(
     auxiliary_specs: Mapping[AuxiliaryTable, _AuxiliarySpec] = _AUXILIARY_SPECS,
     journal_index: _ValidatedJournalIndex | None = None,
     project_commit_no: int | None = None,
+    _allow_sealed_delete: bool = False,
 ) -> _PersistedClosureAuthorityAtWrite:
     """Validate one persisted closure and return only its immutable write origin."""
 
@@ -23090,7 +23106,11 @@ def _validated_persisted_closure_authority_at_write(
         route_ids = _candidate_a1_route_ids(package_digest)
         if manifest.root.target_revision != 1 or closure_id != route_ids.closure_id:
             raise WorkspaceIntegrityError("native A1 closure differs from its exact Evidence lineage")
-        head = _validated_evidence_head_from_connection(connection, route_ids.evidence_id)
+        head = _validated_evidence_head_from_connection(
+            connection,
+            route_ids.evidence_id,
+            _allow_sealed_delete=_allow_sealed_delete,
+        )
         if head is None or int(head["revision"]) != 1:
             raise WorkspaceIntegrityError("native A1 closure has no exact revision-one Evidence head")
         project_commit_no = int(head["project_commit_no"])
