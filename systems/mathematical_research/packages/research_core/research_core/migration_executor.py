@@ -67,6 +67,11 @@ from .workspace_schema import (
 _MIGRATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _ATTEMPT_FILE_RE = re.compile(r"^attempt-(?P<number>[0-9]{4})\.started\.json$")
 _OUTCOME_FILE_RE = re.compile(r"^attempt-(?P<number>[0-9]{4})\.outcome\.json$")
+_ATOMIC_WRITE_TEMP_RE = re.compile(
+    r"^\.(?:migration_state\.json|attempt-[0-9]{4}\.(?:started|outcome)\.json)"
+    r"\.pending$"
+)
+_LEGACY_STATE_TEMP_RE = re.compile(r"^\.migration_state\.json\.[0-9]+\.tmp$")
 _MIGRATION_RESULT_ISSUER_TOKEN = object()
 _MIGRATION_RESULT_ISSUER_SECRET = os.urandom(32)
 
@@ -241,32 +246,81 @@ def _plan_payload(plan: OfflineMigrationPlan) -> dict[str, Any]:
     }
 
 
-def _write_exclusive(path: Path, payload: Mapping[str, Any]) -> None:
-    raw = canonical_json_bytes(payload)
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+def _atomic_write_temporary(path: Path) -> Path:
+    return path.with_name(f".{path.name}.pending")
+
+
+def _stage_atomic_write(path: Path, raw: bytes) -> Path:
+    temporary = _atomic_write_temporary(path)
+    created = False
     try:
+        descriptor = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o600,
+        )
+        created = True
         with os.fdopen(descriptor, "wb", closefd=True) as handle:
             handle.write(raw)
             handle.flush()
             os.fsync(handle.fileno())
-        _fsync_directory(path.parent)
+        return temporary
     except BaseException:
-        path.unlink(missing_ok=True)
+        if created:
+            temporary.unlink(missing_ok=True)
         raise
 
 
-def _replace_state(path: Path, payload: Mapping[str, Any]) -> None:
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    raw = canonical_json_bytes(payload)
+def _write_exclusive(path: Path, payload: Mapping[str, Any]) -> None:
+    """Atomically publish one complete JSON file without replacement."""
+
+    temporary = _stage_atomic_write(path, canonical_json_bytes(payload))
     try:
-        with temporary.open("xb") as handle:
-            handle.write(raw)
-            handle.flush()
-            os.fsync(handle.fileno())
+        os.link(temporary, path)
+        _fsync_directory(path.parent)
+    finally:
+        temporary.unlink(missing_ok=True)
+        _fsync_directory(path.parent)
+
+
+def _replace_state(path: Path, payload: Mapping[str, Any]) -> None:
+    temporary = _stage_atomic_write(path, canonical_json_bytes(payload))
+    try:
         os.replace(temporary, path)
         _fsync_directory(path.parent)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _reconcile_atomic_write_temporaries(artifact: Path) -> None:
+    """Discard only unpublished files owned by this artifact's write protocol."""
+
+    removed = False
+    try:
+        for candidate in artifact.iterdir():
+            if not (
+                _ATOMIC_WRITE_TEMP_RE.fullmatch(candidate.name)
+                or _LEGACY_STATE_TEMP_RE.fullmatch(candidate.name)
+            ):
+                continue
+            if candidate.is_symlink() or not candidate.is_file():
+                raise MigrationExecutionError(
+                    "migration_artifact_invalid",
+                    "migration atomic-write temporary is not a plain file",
+                    artifact=artifact,
+                )
+            candidate.unlink()
+            removed = True
+        if removed:
+            _fsync_directory(artifact)
+    except MigrationExecutionError:
+        raise
+    except OSError as exc:
+        raise MigrationExecutionError(
+            "migration_artifact_invalid",
+            "migration atomic-write temporary could not be reconciled",
+            artifact=artifact,
+        ) from exc
 
 
 def _read_object(path: Path, *, code: str) -> dict[str, Any]:
@@ -653,6 +707,7 @@ def _prepare_artifact(
             "migration artifact is not safely retryable",
             artifact=artifact,
         )
+    _reconcile_atomic_write_temporaries(artifact)
     return database, state
 
 
@@ -1619,18 +1674,18 @@ def execute_offline_migration(
                     "after_migration_passed_state",
                     {"attempt_id": attempt_id},
                 )
-            _protect_artifact(artifact)
-            result = _result_from_values(
+            _reissue_validated_offline_migration_result(
                 migration_id=migration_id,
-                artifact=artifact,
-                database=database,
-                attempt_id=attempt_id,
                 plan=plan,
-                plan_sha256=plan_sha256,
-                verified=verified,
-                pre_logical_sha256=state["source_logical_sha256"],
-                post_logical_sha256=inspection.logical_sha256,
-                history_count=inspection.history_count,
+                backup=verified,
+                require_read_only=False,
+            )
+            _protect_artifact(artifact)
+            result = _reissue_validated_offline_migration_result(
+                migration_id=migration_id,
+                plan=plan,
+                backup=verified,
+                require_read_only=True,
             )
             emit_event_safely(
                 observer,
@@ -1882,18 +1937,18 @@ def execute_offline_migration(
                     "after_migration_passed_state",
                     {"attempt_id": attempt_id},
                 )
-            _protect_artifact(artifact)
-            result = _result_from_values(
+            _reissue_validated_offline_migration_result(
                 migration_id=migration_id,
-                artifact=artifact,
-                database=database,
-                attempt_id=attempt_id,
                 plan=plan,
-                plan_sha256=plan_sha256,
-                verified=verified,
-                pre_logical_sha256=pre_logical_sha256,
-                post_logical_sha256=committed.logical_sha256,
-                history_count=committed.history_count,
+                backup=verified,
+                require_read_only=False,
+            )
+            _protect_artifact(artifact)
+            result = _reissue_validated_offline_migration_result(
+                migration_id=migration_id,
+                plan=plan,
+                backup=verified,
+                require_read_only=True,
             )
             emit_event_safely(
                 observer,
