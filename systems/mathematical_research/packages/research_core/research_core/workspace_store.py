@@ -5757,6 +5757,8 @@ def _require_historical_evidence_revision_origin(
     row: sqlite3.Row,
     journal_index: "_ValidatedJournalIndex | None" = None,
     allow_legacy_fallback: bool = True,
+    verified_schema: SchemaContractVerification | SchemaVerification | None = None,
+    _allow_sealed_delete: bool = False,
 ) -> int:
     """Authenticate one Evidence revision at its exact creating transition.
 
@@ -5781,7 +5783,11 @@ def _require_historical_evidence_revision_origin(
     root_digest_version = int(metadata["root_digest_version"])
     if (
         allow_legacy_fallback
-        and _root_retrieval_route_from_connection(connection, metadata)
+        and _root_retrieval_route_from_connection(
+            connection,
+            metadata,
+            schema=verified_schema,
+        )
         == "native_root6_indexed"
     ):
         allow_legacy_fallback = False
@@ -5802,13 +5808,21 @@ def _require_historical_evidence_revision_origin(
         raise WorkspaceIntegrityError(
             "Evidence origin index belongs to another snapshot"
         )
-    head = _validated_evidence_head_from_connection(connection, evidence_id)
+    head = _validated_evidence_head_from_connection(
+        connection,
+        evidence_id,
+        _allow_sealed_delete=_allow_sealed_delete,
+    )
     if (
         head is not None
         and int(head["revision"]) == revision
         and str(head["payload_digest"]) == payload_digest
     ):
-        head_journal = _head_owner_journal(connection, head)
+        head_journal = _head_owner_journal(
+            connection,
+            head,
+            _allow_sealed_delete=_allow_sealed_delete,
+        )
         if identity in head_journal.auxiliary_writes_by_identity:
             # _validated_evidence_head_from_connection authenticated this row,
             # its source inventory, and the exact head-owner envelope.
@@ -5851,6 +5865,7 @@ def _require_historical_evidence_revision_origin(
             connection,
             project_id=project_id,
             commit_no=origin_commit,
+            _allow_sealed_delete=_allow_sealed_delete,
         )
         if journal is None:
             raise WorkspaceIntegrityError(
@@ -5874,6 +5889,7 @@ def _require_historical_evidence_revision_origin(
             connection,
             project_id=project_id,
             commit_no=origin_commit,
+            _allow_sealed_delete=_allow_sealed_delete,
         )
         if journal is None or identity not in journal.auxiliary_writes_by_identity:
             raise WorkspaceIntegrityError(
@@ -5921,6 +5937,7 @@ def _require_historical_evidence_revision_origin(
                 connection,
                 project_id=project_id,
                 commit_no=origin_commit,
+                _allow_sealed_delete=_allow_sealed_delete,
             )
             if journal is None:
                 raise WorkspaceIntegrityError(
@@ -5946,6 +5963,7 @@ def _require_historical_evidence_revision_origin(
             connection,
             project_id=project_id,
             commit_no=origin_commit,
+            _allow_sealed_delete=_allow_sealed_delete,
         )
         if journal is None:
             raise WorkspaceIntegrityError(
@@ -12958,6 +12976,8 @@ def _candidate_a1_material(
     auxiliary_specs: Mapping[AuxiliaryTable, _AuxiliarySpec] = _AUXILIARY_SPECS,
     physical_closure_ids: frozenset[str] | None = None,
     journal_index: _ValidatedJournalIndex | None = None,
+    verified_schema: SchemaContractVerification | SchemaVerification | None = None,
+    _allow_sealed_delete: bool = False,
 ) -> dict[str, Any]:
     """Reconstruct one exact Candidate artifact -> incumbent A1 chain."""
 
@@ -13036,6 +13056,8 @@ def _candidate_a1_material(
             auxiliary_specs=auxiliary_specs,
             journal_index=journal_index,
             origin_project_commit_no=validated["origin_project_commit_no"],
+            verified_schema=verified_schema,
+            _allow_sealed_delete=_allow_sealed_delete,
         )
         physical_digest = physical.manifest.manifest_sha256
     else:
@@ -13045,6 +13067,7 @@ def _candidate_a1_material(
             auxiliary_specs=auxiliary_specs,
             journal_index=journal_index,
             project_commit_no=validated["origin_project_commit_no"],
+            _allow_sealed_delete=_allow_sealed_delete,
         ).closure_digest
     if physical_digest != validated["closure_manifest_sha256"]:
         raise WorkspaceIntegrityError(
@@ -13901,6 +13924,8 @@ def _validate_durable_candidate_document(
     auxiliary_specs: Mapping[AuxiliaryTable, _AuxiliarySpec] = _AUXILIARY_SPECS,
     physical_closure_ids: frozenset[str] | None = None,
     journal_index: _ValidatedJournalIndex | None = None,
+    verified_schema: SchemaContractVerification | SchemaVerification | None = None,
+    _allow_sealed_delete: bool = False,
 ) -> dict[str, Any] | None:
     """Validate direct Candidate meaning and retain neutral Candidate-v1 A1 history."""
 
@@ -13987,6 +14012,8 @@ def _validate_durable_candidate_document(
         auxiliary_specs=auxiliary_specs,
         journal_index=journal_index,
         physical_closure_ids=physical_closure_ids,
+        verified_schema=verified_schema,
+        _allow_sealed_delete=_allow_sealed_delete,
     )
 
 
@@ -23520,7 +23547,7 @@ def _root_retrieval_route_from_connection(
     connection: sqlite3.Connection,
     metadata: sqlite3.Row,
     *,
-    schema: SchemaContractVerification | None = None,
+    schema: SchemaContractVerification | SchemaVerification | None = None,
 ) -> str:
     """Classify the exact Store authority route used by ordinary root retrieval."""
 
@@ -34087,6 +34114,8 @@ class WorkspaceStore:
         auxiliary_specs: Mapping[AuxiliaryTable, _AuxiliarySpec] = _AUXILIARY_SPECS,
         journal_index: _ValidatedJournalIndex | None = None,
         origin_project_commit_no: int | None = None,
+        verified_schema: SchemaContractVerification | SchemaVerification | None = None,
+        _allow_sealed_delete: bool = False,
     ) -> VerifiedEvidenceClosureBundle:
         closure_row = connection.execute(
             "SELECT * FROM closure_manifest WHERE closure_id = ?",
@@ -34117,6 +34146,7 @@ class WorkspaceStore:
                 auxiliary_specs=auxiliary_specs,
                 journal_index=journal_index,
                 project_commit_no=origin_project_commit_no,
+                _allow_sealed_delete=_allow_sealed_delete,
             )
             expected_authority_digest = origin.canonical_authority_digest
             persisted_origin_commit = origin.project_commit_no
@@ -34133,6 +34163,7 @@ class WorkspaceStore:
                     connection,
                     project_id=self.project_id,
                     commit_no=persisted_origin_commit,
+                    _allow_sealed_delete=_allow_sealed_delete,
                 )
             if persisted_origin_journal is None:
                 raise WorkspaceIntegrityError(
@@ -34207,6 +34238,7 @@ class WorkspaceStore:
                 _validated_evidence_head_from_connection(
                     connection,
                     evidence_member.member_id,
+                    _allow_sealed_delete=_allow_sealed_delete,
                 )
                 if pending_canonical_authority_digest is None
                 else connection.execute(
@@ -34230,11 +34262,14 @@ class WorkspaceStore:
                     project_id=self.project_id,
                     row=evidence_row,
                     journal_index=journal_index,
+                    verified_schema=verified_schema,
+                    _allow_sealed_delete=_allow_sealed_delete,
                 )
                 evidence_origin_journal = _validated_commit_envelope(
                     connection,
                     project_id=self.project_id,
                     commit_no=evidence_origin_commit,
+                    _allow_sealed_delete=_allow_sealed_delete,
                 )
                 if evidence_origin_journal is None:
                     raise WorkspaceIntegrityError(
@@ -35445,6 +35480,8 @@ class WorkspaceStore:
                         metadata=metadata,
                         auxiliary_specs=integrity_auxiliary_specs,
                         journal_index=journal_index,
+                        verified_schema=schema,
+                        _allow_sealed_delete=_allow_sealed_delete,
                     )
                     if verified_scope.manifest != _backup_scope_override.closure:
                         raise WorkspaceIntegrityError(
@@ -35677,6 +35714,8 @@ class WorkspaceStore:
                             auxiliary_specs=integrity_auxiliary_specs,
                             journal_index=journal_index,
                             physical_closure_ids=physical_closure_ids,
+                            verified_schema=schema,
+                            _allow_sealed_delete=_allow_sealed_delete,
                         )
 
                 revision_count = 0
