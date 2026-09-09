@@ -17,6 +17,7 @@ for candidate in (PACKAGE_ROOT, TEST_ROOT):
 from research_core import workspace_store as store_module  # noqa: E402
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
 from research_core.evidence_store import EvidenceCAS, EvidenceItemRevision, EvidenceStoreError, verify_closure_manifest  # noqa: E402
+from research_core.workspace_recovery import create_bound_backup, verify_portable_backup_set  # noqa: E402
 from research_core.workspace_store import AuxiliaryTable, WorkspaceIntegrityError, WorkspaceStore  # noqa: E402
 from test_workspace_store_root6_asymptotics import _HistoryFixture, REPO_ROOT  # noqa: E402
 from test_evidence_store import valid_closure  # noqa: E402
@@ -121,6 +122,44 @@ class FullAuditIndexTests(unittest.TestCase):
         reopened = WorkspaceStore.open(self.fixture.paths)
         with self.assertRaisesRegex(WorkspaceIntegrityError, "annotation current head differs"):
             reopened.verify_integrity()
+
+    def test_portable_backup_full_audit_covers_progressed_root6_semantics(self):
+        digests = self._advance_mutable_heads(1)
+        self._advance_mutable_heads(2, *digests)
+        metadata = self.fixture.store.read_metadata()
+        current_commit = int(metadata["current_project_commit"])
+        current_root = str(metadata["current_root_digest"])
+        candidate = self.fixture.store.read_candidate_revision(
+            mission_id="mission.1",
+            candidate_id="candidate.root6.current-a1",
+        )
+        a1 = self.fixture.store.read_candidate_a1_binding(
+            candidate_id="candidate.root6.current-a1",
+            candidate_revision=int(candidate["revision"]),
+            candidate_digest=str(candidate["payload_digest"]),
+        )
+
+        with patch(
+            "research_core.workspace_recovery._git_head",
+            return_value="a" * 40,
+        ):
+            backup = create_bound_backup(
+                store=self.fixture.store,
+                cas=EvidenceCAS(self.fixture.paths),
+                backup_id="root6-progressed-portable-audit",
+                authority_repo_root=REPO_ROOT,
+                closure_id=a1.closure_id,
+            )
+
+        portable = verify_portable_backup_set(backup.path)
+        self.assertEqual(backup.manifest.store.schema_version, 10)
+        self.assertEqual(backup.manifest.store.root_digest_version, 6)
+        self.assertEqual(backup.manifest.store.project_commit_id, current_commit)
+        self.assertEqual(portable.project_commit, current_commit)
+        self.assertEqual(portable.project_root_digest, current_root)
+        self.assertGreaterEqual(portable.cas_object_count, 2)
+        self.assertTrue(portable.structural_verification_passed)
+        self.assertTrue(portable.semantic_verification_passed)
 
     def test_reused_audit_index_authenticates_historical_evidence_without_timestamp_rescans(self):
         digests = self._advance_mutable_heads(1)
