@@ -144,7 +144,7 @@ EXPECTED_JOBS: dict[str, dict[str, Any]] = {
                     "--target",
                     "SYS-CI",
                 ],
-                "timeout_seconds": 3_600,
+                "timeout_seconds": 900,
                 "semantic_stream": "full_step_output_v1",
             }
         ],

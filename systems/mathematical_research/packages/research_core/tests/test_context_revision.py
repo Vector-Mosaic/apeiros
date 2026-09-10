@@ -378,6 +378,10 @@ class DirectContextRevisionTests(unittest.TestCase):
         script = """
 import importlib
 import sys
+from pathlib import Path
+
+package_root = Path(sys.argv[1]).resolve(strict=True)
+sys.path.insert(0, str(package_root))
 
 for module in ("mission_interface", "formal_session"):
     importlib.import_module(f"research_core.{module}")
@@ -396,7 +400,7 @@ for forbidden in (
         raise AssertionError(f"unexpected transitive import: {qualified}")
 """
         completed = subprocess.run(
-            [sys.executable, "-c", script],
+            [sys.executable, "-P", "-c", script, str(PACKAGE_ROOT)],
             cwd=PACKAGE_ROOT,
             check=False,
             capture_output=True,
