@@ -98,7 +98,7 @@ def _orientation_with_ground(kind: str, summary: dict[str, object]) -> dict[str,
         "continuity": {
             "checkpoint": None, "mission_relation_to_checkpoint": "no_checkpoint",
             "strategy_relation_to_checkpoint": "no_checkpoint",
-            "owner_changes_since_checkpoint": {"state": "no_checkpoint", "counts_by_kind": {}, "retrieve_call": None},
+            "mission_strategy_changes_since_checkpoint": {"state": "no_checkpoint", "counts_by_kind": {}, "retrieve_call": None},
             "checkpoint_attention": {"unresolved_pointer_count": 0, "retrieve_call": None},
         },
         "proof_attention": {"open_candidate_a1": [], "admitted_result": None},
@@ -110,6 +110,35 @@ def _orientation_with_ground(kind: str, summary: dict[str, object]) -> dict[str,
 
 
 class MissionOperationContractTests(unittest.TestCase):
+    def test_continuity_change_summary_is_closed_to_mission_and_strategy_roots(self) -> None:
+        orientation = _orientation_with_ground(
+            "branch",
+            {"question": "Fixture branch question", "revival_conditions": [], "nonclaims": []},
+        )
+        orientation["continuity"]["mission_strategy_changes_since_checkpoint"] = {
+            "state": "present",
+            "counts_by_kind": {
+                "mission": {"new": 0, "advanced": 1, "retired": 0},
+                "strategy": {"new": 1, "advanced": 0, "retired": 1},
+            },
+            "retrieve_call": None,
+        }
+        self.assertEqual(deep_thaw(validate_executive_orientation(orientation)), orientation)
+
+        stale_name = deep_thaw(orientation)
+        stale_name["continuity"]["owner_changes_since_checkpoint"] = stale_name[
+            "continuity"
+        ].pop("mission_strategy_changes_since_checkpoint")
+        with self.assertRaises(MissionOperationContractError):
+            validate_executive_orientation(stale_name)
+
+        overbroad_count = deep_thaw(orientation)
+        overbroad_count["continuity"]["mission_strategy_changes_since_checkpoint"][
+            "counts_by_kind"
+        ]["candidate"] = {"new": 1, "advanced": 0, "retired": 0}
+        with self.assertRaises(MissionOperationContractError):
+            validate_executive_orientation(overbroad_count)
+
     def test_ground_summary_schema_accepts_known_session_and_annotation_projection_fields(self) -> None:
         from research_core.executive_orientation import semantic_owner_document
         from research_core.validator import _schema_violations

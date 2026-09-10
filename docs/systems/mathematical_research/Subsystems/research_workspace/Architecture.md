@@ -1267,13 +1267,20 @@ Attempt/capture references. Historical open Sessions remain deliberately
 discoverable, not implicitly current formal work. No read dispatches an Attempt.
 
 Continuity contains only checkpoint identity and roots/predecessor; factual
-Mission/Strategy revision relations; bounded Mission/Strategy root-change
-counts; and calls for actual nonempty root-change/unresolved-pointer attention.
-Counts are not productivity. Genesis is explicit, never a fake checkpoint.
+Mission/Strategy revision relations; the bounded
+`continuity.mission_strategy_changes_since_checkpoint` root comparison; and
+calls for actual nonempty root-change/unresolved-pointer attention. That field
+compares only the Mission and Strategy roots recorded by the checkpoint, so
+`state: none` means only those roots are unchanged and says nothing about
+Candidate, Branch, Context, Evidence, Session, Capture, or annotation changes.
+Its counts are not productivity. Genesis is explicit, never a fake checkpoint.
 Global owner deltas, hooks, portfolios, closure/pointer lists, capture inventories
-and transition rows never enter default orientation. Host continuity v2 is
-separate and contains only launch mode, no-mathematical-effect, optional resumed
-Goal, and current capture-recovery notices. There is no numerical cap
+and transition rows never enter default orientation. Deliberate paged
+`retrieve(mode="changes_since_checkpoint")` remains the separate broader route
+for discovering changed identities across authorized owner kinds. Host
+continuity v2 is separate and contains only launch mode,
+no-mathematical-effect, optional resumed Goal, and current capture-recovery
+notices. There is no numerical cap
 on required Strategy, selected ground or OPEN A1; physical incompatibility is an
 operational outcome, not permission to truncate or weaken mathematics.
 

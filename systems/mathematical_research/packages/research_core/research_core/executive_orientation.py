@@ -1027,7 +1027,7 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
     }
     counts: dict[str, dict[str, int]] = {}
     document = checkpoint
-    root_changes = False
+    mission_strategy_roots_changed = False
     if document is not None:
         for kind, before, current in (
             ("mission", document["mission_root"], mission_ref),
@@ -1035,7 +1035,7 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
         ):
             if reference_key(before) == reference_key(current):
                 continue
-            root_changes = True
+            mission_strategy_roots_changed = True
             bucket = counts.setdefault(
                 kind, {"new": 0, "advanced": 0, "retired": 0}
             )
@@ -1070,17 +1070,17 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
         "strategy_relation_to_checkpoint": "no_checkpoint"
         if document is None
         else _relation(document["strategy_root"], strategy_ref),
-        "owner_changes_since_checkpoint": {
+        "mission_strategy_changes_since_checkpoint": {
             "state": "no_checkpoint"
             if document is None
-            else ("present" if root_changes else "none"),
+            else ("present" if mission_strategy_roots_changed else "none"),
             "counts_by_kind": counts,
             "retrieve_call": _call(
                 "changes_since_checkpoint",
-                "Inspect factual owner changes since the checkpoint.",
+                "Inspect factual owner changes after a Mission or Strategy root change.",
                 page_size=25,
             )
-            if root_changes
+            if mission_strategy_roots_changed
             else None,
         },
         "checkpoint_attention": {
@@ -1102,13 +1102,13 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
         current_strategy["mission_continuation"] == "closeout" or admitted is not None
     )
     if closeout:
-        continuity["owner_changes_since_checkpoint"]["retrieve_call"] = None
+        continuity["mission_strategy_changes_since_checkpoint"]["retrieve_call"] = None
         continuity["checkpoint_attention"]["retrieve_call"] = None
     recommended = []
     if not closeout:
-        if root_changes:
+        if mission_strategy_roots_changed:
             recommended.append(
-                continuity["owner_changes_since_checkpoint"]["retrieve_call"]
+                continuity["mission_strategy_changes_since_checkpoint"]["retrieve_call"]
             )
         if unresolved_count:
             recommended.append(continuity["checkpoint_attention"]["retrieve_call"])

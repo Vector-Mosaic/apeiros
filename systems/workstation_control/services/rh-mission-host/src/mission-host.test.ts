@@ -682,7 +682,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
           predecessor_checkpoint_id: checkpointDocument.predecessor_checkpoint === null ? null : (checkpointDocument.predecessor_checkpoint as JsonObject).checkpoint_id },
           mission_relation_to_checkpoint: checkpointDocument === null ? 'no_checkpoint' : 'same_revision',
           strategy_relation_to_checkpoint: checkpointDocument === null ? 'no_checkpoint' : 'same_revision',
-          owner_changes_since_checkpoint: { state: checkpointDocument === null ? 'no_checkpoint' : 'none', counts_by_kind: {}, retrieve_call: null },
+          mission_strategy_changes_since_checkpoint: { state: checkpointDocument === null ? 'no_checkpoint' : 'none', counts_by_kind: {}, retrieve_call: null },
           checkpoint_attention: { unresolved_pointer_count: 0, retrieve_call: null } },
         proof_attention: { open_candidate_a1: this.orientationOpenCandidateA1(), admitted_result: structuredClone(this.admittedResult) },
         formal_attention: [], retrieval: { usage_call: { operation: 'usage', input: { for_operation: this.admittedResult === null ? 'retrieve' : 'checkpoint' } },

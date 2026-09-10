@@ -104,7 +104,7 @@ def _orientation_result() -> dict[str, object]:
         "current_strategy": {"handle": "strategy:strategy.1@1", **semantic_owner_document("strategy", seed["strategy"]), "formal_requests": []},
         "strategy_ground": [],
         "continuity": {"checkpoint": None, "mission_relation_to_checkpoint": "no_checkpoint", "strategy_relation_to_checkpoint": "no_checkpoint",
-            "owner_changes_since_checkpoint": {"state": "no_checkpoint", "counts_by_kind": {}, "retrieve_call": None},
+            "mission_strategy_changes_since_checkpoint": {"state": "no_checkpoint", "counts_by_kind": {}, "retrieve_call": None},
             "checkpoint_attention": {"unresolved_pointer_count": 0, "retrieve_call": None}},
         "proof_attention": {"open_candidate_a1": [], "admitted_result": None}, "formal_attention": [],
         "retrieval": {"usage_call": {"operation": "usage", "input": {"for_operation": "retrieve"}},

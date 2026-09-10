@@ -669,7 +669,7 @@ class ExecutiveOrientationTests(unittest.TestCase):
         for field in expected_fields:
             self.assertEqual(actual[field], selected_source_value(source[field]), field)
         self.assertEqual(
-            orientation["continuity"]["owner_changes_since_checkpoint"],
+            orientation["continuity"]["mission_strategy_changes_since_checkpoint"],
             {"state": "no_checkpoint", "counts_by_kind": {}, "retrieve_call": None},
         )
         self.assertEqual(orientation["target"]["canonical_status"], "open")
@@ -1509,12 +1509,30 @@ class ExecutiveOrientationTests(unittest.TestCase):
             executive_epoch_id=next_epoch,
         )
         self.assertEqual(result["status"], "completed", result)
-        orientation = self.interface.executive_orientation()
+        with (
+            mock.patch.object(
+                self.interface,
+                "reconstruct",
+                side_effect=AssertionError("startup reconstruction called"),
+            ),
+            mock.patch.object(
+                self.store,
+                "read_direct_recovery_facts",
+                side_effect=AssertionError("startup history materialization called"),
+            ),
+            mock.patch.object(
+                self.store,
+                "read_root_change_page",
+                side_effect=AssertionError("startup change traversal called"),
+            ),
+        ):
+            orientation = self.interface.host_snapshot()["executive_orientation"]
         self.assertEqual(orientation["strategy_ground"], before["strategy_ground"])
         self.assertEqual(
-            orientation["continuity"]["owner_changes_since_checkpoint"],
+            orientation["continuity"]["mission_strategy_changes_since_checkpoint"],
             {"state": "none", "counts_by_kind": {}, "retrieve_call": None},
         )
+        self.assertNotIn("owner_changes_since_checkpoint", orientation["continuity"])
         self.assertNotIn("postcut-private-mathematics", json.dumps(orientation))
         changes = self._execute(
             "retrieve",
@@ -1840,7 +1858,7 @@ class ExecutiveOrientationTests(unittest.TestCase):
             orientation["target"]["canonical_status"], admitted["disposition"]
         )
         self.assertIsNone(
-            orientation["continuity"]["owner_changes_since_checkpoint"]["retrieve_call"]
+            orientation["continuity"]["mission_strategy_changes_since_checkpoint"]["retrieve_call"]
         )
         self.assertIsNone(
             orientation["continuity"]["checkpoint_attention"]["retrieve_call"]

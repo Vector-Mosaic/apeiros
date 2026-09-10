@@ -1279,10 +1279,61 @@ class RootRetrievalTests(unittest.TestCase):
         later = self._successor("later-failed")
         self._fail(later)
         active = self._successor("active-after-failures")
-        result = self._query(active, "captures", view="failed_interval_or_late_output")
+        orientation = self.interface.executive_orientation()
+        usage_call = orientation["retrieval"]["usage_call"]
+        self.assertEqual(
+            usage_call,
+            {"operation": "usage", "input": {"for_operation": "retrieve"}},
+        )
+        startup_json = json.dumps(orientation, ensure_ascii=False)
+        self.assertNotIn(output, startup_json)
+        self.assertNotIn(
+            'Exact output for earlier-output. Quoted proof: {"closure":"δ😀"}',
+            startup_json,
+        )
+
+        guide = deep_thaw(
+            project_model_usage(for_operation=usage_call["input"]["for_operation"])
+        )
+        published = next(
+            example["call"]
+            for example in guide["examples"]
+            if example["call"]["input"].get("view")
+            == "failed_interval_or_late_output"
+        )
+        self.assertEqual(
+            published,
+            {
+                "operation": "retrieve",
+                "input": {
+                    "mode": "captures",
+                    "purpose": "Inspect retained output relevant to failed-epoch continuity.",
+                    "view": "failed_interval_or_late_output",
+                    "page_size": 25,
+                },
+            },
+        )
+        self.assertNotIn("ids", published["input"])
+        response = self.interface.execute_semantic_operation(
+            self._request(published["operation"], published["input"]),
+            executive_epoch_id=active,
+            root_query_context=self.key,
+        )
+        self.assertEqual(response["status"], "completed", response)
+        result = deep_thaw(response["result"])
         self.assertEqual([item["id"] for item in result["items"]], [output])
-        self.assertEqual(result["items"][0]["origin_epoch_id"], earlier)
-        self.assertEqual(result["items"][0]["late_classification"], "at_or_before_terminal")
+        descriptor = result["items"][0]
+        self.assertEqual(descriptor["origin_epoch_id"], earlier)
+        self.assertEqual(descriptor["late_classification"], "at_or_before_terminal")
+        artifact_handle = descriptor["artifacts"][0]["handle"]
+        selected = self._query(active, "read", ids=[artifact_handle])["items"][0]
+        self.assertEqual(selected["status"], "readable")
+        self.assertEqual(selected["completeness"], "complete")
+        self.assertEqual(selected["trust_class"], "untrusted_raw_material")
+        self.assertEqual(
+            json.loads(selected["readable_content"])["content"],
+            'Exact output for earlier-output. Quoted proof: {"closure":"δ😀"}',
+        )
 
     def test_late_old_failed_output_is_selected_but_assignments_and_covered_material_are_not(self):
         old = self._start()

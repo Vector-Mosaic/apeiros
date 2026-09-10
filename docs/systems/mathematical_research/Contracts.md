@@ -182,6 +182,13 @@ digest. Full
 `direct_mission_reconstruction.v4` remains the separate explicit reconstruction
 result and is never a routine snapshot fallback. Historical current-Strategy ground retains exact selected
 revision meaning and reports newer-head facts separately.
+Within orientation,
+`continuity.mission_strategy_changes_since_checkpoint` compares only the
+Mission and Strategy roots recorded by the checkpoint. Its `state: none` means
+only those two roots are unchanged; it is not a statement about other research
+owners. The separate `retrieve(mode="changes_since_checkpoint")` request remains
+the deliberate paged route for changed identities across authorized owner
+kinds.
 The closed `mission_host_current_state.v1` fields are schema, project and
 Mission identity, observed commit, Mission and Strategy reference plus summary,
 checkpoint summary, latest compact Epoch, OPEN A1s, admitted result, and
