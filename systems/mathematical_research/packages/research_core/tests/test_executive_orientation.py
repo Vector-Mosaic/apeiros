@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 import unittest
@@ -21,6 +22,7 @@ from research_core.executive_orientation import (
     semantic_owner_document,
     strategy_ground_document,
 )
+from research_core.json_support import canonical_json_bytes
 from research_core.mission_frontier import (
     read_mission_strategy_head,
     prepare_strategy_revision,
@@ -1654,15 +1656,36 @@ class ExecutiveOrientationTests(unittest.TestCase):
             commit_raw_capture,
         )
 
+        attempt_id = "attempt.fixture"
+        result_digest = "a" * 64
+        session_id = str(new_session.record.document["session_id"])
+        observation_id = "formal-attempt-result:" + hashlib.sha256(
+            canonical_json_bytes(
+                {
+                    "domain": "mathematical_research.formal_attempt_observation.v1",
+                    "attempt_id": attempt_id,
+                    "result_digest_sha256": result_digest,
+                }
+            )
+        ).hexdigest()
         capture = prepare_raw_capture(
             self.store,
             mission_id="mission.1",
             executive_epoch_id=epoch,
             capture_kind="output",
-            observation_id="observation.formal-orientation",
-            assignment_id=new_session.record.document["session_id"],
-            provenance={"kind": "formal_orientation_fixture"},
-            completion={"lifecycle": "completed"},
+            observation_id=observation_id,
+            assignment_id=session_id,
+            provenance={
+                "kind": "workstation_attempt_result",
+                "attempt_id": attempt_id,
+                "result_digest_sha256": result_digest,
+                "session_id": session_id,
+                "session_digest_sha256": new_session.record.payload_sha256,
+            },
+            completion={
+                "attempt_state": "failed",
+                "provider_effect_certainty": "known",
+            },
             artifacts=(
                 RawCaptureArtifactInput(
                     role="result",
@@ -1684,10 +1707,10 @@ class ExecutiveOrientationTests(unittest.TestCase):
             self.store,
             authority=authority,
             verified_result=_issue_verified_formal_session_result(
-                session_id=new_session.record.document["session_id"],
-                attempt_id="attempt.fixture",
+                session_id=session_id,
+                attempt_id=attempt_id,
                 attempt_state="failed",
-                result_digest_sha256="a" * 64,
+                result_digest_sha256=result_digest,
                 raw_capture_id=capture.capture_id,
                 raw_capture_digest_sha256=capture.digest_sha256,
             ),
