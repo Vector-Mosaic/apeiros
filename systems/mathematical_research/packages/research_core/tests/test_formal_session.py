@@ -1318,7 +1318,6 @@ class FormalSessionContractTests(unittest.TestCase):
                     "succeeded",
                 ),
                 ("wrong_result_digest", attempt_id, "6" * 64, "succeeded"),
-                ("wrong_attempt_state", attempt_id, result_digest, "failed"),
             ):
                 mismatch_observation_id = attempt_observation_id(
                     other_attempt_id,
@@ -1360,45 +1359,64 @@ class FormalSessionContractTests(unittest.TestCase):
                     actor="formal-session-test",
                 )
                 mismatch_captures[label] = mismatch_capture
-            base_provenance = {
-                "kind": "workstation_attempt_result",
-                "attempt_id": attempt_id,
-                "result_digest_sha256": result_digest,
-                "session_id": session_id,
-                "session_digest_sha256": prepared.record.payload_sha256,
-            }
+            isolated_mismatch_captures = {}
             for (
                 label,
-                variant_observation_id,
+                variant_attempt_id,
+                variant_result_digest,
+                observation_override,
                 provenance_changes,
                 provider_effect_certainty,
             ) in (
                 (
                     "wrong_observation_id",
+                    "attempt.formal.wrong-observation",
+                    "7" * 64,
                     "formal-attempt-result:" + "0" * 64,
                     {},
                     "known",
                 ),
                 (
                     "wrong_provenance_session",
-                    observation_id,
+                    "attempt.formal.wrong-provenance-session",
+                    "a" * 64,
+                    None,
                     {"session_id": "session.formal.other"},
                     "known",
                 ),
                 (
                     "wrong_session_digest",
-                    observation_id,
+                    "attempt.formal.wrong-session-digest",
+                    "b" * 64,
+                    None,
                     {"session_digest_sha256": "0" * 64},
                     "known",
                 ),
                 (
                     "wrong_provider_effect_certainty",
-                    observation_id,
+                    "attempt.formal.wrong-provider-effect-certainty",
+                    "d" * 64,
+                    None,
                     {},
                     "unknown",
                 ),
             ):
-                variant_provenance = {**base_provenance, **provenance_changes}
+                variant_observation_id = (
+                    attempt_observation_id(
+                        variant_attempt_id,
+                        variant_result_digest,
+                    )
+                    if observation_override is None
+                    else observation_override
+                )
+                variant_provenance = {
+                    "kind": "workstation_attempt_result",
+                    "attempt_id": variant_attempt_id,
+                    "result_digest_sha256": variant_result_digest,
+                    "session_id": session_id,
+                    "session_digest_sha256": prepared.record.payload_sha256,
+                    **provenance_changes,
+                }
                 mismatch_capture = prepare_raw_capture(
                     store,
                     mission_id=MISSION_ID,
@@ -1428,7 +1446,11 @@ class FormalSessionContractTests(unittest.TestCase):
                     lease=lease,
                     actor="formal-session-test",
                 )
-                mismatch_captures[label] = mismatch_capture
+                isolated_mismatch_captures[label] = (
+                    variant_attempt_id,
+                    variant_result_digest,
+                    mismatch_capture,
+                )
             wrong_assignment_attempt_id = "attempt.formal.wrong-assignment"
             wrong_assignment_result_digest = "4" * 64
             wrong_assignment_capture = prepare_raw_capture(
@@ -1506,6 +1528,46 @@ class FormalSessionContractTests(unittest.TestCase):
                 lease=lease,
                 actor="formal-session-test",
             )
+            wrong_state_attempt_id = "attempt.formal.wrong-state"
+            wrong_state_result_digest = "2" * 64
+            wrong_state_capture = prepare_raw_capture(
+                store,
+                mission_id=MISSION_ID,
+                executive_epoch_id=epoch_id,
+                capture_kind="output",
+                observation_id=attempt_observation_id(
+                    wrong_state_attempt_id,
+                    wrong_state_result_digest,
+                ),
+                assignment_id=session_id,
+                provenance={
+                    "kind": "workstation_attempt_result",
+                    "attempt_id": wrong_state_attempt_id,
+                    "result_digest_sha256": wrong_state_result_digest,
+                    "session_id": session_id,
+                    "session_digest_sha256": prepared.record.payload_sha256,
+                },
+                artifacts=(
+                    RawCaptureArtifactInput(
+                        role="worker_output",
+                        logical_name="wrong-state.txt",
+                        content_bytes=b"output with a different terminal state",
+                        media_type="text/plain",
+                        encoding="utf-8",
+                    ),
+                ),
+                completion={
+                    "attempt_state": "failed",
+                    "provider_effect_certainty": "known",
+                },
+            )
+            commit_raw_capture(
+                store,
+                cas=cas,
+                record=wrong_state_capture,
+                lease=lease,
+                actor="formal-session-test",
+            )
             verified_result = _issue_verified_formal_session_result(
                 session_id=session_id,
                 attempt_id=attempt_id,
@@ -1557,6 +1619,23 @@ class FormalSessionContractTests(unittest.TestCase):
                     linked_result_digest=wrong_kind_result_digest,
                     linked_capture=wrong_kind_capture,
                 ),
+                "wrong_attempt_state": terminal_payload_for_capture(
+                    linked_attempt_id=wrong_state_attempt_id,
+                    linked_result_digest=wrong_state_result_digest,
+                    linked_capture=wrong_state_capture,
+                ),
+                **{
+                    label: terminal_payload_for_capture(
+                        linked_attempt_id=linked_attempt_id,
+                        linked_result_digest=linked_result_digest,
+                        linked_capture=linked_capture,
+                    )
+                    for label, (
+                        linked_attempt_id,
+                        linked_result_digest,
+                        linked_capture,
+                    ) in isolated_mismatch_captures.items()
+                },
             }
             terminal_dependencies = _terminal_dependency_heads(
                 store,
