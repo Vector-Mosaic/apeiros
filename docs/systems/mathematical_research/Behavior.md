@@ -556,7 +556,8 @@ server with no listener. It exposes exactly two read-only tools:
 - `mathematical_research.validate_remote_attempt` interprets one exact retained
   profile-v1/operational-v2 remote-attempt evidence identity and reports only
   finite software evidence. It does not accept the source-present
-  profile-v2/operational-v3 `rh_store_focused` family.
+  profile-v2/operational-v3 `rh_store_focused` or
+  profile-v3/operational-v4 Store scale/SYS-CI families.
 
 Callers cannot select an executable, command, root, path, environment,
 provider, output, or qualification write. The adapter uses a fixed executable

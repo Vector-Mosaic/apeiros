@@ -15,6 +15,18 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+_ROOT6_PUBLIC_RETRIEVAL_SCALE_FLAG = (
+    "--root6-public-retrieval-scale-qualification"
+)
+_ROOT6_PUBLIC_RETRIEVAL_SCALE_CLI_OPT_IN = (
+    __name__ == "__main__"
+    and _ROOT6_PUBLIC_RETRIEVAL_SCALE_FLAG in sys.argv[1:]
+)
+_ROOT6_PUBLIC_RETRIEVAL_SCALE_ENABLED = (
+    _ROOT6_PUBLIC_RETRIEVAL_SCALE_CLI_OPT_IN
+    or os.environ.get("RH_ROOT6_PUBLIC_RETRIEVAL_SCALE_QUALIFICATION") == "1"
+)
+
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 TEST_ROOT = Path(__file__).resolve().parent
 for path in (PACKAGE_ROOT, TEST_ROOT):
@@ -1761,7 +1773,7 @@ class RootRetrievalTests(unittest.TestCase):
         )
 
     @unittest.skipUnless(
-        os.environ.get("RH_ROOT6_PUBLIC_RETRIEVAL_SCALE_QUALIFICATION") == "1",
+        _ROOT6_PUBLIC_RETRIEVAL_SCALE_ENABLED,
         "explicit non-default native root6 public retrieval scale qualification",
     )
     def test_native_root6_public_retrieval_scale_qualification(self):
@@ -1770,7 +1782,7 @@ class RootRetrievalTests(unittest.TestCase):
         One staged native schema10/root6 workspace supplies the same Branch
         corpus to inventory, search, changes-since-checkpoint, and hooks.  A
         parallel Capture corpus exercises the route-specific coverage seek.
-        The explicit environment gate keeps roughly sixty-five thousand
+        The explicit opt-in gate keeps roughly sixty-five thousand
         semantic continuation requests out of ordinary local and CI runs.
         """
 
@@ -3809,4 +3821,10 @@ class RootRetrievalContractTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(
+        argv=[
+            argument
+            for argument in sys.argv
+            if argument != _ROOT6_PUBLIC_RETRIEVAL_SCALE_FLAG
+        ]
+    )

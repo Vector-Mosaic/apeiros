@@ -745,8 +745,10 @@ The remote interpreters classify exact retained finite evidence only.
 The current remote-attempt interpreter accepts the live-accepted
 profile-version-1/operational-version-2 research family. The separate
 profile-version-2 `rh_store_focused` route emits operational version-3 evidence;
-Workstation collection validation of that evidence is not Math-owned
-interpretation, and no profile-version-2 live acceptance is currently claimed.
+profile version 3 adds only `rh_store_retrieval_scale` and `rh_store_sys_ci`
+under operational version 4. Workstation collection validation of either later
+family is not Math-owned interpretation, and no profile-version-2 or
+profile-version-3 live acceptance is currently claimed.
 
 The local stdio MCP server exposes exactly:
 
@@ -770,6 +772,12 @@ Strategy-selected formal Attempts and cannot establish a theorem or RH.
 The Store-focused profile similarly owns only one fixed repository regression
 target; it is not a shell, arbitrary test selector, Mission operation, or
 mathematical evidence promotion route.
+The profile-version-3 family similarly owns only the fixed opt-in native root6
+public retrieval scale target and canonical Mathematical Research `SYS-CI`.
+It accepts no caller command, checker path, argv, environment, working
+directory, timeout, or collection path. `rh_store_sys_ci` is Python
+Mathematical Research integration only; it does not qualify the TypeScript
+Mission Host runtime or establish any theorem or RH status.
 
 ## Compatibility and proof-strength boundary
 
