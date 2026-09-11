@@ -680,8 +680,10 @@ old writer/coordinator meaning.
 The successor Strategy begins launchable and selects one genuine opening
 investigation: a real public source lookup, a useful deterministic computation,
 and an independent delegated check must be interpreted and synthesized. Its
-handoff condition is then to record Strategy and checkpoint while keeping
-`mission_continuation=continue` whenever productive research remains. This is
+immutable successor-v1 handoff text remains retained only for exact migration
+and replay. Every current ordinary Strategy handoff records
+`mission_continuation=continue`, including redirect or no presently productive
+route; only the exact admitted-result reaction may record `closeout`. This is
 part of the research bet's continuation meaning, not a token, time, epoch,
 worker, or activity budget.
 
