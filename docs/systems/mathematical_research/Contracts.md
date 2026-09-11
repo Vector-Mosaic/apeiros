@@ -759,7 +759,7 @@ profile-version-3 live acceptance is currently claimed.
 The separate Workstation-owned operational-v5 Host/Core contract adds exactly
 two selector-local jobs. `rh_host_core_focused` selects the fixed
 `RH-HOST-CORE-CONSOLIDATED` target, while
-`rh_checkpoint_source_recovery_native` validates the fixed root-custodied
+`rh_checkpoint_source_recovery_native` validates the fixed transient root-origin
 native checkpoint-source recovery result. Both preserve the qualified Python
 closure and bind one sealed Node/pnpm environment. Neither is a Mathematical
 Research-owned profile, neither is accepted by the Mathematical Research
