@@ -757,13 +757,14 @@ family is not Math-owned interpretation, and no profile-version-2 or
 profile-version-3 live acceptance is currently claimed.
 
 The separate Workstation-owned operational-v5 Host/Core contract adds exactly
-two selector-local jobs. `rh_host_core_focused` selects the fixed
-`RH-HOST-CORE-CONSOLIDATED` target, while
+three selector-local jobs. `rh_host_core_focused` selects the fixed
+`RH-HOST-CORE-CONSOLIDATED` target; `rh_compute_control_focused` selects the
+fixed `RH-COMPUTE-CONTROL-FOCUSED` target; while
 `rh_checkpoint_source_recovery_native` validates the fixed transient root-origin
-native checkpoint-source recovery result. Both preserve the qualified Python
-closure and bind one sealed Node/pnpm environment. Neither is a Mathematical
-Research-owned profile, neither is accepted by the Mathematical Research
-remote interpreter, and neither can change Mission or mathematical state.
+native checkpoint-source recovery result. All three preserve the qualified
+Python closure and bind one sealed Node/pnpm environment. None is a
+Mathematical Research-owned profile, none is accepted by the Mathematical
+Research remote interpreter, and none can change Mission or mathematical state.
 
 The local stdio MCP server exposes exactly:
 
@@ -793,9 +794,9 @@ It accepts no caller command, checker path, argv, environment, working
 directory, timeout, or collection path. `rh_store_sys_ci` is Python
 Mathematical Research integration only; it does not qualify the TypeScript
 Mission Host runtime or establish any theorem or RH status.
-The separate operational-v5 `rh_host_core_focused` and
-`rh_checkpoint_source_recovery_native` jobs are Workstation-owned finite
-software and recovery verification. Their results are not Mathematical
+The separate operational-v5 `rh_host_core_focused`,
+`rh_compute_control_focused`, and `rh_checkpoint_source_recovery_native` jobs
+are Workstation-owned finite software and recovery verification. Their results are not Mathematical
 Research interpretation, Admission, proof evidence, or an RH-status change.
 
 ## Compatibility and proof-strength boundary

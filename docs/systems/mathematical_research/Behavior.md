@@ -563,7 +563,8 @@ server with no listener. It exposes exactly two read-only tools:
   finite software evidence. It does not accept the source-present
   profile-v2/operational-v3 `rh_store_focused` or
   profile-v3/operational-v4 Store scale/SYS-CI families, and it does not accept
-  the Workstation-owned operational-v5 Host/Core family.
+  the Workstation-owned operational-v5 Host/Core, compute-control, or native
+  recovery selectors.
 
 Callers cannot select an executable, command, root, path, environment,
 provider, output, or qualification write. The adapter uses a fixed executable
