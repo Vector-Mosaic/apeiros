@@ -606,7 +606,21 @@ readback, issue a source-incarnation fence, or authorize takeover.
 
 [Private operational or separate-project material omitted.]
 
-[Private operational or separate-project material omitted.]
+The ordinary Workstation recovery transaction selects one exact retained ASR
+generation, authenticates its complete receipt/ciphertext/decrypted package
+before effect, then streams a second GnuPG pass directly into the fixed Host
+command. If the source-nested BackupSet remains, the Host validates the stream
+without duplication and root-protects the old source. If that BackupSet or the
+entire source tree is absent, the Host publishes only one fixed transient
+import, authenticates the absent source path through root-owned ancestors, and
+passes that materialization to the same release owner. Before restore or
+takeover, Core re-verifies the complete portable BackupSet and authenticates its
+canonical binding against the exact installed executing-release archive.
+Successful imported recovery removes its transient bytes through the same fixed
+`.pending` cleanup custody; exact replay handles interruption. The route
+preserves Host selection/binding, provider, service-start, canonical state, the
+retained local generation, and any present source. Installed readback, actual
+fence issuance, and exact-source qualification remain separate evidence.
 
 `protect_portable_backup_materialization` validates one plain independent
 direct-child tree before setting its read-only protection. On Windows this
@@ -640,6 +654,15 @@ This is a compatibility requirement, not evidence of inspecting that production
 copy in the local tranche.
 
 [Private operational or separate-project material omitted.]
+
+The public stopped `prepare-store-root6-prerequisites` owner composes the
+existing backup/migration owners without adding state: it quiesces the exact
+current writer, checkpoints and normalizes the live SQLite source to DELETE
+journal mode, creates or revalidates the exact source BackupSet, performs or
+reissues the exact offline migration, and creates or revalidates the target
+BackupSet. The same source, migration, and target identities are required on
+replay. The live database physical identity, selected/bound source release,
+Host state, provider, and canonical state remain unchanged.
 
 The local 9→10 migration uses the existing offline preparation, execution,
 rebackup, and portable verification owners. It requires a fully verified,

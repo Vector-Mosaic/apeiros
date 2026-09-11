@@ -50,6 +50,7 @@ from research_core.migration_executor import (  # noqa: E402
     MigrationExecutionError,
     _read_only_logical_digest,
     _reissue_validated_offline_migration_result,
+    execute_offline_migration,
 )
 from research_core.evidence_store import EvidenceCAS, IntegrityFreeze  # noqa: E402
 from research_core.mission_operation_contract import (  # noqa: E402
@@ -90,7 +91,11 @@ from research_core.mission_attempt_runtime import (  # noqa: E402
 )
 from research_core.research_model import deep_thaw  # noqa: E402
 from research_core.validator import _schema_violations  # noqa: E402
-from research_core.workspace_paths import WorkspacePathError, WorkspacePaths  # noqa: E402
+from research_core.workspace_paths import (  # noqa: E402
+    WorkspacePathError,
+    WorkspacePaths,
+    attest_current_principal,
+)
 from research_core.workspace_recovery import (  # noqa: E402
     BACKUP_ID_RE,
     RecoveryError,
@@ -102,6 +107,7 @@ from research_core.workspace_recovery import (  # noqa: E402
     create_installed_current_backup,
     inspect_installed_current_backup,
     prepare_offline_migration,
+    rebackup_verified_offline_migration,
     verify_portable_backup_set,
     verify_backup_set,
 )
@@ -162,6 +168,12 @@ STORE_ROOT6_TRANSITION_PREPARATION_SCHEMA_VERSION = (
 )
 STORE_ROOT6_TRANSITION_RUNTIME_READY_SCHEMA_VERSION = (
     "mathematical_research.store_root6_transition_runtime_ready.v1"
+)
+STORE_ROOT6_PREREQUISITES_OWNER_REQUEST_SCHEMA_VERSION = (
+    "mathematical_research.store_root6_prerequisites_owner_request.v1"
+)
+STORE_ROOT6_PREREQUISITES_RESULT_SCHEMA_VERSION = (
+    "mathematical_research.store_root6_prerequisites.v1"
 )
 CHECKPOINT_SOURCE_TAKEOVER_OWNER_REQUEST_SCHEMA_VERSION = (
     "mathematical_research.portable_checkpoint_source_takeover_owner_request.v1"
@@ -473,6 +485,13 @@ def _usage_contract() -> dict[str, Any]:
                 ),
             },
             {
+                "name": "owner-prepare-store-root6-prerequisites",
+                "side_effects": (
+                    "quiesce and seal the stopped schema9/root5 Store, then publish "
+                    "one source BackupSet, its exact offline migration, and one target BackupSet"
+                ),
+            },
+            {
                 "name": "owner-prepare-store-root6-transition",
                 "side_effects": (
                     "verify one exact passed schema9/root5 to schema10/root6 "
@@ -710,6 +729,10 @@ def _parser() -> argparse.ArgumentParser:
     asr0a_inspect.add_argument("--request", required=True)
     asr0a_finalize = subparsers.add_parser("owner-finalize-asr0a-source")
     asr0a_finalize.add_argument("--request", required=True)
+    root6_prerequisites = subparsers.add_parser(
+        "owner-prepare-store-root6-prerequisites"
+    )
+    root6_prerequisites.add_argument("--request", required=True)
     root6_prepare = subparsers.add_parser("owner-prepare-store-root6-transition")
     root6_prepare.add_argument("--request", required=True)
     root6_runtime = subparsers.add_parser("owner-open-store-root6-runtime")
@@ -1314,6 +1337,335 @@ def _validate_store_root6_generations(source: Any, target: Any) -> None:
         )
 
 
+def _store_root6_prerequisite_paths(request: Mapping[str, Any]) -> WorkspacePaths:
+    workspace_text = _require_exact_text(
+        request["workspace_root"], location="request.workspace_root"
+    )
+    requested_workspace = Path(workspace_text)
+    fixed_workspace = MISSION_STATE_ROOT / "projects" / DOT6_MISSION_ID
+    if not requested_workspace.is_absolute() or requested_workspace.is_symlink():
+        raise ValueError(
+            "Store root6 prerequisite workspace must be one absolute non-symlink path"
+        )
+    paths = WorkspacePaths.from_root(fixed_workspace)
+    paths.revalidate_physical(require_root=True, require_database=True)
+    if requested_workspace.resolve(strict=True) != paths.root:
+        raise ValueError(
+            "Store root6 prerequisite request differs from the fixed Workspace path"
+        )
+    return paths
+
+
+def _quiesce_and_seal_store_root6_source(
+    *,
+    paths: WorkspacePaths,
+    mission_id: str,
+) -> tuple[WorkspaceStore, Mapping[str, Any], str]:
+    """Close the exact stopped writer and durably normalize its SQLite image."""
+
+    MissionInterface.open(
+        paths.root,
+        expected_project_id=DOT6_PROJECT_ID,
+        expected_mission_id=mission_id,
+    )
+    store = WorkspaceStore.open(paths, expected_project_id=DOT6_PROJECT_ID)
+    metadata = dict(store.read_metadata())
+    if (
+        int(metadata["schema_version"]) != 9
+        or int(metadata["root_digest_version"]) != 5
+        or str(metadata["operating_mode"]) != "mission_runtime"
+    ):
+        raise ValueError(
+            "Store root6 prerequisites require the exact schema9/root5 Mission source"
+        )
+    lifecycle = str(metadata["lifecycle"])
+    current_writer_epoch = metadata["current_writer_epoch"]
+    if (lifecycle == RecoveryLifecycle.ACTIVE.value) != (
+        current_writer_epoch is not None
+    ):
+        raise ValueError("Store root6 source writer state is inconsistent")
+    if lifecycle == RecoveryLifecycle.ACTIVE.value:
+        lease = store.reissue_writer_lease(attest_current_principal())
+        metadata = dict(store.read_metadata())
+        store.release_writer(
+            lease,
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=str(
+                metadata["canonical_authority_digest"]
+            ),
+            lifecycle=RecoveryLifecycle.QUIESCED.value,
+        )
+    elif not (
+        lifecycle == RecoveryLifecycle.QUIESCED.value
+        and current_writer_epoch is None
+    ):
+        raise ValueError(
+            "Store root6 prerequisites require the current writer or its exact quiesced replay"
+        )
+
+    store = WorkspaceStore.open(paths, expected_project_id=DOT6_PROJECT_ID)
+    sealed_metadata = dict(store.read_metadata())
+    if (
+        str(sealed_metadata["lifecycle"]) != RecoveryLifecycle.QUIESCED.value
+        or sealed_metadata["current_writer_epoch"] is not None
+    ):
+        raise ValueError("Store root6 source writer did not become exactly quiesced")
+    logical_sha256 = _read_only_logical_digest(paths.database)
+    journal_mode = _sqlite_journal_mode(paths.database)
+    if journal_mode == "wal":
+        checkpoint = store.checkpoint_wal(
+            mode="TRUNCATE",
+            expected_project_commit=int(sealed_metadata["current_project_commit"]),
+            expected_root_digest=str(sealed_metadata["current_root_digest"]),
+            expected_canonical_authority_digest=str(
+                sealed_metadata["canonical_authority_digest"]
+            ),
+        )
+        if checkpoint[0] != 0 or checkpoint[2] < checkpoint[1]:
+            raise ValueError("Store root6 source WAL did not checkpoint completely")
+        connection = sqlite3.connect(
+            str(paths.database), isolation_level=None, timeout=0
+        )
+        try:
+            connection.execute("PRAGMA busy_timeout=0")
+            connection.execute("PRAGMA synchronous=FULL")
+            selected = connection.execute("PRAGMA journal_mode=DELETE").fetchone()
+            if selected is None or str(selected[0]).lower() != "delete":
+                raise ValueError("Store root6 source did not enter DELETE journal mode")
+        finally:
+            connection.close()
+    elif journal_mode != "delete":
+        raise ValueError("Store root6 source has an unsupported journal mode")
+    _require_standalone_sqlite(paths.database, location="Store root6 live source")
+    with paths.database.open("rb+") as stream:
+        os.fsync(stream.fileno())
+    _fsync_directory(paths.root)
+
+    store = WorkspaceStore.open(paths, expected_project_id=DOT6_PROJECT_ID)
+    final_metadata = dict(store.read_metadata())
+    sealed_logical_sha256 = _read_only_logical_digest(paths.database)
+    if (
+        final_metadata != sealed_metadata
+        or sealed_logical_sha256 != logical_sha256
+        or _sqlite_journal_mode(paths.database) != "delete"
+    ):
+        raise ValueError("Store root6 source changed while it was being sealed")
+    return store, final_metadata, sealed_logical_sha256
+
+
+def _run_owner_prepare_store_root6_prerequisites(
+    arguments: argparse.Namespace,
+    options: Mapping[str, str | None],
+) -> Mapping[str, Any]:
+    verb = "owner-prepare-store-root6-prerequisites"
+    _require_private_store_root6_invocation(options, verb=verb)
+    request = _read_request(arguments.request)
+    expected_keys = {
+        "schema_version",
+        "mission_id",
+        "workspace_root",
+        "source_release_sha",
+        "target_release_sha",
+        "source_backup_id",
+        "migration_id",
+        "target_backup_id",
+    }
+    if set(request) != expected_keys:
+        raise ValueError("Store root6 prerequisite request has the wrong closed shape")
+    if (
+        request["schema_version"]
+        != STORE_ROOT6_PREREQUISITES_OWNER_REQUEST_SCHEMA_VERSION
+    ):
+        raise ValueError("Store root6 prerequisite request schema is not current")
+    mission_id = _require_asr0a_mission(request["mission_id"])
+    paths = _store_root6_prerequisite_paths(request)
+    source_release_sha = _require_store_root6_release(
+        request["source_release_sha"], location="request.source_release_sha"
+    )
+    target_release_sha = _require_store_root6_release(
+        request["target_release_sha"], location="request.target_release_sha"
+    )
+    if source_release_sha == target_release_sha:
+        raise ValueError("Store root6 source and target releases must differ")
+    if _read_owner_release_commit() != target_release_sha:
+        raise ValueError(
+            "Store root6 prerequisite target differs from the executing installed release"
+        )
+    source_backup_id = _require_store_root6_identity(
+        request["source_backup_id"], location="request.source_backup_id"
+    )
+    migration_id = _require_store_root6_identity(
+        request["migration_id"], location="request.migration_id"
+    )
+    target_backup_id = _require_store_root6_identity(
+        request["target_backup_id"], location="request.target_backup_id"
+    )
+    if len({source_backup_id, migration_id, target_backup_id}) != 3:
+        raise ValueError("Store root6 prerequisite operation identities must differ")
+
+    try:
+        store, live_metadata, live_logical_sha256 = (
+            _quiesce_and_seal_store_root6_source(
+                paths=paths,
+                mission_id=mission_id,
+            )
+        )
+        source_path = paths.backups / source_backup_id
+        if os.path.lexists(source_path):
+            source, _source_report = inspect_installed_current_backup(
+                store=store,
+                backup_id=source_backup_id,
+                mission_id=mission_id,
+                project_id=DOT6_PROJECT_ID,
+                installed_release_root=REPO_ROOT,
+                executing_release_sha=target_release_sha,
+                require_quiesced_current=True,
+            )
+        else:
+            source, _source_report = create_installed_current_backup(
+                store=store,
+                cas=EvidenceCAS(paths),
+                backup_id=source_backup_id,
+                mission_id=mission_id,
+                project_id=DOT6_PROJECT_ID,
+                installed_release_root=REPO_ROOT,
+                executing_release_sha=target_release_sha,
+                require_quiesced_current=True,
+            )
+        source = verify_backup_set(source.path)
+        source_portable = verify_portable_backup_set(source.path)
+        source_store = source.manifest.store
+        source_database = source.path / source.manifest.sqlite_relative_path
+        if (
+            source_store.schema_version != int(live_metadata["schema_version"])
+            or source_store.root_digest_version
+            != int(live_metadata["root_digest_version"])
+            or source_store.operating_mode != str(live_metadata["operating_mode"])
+            or source_store.writer_lifecycle != str(live_metadata["lifecycle"])
+            or source_store.current_writer_epoch
+            != live_metadata["current_writer_epoch"]
+            or source_store.root_identity != str(live_metadata["root_identity"])
+            or source_store.project_commit_id
+            != int(live_metadata["current_project_commit"])
+            or source_store.project_root_digest
+            != str(live_metadata["current_root_digest"])
+            or source_store.transition_head
+            != live_metadata["transition_head_digest"]
+            or source_store.canonical_authority_digest
+            != str(live_metadata["canonical_authority_digest"])
+            or _read_only_logical_digest(source_database) != live_logical_sha256
+        ):
+            raise ValueError(
+                "Store root6 source BackupSet differs from the exact stopped live Store"
+            )
+        plan = prepare_offline_migration(
+            backup=source,
+            target_schema_version=10,
+            lifecycle=RecoveryLifecycle.QUIESCED,
+        )
+        migration = execute_offline_migration(
+            plan=plan,
+            backup=source,
+            migration_id=migration_id,
+            actor="rh_mission.store_root6_prerequisites",
+        )
+        target = rebackup_verified_offline_migration(
+            source_backup=source,
+            migration_result=migration,
+            backup_id=target_backup_id,
+            authority_repo_root=REPO_ROOT,
+            installed_release_sha=target_release_sha,
+        )
+        target = verify_backup_set(target.path)
+        target_portable = verify_portable_backup_set(target.path)
+        _validate_store_root6_generations(source, target)
+        _require_migrated_backup_match(
+            backup=target,
+            binding=target.manifest.store,
+            source_backup=source,
+            migration_result=migration,
+        )
+        if (
+            source.manifest.store.project_commit_id
+            != int(live_metadata["current_project_commit"])
+            or source.manifest.store.project_root_digest
+            != str(live_metadata["current_root_digest"])
+            or source.manifest.store.transition_head
+            != live_metadata["transition_head_digest"]
+            or migration.pre_logical_sha256 != live_logical_sha256
+            or (
+                source_portable.checkpoint_id,
+                source_portable.checkpoint_sha256,
+                source_portable.checkpoint_project_commit,
+            )
+            != (
+                target_portable.checkpoint_id,
+                target_portable.checkpoint_sha256,
+                target_portable.checkpoint_project_commit,
+            )
+            or _store_root6_cas_inventory_sha256(source)
+            != _store_root6_cas_inventory_sha256(target)
+            or _read_only_logical_digest(source_database)
+            != migration.pre_logical_sha256
+            or _read_only_logical_digest(
+                target.path / target.manifest.sqlite_relative_path
+            )
+            != migration.post_logical_sha256
+            or dict(store.read_metadata()) != live_metadata
+            or _read_only_logical_digest(paths.database) != live_logical_sha256
+            or _sqlite_journal_mode(paths.database) != "delete"
+            or _sqlite_journal_mode(
+                source_database
+            )
+            != "delete"
+            or _sqlite_journal_mode(
+                target.path / target.manifest.sqlite_relative_path
+            )
+            != "delete"
+        ):
+            raise ValueError(
+                "Store root6 prerequisite artifacts differ from the exact stopped source"
+            )
+    except (
+        MigrationExecutionError,
+        RecoveryError,
+        ValueError,
+        WorkspacePathError,
+        WorkspaceStoreError,
+        sqlite3.Error,
+    ) as exc:
+        raise MissionInterfaceError(
+            getattr(exc, "code", "store_root6_prerequisites_invalid"), str(exc)
+        ) from exc
+
+    return {
+        "schema_version": STORE_ROOT6_PREREQUISITES_RESULT_SCHEMA_VERSION,
+        "status": "prepared",
+        "mission_id": mission_id,
+        "workspace_root": str(paths.root),
+        "source_release_sha": source_release_sha,
+        "target_release_sha": target_release_sha,
+        "source_backup_id": source_backup_id,
+        "source_backup_manifest_sha256": source.manifest.manifest_sha256,
+        "migration_id": migration_id,
+        "migration_attempt_id": migration.attempt_id,
+        "migration_plan_sha256": migration.plan_sha256,
+        "target_backup_id": target_backup_id,
+        "target_backup_manifest_sha256": target.manifest.manifest_sha256,
+        "source_schema_version": source.manifest.store.schema_version,
+        "source_root_digest_version": source.manifest.store.root_digest_version,
+        "target_schema_version": target.manifest.store.schema_version,
+        "target_root_digest_version": target.manifest.store.root_digest_version,
+        "writer_lifecycle": source.manifest.store.writer_lifecycle,
+        "normalized_journal_mode": "delete",
+        "mission_start_effect": "none",
+        "release_selection_effect": "none",
+        "provider_effect": "none",
+        "canonical_effect": "none",
+    }
+
+
 def _publish_store_root6_exchange(
     *,
     paths: WorkspacePaths,
@@ -1775,6 +2127,7 @@ def _run_owner_recover_checkpoint_source(
         "backup_manifest_sha256",
         "source_incarnation",
         "command_id",
+        "backup_materialization",
     }
     if set(request) != expected_keys:
         raise ValueError("checkpoint-source recovery owner request has the wrong closed shape")
@@ -1815,8 +2168,21 @@ def _run_owner_recover_checkpoint_source(
     )
     if command_id != expected_command_id:
         raise ValueError("checkpoint-source recovery command identity is invalid")
+    backup_materialization = request["backup_materialization"]
+    if backup_materialization not in {"source", "imported"}:
+        raise ValueError(
+            "checkpoint-source recovery materialization must be source or imported"
+        )
     source_root = MISSION_STATE_ROOT / "projects" / mission_id
-    backup_directory = source_root / "backups" / backup_id
+    backup_directory = (
+        source_root / "backups" / backup_id
+        if backup_materialization == "source"
+        else MISSION_STATE_ROOT
+        / "checkpoint-source-import"
+        / mission_id
+        / "materialized"
+        / backup_id
+    )
     target_root = (
         MISSION_STATE_ROOT
         / "recovery"
@@ -1827,11 +2193,7 @@ def _run_owner_recover_checkpoint_source(
         result = deep_thaw(
             activate_portable_checkpoint_source_takeover_from_owner(
                 backup_directory=backup_directory,
-                source_root=(
-                    source_root
-                    if source_root.exists() and not source_root.is_symlink()
-                    else None
-                ),
+                source_root=source_root,
                 target_root=target_root,
                 installed_release_root=REPO_ROOT,
                 executing_release_sha=executing_release_sha,
@@ -3564,6 +3926,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             data = _run_owner_create_asr0a_backup(arguments, options, inspect_existing=True)
         elif verb == "owner-finalize-asr0a-source":
             data = _run_owner_finalize_asr0a_source(arguments, options)
+        elif verb == "owner-prepare-store-root6-prerequisites":
+            data = _run_owner_prepare_store_root6_prerequisites(arguments, options)
         elif verb == "owner-prepare-store-root6-transition":
             data = _run_owner_prepare_store_root6_transition(arguments, options)
         elif verb == "owner-open-store-root6-runtime":

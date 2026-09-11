@@ -2241,6 +2241,79 @@ def _verify_source_tree_write_exclusion(
     )
 
 
+def _verify_absent_source_path_write_exclusion(
+    source_root: Path,
+    *,
+    service_user: str,
+) -> str:
+    """Prove an absent fixed source cannot be recreated by the service owner."""
+
+    if os.path.lexists(source_root):
+        raise RecoveryError(
+            "trusted_source_control_not_fenced",
+            "the source path expected to be absent is present",
+        )
+    source_parent = source_root.parent
+    state_root = source_parent.parent
+    state_parent = state_root.parent
+    try:
+        parent = source_parent.resolve(strict=True)
+        resolved_state_root = state_root.resolve(strict=True)
+        resolved_state_parent = state_parent.resolve(strict=True)
+        checked = (resolved_state_parent, resolved_state_root, parent)
+        metadata = tuple(os.lstat(path) for path in checked)
+    except OSError as exc:
+        raise RecoveryError(
+            "trusted_source_control_invalid",
+            "the absent source parent cannot be authenticated",
+        ) from exc
+    if (
+        parent != source_parent.absolute()
+        or resolved_state_root != state_root.absolute()
+        or resolved_state_parent != state_parent.absolute()
+        or any(_is_reparse_point(path) for path in checked)
+        or any(not stat.S_ISDIR(item.st_mode) for item in metadata)
+        or any(item.st_uid != 0 or item.st_gid != 0 for item in metadata)
+        or any(stat.S_IMODE(item.st_mode) & 0o022 for item in metadata)
+    ):
+        raise RecoveryError(
+            "trusted_source_control_invalid",
+            "the absent source parent is redirected or is not one directory",
+        )
+    for path in checked:
+        result = subprocess.run(
+            [str(_POSIX_TEST), "-w", str(path)],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if result.stdout or result.stderr or result.returncode not in {0, 1}:
+            raise RecoveryError(
+                "trusted_source_control_invalid",
+                "service-principal absent-path exclusion readback failed",
+            )
+        if result.returncode == 0:
+            raise RecoveryError(
+                "trusted_source_control_not_fenced",
+                "source-unit principal can replace or recreate the absent source path",
+            )
+    if os.path.lexists(source_root):
+        raise RecoveryError(
+            "trusted_source_control_not_fenced",
+            "the absent source path reappeared during exclusion readback",
+        )
+    return _digest(
+        canonical_json_bytes(
+            {
+                "method": "posix_service_principal_absent_path_creation_denied",
+                "source_root": str(source_root.absolute()),
+                "service_user": service_user,
+                "checked_paths": [str(path) for path in checked],
+            }
+        )
+    )
+
+
 def _verify_trusted_source_control(
     backup: BackupSet,
     *,
@@ -2255,14 +2328,31 @@ def _verify_trusted_source_control(
             "source_incarnation_fence_unavailable",
             "legacy BackupSet has no current checkpoint-source incarnation",
         )
-    root = Path(source_root).resolve(strict=True)
-    paths = WorkspacePaths.from_root(root)
-    paths.revalidate_physical(require_root=True, require_database=True)
-    if paths.root_identity != source.source_root_identity:
+    requested_root = Path(source_root)
+    if not requested_root.is_absolute():
         raise RecoveryError(
-            "source_incarnation_fence_binding_mismatch",
-            "physical source root differs from the checkpoint-source incarnation",
+            "trusted_source_control_invalid",
+            "source-control readback requires one absolute source path",
         )
+    root = requested_root.absolute()
+    source_present = os.path.lexists(root)
+    if source_present:
+        try:
+            root = requested_root.resolve(strict=True)
+            if root != requested_root.absolute():
+                raise WorkspacePathError("source path is redirected")
+            paths = WorkspacePaths.from_root(root)
+            paths.revalidate_physical(require_root=True, require_database=True)
+        except (OSError, WorkspacePathError) as exc:
+            raise RecoveryError(
+                "trusted_source_control_invalid",
+                "the present source path is redirected or cannot be authenticated",
+            ) from exc
+        if paths.root_identity != source.source_root_identity:
+            raise RecoveryError(
+                "source_incarnation_fence_binding_mismatch",
+                "physical source root differs from the checkpoint-source incarnation",
+            )
     unit = _closed_source_unit_readback()
     principal = attest_current_principal()
     if (
@@ -2273,10 +2363,18 @@ def _verify_trusted_source_control(
             "source_incarnation_fence_binding_mismatch",
             "recovery process is not the exact disabled source-unit prior writer",
         )
-    exclusion_reference = _verify_source_tree_write_exclusion(
-        root,
-        service_user=str(unit["User"]),
-    )
+    if source_present:
+        exclusion_method = "posix_service_principal_tree_write_denied"
+        exclusion_reference = _verify_source_tree_write_exclusion(
+            root,
+            service_user=str(unit["User"]),
+        )
+    else:
+        exclusion_method = "posix_service_principal_absent_path_creation_denied"
+        exclusion_reference = _verify_absent_source_path_write_exclusion(
+            root,
+            service_user=str(unit["User"]),
+        )
     readback_reference = _digest(
         canonical_json_bytes(
             {
@@ -2303,9 +2401,7 @@ def _verify_trusted_source_control(
             else int(unit["TasksCurrent"])
         ),
         write_exclusion_source_incarnation=source.source_incarnation,
-        physical_write_exclusion_method=(
-            "posix_service_principal_tree_write_denied"
-        ),
+        physical_write_exclusion_method=exclusion_method,
         physical_write_exclusion_target=str(root),
         physical_write_exclusion_result="old_incarnation_cannot_start_or_write",
         verification_reference=readback_reference,
@@ -5158,6 +5254,7 @@ def create_installed_current_backup(
     installed_release_root: Path | str,
     executing_release_sha: str,
     checkpoint_source: WorkspaceCheckpointSource | None = None,
+    require_quiesced_current: bool = False,
     fault_hook: Any | None = None,
 ) -> tuple[BackupSet, InstalledCurrentBackupReport]:
     """Create one current BackupSet under authenticated installed-release authority."""
@@ -5191,6 +5288,11 @@ def create_installed_current_backup(
         raise RecoveryError(
             "checkpoint_source_binding_invalid",
             "installed backup requires the exact pending-bound claimed checkpoint source",
+        )
+    if checkpoint_source is not None and require_quiesced_current:
+        raise RecoveryError(
+            "checkpoint_source_binding_invalid",
+            "claimed checkpoint-source and ordinary quiesced-current modes are exclusive",
         )
     if (
         not isinstance(executing_release_sha, str)
@@ -5274,7 +5376,9 @@ def create_installed_current_backup(
             database,
             mission_id=mission_id,
             project_id=project_id,
-            require_quiesced_source=checkpoint_source is not None,
+            require_quiesced_source=(
+                checkpoint_source is not None or require_quiesced_current
+            ),
         )
         checkpoint_source_binding = (
             CheckpointSourceBinding.from_source(checkpoint_source)
@@ -5398,6 +5502,7 @@ def create_installed_current_backup(
 def inspect_installed_current_backup(
     *, store: WorkspaceStore, backup_id: str, mission_id: str, project_id: str,
     installed_release_root: Path | str, executing_release_sha: str,
+    require_quiesced_current: bool = False,
 ) -> tuple[BackupSet, InstalledCurrentBackupReport]:
     """Read an existing source-bound cut; never create, overwrite or claim a writer.
 
@@ -5419,11 +5524,18 @@ def inspect_installed_current_backup(
         verify_backup_set(store.paths.backups / backup_id)
     )
     manifest = backup.manifest
+    if require_quiesced_current and manifest.checkpoint_source is not None:
+        raise RecoveryError(
+            "checkpoint_source_binding_invalid",
+            "ordinary quiesced-current inspection rejects claimed checkpoint-source custody",
+        )
     metadata, checkpoint = _installed_current_snapshot_facts(
         backup.path / manifest.sqlite_relative_path,
         mission_id=mission_id,
         project_id=project_id,
-        require_quiesced_source=manifest.checkpoint_source is not None,
+        require_quiesced_source=(
+            manifest.checkpoint_source is not None or require_quiesced_current
+        ),
     )
     if manifest.checkpoint_source is not None:
         if manifest.checkpoint_source.mission_id != mission_id:
@@ -5502,6 +5614,7 @@ def _reconcile_existing_migrated_backup(
     migration_lease: HeldKernelLease,
     rebackup_lease: HeldKernelLease,
     authority_repo_root: Path,
+    installed_release_sha: str | None,
 ) -> BackupSet:
     from .migration_executor import OfflineMigrationResult
 
@@ -5535,17 +5648,51 @@ def _reconcile_existing_migrated_backup(
         source_backup=source_backup,
         migration_result=migration_result,
     )
-    verify_live_canonical_binding(source_backup.manifest.canonical, authority_repo_root)
-    verify_live_canonical_binding(existing.manifest.canonical, authority_repo_root)
+    _verify_rebackup_canonical_authority(
+        source_backup.manifest.canonical,
+        authority_repo_root,
+        installed_release_sha=installed_release_sha,
+    )
+    _verify_rebackup_canonical_authority(
+        existing.manifest.canonical,
+        authority_repo_root,
+        installed_release_sha=installed_release_sha,
+    )
     fresh = _verify_backup_set_semantic(verify_backup_set(final))
     if fresh != existing:
         raise RecoveryError(
             "rebackup_collision",
             "existing backup changed during lost-reply reconciliation",
         )
-    verify_live_canonical_binding(source_backup.manifest.canonical, authority_repo_root)
-    verify_live_canonical_binding(fresh.manifest.canonical, authority_repo_root)
+    _verify_rebackup_canonical_authority(
+        source_backup.manifest.canonical,
+        authority_repo_root,
+        installed_release_sha=installed_release_sha,
+    )
+    _verify_rebackup_canonical_authority(
+        fresh.manifest.canonical,
+        authority_repo_root,
+        installed_release_sha=installed_release_sha,
+    )
     return fresh
+
+
+def _verify_rebackup_canonical_authority(
+    binding: CanonicalBinding,
+    authority_repo_root: Path,
+    *,
+    installed_release_sha: str | None,
+) -> str:
+    """Preserve Git authority by default; opt into the installed archive owner."""
+
+    if installed_release_sha is None:
+        return verify_live_canonical_binding(binding, authority_repo_root)
+    verified, _bundle, _record = _verify_installed_release_canonical_archive(
+        binding,
+        authority_repo_root,
+        executing_release_sha=installed_release_sha,
+    )
+    return verified
 
 
 def _require_migrated_backup_match(
@@ -5594,6 +5741,7 @@ def rebackup_verified_offline_migration(
     migration_result: object,
     backup_id: str,
     authority_repo_root: Path | str,
+    installed_release_sha: str | None = None,
     fault_hook: Any | None = None,
 ) -> BackupSet:
     """Publish one migrated image through the existing bound-backup mechanism."""
@@ -5664,7 +5812,11 @@ def rebackup_verified_offline_migration(
             "requested backup identity is not one direct owning child",
         )
     authority_root = Path(authority_repo_root).resolve(strict=True)
-    verify_live_canonical_binding(verified_source.manifest.canonical, authority_root)
+    _verify_rebackup_canonical_authority(
+        verified_source.manifest.canonical,
+        authority_root,
+        installed_release_sha=installed_release_sha,
+    )
     with _acquire_rebackup_lease(
         paths,
         backup_id=backup_id,
@@ -5722,6 +5874,7 @@ def rebackup_verified_offline_migration(
                     migration_lease=migration_lease,
                     rebackup_lease=rebackup_lease,
                     authority_repo_root=authority_root,
+                    installed_release_sha=installed_release_sha,
                 )
             restore_test_root = _contained(
                 paths.recovery,
@@ -5755,9 +5908,10 @@ def rebackup_verified_offline_migration(
                             migration_result=migration_result,
                         )
                         manifested_stage_verified_locally = True
-                        verify_live_canonical_binding(
+                        _verify_rebackup_canonical_authority(
                             staged.manifest.canonical,
                             authority_root,
+                            installed_release_sha=installed_release_sha,
                         )
                         os.rename(stage, final)
                         _fsync_directory(paths.backups)
@@ -5770,6 +5924,7 @@ def rebackup_verified_offline_migration(
                             migration_lease=migration_lease,
                             rebackup_lease=rebackup_lease,
                             authority_repo_root=authority_root,
+                            installed_release_sha=installed_release_sha,
                         )
                 if stage_state is None:
                     stage.mkdir(mode=0o700)
@@ -5825,7 +5980,11 @@ def rebackup_verified_offline_migration(
                         "workspace_canonical_binding_invalid",
                         "migrated Store changed its canonical authority",
                     )
-                verify_live_canonical_binding(canonical, authority_root)
+                _verify_rebackup_canonical_authority(
+                    canonical,
+                    authority_root,
+                    installed_release_sha=installed_release_sha,
+                )
                 stage_cas = EvidenceCAS(WorkspacePaths.from_root(stage))
                 persisted = _load_persisted_backup_evidence(
                     stage / "workspace.sqlite3",
@@ -5853,7 +6012,11 @@ def rebackup_verified_offline_migration(
                         "rebackup_source_changed",
                         "migrated snapshot differs from its source authority",
                     )
-                verify_live_canonical_binding(canonical, authority_root)
+                _verify_rebackup_canonical_authority(
+                    canonical,
+                    authority_root,
+                    installed_release_sha=installed_release_sha,
+                )
                 return _publish_bound_backup_stage(
                     stage=stage,
                     final=final,
@@ -9128,19 +9291,27 @@ def activate_portable_checkpoint_source_takeover_from_owner(
                 "source_incarnation_fence_required",
                 "new or pre-commit takeover requires the live protected source root",
             )
-        source_path = Path(source_root).resolve(strict=True)
-        if (
-            source_path == target_path
-            or source_path in target_path.parents
-            or target_path in source_path.parents
-        ):
+        source_path = Path(source_root)
+        if not source_path.is_absolute():
             raise RecoveryError(
-                "restore_path_invalid", "source and successor roots must be disjoint"
+                "restore_path_invalid", "source root must be one absolute path"
             )
+        source_path = source_path.absolute()
         verification = _verify_trusted_source_control(
             verified,
             source_root=source_path,
         )
+        authenticated_source = Path(
+            verification.physical_write_exclusion_target
+        )
+        if (
+            authenticated_source == target_path
+            or authenticated_source in target_path.parents
+            or target_path in authenticated_source.parents
+        ):
+            raise RecoveryError(
+                "restore_path_invalid", "source and successor roots must be disjoint"
+            )
         return _issue_source_incarnation_fence(
             verified,
             trusted_control_verification=verification,
