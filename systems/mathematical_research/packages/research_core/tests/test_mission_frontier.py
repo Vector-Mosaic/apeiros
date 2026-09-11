@@ -623,24 +623,41 @@ class MissionFrontierTests(unittest.TestCase):
                 integrated_comparison="A researcher cannot stop the Mission runtime.",
             )
 
-    def test_historical_strategy_pause_remains_readable_but_not_writable(self) -> None:
-        legacy_store = FakeFrontierStore()
-        legacy_payload = deep_thaw(_neutral_strategy_payload())
-        legacy_payload["mission_continuation"] = "pause"
-        legacy_store.seed_strategy(legacy_payload)
+    def test_historical_strategy_pause_and_closeout_remain_readable_only(self) -> None:
+        for historical_continuation in ("pause", "closeout"):
+            legacy_store = FakeFrontierStore()
+            legacy_payload = deep_thaw(_neutral_strategy_payload())
+            legacy_payload["mission_continuation"] = historical_continuation
+            legacy_store.seed_strategy(legacy_payload)
 
-        persisted = read_mission_strategy_head(
-            legacy_store, mission_id="mission.rh"
-        )
-        self.assertEqual(persisted.record.document["mission_continuation"], "pause")
-        with self.assertRaisesRegex(ValueError, "external coordinator"):
+            persisted = read_mission_strategy_head(
+                legacy_store, mission_id="mission.rh"
+            )
+            self.assertEqual(
+                persisted.record.document["mission_continuation"],
+                historical_continuation,
+            )
+            with self.assertRaisesRegex(ValueError, "only continue"):
+                prepare_strategy_revision(
+                    legacy_store,
+                    project_id="project.rh",
+                    mission_id="mission.rh",
+                    strategy_id="strategy.rh",
+                    mission_continuation=historical_continuation,
+                    integrated_comparison=(
+                        "Historical terminal meaning remains readable without "
+                        "conferring new ordinary write authority."
+                    ),
+                )
+
+        with self.assertRaisesRegex(ValueError, "only continue"):
             prepare_strategy_revision(
-                legacy_store,
+                self.store,
                 project_id="project.rh",
                 mission_id="mission.rh",
                 strategy_id="strategy.rh",
-                mission_continuation="pause",
-                integrated_comparison="Do not author another runtime pause.",
+                mission_continuation="closeout",
+                integrated_comparison="Ordinary authoring cannot close the Mission.",
             )
 
     def test_strategy_semantic_reordering_is_store_noop(self) -> None:

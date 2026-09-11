@@ -72,6 +72,7 @@ _ATOMIC_WRITE_TEMP_RE = re.compile(
     r"\.pending$"
 )
 _LEGACY_STATE_TEMP_RE = re.compile(r"^\.migration_state\.json\.[0-9]+\.tmp$")
+_MAX_ATTEMPT_NUMBER = 9999
 _MIGRATION_RESULT_ISSUER_TOKEN = object()
 _MIGRATION_RESULT_ISSUER_SECRET = os.urandom(32)
 
@@ -292,10 +293,10 @@ def _replace_state(path: Path, payload: Mapping[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def _reconcile_atomic_write_temporaries(artifact: Path) -> None:
-    """Discard only unpublished files owned by this artifact's write protocol."""
+def _validated_atomic_write_temporaries(artifact: Path) -> tuple[Path, ...]:
+    """Identify only plain unpublished files owned by this artifact."""
 
-    removed = False
+    candidates: list[Path] = []
     try:
         for candidate in artifact.iterdir():
             if not (
@@ -309,12 +310,27 @@ def _reconcile_atomic_write_temporaries(artifact: Path) -> None:
                     "migration atomic-write temporary is not a plain file",
                     artifact=artifact,
                 )
-            candidate.unlink()
-            removed = True
-        if removed:
-            _fsync_directory(artifact)
+            candidates.append(candidate)
     except MigrationExecutionError:
         raise
+    except OSError as exc:
+        raise MigrationExecutionError(
+            "migration_artifact_invalid",
+            "migration atomic-write temporary could not be inspected",
+            artifact=artifact,
+        ) from exc
+    return tuple(candidates)
+
+
+def _reconcile_atomic_write_temporaries(artifact: Path) -> None:
+    """Discard only unpublished files owned by this artifact's write protocol."""
+
+    candidates = _validated_atomic_write_temporaries(artifact)
+    try:
+        for candidate in candidates:
+            candidate.unlink()
+        if candidates:
+            _fsync_directory(artifact)
     except OSError as exc:
         raise MigrationExecutionError(
             "migration_artifact_invalid",
@@ -707,7 +723,7 @@ def _prepare_artifact(
             "migration artifact is not safely retryable",
             artifact=artifact,
         )
-    _reconcile_atomic_write_temporaries(artifact)
+    _validated_atomic_write_temporaries(artifact)
     return database, state
 
 
@@ -878,6 +894,29 @@ def _attempt_receipts(
             artifact=artifact,
         )
     return started, outcomes
+
+
+def _source_attempt_receipt_status(
+    *,
+    started_receipts: Mapping[int, Mapping[str, Any]],
+    outcome_receipts: Mapping[int, Mapping[str, Any]],
+    source_logical_sha256: str,
+    source_schema_version: int,
+) -> tuple[bool, tuple[int, ...]]:
+    invalid_outcome = any(
+        not (
+            outcome.get("status") in {"failed", "interrupted_before_commit"}
+            and outcome.get("rollback_exact") is True
+            and outcome.get("pre_logical_sha256") == source_logical_sha256
+            and outcome.get("post_logical_sha256") == source_logical_sha256
+            and outcome.get("schema_version") == source_schema_version
+        )
+        for outcome in outcome_receipts.values()
+    )
+    missing_outcomes = tuple(
+        number for number in started_receipts if number not in outcome_receipts
+    )
+    return invalid_outcome, missing_outcomes
 
 
 @dataclass(frozen=True, slots=True)
@@ -1561,7 +1600,9 @@ def execute_offline_migration(
             verified=verified,
             plan_sha256=plan_sha256,
         )
+        attempt_number = len(started_receipts) + 1
         if state.get("status") == "passed":
+            _reconcile_atomic_write_temporaries(artifact)
             _reissue_validated_offline_migration_result(
                 migration_id=migration_id,
                 plan=plan,
@@ -1588,6 +1629,60 @@ def execute_offline_migration(
                 },
             )
             return result
+        if attempt_number > _MAX_ATTEMPT_NUMBER:
+            try:
+                exhausted_connection = open_snapshot_connection(database)
+                try:
+                    exhausted_inspection = _inspect_database(
+                        exhausted_connection,
+                        state=state,
+                        plan=plan,
+                        verified=verified,
+                        plan_sha256=plan_sha256,
+                        allow_sealed_delete=(
+                            connection_profile(exhausted_connection).journal_mode
+                            == "delete"
+                        ),
+                    )
+                finally:
+                    exhausted_connection.close()
+            except MigrationExecutionError:
+                raise
+            except Exception as exc:
+                raise MigrationExecutionError(
+                    "migration_reconciliation_required",
+                    "exhausted migration attempt sequence could not be classified",
+                    artifact=artifact,
+                ) from exc
+            if exhausted_inspection.classification == "exact_source":
+                invalid_outcome, missing_outcomes = _source_attempt_receipt_status(
+                    started_receipts=started_receipts,
+                    outcome_receipts=outcome_receipts,
+                    source_logical_sha256=str(state["source_logical_sha256"]),
+                    source_schema_version=plan.current_schema_version,
+                )
+                if invalid_outcome or (
+                    missing_outcomes
+                    and missing_outcomes != (len(started_receipts),)
+                ):
+                    raise MigrationExecutionError(
+                        "migration_reconciliation_required",
+                        "attempt receipts do not agree with the exact source image",
+                        artifact=artifact,
+                    )
+                raise MigrationExecutionError(
+                    "migration_attempt_limit_reached",
+                    "migration attempt sequence exhausted its fixed four-digit identity space",
+                    artifact=artifact,
+                )
+            if exhausted_inspection.classification != "exact_commit":
+                raise MigrationExecutionError(
+                    "migration_reconciliation_required",
+                    "exhausted migration artifact is neither the exact source nor the exact committed target",
+                    artifact=artifact,
+                )
+
+        _reconcile_atomic_write_temporaries(artifact)
         connection = _connect_workspace(database)
         inspection = _inspect_database(
             connection,
@@ -1723,18 +1818,11 @@ def execute_offline_migration(
         _seal_database(connection, artifact=artifact)
         connection.close()
         source_logical_sha256 = inspection.logical_sha256
-        invalid_outcome = any(
-            not (
-                outcome.get("status") in {"failed", "interrupted_before_commit"}
-                and outcome.get("rollback_exact") is True
-                and outcome.get("pre_logical_sha256") == source_logical_sha256
-                and outcome.get("post_logical_sha256") == source_logical_sha256
-                and outcome.get("schema_version") == plan.current_schema_version
-            )
-            for outcome in outcome_receipts.values()
-        )
-        missing_outcomes = tuple(
-            number for number in started_receipts if number not in outcome_receipts
+        invalid_outcome, missing_outcomes = _source_attempt_receipt_status(
+            started_receipts=started_receipts,
+            outcome_receipts=outcome_receipts,
+            source_logical_sha256=source_logical_sha256,
+            source_schema_version=plan.current_schema_version,
         )
         if invalid_outcome or (
             missing_outcomes and missing_outcomes != (len(started_receipts),)
@@ -1786,7 +1874,6 @@ def execute_offline_migration(
             }
             _replace_state(artifact / "migration_state.json", state)
 
-        attempt_number = len(started_receipts) + 1
         attempt_id = f"{migration_id}.attempt.{attempt_number:04d}"
         started_at = _now()
         started_path = artifact / f"attempt-{attempt_number:04d}.started.json"

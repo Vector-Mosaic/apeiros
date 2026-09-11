@@ -82,12 +82,12 @@ _STRATEGY_STORE_KEYS = {
 _GENEALOGY = {"split_from", "merge_of", "successor_of", "supersedes"}
 _ATTENTION = {"active", "available", "dormant", "superseded"}
 _OPPORTUNITY_RELATION = {"alternative", "complement"}
-# Historical Strategy revisions may contain ``pause`` and must remain readable.
-# New research-owned Strategy writes cannot control the Mission process
-# lifecycle; only productive continuation or semantic closeout are authored
-# here. Runtime stop/suspend authority belongs to the external coordinator.
+# Historical Strategy revisions may contain ``pause`` or an unsolved
+# ``closeout`` and must remain readable.  Ordinary Executive Strategy authoring
+# records only productive continuation.  The exact admitted-result reaction is
+# prepared through the private closeout path and is enforced again by Store.
 _MISSION_CONTINUATION = {"continue", "pause", "closeout"}
-_WRITABLE_MISSION_CONTINUATION = {"continue", "closeout"}
+_WRITABLE_MISSION_CONTINUATION = {"continue"}
 _FORMAL_REQUEST_PURPOSE = {"targeted_falsification", "targeted_verification"}
 _FORMAL_REQUEST_KEYS = {"purpose", "context_ref"}
 _SELECTED_BET_KEYS = {"bet", "discriminator", "owner_refs"}
@@ -805,21 +805,91 @@ def prepare_strategy_revision(
     revival_conditions: Sequence[Mapping[str, Any]] = (),
     owner_refs: Sequence[Mapping[str, Any]] = (),
 ) -> PreparedStrategyRevision:
-    """Prepare a revision of the one existing Mission-wide Strategy."""
+    """Prepare an ordinary continuation of the Mission-wide Strategy."""
+
+    return _prepare_strategy_revision(
+        store,
+        project_id=project_id,
+        mission_id=mission_id,
+        strategy_id=strategy_id,
+        mission_continuation=mission_continuation,
+        integrated_comparison=integrated_comparison,
+        causal_inputs=causal_inputs,
+        serious_opportunities=serious_opportunities,
+        selected_bets=selected_bets,
+        attention_actions=attention_actions,
+        context_treatment=context_treatment,
+        creativity_treatment=creativity_treatment,
+        reconsideration_conditions=reconsideration_conditions,
+        reversal_conditions=reversal_conditions,
+        revival_conditions=revival_conditions,
+        owner_refs=owner_refs,
+        required_continuation="continue",
+    )
+
+
+def _prepare_admitted_result_closeout_strategy_revision(
+    store: Any,
+    **strategy_fields: Any,
+) -> PreparedStrategyRevision:
+    """Prepare the internal Strategy reaction to an exact admitted result.
+
+    This helper does not confer authority.  Store re-derives the current exact
+    admitted-result projection inside the same transaction as the write.
+    """
+
+    return _prepare_strategy_revision(
+        store,
+        **strategy_fields,
+        required_continuation="closeout",
+    )
+
+
+def _prepare_strategy_revision(
+    store: Any,
+    *,
+    project_id: str,
+    mission_id: str,
+    strategy_id: str,
+    mission_continuation: str,
+    integrated_comparison: str,
+    causal_inputs: Sequence[Mapping[str, Any]] = (),
+    serious_opportunities: Sequence[Mapping[str, Any]] = (),
+    selected_bets: Sequence[Mapping[str, Any]] = (),
+    attention_actions: Sequence[Mapping[str, Any]] = (),
+    context_treatment: Sequence[Mapping[str, Any]] = (),
+    creativity_treatment: Sequence[Mapping[str, Any]] = (),
+    reconsideration_conditions: Sequence[Mapping[str, Any]] = (),
+    reversal_conditions: Sequence[Mapping[str, Any]] = (),
+    revival_conditions: Sequence[Mapping[str, Any]] = (),
+    owner_refs: Sequence[Mapping[str, Any]] = (),
+    required_continuation: str,
+) -> PreparedStrategyRevision:
+    """Prepare one Strategy revision for its exact internal authority lane."""
 
     current = read_mission_strategy_head(store, mission_id=mission_id)
     if current.record.document["strategy_id"] != strategy_id:
         raise ValueError("record_strategy cannot mint or select a different Strategy id")
     if current.record.document["project_id"] != project_id:
         raise ValueError("Mission-wide Strategy belongs to another project")
+    if required_continuation not in {"continue", "closeout"}:
+        raise ValueError("Strategy preparation authority is unsupported")
+    writable_continuations = (
+        _WRITABLE_MISSION_CONTINUATION
+        if required_continuation == "continue"
+        else {"closeout"}
+    )
     if (
         not isinstance(mission_continuation, str)
-        or mission_continuation not in _WRITABLE_MISSION_CONTINUATION
+        or mission_continuation not in writable_continuations
     ):
+        if required_continuation == "continue":
+            raise ValueError(
+                "ordinary Mission-wide Strategy revisions support only continue; "
+                "pause and unsolved closeout remain historical readback"
+            )
         raise ValueError(
-            "new Mission-wide Strategy revisions support only continue or "
-            "closeout; pause is historical readback, while runtime stop and "
-            "suspension belong to the external coordinator"
+            "the admitted-result Strategy path supports only exact closeout"
         )
     record = _strategy_record(
         {

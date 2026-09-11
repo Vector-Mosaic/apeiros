@@ -7,11 +7,14 @@ this module intentionally exposes no public raw-SQL mutation hook.
 from __future__ import annotations
 
 import base64
+import ctypes
+import errno
 import hashlib
 import hmac
 import os
 import re
 import sqlite3
+import stat
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -103,6 +106,7 @@ from .workspace_paths import (
     normalize_logical_path,
     stable_principal_owner_binding,
 )
+from .workspace_operation_lease import KernelLeaseError, acquire_kernel_lease
 from .workspace_schema import (
     APPLICATION_VERSION,
     LEGACY_MISSION_RUNTIME_APPLICATION_VERSION,
@@ -138,6 +142,14 @@ if TYPE_CHECKING:
     from .workspace_recovery import TakeoverPermit
 
 
+_CHECKPOINT_SOURCE_LOCK = ".checkpoint-source.lock"
+_CHECKPOINT_SOURCE_STAGE = ".checkpoint-source-stage.sqlite3"
+_CHECKPOINT_SOURCE_LATEST = ".checkpoint-source-latest.sqlite3"
+_CHECKPOINT_SOURCE_CLAIMED = ".checkpoint-source-claimed.sqlite3"
+_TAKEOVER_UNSEAL_MARKER = ".takeover-unseal.json"
+_CHECKPOINT_SOURCE_CLAIM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
 class WorkspaceStoreError(RuntimeError):
     """Base error for the workspace persistence boundary."""
 
@@ -152,6 +164,29 @@ class WorkspaceNotInitializedError(WorkspaceStoreError):
 
 class WorkspaceIntegrityError(WorkspaceStoreError):
     pass
+
+
+class CheckpointSourceError(WorkspaceStoreError):
+    """Stable operational failure from the bounded checkpoint-source owner."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class CheckpointSourceReacquisitionError(CheckpointSourceError):
+    """The only handoff failure that may leave the live Store without a writer."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        capture_failure_code: str | None,
+        published_source: "WorkspaceCheckpointSource | None",
+    ) -> None:
+        super().__init__("checkpoint_source_reacquisition_failed", message)
+        self.capture_failure_code = capture_failure_code
+        self.published_source = published_source
 
 
 class RawCaptureArtifactUnavailableError(WorkspaceStoreError):
@@ -1507,6 +1542,144 @@ class WorkspaceBackupReport:
     backup_sha256: str
     byte_length: int
     created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceCheckpointSource:
+    """One reverified fixed-slot database source from a checkpoint handoff."""
+
+    path: Path
+    state: str
+    claim_id: str | None
+    source_incarnation: str
+    mission_id: str
+    checkpoint_id: str
+    checkpoint_sha256: str
+    checkpoint_project_commit: int
+    project_id: str
+    source_root_identity: str
+    canonical_authority_digest: str
+    prior_writer_epoch: int
+    prior_writer_owner: str
+    project_commit: int
+    root_digest: str
+    transition_head_digest: str | None
+    schema_version: int
+    operating_mode: str
+    root_digest_version: int
+    migration_digest: str
+    schema_object_digest: str
+    database_sha256: str
+    byte_length: int
+
+    def __post_init__(self) -> None:
+        if self.state not in {"latest_unclaimed", "claimed"}:
+            raise ValueError("checkpoint source state is unsupported")
+        if (self.state == "claimed") != (self.claim_id is not None):
+            raise ValueError("claimed checkpoint source requires one claim identity")
+        if self.claim_id is not None and not _CHECKPOINT_SOURCE_CLAIM_RE.fullmatch(
+            self.claim_id
+        ):
+            raise ValueError("checkpoint source claim identity is not portable")
+        for value, label in (
+            (self.source_incarnation, "source incarnation"),
+            (self.checkpoint_sha256, "checkpoint digest"),
+            (self.source_root_identity, "source root identity"),
+            (self.canonical_authority_digest, "canonical authority digest"),
+            (self.root_digest, "root digest"),
+            (self.migration_digest, "migration digest"),
+            (self.schema_object_digest, "schema object digest"),
+            (self.database_sha256, "database digest"),
+        ):
+            if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+                raise ValueError(f"checkpoint source {label} must be lowercase SHA-256")
+        if self.transition_head_digest is not None and re.fullmatch(
+            r"[0-9a-f]{64}", self.transition_head_digest
+        ) is None:
+            raise ValueError("checkpoint source transition head must be lowercase SHA-256")
+        if any(
+            not isinstance(value, str) or not value
+            for value in (
+                self.mission_id,
+                self.checkpoint_id,
+                self.project_id,
+                self.prior_writer_owner,
+                self.operating_mode,
+            )
+        ):
+            raise ValueError("checkpoint source text bindings must be non-empty")
+        if any(
+            isinstance(value, bool) or not isinstance(value, int) or value < minimum
+            for value, minimum in (
+                (self.checkpoint_project_commit, 0),
+                (self.prior_writer_epoch, 1),
+                (self.project_commit, 0),
+                (self.schema_version, 1),
+                (self.root_digest_version, 1),
+                (self.byte_length, 1),
+            )
+        ):
+            raise ValueError("checkpoint source numeric bindings are invalid")
+
+    def source_binding_payload(self) -> dict[str, Any]:
+        """Return the path-free binding retained by pending ASR state and BackupSet."""
+
+        return {
+            "schema_version": "mathematical_research.checkpoint_source.v1",
+            "source_incarnation": self.source_incarnation,
+            "mission_id": self.mission_id,
+            "checkpoint_id": self.checkpoint_id,
+            "checkpoint_sha256": self.checkpoint_sha256,
+            "checkpoint_project_commit": self.checkpoint_project_commit,
+            "project_id": self.project_id,
+            "source_root_identity": self.source_root_identity,
+            "canonical_authority_digest": self.canonical_authority_digest,
+            "prior_writer_epoch": self.prior_writer_epoch,
+            "prior_writer_owner": self.prior_writer_owner,
+            "project_commit": self.project_commit,
+            "root_digest": self.root_digest,
+            "transition_head_digest": self.transition_head_digest,
+            "database_sha256": self.database_sha256,
+            "database_length": self.byte_length,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointSourceHandoffResult:
+    """Checkpoint remains complete; this reports source publication separately."""
+
+    status: str
+    checkpoint_completed: bool
+    source: WorkspaceCheckpointSource | None
+    successor_lease: WriterLease
+    database_bytes: int
+    handoff_elapsed_ms: int
+    capture_failure_code: str | None = None
+    capture_failure_message: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.status not in {"published", "capture_failed_writer_reacquired"}:
+            raise ValueError("checkpoint source handoff status is unsupported")
+        if not self.checkpoint_completed:
+            raise ValueError("checkpoint source handoff cannot represent an open checkpoint")
+        if (self.status == "published") != (self.source is not None):
+            raise ValueError("checkpoint source handoff publication binding is inconsistent")
+        if (self.status == "published") == (self.capture_failure_code is not None):
+            raise ValueError("checkpoint source handoff failure binding is inconsistent")
+        if (self.capture_failure_code is None) != (
+            self.capture_failure_message is None
+        ):
+            raise ValueError("checkpoint source failure code and message must be paired")
+        if (
+            isinstance(self.database_bytes, bool)
+            or not isinstance(self.database_bytes, int)
+            or self.database_bytes < 1
+            or isinstance(self.handoff_elapsed_ms, bool)
+            or not isinstance(self.handoff_elapsed_ms, int)
+            or self.handoff_elapsed_ms < 0
+        ):
+            raise ValueError("checkpoint source handoff measurements are invalid")
+        self.successor_lease.verify_issued()
 
 
 
@@ -3221,6 +3394,7 @@ def _read_continuation_checkpoint_from_connection(
     executive_epoch_id: str | None = None,
     mission_id: str | None = None,
     _journal_origin_project_id: str | None = None,
+    _allow_sealed_delete: bool = False,
 ) -> Mapping[str, Any] | None:
     """Read and validate one immutable checkpoint selected by one exact identity."""
 
@@ -3286,6 +3460,7 @@ def _read_continuation_checkpoint_from_connection(
             connection,
             project_id=project_id,
             commit_no=int(row["project_commit_no"]),
+            _allow_sealed_delete=_allow_sealed_delete,
         )
         if (
             origin is None
@@ -3436,6 +3611,9 @@ def _current_mission_is_exact_fence_successor(
 def _latest_mission_checkpoint_from_connection(
     connection: sqlite3.Connection,
     mission_id: str,
+    *,
+    _journal_origin_project_id: str | None = None,
+    _allow_sealed_delete: bool = False,
 ) -> Mapping[str, Any] | None:
     row = connection.execute(
         "SELECT checkpoint_id FROM continuation_checkpoint WHERE mission_id = ? "
@@ -3448,6 +3626,8 @@ def _latest_mission_checkpoint_from_connection(
         connection,
         checkpoint_id=str(row["checkpoint_id"]),
         mission_id=mission_id,
+        _journal_origin_project_id=_journal_origin_project_id,
+        _allow_sealed_delete=_allow_sealed_delete,
     )
 
 
@@ -15048,6 +15228,90 @@ def _current_admitted_result_from_connection(
     return matching[0]
 
 
+def _require_current_strategy_continuation_authority(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    source: _SuccessorStorageCommandSource,
+    cas: EvidenceCAS,
+) -> None:
+    """Bind a new Strategy write to the exact current admitted-result state.
+
+    Exact command replay is resolved before this check.  Every other Strategy
+    command, including a semantic no-op under a new command identity, must
+    therefore satisfy the current authority inside the write transaction.
+    """
+
+    if source.command_kind != "commit_strategy_revision":
+        return
+    payload = source.semantic_payload
+    if not isinstance(payload, Mapping):
+        raise WorkspaceIntegrityError("Strategy command lost its semantic payload")
+    mission_id = _require_text(payload.get("mission_id"), "Strategy mission_id")
+    continuation = payload.get("mission_continuation")
+    admitted_result = _current_admitted_result_from_connection(
+        connection,
+        project_id=project_id,
+        mission_id=mission_id,
+        cas=cas,
+    )
+    required_continuation = "closeout" if admitted_result is not None else "continue"
+    if continuation != required_continuation:
+        raise StaleCommandError(
+            "Strategy continuation does not match the exact current admitted-result "
+            f"state: expected {required_continuation}"
+        )
+
+
+def _require_mission_successor_epoch_authority(
+    connection: sqlite3.Connection,
+    *,
+    store: "WorkspaceStore",
+    mission_id: str,
+    cas: EvidenceCAS,
+) -> None:
+    """Reject only the checkpointed closeout of an exact admitted result.
+
+    Historical pause and unsolved-closeout Strategies have no current admitted
+    result and remain eligible for their explicit owner reopening lane.  The
+    terminal classification is derived from the admitted-result rebind, the
+    exact current Strategy row, and a checkpoint that names that same Strategy.
+    """
+
+    admitted_result = _current_admitted_result_from_connection(
+        connection,
+        project_id=store.project_id,
+        mission_id=mission_id,
+        cas=cas,
+    )
+    if admitted_result is None:
+        return
+    strategy_root = _mission_strategy_root_from_connection(connection, mission_id)
+    strategy_row = _typed_head_from_connection(
+        connection,
+        TypedWorkspaceId(
+            IdentityKind.STRATEGY,
+            str(strategy_root["identity"]),
+        ),
+    )
+    if strategy_row is None:
+        raise WorkspaceIntegrityError(
+            "current admitted-result Mission has no Strategy owner"
+        )
+    strategy = loads_strict_json_object(str(strategy_row["payload_json"]))
+    if strategy.get("mission_continuation") != "closeout":
+        return
+    checkpoint = _operation_latest_mission_checkpoint(connection, mission_id)
+    if checkpoint is None or deep_thaw(
+        checkpoint["document"].get("strategy_root")
+    ) != deep_thaw(strategy_root):
+        return
+    raise StaleCommandError(
+        "exact admitted-result closeout checkpoint is terminal; no successor "
+        "Executive Epoch is admissible"
+    )
+
+
 def _command_canonical_effect(command_kind: str) -> str:
     return (
         "exact_authorized_delta"
@@ -24512,6 +24776,10 @@ class WorkspaceStore:
                 default=None,
             )
         )
+        self._takeover_activation: ContextVar[bool] = ContextVar(
+            f"workspace-takeover-activation:{id(self)}",
+            default=False,
+        )
 
     def _observe_event(
         self,
@@ -25116,6 +25384,11 @@ class WorkspaceStore:
         """Open and verify an existing workspace without migrating it."""
 
         paths.revalidate_physical(require_root=True, require_database=True)
+        takeover_marker = paths.root / _TAKEOVER_UNSEAL_MARKER
+        if takeover_marker.exists() or takeover_marker.is_symlink():
+            raise WorkspaceIntegrityError(
+                "workspace has an incomplete takeover activation"
+            )
         if not paths.database.is_file():
             raise WorkspaceNotInitializedError(
                 f"workspace database does not exist: {paths.database}"
@@ -25229,20 +25502,34 @@ class WorkspaceStore:
                 raise WorkspaceIntegrityError(
                     "takeover target generation is not a direct Mission Store"
                 )
-            if str(row["root_identity"]) != plan.source_root_identity:
-                raise WorkspaceIntegrityError("takeover source-root binding mismatch")
+            if str(row["root_identity"]) not in {
+                plan.source_root_identity,
+                plan.target_root_identity,
+            }:
+                raise WorkspaceIntegrityError("takeover root binding mismatch")
+            marker = paths.root / _TAKEOVER_UNSEAL_MARKER
+            if marker.is_symlink():
+                raise WorkspaceIntegrityError("takeover completion marker is unsafe")
+            store = cls(
+                paths,
+                expected_project_id,
+                clock=clock,
+                observer=observer,
+                observation_environment=observation_environment,
+            )
+            store._takeover_database_state(
+                connection,
+                permit,
+                store._takeover_evidence_for_permit(permit),
+            )
         finally:
             connection.close()
-        return cls(
-            paths,
-            expected_project_id,
-            clock=clock,
-            observer=observer,
-            observation_environment=observation_environment,
-        )
+        return store
 
     @contextmanager
     def _connection(self, *, read_only: bool = False) -> Iterator[sqlite3.Connection]:
+        if not read_only:
+            self._require_no_incomplete_takeover()
         checkpoint_bound = self._checkpoint_write_connection.get()
         recovery_bound = self._direct_recovery_read_connection.get()
         if checkpoint_bound is not None and recovery_bound is not None:
@@ -25270,6 +25557,16 @@ class WorkspaceStore:
         finally:
             connection.close()
 
+    def _require_no_incomplete_takeover(self) -> None:
+        marker = self.paths.root / _TAKEOVER_UNSEAL_MARKER
+        if (
+            (marker.exists() or marker.is_symlink())
+            and not self._takeover_activation.get()
+        ):
+            raise WorkspaceIntegrityError(
+                "workspace mutation is blocked by an incomplete takeover activation"
+            )
+
     @contextmanager
     def direct_checkpoint_write_scope(self) -> Iterator[None]:
         """Hold the sole SQLite writer while a direct checkpoint cut is built.
@@ -25289,6 +25586,7 @@ class WorkspaceStore:
                 "direct checkpoint write scope cannot be nested or overlap recovery"
             )
         self.paths.revalidate_physical(require_root=True, require_database=True)
+        self._require_no_incomplete_takeover()
         connection = _connect_workspace(self.paths.database)
         token = None
         try:
@@ -27352,6 +27650,7 @@ class WorkspaceStore:
         expected_current_epoch: int | None,
         expected_mission_host_store_cut: Mapping[str, Any] | None,
         now: str,
+        takeover_evidence: Mapping[str, Any] | None = None,
     ) -> WriterLease:
         """Insert one writer claim in the caller's already-exclusive transaction."""
 
@@ -27416,6 +27715,11 @@ class WorkspaceStore:
         last_epoch = 0 if tail is None else int(tail["epoch"])
         next_epoch = last_epoch + 1
         predecessor_epoch = last_epoch or None
+        takeover_evidence_json = (
+            None
+            if takeover_evidence is None
+            else canonical_json_bytes(deep_thaw(takeover_evidence)).decode("utf-8")
+        )
         values = {
             "epoch": next_epoch,
             "project_id": self.project_id,
@@ -27423,7 +27727,7 @@ class WorkspaceStore:
             "lifecycle": "active",
             "creation_basis": creation_basis,
             "predecessor_epoch": predecessor_epoch,
-            "takeover_evidence_json": None,
+            "takeover_evidence_json": takeover_evidence_json,
             "created_at": now,
             "closed_at": None,
         }
@@ -27448,7 +27752,40 @@ class WorkspaceStore:
             owner=owner,
         )
 
-    def claim_writer(
+    @contextmanager
+    def _checkpoint_source_operation(self) -> Iterator[None]:
+        """Serialize the short release/copy/reclaim window with ordinary claims."""
+
+        self.paths.revalidate_physical(require_root=True, require_database=True)
+        takeover_marker = self.paths.root / _TAKEOVER_UNSEAL_MARKER
+        if (
+            (takeover_marker.exists() or takeover_marker.is_symlink())
+            and not self._takeover_activation.get()
+        ):
+            raise CheckpointSourceError(
+                "checkpoint_source_busy",
+                "writer acquisition is excluded by an in-progress takeover",
+            )
+        try:
+            with acquire_kernel_lease(
+                self.paths.root.parent
+                / f".{self.paths.root.name}{_CHECKPOINT_SOURCE_LOCK}",
+                format_name="research-workspace-checkpoint-source-lock-v1",
+                scope={
+                    "project_id": self.project_id,
+                    "root_identity": self.paths.root_identity,
+                },
+            ):
+                yield
+        except KernelLeaseError as exc:
+            code = (
+                "checkpoint_source_busy"
+                if exc.code == "kernel_lease_busy"
+                else "checkpoint_source_lock_unsafe"
+            )
+            raise CheckpointSourceError(code, str(exc)) from exc
+
+    def _claim_writer_without_checkpoint_source_lock(
         self,
         *,
         owner: str,
@@ -27459,8 +27796,6 @@ class WorkspaceStore:
         expected_current_epoch: int | None = None,
         expected_mission_host_store_cut: Mapping[str, Any] | None = None,
     ) -> WriterLease:
-        """Claim an unowned writer epoch; ordinary claims never replace writers."""
-
         owner = _require_text(owner, "owner")
         creation_basis = _require_text(creation_basis, "creation_basis")
         now = self._clock()
@@ -27505,6 +27840,32 @@ class WorkspaceStore:
             },
         )
         return lease
+
+    def claim_writer(
+        self,
+        *,
+        owner: str,
+        creation_basis: str,
+        expected_project_commit: int,
+        expected_root_digest: str,
+        expected_canonical_authority_digest: str,
+        expected_current_epoch: int | None = None,
+        expected_mission_host_store_cut: Mapping[str, Any] | None = None,
+    ) -> WriterLease:
+        """Claim an unowned writer epoch; ordinary claims never replace writers."""
+
+        with self._checkpoint_source_operation():
+            return self._claim_writer_without_checkpoint_source_lock(
+                owner=owner,
+                creation_basis=creation_basis,
+                expected_project_commit=expected_project_commit,
+                expected_root_digest=expected_root_digest,
+                expected_canonical_authority_digest=(
+                    expected_canonical_authority_digest
+                ),
+                expected_current_epoch=expected_current_epoch,
+                expected_mission_host_store_cut=expected_mission_host_store_cut,
+            )
 
     def reissue_writer_lease(
         self,
@@ -27570,6 +27931,101 @@ class WorkspaceStore:
             owner=owner,
         )
 
+    @staticmethod
+    def _takeover_evidence_for_permit(permit: "TakeoverPermit") -> Mapping[str, Any]:
+        plan = permit.plan
+        return deep_freeze(
+            {
+                "schema_version": "mathematical_research.takeover_writer_evidence.v1",
+                "command_id": permit.command_id,
+                "actor": permit.actor,
+                "writer_creation_basis": permit.writer_creation_basis,
+                "backup_manifest_sha256": plan.backup_manifest_sha256,
+                "source_root_identity": plan.source_root_identity,
+                "target_root_identity": plan.target_root_identity,
+                "prior_epoch": plan.prior_epoch,
+                "prior_owner": plan.prior_owner,
+                "proposed_epoch": plan.proposed_epoch,
+                "fence_evidence_sha256": plan.fence_evidence_sha256,
+                "fence_evidence_id": plan.fence_evidence_id,
+                "fence_evidence_revision": plan.fence_evidence_revision,
+                "source_incarnation": plan.source_incarnation,
+                "source_mission_id": plan.source_mission_id,
+                "operational_fence_sha256": plan.operational_fence_sha256,
+                "canonical_freshness_sha256": permit.canonical_freshness_sha256,
+                "restored_root_sha256": plan.restored_root_sha256,
+                "read_only_seal_sha256": plan.read_only_seal_sha256,
+                "external_reconciliation_sha256": _digest(
+                    canonical_json_bytes(plan.reconciliation.to_payload())
+                ),
+                "canonical_verification_kind": (
+                    permit.canonical_verification_kind
+                ),
+                "installed_release_sha": permit.installed_release_sha,
+                "installed_release_bundle_sha256": (
+                    permit.installed_release_bundle_sha256
+                ),
+                "installed_release_record_sha256": (
+                    permit.installed_release_record_sha256
+                ),
+                "mission_auto_resume": False,
+                "canonical_effect": "none",
+            }
+        )
+
+    def _takeover_database_state(
+        self,
+        connection: sqlite3.Connection,
+        permit: "TakeoverPermit",
+        takeover_evidence: Mapping[str, Any],
+    ) -> str:
+        """Classify only the exact permit-bound pre-state or committed state."""
+
+        plan = permit.plan
+        metadata = self._metadata(connection)
+        if str(metadata["project_id"]) != self.project_id:
+            raise WorkspaceIntegrityError("takeover project identity changed")
+        tail = _validated_writer_epoch_tail(connection, project_id=self.project_id)
+        if (
+            str(metadata["root_identity"]) == plan.source_root_identity
+            and metadata["current_writer_epoch"] is None
+            and str(metadata["lifecycle"]) == "quiesced"
+        ):
+            if plan.prior_epoch is None:
+                matches = tail is None and plan.prior_owner is None
+            else:
+                matches = (
+                    tail is not None
+                    and int(tail["epoch"]) == plan.prior_epoch
+                    and str(tail["owner"]) == plan.prior_owner
+                    and str(tail["lifecycle"]) == "quiesced"
+                )
+            if matches and plan.proposed_epoch == (plan.prior_epoch or 0) + 1:
+                return "precommit"
+        if (
+            str(metadata["root_identity"]) == plan.target_root_identity
+            and metadata["current_writer_epoch"] == plan.proposed_epoch
+            and str(metadata["lifecycle"]) == "active"
+            and tail is not None
+            and int(tail["epoch"]) == plan.proposed_epoch
+            and str(tail["owner"]) == permit.actor
+            and str(tail["creation_basis"]) == permit.writer_creation_basis
+            and str(tail["lifecycle"]) == "active"
+        ):
+            try:
+                persisted_evidence = loads_strict_json_object(
+                    str(tail["takeover_evidence_json"]).encode("utf-8")
+                )
+            except Exception as exc:
+                raise WorkspaceIntegrityError(
+                    "committed takeover evidence is invalid"
+                ) from exc
+            if persisted_evidence == deep_thaw(takeover_evidence):
+                return "committed"
+        raise WorkspaceIntegrityError(
+            "takeover target is neither the permit-bound pre-state nor committed state"
+        )
+
     def activate_takeover(
         self,
         permit: "TakeoverPermit",
@@ -27579,7 +28035,7 @@ class WorkspaceStore:
         expected_root_digest: str,
         expected_canonical_authority_digest: str,
     ) -> WriterLease:
-        """Fail closed until an independently verified external fence exists."""
+        """Consume one issued permit in the sole root-rebind/writer transaction."""
 
         if not (
             permit.__class__.__name__ == "TakeoverPermit"
@@ -27589,19 +28045,293 @@ class WorkspaceStore:
                 "activate_takeover requires workspace_recovery.TakeoverPermit"
             )
         permit.verify_issued()
-        del (
-            creation_basis,
-            expected_project_commit,
-            expected_root_digest,
-            expected_canonical_authority_digest,
+        creation_basis = _require_text(creation_basis, "creation_basis")
+        if creation_basis != permit.writer_creation_basis:
+            raise WorkspaceIntegrityError(
+                "takeover writer creation basis differs from its issued permit"
+            )
+        from .workspace_recovery import (
+            RecoveryError,
+            _verify_takeover_permit_canonical,
+            _complete_takeover_unseal,
+            _reseal_restored_after_failed_takeover,
+            _resume_takeover_unseal_permissions,
+            _unseal_restored_for_takeover,
         )
-        from .workspace_recovery import RecoveryError
 
-        raise RecoveryError(
-            "takeover_external_fence_unavailable",
-            "takeover activation requires a future independently verified external "
-            "writer fence; Cards 1-10 remain planning-only",
+        plan = permit.plan
+        canonical_authority_digest = _digest(
+            canonical_json_bytes(plan.canonical.authority_payload())
         )
+        if (
+            plan.target_root_identity != self.paths.root_identity
+            or Path(plan.restored_root).resolve(strict=True) != self.paths.root
+            or expected_canonical_authority_digest != canonical_authority_digest
+            or permit.canonical_freshness_sha256 != canonical_authority_digest
+        ):
+            raise RecoveryError(
+                "stale_takeover_plan",
+                "takeover target or canonical authority differs from its permit",
+            )
+        _verify_takeover_permit_canonical(permit)
+        takeover_evidence = self._takeover_evidence_for_permit(permit)
+
+        activation_token = self._takeover_activation.set(True)
+        checkpoint_scope = self._checkpoint_source_operation()
+        try:
+            checkpoint_scope.__enter__()
+        except BaseException:
+            self._takeover_activation.reset(activation_token)
+            raise
+        marker_path = self.paths.root / _TAKEOVER_UNSEAL_MARKER
+        marker_present = marker_path.exists() or marker_path.is_symlink()
+        try:
+            state_connection = open_snapshot_connection(self.paths.database)
+            try:
+                takeover_state = self._takeover_database_state(
+                    state_connection,
+                    permit,
+                    takeover_evidence,
+                )
+                _expected_state(
+                    self._metadata(state_connection),
+                    expected_project_commit=expected_project_commit,
+                    expected_root_digest=expected_root_digest,
+                    expected_canonical_authority_digest=(
+                        expected_canonical_authority_digest
+                    ),
+                )
+            finally:
+                state_connection.close()
+            if marker_present:
+                _resume_takeover_unseal_permissions(self.paths, permit)
+            elif takeover_state == "precommit":
+                _unseal_restored_for_takeover(self.paths, permit)
+            self.paths.recovery.mkdir(mode=0o700, exist_ok=True)
+        except BaseException as exc:
+            if marker_present and "takeover_state" in locals():
+                try:
+                    if takeover_state == "precommit":
+                        _reseal_restored_after_failed_takeover(self.paths, permit)
+                    elif takeover_state == "committed":
+                        from .workspace_recovery import _force_owner_read_only_tree
+
+                        _force_owner_read_only_tree(self.paths.root)
+                except BaseException:
+                    pass
+            checkpoint_scope.__exit__(type(exc), exc, exc.__traceback__)
+            self._takeover_activation.reset(activation_token)
+            raise
+        if takeover_state == "committed":
+            lease = _issue_writer_lease(
+                project_id=self.project_id,
+                epoch=plan.proposed_epoch,
+                owner=permit.actor,
+            )
+            try:
+                _verify_takeover_permit_canonical(permit)
+                with self._connection() as current_connection:
+                    metadata = self._metadata(current_connection)
+                    self._verify_current_generation_if_required(
+                        current_connection,
+                        metadata,
+                    )
+                    self._assert_writer(current_connection, lease)
+                if marker_present:
+                    _complete_takeover_unseal(self.paths, permit)
+            except BaseException as exc:
+                from .workspace_recovery import _force_owner_read_only_tree
+
+                checkpoint_scope.__exit__(type(exc), exc, exc.__traceback__)
+                self._takeover_activation.reset(activation_token)
+                _force_owner_read_only_tree(self.paths.root)
+                raise RecoveryError(
+                    "takeover_completion_failed",
+                    "committed takeover replay did not complete; the target was "
+                    "forced read-only",
+                ) from exc
+            checkpoint_scope.__exit__(None, None, None)
+            self._takeover_activation.reset(activation_token)
+            self._observe_event(
+                EventKind.WRITER_EPOCH_CHANGED,
+                {
+                    "project_id": self.project_id,
+                    "writer_epoch": lease.epoch,
+                    "status": "active",
+                },
+            )
+            self._observe_event(
+                EventKind.WRITER_LIFECYCLE_CHANGED,
+                {
+                    "project_id": self.project_id,
+                    "writer_epoch": lease.epoch,
+                    "status": "active",
+                },
+            )
+            return lease
+        connection: sqlite3.Connection | None = None
+        committed = False
+        lease: WriterLease | None = None
+        now = self._clock()
+        try:
+            # Keep the sealed DELETE-mode bytes recoverable until the one
+            # authoritative transaction commits.  WAL normalization follows
+            # that commit and is part of fail-closed activation completion.
+            connection = sqlite3.connect(
+                self.paths.database,
+                timeout=0,
+                isolation_level=None,
+            )
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA foreign_keys = ON")
+            connection.execute("PRAGMA busy_timeout = 0")
+            connection.execute("PRAGMA trusted_schema = OFF")
+            connection.execute("PRAGMA synchronous = FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            metadata = self._metadata(connection)
+            _expected_state(
+                metadata,
+                expected_project_commit=expected_project_commit,
+                expected_root_digest=expected_root_digest,
+                expected_canonical_authority_digest=(
+                    expected_canonical_authority_digest
+                ),
+            )
+            if (
+                str(metadata["project_id"]) != self.project_id
+                or str(metadata["root_identity"]) != plan.source_root_identity
+                or metadata["current_writer_epoch"] is not None
+                or str(metadata["lifecycle"]) != "quiesced"
+            ):
+                raise RecoveryError(
+                    "stale_takeover_plan",
+                    "restored Store no longer has the permit-bound quiesced pre-state",
+                )
+            tail = _validated_writer_epoch_tail(
+                connection,
+                project_id=self.project_id,
+            )
+            if plan.prior_epoch is None:
+                tail_matches = tail is None and plan.prior_owner is None
+            else:
+                tail_matches = (
+                    tail is not None
+                    and int(tail["epoch"]) == plan.prior_epoch
+                    and str(tail["owner"]) == plan.prior_owner
+                    and str(tail["lifecycle"]) == "quiesced"
+                )
+            if not tail_matches or plan.proposed_epoch != (plan.prior_epoch or 0) + 1:
+                raise RecoveryError(
+                    "stale_takeover_plan",
+                    "restored writer chain differs from the permit-bound fence",
+                )
+
+            evidence_json = canonical_json_bytes(deep_thaw(takeover_evidence)).decode(
+                "utf-8"
+            )
+            values = {
+                "epoch": plan.proposed_epoch,
+                "project_id": self.project_id,
+                "owner": permit.actor,
+                "lifecycle": "active",
+                "creation_basis": permit.writer_creation_basis,
+                "predecessor_epoch": plan.prior_epoch,
+                "takeover_evidence_json": evidence_json,
+                "created_at": now,
+                "closed_at": None,
+            }
+            connection.execute(
+                "INSERT INTO writer_epoch("
+                "epoch, project_id, owner, lifecycle, creation_basis, predecessor_epoch, "
+                "takeover_evidence_json, created_at, closed_at, row_digest"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    *(values[column] for column in _WRITER_DIGEST_COLUMNS),
+                    _writer_digest(values),
+                ),
+            )
+            connection.execute(
+                "UPDATE workspace_metadata SET root_identity = ?, "
+                "current_writer_epoch = ?, lifecycle = 'active', updated_at = ? "
+                "WHERE singleton = 1",
+                (plan.target_root_identity, plan.proposed_epoch, now),
+            )
+            connection.execute("COMMIT")
+            committed = True
+            lease = _issue_writer_lease(
+                project_id=self.project_id,
+                epoch=plan.proposed_epoch,
+                owner=permit.actor,
+            )
+        except BaseException as exc:
+            if connection is not None and connection.in_transaction:
+                connection.execute("ROLLBACK")
+            if connection is not None:
+                connection.close()
+                connection = None
+            try:
+                if not committed:
+                    _reseal_restored_after_failed_takeover(self.paths, permit)
+                else:
+                    from .workspace_recovery import _force_owner_read_only_tree
+
+                    _force_owner_read_only_tree(self.paths.root)
+            finally:
+                checkpoint_scope.__exit__(type(exc), exc, exc.__traceback__)
+                self._takeover_activation.reset(activation_token)
+            if committed:
+                raise RecoveryError(
+                    "takeover_completion_failed",
+                    "takeover committed but capability issuance did not complete; "
+                    "the target was forced read-only",
+                ) from exc
+            raise
+        finally:
+            if connection is not None:
+                connection.close()
+
+        assert lease is not None
+        try:
+            _verify_takeover_permit_canonical(permit)
+            with self._connection() as current_connection:
+                metadata = self._metadata(current_connection)
+                self._verify_current_generation_if_required(
+                    current_connection,
+                    metadata,
+                )
+                self._assert_writer(current_connection, lease)
+            _complete_takeover_unseal(self.paths, permit)
+        except BaseException as exc:
+            from .workspace_recovery import _force_owner_read_only_tree
+
+            checkpoint_scope.__exit__(type(exc), exc, exc.__traceback__)
+            self._takeover_activation.reset(activation_token)
+            _force_owner_read_only_tree(self.paths.root)
+            raise RecoveryError(
+                "takeover_completion_failed",
+                "takeover committed but active Store verification did not complete; "
+                "the target was forced read-only",
+            ) from exc
+
+        checkpoint_scope.__exit__(None, None, None)
+        self._takeover_activation.reset(activation_token)
+        self._observe_event(
+            EventKind.WRITER_EPOCH_CHANGED,
+            {
+                "project_id": self.project_id,
+                "writer_epoch": lease.epoch,
+                "status": "active",
+            },
+        )
+        self._observe_event(
+            EventKind.WRITER_LIFECYCLE_CHANGED,
+            {
+                "project_id": self.project_id,
+                "writer_epoch": lease.epoch,
+                "status": "active",
+            },
+        )
+        return lease
 
     def release_writer(
         self,
@@ -29476,6 +30206,36 @@ class WorkspaceStore:
                     ):
                         raise StaleCommandError(
                             "admitted-result rebind requires the exact natural checkpoint boundary"
+                        )
+
+                    strategy_root = _mission_strategy_root_from_connection(
+                        connection,
+                        mission_id,
+                    )
+                    if deep_thaw(checkpoint["document"].get("strategy_root")) != (
+                        deep_thaw(strategy_root)
+                    ):
+                        raise StaleCommandError(
+                            "admitted-result rebind requires the checkpoint's exact current Strategy"
+                        )
+                    strategy_row = _typed_head_from_connection(
+                        connection,
+                        TypedWorkspaceId(
+                            IdentityKind.STRATEGY,
+                            str(strategy_root["identity"]),
+                        ),
+                    )
+                    if strategy_row is None:
+                        raise WorkspaceIntegrityError(
+                            "admitted-result rebind current Strategy is absent"
+                        )
+                    strategy_document = loads_strict_json_object(
+                        str(strategy_row["payload_json"])
+                    )
+                    if strategy_document.get("mission_continuation") != "continue":
+                        raise StaleCommandError(
+                            "admitted-result rebind cannot reinterpret a historical "
+                            "pause or unsolved closeout as canonical-result closeout"
                         )
 
                     evidence = _admission_evidence_from_connection(
@@ -31576,25 +32336,33 @@ class WorkspaceStore:
         """Apply one command while keeping observation downstream of authority."""
 
         try:
-            return self._apply_successor_storage_transaction_authoritative(
-                lease=lease,
-                command_authority=command_authority,
-                command_id=command_id,
-                actor=actor,
-                command_kind=command_kind,
-                request=request,
-                writes=writes,
-                result=result,
-                auxiliary_writes=auxiliary_writes,
-                evidence_head_advances=evidence_head_advances,
-                expected_project_commit=expected_project_commit,
-                expected_root_digest=expected_root_digest,
-                expected_canonical_authority_digest=expected_canonical_authority_digest,
-                atomic_writer_claim_owner=atomic_writer_claim_owner,
-                atomic_writer_claim_creation_basis=(
-                    atomic_writer_claim_creation_basis
-                ),
+            writer_claim_scope = (
+                self._checkpoint_source_operation()
+                if lease is None
+                else nullcontext()
             )
+            with writer_claim_scope:
+                return self._apply_successor_storage_transaction_authoritative(
+                    lease=lease,
+                    command_authority=command_authority,
+                    command_id=command_id,
+                    actor=actor,
+                    command_kind=command_kind,
+                    request=request,
+                    writes=writes,
+                    result=result,
+                    auxiliary_writes=auxiliary_writes,
+                    evidence_head_advances=evidence_head_advances,
+                    expected_project_commit=expected_project_commit,
+                    expected_root_digest=expected_root_digest,
+                    expected_canonical_authority_digest=(
+                        expected_canonical_authority_digest
+                    ),
+                    atomic_writer_claim_owner=atomic_writer_claim_owner,
+                    atomic_writer_claim_creation_basis=(
+                        atomic_writer_claim_creation_basis
+                    ),
+                )
         except Exception as exc:
             commit_disposition: bool | None = None
             if isinstance(exc, (StaleCommandError, CommandConflictError)):
@@ -31961,6 +32729,24 @@ class WorkspaceStore:
                     )
                     return replay
 
+                if successor_source.command_kind == "authorize_executive_epoch":
+                    authorization_event = successor_source.semantic_payload.get(
+                        "event"
+                    )
+                    if not isinstance(authorization_event, Mapping):
+                        raise WorkspaceIntegrityError(
+                            "Host authorization lost its exact Executive Epoch event"
+                        )
+                    _require_mission_successor_epoch_authority(
+                        connection,
+                        store=self,
+                        mission_id=_require_text(
+                            authorization_event.get("mission_id"),
+                            "Host authorization Mission identity",
+                        ),
+                        cas=EvidenceCAS(self.paths),
+                    )
+
                 writer_claimed = False
                 effective_lease = lease
                 if effective_lease is None:
@@ -32064,6 +32850,12 @@ class WorkspaceStore:
                     connection,
                     successor_source,
                     frozen_auxiliary,
+                    cas=validation_cas,
+                )
+                _require_current_strategy_continuation_authority(
+                    connection,
+                    project_id=self.project_id,
+                    source=successor_source,
                     cas=validation_cas,
                 )
                 current_commit = int(metadata["current_project_commit"])
@@ -33540,6 +34332,1277 @@ class WorkspaceStore:
                         sidecar.unlink()
             raise
 
+    @staticmethod
+    def _checkpoint_source_file_identity(
+        path: Path,
+        *,
+        expected: tuple[int, int] | None = None,
+    ) -> tuple[int, int]:
+        try:
+            metadata = os.lstat(path)
+        except OSError as exc:
+            raise CheckpointSourceError(
+                "checkpoint_source_path_unsafe",
+                "checkpoint source slot is unavailable",
+            ) from exc
+        identity = (int(metadata.st_dev), int(metadata.st_ino))
+        if not stat.S_ISREG(metadata.st_mode) or int(metadata.st_nlink) != 1:
+            raise CheckpointSourceError(
+                "checkpoint_source_path_unsafe",
+                "checkpoint source slot must be one singly linked regular file",
+            )
+        if expected is not None and identity != expected:
+            raise CheckpointSourceError(
+                "checkpoint_source_changed",
+                "checkpoint source file identity changed during use",
+            )
+        return identity
+
+    @classmethod
+    def _checkpoint_source_digest(
+        cls,
+        path: Path,
+        *,
+        expected_identity: tuple[int, int] | None = None,
+    ) -> tuple[str, int]:
+        digest = hashlib.sha256()
+        length = 0
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        descriptor = os.open(path, flags)
+        try:
+            metadata = os.fstat(descriptor)
+            identity = (int(metadata.st_dev), int(metadata.st_ino))
+            if not stat.S_ISREG(metadata.st_mode) or int(metadata.st_nlink) != 1:
+                raise CheckpointSourceError(
+                    "checkpoint_source_path_unsafe",
+                    "checkpoint source read handle is not one singly linked regular file",
+                )
+            if expected_identity is not None and identity != expected_identity:
+                raise CheckpointSourceError(
+                    "checkpoint_source_changed",
+                    "checkpoint source read handle names another file identity",
+                )
+            stream = os.fdopen(descriptor, "rb", closefd=False)
+        except BaseException:
+            os.close(descriptor)
+            raise
+        try:
+            while True:
+                chunk = stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                length += len(chunk)
+            cls._checkpoint_source_file_identity(path, expected=identity)
+            final = os.fstat(descriptor)
+            if (
+                (int(final.st_dev), int(final.st_ino)) != identity
+                or int(final.st_nlink) != 1
+            ):
+                raise CheckpointSourceError(
+                    "checkpoint_source_changed",
+                    "checkpoint source changed while it was read",
+                )
+        finally:
+            try:
+                stream.close()
+            finally:
+                os.close(descriptor)
+        return digest.hexdigest(), length
+
+    @staticmethod
+    def _fsync_checkpoint_source_directory(path: Path) -> None:
+        if os.name == "nt":
+            return
+        descriptor = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+    def _checkpoint_source_path(self, *, claimed: bool) -> Path:
+        self.paths.revalidate_physical(require_root=True, require_database=True)
+        recovery = self.paths.recovery.resolve(strict=True)
+        name = _CHECKPOINT_SOURCE_CLAIMED if claimed else _CHECKPOINT_SOURCE_LATEST
+        path = (recovery / name).absolute()
+        if path.parent != recovery:
+            raise CheckpointSourceError(
+                "checkpoint_source_path_unsafe",
+                "checkpoint source fixed slot escaped the recovery owner",
+            )
+        return path
+
+    @staticmethod
+    def _rename_checkpoint_source_noreplace(source: Path, target: Path) -> None:
+        """Atomically move one fixed slot without ever replacing the claim slot."""
+
+        if os.name == "nt":
+            # Windows rename already rejects an existing destination.
+            os.rename(source, target)
+            return
+        if os.name != "posix":
+            raise CheckpointSourceError(
+                "checkpoint_source_atomic_unavailable",
+                "checkpoint source claiming requires atomic no-replace rename",
+            )
+        try:
+            renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+        except AttributeError as exc:
+            raise CheckpointSourceError(
+                "checkpoint_source_atomic_unavailable",
+                "checkpoint source claiming requires renameat2(RENAME_NOREPLACE)",
+            ) from exc
+        renameat2.argtypes = (
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_uint,
+        )
+        renameat2.restype = ctypes.c_int
+        if (
+            renameat2(
+                -100,  # AT_FDCWD
+                os.fsencode(source),
+                -100,
+                os.fsencode(target),
+                1,  # RENAME_NOREPLACE
+            )
+            == 0
+        ):
+            return
+        error_number = ctypes.get_errno()
+        if error_number == errno.EEXIST:
+            raise CheckpointSourceError(
+                "checkpoint_source_claim_conflict",
+                "claimed checkpoint source appeared during atomic claim",
+            )
+        raise OSError(
+            error_number,
+            os.strerror(error_number),
+            str(source),
+            str(target),
+        )
+
+    @staticmethod
+    def _require_plain_checkpoint_source_file(path: Path) -> tuple[int, int]:
+        return WorkspaceStore._checkpoint_source_file_identity(path)
+
+    def _checkpoint_source_from_file(
+        self,
+        path: Path,
+        *,
+        state: str,
+        mission_id: str,
+        claim_id: str | None,
+        require_claimed_read_only: bool = True,
+    ) -> WorkspaceCheckpointSource:
+        file_identity = self._require_plain_checkpoint_source_file(path)
+        connection = open_snapshot_connection(path)
+        try:
+            schema = verify_schema_contract(
+                connection,
+                allow_sealed_delete=True,
+                schema_version=int(connection.execute("PRAGMA user_version").fetchone()[0]),
+            )
+            metadata = connection.execute(
+                "SELECT * FROM workspace_metadata WHERE singleton = 1"
+            ).fetchone()
+            tail = _validated_writer_epoch_tail(
+                connection,
+                project_id=self.project_id,
+            )
+            checkpoint = _latest_mission_checkpoint_from_connection(
+                connection,
+                mission_id,
+                _journal_origin_project_id=self.project_id,
+                _allow_sealed_delete=True,
+            )
+            if (
+                metadata is None
+                or str(metadata["project_id"]) != self.project_id
+                or str(metadata["root_identity"]) != self.paths.root_identity
+                or not is_direct_mission_generation(
+                    int(metadata["schema_version"]),
+                    int(metadata["root_digest_version"]),
+                    str(metadata["operating_mode"]),
+                )
+                or str(metadata["lifecycle"]) != "quiesced"
+                or metadata["current_writer_epoch"] is not None
+                or tail is None
+                or str(tail["lifecycle"]) != "quiesced"
+                or checkpoint is None
+            ):
+                raise CheckpointSourceError(
+                    "checkpoint_source_invalid",
+                    "checkpoint source is not one quiesced direct-Mission checkpoint cut",
+                )
+            checkpoint_id = checkpoint.get("checkpoint_id")
+            checkpoint_sha256 = checkpoint.get("payload_digest")
+            checkpoint_commit = checkpoint.get("project_commit_no")
+            if (
+                not isinstance(checkpoint_id, str)
+                or not checkpoint_id
+                or not isinstance(checkpoint_sha256, str)
+                or re.fullmatch(r"[0-9a-f]{64}", checkpoint_sha256) is None
+                or isinstance(checkpoint_commit, bool)
+                or not isinstance(checkpoint_commit, int)
+                or checkpoint_commit < 0
+                or checkpoint_commit > int(metadata["current_project_commit"])
+            ):
+                raise CheckpointSourceError(
+                    "checkpoint_source_invalid",
+                    "checkpoint source has no exact completed checkpoint binding",
+                )
+        except (WorkspaceSchemaError, WorkspaceIntegrityError) as exc:
+            raise CheckpointSourceError("checkpoint_source_invalid", str(exc)) from exc
+        finally:
+            connection.close()
+        self._checkpoint_source_file_identity(path, expected=file_identity)
+        database_sha256, byte_length = self._checkpoint_source_digest(
+            path,
+            expected_identity=file_identity,
+        )
+        source_body = {
+            "schema_version": "mathematical_research.checkpoint_source_incarnation.v1",
+            "database_sha256": database_sha256,
+            "database_length": byte_length,
+            "mission_id": mission_id,
+            "checkpoint_id": checkpoint_id,
+            "checkpoint_sha256": checkpoint_sha256,
+            "checkpoint_project_commit": checkpoint_commit,
+            "project_id": self.project_id,
+            "source_root_identity": str(metadata["root_identity"]),
+            "canonical_authority_digest": str(metadata["canonical_authority_digest"]),
+            "prior_writer_epoch": int(tail["epoch"]),
+            "prior_writer_owner": str(tail["owner"]),
+            "project_commit": int(metadata["current_project_commit"]),
+            "root_digest": str(metadata["current_root_digest"]),
+            "transition_head_digest": (
+                str(metadata["transition_head_digest"])
+                if metadata["transition_head_digest"] is not None
+                else None
+            ),
+        }
+        source = WorkspaceCheckpointSource(
+            path=path.absolute(),
+            state=state,
+            claim_id=claim_id,
+            source_incarnation=_digest(canonical_json_bytes(source_body)),
+            mission_id=mission_id,
+            checkpoint_id=checkpoint_id,
+            checkpoint_sha256=checkpoint_sha256,
+            checkpoint_project_commit=checkpoint_commit,
+            project_id=self.project_id,
+            source_root_identity=str(metadata["root_identity"]),
+            canonical_authority_digest=str(metadata["canonical_authority_digest"]),
+            prior_writer_epoch=int(tail["epoch"]),
+            prior_writer_owner=str(tail["owner"]),
+            project_commit=int(metadata["current_project_commit"]),
+            root_digest=str(metadata["current_root_digest"]),
+            transition_head_digest=source_body["transition_head_digest"],
+            schema_version=schema.schema_version,
+            operating_mode=str(metadata["operating_mode"]),
+            root_digest_version=int(metadata["root_digest_version"]),
+            migration_digest=schema.migration_digest,
+            schema_object_digest=schema.schema_object_digest,
+            database_sha256=database_sha256,
+            byte_length=byte_length,
+        )
+        self._checkpoint_source_file_identity(path, expected=file_identity)
+        if state == "claimed" and require_claimed_read_only:
+            mode = stat.S_IMODE(os.lstat(path).st_mode)
+            if mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH):
+                raise CheckpointSourceError(
+                    "checkpoint_source_claim_mutable",
+                    "claimed checkpoint source is not immutable",
+                )
+        return source
+
+    def _require_checkpoint_source_safe_in_live_store(
+        self,
+        source: WorkspaceCheckpointSource,
+    ) -> None:
+        """Reject a published cut whose prior writer remained live after interruption."""
+
+        with self._connection(read_only=True) as connection:
+            metadata = self._metadata(connection)
+            prior = connection.execute(
+                "SELECT * FROM writer_epoch WHERE epoch = ?",
+                (source.prior_writer_epoch,),
+            ).fetchone()
+            high_watermark = int(
+                connection.execute(
+                    "SELECT COALESCE(MAX(epoch), 0) FROM writer_epoch"
+                ).fetchone()[0]
+            )
+            if (
+                str(metadata["root_identity"]) != source.source_root_identity
+                or prior is None
+                or str(prior["owner"]) != source.prior_writer_owner
+                or str(prior["lifecycle"]) != "quiesced"
+                or _writer_digest(
+                    {key: prior[key] for key in _WRITER_DIGEST_COLUMNS}
+                )
+                != str(prior["row_digest"])
+                or high_watermark < source.prior_writer_epoch
+                or (
+                    high_watermark == source.prior_writer_epoch
+                    and (
+                        metadata["current_writer_epoch"] is not None
+                        or str(metadata["lifecycle"]) != "quiesced"
+                    )
+                )
+            ):
+                raise CheckpointSourceError(
+                    "checkpoint_source_handoff_incomplete",
+                    "checkpoint source prior writer was not affirmatively quiesced",
+                )
+            if high_watermark > source.prior_writer_epoch:
+                successor = connection.execute(
+                    "SELECT * FROM writer_epoch WHERE epoch = ?",
+                    (source.prior_writer_epoch + 1,),
+                ).fetchone()
+                if (
+                    successor is None
+                    or int(successor["predecessor_epoch"]) != source.prior_writer_epoch
+                    or _writer_digest(
+                        {key: successor[key] for key in _WRITER_DIGEST_COLUMNS}
+                    )
+                    != str(successor["row_digest"])
+                ):
+                    raise CheckpointSourceError(
+                        "checkpoint_source_handoff_incomplete",
+                        "checkpoint source successor writer chain is invalid",
+                    )
+
+    def _validate_checkpoint_source_handoff_request(
+        self,
+        *,
+        lease: WriterLease,
+        mission_id: str,
+        checkpoint_id: str,
+        checkpoint_sha256: str,
+        expected_project_commit: int,
+        expected_root_digest: str,
+        expected_canonical_authority_digest: str,
+    ) -> None:
+        if not isinstance(mission_id, str) or not mission_id:
+            raise ValueError("checkpoint source Mission identity is required")
+        if not isinstance(checkpoint_id, str) or not checkpoint_id:
+            raise ValueError("checkpoint source checkpoint identity is required")
+        if not isinstance(checkpoint_sha256, str) or re.fullmatch(
+            r"[0-9a-f]{64}", checkpoint_sha256
+        ) is None:
+            raise ValueError("checkpoint source checkpoint digest must be lowercase SHA-256")
+        with self._connection(read_only=True) as connection:
+            self._assert_writer(connection, lease)
+            metadata = self._metadata(connection)
+            _expected_state(
+                metadata,
+                expected_project_commit=expected_project_commit,
+                expected_root_digest=expected_root_digest,
+                expected_canonical_authority_digest=expected_canonical_authority_digest,
+            )
+            checkpoint = _latest_mission_checkpoint_from_connection(
+                connection,
+                mission_id,
+                _journal_origin_project_id=self.project_id,
+            )
+            if (
+                checkpoint is None
+                or checkpoint.get("checkpoint_id") != checkpoint_id
+                or checkpoint.get("payload_digest") != checkpoint_sha256
+                or int(checkpoint.get("project_commit_no", -1))
+                > expected_project_commit
+            ):
+                raise CheckpointSourceError(
+                    "checkpoint_source_checkpoint_mismatch",
+                    "checkpoint handoff does not name the exact completed Mission checkpoint",
+                )
+
+    def _publish_quiesced_checkpoint_source(
+        self,
+        *,
+        mission_id: str,
+        fault_hook: Callable[[str, Path, Any], None] | None,
+    ) -> WorkspaceCheckpointSource:
+        recovery = self.paths.recovery.resolve(strict=True)
+        stage = recovery / _CHECKPOINT_SOURCE_STAGE
+        latest = self._checkpoint_source_path(claimed=False)
+        stage_identity = None
+        latest_identity = None
+        if stage.exists() or stage.is_symlink():
+            stage_identity = self._require_plain_checkpoint_source_file(stage)
+        if latest.exists() or latest.is_symlink():
+            latest_identity = self._require_plain_checkpoint_source_file(latest)
+        if stage.exists():
+            assert stage_identity is not None
+            os.chmod(stage, stat.S_IMODE(os.lstat(stage).st_mode) | stat.S_IWUSR)
+            self._checkpoint_source_file_identity(stage, expected=stage_identity)
+            stage.unlink()
+        created = False
+        try:
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            descriptor = os.open(stage, flags, 0o600)
+            created_metadata = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(created_metadata.st_mode)
+                or int(created_metadata.st_nlink) != 1
+            ):
+                os.close(descriptor)
+                raise CheckpointSourceError(
+                    "checkpoint_source_path_unsafe",
+                    "checkpoint source stage is not one singly linked regular file",
+                )
+            stage_identity = (
+                int(created_metadata.st_dev),
+                int(created_metadata.st_ino),
+            )
+            os.close(descriptor)
+            created = True
+            self._checkpoint_source_file_identity(stage, expected=stage_identity)
+            source_connection = open_snapshot_connection(self.paths.database)
+            destination = sqlite3.connect(stage, isolation_level=None, timeout=0)
+            try:
+                source_connection.backup(destination)
+            finally:
+                destination.close()
+                source_connection.close()
+            self._checkpoint_source_file_identity(stage, expected=stage_identity)
+            copied = sqlite3.connect(stage, isolation_level=None, timeout=0)
+            try:
+                copied.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                mode = str(copied.execute("PRAGMA journal_mode = DELETE").fetchone()[0])
+                if mode.casefold() != "delete":
+                    raise CheckpointSourceError(
+                        "checkpoint_source_invalid",
+                        "checkpoint source could not be sealed as one SQLite image",
+                    )
+            finally:
+                copied.close()
+            self._checkpoint_source_file_identity(stage, expected=stage_identity)
+            for suffix in ("-wal", "-shm"):
+                sidecar = stage.with_name(stage.name + suffix)
+                if sidecar.exists() or sidecar.is_symlink():
+                    sidecar_identity = self._require_plain_checkpoint_source_file(sidecar)
+                    if os.lstat(sidecar).st_size:
+                        raise CheckpointSourceError(
+                            "checkpoint_source_invalid",
+                            "checkpoint source retained a non-empty SQLite sidecar",
+                        )
+                    self._checkpoint_source_file_identity(
+                        sidecar,
+                        expected=sidecar_identity,
+                    )
+                    sidecar.unlink()
+            staged = self._checkpoint_source_from_file(
+                stage,
+                state="latest_unclaimed",
+                mission_id=mission_id,
+                claim_id=None,
+            )
+            if fault_hook is not None:
+                fault_hook("after_checkpoint_source_copy_before_publish", stage, staged)
+            self._checkpoint_source_file_identity(stage, expected=stage_identity)
+            # Windows requires a writable descriptor for FlushFileBuffers;
+            # POSIX fsync accepts the read-only verification handle.
+            flags = (
+                os.O_RDWR if os.name == "nt" else os.O_RDONLY
+            ) | getattr(os, "O_BINARY", 0)
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            descriptor = os.open(stage, flags)
+            try:
+                opened = os.fstat(descriptor)
+                if (
+                    (int(opened.st_dev), int(opened.st_ino)) != stage_identity
+                    or not stat.S_ISREG(opened.st_mode)
+                    or int(opened.st_nlink) != 1
+                ):
+                    raise CheckpointSourceError(
+                        "checkpoint_source_changed",
+                        "checkpoint source stage changed before publication",
+                    )
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            self._checkpoint_source_file_identity(stage, expected=stage_identity)
+            if latest_identity is None:
+                if latest.exists() or latest.is_symlink():
+                    raise CheckpointSourceError(
+                        "checkpoint_source_changed",
+                        "latest checkpoint source appeared during publication",
+                    )
+            else:
+                self._checkpoint_source_file_identity(latest, expected=latest_identity)
+            os.replace(stage, latest)
+            created = False
+            self._fsync_checkpoint_source_directory(recovery)
+            published = self._checkpoint_source_from_file(
+                latest,
+                state="latest_unclaimed",
+                mission_id=mission_id,
+                claim_id=None,
+            )
+            if published.source_binding_payload() != staged.source_binding_payload():
+                raise CheckpointSourceError(
+                    "checkpoint_source_changed",
+                    "published checkpoint source differs from its copied cut",
+                )
+            return published
+        except BaseException:
+            if created and (stage.exists() or stage.is_symlink()):
+                try:
+                    self._checkpoint_source_file_identity(
+                        stage,
+                        expected=stage_identity,
+                    )
+                except CheckpointSourceError:
+                    pass
+                else:
+                    os.chmod(stage, stat.S_IMODE(os.lstat(stage).st_mode) | stat.S_IWUSR)
+                    self._checkpoint_source_file_identity(
+                        stage,
+                        expected=stage_identity,
+                    )
+                    stage.unlink()
+            raise
+
+    def publish_checkpoint_source_handoff(
+        self,
+        *,
+        lease: WriterLease,
+        mission_id: str,
+        checkpoint_id: str,
+        checkpoint_sha256: str,
+        expected_project_commit: int,
+        expected_root_digest: str,
+        expected_canonical_authority_digest: str,
+        successor_owner: str,
+        successor_creation_basis: str,
+        fault_hook: Callable[[str, Path, Any], None] | None = None,
+    ) -> CheckpointSourceHandoffResult:
+        """Briefly quiesce, publish one DB cut, then always try ordinary reacquisition.
+
+        The completed checkpoint is never rolled back by this operational handoff.
+        Full Store audit, CAS traversal, and BackupSet construction are deliberately
+        absent. A capture failure is returned with the usable successor lease; only
+        failure of the ordinary successor claim is fatal.
+        """
+
+        successor_owner = _require_text(successor_owner, "successor_owner")
+        successor_creation_basis = _require_text(
+            successor_creation_basis,
+            "successor_creation_basis",
+        )
+        self._validate_checkpoint_source_handoff_request(
+            lease=lease,
+            mission_id=mission_id,
+            checkpoint_id=checkpoint_id,
+            checkpoint_sha256=checkpoint_sha256,
+            expected_project_commit=expected_project_commit,
+            expected_root_digest=expected_root_digest,
+            expected_canonical_authority_digest=expected_canonical_authority_digest,
+        )
+        with self._checkpoint_source_operation():
+            database_bytes = self.paths.database.stat().st_size
+            handoff_started = perf_counter()
+            self.release_writer(
+                lease,
+                expected_project_commit=expected_project_commit,
+                expected_root_digest=expected_root_digest,
+                expected_canonical_authority_digest=expected_canonical_authority_digest,
+            )
+            captured: WorkspaceCheckpointSource | None = None
+            capture_error: BaseException | None = None
+            try:
+                if fault_hook is not None:
+                    fault_hook("after_checkpoint_source_quiesce", self.paths.database, None)
+                captured = self._publish_quiesced_checkpoint_source(
+                    mission_id=mission_id,
+                    fault_hook=fault_hook,
+                )
+            except BaseException as exc:
+                capture_error = exc
+            try:
+                successor = self._claim_writer_without_checkpoint_source_lock(
+                    owner=successor_owner,
+                    creation_basis=successor_creation_basis,
+                    expected_project_commit=expected_project_commit,
+                    expected_root_digest=expected_root_digest,
+                    expected_canonical_authority_digest=(
+                        expected_canonical_authority_digest
+                    ),
+                    expected_current_epoch=None,
+                )
+            except BaseException as exc:
+                failure_code = (
+                    capture_error.code
+                    if isinstance(capture_error, CheckpointSourceError)
+                    else "checkpoint_source_capture_failed"
+                    if capture_error is not None
+                    else None
+                )
+                raise CheckpointSourceReacquisitionError(
+                    "checkpoint source handoff could not reacquire a safe writer",
+                    capture_failure_code=failure_code,
+                    published_source=captured,
+                ) from exc
+            if capture_error is not None:
+                if not isinstance(capture_error, Exception):
+                    raise capture_error
+                failure_code = (
+                    capture_error.code
+                    if isinstance(capture_error, CheckpointSourceError)
+                    else "checkpoint_source_capture_failed"
+                )
+                elapsed_ms = max(0, int((perf_counter() - handoff_started) * 1000))
+                self._observe_event(
+                    EventKind.BACKUP_CHANGED,
+                    {
+                        "project_id": self.project_id,
+                        "project_commit": expected_project_commit,
+                        "writer_epoch": successor.epoch,
+                        "status": "checkpoint_source_capture_failed_writer_reacquired",
+                        "reason_code": failure_code,
+                        "byte_count": database_bytes,
+                        "duration_seconds": elapsed_ms / 1000,
+                    },
+                    level=ObservationLevel.WARN,
+                )
+                return CheckpointSourceHandoffResult(
+                    status="capture_failed_writer_reacquired",
+                    checkpoint_completed=True,
+                    source=None,
+                    successor_lease=successor,
+                    database_bytes=database_bytes,
+                    handoff_elapsed_ms=elapsed_ms,
+                    capture_failure_code=failure_code,
+                    capture_failure_message=(
+                        "checkpoint source capture or publication failed after "
+                        "checkpoint completion; writer reacquisition succeeded"
+                    ),
+                )
+            assert captured is not None
+            self._require_checkpoint_source_safe_in_live_store(captured)
+            elapsed_ms = max(0, int((perf_counter() - handoff_started) * 1000))
+            self._observe_event(
+                EventKind.BACKUP_CHANGED,
+                {
+                    "project_id": self.project_id,
+                    "project_commit": captured.project_commit,
+                    "writer_epoch": successor.epoch,
+                    "status": "checkpoint_source_published",
+                    "byte_count": captured.byte_length,
+                    "duration_seconds": elapsed_ms / 1000,
+                },
+            )
+            return CheckpointSourceHandoffResult(
+                status="published",
+                checkpoint_completed=True,
+                source=captured,
+                successor_lease=successor,
+                database_bytes=captured.byte_length,
+                handoff_elapsed_ms=elapsed_ms,
+            )
+
+    def inspect_checkpoint_source(
+        self,
+        *,
+        mission_id: str,
+        expected_source_incarnation: str,
+        claim_id: str | None = None,
+    ) -> WorkspaceCheckpointSource:
+        """Reissue one exact latest or externally pending-bound claimed source."""
+
+        if not isinstance(expected_source_incarnation, str) or re.fullmatch(
+            r"[0-9a-f]{64}", expected_source_incarnation
+        ) is None:
+            raise ValueError("expected checkpoint source incarnation must be SHA-256")
+        if claim_id is not None and not _CHECKPOINT_SOURCE_CLAIM_RE.fullmatch(claim_id):
+            raise ValueError("checkpoint source claim identity is not portable")
+        with self._checkpoint_source_operation():
+            return self._inspect_checkpoint_source_locked(
+                mission_id=mission_id,
+                expected_source_incarnation=expected_source_incarnation,
+                claim_id=claim_id,
+            )
+
+    def _inspect_checkpoint_source_locked(
+        self,
+        *,
+        mission_id: str,
+        expected_source_incarnation: str,
+        claim_id: str | None,
+    ) -> WorkspaceCheckpointSource:
+        source = self._checkpoint_source_from_file(
+            self._checkpoint_source_path(claimed=claim_id is not None),
+            state="claimed" if claim_id is not None else "latest_unclaimed",
+            mission_id=mission_id,
+            claim_id=claim_id,
+        )
+        if source.source_incarnation != expected_source_incarnation:
+            raise CheckpointSourceError(
+                "checkpoint_source_identity_mismatch",
+                "checkpoint source incarnation differs from pending state",
+            )
+        if claim_id is not None and claim_id != self._checkpoint_source_claim_id(source):
+            raise CheckpointSourceError(
+                "checkpoint_source_claim_binding_mismatch",
+                "claimed checkpoint source differs from its deterministic pending identity",
+            )
+        self._require_checkpoint_source_safe_in_live_store(source)
+        return source
+
+    @staticmethod
+    def _checkpoint_source_claim_id(source: WorkspaceCheckpointSource) -> str:
+        return (
+            f"asr0a.checkpoint-{source.checkpoint_project_commit}-"
+            f"{source.checkpoint_sha256}"
+        )
+
+    @staticmethod
+    def _asr_checkpoint(
+        *,
+        checkpoint_id: str,
+        checkpoint_sha256: str,
+        checkpoint_project_commit: int,
+    ) -> Mapping[str, Any]:
+        if (
+            not isinstance(checkpoint_id, str)
+            or not checkpoint_id
+            or not isinstance(checkpoint_sha256, str)
+            or re.fullmatch(r"[0-9a-f]{64}", checkpoint_sha256) is None
+            or isinstance(checkpoint_project_commit, bool)
+            or not isinstance(checkpoint_project_commit, int)
+            or checkpoint_project_commit < 0
+        ):
+            raise CheckpointSourceError(
+                "checkpoint_source_invalid",
+                "checkpoint source has no valid ASR checkpoint projection",
+            )
+        return deep_freeze(
+            {
+                "checkpoint_id": checkpoint_id,
+                "checkpoint_sha256": checkpoint_sha256,
+                "checkpoint_project_commit": checkpoint_project_commit,
+            }
+        )
+
+    def inspect_checkpoint_source_preflight(
+        self,
+        *,
+        mission_id: str,
+        pending_claim_id: str | None,
+    ) -> Mapping[str, Any]:
+        """Read one coherent current cut and the two fixed checkpoint-source slots.
+
+        The external pending request remains the durable owner of a claimed
+        source identity.  This read therefore accepts only its deterministic
+        internal BackupSet ID and never discovers or enumerates claim identities.
+        """
+
+        mission_id = _require_text(mission_id, "checkpoint source Mission identity")
+        if pending_claim_id is not None and not _CHECKPOINT_SOURCE_CLAIM_RE.fullmatch(
+            pending_claim_id
+        ):
+            raise ValueError("checkpoint source pending identity is not portable")
+
+        with self._checkpoint_source_operation():
+            with self._connection(read_only=True) as connection:
+                if not connection.in_transaction:
+                    connection.execute("BEGIN")
+                metadata = self._metadata(connection)
+                self._verify_current_generation_if_required(connection, metadata)
+                mission = _typed_head_from_connection(
+                    connection,
+                    TypedWorkspaceId(IdentityKind.MISSION, mission_id),
+                )
+                if mission is None:
+                    raise CheckpointSourceError(
+                        "checkpoint_source_mission_mismatch",
+                        "checkpoint source preflight names no current Mission",
+                    )
+                latest_checkpoint_row = _operation_latest_mission_checkpoint(
+                    connection,
+                    mission_id,
+                )
+                current = deep_freeze(
+                    {
+                        "project_commit": int(metadata["current_project_commit"]),
+                        "project_root_digest": str(metadata["current_root_digest"]),
+                    }
+                )
+                latest_checkpoint = (
+                    None
+                    if latest_checkpoint_row is None
+                    else self._asr_checkpoint(
+                        checkpoint_id=str(latest_checkpoint_row["checkpoint_id"]),
+                        checkpoint_sha256=str(latest_checkpoint_row["payload_digest"]),
+                        checkpoint_project_commit=int(
+                            latest_checkpoint_row["project_commit_no"]
+                        ),
+                    )
+                )
+
+            latest_path = self._checkpoint_source_path(claimed=False)
+            claimed_path = self._checkpoint_source_path(claimed=True)
+            latest_source = None
+            claimed_source = None
+            if latest_path.exists() or latest_path.is_symlink():
+                latest_source = self._checkpoint_source_from_file(
+                    latest_path,
+                    state="latest_unclaimed",
+                    mission_id=mission_id,
+                    claim_id=None,
+                )
+                self._require_checkpoint_source_safe_in_live_store(latest_source)
+            if claimed_path.exists() or claimed_path.is_symlink():
+                effective_claim_id = pending_claim_id
+                if effective_claim_id is None:
+                    unbound_claimed = self._checkpoint_source_from_file(
+                        claimed_path,
+                        state="latest_unclaimed",
+                        mission_id=mission_id,
+                        claim_id=None,
+                    )
+                    effective_claim_id = self._checkpoint_source_claim_id(
+                        unbound_claimed
+                    )
+                claimed_source = self._checkpoint_source_from_file(
+                    claimed_path,
+                    state="claimed",
+                    mission_id=mission_id,
+                    claim_id=effective_claim_id,
+                )
+                if (
+                    pending_claim_id is not None
+                    and pending_claim_id
+                    != self._checkpoint_source_claim_id(claimed_source)
+                ):
+                    raise CheckpointSourceError(
+                        "checkpoint_source_pending_conflict",
+                        "claimed checkpoint source differs from the pending request",
+                )
+                self._require_checkpoint_source_safe_in_live_store(claimed_source)
+
+            if (
+                pending_claim_id is not None
+                and claimed_source is None
+                and latest_source is not None
+                and pending_claim_id != self._checkpoint_source_claim_id(latest_source)
+            ):
+                raise CheckpointSourceError(
+                    "checkpoint_source_pending_conflict",
+                    "latest checkpoint source differs from the pending request",
+                )
+
+            # A completed external publication finalizes the claimed source
+            # before it removes its pending journal.  Both fixed slots may
+            # therefore be absent during exact cleanup replay.  This Store
+            # projection deliberately reports that absence; the pending owner
+            # remains responsible for accepting it only in its completed,
+            # publication-bound cleanup state.  An incomplete preclaim still
+            # matches and exposes ``latest_source`` for deterministic replay.
+
+            def projection(
+                source: WorkspaceCheckpointSource | None,
+            ) -> Mapping[str, Any] | None:
+                if source is None:
+                    return None
+                return self._asr_checkpoint(
+                    checkpoint_id=source.checkpoint_id,
+                    checkpoint_sha256=source.checkpoint_sha256,
+                    checkpoint_project_commit=source.checkpoint_project_commit,
+                )
+
+            return deep_freeze(
+                {
+                    "schema_version": (
+                        "mathematical_research.asr0a_preflight_owner.v1"
+                    ),
+                    "mission_id": mission_id,
+                    "current": current,
+                    "latest_checkpoint": latest_checkpoint,
+                    "unclaimed_source": projection(latest_source),
+                    "claimed_source": projection(claimed_source),
+                }
+            )
+
+    def claim_checkpoint_source(
+        self,
+        *,
+        mission_id: str,
+        expected_source_incarnation: str,
+        claim_id: str,
+    ) -> WorkspaceCheckpointSource:
+        """Move latest into the sole immutable slot bound by existing pending state."""
+
+        if not isinstance(expected_source_incarnation, str) or re.fullmatch(
+            r"[0-9a-f]{64}", expected_source_incarnation
+        ) is None:
+            raise ValueError("expected checkpoint source incarnation must be SHA-256")
+        if not _CHECKPOINT_SOURCE_CLAIM_RE.fullmatch(claim_id):
+            raise ValueError("checkpoint source claim identity is not portable")
+        with self._checkpoint_source_operation():
+            return self._claim_checkpoint_source_locked(
+                mission_id=mission_id,
+                claim_id=claim_id,
+                expected_source_incarnation=expected_source_incarnation,
+            )
+
+    def claim_checkpoint_source_for_pending(
+        self,
+        *,
+        mission_id: str,
+        claim_id: str,
+    ) -> WorkspaceCheckpointSource:
+        """Claim latest by the deterministic internal ID in external pending state."""
+
+        if not _CHECKPOINT_SOURCE_CLAIM_RE.fullmatch(claim_id):
+            raise ValueError("checkpoint source claim identity is not portable")
+        with self._checkpoint_source_operation():
+            return self._claim_checkpoint_source_locked(
+                mission_id=mission_id,
+                claim_id=claim_id,
+                expected_source_incarnation=None,
+            )
+
+    def _claim_checkpoint_source_locked(
+        self,
+        *,
+        mission_id: str,
+        claim_id: str,
+        expected_source_incarnation: str | None,
+    ) -> WorkspaceCheckpointSource:
+        claimed = self._checkpoint_source_path(claimed=True)
+        if claimed.exists() or claimed.is_symlink():
+            source = self._checkpoint_source_from_file(
+                claimed,
+                state="claimed",
+                mission_id=mission_id,
+                claim_id=claim_id,
+            )
+            if claim_id != self._checkpoint_source_claim_id(source):
+                raise CheckpointSourceError(
+                    "checkpoint_source_claim_binding_mismatch",
+                    "claimed checkpoint source differs from its deterministic pending identity",
+                )
+            if (
+                expected_source_incarnation is not None
+                and source.source_incarnation != expected_source_incarnation
+            ):
+                raise CheckpointSourceError(
+                    "checkpoint_source_identity_mismatch",
+                    "checkpoint source incarnation differs from pending state",
+                )
+            self._require_checkpoint_source_safe_in_live_store(source)
+            return source
+
+        latest_source = self._checkpoint_source_from_file(
+            self._checkpoint_source_path(claimed=False),
+            state="latest_unclaimed",
+            mission_id=mission_id,
+            claim_id=None,
+        )
+        if claim_id != self._checkpoint_source_claim_id(latest_source):
+            raise CheckpointSourceError(
+                "checkpoint_source_claim_binding_mismatch",
+                "checkpoint source claim differs from its deterministic checkpoint identity",
+            )
+        if (
+            expected_source_incarnation is not None
+            and latest_source.source_incarnation != expected_source_incarnation
+        ):
+            raise CheckpointSourceError(
+                "checkpoint_source_identity_mismatch",
+                "checkpoint source incarnation differs from pending state",
+            )
+        self._require_checkpoint_source_safe_in_live_store(latest_source)
+        latest = latest_source.path
+        latest_identity = self._require_plain_checkpoint_source_file(latest)
+        mode = stat.S_IMODE(os.lstat(latest).st_mode)
+        os.chmod(latest, mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+        self._checkpoint_source_file_identity(latest, expected=latest_identity)
+        try:
+            if claimed.exists() or claimed.is_symlink():
+                raise CheckpointSourceError(
+                    "checkpoint_source_claim_conflict",
+                    "claimed checkpoint source appeared during atomic claim",
+                )
+            self._checkpoint_source_file_identity(latest, expected=latest_identity)
+            self._rename_checkpoint_source_noreplace(latest, claimed)
+        except BaseException:
+            if latest.exists() or latest.is_symlink():
+                try:
+                    self._checkpoint_source_file_identity(
+                        latest,
+                        expected=latest_identity,
+                    )
+                except CheckpointSourceError:
+                    pass
+                else:
+                    os.chmod(latest, mode | stat.S_IWUSR)
+            raise
+        self._checkpoint_source_file_identity(claimed, expected=latest_identity)
+        self._fsync_checkpoint_source_directory(self.paths.recovery)
+        source = self._checkpoint_source_from_file(
+            claimed,
+            state="claimed",
+            mission_id=mission_id,
+            claim_id=claim_id,
+        )
+        if (
+            source.source_incarnation != latest_source.source_incarnation
+            or (
+                expected_source_incarnation is not None
+                and source.source_incarnation != expected_source_incarnation
+            )
+        ):
+            raise CheckpointSourceError(
+                "checkpoint_source_changed",
+                "claimed checkpoint source changed during atomic publication",
+            )
+        self._require_checkpoint_source_safe_in_live_store(source)
+        return source
+
+    def inspect_claimed_checkpoint_source_for_pending(
+        self,
+        *,
+        mission_id: str,
+        claim_id: str,
+    ) -> WorkspaceCheckpointSource:
+        """Inspect the fixed claimed slot through its deterministic pending ID."""
+
+        if not _CHECKPOINT_SOURCE_CLAIM_RE.fullmatch(claim_id):
+            raise ValueError("checkpoint source claim identity is not portable")
+        with self._checkpoint_source_operation():
+            source = self._checkpoint_source_from_file(
+                self._checkpoint_source_path(claimed=True),
+                state="claimed",
+                mission_id=mission_id,
+                claim_id=claim_id,
+            )
+            if claim_id != self._checkpoint_source_claim_id(source):
+                raise CheckpointSourceError(
+                    "checkpoint_source_claim_binding_mismatch",
+                    "claimed checkpoint source differs from its deterministic pending identity",
+                )
+            self._require_checkpoint_source_safe_in_live_store(source)
+            return source
+
+    def finalize_claimed_checkpoint_source(
+        self,
+        *,
+        mission_id: str,
+        expected_source_incarnation: str,
+        claim_id: str,
+        fault_hook: Callable[[str, Path, Any], None] | None = None,
+    ) -> str:
+        """Delete only the exact claimed slot after external pending finalization."""
+
+        if not _CHECKPOINT_SOURCE_CLAIM_RE.fullmatch(claim_id):
+            raise ValueError("checkpoint source claim identity is not portable")
+        with self._checkpoint_source_operation():
+            claimed = self._checkpoint_source_path(claimed=True)
+            if not claimed.exists() and not claimed.is_symlink():
+                return "already_absent"
+            source = self._checkpoint_source_from_file(
+                claimed,
+                state="claimed",
+                mission_id=mission_id,
+                claim_id=claim_id,
+                # A Windows process can die after removing the read-only bit
+                # and before unlink. Finalization alone accepts that exact
+                # byte-bound replay state; ordinary claimed reads stay closed.
+                require_claimed_read_only=False,
+            )
+            if source.source_incarnation != expected_source_incarnation:
+                raise CheckpointSourceError(
+                    "checkpoint_source_identity_mismatch",
+                    "checkpoint source incarnation differs from pending state",
+                )
+            if claim_id != self._checkpoint_source_claim_id(source):
+                raise CheckpointSourceError(
+                    "checkpoint_source_claim_binding_mismatch",
+                    "claimed checkpoint source differs from its deterministic pending identity",
+                )
+            self._require_checkpoint_source_safe_in_live_store(source)
+            source_identity = self._require_plain_checkpoint_source_file(source.path)
+            if os.name == "nt":
+                os.chmod(
+                    source.path,
+                    stat.S_IMODE(os.lstat(source.path).st_mode) | stat.S_IWUSR,
+                )
+            self._checkpoint_source_file_identity(
+                source.path,
+                expected=source_identity,
+            )
+            if fault_hook is not None:
+                fault_hook(
+                    "before_checkpoint_source_finalize_unlink",
+                    source.path,
+                    source,
+                )
+            self._checkpoint_source_file_identity(
+                source.path,
+                expected=source_identity,
+            )
+            source.path.unlink()
+            self._fsync_checkpoint_source_directory(self.paths.recovery)
+            return "finalized"
+
+    def export_checkpoint_source(
+        self,
+        source: WorkspaceCheckpointSource,
+        target: Path,
+    ) -> WorkspaceBackupReport:
+        """Copy an exact claimed source for later full audit and BackupSet work."""
+
+        if type(source) is not WorkspaceCheckpointSource or source.state != "claimed":
+            raise CheckpointSourceError(
+                "checkpoint_source_claim_required",
+                "BackupSet construction requires the sole immutable claimed source",
+            )
+        reverified = self.inspect_checkpoint_source(
+            mission_id=source.mission_id,
+            expected_source_incarnation=source.source_incarnation,
+            claim_id=source.claim_id,
+        )
+        if reverified.source_binding_payload() != source.source_binding_payload():
+            raise CheckpointSourceError(
+                "checkpoint_source_changed",
+                "checkpoint source binding changed before export",
+            )
+        source_identity = self._require_plain_checkpoint_source_file(reverified.path)
+        target = Path(target).expanduser().absolute()
+        if target.exists() or target.is_symlink():
+            raise FileExistsError(f"backup target already exists: {target}")
+        if not target.parent.is_dir() or target.parent.is_symlink():
+            raise WorkspaceStoreError(
+                "backup target parent must be an existing plain directory"
+            )
+        created = False
+        target_identity = None
+        descriptor: int | None = None
+        source_descriptor: int | None = None
+        try:
+            target_flags = (
+                os.O_CREAT
+                | os.O_EXCL
+                | os.O_WRONLY
+                | getattr(os, "O_BINARY", 0)
+            )
+            source_flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+            if hasattr(os, "O_NOFOLLOW"):
+                target_flags |= os.O_NOFOLLOW
+                source_flags |= os.O_NOFOLLOW
+            descriptor = os.open(target, target_flags, 0o600)
+            target_metadata = os.fstat(descriptor)
+            target_identity = (
+                int(target_metadata.st_dev),
+                int(target_metadata.st_ino),
+            )
+            if (
+                not stat.S_ISREG(target_metadata.st_mode)
+                or int(target_metadata.st_nlink) != 1
+            ):
+                os.close(descriptor)
+                descriptor = None
+                raise CheckpointSourceError(
+                    "checkpoint_source_path_unsafe",
+                    "checkpoint source export target is not one regular file",
+                )
+            created = True
+            source_descriptor = os.open(reverified.path, source_flags)
+            source_metadata = os.fstat(source_descriptor)
+            if (
+                (int(source_metadata.st_dev), int(source_metadata.st_ino))
+                != source_identity
+                or not stat.S_ISREG(source_metadata.st_mode)
+                or int(source_metadata.st_nlink) != 1
+            ):
+                os.close(source_descriptor)
+                source_descriptor = None
+                os.close(descriptor)
+                descriptor = None
+                raise CheckpointSourceError(
+                    "checkpoint_source_changed",
+                    "claimed checkpoint source changed before export",
+                )
+            input_stream = os.fdopen(source_descriptor, "rb", closefd=True)
+            source_descriptor = None
+            try:
+                output_stream = os.fdopen(descriptor, "wb", closefd=True)
+                descriptor = None
+            except BaseException:
+                input_stream.close()
+                raise
+            with input_stream, output_stream:
+                while True:
+                    chunk = input_stream.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    output_stream.write(chunk)
+                output_stream.flush()
+                os.fsync(output_stream.fileno())
+            self._checkpoint_source_file_identity(
+                reverified.path,
+                expected=source_identity,
+            )
+            copied_sha256, copied_length = self._checkpoint_source_digest(
+                target,
+                expected_identity=target_identity,
+            )
+            if (copied_sha256, copied_length) != (
+                reverified.database_sha256,
+                reverified.byte_length,
+            ):
+                raise CheckpointSourceError(
+                    "checkpoint_source_changed",
+                    "exported checkpoint source differs from the claimed source",
+                )
+            return WorkspaceBackupReport(
+                target=target,
+                project_id=reverified.project_id,
+                root_identity=reverified.source_root_identity,
+                canonical_authority_digest=reverified.canonical_authority_digest,
+                current_writer_epoch=None,
+                writer_epoch_high_watermark=reverified.prior_writer_epoch,
+                project_commit=reverified.project_commit,
+                root_digest=reverified.root_digest,
+                transition_head_digest=reverified.transition_head_digest,
+                schema_version=reverified.schema_version,
+                operating_mode=reverified.operating_mode,
+                root_digest_version=reverified.root_digest_version,
+                migration_digest=reverified.migration_digest,
+                schema_object_digest=reverified.schema_object_digest,
+                backup_sha256=copied_sha256,
+                byte_length=copied_length,
+                created_at=self._clock(),
+            )
+        except BaseException:
+            if source_descriptor is not None:
+                os.close(source_descriptor)
+            if descriptor is not None:
+                os.close(descriptor)
+            if created and (target.exists() or target.is_symlink()):
+                try:
+                    self._checkpoint_source_file_identity(
+                        target,
+                        expected=target_identity,
+                    )
+                except CheckpointSourceError:
+                    pass
+                else:
+                    target.unlink()
+            raise
+
     def get_head(self, object_id: TypedWorkspaceId) -> StoredRevision | None:
         with self._connection(read_only=True) as connection:
             self._reject_retired_observer_workspace(
@@ -33907,6 +35970,8 @@ class WorkspaceStore:
     def validate_mission_host_store_cut(
         self,
         expected_cut: Mapping[str, Any],
+        *,
+        mission_id: str | None = None,
     ) -> Mapping[str, Any]:
         """Validate one private Host cut in a held, effect-free Store snapshot."""
 
@@ -33918,6 +35983,16 @@ class WorkspaceStore:
             if int(metadata["root_digest_version"]) == 6:
                 self._verify_current_boundary(connection)
             _require_mission_host_store_cut(metadata, cut)
+            if mission_id is not None:
+                _require_mission_successor_epoch_authority(
+                    connection,
+                    store=self,
+                    mission_id=_require_text(
+                        mission_id,
+                        "Host authorization Mission identity",
+                    ),
+                    cas=EvidenceCAS(self.paths),
+                )
         return cut
 
     def read_metadata(self) -> Mapping[str, Any]:

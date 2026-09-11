@@ -437,6 +437,42 @@ class MissionOperationContractTests(unittest.TestCase):
             closeout["model_projection"]["allowed_operations"],
             ["record_strategy", "checkpoint"],
         )
+        ordinary_strategy_guide = projection["root_tool"]["model_projection"][
+            "usage"
+        ]["operation_guides"]["record_strategy"]
+        closeout_strategy_guide = closeout["model_projection"]["usage"][
+            "operation_guides"
+        ]["record_strategy"]
+        self.assertEqual(
+            ordinary_strategy_guide["input_schema"]["properties"][
+                "mission_continuation"
+            ]["enum"],
+            ["continue"],
+        )
+        self.assertEqual(
+            closeout_strategy_guide["input_schema"]["properties"][
+                "mission_continuation"
+            ]["enum"],
+            ["closeout"],
+        )
+        self.assertEqual(
+            ordinary_strategy_guide["examples"][0]["call"]["input"][
+                "mission_continuation"
+            ],
+            "continue",
+        )
+        self.assertEqual(
+            closeout_strategy_guide["examples"][0]["call"]["input"][
+                "mission_continuation"
+            ],
+            "closeout",
+        )
+        self.assertIn(
+            "exact current admitted result",
+            closeout_strategy_guide["examples"][0]["call"]["input"][
+                "integrated_comparison"
+            ],
+        )
         historical = projection["historical_read_tool"]
         self.assertEqual(historical["name"], "rh_mission_history")
         self.assertEqual(
@@ -617,8 +653,13 @@ class MissionOperationContractTests(unittest.TestCase):
         for operation in MISSION_OPERATION_ORDER:
             guide = usage["operation_guides"][operation]
             owner_schema = deep_thaw(semantic_request_schema(operation))
+            expected_input_schema = owner_schema["properties"]["input"]
+            if operation == RECORD_STRATEGY:
+                expected_input_schema["properties"]["mission_continuation"][
+                    "enum"
+                ] = ["continue"]
             self.assertEqual(
-                guide["input_schema"], owner_schema["properties"]["input"]
+                guide["input_schema"], expected_input_schema
             )
             self.assertEqual(guide["purpose"], mission_operation(operation)["purpose"])
             self.assertGreaterEqual(len(guide["examples"]), 1)

@@ -48,24 +48,32 @@ from research_core.observability import (  # noqa: E402
 )
 from research_core.research_model import deep_thaw  # noqa: E402
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
+from research_core.workspace_paths import (  # noqa: E402
+    attest_current_principal,
+    stable_principal_owner_binding,
+)
 from research_core.workspace_recovery import (  # noqa: E402
     BACKUP_ID_RE,
     CanonicalBinding,
     PortableBackupVerificationReport,
     RecoveryError,
     RecoveryLifecycle,
+    TrustedSourceControlVerification,
     WriterFenceProof,
     _LEGACY_CLOSURE_CAS_INVENTORY,
     _COMMITTED_BLOB_CAS_INVENTORY,
     _acquire_rebackup_lease,
     _canonical_binding_from_metadata,
+    _closed_source_unit_readback,
     _deletion_fence_payload,
     _newest_journaled_closure_from_snapshot,
     _write_bit_present,
     _SelectedJournaledClosure,
     _execute_restore_copy,
     _existing_rebackup_stage,
+    _fixed_target_restore_artifacts,
     _issue_verified_backup_integrity_authority,
+    _issue_source_incarnation_fence,
     _load_persisted_backup_evidence,
     _protect_closed_tree,
     _rebackup_stage_document,
@@ -76,10 +84,13 @@ from research_core.workspace_recovery import (  # noqa: E402
     _sqlite_integrity,
     _store_mode_binding_from_metadata,
     _verify_installed_release_canonical_binding,
+    activate_portable_checkpoint_source_takeover_from_owner,
     _select_newest_journaled_closure,
     _verify_backup_tree_contents,
     _verify_recovery_snapshot_semantics,
+    _verify_trusted_source_control,
     begin_recovery,
+    confirm_explicit_takeover,
     create_bound_backup,
     create_installed_current_backup,
     inspect_installed_current_backup,
@@ -87,9 +98,12 @@ from research_core.workspace_recovery import (  # noqa: E402
     dispose_portable_backup_materialization,
     prepare_offline_migration,
     prepare_side_by_side_restore,
+    prepare_portable_side_by_side_restore,
+    prepare_portable_fixed_target_restore,
     prepare_takeover,
     transition_recovery,
     verify_backup_set,
+    verify_restored_workspace,
     verify_portable_backup_set,
     verify_live_canonical_binding,
 )
@@ -99,6 +113,9 @@ from research_core.workspace_schema import (  # noqa: E402
     open_snapshot_connection,
 )
 from research_core.workspace_store import (  # noqa: E402
+    CheckpointSourceError,
+    CheckpointSourceReacquisitionError,
+    StaleWriterError,
     WorkspaceIntegrityError,
     WorkspaceStore,
 )
@@ -620,10 +637,14 @@ class WorkspaceRecoveryTests(unittest.TestCase):
         )
         return target
 
-    def complete_checkpoint_and_keep_writer(self):
+    def complete_checkpoint_and_keep_writer(
+        self,
+        *,
+        writer_owner: str = "asr0a-source-writer",
+    ):
         metadata = self.store.read_metadata()
         lease = self.store.claim_writer(
-            owner="asr0a-source-writer",
+            owner=writer_owner,
             creation_basis="retain active writer while testing current backup",
             expected_project_commit=int(metadata["current_project_commit"]),
             expected_root_digest=str(metadata["current_root_digest"]),
@@ -707,6 +728,56 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                 expected_canonical_authority_digest=self.authority_digest,
             )
         return lease, checkpoint
+
+    def publish_checkpoint_source(self, lease, checkpoint, *, fault_hook=None):
+        metadata = self.store.read_metadata()
+        return self.store.publish_checkpoint_source_handoff(
+            lease=lease,
+            mission_id=self.mission_id,
+            checkpoint_id=str(checkpoint.document["checkpoint_id"]),
+            checkpoint_sha256=checkpoint.digest_sha256,
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=self.authority_digest,
+            successor_owner="asr0a-successor-writer",
+            successor_creation_basis="test checkpoint-source successor",
+            fault_hook=fault_hook,
+        )
+
+    @staticmethod
+    def checkpoint_source_claim_id(source) -> str:
+        return (
+            f"asr0a.checkpoint-{source.checkpoint_project_commit}-"
+            f"{source.checkpoint_sha256}"
+        )
+
+    def create_claimed_current_backup(
+        self,
+        *,
+        writer_owner: str = "asr0a-source-writer",
+    ):
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer(
+            writer_owner=writer_owner
+        )
+        handoff = self.publish_checkpoint_source(lease, checkpoint)
+        assert handoff.source is not None
+        claim_id = self.checkpoint_source_claim_id(handoff.source)
+        claimed = self.store.claim_checkpoint_source_for_pending(
+            mission_id=self.mission_id,
+            claim_id=claim_id,
+        )
+        release_root, release_sha = self.installed_release_fixture()
+        backup, report = create_installed_current_backup(
+            store=self.store,
+            cas=self.cas,
+            backup_id=claim_id,
+            mission_id=self.mission_id,
+            project_id=self.project_id,
+            installed_release_root=release_root,
+            executing_release_sha=release_sha,
+            checkpoint_source=claimed,
+        )
+        return handoff.successor_lease, checkpoint, claimed, backup, report
 
     def start_successor_epoch(self, lease, checkpoint) -> str:
         epoch_id = "epoch.recovery.after-checkpoint"
@@ -796,7 +867,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
         release_sha = "f" * 40
         root = self.root / "installed" / release_sha
         canonical = root / self.snapshot.authority_vector.canonical_state_path
-        canonical.parent.mkdir(parents=True)
+        canonical.parent.mkdir(parents=True, exist_ok=True)
         canonical.write_bytes(self.canonical_bytes)
         record = {
             "schema_version": "wc.rh_mission_host_release.v1",
@@ -884,6 +955,1454 @@ class WorkspaceRecoveryTests(unittest.TestCase):
 
         self.rewrite_manifest(root, bind)
         _protect_closed_tree(root, deny_delete=False)
+
+    def test_checkpoint_source_latest_replacement_and_preflight_finalize_replay(
+        self,
+    ) -> None:
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        first = self.publish_checkpoint_source(lease, checkpoint)
+        self.assertEqual(first.status, "published")
+        self.assertGreater(first.database_bytes, 0)
+        self.assertGreaterEqual(first.handoff_elapsed_ms, 0)
+        self.assertIsNotNone(first.source)
+        assert first.source is not None
+        first_path = first.source.path
+        first_incarnation = first.source.source_incarnation
+
+        second = self.publish_checkpoint_source(first.successor_lease, checkpoint)
+        try:
+            self.assertEqual(second.status, "published")
+            self.assertIsNotNone(second.source)
+            assert second.source is not None
+            self.assertEqual(second.source.path, first_path)
+            self.assertNotEqual(second.source.source_incarnation, first_incarnation)
+            claim_id = self.checkpoint_source_claim_id(second.source)
+            projected = self.store.inspect_checkpoint_source_preflight(
+                mission_id=self.mission_id,
+                pending_claim_id=None,
+            )
+            self.assertEqual(
+                set(projected),
+                {
+                    "schema_version",
+                    "mission_id",
+                    "current",
+                    "latest_checkpoint",
+                    "unclaimed_source",
+                    "claimed_source",
+                },
+            )
+            self.assertEqual(projected["unclaimed_source"], projected["latest_checkpoint"])
+            self.assertIsNone(projected["claimed_source"])
+            with self.assertRaises(CheckpointSourceError) as mismatched:
+                self.store.inspect_checkpoint_source_preflight(
+                    mission_id=self.mission_id,
+                    pending_claim_id="asr0a.checkpoint-1-" + "0" * 64,
+                )
+            self.assertEqual(
+                mismatched.exception.code,
+                "checkpoint_source_pending_conflict",
+            )
+
+            claimed = self.store.claim_checkpoint_source_for_pending(
+                mission_id=self.mission_id,
+                claim_id=claim_id,
+            )
+            claimed_bytes = claimed.path.read_bytes()
+            replayed = self.store.claim_checkpoint_source_for_pending(
+                mission_id=self.mission_id,
+                claim_id=claim_id,
+            )
+            self.assertEqual(replayed.source_binding_payload(), claimed.source_binding_payload())
+            self.assertEqual(replayed.path.read_bytes(), claimed_bytes)
+            self.assertFalse(
+                stat.S_IMODE(os.lstat(claimed.path).st_mode)
+                & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
+            )
+            orphaned = self.store.inspect_checkpoint_source_preflight(
+                mission_id=self.mission_id,
+                pending_claim_id=None,
+            )
+            self.assertIsNone(orphaned["unclaimed_source"])
+            self.assertEqual(orphaned["claimed_source"], orphaned["latest_checkpoint"])
+            with self.assertRaises(CheckpointSourceError) as wrong_claim:
+                self.store.inspect_checkpoint_source_preflight(
+                    mission_id=self.mission_id,
+                    pending_claim_id="asr0a.checkpoint-1-" + "0" * 64,
+                )
+            self.assertEqual(
+                wrong_claim.exception.code,
+                "checkpoint_source_pending_conflict",
+            )
+            self.assertEqual(
+                self.store.finalize_claimed_checkpoint_source(
+                    mission_id=self.mission_id,
+                    expected_source_incarnation=claimed.source_incarnation,
+                    claim_id=claim_id,
+                ),
+                "finalized",
+            )
+            self.assertEqual(
+                self.store.finalize_claimed_checkpoint_source(
+                    mission_id=self.mission_id,
+                    expected_source_incarnation=claimed.source_incarnation,
+                    claim_id=claim_id,
+                ),
+                "already_absent",
+            )
+            cleaned = self.store.inspect_checkpoint_source_preflight(
+                mission_id=self.mission_id,
+                pending_claim_id=claim_id,
+            )
+            self.assertIsNone(cleaned["unclaimed_source"])
+            self.assertIsNone(cleaned["claimed_source"])
+        finally:
+            self.release_writer(second.successor_lease)
+
+    def test_checkpoint_source_capture_failure_reacquires_and_reports_measurement(
+        self,
+    ) -> None:
+        observer = CaptureWorkspaceObserver()
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        self.store = WorkspaceStore.open(
+            self.paths,
+            expected_project_id=self.project_id,
+            observer=observer,
+        )
+
+        def fail_after_quiesce(phase, _path, _value):
+            if phase == "after_checkpoint_source_quiesce":
+                raise RuntimeError("forced capture failure")
+
+        handoff = self.publish_checkpoint_source(
+            lease,
+            checkpoint,
+            fault_hook=fail_after_quiesce,
+        )
+        try:
+            self.assertEqual(handoff.status, "capture_failed_writer_reacquired")
+            self.assertTrue(handoff.checkpoint_completed)
+            self.assertIsNone(handoff.source)
+            self.assertGreater(handoff.database_bytes, 0)
+            self.assertGreaterEqual(handoff.handoff_elapsed_ms, 0)
+            self.assertEqual(
+                self.store.read_metadata()["current_writer_epoch"],
+                handoff.successor_lease.epoch,
+            )
+            warning = [
+                event
+                for event in observer.events
+                if event.kind is EventKind.BACKUP_CHANGED
+                and event.attributes.get("status")
+                == "checkpoint_source_capture_failed_writer_reacquired"
+            ]
+            self.assertEqual(len(warning), 1)
+            self.assertEqual(
+                warning[0].attributes["byte_count"],
+                handoff.database_bytes,
+            )
+            self.assertEqual(
+                warning[0].attributes["duration_seconds"],
+                handoff.handoff_elapsed_ms / 1000,
+            )
+        finally:
+            self.release_writer(handoff.successor_lease)
+
+    def test_checkpoint_source_reacquisition_failure_is_fatal_after_checkpoint(
+        self,
+    ) -> None:
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        with patch.object(
+            self.store,
+            "_claim_writer_without_checkpoint_source_lock",
+            side_effect=StaleWriterError("forced reacquisition fault"),
+        ):
+            with self.assertRaises(CheckpointSourceReacquisitionError) as captured:
+                self.publish_checkpoint_source(lease, checkpoint)
+        self.assertTrue(captured.exception.published_source is not None)
+        metadata = self.store.read_metadata()
+        self.assertIsNone(metadata["current_writer_epoch"])
+        self.assertEqual(metadata["lifecycle"], "quiesced")
+        self.assertIsNotNone(
+            self.store.read_continuation_checkpoint(executive_epoch_id=self.epoch_id)
+        )
+
+    def test_checkpoint_source_rejects_hardlinks_before_claim_finalize_or_publish(
+        self,
+    ) -> None:
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        first = self.publish_checkpoint_source(lease, checkpoint)
+        assert first.source is not None
+        current_lease = first.successor_lease
+        latest_link = self.root / "hostile-latest-link.sqlite3"
+        os.link(first.source.path, latest_link)
+        try:
+            with self.assertRaises(CheckpointSourceError) as linked_latest:
+                self.store.claim_checkpoint_source_for_pending(
+                    mission_id=self.mission_id,
+                    claim_id=self.checkpoint_source_claim_id(first.source),
+                )
+            self.assertEqual(linked_latest.exception.code, "checkpoint_source_path_unsafe")
+        finally:
+            latest_link.unlink()
+        claimed = self.store.claim_checkpoint_source_for_pending(
+            mission_id=self.mission_id,
+            claim_id=self.checkpoint_source_claim_id(first.source),
+        )
+        claimed_link = self.root / "hostile-claimed-link.sqlite3"
+        claimed_mode = stat.S_IMODE(os.lstat(claimed.path).st_mode)
+        os.link(claimed.path, claimed_link)
+        try:
+            with self.assertRaises(CheckpointSourceError) as linked_claimed:
+                self.store.finalize_claimed_checkpoint_source(
+                    mission_id=self.mission_id,
+                    expected_source_incarnation=claimed.source_incarnation,
+                    claim_id=str(claimed.claim_id),
+                )
+            self.assertEqual(linked_claimed.exception.code, "checkpoint_source_path_unsafe")
+        finally:
+            if os.name == "nt":
+                os.chmod(claimed_link, claimed_mode | stat.S_IWUSR)
+            claimed_link.unlink()
+            if claimed.path.exists():
+                os.chmod(claimed.path, claimed_mode)
+        def interrupt_finalize(phase, _path, _source):
+            if phase == "before_checkpoint_source_finalize_unlink":
+                raise RuntimeError("forced finalize interruption")
+
+        with self.assertRaisesRegex(RuntimeError, "forced finalize interruption"):
+            self.store.finalize_claimed_checkpoint_source(
+                mission_id=self.mission_id,
+                expected_source_incarnation=claimed.source_incarnation,
+                claim_id=str(claimed.claim_id),
+                fault_hook=interrupt_finalize,
+            )
+        self.assertTrue(claimed.path.is_file())
+        self.assertEqual(
+            self.store.finalize_claimed_checkpoint_source(
+                mission_id=self.mission_id,
+                expected_source_incarnation=claimed.source_incarnation,
+                claim_id=str(claimed.claim_id),
+            ),
+            "finalized",
+        )
+        stage_link = self.root / "hostile-stage-link.sqlite3"
+
+        def link_stage(phase, path, _value):
+            if phase == "after_checkpoint_source_copy_before_publish":
+                os.link(path, stage_link)
+
+        handoff = self.publish_checkpoint_source(
+            current_lease,
+            checkpoint,
+            fault_hook=link_stage,
+        )
+        try:
+            self.assertEqual(handoff.status, "capture_failed_writer_reacquired")
+            self.assertEqual(
+                handoff.capture_failure_code,
+                "checkpoint_source_path_unsafe",
+            )
+        finally:
+            if stage_link.exists():
+                stage_link.unlink()
+            self.release_writer(handoff.successor_lease)
+
+    def test_portable_restore_revalidates_without_original_workspace_paths(self) -> None:
+        successor, _checkpoint, _claimed, backup, _report = (
+            self.create_claimed_current_backup()
+        )
+        portable = self.portable_copy(backup, "portable-current-backup")
+        restore_parent = self.root / "portable-restore-owner"
+        restore_parent.mkdir()
+        restored = prepare_portable_side_by_side_restore(
+            backup_directory=portable,
+            restore_parent=restore_parent.resolve(),
+            authority_repo_root=REPO_ROOT,
+        )
+        self.addCleanup(
+            _remove_tree,
+            restored.root,
+            owned_parent=restore_parent,
+            ignore_errors=True,
+        )
+        self.release_writer(successor)
+        _remove_tree(self.paths.root, owned_parent=self.root)
+
+        verify_restored_workspace(restored)
+        self.assertTrue(restored.source_materialization_portable)
+        self.assertTrue((restored.root / "workspace.sqlite3").is_file())
+        self.assertTrue((portable / "manifest.json").is_file())
+
+    def test_portable_fixed_target_restore_uses_authenticated_installed_release(
+        self,
+    ) -> None:
+        successor, _checkpoint, _claimed, backup, _report = (
+            self.create_claimed_current_backup()
+        )
+        portable = self.portable_copy(backup, "portable-fixed-target-backup")
+        release_root, release_sha = self.installed_release_fixture()
+        target_parent = self.root / "fixed-target-owner"
+        target_parent.mkdir()
+        target = target_parent / "successor-workspace"
+        restored = prepare_portable_fixed_target_restore(
+            backup_directory=portable,
+            target_root=target.resolve(strict=False),
+            installed_release_root=release_root,
+            executing_release_sha=release_sha,
+        )
+        self.addCleanup(
+            _remove_tree,
+            restored.root,
+            owned_parent=target_parent,
+            ignore_errors=True,
+        )
+        try:
+            self.assertEqual(restored.root, target.resolve())
+            self.assertTrue(restored.caller_selected_target)
+            self.assertTrue(restored.source_materialization_portable)
+            verify_restored_workspace(restored)
+            with self.assertRaises(RecoveryError) as collision:
+                prepare_portable_fixed_target_restore(
+                    backup_directory=portable,
+                    target_root=target.resolve(),
+                    installed_release_root=release_root,
+                    executing_release_sha=release_sha,
+                )
+            self.assertEqual(collision.exception.code, "restore_path_collision")
+        finally:
+            self.release_writer(successor)
+
+    def _crash_fixed_target_restore(
+        self,
+        *,
+        portable: Path,
+        target: Path,
+        release_root: Path,
+        release_sha: str,
+        stage: Path,
+        phase: str,
+    ) -> subprocess.CompletedProcess[str]:
+        script = r'''
+import os
+import sys
+from pathlib import Path
+
+import research_core.workspace_recovery as recovery
+
+phase = sys.argv[1]
+stage = Path(sys.argv[6])
+if phase == "copy":
+    real_copy = recovery._copy_verified
+    def crash_copy(*args, **kwargs):
+        result = real_copy(*args, **kwargs)
+        os._exit(86)
+    recovery._copy_verified = crash_copy
+elif phase == "seal":
+    real_protect = recovery._protect_closed_tree
+    def crash_protect(root, *args, **kwargs):
+        root = Path(root)
+        if root == stage:
+            marker = root / recovery.TAKEOVER_UNSEAL_MARKER
+            if not marker.is_file():
+                os._exit(91)
+            protected = next(
+                item for item in root.rglob("*")
+                if item.is_file() and item != marker
+            )
+            recovery._make_owner_read_only(protected)
+            os._exit(87)
+        return real_protect(root, *args, **kwargs)
+    recovery._protect_closed_tree = crash_protect
+else:
+    raise SystemExit(92)
+
+recovery.prepare_portable_fixed_target_restore(
+    backup_directory=Path(sys.argv[2]),
+    target_root=Path(sys.argv[3]),
+    installed_release_root=Path(sys.argv[4]),
+    executing_release_sha=sys.argv[5],
+)
+'''
+        environment = dict(os.environ)
+        environment["PYTHONPATH"] = os.pathsep.join(
+            (
+                str(PACKAGE_ROOT),
+                str(WORKSTATION_PACKAGES_ROOT),
+                environment.get("PYTHONPATH", ""),
+            )
+        )
+        return subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                script,
+                phase,
+                str(portable),
+                str(target),
+                str(release_root),
+                release_sha,
+                str(stage),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+
+    def _assert_fixed_restore_hard_crash_replays(self, phase: str, exit_code: int) -> None:
+        successor, _checkpoint, _claimed, backup, _report = (
+            self.create_claimed_current_backup()
+        )
+        portable = self.portable_copy(backup, f"portable-fixed-{phase}-crash")
+        release_root, release_sha = self.installed_release_fixture()
+        target_parent = self.root / f"fixed-{phase}-crash-owner"
+        target_parent.mkdir()
+        target = (target_parent / "successor-workspace").resolve(strict=False)
+        stage, lock = _fixed_target_restore_artifacts(target)
+        self.addCleanup(
+            _remove_tree,
+            target,
+            owned_parent=target_parent,
+            ignore_errors=True,
+        )
+        try:
+            interrupted = self._crash_fixed_target_restore(
+                portable=portable,
+                target=target,
+                release_root=release_root,
+                release_sha=release_sha,
+                stage=stage,
+                phase=phase,
+            )
+            self.assertEqual(interrupted.returncode, exit_code, interrupted.stderr)
+            self.assertFalse(target.exists())
+            self.assertTrue(stage.is_dir())
+            state = json.loads(lock.read_text(encoding="utf-8"))
+            self.assertEqual(
+                state["format"],
+                "research-portable-fixed-target-restore-lock-v1",
+            )
+            self.assertEqual(state["lifecycle"], "held")
+            self.assertEqual(state["backup_manifest_sha256"], backup.manifest.manifest_sha256)
+            self.assertEqual(
+                state["target_root"],
+                os.path.normcase(str(target.absolute())),
+            )
+
+            restored = prepare_portable_fixed_target_restore(
+                backup_directory=portable,
+                target_root=target,
+                installed_release_root=release_root,
+                executing_release_sha=release_sha,
+            )
+            self.assertEqual(restored.root, target)
+            self.assertFalse(stage.exists())
+            self.assertTrue((target / ".takeover-unseal.json").is_file())
+            verify_restored_workspace(restored)
+        finally:
+            self.release_writer(successor)
+
+    def test_fixed_target_restore_replays_after_hard_copy_crash(self) -> None:
+        self._assert_fixed_restore_hard_crash_replays("copy", 86)
+
+    def test_fixed_target_restore_replays_after_hard_seal_crash(self) -> None:
+        self._assert_fixed_restore_hard_crash_replays("seal", 87)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX symlink semantics")
+    def test_fixed_target_owner_rejects_posix_target_and_parent_aliases(self) -> None:
+        external = self.root / "fixed-target-external"
+        external.mkdir()
+        sentinel = external / "preserved.txt"
+        sentinel.write_bytes(b"preserve-external-target")
+        aliases = (
+            (self.root / "fixed-target-leaf-link", True),
+            (self.root / "fixed-target-parent-link", False),
+        )
+        for alias, leaf in aliases:
+            with self.subTest(alias_kind="leaf" if leaf else "parent"):
+                try:
+                    alias.symlink_to(external, target_is_directory=True)
+                except OSError as exc:
+                    self.skipTest(f"symlink creation unavailable: {exc}")
+                try:
+                    target = alias if leaf else alias / "successor-workspace"
+                    with self.assertRaises(RecoveryError) as captured:
+                        activate_portable_checkpoint_source_takeover_from_owner(
+                            backup_directory=self.root / "must-not-be-read",
+                            target_root=target,
+                            installed_release_root=self.root / "must-not-be-read-release",
+                            executing_release_sha="f" * 40,
+                            expected_manifest_sha256="0" * 64,
+                            mission_id=self.mission_id,
+                            command_id="reject.posix.target-alias",
+                        )
+                    self.assertEqual(captured.exception.code, "restore_path_invalid")
+                    self.assertEqual(
+                        sentinel.read_bytes(), b"preserve-external-target"
+                    )
+                    self.assertFalse((external / "successor-workspace").exists())
+                finally:
+                    alias.unlink(missing_ok=True)
+
+    @unittest.skipUnless(os.name == "nt", "requires a native Windows junction")
+    def test_fixed_target_owner_rejects_windows_target_and_parent_reparse(self) -> None:
+        external = self.root / "fixed-target-external"
+        external.mkdir()
+        sentinel = external / "preserved.txt"
+        sentinel.write_bytes(b"preserve-external-target")
+        aliases = (
+            (self.root / "fixed-target-leaf-junction", True),
+            (self.root / "fixed-target-parent-junction", False),
+        )
+        for alias, leaf in aliases:
+            with self.subTest(alias_kind="leaf" if leaf else "parent"):
+                created = subprocess.run(
+                    [
+                        "powershell.exe",
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        "New-Item -ItemType Junction -Path '"
+                        + str(alias).replace("'", "''")
+                        + "' -Target '"
+                        + str(external).replace("'", "''")
+                        + "' | Out-Null",
+                    ],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(created.returncode, 0, created.stderr)
+                try:
+                    self.assertTrue(
+                        alias.lstat().st_file_attributes
+                        & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                    )
+                    target = alias if leaf else alias / "successor-workspace"
+                    with self.assertRaises(RecoveryError) as captured:
+                        activate_portable_checkpoint_source_takeover_from_owner(
+                            backup_directory=self.root / "must-not-be-read",
+                            target_root=target,
+                            installed_release_root=self.root / "must-not-be-read-release",
+                            executing_release_sha="f" * 40,
+                            expected_manifest_sha256="0" * 64,
+                            mission_id=self.mission_id,
+                            command_id="reject.windows.target-alias",
+                        )
+                    self.assertEqual(captured.exception.code, "restore_path_invalid")
+                    self.assertEqual(
+                        sentinel.read_bytes(), b"preserve-external-target"
+                    )
+                    self.assertFalse((external / "successor-workspace").exists())
+                finally:
+                    # Remove only the junction entry; never recurse into its target.
+                    alias.rmdir()
+
+    def test_trusted_source_control_verification_cannot_be_caller_issued(self) -> None:
+        with self.assertRaises(ValueError):
+            TrustedSourceControlVerification(
+                mission_id=self.mission_id,
+                source_incarnation="a" * 64,
+                source_root_identity="b" * 64,
+                backup_manifest_sha256="c" * 64,
+                prior_writer_epoch=1,
+                prior_writer_owner="os-principal-owner:sha256:" + "d" * 64,
+                source_unit="vector-mosaic-rh-mission.service",
+                source_unit_user="research-user",
+                source_unit_enablement="disabled",
+                source_unit_activity="inactive",
+                source_unit_control_group=(
+                    "/system.slice/vector-mosaic-rh-mission.service"
+                ),
+                source_unit_tasks_current=0,
+                write_exclusion_source_incarnation="a" * 64,
+                physical_write_exclusion_method=(
+                    "posix_service_principal_tree_write_denied"
+                ),
+                physical_write_exclusion_target=str(self.paths.root),
+                physical_write_exclusion_result=(
+                    "old_incarnation_cannot_start_or_write"
+                ),
+                verification_reference="e" * 64,
+                verified_at="2026-09-10T00:00:00Z",
+            )
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX systemd semantics")
+    def test_source_control_readback_accepts_only_both_real_empty_cgroup_forms(
+        self,
+    ) -> None:
+        prefix = (
+            "LoadState=loaded\n"
+            "UnitFileState=disabled\n"
+            "ActiveState=inactive\n"
+            "SubState=dead\n"
+            "MainPID=0\n"
+            "User=research-user\n"
+        )
+        outputs = (
+            prefix
+            + "ControlGroup=/system.slice/vector-mosaic-rh-mission.service\n"
+            + "TasksCurrent=0\n",
+            prefix + "ControlGroup=\nTasksCurrent=[not set]\n",
+        )
+        for stdout in outputs:
+            with self.subTest(stdout=stdout), patch(
+                "research_core.workspace_recovery.subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    args=[], returncode=0, stdout=stdout, stderr=""
+                ),
+            ):
+                observed = _closed_source_unit_readback()
+                self.assertEqual(observed["User"], "research-user")
+        for stdout in (
+            prefix + "ControlGroup=\nTasksCurrent=0\n",
+            prefix
+            + "ControlGroup=/system.slice/vector-mosaic-rh-mission.service\n"
+            + "TasksCurrent=[not set]\n",
+        ):
+            with self.subTest(crossed=stdout), patch(
+                "research_core.workspace_recovery.subprocess.run",
+                return_value=subprocess.CompletedProcess(
+                    args=[], returncode=0, stdout=stdout, stderr=""
+                ),
+            ), self.assertRaises(RecoveryError):
+                _closed_source_unit_readback()
+
+    def test_legacy_takeover_preserves_distinct_fenced_predecessor_owner(self) -> None:
+        backup = self.create_backup("legacy-distinct-predecessor")
+        restored = prepare_side_by_side_restore(
+            backup=backup,
+            authority_repo_root=REPO_ROOT,
+        )
+        successor_owner = stable_principal_owner_binding(
+            attest_current_principal()
+        )
+        # Persisted writer-fence validation has its own negative integration test;
+        # this case isolates the legacy actor/prior-owner compatibility boundary.
+        with patch(
+            "research_core.workspace_recovery._verify_persisted_writer_fence",
+            return_value=(1, "source-writer"),
+        ) as verify_fence:
+            plan = prepare_takeover(
+                restored,
+                fence_proof=self.fence_reference,
+            )
+            self.assertNotEqual(plan.prior_owner, successor_owner)
+            permit = confirm_explicit_takeover(
+                plan,
+                restored=restored,
+                command_id="takeover.legacy.distinct-predecessor",
+                actor=successor_owner,
+                writer_creation_basis="legacy fenced recovery",
+                expected_manifest_sha256=backup.manifest.manifest_sha256,
+                authority_repo_root=REPO_ROOT,
+            )
+        self.assertEqual(verify_fence.call_count, 2)
+        self.assertEqual(permit.actor, successor_owner)
+        self.assertEqual(permit.plan.prior_owner, "source-writer")
+
+    @unittest.skipUnless(
+        os.name == "posix"
+        and hasattr(os, "geteuid")
+        and os.geteuid() != 0
+        and Path("/usr/bin/test").is_file(),
+        "requires the non-root Linux source-unit principal",
+    )
+    def test_operational_fence_takeover_contends_recovers_commit_and_activates(
+        self,
+    ) -> None:
+        principal = attest_current_principal()
+        writer_owner = stable_principal_owner_binding(principal)
+        successor, _checkpoint, _claimed, backup, _report = (
+            self.create_claimed_current_backup(writer_owner=writer_owner)
+        )
+        portable = self.portable_copy(backup, "takeover-portable-source")
+        restore_parent = self.root / "takeover-restore-owner"
+        restore_parent.mkdir()
+        restored = prepare_portable_side_by_side_restore(
+            backup_directory=portable,
+            restore_parent=restore_parent.resolve(),
+            authority_repo_root=REPO_ROOT,
+        )
+        self.addCleanup(
+            _remove_tree,
+            restored.root,
+            owned_parent=restore_parent,
+            ignore_errors=True,
+        )
+        self.release_writer(successor)
+
+        controller = self.root / "fixed-test-systemctl"
+        expected_argv = [
+            "show",
+            "vector-mosaic-rh-mission.service",
+            "--property=LoadState,UnitFileState,ActiveState,SubState,MainPID,"
+            "User,ControlGroup,TasksCurrent",
+            "--no-pager",
+        ]
+        controller.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            f"expected = {expected_argv!r}\n"
+            "if sys.argv[1:] != expected:\n"
+            "    raise SystemExit(19)\n"
+            "print('LoadState=loaded')\n"
+            "print('UnitFileState=disabled')\n"
+            "print('ActiveState=inactive')\n"
+            "print('SubState=dead')\n"
+            "print('MainPID=0')\n"
+            "print('ControlGroup=/system.slice/vector-mosaic-rh-mission.service')\n"
+            "print('TasksCurrent=0')\n"
+            f"print('User=' + {principal.principal_name!r})\n",
+            encoding="utf-8",
+        )
+        os.chmod(controller, 0o755)
+        _protect_closed_tree(self.paths.root, deny_delete=False)
+        parent_mode = stat.S_IMODE(os.lstat(self.root).st_mode)
+        self.addCleanup(os.chmod, self.root, parent_mode | stat.S_IWUSR)
+        os.chmod(
+            self.root,
+            parent_mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH),
+        )
+
+        with patch(
+            "research_core.workspace_recovery._SYSTEMCTL",
+            controller,
+        ):
+            with patch(
+                "research_core.workspace_recovery.stable_principal_owner_binding",
+                return_value="os-principal-owner:sha256:" + "0" * 64,
+            ):
+                with self.assertRaises(RecoveryError) as principal_mismatch:
+                    _verify_trusted_source_control(
+                        backup,
+                        source_root=self.paths.root,
+                    )
+            self.assertEqual(
+                principal_mismatch.exception.code,
+                "source_incarnation_fence_binding_mismatch",
+            )
+            verification = _verify_trusted_source_control(
+                backup,
+                source_root=self.paths.root,
+            )
+            with self.assertRaises(ValueError):
+                replace(verification, mission_id="mission.other")
+            fence = _issue_source_incarnation_fence(
+                backup,
+                trusted_control_verification=verification,
+            )
+            with self.assertRaises(RecoveryError) as legacy_fence:
+                prepare_takeover(restored, fence_proof=self.fence_reference)
+            self.assertEqual(
+                legacy_fence.exception.code,
+                "source_incarnation_fence_required",
+            )
+            plan = prepare_takeover(restored, source_fence=fence)
+            permit = confirm_explicit_takeover(
+                plan,
+                restored=restored,
+                command_id="takeover.current.checkpoint-source",
+                actor=writer_owner,
+                writer_creation_basis="qualified current-source takeover",
+                expected_manifest_sha256=backup.manifest.manifest_sha256,
+                authority_repo_root=REPO_ROOT,
+                source_fence=fence,
+            )
+
+        target_paths = WorkspacePaths.from_root(restored.root)
+        target_store = WorkspaceStore.open_takeover_target(
+            target_paths,
+            permit,
+            expected_project_id=self.project_id,
+        )
+        cut = backup.manifest.store
+        with target_store._checkpoint_source_operation():
+            with self.assertRaises(CheckpointSourceError) as contended:
+                target_store.activate_takeover(
+                    permit,
+                    creation_basis="qualified current-source takeover",
+                    expected_project_commit=cut.project_commit_id,
+                    expected_root_digest=cut.project_root_digest,
+                    expected_canonical_authority_digest=(
+                        cut.canonical_authority_digest
+                    ),
+                )
+        self.assertEqual(contended.exception.code, "checkpoint_source_busy")
+        self.assertTrue((restored.root / "read_only_seal.json").is_file())
+        self.assertFalse((restored.root / ".takeover-unseal.json").exists())
+
+        with patch(
+            "research_core.workspace_recovery._complete_takeover_unseal",
+            side_effect=RuntimeError("forced post-commit process edge"),
+        ):
+            with self.assertRaises(RecoveryError) as incomplete:
+                target_store.activate_takeover(
+                    permit,
+                    creation_basis="qualified current-source takeover",
+                    expected_project_commit=cut.project_commit_id,
+                    expected_root_digest=cut.project_root_digest,
+                    expected_canonical_authority_digest=(
+                        cut.canonical_authority_digest
+                    ),
+                )
+        self.assertEqual(incomplete.exception.code, "takeover_completion_failed")
+        self.assertTrue((restored.root / ".takeover-unseal.json").is_file())
+        with self.assertRaises(WorkspaceIntegrityError):
+            WorkspaceStore.open(target_paths, expected_project_id=self.project_id)
+
+        replay_store = WorkspaceStore.open_takeover_target(
+            target_paths,
+            permit,
+            expected_project_id=self.project_id,
+        )
+        activated = replay_store.activate_takeover(
+            permit,
+            creation_basis="qualified current-source takeover",
+            expected_project_commit=cut.project_commit_id,
+            expected_root_digest=cut.project_root_digest,
+            expected_canonical_authority_digest=cut.canonical_authority_digest,
+        )
+        self.assertEqual(activated.epoch, plan.proposed_epoch)
+        self.assertEqual(activated.owner, writer_owner)
+        self.assertFalse((restored.root / ".takeover-unseal.json").exists())
+        self.assertFalse((restored.root / "read_only_seal.json").exists())
+        active = replay_store.read_metadata()
+        self.assertEqual(active["root_identity"], plan.target_root_identity)
+        self.assertEqual(active["current_writer_epoch"], plan.proposed_epoch)
+        replay_store.release_writer(
+            activated,
+            expected_project_commit=cut.project_commit_id,
+            expected_root_digest=cut.project_root_digest,
+            expected_canonical_authority_digest=cut.canonical_authority_digest,
+        )
+        checkpoint_lock = (
+            restored.root.parent
+            / f".{restored.root.name}.checkpoint-source.lock"
+        )
+        self.assertTrue(checkpoint_lock.is_file())
+
+    @unittest.skipUnless(
+        os.name == "posix"
+        and hasattr(os, "geteuid")
+        and os.geteuid() != 0
+        and Path("/usr/bin/test").is_file(),
+        "requires the non-root Linux source-unit principal",
+    )
+    def test_fixed_target_owner_replays_after_hard_pre_marker_unseal_crash(
+        self,
+    ) -> None:
+        principal = attest_current_principal()
+        writer_owner = stable_principal_owner_binding(principal)
+        successor, _checkpoint, _claimed, backup, _report = (
+            self.create_claimed_current_backup(writer_owner=writer_owner)
+        )
+        portable = self.portable_copy(backup, "owner-pre-marker-portable")
+        release_root, release_sha = self.installed_release_fixture()
+        target_parent = self.root / "owner-pre-marker-successor-parent"
+        target_parent.mkdir()
+        target_root = target_parent / "successor-workspace"
+        controller = self.root / "fixed-pre-marker-systemctl"
+        expected_argv = [
+            "show",
+            "vector-mosaic-rh-mission.service",
+            "--property=LoadState,UnitFileState,ActiveState,SubState,MainPID,"
+            "User,ControlGroup,TasksCurrent",
+            "--no-pager",
+        ]
+        controller.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            f"expected = {expected_argv!r}\n"
+            "if sys.argv[1:] != expected:\n"
+            "    raise SystemExit(19)\n"
+            "print('LoadState=loaded')\n"
+            "print('UnitFileState=disabled')\n"
+            "print('ActiveState=inactive')\n"
+            "print('SubState=dead')\n"
+            "print('MainPID=0')\n"
+            "print('ControlGroup=/system.slice/vector-mosaic-rh-mission.service')\n"
+            "print('TasksCurrent=0')\n"
+            f"print('User=' + {principal.principal_name!r})\n",
+            encoding="utf-8",
+        )
+        os.chmod(controller, 0o755)
+        self.release_writer(successor)
+        _protect_closed_tree(self.paths.root, deny_delete=False)
+        parent_mode = stat.S_IMODE(os.lstat(self.root).st_mode)
+        self.addCleanup(os.chmod, self.root, parent_mode | stat.S_IWUSR)
+        os.chmod(
+            self.root,
+            parent_mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH),
+        )
+        self.addCleanup(
+            _remove_tree,
+            target_root,
+            owned_parent=target_parent,
+            ignore_errors=True,
+        )
+        environment = dict(os.environ)
+        environment["PYTHONPATH"] = os.pathsep.join(
+            (
+                str(PACKAGE_ROOT),
+                str(WORKSTATION_PACKAGES_ROOT),
+                environment.get("PYTHONPATH", ""),
+            )
+        )
+        publish_crash_child = r'''
+import os
+import sys
+from pathlib import Path
+
+import research_core.workspace_recovery as recovery
+
+recovery._SYSTEMCTL = Path(sys.argv[1])
+target = Path(sys.argv[4]).resolve(strict=False)
+real_protect = recovery._protect_closed_tree
+def crash_after_publish(root, *args, **kwargs):
+    root = Path(root).resolve(strict=False)
+    if root == target and (root / recovery.TAKEOVER_UNSEAL_MARKER).is_file():
+        os._exit(89)
+    return real_protect(root, *args, **kwargs)
+recovery._protect_closed_tree = crash_after_publish
+recovery.activate_portable_checkpoint_source_takeover_from_owner(
+    backup_directory=Path(sys.argv[2]),
+    source_root=Path(sys.argv[3]),
+    target_root=Path(sys.argv[4]),
+    installed_release_root=Path(sys.argv[5]),
+    executing_release_sha=sys.argv[6],
+    expected_manifest_sha256=sys.argv[7],
+    mission_id=sys.argv[8],
+    command_id=sys.argv[9],
+)
+'''
+        arguments = [
+            str(controller),
+            str(portable),
+            str(self.paths.root),
+            str(target_root),
+            str(release_root),
+            release_sha,
+            backup.manifest.manifest_sha256,
+            self.mission_id,
+            "takeover.owner.pre-marker.v1",
+        ]
+        publish_interrupted = subprocess.run(
+            [sys.executable, "-c", publish_crash_child, *arguments],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+        self.assertEqual(publish_interrupted.returncode, 89, publish_interrupted.stderr)
+        self.assertTrue((target_root / ".takeover-unseal.json").is_file())
+        _stage, restore_lock = _fixed_target_restore_artifacts(
+            target_root.resolve(strict=False)
+        )
+        self.assertEqual(
+            json.loads(restore_lock.read_text(encoding="utf-8"))["lifecycle"],
+            "held",
+        )
+
+        crash_child = r'''
+import os
+import sys
+from pathlib import Path
+
+import research_core.workspace_recovery as recovery
+
+recovery._SYSTEMCTL = Path(sys.argv[1])
+def crash_resume(paths, permit):
+    marker = paths.root / recovery.TAKEOVER_UNSEAL_MARKER
+    if not marker.is_file():
+        os._exit(91)
+    recovery._make_owner_writable(paths.root)
+    os._exit(88)
+recovery._resume_takeover_unseal_permissions = crash_resume
+recovery.activate_portable_checkpoint_source_takeover_from_owner(
+    backup_directory=Path(sys.argv[2]),
+    source_root=Path(sys.argv[3]),
+    target_root=Path(sys.argv[4]),
+    installed_release_root=Path(sys.argv[5]),
+    executing_release_sha=sys.argv[6],
+    expected_manifest_sha256=sys.argv[7],
+    mission_id=sys.argv[8],
+    command_id=sys.argv[9],
+)
+'''
+        interrupted = subprocess.run(
+            [sys.executable, "-c", crash_child, *arguments],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+        self.assertEqual(interrupted.returncode, 88, interrupted.stderr)
+        self.assertTrue((target_root / ".takeover-unseal.json").is_file())
+        self.assertFalse((target_root / "read_only_seal.json").exists())
+        self.assertEqual(
+            json.loads(restore_lock.read_text(encoding="utf-8"))["lifecycle"],
+            "released",
+        )
+
+        replay_child = r'''
+import json
+import sys
+from pathlib import Path
+
+import research_core.workspace_recovery as recovery
+
+recovery._SYSTEMCTL = Path(sys.argv[1])
+result = recovery.activate_portable_checkpoint_source_takeover_from_owner(
+    backup_directory=Path(sys.argv[2]),
+    source_root=Path(sys.argv[3]),
+    target_root=Path(sys.argv[4]),
+    installed_release_root=Path(sys.argv[5]),
+    executing_release_sha=sys.argv[6],
+    expected_manifest_sha256=sys.argv[7],
+    mission_id=sys.argv[8],
+    command_id=sys.argv[9],
+)
+print(json.dumps(dict(result), sort_keys=True))
+'''
+        completed = subprocess.run(
+            [sys.executable, "-c", replay_child, *arguments],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        result = json.loads(completed.stdout)
+        self.assertEqual(result["status"], "active")
+        self.assertEqual(result["disposition"], "incomplete_activation_replay")
+        self.assertFalse((target_root / ".takeover-unseal.json").exists())
+
+        active_store = WorkspaceStore.open(
+            WorkspacePaths.from_root(target_root),
+            expected_project_id=self.project_id,
+        )
+        active_lease = active_store.reissue_writer_lease(attest_current_principal())
+        cut = backup.manifest.store
+        active_store.release_writer(
+            active_lease,
+            expected_project_commit=cut.project_commit_id,
+            expected_root_digest=cut.project_root_digest,
+            expected_canonical_authority_digest=cut.canonical_authority_digest,
+        )
+
+    @unittest.skipUnless(
+        os.name == "posix"
+        and hasattr(os, "geteuid")
+        and os.geteuid() != 0
+        and Path("/usr/bin/test").is_file(),
+        "requires the non-root Linux source-unit principal",
+    )
+    def test_fixed_target_owner_takeover_reissues_after_hard_restart(self) -> None:
+        principal = attest_current_principal()
+        writer_owner = stable_principal_owner_binding(principal)
+        successor, _checkpoint, _claimed, backup, _report = (
+            self.create_claimed_current_backup(writer_owner=writer_owner)
+        )
+        portable = self.portable_copy(backup, "owner-takeover-portable")
+        release_root, release_sha = self.installed_release_fixture()
+        target_parent = self.root / "owner-selected-successor-parent"
+        target_parent.mkdir()
+        target_root = target_parent / "successor-workspace"
+        controller = self.root / "fixed-owner-systemctl"
+        expected_argv = [
+            "show",
+            "vector-mosaic-rh-mission.service",
+            "--property=LoadState,UnitFileState,ActiveState,SubState,MainPID,"
+            "User,ControlGroup,TasksCurrent",
+            "--no-pager",
+        ]
+        controller.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            f"expected = {expected_argv!r}\n"
+            "if sys.argv[1:] != expected:\n"
+            "    raise SystemExit(19)\n"
+            "print('LoadState=loaded')\n"
+            "print('UnitFileState=disabled')\n"
+            "print('ActiveState=inactive')\n"
+            "print('SubState=dead')\n"
+            "print('MainPID=0')\n"
+            "print('ControlGroup=/system.slice/vector-mosaic-rh-mission.service')\n"
+            "print('TasksCurrent=0')\n"
+            f"print('User=' + {principal.principal_name!r})\n",
+            encoding="utf-8",
+        )
+        os.chmod(controller, 0o755)
+        self.release_writer(successor)
+        _protect_closed_tree(self.paths.root, deny_delete=False)
+        parent_mode = stat.S_IMODE(os.lstat(self.root).st_mode)
+        self.addCleanup(os.chmod, self.root, parent_mode | stat.S_IWUSR)
+        os.chmod(
+            self.root,
+            parent_mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH),
+        )
+
+        environment = dict(os.environ)
+        environment["PYTHONPATH"] = os.pathsep.join(
+            (
+                str(PACKAGE_ROOT),
+                str(WORKSTATION_PACKAGES_ROOT),
+                environment.get("PYTHONPATH", ""),
+            )
+        )
+        crash_child = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "import research_core.workspace_recovery as recovery\n"
+            "recovery._SYSTEMCTL = Path(sys.argv[1])\n"
+            "recovery._complete_takeover_unseal = lambda *_args: os._exit(86)\n"
+            "recovery.activate_portable_checkpoint_source_takeover_from_owner(\n"
+            "    backup_directory=Path(sys.argv[2]),\n"
+            "    source_root=Path(sys.argv[3]),\n"
+            "    target_root=Path(sys.argv[4]),\n"
+            "    installed_release_root=Path(sys.argv[5]),\n"
+            "    executing_release_sha=sys.argv[6],\n"
+            "    expected_manifest_sha256=sys.argv[7],\n"
+            "    mission_id=sys.argv[8],\n"
+            "    command_id=sys.argv[9],\n"
+            ")\n"
+        )
+        interrupted = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                crash_child,
+                str(controller),
+                str(portable),
+                str(self.paths.root),
+                str(target_root),
+                str(release_root),
+                release_sha,
+                backup.manifest.manifest_sha256,
+                self.mission_id,
+                "takeover.owner.fixed-target.v1",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+        self.assertEqual(interrupted.returncode, 86, interrupted.stderr)
+        self.assertTrue((target_root / ".takeover-unseal.json").is_file())
+        self.addCleanup(
+            _remove_tree,
+            target_root,
+            owned_parent=target_parent,
+            ignore_errors=True,
+        )
+        os.chmod(self.root, parent_mode | stat.S_IWUSR)
+        _remove_tree(self.paths.root, owned_parent=self.root)
+        self.assertFalse(self.paths.root.exists())
+
+        # A new interpreter has a new issuer token/secret and cannot reuse any
+        # Fence, Plan, Permit, or WriterLease object from the interrupted call.
+        # The exact committed writer evidence makes the retired source unnecessary.
+        child = (
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "import research_core.workspace_recovery as recovery\n"
+            "result = recovery.activate_portable_checkpoint_source_takeover_from_owner(\n"
+            "    backup_directory=Path(sys.argv[1]),\n"
+            "    target_root=Path(sys.argv[2]),\n"
+            "    installed_release_root=Path(sys.argv[3]),\n"
+            "    executing_release_sha=sys.argv[4],\n"
+            "    expected_manifest_sha256=sys.argv[5],\n"
+            "    mission_id=sys.argv[6],\n"
+            "    command_id=sys.argv[7],\n"
+            ")\n"
+            "print(json.dumps(dict(result), sort_keys=True))\n"
+        )
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                child,
+                str(portable),
+                str(target_root),
+                str(release_root),
+                release_sha,
+                backup.manifest.manifest_sha256,
+                self.mission_id,
+                "takeover.owner.fixed-target.v1",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        result = json.loads(completed.stdout)
+        self.assertEqual(
+            set(result),
+            {
+                "schema_version",
+                "status",
+                "disposition",
+                "project_id",
+                "mission_id",
+                "backup_id",
+                "backup_manifest_sha256",
+                "source_incarnation",
+                "source_root_identity",
+                "target_root_identity",
+                "project_commit",
+                "root_digest",
+                "transition_head",
+                "writer_epoch",
+                "writer_owner",
+                "command_id",
+            },
+        )
+        self.assertEqual(
+            result["schema_version"],
+            "mathematical_research.portable_checkpoint_source_takeover_owner.v1",
+        )
+        self.assertEqual(result["status"], "active")
+        self.assertEqual(result["disposition"], "incomplete_activation_replay")
+        self.assertEqual(result["writer_owner"], writer_owner)
+        self.assertFalse((target_root / ".takeover-unseal.json").exists())
+
+        active_replay = activate_portable_checkpoint_source_takeover_from_owner(
+            backup_directory=portable,
+            target_root=target_root,
+            installed_release_root=release_root,
+            executing_release_sha=release_sha,
+            expected_manifest_sha256=backup.manifest.manifest_sha256,
+            mission_id=self.mission_id,
+            command_id="takeover.owner.fixed-target.v1",
+        )
+        self.assertEqual(active_replay["disposition"], "active_replay")
+        self.assertEqual(active_replay["writer_owner"], writer_owner)
+
+        active_store = WorkspaceStore.open(
+            WorkspacePaths.from_root(target_root),
+            expected_project_id=self.project_id,
+        )
+        active_lease = active_store.reissue_writer_lease(
+            attest_current_principal()
+        )
+        cut = backup.manifest.store
+        active_store.release_writer(
+            active_lease,
+            expected_project_commit=cut.project_commit_id,
+            expected_root_digest=cut.project_root_digest,
+            expected_canonical_authority_digest=cut.canonical_authority_digest,
+        )
+
+    @unittest.skipUnless(
+        os.name == "posix"
+        and hasattr(os, "geteuid")
+        and os.geteuid() != 0
+        and Path("/usr/bin/test").is_file(),
+        "requires the non-root Linux source-unit principal",
+    )
+    def test_fixed_target_owner_takeover_recovers_hard_precommit_journal(
+        self,
+    ) -> None:
+        principal = attest_current_principal()
+        writer_owner = stable_principal_owner_binding(principal)
+        successor, _checkpoint, _claimed, backup, _report = (
+            self.create_claimed_current_backup(writer_owner=writer_owner)
+        )
+        portable = self.portable_copy(backup, "owner-precommit-portable")
+        release_root, release_sha = self.installed_release_fixture()
+        target_parent = self.root / "owner-precommit-successor-parent"
+        target_parent.mkdir()
+        target_root = target_parent / "successor-workspace"
+        controller = self.root / "fixed-precommit-systemctl"
+        expected_argv = [
+            "show",
+            "vector-mosaic-rh-mission.service",
+            "--property=LoadState,UnitFileState,ActiveState,SubState,MainPID,"
+            "User,ControlGroup,TasksCurrent",
+            "--no-pager",
+        ]
+        controller.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            f"expected = {expected_argv!r}\n"
+            "if sys.argv[1:] != expected:\n"
+            "    raise SystemExit(19)\n"
+            "print('LoadState=loaded')\n"
+            "print('UnitFileState=disabled')\n"
+            "print('ActiveState=inactive')\n"
+            "print('SubState=dead')\n"
+            "print('MainPID=0')\n"
+            "print('ControlGroup=/system.slice/vector-mosaic-rh-mission.service')\n"
+            "print('TasksCurrent=0')\n"
+            f"print('User=' + {principal.principal_name!r})\n",
+            encoding="utf-8",
+        )
+        os.chmod(controller, 0o755)
+        self.release_writer(successor)
+        _protect_closed_tree(self.paths.root, deny_delete=False)
+        parent_mode = stat.S_IMODE(os.lstat(self.root).st_mode)
+        self.addCleanup(os.chmod, self.root, parent_mode | stat.S_IWUSR)
+        os.chmod(
+            self.root,
+            parent_mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH),
+        )
+        self.addCleanup(
+            _remove_tree,
+            target_root,
+            owned_parent=target_parent,
+            ignore_errors=True,
+        )
+        environment = dict(os.environ)
+        environment["PYTHONPATH"] = os.pathsep.join(
+            (
+                str(PACKAGE_ROOT),
+                str(WORKSTATION_PACKAGES_ROOT),
+                environment.get("PYTHONPATH", ""),
+            )
+        )
+        crash_child = r'''
+import os
+import sys
+from pathlib import Path
+
+import research_core.workspace_recovery as recovery
+import research_core.workspace_store as store_module
+
+recovery._SYSTEMCTL = Path(sys.argv[1])
+real_connect = store_module.sqlite3.connect
+
+class CrashConnection:
+    def __init__(self, connection):
+        object.__setattr__(self, "_connection", connection)
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._connection, name, value)
+
+    def __enter__(self):
+        self._connection.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        return self._connection.__exit__(*args)
+
+    def execute(self, statement, *args):
+        if statement.lstrip().startswith("INSERT INTO writer_epoch"):
+            self._connection.execute("PRAGMA cache_size = 1")
+        result = self._connection.execute(statement, *args)
+        if statement.lstrip().startswith("INSERT INTO writer_epoch"):
+            os._exit(86)
+        return result
+
+def crash_connect(*args, **kwargs):
+    return CrashConnection(real_connect(*args, **kwargs))
+
+original_activate = store_module.WorkspaceStore.activate_takeover
+
+def crash_activate(self, permit, **kwargs):
+    store_module.sqlite3.connect = crash_connect
+    return original_activate(self, permit, **kwargs)
+
+store_module.WorkspaceStore.activate_takeover = crash_activate
+recovery.activate_portable_checkpoint_source_takeover_from_owner(
+    backup_directory=Path(sys.argv[2]),
+    source_root=Path(sys.argv[3]),
+    target_root=Path(sys.argv[4]),
+    installed_release_root=Path(sys.argv[5]),
+    executing_release_sha=sys.argv[6],
+    expected_manifest_sha256=sys.argv[7],
+    mission_id=sys.argv[8],
+    command_id=sys.argv[9],
+)
+'''
+        interrupted = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                crash_child,
+                str(controller),
+                str(portable),
+                str(self.paths.root),
+                str(target_root),
+                str(release_root),
+                release_sha,
+                backup.manifest.manifest_sha256,
+                self.mission_id,
+                "takeover.owner.precommit.v1",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+        self.assertEqual(interrupted.returncode, 86, interrupted.stderr)
+        self.assertTrue((target_root / ".takeover-unseal.json").is_file())
+        self.assertTrue((target_root / "workspace.sqlite3-journal").is_file())
+
+        replay_child = (
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "import research_core.workspace_recovery as recovery\n"
+            "recovery._SYSTEMCTL = Path(sys.argv[1])\n"
+            "result = recovery.activate_portable_checkpoint_source_takeover_from_owner(\n"
+            "    backup_directory=Path(sys.argv[2]),\n"
+            "    source_root=Path(sys.argv[3]),\n"
+            "    target_root=Path(sys.argv[4]),\n"
+            "    installed_release_root=Path(sys.argv[5]),\n"
+            "    executing_release_sha=sys.argv[6],\n"
+            "    expected_manifest_sha256=sys.argv[7],\n"
+            "    mission_id=sys.argv[8],\n"
+            "    command_id=sys.argv[9],\n"
+            ")\n"
+            "print(json.dumps(dict(result), sort_keys=True))\n"
+        )
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                replay_child,
+                str(controller),
+                str(portable),
+                str(self.paths.root),
+                str(target_root),
+                str(release_root),
+                release_sha,
+                backup.manifest.manifest_sha256,
+                self.mission_id,
+                "takeover.owner.precommit.v1",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        result = json.loads(completed.stdout)
+        self.assertEqual(result["status"], "active")
+        self.assertEqual(result["disposition"], "incomplete_activation_replay")
+        self.assertEqual(result["writer_owner"], writer_owner)
+        self.assertFalse((target_root / ".takeover-unseal.json").exists())
+        self.assertFalse((target_root / "workspace.sqlite3-journal").exists())
+
+        active_store = WorkspaceStore.open(
+            WorkspacePaths.from_root(target_root),
+            expected_project_id=self.project_id,
+        )
+        active_lease = active_store.reissue_writer_lease(
+            attest_current_principal()
+        )
+        cut = backup.manifest.store
+        active_store.release_writer(
+            active_lease,
+            expected_project_commit=cut.project_commit_id,
+            expected_root_digest=cut.project_root_digest,
+            expected_canonical_authority_digest=cut.canonical_authority_digest,
+        )
 
     def test_portable_verifier_moves_only_location_and_returns_closed_facts(self) -> None:
         backup = self.create_backup("portable-moved")

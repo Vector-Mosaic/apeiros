@@ -1098,9 +1098,10 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
     }
     formal = formal_attention_in_snapshot(service, mission_ref, strategy)
     admitted = proof["admitted_result"]
-    closeout = (
-        current_strategy["mission_continuation"] == "closeout" or admitted is not None
-    )
+    # A retained unsolved closeout is historical Strategy meaning, not terminal
+    # canonical authority.  Only the exact admitted-result projection narrows
+    # the Executive to the closeout-only request and retrieval surface.
+    closeout = admitted is not None
     if closeout:
         continuity["mission_strategy_changes_since_checkpoint"]["retrieve_call"] = None
         continuity["checkpoint_attention"]["retrieve_call"] = None

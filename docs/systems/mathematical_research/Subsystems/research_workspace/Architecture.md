@@ -771,14 +771,16 @@ material basis, and
 reconsideration conditions are unchanged. Dependency changes expose exact local
 reassessment facts without automatically mutating any owner.
 
-Current Strategy continuation is exactly `continue` or `closeout`. `continue`
-keeps the authorized Mission researching through ordinary checkpoints and
-successors; `closeout` records the executive's substantive decision that this
-Mission should end. Historical `pause` revisions remain readable provenance and
-may seed one undecided reconsideration after an explicit operator start, but a
-researcher, descendant, or current Strategy write cannot create another pause.
-Operational trouble is reported at its exact scope rather than converted into a
-Strategy outcome.
+Ordinary current Strategy continuation is exactly `continue`; it keeps the
+authorized Mission researching through ordinary checkpoints and successors.
+Only the private closeout projection selected by an exact current admitted
+result may author `closeout`, and Store rechecks that authority transactionally.
+Historical `pause` and unsolved historical `closeout` revisions remain readable
+provenance and may seed one undecided reconsideration after an explicit
+owner/operator start, but a researcher, descendant, or ordinary current
+Strategy write cannot recreate either terminal. The reopened epoch records
+`continue` before checkpoint. Operational trouble is reported at its exact
+scope rather than converted into a Strategy outcome.
 
 New unassessed Branches appear only as derived unincorporated owner deltas, not
 an automatic fifth attention state. `active`, `available`, `dormant`, and
@@ -849,8 +851,8 @@ project commit has not advanced beyond the exact bound event, leaving the Goal
 and epoch open for self-correction. Any later durable project commit can satisfy
 that causal precondition; the guard does not classify whether the commit is
 mathematical progress. Thus a checkpoint with no mathematical delta remains
-valid continuity and zero RH progress after, for example, factual capture or a
-truthful Strategy redirect or closeout. There is no checkpoint cadence, score,
+valid continuity and zero RH progress after, for example, factual capture, an
+ordinary `continue` Strategy revision, or exact admitted-result closeout. There is no checkpoint cadence, score,
 minimum result or activity count, required choreography, quota, elapsed-time
 trigger, completeness validator, or completed-epoch receipt. Missing or corrupt
 material affects only its exact references and demonstrated dependents unless
@@ -1064,15 +1066,16 @@ OPEN Candidate A1 changes attention from broad exploration to preservation and
 focused independent reconstruction and falsification, while the Mission and
 service remain active.
 
-An external coordinator owns observation and intervention. When an environment
-or code defect materially prevents useful work, the coordinator diagnoses it,
-implements and verifies the repair away from the live Mission, then deliberately
-stops the process only for the deployment window, deploys inactive, verifies
-the same retained Mission state, and resumes that Mission. Explicit operator
-stop or force-stop, provider suspension, shared authority loss, forbidden or
-uncertain effects, and a consistency or safety failure proven Mission-wide
-remain external runtime controls. They are not model-authored Strategy and do
-not create mathematical evidence.
+The recurring external coordinator owns only observation, diagnosis, retained
+reporting, and bounded operator proposals. It cannot implement or test a
+repair, mutate source, deploy, arm or clear an intent, or start, stop,
+force-stop, or resume the Mission without separate explicit authorization.
+Existing operator stop, force-stop, checkpoint-stop, activation, deployment,
+and recovery controls remain available to a human or separately authorized
+task. Provider suspension, shared authority loss, forbidden or uncertain
+effects, and a consistency or safety failure proven Mission-wide remain
+external runtime facts. They are not model-authored Strategy and do not create
+mathematical evidence.
 
 Failure has separate operational-containment, semantic-preservation, and
 correction consequences. A pre-effect call rejection is
@@ -1419,12 +1422,15 @@ Admission Case merely because it exists.
 
 ## Controls and external effects
 
-The external coordinator may narrow or revoke research authority and may
-request the existing operator controls to stop, resume, cancel, force-stop,
-disable a provider, preserve artifacts, or invoke emergency failback. The
-executive may continue, redirect, or close out the Mission's research meaning;
-it cannot invoke those process controls. Their identities, effects, and audit
-records remain distinct.
+The recurring external coordinator may observe authority or effect facts,
+diagnose a bounded failure, report retained evidence, and propose an existing
+operator action. It may not narrow or revoke research authority or invoke stop,
+resume, cancel, force-stop, provider, artifact, or emergency-failback controls
+without separate explicit authorization. A human operator or separately
+authorized task retains those controls. The executive may continue or redirect
+the Mission's research meaning, and the exact admitted-result reaction may
+close it out; neither can invoke process controls. Their identities, effects,
+and audit records remain distinct.
 
 Those controls constrain and apply requested operations; they do not manage
 Codex cognition or originate the semantic decisions that select Strategy,

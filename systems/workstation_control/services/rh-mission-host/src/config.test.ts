@@ -24,7 +24,11 @@ const PINNED_MODEL_CATALOG_SOURCE = path.resolve(
 )
 const PINNED_MODEL_CATALOG_SHA256 = 'ac33740559c2aa760251c1ca597c16c279236fe61a4476891f0c21b2b98246b1'
 
-function oneToolProjection(tool: string, operations: string[]): Record<string, unknown> {
+function oneToolProjection(
+  tool: string,
+  operations: string[],
+  strategyContinuation: 'continue' | 'closeout' | null = null,
+): Record<string, unknown> {
   const inputSchema = {
     type: 'object',
     properties: {
@@ -61,8 +65,25 @@ function oneToolProjection(tool: string, operations: string[]): Record<string, u
             tool,
             status: 'ok',
             operation,
-            input_schema: { type: 'object' },
-            examples: [{ call: { operation, input: {} } }],
+            input_schema: operation === 'record_strategy'
+              ? {
+                  type: 'object',
+                  properties: {
+                    mission_continuation: {
+                      type: 'string',
+                      enum: [strategyContinuation],
+                    },
+                  },
+                }
+              : { type: 'object' },
+            examples: [{
+              call: {
+                operation,
+                input: operation === 'record_strategy'
+                  ? { mission_continuation: strategyContinuation }
+                  : {},
+              },
+            }],
           },
         ]),
       ),
@@ -250,11 +271,15 @@ function modelProjection(): Record<string, unknown> {
     schema_version: 'mathematical_research.mission_host_model_projection.v1',
     root_tool: {
       name: 'rh_mission',
-      model_projection: oneToolProjection('rh_mission', rootOperations),
+      model_projection: oneToolProjection('rh_mission', rootOperations, 'continue'),
     },
     closeout_root_tool: {
       name: 'rh_mission',
-      model_projection: oneToolProjection('rh_mission', ['record_strategy', 'checkpoint']),
+      model_projection: oneToolProjection(
+        'rh_mission',
+        ['record_strategy', 'checkpoint'],
+        'closeout',
+      ),
     },
     historical_read_tool: {
       name: 'rh_mission_history',
@@ -423,6 +448,14 @@ test('config owns only fixed transport identity and model launch facts', () => {
     'checkpoint',
   ])
   assert.equal(config.closeoutMissionModelProjection.usageIndex.semantic_operation_count, 2)
+  const ordinaryStrategyInput = config.missionModelProjection.operationGuides
+    .record_strategy.input_schema as Record<string, unknown>
+  const ordinaryStrategyProperties = ordinaryStrategyInput.properties as Record<string, Record<string, unknown>>
+  assert.deepEqual(ordinaryStrategyProperties.mission_continuation.enum, ['continue'])
+  const closeoutStrategyInput = config.closeoutMissionModelProjection.operationGuides
+    .record_strategy.input_schema as Record<string, unknown>
+  const closeoutStrategyProperties = closeoutStrategyInput.properties as Record<string, Record<string, unknown>>
+  assert.deepEqual(closeoutStrategyProperties.mission_continuation.enum, ['closeout'])
   assert.deepEqual(Object.keys(config.historicalReadModelProjection.operationGuides), ['orient', 'retrieve'])
   assert.equal(config.historicalReadModelProjection.usageIndex.tool, 'rh_mission_history')
   assert.equal(config.historicalReadModelProjection.usageIndex.semantic_operation_count, 2)
@@ -709,6 +742,45 @@ test('config rejects Candidate A1 review tool or owner schema drift', () => {
 })
 
 test('config rejects closeout or Admission projection drift', () => {
+  const ordinaryAuthorityFixture = fixture()
+  const ordinaryAuthorityProjection = modelProjection()
+  const ordinaryRoot = ordinaryAuthorityProjection.root_tool as Record<string, unknown>
+  const ordinaryModel = ordinaryRoot.model_projection as Record<string, unknown>
+  const ordinaryUsage = ordinaryModel.usage as Record<string, unknown>
+  const ordinaryGuides = ordinaryUsage.operation_guides as Record<string, Record<string, unknown>>
+  const ordinaryStrategy = ordinaryGuides.record_strategy
+  const ordinaryInput = ordinaryStrategy.input_schema as Record<string, unknown>
+  const ordinaryProperties = ordinaryInput.properties as Record<string, Record<string, unknown>>
+  ordinaryProperties.mission_continuation.enum = ['continue', 'closeout']
+  fs.writeFileSync(
+    ordinaryAuthorityFixture.projectionPath,
+    JSON.stringify(ordinaryAuthorityProjection),
+  )
+  assert.throws(
+    () => readMissionHostConfig('mission.rh', ordinaryAuthorityFixture.overrides),
+    /Strategy continuation schema differs from the pinned owner contract/,
+  )
+
+  const closeoutAuthorityFixture = fixture()
+  const closeoutAuthorityProjection = modelProjection()
+  const closeoutAuthorityRoot = closeoutAuthorityProjection.closeout_root_tool as Record<string, unknown>
+  const closeoutAuthorityModel = closeoutAuthorityRoot.model_projection as Record<string, unknown>
+  const closeoutAuthorityUsage = closeoutAuthorityModel.usage as Record<string, unknown>
+  const closeoutAuthorityGuides = closeoutAuthorityUsage.operation_guides as Record<string, Record<string, unknown>>
+  const closeoutAuthorityStrategy = closeoutAuthorityGuides.record_strategy
+  const closeoutAuthorityExamples = closeoutAuthorityStrategy.examples as Array<Record<string, unknown>>
+  const closeoutAuthorityCall = closeoutAuthorityExamples[0]!.call as Record<string, unknown>
+  const closeoutAuthorityInput = closeoutAuthorityCall.input as Record<string, unknown>
+  closeoutAuthorityInput.mission_continuation = 'continue'
+  fs.writeFileSync(
+    closeoutAuthorityFixture.projectionPath,
+    JSON.stringify(closeoutAuthorityProjection),
+  )
+  assert.throws(
+    () => readMissionHostConfig('mission.rh', closeoutAuthorityFixture.overrides),
+    /Strategy examples grant the wrong continuation authority/,
+  )
+
   const closeoutFixture = fixture()
   const closeoutProjection = modelProjection()
   const closeoutTool = closeoutProjection.closeout_root_tool as Record<string, unknown>

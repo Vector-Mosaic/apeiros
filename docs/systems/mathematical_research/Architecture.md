@@ -93,15 +93,18 @@ current canonical, Mission, Strategy, Context, Session, Candidate, and Evidence
 state; authors or revises non-authoritative Strategy and Context judgments;
 delegates research, criticism, falsification, review, and synthesis assignments
 to Codex workers; interprets their outputs; and chooses continuation,
-redirection, or closeout inside the effective Mission envelope. It
+redirection, or the exact admitted-result closeout inside the effective Mission
+envelope. It
 requests state and external-effect operations through typed owning boundaries.
 
-Historical Strategy `pause` remains readable. After a process with that retained
-state exits, a later explicit operator start may open one new undecided
-Executive Epoch to reconsider it from current owner state. That start supplies
-no mathematical evidence and does not silently change Strategy to `continue`.
-Current Strategy writes cannot create another pause; `closeout` and an
-ineffective Mission remain final.
+Historical Strategy `pause` and an unsolved historical `closeout` remain
+readable. After the retaining process exits, a later explicit owner/operator
+start may open one new undecided Executive Epoch to reconsider either state
+from current owner facts. That start supplies no mathematical evidence and
+does not silently change Strategy. Ordinary Strategy authoring records only
+`continue`, and a reopened epoch must record that current continuation before
+checkpoint. Only the private exact admitted-result reaction may record a new
+`closeout`; that closeout and an ineffective Mission remain terminal.
 
 Its core research loop is semantic rather than procedural: compare the current
 opportunity portfolio; choose one or more deliberately distinct research bets;
@@ -1680,11 +1683,12 @@ part of this plane.
 Researchers and descendants never pause the Mission. They report operational
 errors at their exact scope and continue useful work; an OPEN Candidate A1
 pivots the active Mission into focused preservation and verification. The
-external coordinator monitors the Mission and owns deliberate intervention: it
-diagnoses and verifies a repair first, then stops only for the inactive
-deployment and retained-resume window. Provider suspension, explicit operator
-stop or force-stop, shared authority loss, forbidden or uncertain effects, and
-proven Mission-wide consistency or safety failures remain external runtime
+recurring external coordinator may observe, diagnose, report, and propose a
+bounded intervention, but it cannot implement or test a repair, mutate source,
+deploy, or start, stop, force-stop, or resume the Mission without separate
+explicit authorization. Provider suspension, explicit operator stop or
+force-stop, shared authority loss, forbidden or uncertain effects, and proven
+Mission-wide consistency or safety failures remain available external runtime
 controls rather than Strategy outcomes.
 
 The local Store candidate adds schema10/root6 for incremental current

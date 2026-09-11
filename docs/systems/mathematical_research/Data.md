@@ -551,36 +551,62 @@ exact source workspace, and external reconciliation facts. A repeated rebackup
 after a crash retains one stable operation-owner identity and exact abandoned
 lease history.
 
-The ASR-0A current-backup owner can create that same ordinary,
-root-bound BackupSet from an active direct Mission (schema9/root5 or the
-local schema10/root6 candidate) in an authenticated
-installed release that has no Git metadata. It derives the latest completed
-checkpoint and one unambiguous current-head journaled closure from the same
-copied SQLite image, keeps the persisted canonical source commit distinct from
-the executing release SHA, and creates no writer lease or Mission, lifecycle,
-Host, or provider effect. A separate portable verifier may verify an exact
-read-only moved copy; it relaxes only materialized-root equality, retains the
-manifest-to-SQLite source-root provenance check, and returns scalar facts with
-no recovery or writer capability. Before reading payloads, portable verification
-requires a plain root and tree: no symlinks or junctions, only directories and
-single-link regular files. Its exact closure includes directory entries as well
-as files, rejecting unbound directories and case-folded path collisions. These
-portable independence checks do not change ordinary source-bound verification.
-Verification observes protection without creating probe files or changing ACLs,
-payloads, or membership, including when it rejects a writable tree. Windows
-protection uses effective-token access checks on every directory and file;
-fixture preparation and recovery protection remain separate write operations.
-Copied current-runtime histories retain their original source-root-bound
-journal and command provenance through fencing, failed epochs, explicit
-reauthorization, and model-policy migration. A portable move does not rewrite
-those historical identities.
+The accepted ASR-0A checkpoint-source owner takes its database cut after a
+Continuation Checkpoint and before the successor writer is claimed. The
+accepted Host/Store route briefly quiesces writer acquisition, durably copies
+only `workspace.sqlite3`, publishes the newest unclaimed source, and then uses
+the ordinary successor claim path to reacquire writer authority. Full Store
+audit, CAS traversal, BackupSet creation, transfer, encryption, and portable
+verification occur later against the frozen copy and never extend that writer
+handoff. Handoff cost is proportional to database bytes, not constant.
 
-The operational controller candidate adds `inspect_installed_current_backup`
-to verify an existing exact source-bound cut without creation, overwrite or a
-writer claim. Its source/release facts do not establish operational provenance;
-Workstation Control must separately prove the prior pending identity. The
-unchanged `owner-create-asr0a-backup` request/response remains compatible;
-`owner-inspect-asr0a-backup` is a separate fixed-path private read seam.
+The source owner retains at most one replaceable newest unclaimed database copy
+and one immutable claimed copy bound to the existing single ASR pending
+transaction. Claiming consumes the selected newest source identity; later
+checkpoints may replace only the unclaimed copy. Exact finalization releases the
+claimed copy. There is no checkpoint queue, source-history ledger, freshness
+state, or second journal. An active-writer SQLite backup remains useful for
+inspection but is not an activation-qualified recovery source.
+
+The ordinary root-bound BackupSet is derived from the claimed copied database.
+It selects the completed checkpoint and unambiguous current-head journaled
+closure from that image, keeps the persisted canonical source commit distinct
+from the executing release SHA, and creates no writer lease or Mission,
+lifecycle, Host, or provider effect. The database cut establishes internal
+coherence only. Activating a restore additionally requires an exact trusted
+operational fence that binds and affirmatively excludes the source writer
+incarnation; mere unreachability is insufficient, and checkpoint creation does
+not manufacture mathematical Evidence for that later operational act.
+
+`inspect_installed_current_backup` verifies an existing exact source-bound cut
+without creation, overwrite, or a writer claim. Its source/release facts do not
+establish the Workstation pending transaction by themselves. The private
+`owner-create-asr0a-backup` and `owner-inspect-asr0a-backup` commands retain
+their fixed installed-release request boundary alongside the newer private
+preflight, claim, and source-finalization commands.
+
+A separate portable verifier may verify an exact read-only moved copy; it
+relaxes only materialized-root equality, retains the manifest-to-SQLite
+source-root provenance check, and returns scalar facts with no recovery or
+writer capability. Before reading payloads, portable verification requires a
+plain root and tree: no symlinks or junctions, only directories and single-link
+regular files. Its exact closure includes directory entries as well as files,
+rejecting unbound directories and case-folded path collisions. Verification
+observes protection without creating probe files or changing ACLs, payloads,
+or membership. Copied histories retain their original source-root-bound journal
+and command provenance; a portable move does not rewrite those identities.
+
+`prepare_portable_side_by_side_restore` is the same Recovery owner's trust
+transition for an already materialized portable BackupSet. It re-verifies that
+copy, checks live canonical authority, and creates one verified read-only
+side-by-side restore under an explicit existing parent without consulting the
+vanished source paths. This process-local primitive does not decrypt an ASR
+`payload.gpg`, expose a Host/CLI recovery operation, acquire trusted operational
+readback, issue a source-incarnation fence, or authorize takeover.
+
+[Private operational or separate-project material omitted.]
+
+[Private operational or separate-project material omitted.]
 
 `protect_portable_backup_materialization` validates one plain independent
 direct-child tree before setting its read-only protection. On Windows this
@@ -613,6 +639,8 @@ generation `prod-20260906-01`, manifest SHA-256
 This is a compatibility requirement, not evidence of inspecting that production
 copy in the local tranche.
 
+[Private operational or separate-project material omitted.]
+
 The local 9→10 migration uses the existing offline preparation, execution,
 rebackup, and portable verification owners. It requires a fully verified,
 inactive source with no current writer, creates a side-by-side schema10/root6
@@ -621,6 +649,24 @@ checkpoint, canonical binding, and CAS binding, and appends only the warranted
 nonmathematical schema/root transition. Full audit remains mandatory for both
 generations at backup, restore, and migration boundaries. No production
 replacement, activation, or automatic migration is part of this candidate.
+
+Selecting that migrated database for production is a separate stopped
+transaction. Under the existing controller mutex, one fixed transition marker
+binds source and target BackupSets, migration, database identities, selected
+release, environment, and Mission binding. Native Linux
+`renameat2(RENAME_EXCHANGE)` exchanges the fixed live database and one fixed
+same-filesystem slot without replacement; replay derives progress from the two
+physical/logical database identities and the three configuration identities.
+Every start or activation path rejects an incomplete transition. A completely
+selected but still-stopped target retains one paired rollback window: rollback
+restores the predecessor database together with its release, environment, and
+binding. Start first validates target-release compatibility with the exact
+stopped Host state and performs provider preflight. The durable `start`
+direction then permanently closes that window before Store/runtime readiness.
+After runtime opening, a durable `launch` direction precedes service start;
+replay binds the source exchange and target physical identities while allowing
+the target's logical bytes to contain accepted writes. Any later failure is
+forward-only, and no post-start write is rolled back by this mechanism.
 
 ## Inactive predecessor upgrade
 

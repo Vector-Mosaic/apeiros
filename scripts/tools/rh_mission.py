@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
 import os
 import re
 import signal
@@ -41,7 +43,13 @@ from research_core.dot6_successor_upgrade import (  # noqa: E402
     upgrade_dot6_successor_in_place,
 )
 from research_core.json_support import (  # noqa: E402
+    canonical_json_bytes,
     loads_strict_json_object,
+)
+from research_core.migration_executor import (  # noqa: E402
+    MigrationExecutionError,
+    _read_only_logical_digest,
+    _reissue_validated_offline_migration_result,
 )
 from research_core.evidence_store import EvidenceCAS, IntegrityFreeze  # noqa: E402
 from research_core.mission_operation_contract import (  # noqa: E402
@@ -68,6 +76,11 @@ from research_core.mission_interface import (  # noqa: E402
     MissionInterface,
     MissionInterfaceError,
 )
+from research_core.observability import (  # noqa: E402
+    CaptureWorkspaceObserver,
+    EventKind,
+    ObservationEnvironment,
+)
 from research_core.mission_attempt_runtime import (  # noqa: E402
     FormalAttemptBridgeError,
     FormalAttemptControl,
@@ -82,12 +95,19 @@ from research_core.workspace_recovery import (  # noqa: E402
     BACKUP_ID_RE,
     RecoveryError,
     RecoveryLifecycle,
+    _copy_verified,
+    _fsync_directory,
+    _require_migrated_backup_match,
+    activate_portable_checkpoint_source_takeover_from_owner,
     create_installed_current_backup,
     inspect_installed_current_backup,
+    prepare_offline_migration,
     verify_portable_backup_set,
     verify_backup_set,
 )
 from research_core.workspace_store import (  # noqa: E402
+    CheckpointSourceError,
+    CheckpointSourceReacquisitionError,
     CommandConflictError,
     MISSION_FENCE_DIAGNOSTIC_STAGES,
     MissionFenceStaleCommandError,
@@ -125,6 +145,30 @@ DOT6_SUCCESSOR_OWNER_REQUEST_SCHEMA_VERSION = (
 ASR0A_BACKUP_OWNER_REQUEST_SCHEMA_VERSION = (
     "mathematical_research.asr0a_backup_owner_request.v1"
 )
+ASR0A_PREFLIGHT_OWNER_REQUEST_SCHEMA_VERSION = (
+    "mathematical_research.asr0a_preflight_owner_request.v1"
+)
+ASR0A_SOURCE_CLAIM_OWNER_REQUEST_SCHEMA_VERSION = (
+    "mathematical_research.asr0a_source_claim_owner_request.v1"
+)
+ASR0A_SOURCE_FINALIZE_OWNER_REQUEST_SCHEMA_VERSION = (
+    "mathematical_research.asr0a_source_finalize_owner_request.v1"
+)
+STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION = (
+    "mathematical_research.store_root6_transition_owner_request.v1"
+)
+STORE_ROOT6_TRANSITION_PREPARATION_SCHEMA_VERSION = (
+    "mathematical_research.store_root6_transition_preparation.v1"
+)
+STORE_ROOT6_TRANSITION_RUNTIME_READY_SCHEMA_VERSION = (
+    "mathematical_research.store_root6_transition_runtime_ready.v1"
+)
+CHECKPOINT_SOURCE_TAKEOVER_OWNER_REQUEST_SCHEMA_VERSION = (
+    "mathematical_research.portable_checkpoint_source_takeover_owner_request.v1"
+)
+CHECKPOINT_SOURCE_TAKEOVER_OWNER_RESULT_SCHEMA_VERSION = (
+    "mathematical_research.portable_checkpoint_source_takeover_owner.v1"
+)
 MISSION_RELEASE_RECORD_SCHEMA_VERSION = "wc.rh_mission_host_release.v1"
 MISSION_RELEASE_RECORD_RELATIVE_PATH = Path(".vector-mosaic-rh-mission-release.json")
 MISSION_RELEASE_RECORD_PATH = REPO_ROOT / MISSION_RELEASE_RECORD_RELATIVE_PATH
@@ -134,6 +178,10 @@ MISSION_SEED_RELATIVE_PATH = Path(
 )
 _FULL_GIT_COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+_CHECKPOINT_SOURCE_WARNING_CODE = (
+    "checkpoint_source_capture_failed_writer_reacquired"
+)
+_CHECKPOINT_SOURCE_REASON_CODE = re.compile(r"^[a-z0-9_]{1,128}$")
 
 _CLI_PROJECTION = deep_thaw(project_cli_operations())
 _CLI_ITEMS_BY_VERB = {
@@ -394,15 +442,57 @@ def _usage_contract() -> dict[str, Any]:
                 ),
             },
             {
+                "name": "owner-asr0a-preflight",
+                "side_effects": (
+                    "none; inspect the current cut and the two fixed checkpoint-source slots"
+                ),
+            },
+            {
+                "name": "owner-claim-asr0a-source",
+                "side_effects": (
+                    "atomically move the deterministic latest checkpoint source "
+                    "into the sole immutable claimed slot"
+                ),
+            },
+            {
                 "name": "owner-create-asr0a-backup",
                 "side_effects": (
-                    "publish one dormant current-schema full-CAS BackupSet under "
-                    "the fixed installed Mission root"
+                    "publish one dormant current-schema full-CAS BackupSet from "
+                    "the exact claimed source under the fixed installed Mission root"
                 ),
             },
             {
                 "name": "owner-inspect-asr0a-backup",
                 "side_effects": "none; verify one existing installed source-bound BackupSet",
+            },
+            {
+                "name": "owner-finalize-asr0a-source",
+                "side_effects": (
+                    "delete only the exact claimed checkpoint source after "
+                    "BackupSet and manifest revalidation"
+                ),
+            },
+            {
+                "name": "owner-prepare-store-root6-transition",
+                "side_effects": (
+                    "verify one exact passed schema9/root5 to schema10/root6 "
+                    "migration and publish its database into the sole fixed exchange slot"
+                ),
+            },
+            {
+                "name": "owner-open-store-root6-runtime",
+                "side_effects": (
+                    "validate the selected schema10/root6 database and converge "
+                    "only its ordinary SQLite journal mode to WAL"
+                ),
+            },
+            {
+                "name": "owner-recover-checkpoint-source",
+                "side_effects": (
+                    "restore and activate one fixed portable checkpoint-source "
+                    "successor after exact controller-owned source fencing; no "
+                    "Mission start, provider, or canonical effect"
+                ),
             },
             {
                 "name": "host-bridge",
@@ -610,10 +700,22 @@ def _parser() -> argparse.ArgumentParser:
     upgrade_status.add_argument("--request", required=True)
     upgrade = subparsers.add_parser("owner-upgrade-dot6-successor")
     upgrade.add_argument("--request", required=True)
+    asr0a_preflight = subparsers.add_parser("owner-asr0a-preflight")
+    asr0a_preflight.add_argument("--request", required=True)
+    asr0a_claim = subparsers.add_parser("owner-claim-asr0a-source")
+    asr0a_claim.add_argument("--request", required=True)
     asr0a_backup = subparsers.add_parser("owner-create-asr0a-backup")
     asr0a_backup.add_argument("--request", required=True)
     asr0a_inspect = subparsers.add_parser("owner-inspect-asr0a-backup")
     asr0a_inspect.add_argument("--request", required=True)
+    asr0a_finalize = subparsers.add_parser("owner-finalize-asr0a-source")
+    asr0a_finalize.add_argument("--request", required=True)
+    root6_prepare = subparsers.add_parser("owner-prepare-store-root6-transition")
+    root6_prepare.add_argument("--request", required=True)
+    root6_runtime = subparsers.add_parser("owner-open-store-root6-runtime")
+    root6_runtime.add_argument("--request", required=True)
+    checkpoint_recovery = subparsers.add_parser("owner-recover-checkpoint-source")
+    checkpoint_recovery.add_argument("--request", required=True)
     bridge = subparsers.add_parser("host-bridge")
     bridge.add_argument("--request", required=True)
     bridge.add_argument("--response", required=True)
@@ -657,6 +759,7 @@ def _result(
     verb: str,
     summary: str,
     data: Mapping[str, Any] | None = None,
+    warnings: list[dict[str, Any]] | None = None,
     errors: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     return {
@@ -666,7 +769,7 @@ def _result(
         "verb": verb,
         "summary": summary,
         "data": dict(data or {}),
-        "warnings": [],
+        "warnings": warnings or [],
         "errors": errors or [],
     }
 
@@ -821,50 +924,146 @@ def _read_owner_release_commit() -> str:
     return _read_release_record_commit(MISSION_RELEASE_RECORD_PATH)
 
 
+def _require_private_asr0a_invocation(
+    options: Mapping[str, str | None],
+    *,
+    verb: str,
+) -> None:
+    if any(
+        options[name] is not None
+        for name in ("workspace_root", "project_id", "mission_id")
+    ):
+        raise ValueError(f"{verb} derives all workspace and project selectors")
+
+
+def _asr0a_store() -> WorkspaceStore:
+    workspace_root = MISSION_STATE_ROOT / "projects" / DOT6_MISSION_ID
+    return WorkspaceStore(WorkspacePaths.from_root(workspace_root), DOT6_PROJECT_ID)
+
+
+def _require_asr0a_mission(value: Any) -> str:
+    mission_id = _require_exact_text(value, location="request.mission_id")
+    if mission_id != DOT6_MISSION_ID:
+        raise ValueError("ASR-0A owner accepts only the fixed Mission")
+    return mission_id
+
+
+def _require_asr0a_generation(value: Any) -> str:
+    generation_id = _require_exact_text(value, location="request.generation_id")
+    if len(generation_id) > 128 or BACKUP_ID_RE.fullmatch(generation_id) is None:
+        raise ValueError("request.generation_id is not one portable opaque identity")
+    return generation_id
+
+
+def _asr0a_checkpoint(source: Any) -> Mapping[str, Any]:
+    return {
+        "checkpoint_id": source.checkpoint_id,
+        "checkpoint_sha256": source.checkpoint_sha256,
+        "checkpoint_project_commit": source.checkpoint_project_commit,
+    }
+
+
+def _run_owner_asr0a_preflight(
+    arguments: argparse.Namespace,
+    options: Mapping[str, str | None],
+) -> Mapping[str, Any]:
+    _require_private_asr0a_invocation(options, verb="owner-asr0a-preflight")
+    request = _read_request(arguments.request)
+    if set(request) != {"schema_version", "mission_id", "pending_claim_id"}:
+        raise ValueError("ASR-0A preflight owner request has the wrong closed shape")
+    if request["schema_version"] != ASR0A_PREFLIGHT_OWNER_REQUEST_SCHEMA_VERSION:
+        raise ValueError("ASR-0A preflight owner request schema is not current")
+    mission_id = _require_asr0a_mission(request["mission_id"])
+    pending_claim_id = request["pending_claim_id"]
+    if pending_claim_id is not None:
+        pending_claim_id = _require_exact_text(
+            pending_claim_id,
+            location="request.pending_claim_id",
+        )
+        if (
+            len(pending_claim_id) > 134
+            or not pending_claim_id.startswith("asr0a.")
+            or BACKUP_ID_RE.fullmatch(pending_claim_id) is None
+        ):
+            raise ValueError(
+                "request.pending_claim_id must be one internal ASR BackupSet identity"
+            )
+    return deep_thaw(
+        _asr0a_store().inspect_checkpoint_source_preflight(
+            mission_id=mission_id,
+            pending_claim_id=pending_claim_id,
+        )
+    )
+
+
+def _run_owner_claim_asr0a_source(
+    arguments: argparse.Namespace,
+    options: Mapping[str, str | None],
+) -> Mapping[str, Any]:
+    _require_private_asr0a_invocation(options, verb="owner-claim-asr0a-source")
+    request = _read_request(arguments.request)
+    if set(request) != {"schema_version", "mission_id", "generation_id"}:
+        raise ValueError("ASR-0A source-claim owner request has the wrong closed shape")
+    if request["schema_version"] != ASR0A_SOURCE_CLAIM_OWNER_REQUEST_SCHEMA_VERSION:
+        raise ValueError("ASR-0A source-claim owner request schema is not current")
+    mission_id = _require_asr0a_mission(request["mission_id"])
+    generation_id = _require_asr0a_generation(request["generation_id"])
+    backup_id = f"asr0a.{generation_id}"
+    source = _asr0a_store().claim_checkpoint_source_for_pending(
+        mission_id=mission_id,
+        claim_id=backup_id,
+    )
+    return {
+        "schema_version": "mathematical_research.asr0a_source_claim_owner.v1",
+        "mission_id": mission_id,
+        "generation_id": generation_id,
+        "backup_id": backup_id,
+        "source_incarnation": source.source_incarnation,
+        "checkpoint": _asr0a_checkpoint(source),
+    }
+
+
 def _run_owner_create_asr0a_backup(
     arguments: argparse.Namespace,
     options: Mapping[str, str | None],
     *, inspect_existing: bool = False,
 ) -> Mapping[str, Any]:
-    if any(
-        options[name] is not None
-        for name in ("workspace_root", "project_id", "mission_id")
-    ):
-        raise ValueError(
-            "owner-create-asr0a-backup derives all workspace and project selectors"
-        )
+    verb = (
+        "owner-inspect-asr0a-backup"
+        if inspect_existing
+        else "owner-create-asr0a-backup"
+    )
+    _require_private_asr0a_invocation(options, verb=verb)
     request = _read_request(arguments.request)
     if set(request) != {"schema_version", "mission_id", "generation_id"}:
         raise ValueError("ASR-0A backup owner request has the wrong closed shape")
     if request["schema_version"] != ASR0A_BACKUP_OWNER_REQUEST_SCHEMA_VERSION:
         raise ValueError("ASR-0A backup owner request schema is not current")
-    mission_id = _require_exact_text(
-        request["mission_id"],
-        location="request.mission_id",
-    )
-    generation_id = _require_exact_text(
-        request["generation_id"],
-        location="request.generation_id",
-    )
-    if mission_id != DOT6_MISSION_ID:
-        raise ValueError("ASR-0A backup owner accepts only the fixed Mission")
-    if (
-        len(generation_id) > 128
-        or BACKUP_ID_RE.fullmatch(generation_id) is None
-    ):
-        raise ValueError("request.generation_id is not one portable opaque identity")
+    mission_id = _require_asr0a_mission(request["mission_id"])
+    generation_id = _require_asr0a_generation(request["generation_id"])
 
     release_sha = _read_owner_release_commit()
-    workspace_root = MISSION_STATE_ROOT / "projects" / DOT6_MISSION_ID
-    paths = WorkspacePaths.from_root(workspace_root)
-    store = WorkspaceStore(paths, DOT6_PROJECT_ID)
-    cas = EvidenceCAS(paths)
+    store = _asr0a_store()
+    cas = EvidenceCAS(store.paths)
     backup_id = f"asr0a.{generation_id}"
     try:
         owner = inspect_installed_current_backup if inspect_existing else create_installed_current_backup
+        checkpoint_source = (
+            None
+            if inspect_existing
+            else store.inspect_claimed_checkpoint_source_for_pending(
+                mission_id=mission_id,
+                claim_id=backup_id,
+            )
+        )
         backup, report = owner(
             store=store,
             **({} if inspect_existing else {"cas": cas}),
+            **(
+                {}
+                if inspect_existing
+                else {"checkpoint_source": checkpoint_source}
+            ),
             backup_id=backup_id,
             mission_id=DOT6_MISSION_ID,
             project_id=DOT6_PROJECT_ID,
@@ -879,6 +1078,813 @@ def _run_owner_create_asr0a_backup(
         "backup_path": str(backup.path),
         **({"portable": asdict(verify_portable_backup_set(backup.path))} if inspect_existing else {}),
     }
+
+
+def _run_owner_finalize_asr0a_source(
+    arguments: argparse.Namespace,
+    options: Mapping[str, str | None],
+) -> Mapping[str, Any]:
+    _require_private_asr0a_invocation(options, verb="owner-finalize-asr0a-source")
+    request = _read_request(arguments.request)
+    if set(request) != {
+        "schema_version",
+        "mission_id",
+        "generation_id",
+        "manifest_sha256",
+    }:
+        raise ValueError("ASR-0A source-finalize owner request has the wrong closed shape")
+    if (
+        request["schema_version"]
+        != ASR0A_SOURCE_FINALIZE_OWNER_REQUEST_SCHEMA_VERSION
+    ):
+        raise ValueError("ASR-0A source-finalize owner request schema is not current")
+    mission_id = _require_asr0a_mission(request["mission_id"])
+    generation_id = _require_asr0a_generation(request["generation_id"])
+    manifest_sha256 = _require_exact_text(
+        request["manifest_sha256"],
+        location="request.manifest_sha256",
+    )
+    if _SHA256.fullmatch(manifest_sha256) is None:
+        raise ValueError("request.manifest_sha256 must be one lowercase SHA-256")
+    backup_id = f"asr0a.{generation_id}"
+    store = _asr0a_store()
+    release_sha = _read_owner_release_commit()
+    try:
+        backup, _report = inspect_installed_current_backup(
+            store=store,
+            backup_id=backup_id,
+            mission_id=mission_id,
+            project_id=DOT6_PROJECT_ID,
+            installed_release_root=REPO_ROOT,
+            executing_release_sha=release_sha,
+        )
+        source = backup.manifest.checkpoint_source
+        if (
+            backup.manifest.manifest_sha256 != manifest_sha256
+            or source is None
+            or source.mission_id != mission_id
+        ):
+            raise RecoveryError(
+                "checkpoint_source_binding_invalid",
+                "finalization request differs from the exact source-bound BackupSet",
+            )
+        disposition = store.finalize_claimed_checkpoint_source(
+            mission_id=mission_id,
+            expected_source_incarnation=source.source_incarnation,
+            claim_id=backup_id,
+        )
+    except RecoveryError as exc:
+        raise MissionInterfaceError(exc.code, str(exc)) from exc
+    return {
+        "schema_version": "mathematical_research.asr0a_source_finalize_owner.v1",
+        "mission_id": mission_id,
+        "generation_id": generation_id,
+        "backup_id": backup_id,
+        "manifest_sha256": manifest_sha256,
+        "disposition": disposition,
+    }
+
+
+def _require_private_store_root6_invocation(
+    options: Mapping[str, str | None],
+    *,
+    verb: str,
+) -> None:
+    if any(
+        options[name] is not None
+        for name in ("workspace_root", "project_id", "mission_id")
+    ):
+        raise ValueError(f"{verb} derives all workspace and project selectors")
+
+
+def _require_store_root6_digest(value: Any, *, location: str) -> str:
+    digest = _require_exact_text(value, location=location)
+    if _SHA256.fullmatch(digest) is None:
+        raise ValueError(f"{location} must be one lowercase SHA-256")
+    return digest
+
+
+def _require_store_root6_release(value: Any, *, location: str) -> str:
+    release = _require_exact_text(value, location=location)
+    if _FULL_GIT_COMMIT.fullmatch(release) is None:
+        raise ValueError(f"{location} must be one lowercase Git commit")
+    return release
+
+
+def _require_store_root6_identity(value: Any, *, location: str) -> str:
+    identity = _require_exact_text(value, location=location)
+    if len(identity) > 128 or BACKUP_ID_RE.fullmatch(identity) is None:
+        raise ValueError(f"{location} must be one portable opaque identity")
+    return identity
+
+
+def _store_root6_paths(
+    request: Mapping[str, Any],
+) -> tuple[WorkspacePaths, Path]:
+    workspace_text = _require_exact_text(
+        request["workspace_root"], location="request.workspace_root"
+    )
+    exchange_text = _require_exact_text(
+        request["exchange_database"], location="request.exchange_database"
+    )
+    requested_workspace = Path(workspace_text)
+    requested_exchange = Path(exchange_text)
+    fixed_workspace = MISSION_STATE_ROOT / "projects" / DOT6_MISSION_ID
+    if (
+        not requested_workspace.is_absolute()
+        or requested_workspace.is_symlink()
+        or not requested_exchange.is_absolute()
+        or requested_exchange.is_symlink()
+    ):
+        raise ValueError("Store root6 owner paths must be absolute non-symlink paths")
+    paths = WorkspacePaths.from_root(fixed_workspace)
+    paths.revalidate_physical(require_root=True, require_database=True)
+    expected_exchange = (
+        paths.recovery / ".store-root6-exchange" / "workspace.sqlite3"
+    )
+    if (
+        requested_workspace.resolve(strict=True) != paths.root
+        or requested_exchange.resolve(strict=False)
+        != expected_exchange.resolve(strict=False)
+    ):
+        raise ValueError("Store root6 owner request differs from the fixed Workspace paths")
+    return paths, expected_exchange
+
+
+def _sqlite_file_sha256(path: Path) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    length = 0
+    with path.open("rb") as stream:
+        while True:
+            chunk = stream.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+            length += len(chunk)
+    return digest.hexdigest(), length
+
+
+def _require_standalone_sqlite(path: Path, *, location: str) -> None:
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"{location} must be one ordinary SQLite file")
+    entry = path.stat()
+    if not entry.st_size or getattr(entry, "st_nlink", 1) != 1:
+        raise ValueError(f"{location} must be one independent nonempty SQLite file")
+    for suffix in ("-journal", "-wal", "-shm"):
+        sidecar = Path(str(path) + suffix)
+        if sidecar.exists() or sidecar.is_symlink():
+            raise ValueError(f"{location} must not retain a SQLite sidecar")
+
+
+def _require_runtime_sqlite_path(path: Path, *, location: str) -> None:
+    """Reject redirected runtime databases while permitting ordinary WAL files."""
+
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"{location} must be one ordinary SQLite file")
+    entry = path.stat()
+    if not entry.st_size or getattr(entry, "st_nlink", 1) != 1:
+        raise ValueError(f"{location} must be one independent nonempty SQLite file")
+    journal = Path(str(path) + "-journal")
+    if journal.exists() or journal.is_symlink():
+        raise ValueError(f"{location} must not retain a rollback journal")
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(str(path) + suffix)
+        if not sidecar.exists() and not sidecar.is_symlink():
+            continue
+        if (
+            sidecar.is_symlink()
+            or not sidecar.is_file()
+            or getattr(sidecar.stat(), "st_nlink", 1) != 1
+        ):
+            raise ValueError(f"{location} has an unsafe WAL sidecar")
+
+
+def _sqlite_journal_mode(path: Path) -> str:
+    try:
+        connection = sqlite3.connect(
+            f"{path.resolve(strict=True).as_uri()}?mode=ro",
+            uri=True,
+            isolation_level=None,
+            timeout=0,
+        )
+        try:
+            row = connection.execute("PRAGMA journal_mode").fetchone()
+        finally:
+            connection.close()
+    except sqlite3.Error as exc:
+        raise ValueError("SQLite journal mode cannot be inspected") from exc
+    if row is None or not isinstance(row[0], str):
+        raise ValueError("SQLite journal mode is unavailable")
+    return row[0].lower()
+
+
+def _store_root6_cas_inventory_sha256(backup: Any) -> str:
+    payload = [record.to_payload() for record in backup.manifest.evidence_inventory]
+    return hashlib.sha256(canonical_json_bytes(payload)).hexdigest()
+
+
+def _validate_store_root6_generations(source: Any, target: Any) -> None:
+    source_store = source.manifest.store
+    target_store = target.manifest.store
+    if (
+        (
+            source_store.schema_version,
+            source_store.root_digest_version,
+            source_store.operating_mode,
+        )
+        != (9, 5, "mission_runtime")
+        or (
+            target_store.schema_version,
+            target_store.root_digest_version,
+            target_store.operating_mode,
+        )
+        != (10, 6, "mission_runtime")
+        or source_store.current_writer_epoch is not None
+        or target_store.current_writer_epoch is not None
+        or source_store.writer_lifecycle
+        not in {RecoveryLifecycle.OFFLINE.value, RecoveryLifecycle.QUIESCED.value}
+        or target_store.writer_lifecycle != source_store.writer_lifecycle
+        or target_store.project_commit_id <= source_store.project_commit_id
+        or source_store.transition_head is None
+        or target_store.transition_head is None
+    ):
+        raise ValueError(
+            "Store root6 transition requires one exact quiesced schema9/root5 "
+            "source and its forward schema10/root6 target"
+        )
+
+
+def _publish_store_root6_exchange(
+    *,
+    paths: WorkspacePaths,
+    exchange_database: Path,
+    target_database: Path,
+    target_sha256: str,
+    target_length: int,
+    target_logical_sha256: str,
+) -> None:
+    recovery = paths.recovery.resolve(strict=True)
+    exchange_parent = exchange_database.parent
+    if exchange_parent.exists() or exchange_parent.is_symlink():
+        if exchange_parent.is_symlink() or not exchange_parent.is_dir():
+            raise ValueError("Store root6 exchange parent is not one ordinary directory")
+        exchange_parent = exchange_parent.resolve(strict=True)
+    else:
+        exchange_parent.mkdir(mode=0o700)
+        _fsync_directory(recovery)
+        exchange_parent = exchange_parent.resolve(strict=True)
+    if exchange_parent.parent != recovery:
+        raise ValueError("Store root6 exchange parent escaped the fixed recovery root")
+    os.chmod(exchange_parent, 0o700)
+    pending = exchange_parent / ".workspace.sqlite3.pending"
+    final = exchange_parent / "workspace.sqlite3"
+    if final != exchange_database.resolve(strict=False):
+        raise ValueError("Store root6 exchange database differs from its fixed slot")
+
+    def valid_candidate(candidate: Path, *, expected_links: int = 1) -> bool:
+        try:
+            if candidate.is_symlink() or not candidate.is_file():
+                return False
+            metadata = candidate.stat()
+            if (
+                not metadata.st_size
+                or getattr(metadata, "st_nlink", 1) != expected_links
+            ):
+                return False
+            for suffix in ("-journal", "-wal", "-shm"):
+                sidecar = Path(str(candidate) + suffix)
+                if sidecar.exists() or sidecar.is_symlink():
+                    return False
+            return (
+                _sqlite_file_sha256(candidate) == (target_sha256, target_length)
+                and _sqlite_journal_mode(candidate) == "delete"
+                and _read_only_logical_digest(candidate) == target_logical_sha256
+            )
+        except (OSError, sqlite3.Error, ValueError, MigrationExecutionError):
+            return False
+
+    if final.exists() or final.is_symlink():
+        if pending.exists() or pending.is_symlink():
+            if (
+                final.is_symlink()
+                or pending.is_symlink()
+                or not final.is_file()
+                or not pending.is_file()
+                or (pending.stat().st_dev, pending.stat().st_ino)
+                != (final.stat().st_dev, final.stat().st_ino)
+                or not valid_candidate(final, expected_links=2)
+                or not valid_candidate(pending, expected_links=2)
+            ):
+                raise ValueError("Store root6 exchange publication is ambiguous")
+            pending.unlink()
+            _fsync_directory(exchange_parent)
+        if not valid_candidate(final):
+            raise ValueError("Store root6 exchange slot belongs to another database")
+        return
+
+    if pending.exists() or pending.is_symlink():
+        if pending.is_symlink() or not pending.is_file():
+            raise ValueError("Store root6 exchange pending slot is not one ordinary file")
+        if not valid_candidate(pending):
+            pending.unlink()
+            _fsync_directory(exchange_parent)
+    if not pending.exists():
+        _copy_verified(
+            target_database,
+            pending,
+            target_sha256,
+            target_length,
+        )
+        os.chmod(pending, 0o600)
+    if not valid_candidate(pending):
+        pending.unlink(missing_ok=True)
+        _fsync_directory(exchange_parent)
+        raise ValueError("Store root6 target copy failed exact validation")
+    try:
+        os.link(pending, final, follow_symlinks=False)
+    except TypeError:  # pragma: no cover - older Python compatibility
+        os.link(pending, final)
+    _fsync_directory(exchange_parent)
+    pending.unlink()
+    _fsync_directory(exchange_parent)
+    if not valid_candidate(final):
+        raise ValueError("Store root6 exchange publication changed after linking")
+
+
+def _run_owner_prepare_store_root6_transition(
+    arguments: argparse.Namespace,
+    options: Mapping[str, str | None],
+) -> Mapping[str, Any]:
+    verb = "owner-prepare-store-root6-transition"
+    _require_private_store_root6_invocation(options, verb=verb)
+    request = _read_request(arguments.request)
+    expected_keys = {
+        "schema_version",
+        "operation",
+        "mission_id",
+        "workspace_root",
+        "exchange_database",
+        "source_release_sha",
+        "target_release_sha",
+        "source_backup_id",
+        "source_backup_manifest_sha256",
+        "migration_id",
+        "target_backup_id",
+        "target_backup_manifest_sha256",
+    }
+    if set(request) != expected_keys:
+        raise ValueError("Store root6 preparation request has the wrong closed shape")
+    if (
+        request["schema_version"]
+        != STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION
+        or request["operation"] != "prepare"
+    ):
+        raise ValueError("Store root6 preparation request schema or operation is invalid")
+    mission_id = _require_asr0a_mission(request["mission_id"])
+    paths, exchange_database = _store_root6_paths(request)
+    source_release_sha = _require_store_root6_release(
+        request["source_release_sha"], location="request.source_release_sha"
+    )
+    target_release_sha = _require_store_root6_release(
+        request["target_release_sha"], location="request.target_release_sha"
+    )
+    if source_release_sha == target_release_sha:
+        raise ValueError("Store root6 source and target releases must differ")
+    if _read_owner_release_commit() != target_release_sha:
+        raise ValueError("Store root6 target differs from the executing installed release")
+    source_backup_id = _require_store_root6_identity(
+        request["source_backup_id"], location="request.source_backup_id"
+    )
+    target_backup_id = _require_store_root6_identity(
+        request["target_backup_id"], location="request.target_backup_id"
+    )
+    migration_id = _require_store_root6_identity(
+        request["migration_id"], location="request.migration_id"
+    )
+    if source_backup_id == target_backup_id:
+        raise ValueError("Store root6 source and target BackupSets must differ")
+    source_manifest_sha256 = _require_store_root6_digest(
+        request["source_backup_manifest_sha256"],
+        location="request.source_backup_manifest_sha256",
+    )
+    target_manifest_sha256 = _require_store_root6_digest(
+        request["target_backup_manifest_sha256"],
+        location="request.target_backup_manifest_sha256",
+    )
+    try:
+        source = verify_backup_set(paths.backups / source_backup_id)
+        target = verify_backup_set(paths.backups / target_backup_id)
+        if (
+            source.manifest.backup_id != source_backup_id
+            or source.manifest.manifest_sha256 != source_manifest_sha256
+            or target.manifest.backup_id != target_backup_id
+            or target.manifest.manifest_sha256 != target_manifest_sha256
+        ):
+            raise RecoveryError(
+                "backup_manifest_mismatch",
+                "Store root6 BackupSet identities differ from the exact request",
+            )
+        _validate_store_root6_generations(source, target)
+        plan = prepare_offline_migration(
+            backup=source,
+            target_schema_version=10,
+            lifecycle=RecoveryLifecycle(source.manifest.store.writer_lifecycle),
+        )
+        migration = _reissue_validated_offline_migration_result(
+            migration_id=migration_id,
+            plan=plan,
+            backup=source,
+            require_read_only=True,
+        )
+        source_portable = verify_portable_backup_set(source.path)
+        target_portable = verify_portable_backup_set(target.path)
+        _require_migrated_backup_match(
+            backup=target,
+            binding=target.manifest.store,
+            source_backup=source,
+            migration_result=migration,
+        )
+        if (
+            source_portable.checkpoint_id is None
+            or source_portable.checkpoint_sha256 is None
+            or source_portable.checkpoint_project_commit is None
+            or (
+                target_portable.checkpoint_id,
+                target_portable.checkpoint_sha256,
+                target_portable.checkpoint_project_commit,
+            )
+            != (
+                source_portable.checkpoint_id,
+                source_portable.checkpoint_sha256,
+                source_portable.checkpoint_project_commit,
+            )
+        ):
+            raise RecoveryError(
+                "checkpoint_invalid",
+                "Store root6 target did not preserve the exact latest checkpoint",
+            )
+        live_database = paths.database
+        _require_standalone_sqlite(live_database, location="live Store root6 source")
+        _require_standalone_sqlite(
+            source.path / source.manifest.sqlite_relative_path,
+            location="Store root6 source BackupSet database",
+        )
+        _require_standalone_sqlite(
+            target.path / target.manifest.sqlite_relative_path,
+            location="Store root6 target BackupSet database",
+        )
+        if any(
+            _sqlite_journal_mode(database) != "delete"
+            for database in (
+                live_database,
+                source.path / source.manifest.sqlite_relative_path,
+                target.path / target.manifest.sqlite_relative_path,
+            )
+        ):
+            raise RecoveryError(
+                "migration_requires_offline",
+                "Store root6 database inputs must already use standalone DELETE mode",
+            )
+        MissionInterface.open(
+            paths.root,
+            expected_project_id=DOT6_PROJECT_ID,
+            expected_mission_id=mission_id,
+        )
+        if _read_only_logical_digest(live_database) != migration.pre_logical_sha256:
+            raise RecoveryError(
+                "migration_source_changed",
+                "live stopped Store differs from the verified migration source",
+            )
+        _publish_store_root6_exchange(
+            paths=paths,
+            exchange_database=exchange_database,
+            target_database=target.path / target.manifest.sqlite_relative_path,
+            target_sha256=target.manifest.sqlite_sha256,
+            target_length=target.manifest.sqlite_length,
+            target_logical_sha256=migration.post_logical_sha256,
+        )
+    except (MigrationExecutionError, RecoveryError, sqlite3.Error) as exc:
+        raise MissionInterfaceError(getattr(exc, "code", "store_root6_invalid"), str(exc)) from exc
+
+    source_store = source.manifest.store
+    target_store = target.manifest.store
+    return {
+        "schema_version": STORE_ROOT6_TRANSITION_PREPARATION_SCHEMA_VERSION,
+        "mission_id": mission_id,
+        "workspace_root": str(request["workspace_root"]),
+        "exchange_database": str(request["exchange_database"]),
+        "source_release_sha": source_release_sha,
+        "target_release_sha": target_release_sha,
+        "source_backup_id": source_backup_id,
+        "source_backup_manifest_sha256": source_manifest_sha256,
+        "migration_id": migration_id,
+        "target_backup_id": target_backup_id,
+        "target_backup_manifest_sha256": target_manifest_sha256,
+        "source_logical_sha256": migration.pre_logical_sha256,
+        "target_logical_sha256": migration.post_logical_sha256,
+        "source_project_commit": source_store.project_commit_id,
+        "target_project_commit": target_store.project_commit_id,
+        "source_root_digest": source_store.project_root_digest,
+        "target_root_digest": target_store.project_root_digest,
+        "source_transition_head": source_store.transition_head,
+        "target_transition_head": target_store.transition_head,
+        "canonical_authority_digest": target_store.canonical_authority_digest,
+        "checkpoint_id": source_portable.checkpoint_id,
+        "checkpoint_sha256": source_portable.checkpoint_sha256,
+        "checkpoint_project_commit": source_portable.checkpoint_project_commit,
+        "cas_inventory_sha256": _store_root6_cas_inventory_sha256(target),
+        "normalized_journal_mode": "delete",
+    }
+
+
+def _store_root6_runtime_facts(
+    *,
+    paths: WorkspacePaths,
+    mission_id: str,
+) -> tuple[Mapping[str, Any], str]:
+    try:
+        MissionInterface.open(
+            paths.root,
+            expected_project_id=DOT6_PROJECT_ID,
+            expected_mission_id=mission_id,
+        )
+        store = WorkspaceStore.open(paths, expected_project_id=DOT6_PROJECT_ID)
+        return store.read_metadata(), _read_only_logical_digest(paths.database)
+    except sqlite3.Error as exc:
+        raise ValueError("selected Store root6 database cannot be inspected") from exc
+
+
+def _run_owner_open_store_root6_runtime(
+    arguments: argparse.Namespace,
+    options: Mapping[str, str | None],
+) -> Mapping[str, Any]:
+    verb = "owner-open-store-root6-runtime"
+    _require_private_store_root6_invocation(options, verb=verb)
+    request = _read_request(arguments.request)
+    expected_keys = {
+        "schema_version",
+        "operation",
+        "mission_id",
+        "workspace_root",
+        "exchange_database",
+        "target_release_sha",
+        "target_backup_manifest_sha256",
+        "target_logical_sha256",
+        "target_project_commit",
+        "target_root_digest",
+        "target_transition_head",
+        "canonical_authority_digest",
+    }
+    if set(request) != expected_keys:
+        raise ValueError("Store root6 runtime request has the wrong closed shape")
+    if (
+        request["schema_version"]
+        != STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION
+        or request["operation"] != "runtime"
+    ):
+        raise ValueError("Store root6 runtime request schema or operation is invalid")
+    mission_id = _require_asr0a_mission(request["mission_id"])
+    paths, exchange_database = _store_root6_paths(request)
+    target_release_sha = _require_store_root6_release(
+        request["target_release_sha"], location="request.target_release_sha"
+    )
+    if _read_owner_release_commit() != target_release_sha:
+        raise ValueError("Store root6 runtime target differs from the installed release")
+    target_backup_manifest_sha256 = _require_store_root6_digest(
+        request["target_backup_manifest_sha256"],
+        location="request.target_backup_manifest_sha256",
+    )
+    target_logical_sha256 = _require_store_root6_digest(
+        request["target_logical_sha256"], location="request.target_logical_sha256"
+    )
+    target_root_digest = _require_store_root6_digest(
+        request["target_root_digest"], location="request.target_root_digest"
+    )
+    target_transition_head = _require_store_root6_digest(
+        request["target_transition_head"], location="request.target_transition_head"
+    )
+    canonical_authority_digest = _require_store_root6_digest(
+        request["canonical_authority_digest"],
+        location="request.canonical_authority_digest",
+    )
+    target_project_commit = request["target_project_commit"]
+    if (
+        isinstance(target_project_commit, bool)
+        or not isinstance(target_project_commit, int)
+        or target_project_commit < 1
+    ):
+        raise ValueError("request.target_project_commit must be one positive integer")
+    _require_standalone_sqlite(exchange_database, location="Store root6 rollback database")
+    _require_runtime_sqlite_path(paths.database, location="selected Store root6 database")
+
+    def require_target(metadata: Mapping[str, Any], logical_sha256: str) -> None:
+        if (
+            int(metadata["schema_version"]) != 10
+            or int(metadata["root_digest_version"]) != 6
+            or str(metadata["operating_mode"]) != "mission_runtime"
+            or metadata["current_writer_epoch"] is not None
+            or int(metadata["current_project_commit"]) != target_project_commit
+            or str(metadata["current_root_digest"]) != target_root_digest
+            or str(metadata["transition_head_digest"]) != target_transition_head
+            or str(metadata["canonical_authority_digest"])
+            != canonical_authority_digest
+            or logical_sha256 != target_logical_sha256
+        ):
+            raise ValueError("selected Store root6 database differs from its exact target")
+
+    metadata, logical_sha256 = _store_root6_runtime_facts(
+        paths=paths,
+        mission_id=mission_id,
+    )
+    require_target(metadata, logical_sha256)
+    journal_mode = _sqlite_journal_mode(paths.database)
+    if journal_mode not in {"delete", "wal"}:
+        raise ValueError("selected Store root6 database has an unsupported journal mode")
+    if journal_mode == "delete":
+        connection = sqlite3.connect(str(paths.database), isolation_level=None, timeout=0)
+        try:
+            row = connection.execute("PRAGMA journal_mode=WAL").fetchone()
+        finally:
+            connection.close()
+        if row is None or str(row[0]).lower() != "wal":
+            raise ValueError("selected Store root6 database did not enter WAL mode")
+    _require_runtime_sqlite_path(paths.database, location="selected Store root6 database")
+    metadata, logical_sha256 = _store_root6_runtime_facts(
+        paths=paths,
+        mission_id=mission_id,
+    )
+    require_target(metadata, logical_sha256)
+    if _sqlite_journal_mode(paths.database) != "wal":
+        raise ValueError("selected Store root6 runtime journal mode is not WAL")
+    # Persist the WAL header on both first execution and replay.  A crash may
+    # occur after SQLite changes the header but before an earlier process gets
+    # to its explicit fsync, so merely observing WAL is not durability proof.
+    # Windows requires a writable descriptor; production Linux accepts the
+    # same mode after the exact stopped-state checks above.
+    with paths.database.open("rb+") as stream:
+        os.fsync(stream.fileno())
+    _fsync_directory(paths.root)
+    return {
+        "schema_version": STORE_ROOT6_TRANSITION_RUNTIME_READY_SCHEMA_VERSION,
+        "mission_id": mission_id,
+        "workspace_root": str(request["workspace_root"]),
+        "target_release_sha": target_release_sha,
+        "target_backup_manifest_sha256": target_backup_manifest_sha256,
+        "target_logical_sha256": target_logical_sha256,
+        "target_project_commit": target_project_commit,
+        "target_root_digest": target_root_digest,
+        "target_transition_head": target_transition_head,
+        "canonical_authority_digest": canonical_authority_digest,
+        "journal_mode": "wal",
+        "provider_effect": "none",
+    }
+
+
+def _checkpoint_source_recovery_command_id(
+    *,
+    mission_id: str,
+    executing_release_sha: str,
+    backup_id: str,
+    backup_manifest_sha256: str,
+    source_incarnation: str,
+) -> str:
+    identity = {
+        "backup_id": backup_id,
+        "backup_manifest_sha256": backup_manifest_sha256,
+        "executing_release_sha": executing_release_sha,
+        "mission_id": mission_id,
+        "source_incarnation": source_incarnation,
+    }
+    return "checkpoint-source-recovery." + hashlib.sha256(
+        canonical_json_bytes(identity)
+    ).hexdigest()
+
+
+def _run_owner_recover_checkpoint_source(
+    arguments: argparse.Namespace,
+    options: Mapping[str, str | None],
+) -> Mapping[str, Any]:
+    verb = "owner-recover-checkpoint-source"
+    _require_private_store_root6_invocation(options, verb=verb)
+    request = _read_request(arguments.request)
+    expected_keys = {
+        "schema_version",
+        "mission_id",
+        "executing_release_sha",
+        "backup_id",
+        "backup_manifest_sha256",
+        "source_incarnation",
+        "command_id",
+    }
+    if set(request) != expected_keys:
+        raise ValueError("checkpoint-source recovery owner request has the wrong closed shape")
+    if (
+        request["schema_version"]
+        != CHECKPOINT_SOURCE_TAKEOVER_OWNER_REQUEST_SCHEMA_VERSION
+    ):
+        raise ValueError("checkpoint-source recovery owner request schema is not current")
+    mission_id = _require_asr0a_mission(request["mission_id"])
+    executing_release_sha = _require_store_root6_release(
+        request["executing_release_sha"],
+        location="request.executing_release_sha",
+    )
+    if _read_owner_release_commit() != executing_release_sha:
+        raise ValueError("checkpoint-source recovery differs from the executing release")
+    backup_id = _require_exact_text(
+        request["backup_id"], location="request.backup_id"
+    )
+    if not backup_id.startswith("asr0a."):
+        raise ValueError("request.backup_id must be one ASR-0A BackupSet identity")
+    _require_asr0a_generation(backup_id.removeprefix("asr0a."))
+    backup_manifest_sha256 = _require_store_root6_digest(
+        request["backup_manifest_sha256"],
+        location="request.backup_manifest_sha256",
+    )
+    source_incarnation = _require_store_root6_digest(
+        request["source_incarnation"], location="request.source_incarnation"
+    )
+    command_id = _require_exact_text(
+        request["command_id"], location="request.command_id"
+    )
+    expected_command_id = _checkpoint_source_recovery_command_id(
+        mission_id=mission_id,
+        executing_release_sha=executing_release_sha,
+        backup_id=backup_id,
+        backup_manifest_sha256=backup_manifest_sha256,
+        source_incarnation=source_incarnation,
+    )
+    if command_id != expected_command_id:
+        raise ValueError("checkpoint-source recovery command identity is invalid")
+    source_root = MISSION_STATE_ROOT / "projects" / mission_id
+    backup_directory = source_root / "backups" / backup_id
+    target_root = (
+        MISSION_STATE_ROOT
+        / "recovery"
+        / mission_id
+        / "checkpoint-source-successor"
+    )
+    try:
+        result = deep_thaw(
+            activate_portable_checkpoint_source_takeover_from_owner(
+                backup_directory=backup_directory,
+                source_root=(
+                    source_root
+                    if source_root.exists() and not source_root.is_symlink()
+                    else None
+                ),
+                target_root=target_root,
+                installed_release_root=REPO_ROOT,
+                executing_release_sha=executing_release_sha,
+                expected_manifest_sha256=backup_manifest_sha256,
+                mission_id=mission_id,
+                command_id=command_id,
+            )
+        )
+    except RecoveryError as exc:
+        raise MissionInterfaceError(exc.code, str(exc)) from exc
+    exact_keys = {
+        "schema_version",
+        "status",
+        "disposition",
+        "project_id",
+        "mission_id",
+        "backup_id",
+        "backup_manifest_sha256",
+        "source_incarnation",
+        "source_root_identity",
+        "target_root_identity",
+        "project_commit",
+        "root_digest",
+        "transition_head",
+        "writer_epoch",
+        "writer_owner",
+        "command_id",
+    }
+    if (
+        not isinstance(result, dict)
+        or set(result) != exact_keys
+        or result.get("schema_version")
+        != CHECKPOINT_SOURCE_TAKEOVER_OWNER_RESULT_SCHEMA_VERSION
+        or result.get("status") != "active"
+        or result.get("disposition")
+        not in {
+            "new_fixed_target",
+            "sealed_target_replay",
+            "incomplete_activation_replay",
+            "active_replay",
+        }
+        or result.get("project_id") != DOT6_PROJECT_ID
+        or result.get("mission_id") != mission_id
+        or result.get("backup_id") != backup_id
+        or result.get("backup_manifest_sha256") != backup_manifest_sha256
+        or result.get("source_incarnation") != source_incarnation
+        or result.get("command_id") != command_id
+    ):
+        raise MissionInterfaceError(
+            "checkpoint_source_recovery_result_invalid",
+            "checkpoint-source recovery returned a mismatched owner result",
+        )
+    return result
 
 
 def _run_owner_genesis(
@@ -2107,6 +3113,7 @@ def _dispatch_host_bridge_attempt(
     mission_id: str,
     action: str,
     payload: Mapping[str, Any],
+    observer: CaptureWorkspaceObserver | None = None,
 ) -> Mapping[str, Any]:
     """Run one complete owner operation against a freshly opened facade."""
 
@@ -2121,7 +3128,19 @@ def _dispatch_host_bridge_attempt(
         with mission_fence_diagnostic_stage(
             "owner_open" if action == "fence_mission" else None
         ):
-            interface = MissionInterface.open(workspace_root, project_id, mission_id)
+            interface = MissionInterface.open(
+                workspace_root,
+                project_id,
+                mission_id,
+                **(
+                    {
+                        "observer": observer,
+                        "observation_environment": ObservationEnvironment.PROD,
+                    }
+                    if observer is not None
+                    else {}
+                ),
+            )
     binding = attempt_payload.get("binding")
     if isinstance(binding, Mapping) and action != "capture_native_material_observation":
         with mission_fence_diagnostic_stage(
@@ -2359,23 +3378,80 @@ def _dispatch_host_bridge_attempt(
     return deep_thaw(result)
 
 
+def _checkpoint_source_capture_warning(
+    observer: CaptureWorkspaceObserver,
+) -> dict[str, Any] | None:
+    matching = tuple(
+        event
+        for event in observer.events
+        if event.kind is EventKind.BACKUP_CHANGED
+        and event.attributes.get("status") == _CHECKPOINT_SOURCE_WARNING_CODE
+    )
+    if not matching:
+        return None
+    if len(matching) != 1:
+        return None
+    attributes = matching[0].attributes
+    reason_code = attributes.get("reason_code")
+    database_bytes = attributes.get("byte_count")
+    duration_seconds = attributes.get("duration_seconds")
+    if (
+        not isinstance(reason_code, str)
+        or _CHECKPOINT_SOURCE_REASON_CODE.fullmatch(reason_code) is None
+        or isinstance(database_bytes, bool)
+        or not isinstance(database_bytes, int)
+        or database_bytes <= 0
+        or database_bytes >= 1 << 53
+        or isinstance(duration_seconds, bool)
+        or not isinstance(duration_seconds, (int, float))
+        or not math.isfinite(float(duration_seconds))
+        or duration_seconds < 0
+    ):
+        return None
+    handoff_elapsed_ms = int(round(float(duration_seconds) * 1000))
+    if handoff_elapsed_ms < 0 or handoff_elapsed_ms >= 1 << 53:
+        return None
+    return {
+        "code": _CHECKPOINT_SOURCE_WARNING_CODE,
+        "reason_code": reason_code,
+        "database_bytes": database_bytes,
+        "handoff_elapsed_ms": handoff_elapsed_ms,
+    }
+
+
 def _run_host_bridge(
     arguments: argparse.Namespace,
     options: Mapping[str, str | None],
+    *,
+    warnings: list[dict[str, Any]] | None = None,
 ) -> Mapping[str, Any]:
     workspace_root, project_id, mission_id = _require_workspace_options(options)
     raw = _read_request(arguments.request)
     action, payload = _parse_host_bridge_request(
         raw, project_id=project_id, mission_id=mission_id
     )
+    semantic_request = payload.get("request")
+    capture_observer = (
+        CaptureWorkspaceObserver()
+        if action == "execute_semantic_operation"
+        and isinstance(semantic_request, Mapping)
+        and semantic_request.get("operation") == "checkpoint"
+        else None
+    )
     try:
-        return _dispatch_host_bridge_attempt(
+        result = _dispatch_host_bridge_attempt(
             workspace_root=workspace_root,
             project_id=project_id,
             mission_id=mission_id,
             action=action,
             payload=payload,
+            observer=capture_observer,
         )
+        if capture_observer is not None:
+            warning = _checkpoint_source_capture_warning(capture_observer)
+            if warning is not None and warnings is not None:
+                warnings.append(warning)
+        return result
     except sqlite3.OperationalError as exc:
         error_code = getattr(exc, "sqlite_errorcode", None)
         if not isinstance(error_code, int) or error_code & 0xFF != sqlite3.SQLITE_BUSY:
@@ -2439,6 +3515,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     verb = raw[0] if raw else "usage"
     output_format = "json" if "--json" in raw else "text"
     response_path: Path | None = None
+    result_warnings: list[dict[str, Any]] = []
 
     def emit(payload: Mapping[str, Any]) -> None:
         _emit(payload, output_format, response_path=response_path)
@@ -2477,12 +3554,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             data = _run_owner_upgrade_dot6_status(arguments, options)
         elif verb == "owner-upgrade-dot6-successor":
             data = _run_owner_upgrade_dot6_successor(arguments, options)
+        elif verb == "owner-asr0a-preflight":
+            data = _run_owner_asr0a_preflight(arguments, options)
+        elif verb == "owner-claim-asr0a-source":
+            data = _run_owner_claim_asr0a_source(arguments, options)
         elif verb == "owner-create-asr0a-backup":
             data = _run_owner_create_asr0a_backup(arguments, options)
         elif verb == "owner-inspect-asr0a-backup":
             data = _run_owner_create_asr0a_backup(arguments, options, inspect_existing=True)
+        elif verb == "owner-finalize-asr0a-source":
+            data = _run_owner_finalize_asr0a_source(arguments, options)
+        elif verb == "owner-prepare-store-root6-transition":
+            data = _run_owner_prepare_store_root6_transition(arguments, options)
+        elif verb == "owner-open-store-root6-runtime":
+            data = _run_owner_open_store_root6_runtime(arguments, options)
+        elif verb == "owner-recover-checkpoint-source":
+            data = _run_owner_recover_checkpoint_source(arguments, options)
         elif verb == "host-bridge":
-            data = _run_host_bridge(arguments, options)
+            data = _run_host_bridge(
+                arguments,
+                options,
+                warnings=result_warnings,
+            )
         else:
             data = _run_domain_command(arguments, options)
         payload = _result(
@@ -2490,6 +3583,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             verb=verb,
             summary="Mission interface command completed.",
             data=data,
+            warnings=result_warnings,
         )
         emit(payload)
         return 0
@@ -2518,6 +3612,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                     ),
                 }
             ] + _mission_fence_error_details(exc),
+        )
+        emit(payload)
+        return 1
+    except (CheckpointSourceReacquisitionError, CheckpointSourceError) as exc:
+        payload = _result(
+            status="error",
+            verb=verb,
+            summary="Mission checkpoint-source handoff failed.",
+            data={"canonical_effect": "none", "mathematical_effect": "none"},
+            errors=[{"code": exc.code, "message": str(exc)}],
         )
         emit(payload)
         return 1

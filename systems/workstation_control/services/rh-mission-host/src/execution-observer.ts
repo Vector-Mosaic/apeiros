@@ -10,6 +10,10 @@ import {
 } from '../../../packages/codex-remote-core/dist/observation-content.js'
 import type { RhObservationPosition, RhObservationSource } from '../../../packages/codex-remote-core/dist/rh-observation.js'
 import type { MissionHostConfig } from './config.js'
+import type {
+  CheckpointSourceFailureWarning,
+  SemanticOperationBinding,
+} from './mission-bridge.js'
 import {
   RhObservationStore,
   type RhObservationStoreContent,
@@ -167,6 +171,43 @@ export class MissionExecutionObserver {
       this.coverage(event, epochId, position, 'observation_projection_failed', 1)
     }
     return position
+  }
+
+  observeCheckpointSourceFailure(
+    warning: CheckpointSourceFailureWarning,
+    binding: SemanticOperationBinding,
+  ): RhObservationPosition {
+    return this.observe({
+      identity: {
+        root_thread_id: binding.rootThreadId,
+        thread_id: binding.rootThreadId,
+        parent_thread_id: null,
+        turn_id: null,
+        item_id: null,
+        operation_id: null,
+      },
+      received_at: new Date().toISOString(),
+      source_time: null,
+      source_method: 'host/checkpoint-source-handoff',
+      phase: 'processed',
+      caused_by: null,
+      kind: 'error',
+      summary: 'Checkpoint completed but its backup source was not published',
+      details: {
+        code: warning.code,
+        actual: warning.reason_code,
+        expected: 'checkpoint_source_published',
+        source_location: 'WorkspaceStore.publish_checkpoint_source_handoff',
+        containment: false,
+      },
+      contents: [{
+        content_key: `checkpoint-source-handoff:${binding.rootThreadId}:${binding.executiveEpochId}`,
+        field: 'error',
+        text: JSON.stringify(warning),
+        update_mode: 'snapshot',
+        complete: true,
+      }],
+    }, binding.executiveEpochId)
   }
 
   private coverage(event: CodexExecutionObservation, epochId: string | null, causedBy: RhObservationPosition, reason: string, count: number): void {

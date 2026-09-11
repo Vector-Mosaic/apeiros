@@ -4,6 +4,7 @@ import importlib.util
 import hashlib
 import io
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -12,7 +13,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 REPO_ROOT = Path(__file__).resolve().parents[5]
@@ -183,8 +184,14 @@ class RhMissionCliTests(unittest.TestCase):
                 "owner-prepare-dot6-backup",
                 "owner-upgrade-dot6-status",
                 "owner-upgrade-dot6-successor",
+                "owner-asr0a-preflight",
+                "owner-claim-asr0a-source",
                 "owner-create-asr0a-backup",
                 "owner-inspect-asr0a-backup",
+                "owner-finalize-asr0a-source",
+                "owner-prepare-store-root6-transition",
+                "owner-open-store-root6-runtime",
+                "owner-recover-checkpoint-source",
                 "host-bridge",
                 "orient",
                 "retrieve",
@@ -335,8 +342,16 @@ class RhMissionCliTests(unittest.TestCase):
                 "schema_version": "mathematical_research.installed_current_backup.v1",
                 "manifest_sha256": "a" * 64,
             }
+            checkpoint_source = object()
+            store = SimpleNamespace(
+                paths=TOOL.WorkspacePaths.from_root(workspace),
+                inspect_claimed_checkpoint_source_for_pending=(
+                    lambda **_kwargs: checkpoint_source
+                ),
+            )
             with (
                 patch.object(TOOL, "MISSION_STATE_ROOT", state_root),
+                patch.object(TOOL, "_asr0a_store", return_value=store),
                 patch.object(
                     TOOL,
                     "_read_owner_release_commit",
@@ -371,6 +386,7 @@ class RhMissionCliTests(unittest.TestCase):
             self.assertEqual(call["executing_release_sha"], "b" * 40)
             self.assertEqual(call["store"].paths.root, workspace.resolve())
             self.assertEqual(call["cas"].root, workspace.resolve())
+            self.assertIs(call["checkpoint_source"], checkpoint_source)
 
     def test_asr0a_owner_rejects_caller_paths_and_open_request_fields(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -420,6 +436,391 @@ class RhMissionCliTests(unittest.TestCase):
                 "wrong closed shape",
                 json.loads(stream.getvalue())["errors"][0]["message"],
             )
+
+    def test_store_root6_owner_verifies_existing_artifacts_and_replays_fixed_exchange(
+        self,
+    ) -> None:
+        source_release = "1" * 40
+        target_release = "2" * 40
+        source_manifest_sha256 = "3" * 64
+        target_manifest_sha256 = "4" * 64
+        source_logical_sha256 = "5" * 64
+        target_logical_sha256 = "6" * 64
+        checkpoint = SimpleNamespace(
+            checkpoint_id="checkpoint:root6:fixture",
+            checkpoint_sha256="7" * 64,
+            checkpoint_project_commit=9,
+        )
+        source_store = SimpleNamespace(
+            schema_version=9,
+            root_digest_version=5,
+            operating_mode="mission_runtime",
+            current_writer_epoch=None,
+            writer_lifecycle=TOOL.RecoveryLifecycle.QUIESCED.value,
+            project_commit_id=9,
+            project_root_digest="8" * 64,
+            transition_head="9" * 64,
+            canonical_authority_digest="a" * 64,
+        )
+        target_store = SimpleNamespace(
+            schema_version=10,
+            root_digest_version=6,
+            operating_mode="mission_runtime",
+            current_writer_epoch=None,
+            writer_lifecycle=TOOL.RecoveryLifecycle.QUIESCED.value,
+            project_commit_id=10,
+            project_root_digest="b" * 64,
+            transition_head="c" * 64,
+            canonical_authority_digest="a" * 64,
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            state_root = root / "state"
+            workspace = state_root / "projects" / TOOL.DOT6_MISSION_ID
+            for directory in (
+                workspace / "cas" / "sha256",
+                workspace / "staging",
+                workspace / "backups",
+                workspace / "recovery",
+            ):
+                directory.mkdir(parents=True, exist_ok=True)
+            live_database = workspace / "workspace.sqlite3"
+            live_database.write_bytes(b"source-root5")
+            source_path = workspace / "backups" / "source-root5"
+            target_path = workspace / "backups" / "target-root6"
+            source_path.mkdir()
+            target_path.mkdir()
+            source_database = source_path / "workspace.sqlite3"
+            target_database = target_path / "workspace.sqlite3"
+            source_database.write_bytes(b"source-backup-root5")
+            target_database.write_bytes(b"target-backup-root6")
+            target_sha256 = hashlib.sha256(target_database.read_bytes()).hexdigest()
+            record = SimpleNamespace(to_payload=lambda: {"sha256": "d" * 64})
+            source = SimpleNamespace(
+                path=source_path,
+                manifest=SimpleNamespace(
+                    backup_id="source-root5",
+                    manifest_sha256=source_manifest_sha256,
+                    store=source_store,
+                    sqlite_relative_path="workspace.sqlite3",
+                    sqlite_sha256=hashlib.sha256(
+                        source_database.read_bytes()
+                    ).hexdigest(),
+                    sqlite_length=source_database.stat().st_size,
+                    evidence_inventory=(record,),
+                ),
+            )
+            target = SimpleNamespace(
+                path=target_path,
+                manifest=SimpleNamespace(
+                    backup_id="target-root6",
+                    manifest_sha256=target_manifest_sha256,
+                    store=target_store,
+                    sqlite_relative_path="workspace.sqlite3",
+                    sqlite_sha256=target_sha256,
+                    sqlite_length=target_database.stat().st_size,
+                    evidence_inventory=(record,),
+                ),
+            )
+            migration = SimpleNamespace(
+                pre_logical_sha256=source_logical_sha256,
+                post_logical_sha256=target_logical_sha256,
+            )
+            exchange_database = (
+                workspace
+                / "recovery"
+                / ".store-root6-exchange"
+                / "workspace.sqlite3"
+            )
+            request = {
+                "schema_version": TOOL.STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION,
+                "operation": "prepare",
+                "mission_id": TOOL.DOT6_MISSION_ID,
+                "workspace_root": str(workspace),
+                "exchange_database": str(exchange_database),
+                "source_release_sha": source_release,
+                "target_release_sha": target_release,
+                "source_backup_id": "source-root5",
+                "source_backup_manifest_sha256": source_manifest_sha256,
+                "migration_id": "migration-root6",
+                "target_backup_id": "target-root6",
+                "target_backup_manifest_sha256": target_manifest_sha256,
+            }
+            request_path = root / "root6-prepare.json"
+            request_path.write_text(json.dumps(request), encoding="utf-8")
+
+            def backup_for(path: Path) -> object:
+                return source if Path(path).name == "source-root5" else target
+
+            def logical_for(path: Path) -> str:
+                return (
+                    source_logical_sha256
+                    if Path(path).resolve() == live_database.resolve()
+                    else target_logical_sha256
+                )
+
+            argv = [
+                "owner-prepare-store-root6-transition",
+                "--request",
+                str(request_path),
+                "--format",
+                "json",
+            ]
+            with (
+                patch.object(TOOL, "MISSION_STATE_ROOT", state_root),
+                patch.object(
+                    TOOL, "_read_owner_release_commit", return_value=target_release
+                ),
+                patch.object(TOOL, "verify_backup_set", side_effect=backup_for),
+                patch.object(
+                    TOOL,
+                    "verify_portable_backup_set",
+                    return_value=checkpoint,
+                ),
+                patch.object(TOOL, "prepare_offline_migration", return_value=object()),
+                patch.object(
+                    TOOL,
+                    "_reissue_validated_offline_migration_result",
+                    return_value=migration,
+                ),
+                patch.object(TOOL, "_require_migrated_backup_match") as matched,
+                patch.object(TOOL.MissionInterface, "open") as opened,
+                patch.object(TOOL, "_sqlite_journal_mode", return_value="delete"),
+                patch.object(
+                    TOOL, "_read_only_logical_digest", side_effect=logical_for
+                ),
+            ):
+                for _replay in range(2):
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        code = TOOL.main(argv)
+                    result = json.loads(output.getvalue())
+                    self.assertEqual(code, 0, result)
+                    self.assertEqual(
+                        result["data"]["schema_version"],
+                        TOOL.STORE_ROOT6_TRANSITION_PREPARATION_SCHEMA_VERSION,
+                    )
+                    self.assertEqual(
+                        result["data"]["target_logical_sha256"],
+                        target_logical_sha256,
+                    )
+                    self.assertEqual(result["data"]["normalized_journal_mode"], "delete")
+                    self.assertEqual(
+                        exchange_database.read_bytes(), target_database.read_bytes()
+                    )
+                    self.assertFalse(
+                        (exchange_database.parent / ".workspace.sqlite3.pending").exists()
+                    )
+            self.assertEqual(matched.call_count, 2)
+            self.assertEqual(opened.call_count, 2)
+
+    def test_store_root6_runtime_owner_converges_wal_without_provider_effect(self) -> None:
+        target_release = "2" * 40
+        target_logical_sha256 = "6" * 64
+        target_root_digest = "b" * 64
+        target_transition_head = "c" * 64
+        authority_digest = "a" * 64
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            workspace = root / "workspace"
+            workspace.mkdir()
+            live_database = workspace / "workspace.sqlite3"
+            exchange_database = root / "exchange" / "workspace.sqlite3"
+            exchange_database.parent.mkdir()
+            for database in (live_database, exchange_database):
+                connection = sqlite3.connect(database)
+                connection.execute("CREATE TABLE fixture (value INTEGER NOT NULL)")
+                connection.commit()
+                connection.close()
+            paths = SimpleNamespace(root=workspace, database=live_database)
+            metadata = {
+                "schema_version": 10,
+                "root_digest_version": 6,
+                "operating_mode": "mission_runtime",
+                "current_writer_epoch": None,
+                "current_project_commit": 10,
+                "current_root_digest": target_root_digest,
+                "transition_head_digest": target_transition_head,
+                "canonical_authority_digest": authority_digest,
+            }
+            request = {
+                "schema_version": TOOL.STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION,
+                "operation": "runtime",
+                "mission_id": TOOL.DOT6_MISSION_ID,
+                "workspace_root": str(workspace),
+                "exchange_database": str(exchange_database),
+                "target_release_sha": target_release,
+                "target_backup_manifest_sha256": "4" * 64,
+                "target_logical_sha256": target_logical_sha256,
+                "target_project_commit": 10,
+                "target_root_digest": target_root_digest,
+                "target_transition_head": target_transition_head,
+                "canonical_authority_digest": authority_digest,
+            }
+            request_path = root / "root6-runtime.json"
+            request_path.write_text(json.dumps(request), encoding="utf-8")
+            argv = [
+                "owner-open-store-root6-runtime",
+                "--request",
+                str(request_path),
+                "--format",
+                "json",
+            ]
+            with (
+                patch.object(
+                    TOOL,
+                    "_store_root6_paths",
+                    return_value=(paths, exchange_database),
+                ),
+                patch.object(
+                    TOOL, "_read_owner_release_commit", return_value=target_release
+                ),
+                patch.object(
+                    TOOL,
+                    "_store_root6_runtime_facts",
+                    return_value=(metadata, target_logical_sha256),
+                ) as facts,
+                patch.object(TOOL, "_fsync_directory"),
+            ):
+                for _replay in range(2):
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        code = TOOL.main(argv)
+                    result = json.loads(output.getvalue())
+                    self.assertEqual(code, 0, result)
+                    self.assertEqual(result["data"]["journal_mode"], "wal")
+                    self.assertEqual(result["data"]["provider_effect"], "none")
+            self.assertEqual(facts.call_count, 4)
+            self.assertEqual(TOOL._sqlite_journal_mode(live_database), "wal")
+
+    def test_checkpoint_source_recovery_owner_derives_every_path_and_identity(self) -> None:
+        release_sha = "2" * 40
+        manifest_sha256 = "3" * 64
+        source_incarnation = "4" * 64
+        backup_id = "asr0a.checkpoint-fixture"
+        with tempfile.TemporaryDirectory() as temporary:
+            state_root = Path(temporary).resolve() / "state"
+            source_root = state_root / "projects" / TOOL.DOT6_MISSION_ID
+            (source_root / "backups" / backup_id).mkdir(parents=True)
+            command_id = TOOL._checkpoint_source_recovery_command_id(
+                mission_id=TOOL.DOT6_MISSION_ID,
+                executing_release_sha=release_sha,
+                backup_id=backup_id,
+                backup_manifest_sha256=manifest_sha256,
+                source_incarnation=source_incarnation,
+            )
+            request = {
+                "schema_version": (
+                    TOOL.CHECKPOINT_SOURCE_TAKEOVER_OWNER_REQUEST_SCHEMA_VERSION
+                ),
+                "mission_id": TOOL.DOT6_MISSION_ID,
+                "executing_release_sha": release_sha,
+                "backup_id": backup_id,
+                "backup_manifest_sha256": manifest_sha256,
+                "source_incarnation": source_incarnation,
+                "command_id": command_id,
+            }
+            request_path = Path(temporary) / "checkpoint-source-recovery.json"
+            request_path.write_text(json.dumps(request), encoding="utf-8")
+            calls: list[dict[str, object]] = []
+
+            def recover(**kwargs: object) -> dict[str, object]:
+                calls.append(dict(kwargs))
+                return {
+                    "schema_version": (
+                        TOOL.CHECKPOINT_SOURCE_TAKEOVER_OWNER_RESULT_SCHEMA_VERSION
+                    ),
+                    "status": "active",
+                    "disposition": "new_fixed_target",
+                    "project_id": TOOL.DOT6_PROJECT_ID,
+                    "mission_id": TOOL.DOT6_MISSION_ID,
+                    "backup_id": backup_id,
+                    "backup_manifest_sha256": manifest_sha256,
+                    "source_incarnation": source_incarnation,
+                    "source_root_identity": "5" * 64,
+                    "target_root_identity": "6" * 64,
+                    "project_commit": 12,
+                    "root_digest": "7" * 64,
+                    "transition_head": "8" * 64,
+                    "writer_epoch": 4,
+                    "writer_owner": "principal:research-user",
+                    "command_id": command_id,
+                }
+
+            options = {
+                "workspace_root": None,
+                "project_id": None,
+                "mission_id": None,
+                "format": "json",
+            }
+            with (
+                patch.object(TOOL, "MISSION_STATE_ROOT", state_root),
+                patch.object(
+                    TOOL, "_read_owner_release_commit", return_value=release_sha
+                ),
+                patch.object(
+                    TOOL,
+                    "activate_portable_checkpoint_source_takeover_from_owner",
+                    side_effect=recover,
+                ),
+            ):
+                result = TOOL._run_owner_recover_checkpoint_source(
+                    SimpleNamespace(request=str(request_path)), options
+                )
+
+            self.assertEqual(result["command_id"], command_id)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(
+                calls[0]["backup_directory"], source_root / "backups" / backup_id
+            )
+            self.assertEqual(calls[0]["source_root"], source_root)
+            self.assertEqual(
+                calls[0]["target_root"],
+                state_root
+                / "recovery"
+                / TOOL.DOT6_MISSION_ID
+                / "checkpoint-source-successor",
+            )
+            self.assertEqual(calls[0]["installed_release_root"], TOOL.REPO_ROOT)
+
+    def test_store_root6_exchange_replays_crash_after_hardlink_publication(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            recovery = root / "recovery"
+            exchange_parent = recovery / ".store-root6-exchange"
+            exchange_parent.mkdir(parents=True)
+            target_database = root / "target.sqlite3"
+            connection = sqlite3.connect(target_database)
+            connection.execute("CREATE TABLE fixture (value INTEGER NOT NULL)")
+            connection.commit()
+            connection.close()
+            target_sha256, target_length = TOOL._sqlite_file_sha256(target_database)
+            target_logical_sha256 = "a" * 64
+            pending = exchange_parent / ".workspace.sqlite3.pending"
+            final = exchange_parent / "workspace.sqlite3"
+            pending.write_bytes(target_database.read_bytes())
+            os.link(pending, final)
+            self.assertEqual(pending.stat().st_nlink, 2)
+
+            with patch.object(
+                TOOL,
+                "_read_only_logical_digest",
+                return_value=target_logical_sha256,
+            ):
+                TOOL._publish_store_root6_exchange(
+                    paths=SimpleNamespace(recovery=recovery),
+                    exchange_database=final,
+                    target_database=target_database,
+                    target_sha256=target_sha256,
+                    target_length=target_length,
+                    target_logical_sha256=target_logical_sha256,
+                )
+
+            self.assertFalse(pending.exists())
+            self.assertTrue(final.is_file())
+            self.assertEqual(final.stat().st_nlink, 1)
+            self.assertEqual(final.read_bytes(), target_database.read_bytes())
 
     def test_hidden_dot6_predecessor_backup_owner_forwards_one_closed_request(
         self,
@@ -1083,8 +1484,7 @@ class RhMissionCliTests(unittest.TestCase):
         )
         self.assertEqual(exit_code, 1, result)
         self.assertEqual(
-            result["errors"][0]["code"],
-            "mission_host_bridge_binding_mismatch",
+            result["errors"][0]["code"], "mission_host_bridge_binding_mismatch"
         )
         self.assertEqual(len(calls), 3)
 
@@ -1101,10 +1501,163 @@ class RhMissionCliTests(unittest.TestCase):
         )
         self.assertEqual(exit_code, 1, result)
         self.assertEqual(
-            result["errors"][0]["code"],
-            "mission_host_bridge_request_invalid",
+            result["errors"][0]["code"], "mission_host_bridge_request_invalid"
         )
         self.assertEqual(len(calls), 3)
+
+    def test_host_bridge_projects_only_bounded_checkpoint_source_warning(self) -> None:
+        from research_core.observability import (
+            EventKind,
+            ObservationEnvironment,
+            ObservationLevel,
+            StructuredEvent,
+        )
+
+        epoch, epoch_id = _epoch_projection()
+        expected = {
+            "schema_version": TOOL.MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
+            "operation": "checkpoint",
+            "status": "completed",
+            "result": {
+                "checkpoint_id": "checkpoint:warning-fixture",
+                "executive_epoch_id": epoch_id,
+                "state": "checkpointed",
+            },
+            "error": None,
+        }
+        captured_observer: object | None = None
+
+        def opened(*_args: object, **kwargs: object) -> object:
+            nonlocal captured_observer
+            captured_observer = kwargs["observer"]
+
+            def checkpoint(
+                _request: object, *, executive_epoch_id: str
+            ) -> dict[str, object]:
+                assert executive_epoch_id == epoch_id
+                captured_observer.emit_event(  # type: ignore[union-attr]
+                    StructuredEvent(
+                        kind=EventKind.BACKUP_CHANGED,
+                        occurred_at="2026-09-10T12:00:00Z",
+                        level=ObservationLevel.WARN,
+                        environment=ObservationEnvironment.PROD,
+                        attributes={
+                            "project_id": "project.rh",
+                            "project_commit": 17,
+                            "writer_epoch": 3,
+                            "status": (
+                                "checkpoint_source_capture_failed_writer_reacquired"
+                            ),
+                            "reason_code": "checkpoint_source_publication_failed",
+                            "byte_count": 4096,
+                            "duration_seconds": 0.007,
+                        },
+                    )
+                )
+                return expected
+
+            return SimpleNamespace(
+                current_epoch=lambda: epoch,
+                execute_semantic_operation=checkpoint,
+            )
+
+        bridge = _bridge_request(
+            "execute_semantic_operation",
+            {
+                "request": _request("checkpoint", {}),
+                "binding": {
+                    "rootThreadId": "thread.root",
+                    "executiveEpochId": epoch_id,
+                },
+            },
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            request_path = Path(temporary) / "bridge.json"
+            response_path = Path(temporary) / "bridge-response.json"
+            request_path.write_text(json.dumps(bridge), encoding="utf-8")
+            with patch.object(TOOL.MissionInterface, "open", side_effect=opened):
+                exit_code = TOOL.main(
+                    [
+                        "host-bridge",
+                        "--workspace-root",
+                        "C:\\rh-mission\\workspace",
+                        "--project-id",
+                        "project.rh",
+                        "--mission-id",
+                        "mission.1",
+                        "--request",
+                        str(request_path.resolve()),
+                        "--response",
+                        str(response_path.resolve()),
+                        "--format",
+                        "json",
+                    ]
+                )
+            result = json.loads(response_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(exit_code, 0, result)
+        self.assertEqual(result["data"], expected)
+        self.assertEqual(
+            result["warnings"],
+            [
+                {
+                    "code": "checkpoint_source_capture_failed_writer_reacquired",
+                    "reason_code": "checkpoint_source_publication_failed",
+                    "database_bytes": 4096,
+                    "handoff_elapsed_ms": 7,
+                }
+            ],
+        )
+        unsafe_observer = TOOL.CaptureWorkspaceObserver()
+        unsafe_observer.emit_event(
+            StructuredEvent(
+                kind=EventKind.BACKUP_CHANGED,
+                occurred_at="2026-09-10T12:00:01Z",
+                level=ObservationLevel.WARN,
+                environment=ObservationEnvironment.PROD,
+                attributes={
+                    "status": "checkpoint_source_capture_failed_writer_reacquired",
+                    "reason_code": "checkpoint_source_publication_failed",
+                    "byte_count": 1 << 53,
+                    "duration_seconds": 0.007,
+                },
+            )
+        )
+        self.assertIsNone(TOOL._checkpoint_source_capture_warning(unsafe_observer))
+
+    def test_host_bridge_preserves_exact_checkpoint_source_failure_code(self) -> None:
+        epoch, epoch_id = _epoch_projection()
+        bridge = _bridge_request(
+            "execute_semantic_operation",
+            {
+                "request": _request("checkpoint", {}),
+                "binding": {
+                    "rootThreadId": "thread.root",
+                    "executiveEpochId": epoch_id,
+                },
+            },
+        )
+        failures = (
+            TOOL.CheckpointSourceError(
+                "checkpoint_source_publication_failed",
+                "checkpoint source publication failed",
+            ),
+            TOOL.CheckpointSourceReacquisitionError(
+                "checkpoint source writer reacquisition failed",
+                capture_failure_code="checkpoint_source_publication_failed",
+                published_source=None,
+            ),
+        )
+        for failure in failures:
+            with self.subTest(code=failure.code):
+                facade = SimpleNamespace(
+                    current_epoch=lambda: epoch,
+                    execute_semantic_operation=Mock(side_effect=failure),
+                )
+                exit_code, result = self._run_bridge(bridge, facade)
+                self.assertEqual(exit_code, 1, result)
+                self.assertEqual(result["warnings"], [])
+                self.assertEqual(result["errors"][0]["code"], failure.code)
 
     def test_host_bridge_retains_exact_semantic_validation_location(self) -> None:
         epoch, epoch_id = _epoch_projection()

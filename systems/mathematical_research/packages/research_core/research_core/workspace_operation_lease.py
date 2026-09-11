@@ -11,6 +11,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import os
+import stat
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -442,6 +443,36 @@ def _exact_predecessor_scope_sha256(
     return scope_sha256
 
 
+def _assert_plain_lock_descriptor(
+    descriptor: int,
+    path: Path,
+) -> os.stat_result:
+    """Bind the locked descriptor to one independent regular path entry."""
+
+    try:
+        opened = os.fstat(descriptor)
+        linked = os.lstat(path)
+    except OSError as exc:
+        raise KernelLeaseError(
+            "kernel_lease_unsafe",
+            "kernel lease path identity cannot be authenticated",
+            path=path,
+        ) from exc
+    if (
+        not stat.S_ISREG(opened.st_mode)
+        or not stat.S_ISREG(linked.st_mode)
+        or int(opened.st_nlink) != 1
+        or int(linked.st_nlink) != 1
+        or (opened.st_dev, opened.st_ino) != (linked.st_dev, linked.st_ino)
+    ):
+        raise KernelLeaseError(
+            "kernel_lease_unsafe",
+            "kernel lease must be one independent regular file",
+            path=path,
+        )
+    return opened
+
+
 @contextmanager
 def acquire_kernel_lease(
     lock_path: str | os.PathLike[str],
@@ -481,10 +512,22 @@ def acquire_kernel_lease(
     normalized_scope = dict(scope)
     scope_sha256 = hashlib.sha256(canonical_json_bytes(normalized_scope)).hexdigest()
 
-    descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        descriptor = os.open(
+            path,
+            os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+    except OSError as exc:
+        raise KernelLeaseError(
+            "kernel_lease_unsafe",
+            "kernel lease path could not be opened without following links",
+            path=path,
+        ) from exc
     locked = False
     state: _LeaseState | None = None
     try:
+        _assert_plain_lock_descriptor(descriptor, path)
         if os.fstat(descriptor).st_size == 0:
             os.write(descriptor, b"\0")
             os.fsync(descriptor)
@@ -500,6 +543,10 @@ def acquire_kernel_lease(
                     path=path,
                 ) from exc
             raise
+
+        # Close the check/open and lock-acquisition substitution windows before
+        # reading or replacing persisted lease metadata.
+        _assert_plain_lock_descriptor(descriptor, path)
 
         prior_abandoned = False
         prior_lease_id: str | None = None

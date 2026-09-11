@@ -347,7 +347,8 @@ contract meaning.
 cannot make a proposition false, establish an Exact Refutation, create or
 strengthen a Counterexample Gate, close a theorem edge, or prove that further
 work is hopeless. It may affect attention only through a separately justified
-continue, reframe, closeout, or successor decision.
+ordinary `continue`, reframe, or successor decision; it cannot supply the
+admitted-result authority required for closeout.
 
 **Distinctions and relationships.** No-Result differs from invalid derivation,
 which identifies a defect in an argument; Exact Refutation, which changes truth
@@ -438,10 +439,12 @@ controller state, or provider output, remain the durable non-authoritative
 semantic owner of those decisions. A worker Strategy output is a proposal until
 the coordinating Codex authors or explicitly approves the Strategy revision.
 
-Current Strategy continuation is `continue` or `closeout`. Historical `pause`
-values remain readable provenance for retained-Mission recovery, but no current
-researcher or Strategy write may create one; process stop and suspension belong
-to the external operator boundary.
+Ordinary current Strategy continuation is only `continue`. The private exact
+admitted-result reaction alone authors a new `closeout`, with Store binding it
+to the current admitted result. Historical `pause` and unsolved historical
+`closeout` values remain readable provenance and may be reconsidered only by a
+fresh explicit owner/operator start; process stop and suspension belong to the
+external operator boundary.
 
 **Truth and non-claim boundary.** Strategy cannot define or change a Branch's
 mathematical content, canonical verdict, admitted applicability, or proof

@@ -84,7 +84,10 @@ function initializeRealMissionWorkspace(
   assert.equal(completed.status, 0, completed.stderr)
 }
 
-function ownerEnvelope(data: Record<string, unknown>): Record<string, unknown> {
+function ownerEnvelope(
+  data: Record<string, unknown>,
+  warnings: readonly unknown[] = [],
+): Record<string, unknown> {
   return {
     schema_version: 'tool_result.v1',
     tool_id: 'tool.mathematical_research.rh_mission',
@@ -92,7 +95,7 @@ function ownerEnvelope(data: Record<string, unknown>): Record<string, unknown> {
     verb: 'host-bridge',
     summary: 'ok',
     data,
-    warnings: [],
+    warnings: [...warnings],
     errors: [],
   }
 }
@@ -847,6 +850,106 @@ test('Python bridge rejects a successful process with a non-owner result envelop
       return true
     },
   )
+})
+
+test('Python bridge delivers the exact bounded checkpoint-source warning without changing semantic data', async () => {
+  const fixture = bridgeFixture('rh-mission-bridge-checkpoint-source-warning-')
+  const warning = {
+    code: 'checkpoint_source_capture_failed_writer_reacquired',
+    reason_code: 'checkpoint_source_copy_failed',
+    database_bytes: 4096,
+    handoff_elapsed_ms: 17,
+  } as const
+  const data = {
+    schema_version: 'mathematical_research.mission_semantic_result.v1',
+    operation: 'checkpoint',
+    status: 'completed',
+    result: {
+      checkpoint_id: 'checkpoint.fixture',
+      executive_epoch_id: 'epoch.root',
+      state: 'checkpointed',
+    },
+    error: null,
+  }
+  let observed: unknown = null
+  const bridge = new PythonMissionBridge(fixture.config, async (_executable, args) => {
+    writeResponse(args, ownerEnvelope(data, [warning]))
+    return { exitCode: 0, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
+  })
+
+  const result = await bridge.executeSemanticOperation(
+    { schema_version: 'mathematical_research.mission_semantic_request.v1', operation: 'checkpoint', input: {} },
+    { rootThreadId: 'thread.root', executiveEpochId: 'epoch.root' },
+    undefined,
+    undefined,
+    (value) => {
+      observed = structuredClone(value)
+      return Promise.reject(new Error('injected non-authoritative observer failure'))
+    },
+  )
+
+  assert.deepEqual(result, data)
+  assert.deepEqual(observed, warning)
+  assert.equal(Object.hasOwn(result, 'warnings'), false)
+  assert.deepEqual(fs.readdirSync(fixture.config.runtimeDir), [])
+})
+
+test('Python bridge rejects warning drift and warnings outside a successful checkpoint', async () => {
+  const fixture = bridgeFixture('rh-mission-bridge-invalid-checkpoint-source-warning-')
+  const valid = {
+    code: 'checkpoint_source_capture_failed_writer_reacquired',
+    reason_code: 'checkpoint_source_copy_failed',
+    database_bytes: 4096,
+    handoff_elapsed_ms: 17,
+  }
+  const checkpointData = {
+    schema_version: 'mathematical_research.mission_semantic_result.v1',
+    operation: 'checkpoint',
+    status: 'completed',
+    result: {
+      checkpoint_id: 'checkpoint.fixture',
+      executive_epoch_id: 'epoch.root',
+      state: 'checkpointed',
+    },
+    error: null,
+  }
+  const responses = [
+    ownerEnvelope({ reconstructed: true }, [valid]),
+    ownerEnvelope(checkpointData, [{ ...valid, extra: true }]),
+    ownerEnvelope(checkpointData, [{ ...valid, reason_code: 'not-bounded!' }]),
+    ownerEnvelope(checkpointData, [{ ...valid, database_bytes: 0 }]),
+    ownerEnvelope(checkpointData, [{ ...valid, database_bytes: 1.5 }]),
+    ownerEnvelope(checkpointData, [{ ...valid, handoff_elapsed_ms: -1 }]),
+    ownerEnvelope(checkpointData, [{ ...valid, handoff_elapsed_ms: Number.MAX_SAFE_INTEGER + 1 }]),
+    ownerEnvelope(checkpointData, [valid, valid]),
+    ownerEnvelope({ operation: 'orient', status: 'completed', result: {} }, [valid]),
+  ]
+  const bridge = new PythonMissionBridge(fixture.config, async (_executable, args) => {
+    const response = responses.shift()
+    assert.ok(response)
+    writeResponse(args, response)
+    return { exitCode: 0, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
+  })
+  const binding = { rootThreadId: 'thread.root', executiveEpochId: 'epoch.root' }
+  await assert.rejects(() => bridge.reconstruct(), /wrong closed result envelope/)
+  for (let index = 0; index < 7; index += 1) {
+    await assert.rejects(
+      () => bridge.executeSemanticOperation(
+        { schema_version: 'mathematical_research.mission_semantic_request.v1', operation: 'checkpoint', input: {} },
+        binding,
+      ),
+      /wrong closed result envelope/,
+    )
+  }
+  await assert.rejects(
+    () => bridge.executeSemanticOperation(
+      { schema_version: 'mathematical_research.mission_semantic_request.v1', operation: 'orient', input: {} },
+      binding,
+    ),
+    /wrong closed result envelope/,
+  )
+  assert.equal(responses.length, 0)
+  assert.deepEqual(fs.readdirSync(fixture.config.runtimeDir), [])
 })
 
 test('real TypeScript-to-Python formal bridge accepts an install-shaped release and returns owner failures', async () => {

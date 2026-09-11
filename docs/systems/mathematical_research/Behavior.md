@@ -472,36 +472,41 @@ and Strategy roots, those owner-derived unresolved pointers, predecessor,
 authoring Epoch, and exact project cut; owner closure, Strategy causal pointers,
 and pending-capture locators are explicit fixed-cut retrieval views. A fresh
 Executive Epoch receives bounded current orientation and retrieval routes—not
-the predecessor's
-complete owner/capture map or transcript. It begins undecided and may continue,
-revise, redirect, or close out through ordinary Strategy and checkpoint
-semantics. Exact schema-v1 checkpoints remain readable.
+the predecessor's complete owner/capture map or transcript. It begins undecided
+and may continue, revise, or redirect through ordinary Strategy and checkpoint
+semantics. A new closeout is available only through the exact admitted-result
+path. Exact schema-v1 checkpoints remain readable.
 
-Retained historical Strategy `pause` stopped automatic successor epochs in the
-Host process that wrote it. Once that process has exited, a later explicit operator start may
-open exactly one new undecided reconsideration epoch from the paused terminal;
-it is not evidence and does not preselect `continue`. Historical `pause`
-remains readable for this recovery purpose but cannot be authored by a current
-Strategy write. `closeout` and an ineffective Mission are not reopened by
-start.
+Retained historical Strategy `pause` or an unsolved historical `closeout`
+stopped automatic successor epochs in the Host process that wrote it. Once
+that process exits, a later explicit owner/operator start may open exactly one
+new undecided reconsideration epoch from either eligible terminal. It is not
+evidence, does not preselect `continue`, and is reported respectively as
+`reopen_historical_pause` or `reopen_historical_closeout`. The retained value
+remains exact-readable but cannot be copied into a new ordinary Strategy
+revision; the reopened epoch must record `continue` before checkpoint. An exact
+admitted-result closeout and an ineffective Mission are not reopened by start.
 
-Current Strategy chooses `continue` or `closeout`; researchers and descendants
-do not pause or suspend the Mission. A local malformed command, unavailable
-artifact, process, tool, provider, sandbox, Session, or Attempt failure is
-reported at its exact scope while unaffected useful work continues. An OPEN
-Candidate A1 pivots broad exploration to focused preservation, independent
-reconstruction, and falsification under `continue`; it surfaces owner attention
-without stopping the service. The external coordinator alone decides whether a
-repair requires a controlled stop, and it first builds and verifies that repair
-before the stop/deploy/retained-resume window.
+Ordinary Strategy authoring chooses only `continue`; the private exact
+admitted-result reaction alone authors `closeout`, with Store rechecking the
+current admitted result in the same write transaction. Researchers and
+descendants do not pause or suspend the Mission. A local malformed command,
+unavailable artifact, process, tool, provider, sandbox, Session, or Attempt
+failure is reported at its exact scope while unaffected useful work continues.
+An OPEN Candidate A1 pivots broad exploration to focused preservation,
+independent reconstruction, and falsification under `continue`; it surfaces
+owner attention without stopping the service. The recurring external
+coordinator may observe, diagnose, report, and propose a bounded operator
+action, but it cannot repair, test, deploy, or control the Mission without
+separate explicit authorization.
 
 Checkpoint input remains exactly empty and proof-neutral. Inside the existing
 atomic checkpoint write scope, the owner rereads the exact bound event and
 current Store metadata. If no durable project commit exists after that bound
 event, it rejects the checkpoint without mutation and leaves the Executive
 Epoch and Goal open for correction. A later durable owner write, raw capture,
-or truthful Strategy redirect or closeout decision can support the
-handoff. This causal no-op guard prevents an executable checkpoint probe from
+ordinary `continue` Strategy revision, or exact admitted-result closeout can
+support the handoff. This causal no-op guard prevents an executable checkpoint probe from
 ending an untouched epoch; it is not progress scoring, a minimum-work count, a
 completeness test, or a receipt. A permitted checkpoint may still represent
 zero RH progress.
@@ -557,7 +562,8 @@ server with no listener. It exposes exactly two read-only tools:
   profile-v1/operational-v2 remote-attempt evidence identity and reports only
   finite software evidence. It does not accept the source-present
   profile-v2/operational-v3 `rh_store_focused` or
-  profile-v3/operational-v4 Store scale/SYS-CI families.
+  profile-v3/operational-v4 Store scale/SYS-CI families, and it does not accept
+  the Workstation-owned operational-v5 Host/Core family.
 
 Callers cannot select an executable, command, root, path, environment,
 provider, output, or qualification write. The adapter uses a fixed executable

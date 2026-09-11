@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import os
 import sys
 import tempfile
 import unittest
@@ -203,6 +204,28 @@ class WorkspaceOperationLeaseTests(unittest.TestCase):
                 ):
                     self.fail("symlink lease path was accepted")
             self.assertEqual(unsafe.exception.code, "kernel_lease_unsafe")
+
+    def test_hardlinked_lock_is_rejected_before_metadata_write(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            external = base / "external.txt"
+            external.write_bytes(b"preserve-external-lock-target")
+            lock_path = base / "operation.lock"
+            os.link(external, lock_path)
+
+            with self.assertRaises(KernelLeaseError) as unsafe:
+                with acquire_kernel_lease(
+                    lock_path,
+                    format_name="test-kernel-lease-v1",
+                    scope={"project_id": "riemann_hypothesis"},
+                ):
+                    self.fail("hardlinked kernel lease was accepted")
+
+            self.assertEqual(unsafe.exception.code, "kernel_lease_unsafe")
+            self.assertEqual(
+                external.read_bytes(), b"preserve-external-lock-target"
+            )
+            self.assertEqual(lock_path.stat().st_nlink, 2)
 
     def test_migration_adapter_preserves_lock_artifact_metadata_and_busy_error(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

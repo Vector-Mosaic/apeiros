@@ -1897,8 +1897,9 @@ _OPERATIONS = (
             "Revise the single Mission-wide causal research Strategy. When owner "
             "material changes the decision, cite the exact relied-on owners through "
             "causal_inputs, context_treatment, or owner_refs; empty collections remain "
-            "valid when nothing was relied on. Researchers author continue or semantic "
-            "closeout; runtime stop and suspension belong to the external coordinator."
+            "valid when nothing was relied on. Ordinary Executive authoring records "
+            "continue; only the exact admitted-result projection records semantic "
+            "closeout. Operational stop and suspension do not rewrite Strategy."
         ),
         "noncanonical_mission_state",
         False,
@@ -2426,14 +2427,16 @@ def _semantic_request_schema(
     historical_read: bool,
 ) -> Mapping[str, Any]:
     item = mission_operation(operation)
+    input_schema = (
+        _HISTORICAL_RETRIEVE_INPUT_SCHEMA
+        if historical_read and operation == RETRIEVE
+        else item["semantic_input_schema"]
+    )
     schema = _closed(
         {
             "schema_version": {"const": MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION},
             "operation": {"const": operation},
-            "input": _projected_semantic_input_schema(
-                operation,
-                historical_read=historical_read,
-            ),
+            "input": input_schema,
         }
     )
     schema["description"] = str(item["purpose"])
@@ -2502,10 +2505,18 @@ def _projected_semantic_input_schema(
     operation: str,
     *,
     historical_read: bool,
+    admitted_result_closeout: bool,
 ) -> Mapping[str, Any]:
     if historical_read and operation == RETRIEVE:
         return _HISTORICAL_RETRIEVE_INPUT_SCHEMA
-    return mission_operation(operation)["semantic_input_schema"]
+    schema = mission_operation(operation)["semantic_input_schema"]
+    if operation != RECORD_STRATEGY:
+        return schema
+    projected = deep_thaw(schema)
+    projected["properties"]["mission_continuation"]["enum"] = [
+        "closeout" if admitted_result_closeout else "continue"
+    ]
+    return deep_freeze(projected)
 
 
 def _model_operation_guide(
@@ -2513,16 +2524,36 @@ def _model_operation_guide(
     *,
     tool_name: str,
     historical_read: bool,
+    admitted_result_closeout: bool,
 ) -> dict[str, Any]:
     item = mission_operation(operation)
     examples = []
     for example in _MODEL_INPUT_EXAMPLES[operation]:
+        example_input = deep_thaw(example["input"])
+        example_label = str(example["label"])
+        if operation == RECORD_STRATEGY:
+            example_input["mission_continuation"] = (
+                "closeout" if admitted_result_closeout else "continue"
+            )
+            if admitted_result_closeout:
+                example_label = "Record the exact admitted-result Mission closeout"
+                example_input["integrated_comparison"] = (
+                    "The exact current admitted result resolves the Mission target."
+                )
+                example_input["reconsideration_conditions"] = [
+                    {
+                        "condition": (
+                            "Reconsider only if the exact admitted-result authority "
+                            "is no longer current."
+                        )
+                    }
+                ]
         examples.append(
             {
-                "label": str(example["label"]),
+                "label": example_label,
                 "call": {
                     "operation": operation,
-                    "input": deep_thaw(example["input"]),
+                    "input": example_input,
                 },
             }
         )
@@ -2543,6 +2574,7 @@ def _model_operation_guide(
             _projected_semantic_input_schema(
                 operation,
                 historical_read=historical_read,
+                admitted_result_closeout=admitted_result_closeout,
             )
         ),
         "examples": examples,
@@ -2566,6 +2598,7 @@ def _project_model_usage(
     for_operation: str | None = None,
     tool_name: str = "rh_mission",
     historical_read: bool,
+    admitted_result_closeout: bool,
 ) -> Mapping[str, Any]:
     allowed = _subset(allowed_operations)
     tool_name = _validated_tool_name(tool_name)
@@ -2581,6 +2614,7 @@ def _project_model_usage(
                 for_operation,
                 tool_name=tool_name,
                 historical_read=historical_read,
+                admitted_result_closeout=admitted_result_closeout,
             )
         )
     return deep_freeze(
@@ -2661,6 +2695,7 @@ def project_model_usage(
         for_operation=for_operation,
         tool_name=tool_name,
         historical_read=False,
+        admitted_result_closeout=False,
     )
 
 
@@ -2669,6 +2704,7 @@ def _project_model_operations(
     *,
     tool_name: str = "rh_mission",
     historical_read: bool,
+    admitted_result_closeout: bool,
 ) -> Mapping[str, Any]:
     allowed = _subset(allowed_operations)
     tool_name = _validated_tool_name(tool_name)
@@ -2710,6 +2746,7 @@ def _project_model_operations(
                     allowed,
                     tool_name=tool_name,
                     historical_read=historical_read,
+                    admitted_result_closeout=admitted_result_closeout,
                 )
             ),
             "operation_guides": {
@@ -2719,6 +2756,7 @@ def _project_model_operations(
                         for_operation=operation,
                         tool_name=tool_name,
                         historical_read=historical_read,
+                        admitted_result_closeout=admitted_result_closeout,
                     )
                 )
                 for operation in allowed
@@ -2739,6 +2777,7 @@ def project_model_operations(
         allowed_operations,
         tool_name=tool_name,
         historical_read=False,
+        admitted_result_closeout=False,
     )
 
 
@@ -2755,7 +2794,12 @@ def project_mission_host_model_projection() -> Mapping[str, Any]:
             "closeout_root_tool": {
                 "name": "rh_mission",
                 "model_projection": deep_thaw(
-                    project_model_operations((RECORD_STRATEGY, CHECKPOINT))
+                    _project_model_operations(
+                        (RECORD_STRATEGY, CHECKPOINT),
+                        tool_name="rh_mission",
+                        historical_read=False,
+                        admitted_result_closeout=True,
+                    )
                 ),
             },
             "historical_read_tool": {
@@ -2765,6 +2809,7 @@ def project_mission_host_model_projection() -> Mapping[str, Any]:
                         HISTORICAL_READ_OPERATIONS,
                         tool_name="rh_mission_history",
                         historical_read=True,
+                        admitted_result_closeout=False,
                     )
                 ),
                 "grant_input_schema": deep_thaw(

@@ -85,6 +85,7 @@ from .mission_evidence import (
 )
 from .mission_frontier import (
     PersistedStrategyRevision,
+    _prepare_admitted_result_closeout_strategy_revision,
     commit_branch_revision,
     commit_strategy_revision,
     derive_opportunity_portfolio,
@@ -136,6 +137,11 @@ from .mission_operation_contract import (
     validate_mission_host_authorization_cut,
     validate_semantic_request,
     validate_semantic_result,
+)
+from .observability import (
+    NOOP_WORKSPACE_OBSERVER,
+    ObservationEnvironment,
+    WorkspaceObserver,
 )
 from .json_support import canonical_json_bytes, loads_strict_json
 from .research_model import CanonicalStateSnapshot, deep_freeze, deep_thaw
@@ -732,11 +738,15 @@ class MissionInterface:
         *,
         canonical_snapshot: CanonicalStateSnapshot | None = None,
         canonical_repo_root: str | Path | None = None,
+        observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
+        observation_environment: ObservationEnvironment = ObservationEnvironment.LOCAL,
     ) -> "MissionInterface":
         paths = WorkspacePaths.from_root(workspace_root)
         store = WorkspaceStore.open(
             paths,
             expected_project_id=expected_project_id,
+            observer=observer,
+            observation_environment=observation_environment,
         )
         return cls(
             store=store,
@@ -5177,11 +5187,25 @@ class MissionInterface:
             if operation == CHECKPOINT:
                 lease = self._writer_lease()
                 with self._store.direct_checkpoint_write_scope():
-                    return self._execute_semantic_checkpoint(
+                    result, handoff = self._execute_semantic_checkpoint(
                         parsed,
                         authority,
                         lease=lease,
                     )
+                self._store.publish_checkpoint_source_handoff(
+                    lease=lease,
+                    mission_id=self._mission_id,
+                    checkpoint_id=str(handoff["checkpoint_id"]),
+                    checkpoint_sha256=str(handoff["checkpoint_sha256"]),
+                    expected_project_commit=int(handoff["project_commit"]),
+                    expected_root_digest=str(handoff["root_digest"]),
+                    expected_canonical_authority_digest=(
+                        authority.canonical_authority_digest
+                    ),
+                    successor_owner=lease.owner,
+                    successor_creation_basis=str(handoff["creation_basis"]),
+                )
+                return result
             raise MissionInterfaceError(
                 "mission_operation_not_allowed", f"Unsupported operation {operation}."
             )
@@ -5787,7 +5811,12 @@ class MissionInterface:
         dependencies = self._merge_dependency_heads(
             dependencies, owner_dependencies
         )
-        prepared = prepare_strategy_revision(
+        strategy_preparer = (
+            _prepare_admitted_result_closeout_strategy_revision
+            if semantic_input["mission_continuation"] == "closeout"
+            else prepare_strategy_revision
+        )
+        prepared = strategy_preparer(
             self._store,
             project_id=self._store.project_id,
             mission_id=self._mission_id,
@@ -6190,7 +6219,7 @@ class MissionInterface:
         authority: DirectExecutiveEpochAuthority,
         *,
         lease: Any,
-    ) -> Mapping[str, Any]:
+    ) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
         if parsed["input"] != {}:
             raise ValueError("checkpoint carries no model-authored semantic fields")
         authority.verify_integrity()
@@ -6234,8 +6263,19 @@ class MissionInterface:
         if continuation == "pause":
             raise ValueError(
                 "checkpoint cannot carry forward a historical Strategy pause: "
-                "record a current Strategy continue or closeout decision; runtime "
-                "stop and suspension belong to the external coordinator"
+                "record a current ordinary Strategy continue decision; operational "
+                "stop and suspension do not rewrite Strategy"
+            )
+        admitted_result = self._store.read_admitted_result(self._mission_id)
+        if continuation == "closeout" and admitted_result is None:
+            raise ValueError(
+                "checkpoint cannot carry forward a historical unsolved Strategy "
+                "closeout: explicitly reopen it and record a current continue decision"
+            )
+        if continuation == "continue" and admitted_result is not None:
+            raise ValueError(
+                "checkpoint requires the exact admitted-result Strategy closeout "
+                "before terminal handoff"
             )
         # The surrounding direct checkpoint writer cut keeps this bounded
         # current projection immutable through the terminal commit; it never
@@ -6305,7 +6345,15 @@ class MissionInterface:
             project_commit=int(metadata["current_project_commit"]) + 1,
         )
         event = prepare_direct_executive_epoch_checkpointed_event(checkpoint)
-        self._store.commit_direct_continuation_checkpoint(
+        command_id = "semantic-checkpoint:" + hashlib.sha256(
+            canonical_json_bytes(
+                {
+                    "request": parsed,
+                    "executive_epoch_id": authority.executive_epoch_id,
+                }
+            )
+        ).hexdigest()
+        outcome = self._store.commit_direct_continuation_checkpoint(
             mission_id=self._mission_id,
             executive_epoch_id=authority.executive_epoch_id,
             checkpoint_document=checkpoint,
@@ -6313,27 +6361,30 @@ class MissionInterface:
             expected_event_ordinal=authority.bound_event_ordinal,
             expected_event_digest=authority.bound_event_digest,
             lease=lease,
-            command_id="semantic-checkpoint:"
-            + hashlib.sha256(
-                canonical_json_bytes(
-                    {
-                        "request": parsed,
-                        "executive_epoch_id": authority.executive_epoch_id,
-                    }
-                )
-            ).hexdigest(),
+            command_id=command_id,
             actor=_ACTOR,
             expected_canonical_authority_digest=(
                 authority.canonical_authority_digest
             ),
         )
-        return _semantic_result(
-            CHECKPOINT,
-            result={
-                "checkpoint_id": checkpoint.document["checkpoint_id"],
-                "executive_epoch_id": authority.executive_epoch_id,
-                "state": "checkpointed",
-            },
+        return (
+            _semantic_result(
+                CHECKPOINT,
+                result={
+                    "checkpoint_id": checkpoint.document["checkpoint_id"],
+                    "executive_epoch_id": authority.executive_epoch_id,
+                    "state": "checkpointed",
+                },
+            ),
+            deep_freeze(
+                {
+                    "checkpoint_id": checkpoint.document["checkpoint_id"],
+                    "checkpoint_sha256": checkpoint.digest_sha256,
+                    "project_commit": outcome.project_commit,
+                    "root_digest": outcome.root_digest,
+                    "creation_basis": f"{command_id}:checkpoint-source-handoff",
+                }
+            ),
         )
     def _read_recovery_owner_revision(
         self,
@@ -7964,11 +8015,19 @@ class MissionInterface:
             }
 
         try:
-            self._store.validate_mission_host_store_cut(expected_cut)
+            self._store.validate_mission_host_store_cut(
+                expected_cut,
+                mission_id=self._mission_id,
+            )
         except MissionHostStoreCutStaleError as exc:
             raise MissionInterfaceError(
                 "mission_host_store_cut_stale",
                 "The Mission Store changed after Host launch construction.",
+            ) from exc
+        except StaleCommandError as exc:
+            raise MissionInterfaceError(
+                "mission_host_store_cut_stale",
+                "The Mission is terminal after its admitted-result closeout checkpoint.",
             ) from exc
         except (TypeError, ValueError) as exc:
             raise MissionInterfaceError(

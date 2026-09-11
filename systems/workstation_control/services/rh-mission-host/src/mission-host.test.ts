@@ -30,6 +30,8 @@ import {
   type BindExecutiveEpochInput,
   type CandidateA1ReviewBinding,
   type CandidateA1ReviewGrantBinding,
+  type CheckpointSourceFailureWarning,
+  type CheckpointSourceFailureWarningObserver,
   type DirectFailedExecutiveEpochInput,
   type ExecutiveEpochBinding,
   type FormalAttemptRequest,
@@ -776,7 +778,12 @@ class FakeOwnerBridge implements MissionOwnerBridge {
   recoveryRawCaptures: JsonObject[] = []
   openCandidateA1: JsonObject[] = []
   admittedResult: unknown = null
+  // Most legacy finite-epoch scenarios use Strategy closeout only as a test
+  // terminator. Model the Store's canonical-result coupling for those fixtures;
+  // focused unsolved-closeout tests disable this explicitly.
+  admitCanonicalResultOnCloseout = true
   malformedCandidateNotificationProjection = false
+  checkpointSourceFailureWarning: CheckpointSourceFailureWarning | null = null
   nextLatestExecutiveEpochOverride: JsonObject | null | undefined
 
   private readonly nativeCaptureRefs = new Set<string>()
@@ -1226,6 +1233,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
     binding: SemanticOperationBinding,
     signal?: AbortSignal,
     rootQueryContext?: Readonly<{ cursor_mac_key: string }>,
+    warningObserver?: CheckpointSourceFailureWarningObserver,
   ): Promise<JsonObject> {
     this.rootQueryContexts.push(rootQueryContext)
     if (
@@ -1391,6 +1399,9 @@ class FakeOwnerBridge implements MissionOwnerBridge {
       const continuation = request.input.mission_continuation
       if (['continue', 'pause', 'closeout'].includes(String(continuation))) {
         this.missionContinuation = continuation as 'continue' | 'pause' | 'closeout'
+        if (continuation === 'closeout' && this.admitCanonicalResultOnCloseout) {
+          this.admittedResult = structuredClone(ADMITTED_RESULT)
+        }
       }
     }
     if (operation === 'record_candidate' && isRecordForTest(request) && isRecordForTest(request.input)) {
@@ -1469,6 +1480,9 @@ class FakeOwnerBridge implements MissionOwnerBridge {
       this.onCheckpointCommitted?.()
       if (this.blockCheckpointResponse) {
         await this.waitForCancellation()
+      }
+      if (this.checkpointSourceFailureWarning !== null) {
+        warningObserver?.(structuredClone(this.checkpointSourceFailureWarning))
       }
       return {
         status: 'completed',
@@ -4547,7 +4561,17 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
                   },
                 ],
               }
-            : { type: 'object' },
+            : operation === 'record_strategy'
+              ? {
+                  type: 'object',
+                  properties: {
+                    mission_continuation: {
+                      type: 'string',
+                      enum: ['continue'],
+                    },
+                  },
+                }
+              : { type: 'object' },
         examples: [
           {
             call: {
@@ -4555,6 +4579,8 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
               input:
                 operation === 'retrieve'
                   ? { mode: 'read', purpose: 'Read one exact owner result.', ids: ['owner:example'] }
+                  : operation === 'record_strategy'
+                    ? { mission_continuation: 'continue' }
                   : {},
             },
           },
@@ -4616,7 +4642,24 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
         operations: ['record_strategy', 'checkpoint'].map((operation) => ({ operation })),
       },
       operationGuides: {
-        record_strategy: operationGuides.record_strategy!,
+        record_strategy: {
+          ...operationGuides.record_strategy!,
+          input_schema: {
+            type: 'object',
+            properties: {
+              mission_continuation: {
+                type: 'string',
+                enum: ['closeout'],
+              },
+            },
+          },
+          examples: [{
+            call: {
+              operation: 'record_strategy',
+              input: { mission_continuation: 'closeout' },
+            },
+          }],
+        },
         checkpoint: operationGuides.checkpoint!,
       },
     },
@@ -4966,7 +5009,7 @@ async function makeFixtureTreeWritable(root: string): Promise<void> {
   await fs.promises.chmod(root, 0o700)
 }
 
-for (const openingKind of ['initial', 'failed_recovery', 'historical_pause', 'canonical_closeout'] as const) {
+for (const openingKind of ['initial', 'failed_recovery', 'historical_pause', 'historical_closeout', 'canonical_closeout'] as const) {
   test(`launch inspection exactly matches the live Host request for ${openingKind} without launching`, async () => {
     const harness = await createHarness([{ kind: 'semantic_stop' }])
     if (openingKind === 'failed_recovery') {
@@ -4984,6 +5027,8 @@ for (const openingKind of ['initial', 'failed_recovery', 'historical_pause', 'ca
       }]
     } else if (openingKind === 'historical_pause') {
       harness.bridge.seedCheckpoint('thread.inspection-predecessor', 'pause', 'epoch.inspection-predecessor')
+    } else if (openingKind === 'historical_closeout') {
+      harness.bridge.seedCheckpoint('thread.inspection-predecessor', 'closeout', 'epoch.inspection-predecessor')
     } else if (openingKind === 'canonical_closeout') {
       harness.bridge.seedCheckpoint('thread.inspection-predecessor', 'continue', 'epoch.inspection-predecessor')
       harness.bridge.admittedResult = structuredClone(ADMITTED_RESULT)
@@ -5049,8 +5094,25 @@ for (const openingKind of ['initial', 'failed_recovery', 'historical_pause', 'ca
         assert.doesNotMatch(inspection.request.developerInstructions, /Recovery-first task/)
       } else if (openingKind === 'historical_pause') {
         assert.equal(inspection.host_continuity.launch_mode, 'reopen_historical_pause')
+      } else if (openingKind === 'historical_closeout') {
+        assert.equal(inspection.host_continuity.launch_mode, 'reopen_historical_closeout')
       } else if (openingKind === 'canonical_closeout') {
         assert.equal(segments[0]!.kind, 'static_closeout_instructions')
+      }
+      if (openingKind !== 'canonical_closeout') {
+        assert.match(inspection.request.developerInstructions, /An ordinary Executive may write only continue/)
+        assert.match(
+          inspection.request.developerInstructions,
+          /external coordinator may read retained status, diagnose the exact problem, report it, and propose a correction/,
+        )
+        assert.match(
+          inspection.request.developerInstructions,
+          /no authority to repair, test, commit, push, install, deploy, start, stop, or resume anything/,
+        )
+        assert.doesNotMatch(
+          inspection.request.developerInstructions,
+          /external coordinator monitors, repairs and tests locally/,
+        )
       }
 
       const result = await createHost(harness).run()
@@ -5535,11 +5597,12 @@ test('terminal owner history after a stale cut still permits the one fresh retry
   }
 })
 
-test('a fresh closeout discovered after stale authorization stops before retry effects', async () => {
+test('a fresh canonical-result closeout discovered after stale authorization stops before retry effects', async () => {
   const harness = await createHarness([])
   harness.bridge.onAuthorize = () => {
     harness.bridge.onAuthorize = null
     harness.bridge.setContinuation('closeout')
+    harness.bridge.admittedResult = structuredClone(ADMITTED_RESULT)
     harness.bridge.advanceStoreCut()
   }
   try {
@@ -5551,6 +5614,38 @@ test('a fresh closeout discovered after stale authorization stops before retry e
     assert.deepEqual(harness.allocatedWorkspaces, [])
     assert.deepEqual(harness.boundaryFactory.boundaries, [])
     assert.equal(harness.store.state.activeGoal, null)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('a fresh historical unsolved closeout discovered after stale authorization uses the bounded retry', async () => {
+  const harness = await createHarness([{
+    kind: 'checkpoint',
+    workerCount: 0,
+    missionContinuation: 'continue',
+  }])
+  harness.bridge.onAuthorize = () => {
+    harness.bridge.onAuthorize = null
+    harness.bridge.setContinuation('closeout')
+    harness.bridge.advanceStoreCut()
+  }
+  try {
+    const result = await createHost(
+      harness,
+      null,
+      async () => true,
+    ).run()
+
+    assert.equal(result.status, 'operator_stopped_after_checkpoint')
+    assert.equal(harness.bridge.authorizationCuts.length, 2)
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
+    assert.equal(harness.allocatedWorkspaces.length, 1)
+    assert.equal(harness.boundaryFactory.boundaries.length, 1)
+    assert.match(
+      String(harness.boundaryFactory.requests[0]?.developerInstructions),
+      /reopen_historical_closeout/,
+    )
   } finally {
     await cleanup(harness)
   }
@@ -5828,7 +5923,8 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.match(prompt, /Host never dispatches it automatically/)
     assert.match(prompt, /Pivot broad exploration into focused independent reconstruction/)
     assert.match(prompt, /Mission process keeps running/)
-    assert.match(prompt, /external coordinator monitors, repairs and tests locally/)
+    assert.match(prompt, /external coordinator may read retained status, diagnose the exact problem, report it, and propose a correction/)
+    assert.match(prompt, /no authority to repair, test, commit, push, install, deploy, start, stop, or resume anything/)
     assert.match(prompt, /Candidate a causal input to a Strategy continue decision/)
     assert.match(prompt, /independent reconstruction and adversarial falsification/)
     assert.match(prompt, /preserve one shared mathematical question and its indispensable owner ground in Context/)
@@ -6035,6 +6131,53 @@ test('explicit checkpoint-stop intent exits after the committed checkpoint witho
       'owner_checkpoint',
     ])
   } finally {
+    await cleanup(harness)
+  }
+})
+
+test('checkpoint-source observation failure cannot change the checkpoint result or Host phase', async (t) => {
+  const harness = await createHarness([
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
+    { kind: 'semantic_stop' },
+  ])
+  harness.bridge.checkpointSourceFailureWarning = {
+    code: 'checkpoint_source_capture_failed_writer_reacquired',
+    reason_code: 'checkpoint_source_copy_failed',
+    database_bytes: 4096,
+    handoff_elapsed_ms: 17,
+  }
+  const observer = new MissionExecutionObserver(harness.config, {
+    incarnation: 'checkpoint-source-observer-failure',
+    limits: { diskReserveBytes: 0, flushMilliseconds: 60_000 },
+  })
+  let observationCalls = 0
+  t.mock.method(observer, 'observeCheckpointSourceFailure', () => {
+    observationCalls += 1
+    throw new Error('injected checkpoint-source observer failure')
+  })
+  try {
+    const result = await createHost(
+      harness,
+      null,
+      async () => true,
+      undefined,
+      observer,
+    ).run()
+
+    assert.equal(result.status, 'operator_stopped_after_checkpoint')
+    assert.equal(observationCalls, 1)
+    const checkpointed = harness.store.saves.find(
+      ({ activeGoal }) => activeGoal?.phase === 'checkpointed',
+    )
+    assert.ok(checkpointed?.activeGoal)
+    assert.equal(checkpointed.activeGoal.phase, 'checkpointed')
+    assert.equal(checkpointed.activeGoal.failureReason, null)
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]?.checkpointTerminalHandoffs, [
+      'owner_checkpoint',
+    ])
+    assert.deepEqual(harness.bridge.failures, [])
+  } finally {
+    await observer.close()
     await cleanup(harness)
   }
 })
@@ -7069,7 +7212,7 @@ test('historical Strategy pause is reopened and cannot stop automatic successors
     ])
     assert.match(
       String(harness.boundaryFactory.requests[0]?.developerInstructions),
-      /reopens work from a historical Strategy pause/,
+      /reopens an eligible historical unsolved Strategy state/,
     )
   } finally {
     await cleanup(harness)
@@ -7184,7 +7327,7 @@ test('explicit Host start replaces a historical pause and continues directly int
     )
     assert.match(
       String(harness.boundaryFactory.requests[0]!.developerInstructions),
-      /reopens work from a historical Strategy pause/,
+      /reopens an eligible historical unsolved Strategy state/,
     )
     for (const request of harness.boundaryFactory.requests) {
       assertHistoricalAdvisoryMaterialityContract(String(request.developerInstructions))
@@ -7237,7 +7380,7 @@ test('explicit Host start reopens one reconsideration epoch after a failed termi
     assert.equal(harness.boundaryFactory.requests.length, 1)
     assert.match(
       String(harness.boundaryFactory.requests[0]!.developerInstructions),
-      /reopens work from a historical Strategy pause/,
+      /reopens an eligible historical unsolved Strategy state/,
     )
     const instructions = String(harness.boundaryFactory.requests[0]!.developerInstructions)
     assertHistoricalAdvisoryMaterialityContract(instructions)
@@ -7254,15 +7397,61 @@ test('explicit Host start reopens one reconsideration epoch after a failed termi
   }
 })
 
-test('explicit Host start does not reopen a Strategy closeout', async () => {
-  const harness = await createHarness([])
-  harness.bridge.setContinuation('closeout')
+test('explicit Host start reopens an eligible historical unsolved Strategy closeout through ordinary continue', async () => {
+  const harness = await createHarness([{
+    kind: 'checkpoint',
+    workerCount: 0,
+    missionContinuation: 'continue',
+  }])
+  harness.bridge.seedCheckpoint(
+    'thread.historical-unsolved-closeout',
+    'closeout',
+    'epoch.historical-unsolved-closeout',
+  )
+  let checkpointStopChecks = 0
   try {
-    const result = await createHost(harness).run()
+    const result = await createHost(
+      harness,
+      null,
+      async () => {
+        checkpointStopChecks += 1
+        return checkpointStopChecks > 1
+      },
+    ).run()
 
-    assert.equal(result.status, 'stopped_semantically')
-    assert.equal(harness.bridge.authorizations.length, 0)
-    assert.equal(harness.boundaryFactory.requests.length, 0)
+    assert.equal(result.status, 'operator_stopped_after_checkpoint')
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.equal(harness.boundaryFactory.resumeRequests.length, 0)
+    const request = harness.boundaryFactory.requests[0]!
+    const instructions = String(request.developerInstructions)
+    assert.match(instructions, /reopen_historical_closeout/)
+    assert.match(instructions, /record current continue direction before checkpoint/)
+    assert.match(instructions, /ordinary epoch has no authority to write either value/)
+    assert.deepEqual(
+      harness.bridge.semantics.map(({ request: semanticRequest }) =>
+        (semanticRequest as JsonObject).operation),
+      ['interpret_material', 'record_strategy', 'checkpoint'],
+    )
+    const strategy = harness.bridge.semantics[1]?.request as JsonObject
+    assert.equal((strategy.input as JsonObject).mission_continuation, 'continue')
+    assert.equal(harness.bridge.admittedResult, null)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('ordinary unsolved Strategy closeout is an invariant failure rather than Mission success', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  harness.bridge.admitCanonicalResultOnCloseout = false
+  try {
+    await assert.rejects(
+      createHost(harness).run(),
+      /ordinary Executive Epoch produced an unsolved Strategy closeout without a canonical admitted result/,
+    )
+    assert.equal(harness.bridge.admittedResult, null)
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
   } finally {
     await cleanup(harness)
   }
@@ -7272,6 +7461,7 @@ test('lost Host state terminalizes an owner-authorized epoch without inventing a
   const harness = await createHarness([])
   await harness.bridge.authorizeExecutiveEpoch(harness.bridge.authorizationCut())
   harness.bridge.setContinuation('closeout')
+  harness.bridge.admittedResult = structuredClone(ADMITTED_RESULT)
   try {
     const result = await createHost(harness).run()
 
@@ -7306,6 +7496,7 @@ test('restart recovers a materialized root from its unique Goal workspace before
     failureReason: null,
   }
   harness.bridge.setContinuation('closeout')
+  harness.bridge.admittedResult = structuredClone(ADMITTED_RESULT)
   try {
     const result = await createHost(harness).run()
 
@@ -7386,6 +7577,7 @@ test('inactive Mission still terminalizes an authorization orphan before stoppin
 test('Host accepts the exact owner reconstruction without proof-neutral effect constants', async () => {
   const harness = await createHarness([])
   harness.bridge.seedCheckpoint('thread.effect-neutral', 'closeout')
+  harness.bridge.admittedResult = structuredClone(ADMITTED_RESULT)
   try {
     const result = await createHost(harness).run()
 
@@ -8128,6 +8320,7 @@ test('startup removes only stale Host page files and never follows paging symlin
     }
 
     harness.bridge.seedCheckpoint('thread.stopped.cleanup', 'closeout')
+    harness.bridge.admittedResult = structuredClone(ADMITTED_RESULT)
     const result = await createHost(harness).run()
 
     assert.equal(result.status, 'stopped_semantically')
@@ -11020,6 +11213,7 @@ test('crash after Goal materialization but before owner bind contains the Goal a
   const authorized = await harness.bridge.authorizeExecutiveEpoch(harness.bridge.authorizationCut())
   const executiveEpochId = String(authorized.executive_epoch_id)
   harness.bridge.setContinuation('closeout')
+  harness.bridge.admittedResult = structuredClone(ADMITTED_RESULT)
   harness.store.state = {
     ...freshState(harness.config),
     activeGoal: {
@@ -11054,6 +11248,7 @@ test('restart after a durable stop checkpoint starts no new Goal or owner epoch'
   const harness = await createHarness([])
   try {
     harness.bridge.seedCheckpoint('thread.stopped', 'closeout')
+    harness.bridge.admittedResult = structuredClone(ADMITTED_RESULT)
 
     const result = await createHost(harness).run()
 
@@ -11320,6 +11515,7 @@ test('OPEN Candidate A1 reconstruction accepts the exact proof-neutral owner pro
   const harness = await createHarness([])
   const notifications = new RecordingNotificationSink()
   harness.bridge.seedCheckpoint('thread.a1-reconstruction', 'closeout')
+  harness.bridge.admittedResult = structuredClone(ADMITTED_RESULT)
   harness.bridge.openCandidateA1 = [{
     candidate_ref: {
       kind: 'candidate',

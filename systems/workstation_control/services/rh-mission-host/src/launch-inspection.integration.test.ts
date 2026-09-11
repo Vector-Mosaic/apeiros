@@ -168,6 +168,10 @@ test('real owner snapshot and generated projection pass the compiled stopped ins
     assert.match(emitted.request.developerInstructions, /retrieve mode=read for only the exact selected capture artifacts/)
     assert.match(emitted.request.developerInstructions, /Resolve only an exact host_continuity\.capture_recovery_required notice when one is present/)
     assert.match(emitted.request.developerInstructions, /historical failures and retained output remain available through deliberate retrieval/)
+    assert.match(emitted.request.developerInstructions, /An ordinary Executive may write only continue/)
+    assert.match(emitted.request.developerInstructions, /external coordinator may read retained status, diagnose the exact problem, report it, and propose a correction/)
+    assert.match(emitted.request.developerInstructions, /no authority to repair, test, commit, push, install, deploy, start, stop, or resume anything/)
+    assert.doesNotMatch(emitted.request.developerInstructions, /external coordinator monitors, repairs and tests locally/)
     assert.doesNotMatch(emitted.request.developerInstructions, /one intentional orient refresh can expose several capture descriptors|retained_unintegrated_outputs|failed_epochs_since_checkpoint/)
     const missionTool = emitted.request.dynamicTools!.find(({ name }) => name === 'rh_mission')!
     assert.deepEqual(missionTool.inputSchema, config.missionModelProjection.inputSchema)
@@ -185,6 +189,11 @@ test('real owner snapshot and generated projection pass the compiled stopped ins
     assert.deepEqual((missionTool.inputSchema.properties as { operation: { enum: string[] } }).operation.enum,
       ['usage', ...operationNames])
     const generatedGuides = JSON.stringify(config.missionModelProjection.operationGuides)
+    const strategyGuide = config.missionModelProjection.operationGuides.record_strategy
+    const strategyInput = strategyGuide.input_schema as Record<string, unknown>
+    const strategyProperties = strategyInput.properties as Record<string, Record<string, unknown>>
+    assert.deepEqual(strategyProperties.mission_continuation.enum, ['continue'])
+    assert.doesNotMatch(JSON.stringify(strategyGuide), /"closeout"|"pause"/)
     assert.doesNotMatch(generatedGuides, /copied from orient|id from orient|from orient or retrieve search/)
     assert.match(generatedGuides, /successful owner-write result/)
     assert.match(generatedGuides, /bounded retrieve/)

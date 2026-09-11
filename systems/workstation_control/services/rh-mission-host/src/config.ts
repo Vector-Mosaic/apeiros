@@ -246,6 +246,7 @@ function parseMissionModelProjection(
   requiredOperations: readonly string[],
   toolName: string,
   label: string,
+  expectedStrategyContinuation: 'continue' | 'closeout' | null,
 ): MissionModelProjection {
   if (!isRecord(value)) {
     throw new Error(`${label} must be an object`)
@@ -313,6 +314,36 @@ function parseMissionModelProjection(
       !Array.isArray(guide.examples)
     ) {
       throw new Error(`RH Mission model guide for ${operation} differs from its owner projection`)
+    }
+  }
+  if (expectedStrategyContinuation !== null) {
+    const strategyGuide = operationGuides.record_strategy
+    const strategyInput = isRecord(strategyGuide)
+      ? strategyGuide.input_schema
+      : null
+    const strategyProperties = isRecord(strategyInput)
+      ? strategyInput.properties
+      : null
+    const continuationSchema = isRecord(strategyProperties)
+      ? strategyProperties.mission_continuation
+      : null
+    requireEnumSchema(
+      continuationSchema,
+      [expectedStrategyContinuation],
+      `${label} Strategy continuation schema`,
+    )
+    const examples = isRecord(strategyGuide) ? strategyGuide.examples : null
+    if (
+      !Array.isArray(examples) ||
+      examples.length === 0 ||
+      examples.some((example) => {
+        const call = isRecord(example) ? example.call : null
+        const input = isRecord(call) ? call.input : null
+        return !isRecord(call) || call.operation !== 'record_strategy' ||
+          !isRecord(input) || input.mission_continuation !== expectedStrategyContinuation
+      })
+    ) {
+      throw new Error(`${label} Strategy examples grant the wrong continuation authority`)
     }
   }
   return {
@@ -922,18 +953,21 @@ function loadMissionModelProjection(projectionPath: string): Readonly<{
       REQUIRED_OPERATIONS,
       'rh_mission',
       'RH Mission root model projection',
+      'continue',
     ),
     closeoutRoot: parseMissionModelProjection(
       closeoutRootTool.model_projection,
       CLOSEOUT_OPERATIONS,
       'rh_mission',
       'RH Mission closeout root model projection',
+      'closeout',
     ),
     historicalRead: parseMissionModelProjection(
       historicalReadTool.model_projection,
       HISTORICAL_READ_OPERATIONS,
       'rh_mission_history',
       'RH Mission historical-read model projection',
+      null,
     ),
     historicalReadGrantInputSchema: validateHistoricalReadGrantInputSchema(
       historicalReadTool.grant_input_schema,

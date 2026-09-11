@@ -75,11 +75,19 @@ from research_core.mission_interface import (  # noqa: E402
     MissionInterface,
     MissionInterfaceError,
 )
-from research_core.mission_frontier import read_mission_strategy_head  # noqa: E402
+from research_core.mission_frontier import (  # noqa: E402
+    commit_strategy_revision,
+    prepare_strategy_revision,
+    read_mission_strategy_head,
+)
 from research_core.mission_owner import (  # noqa: E402
     SUCCESSOR_MISSION_OBJECTIVE,
     direct_mission_fence_successor,
     successor_mission_contract,
+)
+from research_core.observability import (  # noqa: E402
+    CaptureWorkspaceObserver,
+    EventKind,
 )
 from research_core.research_model import deep_thaw  # noqa: E402
 from research_core.mission_operation_contract import (  # noqa: E402
@@ -106,6 +114,8 @@ from research_core.workspace_schema import (  # noqa: E402
     verify_schema_contract,
 )
 from research_core.workspace_store import (  # noqa: E402
+    CheckpointSourceError,
+    CheckpointSourceReacquisitionError,
     CommandConflictError,
     MissionFenceStaleCommandError,
     RevisionCommandFamily,
@@ -3540,6 +3550,299 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         finally:
             tampered_connection.close()
 
+        # The canonical successor now owns the exact admitted result.  The
+        # same public Strategy operation must reject continuation and accept
+        # only its owner-derived closeout reaction.
+        self.interface._canonical_snapshot = target_snapshot
+        self.goal_thread_id += ":admitted-closeout"
+        closeout_epoch = self._authorize()
+        self._bind(closeout_epoch)
+        current_strategy = read_mission_strategy_head(
+            self.store, mission_id="mission.1"
+        )
+        ordinary_fields = {
+            key: deep_thaw(value)
+            for key, value in current_strategy.record.document.items()
+            if key not in {"schema_version", "kind"}
+        }
+        ordinary_fields["integrated_comparison"] = (
+            "A current admitted result makes another continuation stale."
+        )
+        ordinary_prepared = prepare_strategy_revision(
+            self.store, **ordinary_fields
+        )
+        before_forbidden_continue = dict(self.store.read_metadata())
+        with self.assertRaisesRegex(StaleCommandError, "expected closeout"):
+            commit_strategy_revision(
+                self.store,
+                authority=self.interface._direct_epoch_authority(closeout_epoch),
+                prepared=ordinary_prepared,
+                lease=self.interface._writer_lease(),
+                actor="direct-admitted-strategy-fixture",
+                expected_dependency_heads={},
+                command_id="direct-strategy-continue-after-admission",
+            )
+        self.assertEqual(
+            dict(self.store.read_metadata()), before_forbidden_continue
+        )
+        rejected_continue = self._execute(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "continue",
+                "integrated_comparison": (
+                    "The admitted result cannot be replaced by ordinary continuation."
+                ),
+                "reconsideration_conditions": [
+                    {"condition": "Only loss of exact canonical authority."}
+                ],
+            },
+            executive_epoch_id=closeout_epoch,
+        )
+        self.assertEqual(rejected_continue["status"], "rejected")
+        self.assertEqual(
+            rejected_continue["error"]["code"],
+            "mission_operation_state_conflict",
+        )
+        self.assertEqual(
+            dict(self.store.read_metadata()), before_forbidden_continue
+        )
+        closeout_input = {
+            "mission_continuation": "closeout",
+            "integrated_comparison": (
+                "The exact admitted result completes the Mission-wide Strategy."
+            ),
+            "reconsideration_conditions": [
+                {"condition": "The exact admitted-result authority becomes stale."}
+            ],
+        }
+        closed = self._execute(
+            RECORD_STRATEGY,
+            closeout_input,
+            executive_epoch_id=closeout_epoch,
+        )
+        self.assertEqual(closed["status"], "completed", closed)
+        self.assertEqual(
+            read_mission_strategy_head(
+                self.store, mission_id="mission.1"
+            ).record.document["mission_continuation"],
+            "closeout",
+        )
+        canonical_checkpoint = self._execute(
+            CHECKPOINT,
+            {},
+            executive_epoch_id=closeout_epoch,
+        )
+        self.assertEqual(
+            canonical_checkpoint["status"], "completed", canonical_checkpoint
+        )
+        self.store.verify_integrity()
+
+        # Once the admitted-result closeout itself is checkpointed, neither the
+        # owner Interface nor a direct Store caller may create another Epoch.
+        terminal_metadata = dict(self.store.read_metadata())
+        terminal_lease = self.store.reissue_writer_lease(attest_current_principal())
+        self.store.release_writer(
+            terminal_lease,
+            expected_project_commit=int(
+                terminal_metadata["current_project_commit"]
+            ),
+            expected_root_digest=str(terminal_metadata["current_root_digest"]),
+            expected_canonical_authority_digest=str(
+                terminal_metadata["canonical_authority_digest"]
+            ),
+            lifecycle="quiesced",
+        )
+        terminal_cut = self.interface.host_snapshot()["authorization_cut"]
+
+        def terminal_storage_state() -> tuple[dict[str, object], int, int, int]:
+            with self.store._connection(read_only=True) as connection:
+                metadata = dict(self.store._metadata(connection))
+                writer_count = int(
+                    connection.execute("SELECT COUNT(*) FROM writer_epoch").fetchone()[0]
+                )
+                epoch_event_count = int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM executive_epoch_event"
+                    ).fetchone()[0]
+                )
+                commit_count = int(
+                    connection.execute("SELECT COUNT(*) FROM project_commit").fetchone()[0]
+                )
+            return metadata, writer_count, epoch_event_count, commit_count
+
+        before_terminal_start = terminal_storage_state()
+        with self.assertRaises(MissionInterfaceError) as interface_terminal:
+            self.interface.authorize_executive_epoch_from_owner(
+                {"expected_cut": terminal_cut}
+            )
+        self.assertEqual(
+            interface_terminal.exception.code,
+            "mission_host_store_cut_stale",
+        )
+        self.assertEqual(terminal_storage_state(), before_terminal_start)
+        self.assertIsNone(self.store.read_active_executive_epoch("mission.1"))
+
+        mission = self.store.get_head(
+            TypedWorkspaceId(IdentityKind.MISSION, "mission.1")
+        )
+        self.assertIsNotNone(mission)
+        assert mission is not None
+        checkpoint = self.store.read_current_mission_checkpoint_summary(
+            "mission.1"
+        )
+        self.assertIsNotNone(checkpoint)
+        assert checkpoint is not None
+        store_event = prepare_direct_executive_epoch_authorized_event(
+            executive_epoch_id="epoch:" + hashlib.sha256(
+                b"terminal-admitted-result-store-attempt"
+            ).hexdigest(),
+            mission_root=OwnerRevisionRef(
+                "mission",
+                "mission.1",
+                mission.reference.revision,
+                mission.payload_digest,
+            ),
+            predecessor_checkpoint={
+                "checkpoint_id": checkpoint["checkpoint_id"],
+                "payload_sha256": checkpoint["payload_digest"],
+            },
+        )
+        stable_owner = stable_principal_owner_binding(attest_current_principal())
+        with self.assertRaisesRegex(
+            StaleCommandError,
+            "admitted-result closeout checkpoint is terminal",
+        ):
+            self.store.authorize_executive_epoch(
+                mission_id="mission.1",
+                executive_epoch_id=store_event.executive_epoch_id,
+                event=store_event,
+                lease=None,
+                command_id="host-authorize-terminal:" + store_event.digest_sha256,
+                actor="terminal-admission-store-fixture",
+                expected_canonical_authority_digest=str(
+                    terminal_cut["canonical_authority_digest"]
+                ),
+                expected_mission_host_store_cut=terminal_cut,
+                atomic_writer_claim_owner=stable_owner,
+                atomic_writer_claim_creation_basis=(
+                    "owner-authorized-terminal-regression:" + store_event.digest_sha256
+                ),
+            )
+        self.assertEqual(terminal_storage_state(), before_terminal_start)
+        self.assertIsNone(self.store.read_active_executive_epoch("mission.1"))
+
+    def test_strategy_authority_precedes_new_semantic_noop_but_not_exact_replay(
+        self,
+    ) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        authority = self.interface._direct_epoch_authority(epoch_id)
+        self.assertIsNotNone(authority)
+        current = read_mission_strategy_head(self.store, mission_id="mission.1")
+        closeout_payload = deep_thaw(current.record.document)
+        closeout_payload["mission_continuation"] = "closeout"
+        closeout_payload["integrated_comparison"] = (
+            "Retained legacy unsolved closeout fixture."
+        )
+        closeout_payload["reconsideration_conditions"] = [
+            {"condition": "Explicit owner restart requires reconsideration.", "owner_refs": []}
+        ]
+        write_args = {
+            "executive_epoch_id": epoch_id,
+            "mission_id": "mission.1",
+            "strategy_id": str(closeout_payload["strategy_id"]),
+            "payload": closeout_payload,
+            "expected_head_revision": current.revision,
+            "expected_head_payload_digest": current.record.payload_sha256,
+            "dependency_heads": {},
+            "lease": self.interface._writer_lease(),
+            "actor": "legacy-closeout-fixture",
+            "command_id": "legacy-closeout-original-command",
+            "expected_canonical_authority_digest": (
+                authority.canonical_authority_digest
+            ),
+        }
+
+        rejected = self._execute(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "closeout",
+                "integrated_comparison": "No admitted result authorizes closeout.",
+                "reconsideration_conditions": [
+                    {"condition": "A future exact admitted result exists."}
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(rejected["status"], "rejected")
+        self.assertEqual(
+            rejected["error"]["code"], "mission_operation_state_conflict"
+        )
+
+        # Materialize only the historical state that an older accepted writer
+        # could have produced.  Removing the patch restores current authority
+        # enforcement for replay and semantic-no-op checks below.
+        with mock.patch(
+            "research_core.workspace_store._current_admitted_result_from_connection",
+            return_value={"historical_fixture": True},
+        ):
+            original = self.store.commit_strategy_revision(**write_args)
+        self.assertFalse(original.replayed)
+        after_legacy_write = dict(self.store.read_metadata())
+
+        exact_replay = self.store.commit_strategy_revision(**write_args)
+        self.assertTrue(exact_replay.replayed)
+        self.assertEqual(dict(self.store.read_metadata()), after_legacy_write)
+
+        retained = read_mission_strategy_head(self.store, mission_id="mission.1")
+        new_noop_args = {
+            **write_args,
+            "expected_head_revision": retained.revision,
+            "expected_head_payload_digest": retained.record.payload_sha256,
+            "command_id": "legacy-closeout-new-command",
+        }
+        with self.assertRaisesRegex(StaleCommandError, "expected continue"):
+            self.store.commit_strategy_revision(**new_noop_args)
+        self.assertEqual(dict(self.store.read_metadata()), after_legacy_write)
+
+        orientation = self.interface.executive_orientation()
+        self.assertEqual(
+            orientation["current_strategy"]["mission_continuation"], "closeout"
+        )
+        self.assertTrue(orientation["retrieval"]["available_modes"])
+        self.assertEqual(
+            orientation["retrieval"]["usage_call"]["input"]["for_operation"],
+            "retrieve",
+        )
+        rejected_checkpoint = self._execute(
+            CHECKPOINT, {}, executive_epoch_id=epoch_id
+        )
+        self.assertEqual(rejected_checkpoint["status"], "rejected")
+        self.assertIn(
+            "historical unsolved Strategy closeout",
+            rejected_checkpoint["error"]["message"],
+        )
+        reopened = self._execute(
+            RECORD_STRATEGY,
+            {
+                "mission_continuation": "continue",
+                "integrated_comparison": (
+                    "Explicit reconsideration reopens the unsolved historical closeout."
+                ),
+                "reconsideration_conditions": [
+                    {"condition": "Reconsider when the current discriminator resolves."}
+                ],
+            },
+            executive_epoch_id=epoch_id,
+        )
+        self.assertEqual(reopened["status"], "completed", reopened)
+        self.assertEqual(
+            read_mission_strategy_head(
+                self.store, mission_id="mission.1"
+            ).record.document["mission_continuation"],
+            "continue",
+        )
+
     def test_semantic_validation_failures_are_scoped_and_write_nothing(self) -> None:
         before_absent = dict(self.store.read_metadata())
         absent = self._execute(
@@ -5216,6 +5519,82 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             len(adapter.journal.list_attempts()),
             attempts_before_stale_call,
         )
+
+    def test_checkpoint_capture_failure_completes_and_emits_bounded_warning(
+        self,
+    ) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        self._capture_pending_material(epoch_id)
+        observer = CaptureWorkspaceObserver()
+        self.interface = MissionInterface.open(
+            self.store.paths.root,
+            expected_project_id="project.rh",
+            expected_mission_id="mission.1",
+            observer=observer,
+        )
+        self.store = self.interface._store
+        with mock.patch.object(
+            self.store,
+            "_publish_quiesced_checkpoint_source",
+            side_effect=CheckpointSourceError(
+                "forced_checkpoint_source_capture",
+                "forced checkpoint source capture failure",
+            ),
+        ):
+            checkpointed = self._execute(
+                CHECKPOINT,
+                {},
+                executive_epoch_id=epoch_id,
+            )
+        self.assertEqual(checkpointed["status"], "completed", checkpointed)
+        self.assertNotIn("checkpoint_source", checkpointed)
+        self.assertIsNotNone(
+            self.store.read_continuation_checkpoint(executive_epoch_id=epoch_id)
+        )
+        metadata = self.store.read_metadata()
+        self.assertEqual(metadata["lifecycle"], "active")
+        self.assertIsNotNone(metadata["current_writer_epoch"])
+        warning = [
+            event
+            for event in observer.events
+            if event.kind is EventKind.BACKUP_CHANGED
+            and event.attributes.get("status")
+            == "checkpoint_source_capture_failed_writer_reacquired"
+        ]
+        self.assertEqual(len(warning), 1)
+        self.assertEqual(
+            warning[0].attributes["reason_code"],
+            "forced_checkpoint_source_capture",
+        )
+        self.assertGreater(int(warning[0].attributes["byte_count"]), 0)
+        self.assertGreaterEqual(
+            float(warning[0].attributes["duration_seconds"]), 0.0
+        )
+
+    def test_checkpoint_writer_reacquisition_failure_propagates_fatally(
+        self,
+    ) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        self._capture_pending_material(epoch_id)
+        with mock.patch.object(
+            self.store,
+            "_claim_writer_without_checkpoint_source_lock",
+            side_effect=StaleWriterError("forced successor writer fault"),
+        ):
+            with self.assertRaises(CheckpointSourceReacquisitionError):
+                self._execute(
+                    CHECKPOINT,
+                    {},
+                    executive_epoch_id=epoch_id,
+                )
+        self.assertIsNotNone(
+            self.store.read_continuation_checkpoint(executive_epoch_id=epoch_id)
+        )
+        metadata = self.store.read_metadata()
+        self.assertEqual(metadata["lifecycle"], "quiesced")
+        self.assertIsNone(metadata["current_writer_epoch"])
 
     def test_direct_epoch_orients_checkpoints_replays_and_fences_semantics(self) -> None:
         epoch_id = self._authorize()

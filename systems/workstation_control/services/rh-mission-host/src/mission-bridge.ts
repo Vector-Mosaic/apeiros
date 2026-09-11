@@ -104,6 +104,17 @@ export interface SemanticOperationBinding {
   executiveEpochId: string
 }
 
+export interface CheckpointSourceFailureWarning {
+  readonly code: 'checkpoint_source_capture_failed_writer_reacquired'
+  readonly reason_code: string
+  readonly database_bytes: number
+  readonly handoff_elapsed_ms: number
+}
+
+export type CheckpointSourceFailureWarningObserver = (
+  warning: CheckpointSourceFailureWarning,
+) => unknown
+
 export interface HistoricalReadGrantBinding extends ExecutiveEpochBinding {
   childThreadId: string
   parentThreadId: string
@@ -193,6 +204,7 @@ export interface MissionOwnerBridge {
     binding: SemanticOperationBinding,
     signal?: AbortSignal,
     rootQueryContext?: Readonly<{ cursor_mac_key: string }>,
+    warningObserver?: CheckpointSourceFailureWarningObserver,
   ): Promise<JsonObject>
   issueHistoricalReadGrant(
     request: unknown,
@@ -371,6 +383,79 @@ function assertClosedToolResult(
   }
 }
 
+function invalidWarningEnvelope(result: BridgeCommandResult): MissionBridgeError {
+  return new MissionBridgeError(
+    'RH Mission bridge emitted the wrong closed result envelope',
+    result.exitCode,
+    [],
+    result.terminationSignal,
+    processDiagnostic(result, 'invalid_owner_envelope'),
+  )
+}
+
+function checkpointSourceFailureWarning(
+  value: JsonObject,
+  result: BridgeCommandResult,
+  action: string,
+  payload: JsonObject,
+): CheckpointSourceFailureWarning | null {
+  const warnings = value.warnings as unknown[]
+  if (warnings.length === 0) return null
+  const request = isRecord(payload.request) ? payload.request : null
+  const binding = isRecord(payload.binding) ? payload.binding : null
+  const data = value.data
+  const checkpoint = isRecord(data) && isRecord(data.result) ? data.result : null
+  const warning = warnings.length === 1 && isRecord(warnings[0]) ? warnings[0] : null
+  const expectedKeys = ['code', 'database_bytes', 'handoff_elapsed_ms', 'reason_code']
+  const actualKeys = warning === null ? [] : Object.keys(warning).sort()
+  if (
+    action !== 'execute_semantic_operation' ||
+    request === null ||
+    Object.keys(request).sort().join(',') !== 'input,operation,schema_version' ||
+    request.schema_version !== 'mathematical_research.mission_semantic_request.v1' ||
+    request.operation !== 'checkpoint' ||
+    !isRecord(request.input) ||
+    Object.keys(request.input).length !== 0 ||
+    binding === null ||
+    Object.keys(binding).sort().join(',') !== 'executiveEpochId,rootThreadId' ||
+    typeof binding.rootThreadId !== 'string' ||
+    binding.rootThreadId.length === 0 ||
+    typeof binding.executiveEpochId !== 'string' ||
+    binding.executiveEpochId.length === 0 ||
+    value.status !== 'ok' ||
+    !isRecord(data) ||
+    Object.keys(data).sort().join(',') !== 'error,operation,result,schema_version,status' ||
+    data.schema_version !== 'mathematical_research.mission_semantic_result.v1' ||
+    data.operation !== 'checkpoint' ||
+    data.status !== 'completed' ||
+    data.error !== null ||
+    checkpoint === null ||
+    Object.keys(checkpoint).sort().join(',') !== 'checkpoint_id,executive_epoch_id,state' ||
+    typeof checkpoint.checkpoint_id !== 'string' ||
+    checkpoint.checkpoint_id.length === 0 ||
+    checkpoint.executive_epoch_id !== binding.executiveEpochId ||
+    checkpoint.state !== 'checkpointed' ||
+    warning === null ||
+    actualKeys.length !== expectedKeys.length ||
+    actualKeys.some((key, index) => key !== expectedKeys[index]) ||
+    warning.code !== 'checkpoint_source_capture_failed_writer_reacquired' ||
+    typeof warning.reason_code !== 'string' ||
+    !/^[a-z0-9_]{1,128}$/.test(warning.reason_code) ||
+    !Number.isSafeInteger(warning.database_bytes) ||
+    (warning.database_bytes as number) <= 0 ||
+    !Number.isSafeInteger(warning.handoff_elapsed_ms) ||
+    (warning.handoff_elapsed_ms as number) < 0
+  ) {
+    throw invalidWarningEnvelope(result)
+  }
+  return {
+    code: warning.code,
+    reason_code: warning.reason_code,
+    database_bytes: warning.database_bytes as number,
+    handoff_elapsed_ms: warning.handoff_elapsed_ms as number,
+  }
+}
+
 export class PythonMissionBridge implements MissionOwnerBridge {
   private readonly config: MissionBridgeConfig
   private staleFileReconciliation: Promise<void> | null = null
@@ -454,7 +539,12 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     }
   }
 
-  private invoke(action: string, payload: JsonObject, callerSignal?: AbortSignal): Promise<JsonObject> {
+  private invoke(
+    action: string,
+    payload: JsonObject,
+    callerSignal?: AbortSignal,
+    warningObserver?: CheckpointSourceFailureWarningObserver,
+  ): Promise<JsonObject> {
     const cancelController = new AbortController()
     const forceController = new AbortController()
     const relayAbort = (): void => {
@@ -479,6 +569,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
       payload,
       cancelController.signal,
       forceController.signal,
+      warningObserver,
     ).finally(() => {
       callerSignal?.removeEventListener('abort', relayAbort)
       this.activeInvocations.delete(invocation)
@@ -493,6 +584,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     payload: JsonObject,
     signal: AbortSignal,
     forceSignal: AbortSignal,
+    warningObserver?: CheckpointSourceFailureWarningObserver,
   ): Promise<JsonObject> {
     const request = {
       schema_version: BRIDGE_REQUEST_SCHEMA_VERSION,
@@ -569,6 +661,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         )
       }
       assertClosedToolResult(parsed, result)
+      const warning = checkpointSourceFailureWarning(parsed, result, action, payload)
       if (result.exitCode !== 0 || parsed.status !== 'ok') {
         throw new MissionBridgeError(
           `RH Mission owner rejected host action ${action}`,
@@ -577,6 +670,14 @@ export class PythonMissionBridge implements MissionOwnerBridge {
           result.terminationSignal,
           processDiagnostic(result),
         )
+      }
+      if (warning !== null && warningObserver !== undefined) {
+        try {
+          const observation = warningObserver(warning)
+          if (observation && typeof (observation as Promise<unknown>).then === 'function') {
+            void Promise.resolve(observation).catch(() => undefined)
+          }
+        } catch { /* operational visibility cannot reject a completed checkpoint */ }
       }
       return parsed.data as JsonObject
     } finally {
@@ -628,6 +729,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     binding: SemanticOperationBinding,
     signal?: AbortSignal,
     rootQueryContext?: Readonly<{ cursor_mac_key: string }>,
+    warningObserver?: CheckpointSourceFailureWarningObserver,
   ): Promise<JsonObject> {
     if (rootQueryContext !== undefined && !/^[0-9a-f]{64}$/.test(rootQueryContext.cursor_mac_key)) {
       throw new Error('Private root query signing context is invalid')
@@ -639,7 +741,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         executiveEpochId: binding.executiveEpochId,
       },
       ...(rootQueryContext === undefined ? {} : { root_query_context: rootQueryContext }),
-    }, signal)
+    }, signal, warningObserver)
   }
 
   issueHistoricalReadGrant(

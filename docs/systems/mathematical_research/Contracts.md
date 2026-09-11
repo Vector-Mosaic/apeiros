@@ -448,18 +448,24 @@ Only `record_strategy` changes the Mission-wide Strategy head. Strategy records
 integrated comparison, serious alternatives and complements, Branch-relative
 `active`, `available`, `dormant`, or `superseded` attention, selected bets,
 qualitative opportunity cost, causal learning, creativity treatment,
-reconsideration/reversal/revival conditions, and `continue` or `closeout`.
-There is no numerical score, quota, fixed portfolio, mandatory
+reconsideration/reversal/revival conditions, and continuation. The ordinary
+model-facing operation accepts only `continue`. The private admitted-result
+closeout projection accepts only `closeout`, and Store re-derives the exact
+current admitted-result authority inside that write transaction. There is no
+general unsolved-closeout command, numerical score, quota, fixed portfolio, mandatory
 worker choreography, or automatic continuation rule.
 
-Historical `pause` revisions remain readable and a later explicit operator
-start may create one undecided Executive Epoch that reconsiders such a revision
-from current owner state; start neither edits Strategy nor counts as evidence.
-No current Strategy write accepts `pause`. `closeout` and an ineffective Mission
-remain terminal. A process, tool-route, provider, sandbox, Session, or Attempt
-failure is not Strategy evidence and cannot authorize closeout. Candidate A1
-requires a focused `continue` decision and owner attention, not process stop. No
-separate resume record, receipt, or lifecycle owner exists.
+Historical `pause` and unsolved historical `closeout` revisions remain readable.
+A later explicit owner/operator start may create one undecided Executive Epoch
+that reconsiders either eligible revision from current owner state; start
+neither edits Strategy nor counts as evidence. No ordinary current Strategy
+write accepts `pause` or `closeout`, and the reopened epoch must record
+`continue` before checkpoint. An exact admitted-result closeout and an
+ineffective Mission remain terminal. A process, tool-route, provider, sandbox,
+Session, or Attempt failure is not Strategy evidence and cannot authorize
+closeout. Candidate A1 requires a focused `continue` decision and owner
+attention, not process stop. No separate resume record, receipt, or lifecycle
+owner exists.
 
 ## Formal Session and Attempt contract
 
@@ -750,6 +756,15 @@ under operational version 4. Workstation collection validation of either later
 family is not Math-owned interpretation, and no profile-version-2 or
 profile-version-3 live acceptance is currently claimed.
 
+The separate Workstation-owned operational-v5 Host/Core contract adds exactly
+two selector-local jobs. `rh_host_core_focused` selects the fixed
+`RH-HOST-CORE-CONSOLIDATED` target, while
+`rh_checkpoint_source_recovery_native` validates the fixed root-custodied
+native checkpoint-source recovery result. Both preserve the qualified Python
+closure and bind one sealed Node/pnpm environment. Neither is a Mathematical
+Research-owned profile, neither is accepted by the Mathematical Research
+remote interpreter, and neither can change Mission or mathematical state.
+
 The local stdio MCP server exposes exactly:
 
 - `mathematical_research.validate_authority` with an empty closed input; and
@@ -778,6 +793,10 @@ It accepts no caller command, checker path, argv, environment, working
 directory, timeout, or collection path. `rh_store_sys_ci` is Python
 Mathematical Research integration only; it does not qualify the TypeScript
 Mission Host runtime or establish any theorem or RH status.
+The separate operational-v5 `rh_host_core_focused` and
+`rh_checkpoint_source_recovery_native` jobs are Workstation-owned finite
+software and recovery verification. Their results are not Mathematical
+Research interpretation, Admission, proof evidence, or an RH-status change.
 
 ## Compatibility and proof-strength boundary
 

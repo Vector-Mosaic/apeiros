@@ -319,8 +319,10 @@ delta that none contains alone. Synthesis should identify:
 Then use `record_strategy` for one coherent Mission-wide judgment. Strategy
 must compare serious alternatives, explain selected/rejected bets, record
 causal learning from successes and failures, state creativity treatment,
-identify reconsideration/reversal/revival conditions, and choose
-`continue` or `closeout`. When Context, Evidence, or another owner
+identify reconsideration/reversal/revival conditions, and choose `continue`.
+Only the closeout-only successor created after an exact admitted result records
+`closeout`; its projected operation guide exposes no ordinary continuation
+choice. When Context, Evidence, or another owner
 actually changes the decision, cite its exact reference through
 `causal_inputs`, `context_treatment`, and `owner_refs` as applicable. Empty
 collections remain valid when nothing was relied on; references are not filled
@@ -357,7 +359,9 @@ Attempt proves only that exact operation failed. Preserve and diagnose it,
 correct the causal boundary, and retry only if the operation remains useful.
 Do not weaken, park, or revise the selected bet, change Strategy, or stop or
 close out the Mission because of that operational fact; continue unaffected
-research.
+research. The recurring coordinator may observe, diagnose, report, and propose
+the correction; a human operator or separately authorized task owns every
+effectful repair, test, deployment, or Mission-control action.
 
 ## Checkpoint and successor
 
@@ -378,7 +382,10 @@ Transitive owner, causal-pointer, and pending-capture views are explicit
 retrieval materializations, not stored checkpoint fields. A checkpoint is not a
 transcript, receipt set, hash inventory, worker census, or completed-epoch
 attestation. A fresh Executive Epoch begins undecided from bounded orientation
-and retrieves additional exact facts only as needed.
+and retrieves additional exact facts only as needed. A reopened historical
+`pause` or unsolved `closeout` must first record an ordinary current `continue`;
+an admitted result instead requires the exact closeout-only Strategy reaction
+before terminal checkpoint.
 
 ## Potential proof or disproof
 
@@ -482,11 +489,14 @@ and failure explanations; reinterpret selected material through current owners.
 
 ## Stopping and operational failure
 
-Research stops semantically when Strategy chooses closeout. The external
-coordinator may explicitly stop it through the operator boundary; ordinary
-process stop cancels and reconciles without a hidden deadline, and force-stop
-is a separate explicit containment action. Researchers report errors and
-continue useful work rather than invoking either control.
+Research stops semantically when the exact admitted-result Strategy path records
+closeout. An unsolved historical closeout is instead eligible for deliberate
+owner reopening through an explicit fresh start. A human operator or separately
+authorized task may stop the process through the existing operator boundary;
+the recurring coordinator may only observe, diagnose, report, and propose that
+action. Ordinary process stop cancels and reconciles without a hidden deadline,
+and force-stop is a separate explicit containment action. Researchers report
+errors and continue useful work rather than invoking either control.
 
 Provider usage exhaustion, machine failure, network loss, or interruption
 causes an operational checkpoint/recovery problem, not a mathematical verdict.
