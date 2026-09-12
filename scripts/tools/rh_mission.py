@@ -1442,7 +1442,6 @@ def _quiesce_and_seal_store_root6_source(
         os.fsync(stream.fileno())
     _fsync_directory(paths.root)
 
-    store = WorkspaceStore.open(paths, expected_project_id=DOT6_PROJECT_ID)
     final_metadata = dict(store.read_metadata())
     sealed_logical_sha256 = _read_only_logical_digest(paths.database)
     if (
