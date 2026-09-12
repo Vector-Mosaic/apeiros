@@ -1709,6 +1709,71 @@ recovery.prepare_portable_fixed_target_restore(
         assert_failure_fenced(paths, store, marker_expected=False)
         release(store, activate(store, permit, cut), cut)
 
+        backup, paths, store, permit = prepare_case("unseal-root-write")
+        cut = backup.manifest.store
+        root_write_error = RuntimeError("simulated post-ACL root-write failure")
+        real_make_owner_writable = recovery_module._make_owner_writable
+
+        def fail_after_root_write(path: Path) -> None:
+            if path == paths.root:
+                real_make_owner_writable(path)
+                raise root_write_error
+            real_make_owner_writable(path)
+
+        with patch(
+            "research_core.workspace_recovery._remove_windows_write_deny"
+        ) as remove_windows_deny, patch(
+            "research_core.workspace_recovery._make_owner_writable",
+            side_effect=fail_after_root_write,
+        ):
+            with self.assertRaises(RuntimeError) as root_write_failure:
+                activate(store, permit, cut)
+        self.assertIs(root_write_failure.exception, root_write_error)
+        remove_windows_deny.assert_called_once_with(
+            paths.root,
+            recursive=True,
+        )
+        assert_failure_fenced(paths, store, marker_expected=False)
+        release(store, activate(store, permit, cut), cut)
+
+        backup, paths, store, permit = prepare_case("unseal-protection")
+        cut = backup.manifest.store
+        unseal_error = RuntimeError("simulated unseal failure before marker")
+        unseal_protection_error = RuntimeError(
+            "simulated strict unseal protection failure"
+        )
+        real_make_owner_writable = recovery_module._make_owner_writable
+        real_force_read_only = recovery_module._force_owner_read_only_tree
+
+        def fail_unseal_after_root_write(path: Path) -> None:
+            if path == paths.root:
+                real_make_owner_writable(path)
+                raise unseal_error
+            real_make_owner_writable(path)
+
+        with patch(
+            "research_core.workspace_recovery._remove_windows_write_deny"
+        ), patch(
+            "research_core.workspace_recovery._make_owner_writable",
+            side_effect=fail_unseal_after_root_write,
+        ), patch(
+            "research_core.workspace_recovery._protect_closed_tree",
+            side_effect=unseal_protection_error,
+        ), patch(
+            "research_core.workspace_recovery._force_owner_read_only_tree",
+            wraps=real_force_read_only,
+        ) as unseal_fallback:
+            with self.assertRaises(RuntimeError) as unseal_protection_failure:
+                activate(store, permit, cut)
+        self.assertIs(
+            unseal_protection_failure.exception,
+            unseal_protection_error,
+        )
+        self.assertIs(unseal_protection_error.__cause__, unseal_error)
+        unseal_fallback.assert_called_once_with(paths.root)
+        assert_failure_fenced(paths, store, marker_expected=False)
+        release(store, activate(store, permit, cut), cut)
+
         for mode in ("rollback", "first-close"):
             backup, paths, store, permit = prepare_case(mode)
             cut = backup.manifest.store
@@ -1739,9 +1804,12 @@ recovery.prepare_portable_fixed_target_restore(
                     return result
 
                 def close(self):
-                    self.close_attempts += 1
+                    object.__setattr__(
+                        self,
+                        "close_attempts",
+                        self.close_attempts + 1,
+                    )
                     if mode == "first-close" and self.close_attempts == 1:
-                        self.connection.close()
                         raise close_failure
                     self.connection.close()
 
@@ -1799,7 +1867,11 @@ recovery.prepare_portable_fixed_target_restore(
                 setattr(self.connection, name, value)
 
             def close(self):
-                self.close_attempts += 1
+                object.__setattr__(
+                    self,
+                    "close_attempts",
+                    self.close_attempts + 1,
+                )
                 if self.close_attempts == 1:
                     self.connection.close()
                     raise first_close_failure
@@ -1825,6 +1897,35 @@ recovery.prepare_portable_fixed_target_restore(
         self.assertEqual(close_failure.exception.code, "takeover_completion_failed")
         self.assertIs(close_failure.exception.__cause__, second_close_failure)
         self.assertEqual(committed_connections[0].close_attempts, 2)
+        assert_failure_fenced(paths, store, marker_expected=True)
+
+        committed_setup_error = RuntimeError(
+            "simulated committed replay setup failure"
+        )
+
+        def fail_committed_recovery_mkdir(path: Path, *args, **kwargs):
+            if path == paths.recovery:
+                raise committed_setup_error
+            return real_mkdir(path, *args, **kwargs)
+
+        with patch(
+            "research_core.workspace_recovery._remove_windows_write_deny"
+        ) as remove_replay_deny, patch.object(
+            Path,
+            "mkdir",
+            new=fail_committed_recovery_mkdir,
+        ):
+            with self.assertRaises(RuntimeError) as committed_setup_failure:
+                activate(store, permit, cut)
+        self.assertIs(committed_setup_failure.exception, committed_setup_error)
+        self.assertGreaterEqual(remove_replay_deny.call_count, 1)
+        self.assertTrue(
+            all(
+                call.args == (paths.root,)
+                and call.kwargs == {"recursive": True}
+                for call in remove_replay_deny.call_args_list
+            )
+        )
         assert_failure_fenced(paths, store, marker_expected=True)
 
         replay_completion_error = RuntimeError("simulated committed replay failure")
@@ -1861,20 +1962,26 @@ recovery.prepare_portable_fixed_target_restore(
                 self.inner.__exit__(exc_type, exc, traceback)
                 raise protection_scope_error
 
-        def force_under_held_scope_then_fail(root: Path, **kwargs) -> None:
+        def strict_protection_under_held_scope_then_fail(
+            root: Path,
+            **kwargs,
+        ) -> None:
+            self.assertEqual(kwargs, {"explicit_windows_acl": True})
             with self.assertRaises(CheckpointSourceError):
                 with store._checkpoint_source_operation():
                     pass
-            real_force_read_only(root, **kwargs)
             raise protection_error
 
         with patch(
             "research_core.workspace_recovery._complete_takeover_unseal",
             side_effect=final_verification_error,
         ), patch(
+            "research_core.workspace_recovery._protect_closed_tree",
+            side_effect=strict_protection_under_held_scope_then_fail,
+        ), patch(
             "research_core.workspace_recovery._force_owner_read_only_tree",
-            side_effect=force_under_held_scope_then_fail,
-        ), patch.object(
+            wraps=real_force_read_only,
+        ) as force_read_only, patch.object(
             store,
             "_checkpoint_source_operation",
             side_effect=ProtectionExitFailureScope,
@@ -1887,6 +1994,7 @@ recovery.prepare_portable_fixed_target_restore(
             "operation-scope cleanup also raised RuntimeError",
             getattr(protection_error, "__notes__", ()),
         )
+        force_read_only.assert_called_once_with(paths.root)
         assert_failure_fenced(paths, store, marker_expected=True)
         release(store, activate(store, permit, cut), cut)
 
@@ -2535,10 +2643,18 @@ recovery.activate_portable_checkpoint_source_takeover_from_owner(
             return CloseOnce(real_snapshot_open(database))
 
         target_paths = WorkspacePaths.from_root(target_root)
+        real_remove_windows_deny = recovery_module._remove_windows_write_deny
+        real_protect_closed_tree = recovery_module._protect_closed_tree
         with patch(
             "research_core.workspace_recovery.open_snapshot_connection",
             side_effect=close_once_snapshot,
-        ), recovery_module._takeover_target_operation(
+        ), patch(
+            "research_core.workspace_recovery._remove_windows_write_deny",
+            wraps=real_remove_windows_deny,
+        ) as remove_snapshot_deny, patch(
+            "research_core.workspace_recovery._protect_closed_tree",
+            wraps=real_protect_closed_tree,
+        ) as protect_snapshot_tree, recovery_module._takeover_target_operation(
             target_paths,
             project_id=self.project_id,
         ), self.assertRaisesRegex(RuntimeError, "snapshot close failure"):
@@ -2547,6 +2663,14 @@ recovery.activate_portable_checkpoint_source_takeover_from_owner(
                 manifest=backup.manifest,
             ) as snapshot:
                 snapshot.execute("SELECT 1").fetchone()
+        remove_snapshot_deny.assert_called_once_with(
+            target_paths.root,
+            recursive=True,
+        )
+        protect_snapshot_tree.assert_called_once_with(
+            target_paths.root,
+            explicit_windows_acl=True,
+        )
         writable = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
         protected_paths = [
             target_root,
@@ -2616,12 +2740,18 @@ recovery.activate_portable_checkpoint_source_takeover_from_owner(
             forced_closed.append(root)
             force_read_only(root, **kwargs)
 
+        strict_reseal_error = RecoveryError(
+            "recovery_tree_mutable",
+            "simulated strict reseal failure",
+        )
+
+        def fail_strict_reseal(root: Path, **kwargs) -> None:
+            self.assertEqual(kwargs, {"explicit_windows_acl": True})
+            raise strict_reseal_error
+
         with patch(
             "research_core.workspace_recovery._protect_closed_tree",
-            side_effect=RecoveryError(
-                "recovery_tree_mutable",
-                "simulated strict reseal failure",
-            ),
+            side_effect=fail_strict_reseal,
         ), patch(
             "research_core.workspace_recovery._force_owner_read_only_tree",
             side_effect=record_force_closed,

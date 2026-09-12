@@ -670,6 +670,22 @@ def _protect_closed_tree(root: Path, *, deny_delete: bool = True,
     _verify_closed_tree_protection(root, deny_delete=deny_delete)
 
 
+def _strictly_protect_closed_tree_or_force(root: Path) -> None:
+    """Apply verified per-entry protection, retaining best-effort containment."""
+
+    try:
+        _protect_closed_tree(root, explicit_windows_acl=True)
+    except BaseException as protection_error:
+        try:
+            _force_owner_read_only_tree(root)
+        except BaseException as fallback_error:
+            protection_error.add_note(
+                "best-effort read-only fallback also raised "
+                f"{type(fallback_error).__name__}"
+            )
+        raise
+
+
 def _verify_closed_tree_protection(root: Path, *, deny_delete: bool = True) -> None:
     if _write_bit_present(
         item.stat().st_mode for item in root.rglob("*") if item.is_file()
@@ -8837,7 +8853,7 @@ def _recover_interrupted_takeover_rollback_journal(
             "takeover_rollback_recovery_failed",
             "interrupted DELETE-mode takeover cannot retain WAL sidecars",
         )
-    _remove_windows_write_deny(paths.root)
+    _remove_windows_write_deny(paths.root, recursive=True)
     _make_owner_writable(paths.root)
     _make_owner_writable(paths.database)
     _make_owner_writable(journal_path)
@@ -8938,7 +8954,7 @@ def _takeover_state_snapshot(
             wal_identity = _takeover_regular_file_identity(wal)
             if not shared_memory_present and marker_present:
                 temporarily_writable = True
-                _remove_windows_write_deny(paths.root)
+                _remove_windows_write_deny(paths.root, recursive=True)
                 _make_owner_writable(paths.root)
                 _make_owner_writable(paths.database)
                 _make_owner_writable(wal)
@@ -8998,11 +9014,7 @@ def _takeover_state_snapshot(
                 except BaseException:
                     pass
         if temporarily_writable:
-            try:
-                _protect_closed_tree(paths.root)
-            except BaseException:
-                _force_owner_read_only_tree(paths.root)
-                raise
+            _strictly_protect_closed_tree_or_force(paths.root)
 
 
 def _verify_committed_takeover_non_database_closure(
@@ -9385,11 +9397,14 @@ def _reissue_checkpoint_source_takeover_permit(
                 paths,
                 verified,
             )
-        except BaseException:
-            _force_owner_read_only_tree(paths.root)
+        except BaseException as recovery_error:
+            try:
+                _strictly_protect_closed_tree_or_force(paths.root)
+            except BaseException as protection_error:
+                raise protection_error from recovery_error
             raise
         if recovered_rollback:
-            _force_owner_read_only_tree(paths.root)
+            _strictly_protect_closed_tree_or_force(paths.root)
         marker = paths.root / TAKEOVER_UNSEAL_MARKER
         if not marker.exists() or marker.is_symlink():
             raise RecoveryError(
@@ -9861,9 +9876,9 @@ def _unseal_restored_for_takeover(
         raise RecoveryError(
             "takeover_unseal_forbidden", "takeover unseal marker already exists"
         )
-    _remove_windows_write_deny(paths.root)
-    _make_owner_writable(paths.root)
     try:
+        _remove_windows_write_deny(paths.root, recursive=True)
+        _make_owner_writable(paths.root)
         seal_path.replace(marker_path)
         for directory in sorted(
             (item for item in paths.root.rglob("*") if item.is_dir()),
@@ -9872,13 +9887,46 @@ def _unseal_restored_for_takeover(
             _make_owner_writable(directory)
         _make_owner_writable(paths.database)
         _fsync_directory(paths.root)
-    except BaseException:
+    except BaseException as unseal_error:
+        restoration_error: BaseException | None = None
         try:
             if marker_path.exists() and not seal_path.exists():
                 marker_path.replace(seal_path)
-        finally:
-            _force_owner_read_only_tree(paths.root)
+        except BaseException as cleanup_error:
+            restoration_error = cleanup_error
+        try:
+            _strictly_protect_closed_tree_or_force(paths.root)
+        except BaseException as protection_error:
+            if restoration_error is not None:
+                protection_error.add_note(
+                    "takeover seal restoration also raised "
+                    f"{type(restoration_error).__name__}"
+                )
+            raise protection_error from unseal_error
+        if restoration_error is not None:
+            raise restoration_error from unseal_error
         raise
+
+
+def _protect_committed_takeover_after_failure(
+    paths: WorkspacePaths,
+    permit: TakeoverPermit,
+) -> None:
+    """Strictly protect a still-marked committed takeover before lease release."""
+
+    try:
+        paths.revalidate_physical(require_root=True, require_database=True)
+        _load_takeover_unseal_marker(paths, permit)
+    except BaseException as binding_error:
+        try:
+            _force_owner_read_only_tree(paths.root)
+        except BaseException as fallback_error:
+            binding_error.add_note(
+                "best-effort read-only fallback also raised "
+                f"{type(fallback_error).__name__}"
+            )
+        raise
+    _strictly_protect_closed_tree_or_force(paths.root)
 
 
 def _resume_takeover_unseal_permissions(
@@ -9893,7 +9941,7 @@ def _resume_takeover_unseal_permissions(
         require_independent_files=True,
     )
     marker_path, _marker = _load_takeover_unseal_marker(paths, permit)
-    _remove_windows_write_deny(paths.root)
+    _remove_windows_write_deny(paths.root, recursive=True)
     _make_owner_writable(paths.root)
     for directory in sorted(
         (item for item in paths.root.rglob("*") if item.is_dir()),

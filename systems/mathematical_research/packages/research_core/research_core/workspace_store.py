@@ -28103,6 +28103,7 @@ class WorkspaceStore:
             RecoveryError,
             _verify_takeover_permit_canonical,
             _complete_takeover_unseal,
+            _protect_committed_takeover_after_failure,
             _reseal_restored_after_failed_takeover,
             _resume_takeover_unseal_permissions,
             _takeover_state_snapshot,
@@ -28201,9 +28202,10 @@ class WorkspaceStore:
                     if takeover_state == "precommit":
                         _reseal_restored_after_failed_takeover(self.paths, permit)
                     elif takeover_state == "committed":
-                        from .workspace_recovery import _force_owner_read_only_tree
-
-                        _force_owner_read_only_tree(self.paths.root)
+                        _protect_committed_takeover_after_failure(
+                            self.paths,
+                            permit,
+                        )
                 except BaseException as cleanup_error:
                     protection_error = cleanup_error
             scope_error = finish_takeover_scope(
@@ -28245,12 +28247,13 @@ class WorkspaceStore:
                 if marker_present:
                     _complete_takeover_unseal(self.paths, permit)
             except BaseException as exc:
-                from .workspace_recovery import _force_owner_read_only_tree
-
                 protection_error: BaseException | None = None
                 try:
                     if marker_path.exists() or marker_path.is_symlink():
-                        _force_owner_read_only_tree(self.paths.root)
+                        _protect_committed_takeover_after_failure(
+                            self.paths,
+                            permit,
+                        )
                 except BaseException as cleanup_error:
                     protection_error = cleanup_error
                 scope_error = finish_takeover_scope(
@@ -28444,9 +28447,10 @@ class WorkspaceStore:
                 if not committed:
                     _reseal_restored_after_failed_takeover(self.paths, permit)
                 else:
-                    from .workspace_recovery import _force_owner_read_only_tree
-
-                    _force_owner_read_only_tree(self.paths.root)
+                    _protect_committed_takeover_after_failure(
+                        self.paths,
+                        permit,
+                    )
             except BaseException as cleanup_error:
                 protection_error = cleanup_error
 
@@ -28454,6 +28458,14 @@ class WorkspaceStore:
                 protection_error if protection_error is not None else primary_error
             )
             if protection_error is not None:
+                if (
+                    operation_error is not None
+                    and persistent_close_error is not None
+                ):
+                    protection_error.add_note(
+                        "takeover transaction also raised "
+                        f"{type(operation_error).__name__}"
+                    )
                 if rollback_error is not None:
                     protection_error.add_note(
                         "transaction rollback also raised "
@@ -28478,12 +28490,7 @@ class WorkspaceStore:
                         "operation-scope cleanup also raised "
                         f"{type(scope_error).__name__}"
                     )
-                protection_cause = (
-                    operation_error
-                    if operation_error is not None
-                    else primary_error
-                )
-                raise protection_error from protection_cause
+                raise protection_error from primary_error
             if persistent_close_error is not None:
                 failure = RecoveryError(
                     "takeover_completion_failed",
@@ -28562,8 +28569,6 @@ class WorkspaceStore:
                 self._assert_writer(current_connection, lease)
             _complete_takeover_unseal(self.paths, permit)
         except BaseException as exc:
-            from .workspace_recovery import _force_owner_read_only_tree
-
             if recovered_close_error is not None:
                 exc.add_note(
                     "the first connection close also raised "
@@ -28572,7 +28577,10 @@ class WorkspaceStore:
             protection_error: BaseException | None = None
             try:
                 if marker_path.exists() or marker_path.is_symlink():
-                    _force_owner_read_only_tree(self.paths.root)
+                    _protect_committed_takeover_after_failure(
+                        self.paths,
+                        permit,
+                    )
             except BaseException as cleanup_error:
                 protection_error = cleanup_error
             scope_error = finish_takeover_scope(
