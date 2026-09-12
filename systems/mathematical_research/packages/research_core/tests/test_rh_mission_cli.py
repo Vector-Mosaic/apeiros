@@ -1057,6 +1057,16 @@ class RhMissionCliTests(unittest.TestCase):
                     "_store_root6_runtime_facts",
                     return_value=(metadata, target_logical_sha256),
                 ) as facts,
+                patch.object(
+                    TOOL,
+                    "_open_sealed_quiesced_store_root6_source",
+                    return_value=SimpleNamespace(read_metadata=lambda: metadata),
+                ) as sealed,
+                patch.object(
+                    TOOL,
+                    "_read_only_logical_digest",
+                    return_value=target_logical_sha256,
+                ),
                 patch.object(TOOL, "_fsync_directory"),
             ):
                 for _replay in range(2):
@@ -1067,7 +1077,11 @@ class RhMissionCliTests(unittest.TestCase):
                     self.assertEqual(code, 0, result)
                     self.assertEqual(result["data"]["journal_mode"], "wal")
                     self.assertEqual(result["data"]["provider_effect"], "none")
-            self.assertEqual(facts.call_count, 4)
+            self.assertEqual(facts.call_count, 3)
+            sealed.assert_called_once_with(
+                paths=paths,
+                mission_id=TOOL.DOT6_MISSION_ID,
+            )
             self.assertEqual(TOOL._sqlite_journal_mode(live_database), "wal")
 
     def test_checkpoint_source_recovery_owner_derives_every_path_and_identity(self) -> None:

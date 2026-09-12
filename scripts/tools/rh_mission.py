@@ -2107,14 +2107,22 @@ def _run_owner_open_store_root6_runtime(
         ):
             raise ValueError("selected Store root6 database differs from its exact target")
 
-    metadata, logical_sha256 = _store_root6_runtime_facts(
-        paths=paths,
-        mission_id=mission_id,
-    )
-    require_target(metadata, logical_sha256)
     journal_mode = _sqlite_journal_mode(paths.database)
     if journal_mode not in {"delete", "wal"}:
         raise ValueError("selected Store root6 database has an unsupported journal mode")
+    if journal_mode == "delete":
+        sealed_store = _open_sealed_quiesced_store_root6_source(
+            paths=paths,
+            mission_id=mission_id,
+        )
+        metadata = sealed_store.read_metadata()
+        logical_sha256 = _read_only_logical_digest(paths.database)
+    else:
+        metadata, logical_sha256 = _store_root6_runtime_facts(
+            paths=paths,
+            mission_id=mission_id,
+        )
+    require_target(metadata, logical_sha256)
     if journal_mode == "delete":
         connection = sqlite3.connect(str(paths.database), isolation_level=None, timeout=0)
         try:
