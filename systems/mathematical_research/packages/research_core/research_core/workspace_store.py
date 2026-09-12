@@ -5728,6 +5728,14 @@ def _validated_raw_capture_reads_from_connection(
     ).fetchone()
     if metadata is None:
         raise WorkspaceIntegrityError("workspace metadata is missing")
+    if journal_index is None:
+        audit_index = _ACTIVE_AUDIT_JOURNAL_INDEX.get()
+        if (
+            audit_index is not None
+            and audit_index.connection is connection
+            and audit_index.project_id == project_id
+        ):
+            journal_index = audit_index
     root6_direct = int(metadata["root_digest_version"]) == 6 and journal_index is None
     origins_by_capture: dict[str, list[int]] = {
         capture_id: [] for capture_id in rows
@@ -16100,49 +16108,90 @@ def _validated_commit_envelope(
     cache_key = (project_id, commit_no, _allow_sealed_delete)
     if cache is not None and cache_key in cache:
         return cache[cache_key]
-    commit = connection.execute(
-        "SELECT * FROM project_commit WHERE commit_no = ?", (commit_no,),
-    ).fetchone()
+    audit_index = _ACTIVE_AUDIT_JOURNAL_INDEX.get()
+    indexed = (
+        audit_index
+        if (
+            audit_index is not None
+            and audit_index.connection is connection
+            and audit_index.project_id == project_id
+        )
+        else None
+    )
+    commit = (
+        indexed.commits.get(commit_no)
+        if indexed is not None
+        else connection.execute(
+            "SELECT * FROM project_commit WHERE commit_no = ?", (commit_no,),
+        ).fetchone()
+    )
     if commit is None or str(commit["project_id"]) != project_id or any(
         re.fullmatch(r"[0-9a-f]{64}", str(commit[column])) is None
         for column in ("root_digest", "canonical_authority_digest")
     ):
         raise WorkspaceIntegrityError("exact project commit envelope is invalid")
     if commit_no == 0:
+        genesis_results = (
+            indexed.results_by_commit.get(0, ())
+            if indexed is not None
+            else tuple(
+                connection.execute(
+                    "SELECT 1 FROM command_result WHERE project_commit_no = 0 LIMIT 1"
+                )
+            )
+        )
         if (
             commit["command_id"] is not None
             or commit["transition_head_digest"] is not None
-            or connection.execute(
-                "SELECT 1 FROM command_result WHERE project_commit_no = 0 LIMIT 1"
-            ).fetchone()
-            is not None
+            or genesis_results
         ):
             raise WorkspaceIntegrityError("genesis commit must be command-free")
         if cache is not None:
             cache[cache_key] = None
         return None
-    previous = connection.execute(
-        "SELECT * FROM project_commit WHERE commit_no = ?", (commit_no - 1,),
-    ).fetchone()
+    previous = (
+        indexed.commits.get(commit_no - 1)
+        if indexed is not None
+        else connection.execute(
+            "SELECT * FROM project_commit WHERE commit_no = ?", (commit_no - 1,),
+        ).fetchone()
+    )
     if previous is None or str(previous["project_id"]) != project_id or any(
         re.fullmatch(r"[0-9a-f]{64}", str(previous[column])) is None
         for column in ("root_digest", "canonical_authority_digest")
     ):
         raise WorkspaceIntegrityError("exact project commit predecessor is invalid")
-    journals = tuple(connection.execute(
-        "SELECT * FROM transition_journal WHERE project_commit_no = ? LIMIT 2",
-        (commit_no,),
-    ))
-    results = tuple(connection.execute(
-        "SELECT * FROM command_result WHERE project_commit_no = ? LIMIT 2",
-        (commit_no,),
-    ))
+    indexed_journals = (
+        indexed.journals_by_commit.get(commit_no, ())
+        if indexed is not None
+        else ()
+    )
+    journals = (
+        tuple(item.row for item in indexed_journals)
+        if indexed is not None
+        else tuple(connection.execute(
+            "SELECT * FROM transition_journal WHERE project_commit_no = ? LIMIT 2",
+            (commit_no,),
+        ))
+    )
+    results = (
+        indexed.results_by_commit.get(commit_no, ())
+        if indexed is not None
+        else tuple(connection.execute(
+            "SELECT * FROM command_result WHERE project_commit_no = ? LIMIT 2",
+            (commit_no,),
+        ))
+    )
     if len(journals) != 1 or len(results) != 1:
         raise WorkspaceIntegrityError("exact commit requires one journal and result")
     journal, result = journals[0], results[0]
-    validated = _validated_transition_journal_row(
-        journal, project_id=project_id, expected_sequence=commit_no,
-        predecessor_digest=previous["transition_head_digest"],
+    validated = (
+        indexed_journals[0]
+        if indexed is not None
+        else _validated_transition_journal_row(
+            journal, project_id=project_id, expected_sequence=commit_no,
+            predecessor_digest=previous["transition_head_digest"],
+        )
     )
     try:
         document = loads_strict_json_object(str(result["result_json"]))
@@ -38906,6 +38955,8 @@ class WorkspaceStore:
         scoped_database_identity: tuple[str, int] | None = None
         scoped_tree_digest: str | None = None
         audit_index_token = None
+        history_cache_token = None
+        commit_cache_token = None
         try:
             connection_context = (
                 self._connection(read_only=True)
@@ -38913,6 +38964,16 @@ class WorkspaceStore:
                 else nullcontext(_connection_override)
             )
             with connection_context as connection:
+                history_scope = _ACTIVE_EXPLICIT_HISTORY_READ_CACHE.get()
+                if history_scope is None or history_scope[0] is not connection:
+                    history_cache_token = _ACTIVE_EXPLICIT_HISTORY_READ_CACHE.set(
+                        (connection, {})
+                    )
+                commit_scope = _ACTIVE_COMMIT_ENVELOPE_CACHE.get()
+                if commit_scope is None or commit_scope[0] is not connection:
+                    commit_cache_token = _ACTIVE_COMMIT_ENVELOPE_CACHE.set(
+                        (connection, {})
+                    )
                 if scoped_backup:
                     assert _backup_scope_override is not None
                     if connection.in_transaction:
@@ -40153,6 +40214,10 @@ class WorkspaceStore:
         finally:
             if audit_index_token is not None:
                 _ACTIVE_AUDIT_JOURNAL_INDEX.reset(audit_index_token)
+            if commit_cache_token is not None:
+                _ACTIVE_COMMIT_ENVELOPE_CACHE.reset(commit_cache_token)
+            if history_cache_token is not None:
+                _ACTIVE_EXPLICIT_HISTORY_READ_CACHE.reset(history_cache_token)
 
         report = WorkspaceIntegrityReport(
             project_id=self.project_id,
