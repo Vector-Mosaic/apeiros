@@ -891,6 +891,11 @@ class RhMissionCliTests(unittest.TestCase):
                 first = TOOL._run_owner_prepare_store_root6_prerequisites(
                     SimpleNamespace(request=str(request_path)), options
                 )
+                with self.assertRaises(TOOL.WorkspaceIntegrityError):
+                    TOOL.WorkspaceStore.open(
+                        fixture.paths,
+                        expected_project_id=TOOL.DOT6_PROJECT_ID,
+                    )
                 replay = TOOL._run_owner_prepare_store_root6_prerequisites(
                     SimpleNamespace(request=str(request_path)), options
                 )

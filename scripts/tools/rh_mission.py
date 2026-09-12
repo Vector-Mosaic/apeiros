@@ -96,6 +96,9 @@ from research_core.workspace_paths import (  # noqa: E402
     WorkspacePaths,
     attest_current_principal,
 )
+from research_core.workspace_schema import (  # noqa: E402
+    open_immutable_snapshot_connection,
+)
 from research_core.workspace_recovery import (  # noqa: E402
     BACKUP_ID_RE,
     RecoveryError,
@@ -1356,6 +1359,40 @@ def _store_root6_prerequisite_paths(request: Mapping[str, Any]) -> WorkspacePath
     return paths
 
 
+def _open_sealed_quiesced_store_root6_source(
+    *,
+    paths: WorkspacePaths,
+    mission_id: str,
+) -> WorkspaceStore:
+    """Authenticate one already-sealed replay source without enabling writes."""
+
+    _require_standalone_sqlite(paths.database, location="Store root6 live source")
+    store = WorkspaceStore(paths, DOT6_PROJECT_ID)
+    connection = open_immutable_snapshot_connection(paths.database)
+    try:
+        store.verify_integrity(
+            _connection_override=connection,
+            _allow_sealed_delete=True,
+        )
+    finally:
+        connection.close()
+    metadata = dict(store.read_metadata())
+    if (
+        str(metadata["lifecycle"]) != RecoveryLifecycle.QUIESCED.value
+        or metadata["current_writer_epoch"] is not None
+    ):
+        raise ValueError(
+            "sealed Store root6 replay requires the exact quiesced source"
+        )
+    MissionInterface(
+        store=store,
+        cas=EvidenceCAS(store.paths),
+        expected_mission_id=mission_id,
+    )
+    _require_standalone_sqlite(paths.database, location="Store root6 live source")
+    return store
+
+
 def _quiesce_and_seal_store_root6_source(
     *,
     paths: WorkspacePaths,
@@ -1363,12 +1400,21 @@ def _quiesce_and_seal_store_root6_source(
 ) -> tuple[WorkspaceStore, Mapping[str, Any], str]:
     """Close the exact stopped writer and durably normalize its SQLite image."""
 
-    MissionInterface.open(
-        paths.root,
-        expected_project_id=DOT6_PROJECT_ID,
-        expected_mission_id=mission_id,
-    )
-    store = WorkspaceStore.open(paths, expected_project_id=DOT6_PROJECT_ID)
+    initial_journal_mode = _sqlite_journal_mode(paths.database)
+    if initial_journal_mode == "wal":
+        store = WorkspaceStore.open(paths, expected_project_id=DOT6_PROJECT_ID)
+        MissionInterface(
+            store=store,
+            cas=EvidenceCAS(store.paths),
+            expected_mission_id=mission_id,
+        )
+    elif initial_journal_mode == "delete":
+        store = _open_sealed_quiesced_store_root6_source(
+            paths=paths,
+            mission_id=mission_id,
+        )
+    else:
+        raise ValueError("Store root6 source has an unsupported journal mode")
     metadata = dict(store.read_metadata())
     if (
         int(metadata["schema_version"]) != 9
@@ -1404,7 +1450,8 @@ def _quiesce_and_seal_store_root6_source(
             "Store root6 prerequisites require the current writer or its exact quiesced replay"
         )
 
-    store = WorkspaceStore.open(paths, expected_project_id=DOT6_PROJECT_ID)
+    if initial_journal_mode == "wal":
+        store.verify_integrity()
     sealed_metadata = dict(store.read_metadata())
     if (
         str(sealed_metadata["lifecycle"]) != RecoveryLifecycle.QUIESCED.value
