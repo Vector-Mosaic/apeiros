@@ -48,6 +48,7 @@ from research_core.json_support import (  # noqa: E402
 )
 from research_core.migration_executor import (  # noqa: E402
     MigrationExecutionError,
+    _logical_database_digest,
     _read_only_logical_digest,
     _reissue_validated_offline_migration_result,
     execute_offline_migration,
@@ -97,9 +98,7 @@ from research_core.workspace_paths import (  # noqa: E402
     WorkspacePaths,
     attest_current_principal,
 )
-from research_core.workspace_schema import (  # noqa: E402
-    open_immutable_snapshot_connection,
-)
+from research_core.workspace_schema import open_immutable_snapshot_connection  # noqa: E402
 from research_core.workspace_recovery import (  # noqa: E402
     BACKUP_ID_RE,
     RecoveryError,
@@ -2029,6 +2028,65 @@ def _store_root6_runtime_facts(
         raise ValueError("selected Store root6 database cannot be inspected") from exc
 
 
+def _store_root6_sealed_runtime_facts(
+    *,
+    paths: WorkspacePaths,
+    mission_id: str,
+) -> tuple[Mapping[str, Any], str]:
+    """Authenticate one quiesced root6 DELETE image in one immutable snapshot."""
+
+    _require_standalone_sqlite(
+        paths.database,
+        location="selected Store root6 database",
+    )
+    store = WorkspaceStore(paths, DOT6_PROJECT_ID)
+    connection = open_immutable_snapshot_connection(paths.database)
+    try:
+        connection.execute("BEGIN")
+        store.verify_integrity(
+            _connection_override=connection,
+            _allow_sealed_delete=True,
+        )
+        metadata = dict(store._metadata(connection))
+        mission_row = connection.execute(
+            "SELECT r.payload_json, r.payload_digest "
+            "FROM mission_head AS h "
+            "JOIN mission_revision AS r "
+            "ON r.object_id = h.object_id AND r.revision = h.revision "
+            "WHERE h.object_id = ? AND h.payload_digest = r.payload_digest",
+            (mission_id,),
+        ).fetchone()
+        mission = (
+            None
+            if mission_row is None
+            else loads_strict_json_object(str(mission_row["payload_json"]))
+        )
+        if (
+            mission is None
+            or mission.get("mission_id") != mission_id
+            or mission.get("project_id") != DOT6_PROJECT_ID
+        ):
+            raise MissionInterfaceError(
+                "mission_interface_identity_mismatch",
+                "Expected current Mission owner is absent in the workspace.",
+            )
+        logical_sha256 = _logical_database_digest(connection)
+    finally:
+        connection.close()
+    if (
+        str(metadata["lifecycle"]) != RecoveryLifecycle.QUIESCED.value
+        or metadata["current_writer_epoch"] is not None
+    ):
+        raise ValueError(
+            "selected Store root6 database is not the exact quiesced target"
+        )
+    _require_standalone_sqlite(
+        paths.database,
+        location="selected Store root6 database",
+    )
+    return metadata, logical_sha256
+
+
 def _run_owner_open_store_root6_runtime(
     arguments: argparse.Namespace,
     options: Mapping[str, str | None],
@@ -2111,12 +2169,10 @@ def _run_owner_open_store_root6_runtime(
     if journal_mode not in {"delete", "wal"}:
         raise ValueError("selected Store root6 database has an unsupported journal mode")
     if journal_mode == "delete":
-        sealed_store = _open_sealed_quiesced_store_root6_source(
+        metadata, logical_sha256 = _store_root6_sealed_runtime_facts(
             paths=paths,
             mission_id=mission_id,
         )
-        metadata = sealed_store.read_metadata()
-        logical_sha256 = _read_only_logical_digest(paths.database)
     else:
         metadata, logical_sha256 = _store_root6_runtime_facts(
             paths=paths,

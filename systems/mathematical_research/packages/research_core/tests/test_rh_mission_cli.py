@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -988,6 +989,104 @@ class RhMissionCliTests(unittest.TestCase):
                         for suffix in ("-journal", "-wal", "-shm")
                     )
                 )
+
+            exchange_database = (
+                fixture.paths.recovery
+                / ".store-root6-exchange"
+                / "workspace.sqlite3"
+            )
+            exchange_database.parent.mkdir(exist_ok=True)
+            os.replace(fixture.paths.database, exchange_database)
+            shutil.copyfile(
+                target.path / target.manifest.sqlite_relative_path,
+                fixture.paths.database,
+            )
+            self.assertEqual(
+                TOOL._sqlite_journal_mode(fixture.paths.database), "delete"
+            )
+            runtime_request = {
+                "schema_version": (
+                    TOOL.STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION
+                ),
+                "operation": "runtime",
+                "mission_id": TOOL.DOT6_MISSION_ID,
+                "workspace_root": str(fixture.paths.root),
+                "exchange_database": str(exchange_database),
+                "target_release_sha": target_release_sha,
+                "target_backup_manifest_sha256": (
+                    target.manifest.manifest_sha256
+                ),
+                "target_logical_sha256": first["target_logical_sha256"],
+                "target_project_commit": target.manifest.store.project_commit_id,
+                "target_root_digest": target.manifest.store.project_root_digest,
+                "target_transition_head": target.manifest.store.transition_head,
+                "canonical_authority_digest": (
+                    target.manifest.store.canonical_authority_digest
+                ),
+            }
+            runtime_request_path = fixture.root / "root6-runtime-real.json"
+            runtime_request_path.write_text(
+                json.dumps(runtime_request), encoding="utf-8"
+            )
+            mission_open_modes: list[str] = []
+            mission_open = TOOL.MissionInterface.open
+
+            def open_runtime_mission(*args, **kwargs):
+                mission_open_modes.append(
+                    TOOL._sqlite_journal_mode(fixture.paths.database)
+                )
+                return mission_open(*args, **kwargs)
+
+            with (
+                patch.object(
+                    TOOL,
+                    "_store_root6_paths",
+                    return_value=(fixture.paths, exchange_database),
+                ),
+                patch.object(
+                    TOOL,
+                    "_read_owner_release_commit",
+                    return_value=target_release_sha,
+                ),
+                patch.object(
+                    TOOL,
+                    "_store_root6_sealed_runtime_facts",
+                    wraps=TOOL._store_root6_sealed_runtime_facts,
+                ) as sealed_facts,
+                patch.object(
+                    TOOL,
+                    "_store_root6_runtime_facts",
+                    wraps=TOOL._store_root6_runtime_facts,
+                ) as runtime_facts,
+                patch.object(
+                    TOOL.MissionInterface,
+                    "open",
+                    side_effect=open_runtime_mission,
+                ),
+                patch.object(TOOL, "_fsync_directory"),
+            ):
+                runtime_results = [
+                    TOOL._run_owner_open_store_root6_runtime(
+                        SimpleNamespace(request=str(runtime_request_path)),
+                        options,
+                    )
+                    for _replay in range(2)
+                ]
+            self.assertTrue(
+                all(result["journal_mode"] == "wal" for result in runtime_results)
+            )
+            self.assertTrue(
+                all(result["provider_effect"] == "none" for result in runtime_results)
+            )
+            sealed_facts.assert_called_once_with(
+                paths=fixture.paths,
+                mission_id=TOOL.DOT6_MISSION_ID,
+            )
+            self.assertEqual(runtime_facts.call_count, 3)
+            self.assertEqual(mission_open_modes, ["wal", "wal", "wal"])
+            self.assertEqual(
+                TOOL._sqlite_journal_mode(fixture.paths.database), "wal"
+            )
         finally:
             fixture.doCleanups()
 
@@ -1059,14 +1158,9 @@ class RhMissionCliTests(unittest.TestCase):
                 ) as facts,
                 patch.object(
                     TOOL,
-                    "_open_sealed_quiesced_store_root6_source",
-                    return_value=SimpleNamespace(read_metadata=lambda: metadata),
+                    "_store_root6_sealed_runtime_facts",
+                    return_value=(metadata, target_logical_sha256),
                 ) as sealed,
-                patch.object(
-                    TOOL,
-                    "_read_only_logical_digest",
-                    return_value=target_logical_sha256,
-                ),
                 patch.object(TOOL, "_fsync_directory"),
             ):
                 for _replay in range(2):
