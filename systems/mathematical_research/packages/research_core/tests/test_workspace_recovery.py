@@ -1733,9 +1733,17 @@ recovery.prepare_portable_fixed_target_restore(
         self.assertTrue((restored.root / "read_only_seal.json").is_file())
         self.assertFalse((restored.root / ".takeover-unseal.json").exists())
 
+        import research_core.workspace_recovery as recovery_module
+
+        complete_takeover = recovery_module._complete_takeover_unseal
+
+        def lose_reply_after_marker_unlink(paths, exact_permit):
+            complete_takeover(paths, exact_permit)
+            raise RuntimeError("forced post-marker-unlink process edge")
+
         with patch(
             "research_core.workspace_recovery._complete_takeover_unseal",
-            side_effect=RuntimeError("forced post-commit process edge"),
+            side_effect=lose_reply_after_marker_unlink,
         ):
             with self.assertRaises(RecoveryError) as incomplete:
                 target_store.activate_takeover(
@@ -1748,9 +1756,8 @@ recovery.prepare_portable_fixed_target_restore(
                     ),
                 )
         self.assertEqual(incomplete.exception.code, "takeover_completion_failed")
-        self.assertTrue((restored.root / ".takeover-unseal.json").is_file())
-        with self.assertRaises(WorkspaceIntegrityError):
-            WorkspaceStore.open(target_paths, expected_project_id=self.project_id)
+        self.assertFalse((restored.root / ".takeover-unseal.json").exists())
+        self.assertTrue(stat.S_IMODE(restored.root.stat().st_mode) & stat.S_IWUSR)
 
         replay_store = WorkspaceStore.open_takeover_target(
             target_paths,
@@ -2009,7 +2016,8 @@ print(json.dumps(dict(result), sort_keys=True))
         release_root, release_sha = self.installed_release_fixture()
         target_parent = self.root / "owner-selected-successor-parent"
         target_parent.mkdir()
-        target_root = target_parent / "successor-workspace"
+        delete_target_root = target_parent / "successor-workspace-delete-commit"
+        target_root = target_parent / "successor-workspace-wal-normalization"
         controller = self.root / "fixed-owner-systemctl"
         expected_argv = [
             "show",
@@ -2052,45 +2060,269 @@ print(json.dumps(dict(result), sort_keys=True))
                 environment.get("PYTHONPATH", ""),
             )
         )
-        crash_child = (
-            "import os, sys\n"
-            "from pathlib import Path\n"
-            "import research_core.workspace_recovery as recovery\n"
-            "recovery._SYSTEMCTL = Path(sys.argv[1])\n"
-            "recovery._complete_takeover_unseal = lambda *_args: os._exit(86)\n"
-            "recovery.activate_portable_checkpoint_source_takeover_from_owner(\n"
-            "    backup_directory=Path(sys.argv[2]),\n"
-            "    source_root=Path(sys.argv[3]),\n"
-            "    target_root=Path(sys.argv[4]),\n"
-            "    installed_release_root=Path(sys.argv[5]),\n"
-            "    executing_release_sha=sys.argv[6],\n"
-            "    expected_manifest_sha256=sys.argv[7],\n"
-            "    mission_id=sys.argv[8],\n"
-            "    command_id=sys.argv[9],\n"
-            ")\n"
+        crash_child = r'''
+import os
+import sys
+from pathlib import Path
+
+import research_core.workspace_recovery as recovery
+import research_core.workspace_store as store_module
+
+recovery._SYSTEMCTL = Path(sys.argv[1])
+real_connect = store_module.sqlite3.connect
+real_connect_workspace = store_module._connect_workspace
+crash_mode = sys.argv[10]
+
+class CrashConnection:
+    def __init__(self, connection):
+        object.__setattr__(self, "_connection", connection)
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._connection, name, value)
+
+    def execute(self, statement, *args):
+        result = self._connection.execute(statement, *args)
+        if statement.strip().upper() == "COMMIT":
+            os._exit(86)
+        return result
+
+def crash_connect(*args, **kwargs):
+    return CrashConnection(real_connect(*args, **kwargs))
+
+def crash_wal_normalization(database, *args, **kwargs):
+    connection = real_connect_workspace(database, *args, **kwargs)
+    connection.execute("BEGIN IMMEDIATE")
+    database = Path(database)
+    wal = database.with_name(database.name + "-wal")
+    shared_memory = database.with_name(database.name + "-shm")
+    if wal.is_file() and shared_memory.is_file():
+        os._exit(87)
+    connection.close()
+    raise SystemExit(18)
+
+original_activate = store_module.WorkspaceStore.activate_takeover
+
+def crash_activate(self, permit, **kwargs):
+    if crash_mode == "delete-commit":
+        store_module.sqlite3.connect = crash_connect
+    elif crash_mode == "wal-normalization":
+        store_module._connect_workspace = crash_wal_normalization
+    else:
+        raise SystemExit(17)
+    return original_activate(self, permit, **kwargs)
+
+store_module.WorkspaceStore.activate_takeover = crash_activate
+recovery.activate_portable_checkpoint_source_takeover_from_owner(
+    backup_directory=Path(sys.argv[2]),
+    source_root=Path(sys.argv[3]),
+    target_root=Path(sys.argv[4]),
+    installed_release_root=Path(sys.argv[5]),
+    executing_release_sha=sys.argv[6],
+    expected_manifest_sha256=sys.argv[7],
+    mission_id=sys.argv[8],
+    command_id=sys.argv[9],
+)
+'''
+        def run_crash(target: Path, mode: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    crash_child,
+                    str(controller),
+                    str(portable),
+                    str(self.paths.root),
+                    str(target),
+                    str(release_root),
+                    release_sha,
+                    backup.manifest.manifest_sha256,
+                    self.mission_id,
+                    "takeover.owner.fixed-target.v1",
+                    mode,
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=environment,
+            )
+
+        interrupted_delete = run_crash(delete_target_root, "delete-commit")
+        self.assertEqual(interrupted_delete.returncode, 86, interrupted_delete.stderr)
+        self.assertTrue((delete_target_root / ".takeover-unseal.json").is_file())
+        self.assertFalse((delete_target_root / "workspace.sqlite3-wal").exists())
+        self.assertFalse((delete_target_root / "workspace.sqlite3-shm").exists())
+        delete_replay = activate_portable_checkpoint_source_takeover_from_owner(
+            backup_directory=portable,
+            target_root=delete_target_root,
+            installed_release_root=release_root,
+            executing_release_sha=release_sha,
+            expected_manifest_sha256=backup.manifest.manifest_sha256,
+            mission_id=self.mission_id,
+            command_id="takeover.owner.fixed-target.v1",
         )
-        interrupted = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                crash_child,
-                str(controller),
-                str(portable),
-                str(self.paths.root),
-                str(target_root),
-                str(release_root),
-                release_sha,
-                backup.manifest.manifest_sha256,
-                self.mission_id,
-                "takeover.owner.fixed-target.v1",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-            env=environment,
+        self.assertEqual(delete_replay["disposition"], "incomplete_activation_replay")
+        self.assertEqual(delete_replay["writer_owner"], writer_owner)
+        self.assertFalse((delete_target_root / ".takeover-unseal.json").exists())
+        cut = backup.manifest.store
+        delete_store = WorkspaceStore.open(
+            WorkspacePaths.from_root(delete_target_root),
+            expected_project_id=self.project_id,
         )
-        self.assertEqual(interrupted.returncode, 86, interrupted.stderr)
+        delete_lease = delete_store.reissue_writer_lease(attest_current_principal())
+        delete_store.release_writer(
+            delete_lease,
+            expected_project_commit=cut.project_commit_id,
+            expected_root_digest=cut.project_root_digest,
+            expected_canonical_authority_digest=cut.canonical_authority_digest,
+        )
+        _remove_tree(
+            delete_target_root,
+            owned_parent=target_parent,
+            ignore_errors=True,
+        )
+        self.assertFalse(delete_target_root.exists())
+
+        interrupted = run_crash(target_root, "wal-normalization")
+        self.assertEqual(interrupted.returncode, 87, interrupted.stderr)
         self.assertTrue((target_root / ".takeover-unseal.json").is_file())
+        self.assertTrue((target_root / "workspace.sqlite3-wal").is_file())
+        shared_memory = target_root / "workspace.sqlite3-shm"
+        self.assertTrue(shared_memory.is_file())
+        orphan_shared_memory = shared_memory.read_bytes()
+        shared_memory.unlink()
+        self.assertFalse(shared_memory.exists())
+        import research_core.workspace_recovery as recovery_module
+
+        real_snapshot_open = recovery_module.open_snapshot_connection
+
+        class CloseOnce:
+            def __init__(self, connection):
+                self.connection = connection
+                self.close_attempts = 0
+
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+
+            def close(self):
+                self.close_attempts += 1
+                if self.close_attempts == 1:
+                    raise RuntimeError("simulated snapshot close failure")
+                self.connection.close()
+
+        def close_once_snapshot(database: Path):
+            return CloseOnce(real_snapshot_open(database))
+
+        target_paths = WorkspacePaths.from_root(target_root)
+        with patch(
+            "research_core.workspace_recovery.open_snapshot_connection",
+            side_effect=close_once_snapshot,
+        ), recovery_module._takeover_target_operation(
+            target_paths,
+            project_id=self.project_id,
+        ), self.assertRaisesRegex(RuntimeError, "snapshot close failure"):
+            with recovery_module._takeover_state_snapshot(
+                target_paths,
+                manifest=backup.manifest,
+            ) as snapshot:
+                snapshot.execute("SELECT 1").fetchone()
+        writable = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+        protected_paths = [
+            target_root,
+            target_root / "workspace.sqlite3",
+            target_root / "workspace.sqlite3-wal",
+        ]
+        if shared_memory.exists():
+            protected_paths.append(shared_memory)
+        for protected in protected_paths:
+            self.assertFalse(stat.S_IMODE(protected.stat().st_mode) & writable)
+
+        class BodyAndCloseFailure:
+            def __init__(self, connection):
+                self.connection = connection
+                self.close_attempts = 0
+
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+
+            def execute(self, *args, **kwargs):
+                raise RecoveryError(
+                    "takeover_unseal_state_invalid",
+                    "simulated primary snapshot failure",
+                )
+
+            def close(self):
+                self.close_attempts += 1
+                if self.close_attempts == 1:
+                    raise RuntimeError("simulated secondary snapshot close failure")
+                self.connection.close()
+
+        body_close_failures: list[BodyAndCloseFailure] = []
+
+        def body_and_close_failure_snapshot(database: Path):
+            wrapped = BodyAndCloseFailure(real_snapshot_open(database))
+            body_close_failures.append(wrapped)
+            return wrapped
+
+        with patch(
+            "research_core.workspace_recovery.open_snapshot_connection",
+            side_effect=body_and_close_failure_snapshot,
+        ), recovery_module._takeover_target_operation(
+            target_paths,
+            project_id=self.project_id,
+        ), self.assertRaises(RecoveryError) as primary_failure:
+            with recovery_module._takeover_state_snapshot(
+                target_paths,
+                manifest=backup.manifest,
+            ) as snapshot:
+                snapshot.execute("SELECT 1").fetchone()
+        self.assertEqual(
+            primary_failure.exception.code,
+            "takeover_unseal_state_invalid",
+        )
+        self.assertEqual(body_close_failures[0].close_attempts, 2)
+
+        self.assertTrue((target_root / "workspace.sqlite3-wal").is_file())
+        recovery_module._make_owner_writable(target_root)
+        shared_memory.unlink(missing_ok=True)
+        _protect_closed_tree(target_root)
+        self.assertFalse(shared_memory.exists())
+
+        force_read_only = recovery_module._force_owner_read_only_tree
+        forced_closed: list[Path] = []
+
+        def record_force_closed(root: Path, **kwargs) -> None:
+            forced_closed.append(root)
+            force_read_only(root, **kwargs)
+
+        with patch(
+            "research_core.workspace_recovery._protect_closed_tree",
+            side_effect=RecoveryError(
+                "recovery_tree_mutable",
+                "simulated strict reseal failure",
+            ),
+        ), patch(
+            "research_core.workspace_recovery._force_owner_read_only_tree",
+            side_effect=record_force_closed,
+        ), self.assertRaises(RecoveryError) as reseal_failure:
+            activate_portable_checkpoint_source_takeover_from_owner(
+                backup_directory=portable,
+                target_root=target_root,
+                installed_release_root=release_root,
+                executing_release_sha=release_sha,
+                expected_manifest_sha256=backup.manifest.manifest_sha256,
+                mission_id=self.mission_id,
+                command_id="takeover.owner.fixed-target.v1",
+            )
+        self.assertEqual(reseal_failure.exception.code, "recovery_tree_mutable")
+        self.assertEqual(forced_closed, [target_root.resolve(strict=True)])
+        self.assertTrue((target_root / "workspace.sqlite3-wal").is_file())
+        recovery_module._make_owner_writable(target_root)
+        shared_memory.unlink(missing_ok=True)
+        _protect_closed_tree(target_root)
+        self.assertFalse(shared_memory.exists())
         self.addCleanup(
             _remove_tree,
             target_root,
@@ -2169,6 +2401,9 @@ print(json.dumps(dict(result), sort_keys=True))
         self.assertEqual(result["writer_owner"], writer_owner)
         self.assertFalse((target_root / ".takeover-unseal.json").exists())
 
+        self.assertFalse((target_root / "workspace.sqlite3-wal").exists())
+        shared_memory.write_bytes(orphan_shared_memory)
+
         active_replay = activate_portable_checkpoint_source_takeover_from_owner(
             backup_directory=portable,
             target_root=target_root,
@@ -2188,7 +2423,6 @@ print(json.dumps(dict(result), sort_keys=True))
         active_lease = active_store.reissue_writer_lease(
             attest_current_principal()
         )
-        cut = backup.manifest.store
         active_store.release_writer(
             active_lease,
             expected_project_commit=cut.project_commit_id,

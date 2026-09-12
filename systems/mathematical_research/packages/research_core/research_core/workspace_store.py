@@ -25449,7 +25449,44 @@ class WorkspaceStore:
         observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
         observation_environment: ObservationEnvironment = ObservationEnvironment.LOCAL,
     ) -> "WorkspaceStore":
-        """Open only a verified restored copy awaiting typed root rebinding."""
+        """Serialize and open a restored copy awaiting typed root rebinding."""
+
+        if not (
+            permit.__class__.__name__ == "TakeoverPermit"
+            and permit.__class__.__module__.endswith(".workspace_recovery")
+        ):
+            raise TypeError(
+                "open_takeover_target requires workspace_recovery.TakeoverPermit"
+            )
+        permit.verify_issued()
+        paths.revalidate_physical(require_root=True, require_database=True)
+        gate = cls(paths, expected_project_id)
+        activation_token = gate._takeover_activation.set(True)
+        try:
+            with gate._checkpoint_source_operation():
+                return cls._open_takeover_target_under_operation(
+                    paths,
+                    permit,
+                    expected_project_id=expected_project_id,
+                    clock=clock,
+                    observer=observer,
+                    observation_environment=observation_environment,
+                )
+        finally:
+            gate._takeover_activation.reset(activation_token)
+
+    @classmethod
+    def _open_takeover_target_under_operation(
+        cls,
+        paths: WorkspacePaths,
+        permit: "TakeoverPermit",
+        *,
+        expected_project_id: str,
+        clock: Callable[[], str] = _utc_now,
+        observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
+        observation_environment: ObservationEnvironment = ObservationEnvironment.LOCAL,
+    ) -> "WorkspaceStore":
+        """Open a takeover target while its existing kernel lease is held."""
 
         if not (
             permit.__class__.__name__ == "TakeoverPermit"
@@ -25465,8 +25502,9 @@ class WorkspaceStore:
             raise WorkspaceIntegrityError("takeover target physical identity changed")
         if Path(plan.restored_root).resolve(strict=True) != paths.root:
             raise WorkspaceIntegrityError("TakeoverPermit names another restored root")
-        connection = open_snapshot_connection(paths.database)
-        try:
+        from .workspace_recovery import _takeover_state_snapshot
+
+        with _takeover_state_snapshot(paths, permit=permit) as connection:
             schema_version = int(
                 connection.execute("PRAGMA user_version").fetchone()[0]
             )
@@ -25474,9 +25512,16 @@ class WorkspaceStore:
                 raise WorkspaceIntegrityError(
                     "takeover target is not a retained direct Mission generation"
                 )
+            journal_mode = str(
+                connection.execute("PRAGMA journal_mode").fetchone()[0]
+            ).casefold()
+            if journal_mode not in {"delete", "wal"}:
+                raise WorkspaceIntegrityError(
+                    "takeover target has an unsupported journal mode"
+                )
             verify_schema(
                 connection,
-                allow_sealed_delete=True,
+                allow_sealed_delete=journal_mode == "delete",
                 schema_version=schema_version,
             )
             row = connection.execute(
@@ -25517,13 +25562,17 @@ class WorkspaceStore:
                 observer=observer,
                 observation_environment=observation_environment,
             )
-            store._takeover_database_state(
+            takeover_state = store._takeover_database_state(
                 connection,
                 permit,
                 store._takeover_evidence_for_permit(permit),
             )
-        finally:
-            connection.close()
+            if (
+                takeover_state == "precommit" and journal_mode != "delete"
+            ):
+                raise WorkspaceIntegrityError(
+                    "takeover target state and journal mode disagree"
+                )
         return store
 
     @contextmanager
@@ -28056,6 +28105,7 @@ class WorkspaceStore:
             _complete_takeover_unseal,
             _reseal_restored_after_failed_takeover,
             _resume_takeover_unseal_permissions,
+            _takeover_state_snapshot,
             _unseal_restored_for_takeover,
         )
 
@@ -28086,8 +28136,10 @@ class WorkspaceStore:
         marker_path = self.paths.root / _TAKEOVER_UNSEAL_MARKER
         marker_present = marker_path.exists() or marker_path.is_symlink()
         try:
-            state_connection = open_snapshot_connection(self.paths.database)
-            try:
+            with _takeover_state_snapshot(
+                self.paths,
+                permit=permit,
+            ) as state_connection:
                 takeover_state = self._takeover_database_state(
                     state_connection,
                     permit,
@@ -28101,8 +28153,6 @@ class WorkspaceStore:
                         expected_canonical_authority_digest
                     ),
                 )
-            finally:
-                state_connection.close()
             if marker_present:
                 _resume_takeover_unseal_permissions(self.paths, permit)
             elif takeover_state == "precommit":
@@ -28144,11 +28194,11 @@ class WorkspaceStore:
 
                 checkpoint_scope.__exit__(type(exc), exc, exc.__traceback__)
                 self._takeover_activation.reset(activation_token)
-                _force_owner_read_only_tree(self.paths.root)
+                if marker_path.exists() or marker_path.is_symlink():
+                    _force_owner_read_only_tree(self.paths.root)
                 raise RecoveryError(
                     "takeover_completion_failed",
-                    "committed takeover replay did not complete; the target was "
-                    "forced read-only",
+                    "committed takeover replay did not complete",
                 ) from exc
             checkpoint_scope.__exit__(None, None, None)
             self._takeover_activation.reset(activation_token)
@@ -28306,11 +28356,11 @@ class WorkspaceStore:
 
             checkpoint_scope.__exit__(type(exc), exc, exc.__traceback__)
             self._takeover_activation.reset(activation_token)
-            _force_owner_read_only_tree(self.paths.root)
+            if marker_path.exists() or marker_path.is_symlink():
+                _force_owner_read_only_tree(self.paths.root)
             raise RecoveryError(
                 "takeover_completion_failed",
-                "takeover committed but active Store verification did not complete; "
-                "the target was forced read-only",
+                "takeover committed but active Store verification did not complete",
             ) from exc
 
         checkpoint_scope.__exit__(None, None, None)

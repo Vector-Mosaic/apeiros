@@ -58,6 +58,7 @@ from .workspace_schema import (
     APPLICATION_VERSION,
     is_direct_mission_generation,
     load_migrations,
+    open_immutable_snapshot_connection,
     open_snapshot_connection,
     schema_object_digest,
 )
@@ -4282,8 +4283,13 @@ def _derive_external_reconciliation_v7(
     )
 
 
-def _derive_external_reconciliation(database: Path) -> ExternalReconciliation:
-    connection = open_snapshot_connection(database)
+def _derive_external_reconciliation(
+    database: Path,
+    *,
+    _connection_override: sqlite3.Connection | None = None,
+) -> ExternalReconciliation:
+    connection = _connection_override or open_snapshot_connection(database)
+    owns_connection = _connection_override is None
     try:
         metadata = connection.execute(
             "SELECT schema_version FROM workspace_metadata WHERE singleton = 1"
@@ -4360,7 +4366,8 @@ def _derive_external_reconciliation(database: Path) -> ExternalReconciliation:
             ],
         }
     finally:
-        connection.close()
+        if owns_connection:
+            connection.close()
     return ExternalReconciliation(
         unresolved_attempt_ids=tuple(unresolved),
         unknown_effect_attempt_ids=tuple(unknown),
@@ -8690,18 +8697,126 @@ def _takeover_regular_file_identity(path: Path) -> tuple[int, int]:
     return int(before.st_dev), int(before.st_ino)
 
 
+def _restore_verified_database_in_place(
+    *,
+    source: Path,
+    target: Path,
+    expected_digest: str,
+    expected_length: int,
+    expected_target_identity: tuple[int, int],
+) -> None:
+    """Restore exact verified bytes without publishing another target identity."""
+
+    source_descriptor: int | None = None
+    target_descriptor: int | None = None
+    digest = hashlib.sha256()
+    length = 0
+    try:
+        source_before = os.lstat(source)
+        source_descriptor = os.open(
+            source,
+            os.O_RDONLY
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOFOLLOW", 0),
+        )
+        source_opened = os.fstat(source_descriptor)
+        if (
+            not stat.S_ISREG(source_before.st_mode)
+            or int(source_before.st_nlink) != 1
+            or not stat.S_ISREG(source_opened.st_mode)
+            or int(source_opened.st_nlink) != 1
+            or (int(source_before.st_dev), int(source_before.st_ino))
+            != (int(source_opened.st_dev), int(source_opened.st_ino))
+        ):
+            raise RecoveryError(
+                "takeover_rollback_recovery_failed",
+                "verified BackupSet database identity changed before recovery",
+            )
+        target_descriptor = os.open(
+            target,
+            os.O_RDWR
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NOFOLLOW", 0),
+        )
+        target_opened = os.fstat(target_descriptor)
+        if (
+            not stat.S_ISREG(target_opened.st_mode)
+            or int(target_opened.st_nlink) != 1
+            or (int(target_opened.st_dev), int(target_opened.st_ino))
+            != expected_target_identity
+        ):
+            raise RecoveryError(
+                "takeover_rollback_recovery_failed",
+                "interrupted takeover database identity changed before recovery",
+            )
+        os.ftruncate(target_descriptor, 0)
+        while True:
+            chunk = os.read(source_descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+            length += len(chunk)
+            remaining = memoryview(chunk)
+            while remaining:
+                written = os.write(target_descriptor, remaining)
+                if written <= 0:
+                    raise OSError("database recovery write made no progress")
+                remaining = remaining[written:]
+        os.fsync(target_descriptor)
+        os.lseek(target_descriptor, 0, os.SEEK_SET)
+        restored_digest = hashlib.sha256()
+        restored_length = 0
+        while True:
+            chunk = os.read(target_descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            restored_digest.update(chunk)
+            restored_length += len(chunk)
+        source_after = os.fstat(source_descriptor)
+        target_after = os.fstat(target_descriptor)
+        if (
+            (int(source_after.st_dev), int(source_after.st_ino))
+            != (int(source_opened.st_dev), int(source_opened.st_ino))
+            or (int(target_after.st_dev), int(target_after.st_ino))
+            != expected_target_identity
+            or int(target_after.st_size) != expected_length
+            or length != expected_length
+            or digest.hexdigest() != expected_digest
+            or restored_length != expected_length
+            or restored_digest.hexdigest() != expected_digest
+        ):
+            raise RecoveryError(
+                "takeover_rollback_recovery_failed",
+                "interrupted takeover database recovery bytes differ from the BackupSet",
+            )
+    except RecoveryError:
+        raise
+    except OSError as exc:
+        raise RecoveryError(
+            "takeover_rollback_recovery_failed",
+            "interrupted takeover database could not be restored from the BackupSet",
+        ) from exc
+    finally:
+        if target_descriptor is not None:
+            os.close(target_descriptor)
+        if source_descriptor is not None:
+            os.close(source_descriptor)
+
+
 def _recover_interrupted_takeover_rollback_journal(
     paths: WorkspacePaths,
-    manifest: BackupManifest,
+    backup: BackupSet,
 ) -> bool:
-    """Recover only an exact hot pre-commit journal and restore original DB bytes.
+    """Recover only an exact pre-commit journal from verified BackupSet bytes.
 
     This runs under the same fixed kernel lease used by activation.  The marker,
     immutable members, database inode, and sole rollback-journal inode are bound
-    before SQLite receives a writable path.  Acceptance requires SQLite to consume
-    the journal and restore the byte-identical portable BackupSet database.
+    before any mutable path is consumed.  The journal remains present until the
+    database inode contains the byte-identical portable BackupSet database, so an
+    interruption during recovery replays the same bounded overwrite.
     """
 
+    manifest = backup.manifest
     marker_path = paths.root / TAKEOVER_UNSEAL_MARKER
     journal_path = paths.database.with_name(paths.database.name + "-journal")
     if not (marker_path.exists() or marker_path.is_symlink()):
@@ -8714,39 +8829,48 @@ def _recover_interrupted_takeover_rollback_journal(
         require_original_closure=False,
     )
     database_identity = _takeover_regular_file_identity(paths.database)
-    _takeover_regular_file_identity(journal_path)
+    journal_identity = _takeover_regular_file_identity(journal_path)
+    wal_path = paths.database.with_name(paths.database.name + "-wal")
+    shared_memory_path = paths.database.with_name(paths.database.name + "-shm")
+    if os.path.lexists(wal_path) or os.path.lexists(shared_memory_path):
+        raise RecoveryError(
+            "takeover_rollback_recovery_failed",
+            "interrupted DELETE-mode takeover cannot retain WAL sidecars",
+        )
+    _remove_windows_write_deny(paths.root)
     _make_owner_writable(paths.root)
     _make_owner_writable(paths.database)
     _make_owner_writable(journal_path)
-    try:
-        connection = sqlite3.connect(
-            f"file:{paths.database.as_posix()}?mode=rw",
-            uri=True,
-            timeout=0,
-            isolation_level=None,
-        )
-        try:
-            connection.execute("PRAGMA busy_timeout = 0")
-            connection.execute("PRAGMA trusted_schema = OFF")
-            connection.execute("PRAGMA foreign_keys = ON")
-            mode = connection.execute("PRAGMA journal_mode").fetchone()
-            integrity = connection.execute("PRAGMA integrity_check").fetchone()
-            foreign_keys = connection.execute("PRAGMA foreign_key_check").fetchall()
-        finally:
-            connection.close()
-    except sqlite3.Error as exc:
+    _restore_verified_database_in_place(
+        source=_contained(backup.path, backup.path / "workspace.sqlite3"),
+        target=paths.database,
+        expected_digest=manifest.sqlite_sha256,
+        expected_length=manifest.sqlite_length,
+        expected_target_identity=database_identity,
+    )
+    if _takeover_regular_file_identity(journal_path) != journal_identity:
         raise RecoveryError(
             "takeover_rollback_recovery_failed",
-            "SQLite could not recover the interrupted takeover transaction",
-        ) from exc
+            "interrupted takeover journal identity changed during recovery",
+        )
     if (
-        mode is None
-        or str(mode[0]).casefold() != "delete"
-        or integrity is None
-        or integrity[0] != "ok"
-        or foreign_keys
-        or journal_path.exists()
+        os.path.lexists(wal_path)
+        or os.path.lexists(shared_memory_path)
+        or _takeover_regular_file_identity(paths.database) != database_identity
+        or _sha256_file(paths.database)
+        != (manifest.sqlite_sha256, manifest.sqlite_length)
+    ):
+        raise RecoveryError(
+            "takeover_rollback_recovery_failed",
+            "interrupted takeover database path differs before journal consumption",
+        )
+    journal_path.unlink()
+    _fsync_directory(paths.root)
+    if (
+        journal_path.exists()
         or journal_path.is_symlink()
+        or os.path.lexists(wal_path)
+        or os.path.lexists(shared_memory_path)
         or _takeover_regular_file_identity(paths.database) != database_identity
         or _sha256_file(paths.database)
         != (manifest.sqlite_sha256, manifest.sqlite_length)
@@ -8756,6 +8880,129 @@ def _recover_interrupted_takeover_rollback_journal(
             "interrupted takeover did not normalize to the exact BackupSet database",
         )
     return True
+
+
+@contextmanager
+def _takeover_state_snapshot(
+    paths: WorkspacePaths,
+    *,
+    manifest: BackupManifest | None = None,
+    permit: TakeoverPermit | None = None,
+) -> Iterator[sqlite3.Connection]:
+    """Read one takeover target without ignoring a durable WAL."""
+
+    if (manifest is None) == (permit is None):
+        raise RecoveryError(
+            "takeover_unseal_state_invalid",
+            "takeover snapshot requires exactly one marker authority",
+        )
+    marker = paths.root / TAKEOVER_UNSEAL_MARKER
+    marker_present = marker.exists() or marker.is_symlink()
+    if marker_present:
+        if permit is not None:
+            _load_takeover_unseal_marker(paths, permit)
+        else:
+            assert manifest is not None
+            _takeover_marker_restore_binding(
+                paths,
+                manifest,
+                require_original_closure=False,
+            )
+    elif manifest is not None:
+        _verify_committed_takeover_non_database_closure(
+            paths,
+            manifest,
+            marker_required=False,
+        )
+    database_identity = _takeover_regular_file_identity(paths.database)
+    journal = paths.database.with_name(paths.database.name + "-journal")
+    wal = paths.database.with_name(paths.database.name + "-wal")
+    shared_memory = paths.database.with_name(paths.database.name + "-shm")
+    if os.path.lexists(journal):
+        raise RecoveryError(
+            "takeover_unseal_state_invalid",
+            "takeover state snapshot cannot ignore a rollback journal",
+        )
+    wal_present = os.path.lexists(wal)
+    shared_memory_present = os.path.lexists(shared_memory)
+    wal_identity: tuple[int, int] | None = None
+    shared_memory_identity: tuple[int, int] | None = None
+    temporarily_writable = False
+    connection: sqlite3.Connection | None = None
+    try:
+        if shared_memory_present:
+            shared_memory_identity = _takeover_regular_file_identity(shared_memory)
+        if not wal_present:
+            connection = open_immutable_snapshot_connection(paths.database)
+        else:
+            wal_identity = _takeover_regular_file_identity(wal)
+            if not shared_memory_present and marker_present:
+                temporarily_writable = True
+                _remove_windows_write_deny(paths.root)
+                _make_owner_writable(paths.root)
+                _make_owner_writable(paths.database)
+                _make_owner_writable(wal)
+            connection = open_snapshot_connection(paths.database)
+        yield connection
+        connection.close()
+        connection = None
+        if _takeover_regular_file_identity(paths.database) != database_identity:
+            raise RecoveryError(
+                "takeover_unseal_state_invalid",
+                "takeover database identity changed during snapshot read",
+            )
+        if wal_identity is None:
+            if os.path.lexists(wal):
+                raise RecoveryError(
+                    "takeover_unseal_state_invalid",
+                    "takeover WAL appeared during immutable snapshot read",
+                )
+            if shared_memory_identity is None:
+                if os.path.lexists(shared_memory):
+                    raise RecoveryError(
+                        "takeover_unseal_state_invalid",
+                        "takeover WAL-index appeared during immutable snapshot read",
+                    )
+            elif (
+                _takeover_regular_file_identity(shared_memory)
+                != shared_memory_identity
+            ):
+                raise RecoveryError(
+                    "takeover_unseal_state_invalid",
+                    "takeover WAL-index identity changed during immutable snapshot read",
+                )
+        else:
+            if _takeover_regular_file_identity(wal) != wal_identity:
+                raise RecoveryError(
+                    "takeover_unseal_state_invalid",
+                    "takeover WAL identity changed during snapshot read",
+                )
+            if shared_memory_identity is None:
+                if os.path.lexists(shared_memory):
+                    _takeover_regular_file_identity(shared_memory)
+            elif (
+                _takeover_regular_file_identity(shared_memory)
+                != shared_memory_identity
+            ):
+                raise RecoveryError(
+                    "takeover_unseal_state_invalid",
+                    "takeover WAL-index identity changed during snapshot read",
+                )
+    finally:
+        if connection is not None:
+            try:
+                connection.close()
+            except BaseException:
+                try:
+                    connection.close()
+                except BaseException:
+                    pass
+        if temporarily_writable:
+            try:
+                _protect_closed_tree(paths.root)
+            except BaseException:
+                _force_owner_read_only_tree(paths.root)
+                raise
 
 
 def _verify_committed_takeover_non_database_closure(
@@ -8814,8 +9061,7 @@ def _committed_takeover_restore_binding(
 ) -> tuple[str, str]:
     """Read only the two historical restore digests from a committed writer row."""
 
-    connection = open_snapshot_connection(paths.database)
-    try:
+    with _takeover_state_snapshot(paths, manifest=manifest) as connection:
         metadata = connection.execute(
             "SELECT current_writer_epoch FROM workspace_metadata WHERE singleton = 1"
         ).fetchone()
@@ -8842,8 +9088,6 @@ def _committed_takeover_restore_binding(
                 "takeover_completion_invalid",
                 "successor writer takeover evidence is invalid",
             ) from exc
-    finally:
-        connection.close()
     root_sha256 = evidence.get("restored_root_sha256")
     seal_sha256 = evidence.get("read_only_seal_sha256")
     if (
@@ -8912,14 +9156,11 @@ def _takeover_target_is_committed(
     if journal.exists() or journal.is_symlink():
         return False
     try:
-        connection = open_snapshot_connection(paths.database)
-        try:
+        with _takeover_state_snapshot(paths, manifest=manifest) as connection:
             metadata = connection.execute(
                 "SELECT root_identity, current_writer_epoch, lifecycle "
                 "FROM workspace_metadata WHERE singleton = 1"
             ).fetchone()
-        finally:
-            connection.close()
     except sqlite3.Error as exc:
         raise RecoveryError(
             "takeover_unseal_state_invalid",
@@ -8999,7 +9240,6 @@ def _reissue_committed_checkpoint_source_takeover_permit(
             restored_root_sha256, read_only_seal_sha256 = (
                 _committed_takeover_restore_binding(paths, verified.manifest)
             )
-        reconciliation = _derive_external_reconciliation(paths.database)
         (
             _binding_sha256,
             release_bundle_sha256,
@@ -9009,8 +9249,14 @@ def _reissue_committed_checkpoint_source_takeover_permit(
             installed_release_root,
             executing_release_sha=executing_release_sha,
         )
-        connection = open_snapshot_connection(paths.database)
-        try:
+        with _takeover_state_snapshot(
+            paths,
+            manifest=verified.manifest,
+        ) as connection:
+            reconciliation = _derive_external_reconciliation(
+                paths.database,
+                _connection_override=connection,
+            )
             metadata = connection.execute(
                 "SELECT current_writer_epoch FROM workspace_metadata WHERE singleton = 1"
             ).fetchone()
@@ -9018,8 +9264,6 @@ def _reissue_committed_checkpoint_source_takeover_permit(
                 connection,
                 project_id=verified.manifest.store.project_id,
             )
-        finally:
-            connection.close()
         if (
             metadata is None
             or metadata["current_writer_epoch"] != source.prior_writer_epoch + 1
@@ -9098,7 +9342,7 @@ def _reissue_committed_checkpoint_source_takeover_permit(
                 "takeover_completion_invalid",
                 "active successor writer evidence differs from this exact replay",
             )
-        store = WorkspaceStore.open_takeover_target(
+        store = WorkspaceStore._open_takeover_target_under_operation(
             paths,
             permit,
             expected_project_id=verified.manifest.store.project_id,
@@ -9139,25 +9383,27 @@ def _reissue_checkpoint_source_takeover_permit(
         try:
             recovered_rollback = _recover_interrupted_takeover_rollback_journal(
                 paths,
-                verified.manifest,
+                verified,
             )
         except BaseException:
             _force_owner_read_only_tree(paths.root)
             raise
+        if recovered_rollback:
+            _force_owner_read_only_tree(paths.root)
         marker = paths.root / TAKEOVER_UNSEAL_MARKER
         if not marker.exists() or marker.is_symlink():
             raise RecoveryError(
                 "takeover_unseal_state_invalid",
                 "pre-commit takeover replay requires its exact unseal marker",
             )
-        state_connection = open_snapshot_connection(paths.database)
-        try:
+        with _takeover_state_snapshot(
+            paths,
+            manifest=verified.manifest,
+        ) as state_connection:
             metadata = state_connection.execute(
                 "SELECT root_identity, current_writer_epoch, lifecycle "
                 "FROM workspace_metadata WHERE singleton = 1"
             ).fetchone()
-        finally:
-            state_connection.close()
         if metadata is None:
             raise RecoveryError(
                 "takeover_unseal_state_invalid",
@@ -9230,7 +9476,7 @@ def _reissue_checkpoint_source_takeover_permit(
         )
         if recovered_rollback:
             _reseal_restored_after_failed_takeover(paths, permit)
-        store = WorkspaceStore.open_takeover_target(
+        store = WorkspaceStore._open_takeover_target_under_operation(
             paths,
             permit,
             expected_project_id=verified.manifest.store.project_id,
@@ -9413,7 +9659,15 @@ def activate_portable_checkpoint_source_takeover_from_owner(
             disposition = "sealed_target_replay"
         else:
             marker_was_present = marker.is_symlink() or marker.exists()
-            if _takeover_target_is_committed(paths, verified.manifest):
+            with _takeover_target_operation(
+                paths,
+                project_id=verified.manifest.store.project_id,
+            ):
+                target_is_committed = _takeover_target_is_committed(
+                    paths,
+                    verified.manifest,
+                )
+            if target_is_committed:
                 store, permit = (
                     _reissue_committed_checkpoint_source_takeover_permit(
                         backup=verified,

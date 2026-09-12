@@ -329,11 +329,15 @@ def _connect_workspace(
     database: Path,
     *,
     read_only: bool = False,
+    immutable: bool = False,
 ) -> sqlite3.Connection:
     """Open one profiled connection without a SQLite busy deadline."""
 
+    if immutable and not read_only:
+        raise WorkspaceSchemaError("immutable workspace connections must be read-only")
     if read_only:
-        uri = f"{database.resolve(strict=False).as_uri()}?mode=ro"
+        query = "mode=ro&immutable=1" if immutable else "mode=ro"
+        uri = f"{database.resolve(strict=False).as_uri()}?{query}"
         connection = sqlite3.connect(
             uri,
             uri=True,
@@ -348,6 +352,8 @@ def _connect_workspace(
             isolation_level=None,
             factory=_WorkspaceConnection,
         )
+    connection._workspace_read_only_snapshot = read_only
+    connection._workspace_immutable_snapshot = immutable
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     connection.execute("PRAGMA busy_timeout = 0")
@@ -357,7 +363,7 @@ def _connect_workspace(
         if mode != "wal":
             connection.close()
             raise WorkspaceSchemaError(f"workspace requires WAL journal mode, received {mode}")
-    connection.execute("PRAGMA synchronous = FULL")
+        connection.execute("PRAGMA synchronous = FULL")
     return connection
 
 
@@ -365,6 +371,12 @@ def open_snapshot_connection(database: Path) -> sqlite3.Connection:
     """Open a read-only SQLite snapshot; no public mutable connection exists."""
 
     return _connect_workspace(database, read_only=True)
+
+
+def open_immutable_snapshot_connection(database: Path) -> sqlite3.Connection:
+    """Open one sidecar-free immutable snapshot after an owner authenticates it."""
+
+    return _connect_workspace(database, read_only=True, immutable=True)
 
 
 def connection_profile(connection: sqlite3.Connection) -> ConnectionProfile:
@@ -382,6 +394,12 @@ def connection_profile(connection: sqlite3.Connection) -> ConnectionProfile:
         busy_timeout_ms=busy_timeout_ms,
         busy_retry_policy=busy_retry_policy,
         trusted_schema=bool(connection.execute("PRAGMA trusted_schema").fetchone()[0]),
+    )
+
+
+def _is_read_only_workspace_snapshot(connection: sqlite3.Connection) -> bool:
+    return isinstance(connection, _WorkspaceConnection) and bool(
+        getattr(connection, "_workspace_read_only_snapshot", False)
     )
 
 
@@ -405,7 +423,7 @@ def verify_connection_profile(connection: sqlite3.Connection) -> ConnectionProfi
         raise WorkspaceSchemaError("foreign key enforcement is disabled")
     if profile.journal_mode != "wal":
         raise WorkspaceSchemaError("workspace database is not in WAL mode")
-    if profile.synchronous != 2:
+    if profile.synchronous != 2 and not _is_read_only_workspace_snapshot(connection):
         raise WorkspaceSchemaError("workspace connection is not synchronous=FULL")
     if not _has_active_busy_retry_profile(profile):
         raise WorkspaceSchemaError(
@@ -839,7 +857,10 @@ def verify_schema_contract(
         if (
             not profile.foreign_keys
             or profile.journal_mode != "delete"
-            or profile.synchronous != 2
+            or (
+                profile.synchronous != 2
+                and not _is_read_only_workspace_snapshot(connection)
+            )
             or not _has_sealed_compatible_busy_retry_profile(profile)
             or profile.trusted_schema
         ):
