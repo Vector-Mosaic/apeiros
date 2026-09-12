@@ -1961,13 +1961,10 @@ def _run_owner_prepare_store_root6_transition(
                 "migration_requires_offline",
                 "Store root6 database inputs must already use standalone DELETE mode",
             )
-        # This cut is intentionally sealed in standalone DELETE mode.  An
-        # ordinary MissionInterface open is a runtime operation and therefore
-        # requires WAL; it cannot authenticate a stopped cut without first
-        # changing the state this owner is about to exchange.  The verified
-        # source BackupSet plus whole-database logical equality below bind the
-        # live Store, including its project, Mission owners, metadata, and
-        # retained rows, without mutating its journal mode.
+        _open_sealed_quiesced_store_root6_source(
+            paths=paths,
+            mission_id=mission_id,
+        )
         if _read_only_logical_digest(live_database) != migration.pre_logical_sha256:
             raise RecoveryError(
                 "migration_source_changed",
