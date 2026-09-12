@@ -997,6 +997,9 @@ class RhMissionCliTests(unittest.TestCase):
             )
             exchange_database.parent.mkdir(exist_ok=True)
             os.replace(fixture.paths.database, exchange_database)
+            target_logical_sha256 = TOOL._read_only_logical_digest(
+                target.path / target.manifest.sqlite_relative_path
+            )
             shutil.copyfile(
                 target.path / target.manifest.sqlite_relative_path,
                 fixture.paths.database,
@@ -1016,7 +1019,7 @@ class RhMissionCliTests(unittest.TestCase):
                 "target_backup_manifest_sha256": (
                     target.manifest.manifest_sha256
                 ),
-                "target_logical_sha256": first["target_logical_sha256"],
+                "target_logical_sha256": target_logical_sha256,
                 "target_project_commit": target.manifest.store.project_commit_id,
                 "target_root_digest": target.manifest.store.project_root_digest,
                 "target_transition_head": target.manifest.store.transition_head,
