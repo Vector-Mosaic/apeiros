@@ -75,6 +75,10 @@ from research_core.mission_interface import (  # noqa: E402
     MissionInterface,
     MissionInterfaceError,
 )
+from research_core.mission_executive import (  # noqa: E402
+    OwnerRevisionRef,
+    prepare_direct_executive_epoch_authorized_event,
+)
 from research_core.mission_frontier import (  # noqa: E402
     commit_strategy_revision,
     prepare_strategy_revision,
