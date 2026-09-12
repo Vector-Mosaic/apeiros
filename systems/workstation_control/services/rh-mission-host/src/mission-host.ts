@@ -3607,6 +3607,9 @@ export class MissionHost {
     }
     this.deferredCheckpointOperationalFailure = null
     if (deferred.errors.length === 0) {
+      if (error instanceof CommittedCheckpointContainmentAttemptError) {
+        throw error
+      }
       throw new GoalEpochMissionConsistencyError(
         'research checkpoint committed before terminal boundary cleanup failed; do not replay the research or checkpoint',
         { cause: error },
@@ -7298,20 +7301,24 @@ export class MissionHost {
     ) {
       this.historicalEpochBindings.set(active.threadId, active.executiveEpochId)
       const recoveryPhase = active.phase === 'pending' ? 'pending' : 'registered'
-      const contained = await this.withBoundary(
-        active.workspaceRoot,
-        (boundary) => this.containActive(
-          boundary,
-          'owner_checkpoint',
-          'owner_checkpoint',
-          {
-            phase: recoveryPhase,
-            expectedObjective: active.objective,
-          },
-        ),
-        signal,
-      )
-      return { reconstruction: contained.reconstruction, suspension: null }
+      try {
+        const contained = await this.withBoundary(
+          active.workspaceRoot,
+          (boundary) => this.containActive(
+            boundary,
+            'owner_checkpoint',
+            'owner_checkpoint',
+            {
+              phase: recoveryPhase,
+              expectedObjective: active.objective,
+            },
+          ),
+          signal,
+        )
+        return { reconstruction: contained.reconstruction, suspension: null }
+      } catch (error) {
+        throw new CommittedCheckpointContainmentAttemptError(error)
+      }
     }
     if (active.phase === 'suspended') {
       throw new Error('suspended Goal must use the explicit resume lifecycle')
