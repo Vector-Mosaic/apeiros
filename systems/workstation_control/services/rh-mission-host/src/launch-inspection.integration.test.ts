@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { ModuleKind, ScriptTarget, transpileModule } from 'typescript'
 
 import { PINNED_MODEL_CATALOG_RELATIVE_PATH, readMissionHostConfig } from './config.js'
+import type { JsonObject } from './mission-bridge.js'
 import { inspectMissionGoalLaunch, requireMissionHostSnapshot } from './mission-host.js'
 
 const SOURCE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../..')
