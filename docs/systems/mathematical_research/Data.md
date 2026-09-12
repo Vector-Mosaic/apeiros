@@ -551,14 +551,42 @@ exact source workspace, and external reconciliation facts. A repeated rebackup
 after a crash retains one stable operation-owner identity and exact abandoned
 lease history.
 
-The accepted ASR-0A checkpoint-source owner takes its database cut after a
-Continuation Checkpoint and before the successor writer is claimed. The
-accepted Host/Store route briefly quiesces writer acquisition, durably copies
-only `workspace.sqlite3`, publishes the newest unclaimed source, and then uses
-the ordinary successor claim path to reacquire writer authority. Full Store
-audit, CAS traversal, BackupSet creation, transfer, encryption, and portable
-verification occur later against the frozen copy and never extend that writer
-handoff. Handoff cost is proportional to database bytes, not constant.
+The accepted ASR-0A checkpoint-source owner acts only after the Continuation
+Checkpoint has committed. It first attempts the existing source-operation lease
+nonblockingly. On the acquired path, it quiesces the writer, durably copies only
+`workspace.sqlite3`, publishes the newest unclaimed source, and uses the
+ordinary successor claim path to reacquire writer authority. Full Store audit,
+CAS traversal, BackupSet creation, transfer, encryption, and portable
+verification occur later against the frozen copy. That acquired handoff costs
+work proportional to database bytes, not constant work.
+
+After release, the copy requires exact `TRUNCATE` WAL checkpoint completion at
+the expected project/root/authority cut. The owner reads the live main database
+through a verified fixed descriptor and writes through the already-open
+exclusive/no-follow stage descriptor in 1 MiB chunks, so auxiliary memory does
+not grow with database size. It changes only the copied SQLite header's
+read/write version bytes from WAL `2/2` to standalone rollback `1/1`, then
+hashes, completely reads back, and `fsync`s that same descriptor. SQLite does
+not open the stage pathname writable. Unsafe or nonempty `-wal`, `-shm`, or
+`-journal` sidecars fail the source; verified empty sidecars are removed before
+standalone validation and atomic publication.
+
+If acquisition-phase source-operation contention, unavailable database
+measurement, or a failed writer release occurs, the snapshot is skipped only
+when one zero-wait SQLite writer-exclusion transaction proves the same original
+writer and checkpoint cut while exact marker checks reject incomplete takeover.
+That result carries the preserved original lease. This handoff creates,
+replaces, or deletes no source; any concurrent source operation remains
+authoritative for its own slot effect. Published and post-release
+capture-failed results instead carry the safely reacquired successor lease.
+Exactly one of those active-writer proofs exists. Unsafe or unverified ownership
+remains an operational error, but never changes the fact that the checkpoint
+already committed or turns it into a mathematical rejection. Exact current
+checkpoint replay re-proves the same-principal active writer and checkpoint in
+one zero-wait transaction; historical replay does not acquire writer authority.
+An operation-lease teardown failure after a complete source outcome retains that
+outcome only after the same exact active-writer proof; one bounded warning names
+the teardown and original outcome without claiming source-lock release.
 
 The source owner retains at most one replaceable newest unclaimed database copy
 and one immutable claimed copy bound to the existing single ASR pending

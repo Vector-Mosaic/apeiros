@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -114,6 +115,8 @@ from research_core.workspace_schema import (  # noqa: E402
 )
 from research_core.workspace_store import (  # noqa: E402
     CheckpointSourceError,
+    CheckpointSourceFailureWithSafeWriterError,
+    CheckpointSourceOperationTeardownError,
     CheckpointSourceReacquisitionError,
     StaleWriterError,
     WorkspaceIntegrityError,
@@ -739,7 +742,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             expected_project_commit=int(metadata["current_project_commit"]),
             expected_root_digest=str(metadata["current_root_digest"]),
             expected_canonical_authority_digest=self.authority_digest,
-            successor_owner="asr0a-successor-writer",
+            successor_owner=lease.owner,
             successor_creation_basis="test checkpoint-source successor",
             fault_hook=fault_hook,
         )
@@ -968,6 +971,11 @@ class WorkspaceRecoveryTests(unittest.TestCase):
         assert first.source is not None
         first_path = first.source.path
         first_incarnation = first.source.source_incarnation
+        with first_path.open("rb") as checkpoint_source:
+            self.assertEqual(checkpoint_source.read(16), b"SQLite format 3\x00")
+            self.assertEqual(checkpoint_source.read(4)[2:4], b"\x01\x01")
+        self.assertFalse(first_path.with_name(first_path.name + "-wal").exists())
+        self.assertFalse(first_path.with_name(first_path.name + "-shm").exists())
 
         second = self.publish_checkpoint_source(first.successor_lease, checkpoint)
         try:
@@ -1072,7 +1080,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
 
         def fail_after_quiesce(phase, _path, _value):
             if phase == "after_checkpoint_source_quiesce":
-                raise RuntimeError("forced capture failure")
+                raise OSError(errno.EIO, "forced capture failure")
 
         handoff = self.publish_checkpoint_source(
             lease,
@@ -1108,6 +1116,522 @@ class WorkspaceRecoveryTests(unittest.TestCase):
         finally:
             self.release_writer(handoff.successor_lease)
 
+    def test_checkpoint_source_contention_skips_snapshot_and_preserves_writer(
+        self,
+    ) -> None:
+        observer = CaptureWorkspaceObserver()
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        first = self.publish_checkpoint_source(lease, checkpoint)
+        self.assertEqual(first.status, "published")
+        self.assertIsNotNone(first.source)
+        self.assertIsNotNone(first.successor_lease)
+        assert first.source is not None
+        assert first.successor_lease is not None
+        prior_source_bytes = first.source.path.read_bytes()
+        prior_source_incarnation = first.source.source_incarnation
+        prior_source_projection = self.store.inspect_checkpoint_source_preflight(
+            mission_id=self.mission_id,
+            pending_claim_id=None,
+        )["unclaimed_source"]
+
+        self.store = WorkspaceStore.open(
+            self.paths,
+            expected_project_id=self.project_id,
+            observer=observer,
+        )
+        contender = WorkspaceStore.open(
+            self.paths,
+            expected_project_id=self.project_id,
+        )
+        metadata_before = self.store.read_metadata()
+        with contender._checkpoint_source_operation() as operation_acquired:
+            self.assertTrue(operation_acquired)
+            skipped = self.publish_checkpoint_source(
+                first.successor_lease,
+                checkpoint,
+            )
+
+        self.assertEqual(skipped.status, "snapshot_skipped_writer_preserved")
+        self.assertTrue(skipped.checkpoint_completed)
+        self.assertIsNone(skipped.source)
+        self.assertIsNone(skipped.successor_lease)
+        self.assertEqual(skipped.preserved_lease, first.successor_lease)
+        self.assertEqual(skipped.capture_failure_code, "checkpoint_source_busy")
+        self.assertEqual(
+            self.store.read_metadata()["current_writer_epoch"],
+            metadata_before["current_writer_epoch"],
+        )
+        self.assertEqual(first.source.path.read_bytes(), prior_source_bytes)
+        unchanged = self.store.inspect_checkpoint_source_preflight(
+            mission_id=self.mission_id,
+            pending_claim_id=None,
+        )
+        self.assertEqual(unchanged["unclaimed_source"], prior_source_projection)
+        warning = [
+            event
+            for event in observer.events
+            if event.kind is EventKind.BACKUP_CHANGED
+            and event.attributes.get("status")
+            == "checkpoint_source_snapshot_skipped_writer_preserved"
+        ]
+        self.assertEqual(len(warning), 1)
+        self.assertEqual(
+            warning[0].attributes["reason_code"],
+            "checkpoint_source_busy",
+        )
+
+        retried = self.publish_checkpoint_source(
+            first.successor_lease,
+            checkpoint,
+        )
+        try:
+            self.assertEqual(retried.status, "published")
+            self.assertIsNotNone(retried.source)
+            assert retried.source is not None
+            self.assertNotEqual(
+                retried.source.source_incarnation,
+                prior_source_incarnation,
+            )
+        finally:
+            self.assertIsNotNone(retried.successor_lease)
+            assert retried.successor_lease is not None
+            self.release_writer(retried.successor_lease)
+
+    def test_checkpoint_source_measurement_failure_preserves_original_writer(
+        self,
+    ) -> None:
+        observer = CaptureWorkspaceObserver()
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        self.store = WorkspaceStore.open(
+            self.paths,
+            expected_project_id=self.project_id,
+            observer=observer,
+        )
+        with patch.object(
+            self.store,
+            "_checkpoint_source_database_bytes",
+            side_effect=OSError(errno.EIO, "forced database measurement failure"),
+        ):
+            skipped = self.publish_checkpoint_source(lease, checkpoint)
+
+        try:
+            self.assertEqual(skipped.status, "snapshot_skipped_writer_preserved")
+            self.assertEqual(
+                skipped.capture_failure_code,
+                "checkpoint_source_measurement_unavailable",
+            )
+            self.assertIsNone(skipped.database_bytes)
+            self.assertEqual(skipped.preserved_lease, lease)
+            self.assertEqual(
+                self.store.read_metadata()["current_writer_epoch"],
+                lease.epoch,
+            )
+            warnings = [
+                event
+                for event in observer.events
+                if event.kind is EventKind.BACKUP_CHANGED
+            ]
+            self.assertEqual(len(warnings), 1)
+            self.assertEqual(
+                warnings[0].attributes["status"],
+                "checkpoint_source_snapshot_skipped_writer_preserved",
+            )
+            self.assertEqual(
+                warnings[0].attributes["reason_code"],
+                "checkpoint_source_measurement_unavailable",
+            )
+            self.assertNotIn("byte_count", warnings[0].attributes)
+        finally:
+            self.release_writer(lease)
+
+    def test_checkpoint_source_release_failure_requires_exact_writer_readback(
+        self,
+    ) -> None:
+        observer = CaptureWorkspaceObserver()
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        self.store = WorkspaceStore.open(
+            self.paths,
+            expected_project_id=self.project_id,
+            observer=observer,
+        )
+        with patch.object(
+            self.store,
+            "release_writer",
+            side_effect=RuntimeError("forced pre-release failure"),
+        ):
+            skipped = self.publish_checkpoint_source(lease, checkpoint)
+        try:
+            self.assertEqual(skipped.status, "snapshot_skipped_writer_preserved")
+            self.assertEqual(
+                skipped.capture_failure_code,
+                "checkpoint_source_writer_release_failed",
+            )
+            self.assertEqual(skipped.preserved_lease, lease)
+            self.assertEqual(
+                self.store.read_metadata()["current_writer_epoch"],
+                lease.epoch,
+            )
+            warnings = [
+                event
+                for event in observer.events
+                if event.kind is EventKind.BACKUP_CHANGED
+            ]
+            self.assertEqual(len(warnings), 1)
+            self.assertEqual(
+                warnings[0].attributes["status"],
+                "checkpoint_source_snapshot_skipped_writer_preserved",
+            )
+            self.assertEqual(
+                warnings[0].attributes["reason_code"],
+                "checkpoint_source_writer_release_failed",
+            )
+            self.assertGreater(int(warnings[0].attributes["byte_count"]), 0)
+        finally:
+            self.release_writer(lease)
+
+    def test_checkpoint_source_committed_release_failure_is_not_preserved(self) -> None:
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        release_writer = self.store.release_writer
+
+        def release_then_fail(*args, **kwargs):
+            release_writer(*args, **kwargs)
+            raise RuntimeError("forced ambiguous release response")
+
+        with patch.object(
+            self.store,
+            "release_writer",
+            side_effect=release_then_fail,
+        ):
+            with self.assertRaises(CheckpointSourceError) as captured:
+                self.publish_checkpoint_source(lease, checkpoint)
+        self.assertEqual(
+            captured.exception.code,
+            "checkpoint_source_writer_state_unverified",
+        )
+        metadata = self.store.read_metadata()
+        self.assertEqual(metadata["lifecycle"], "quiesced")
+        self.assertIsNone(metadata["current_writer_epoch"])
+
+    def test_checkpoint_source_published_validation_failure_retains_publication(
+        self,
+    ) -> None:
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        with patch.object(
+            self.store,
+            "_require_checkpoint_source_safe_in_live_store",
+            side_effect=CheckpointSourceError(
+                "checkpoint_source_invalid",
+                "forced published-source validation failure",
+            ),
+        ):
+            with self.assertRaises(
+                CheckpointSourceFailureWithSafeWriterError
+            ) as captured:
+                self.publish_checkpoint_source(lease, checkpoint)
+
+        self.assertEqual(captured.exception.code, "checkpoint_source_invalid")
+        self.assertIsNotNone(captured.exception.published_source)
+        self.assertEqual(
+            captured.exception.published_source.checkpoint_id,
+            checkpoint.document["checkpoint_id"],
+        )
+        successor = self.store.reissue_writer_lease(attest_current_principal())
+        self.assertGreater(successor.epoch, lease.epoch)
+        self.release_writer(successor)
+
+    def test_checkpoint_source_ambiguous_successor_claim_reissues_exact_writer(
+        self,
+    ) -> None:
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        claim_writer = self.store._claim_writer_without_checkpoint_source_lock
+
+        def claim_then_fail(*args, **kwargs):
+            claim_writer(*args, **kwargs)
+            raise RuntimeError("forced successor acknowledgement failure")
+
+        with patch.object(
+            self.store,
+            "_claim_writer_without_checkpoint_source_lock",
+            side_effect=claim_then_fail,
+        ):
+            handoff = self.publish_checkpoint_source(lease, checkpoint)
+
+        self.assertEqual(handoff.status, "published")
+        self.assertIsNotNone(handoff.source)
+        self.assertIsNotNone(handoff.successor_lease)
+        assert handoff.successor_lease is not None
+        self.assertEqual(handoff.successor_lease.epoch, lease.epoch + 1)
+        self.assertEqual(
+            self.store.read_metadata()["current_writer_epoch"],
+            handoff.successor_lease.epoch,
+        )
+        self.release_writer(handoff.successor_lease)
+
+    def test_checkpoint_source_capture_failure_survives_ambiguous_successor_claim(
+        self,
+    ) -> None:
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        claim_writer = self.store._claim_writer_without_checkpoint_source_lock
+
+        def claim_then_fail(*args, **kwargs):
+            claim_writer(*args, **kwargs)
+            raise RuntimeError("forced successor acknowledgement failure")
+
+        def fail_capture(step, _path, _payload):
+            if step == "after_checkpoint_source_quiesce":
+                raise OSError(errno.EIO, "forced checkpoint-source capture failure")
+
+        with patch.object(
+            self.store,
+            "_claim_writer_without_checkpoint_source_lock",
+            side_effect=claim_then_fail,
+        ):
+            handoff = self.publish_checkpoint_source(
+                lease,
+                checkpoint,
+                fault_hook=fail_capture,
+            )
+
+        self.assertEqual(handoff.status, "capture_failed_writer_reacquired")
+        self.assertIsNone(handoff.source)
+        self.assertEqual(
+            handoff.capture_failure_code,
+            "checkpoint_source_capture_failed",
+        )
+        self.assertIsNotNone(handoff.successor_lease)
+        assert handoff.successor_lease is not None
+        self.assertEqual(handoff.successor_lease.epoch, lease.epoch + 1)
+        self.assertEqual(
+            self.store.read_metadata()["current_writer_epoch"],
+            handoff.successor_lease.epoch,
+        )
+        self.release_writer(handoff.successor_lease)
+
+    def test_checkpoint_source_operation_teardown_failure_revalidates_writer(
+        self,
+    ) -> None:
+        class FailingExitLease:
+            def __enter__(self):
+                return object()
+
+            def __exit__(self, *_args):
+                raise OSError("forced checkpoint-source lease teardown failure")
+
+        observer = CaptureWorkspaceObserver()
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        self.store = WorkspaceStore.open(
+            self.paths,
+            expected_project_id=self.project_id,
+            observer=observer,
+        )
+        with patch(
+            "research_core.workspace_store.acquire_kernel_lease",
+            return_value=FailingExitLease(),
+        ):
+            handoff = self.publish_checkpoint_source(lease, checkpoint)
+        try:
+            self.assertEqual(handoff.status, "published")
+            self.assertTrue(handoff.checkpoint_completed)
+            self.assertIsNotNone(handoff.source)
+            self.assertIsNotNone(handoff.successor_lease)
+            self.assertEqual(
+                handoff.operation_failure_code,
+                "checkpoint_source_lock_unsafe",
+            )
+            self.assertIsNotNone(handoff.operation_failure_message)
+            warning = [
+                event
+                for event in observer.events
+                if event.kind is EventKind.BACKUP_CHANGED
+            ]
+            self.assertEqual(len(warning), 1)
+            self.assertEqual(
+                warning[0].attributes["status"],
+                "checkpoint_source_operation_teardown_failed_writer_revalidated",
+            )
+            self.assertEqual(
+                warning[0].attributes["reason_code"],
+                "checkpoint_source_published",
+            )
+            self.assertEqual(
+                self.store.read_metadata()["current_writer_epoch"],
+                handoff.successor_lease.epoch,
+            )
+        finally:
+            assert handoff.successor_lease is not None
+            self.release_writer(handoff.successor_lease)
+
+    def test_checkpoint_source_operation_teardown_requires_writer_reproof(
+        self,
+    ) -> None:
+        class FailingExitLease:
+            def __enter__(self):
+                return object()
+
+            def __exit__(self, *_args):
+                raise OSError("forced checkpoint-source lease teardown failure")
+
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        with (
+            patch(
+                "research_core.workspace_store.acquire_kernel_lease",
+                return_value=FailingExitLease(),
+            ),
+            patch.object(
+                self.store,
+                "_checkpoint_source_active_writer_scope",
+                side_effect=StaleWriterError("forced writer reproof failure"),
+            ),
+        ):
+            with self.assertRaises(
+                CheckpointSourceOperationTeardownError
+            ) as captured:
+                self.publish_checkpoint_source(lease, checkpoint)
+        self.assertEqual(captured.exception.code, "checkpoint_source_lock_unsafe")
+        self.assertIsNotNone(captured.exception.published_source)
+        current = self.store.reissue_writer_lease(attest_current_principal())
+        self.release_writer(current)
+
+    def test_checkpoint_source_capture_and_teardown_emit_one_exact_warning(
+        self,
+    ) -> None:
+        class FailingExitLease:
+            def __enter__(self):
+                return object()
+
+            def __exit__(self, *_args):
+                raise OSError("forced checkpoint-source lease teardown failure")
+
+        observer = CaptureWorkspaceObserver()
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        self.store = WorkspaceStore.open(
+            self.paths,
+            expected_project_id=self.project_id,
+            observer=observer,
+        )
+
+        def fail_capture(step, _path, _payload):
+            if step == "after_checkpoint_source_quiesce":
+                raise OSError(errno.EIO, "forced checkpoint-source capture failure")
+
+        with patch(
+            "research_core.workspace_store.acquire_kernel_lease",
+            return_value=FailingExitLease(),
+        ):
+            handoff = self.publish_checkpoint_source(
+                lease,
+                checkpoint,
+                fault_hook=fail_capture,
+            )
+        try:
+            self.assertEqual(handoff.status, "capture_failed_writer_reacquired")
+            self.assertIsNone(handoff.source)
+            self.assertIsNotNone(handoff.successor_lease)
+            self.assertEqual(
+                handoff.capture_failure_code,
+                "checkpoint_source_capture_failed",
+            )
+            self.assertEqual(
+                handoff.operation_failure_code,
+                "checkpoint_source_lock_unsafe",
+            )
+            warning = [
+                event
+                for event in observer.events
+                if event.kind is EventKind.BACKUP_CHANGED
+            ]
+            self.assertEqual(len(warning), 1)
+            self.assertEqual(
+                warning[0].attributes["status"],
+                "checkpoint_source_operation_teardown_failed_writer_revalidated",
+            )
+            self.assertEqual(
+                warning[0].attributes["reason_code"],
+                "checkpoint_source_capture_failed",
+            )
+        finally:
+            assert handoff.successor_lease is not None
+            self.release_writer(handoff.successor_lease)
+
+    def test_checkpoint_source_integrity_and_teardown_preserve_both_failures(
+        self,
+    ) -> None:
+        class FailingExitLease:
+            def __enter__(self):
+                return object()
+
+            def __exit__(self, *_args):
+                raise OSError("forced checkpoint-source lease teardown failure")
+
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        with (
+            patch(
+                "research_core.workspace_store.acquire_kernel_lease",
+                return_value=FailingExitLease(),
+            ),
+            patch.object(
+                self.store,
+                "_require_checkpoint_source_safe_in_live_store",
+                side_effect=CheckpointSourceError(
+                    "checkpoint_source_invalid",
+                    "forced published-source integrity failure",
+                ),
+            ),
+        ):
+            with self.assertRaises(
+                CheckpointSourceFailureWithSafeWriterError
+            ) as captured:
+                self.publish_checkpoint_source(lease, checkpoint)
+
+        failure = captured.exception
+        self.assertEqual(failure.code, "checkpoint_source_invalid")
+        self.assertIsNotNone(failure.published_source)
+        self.assertTrue(failure.writer_reacquired)
+        self.assertEqual(
+            failure.operation_failure_code,
+            "checkpoint_source_lock_unsafe",
+        )
+        self.assertIn("teardown", failure.operation_failure_message)
+        self.assertEqual(
+            self.store.read_metadata()["current_writer_epoch"],
+            failure.successor_lease.epoch,
+        )
+        self.release_writer(failure.successor_lease)
+
+    def test_checkpoint_source_writer_corruption_is_never_a_safe_failure(
+        self,
+    ) -> None:
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+
+        def corrupt_writer_then_reject(_source):
+            with self.store._connection() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute(
+                    "UPDATE writer_epoch SET row_digest = ? "
+                    "WHERE epoch = (SELECT current_writer_epoch FROM "
+                    "workspace_metadata WHERE singleton = 1)",
+                    ("0" * 64,),
+                )
+                connection.execute("COMMIT")
+            raise CheckpointSourceError(
+                "checkpoint_source_invalid",
+                "forced source rejection after writer corruption",
+            )
+
+        with patch.object(
+            self.store,
+            "_require_checkpoint_source_safe_in_live_store",
+            side_effect=corrupt_writer_then_reject,
+        ):
+            with self.assertRaises(CheckpointSourceReacquisitionError) as captured:
+                self.publish_checkpoint_source(lease, checkpoint)
+
+        self.assertEqual(
+            captured.exception.capture_failure_code,
+            "checkpoint_source_invalid",
+        )
+        self.assertIsNotNone(captured.exception.published_source)
+
     def test_checkpoint_source_reacquisition_failure_is_fatal_after_checkpoint(
         self,
     ) -> None:
@@ -1126,6 +1650,83 @@ class WorkspaceRecoveryTests(unittest.TestCase):
         self.assertIsNotNone(
             self.store.read_continuation_checkpoint(executive_epoch_id=self.epoch_id)
         )
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX replacement semantics")
+    def test_checkpoint_source_stage_replacement_cannot_redirect_sqlite_backup(
+        self,
+    ) -> None:
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        external = self.root / "external-stage-target.sqlite3"
+        connection = sqlite3.connect(external, isolation_level=None)
+        try:
+            connection.execute("CREATE TABLE sentinel(value TEXT NOT NULL)")
+            connection.execute("INSERT INTO sentinel(value) VALUES ('preserve')")
+        finally:
+            connection.close()
+        original_digest = hashlib.sha256(external.read_bytes()).hexdigest()
+        stage = self.paths.recovery / ".checkpoint-source-stage.sqlite3"
+        detached = self.root / "detached-checkpoint-source-stage.sqlite3"
+        original_connect = sqlite3.connect
+        redirected_stage_opened = False
+
+        def replace_stage_before_sqlite_open(step, path, _payload):
+            if step == "after_checkpoint_source_stage_create_before_sqlite_open":
+                path.replace(detached)
+                os.link(external, path)
+
+        def restore_stage_after_redirected_sqlite_open(database, *args, **kwargs):
+            nonlocal redirected_stage_opened
+            raw_database = os.fspath(database)
+            redirected = (
+                raw_database == os.fspath(stage)
+                or stage.absolute().as_uri() in raw_database
+            )
+            connection = original_connect(database, *args, **kwargs)
+            if redirected:
+                redirected_stage_opened = True
+                stage.unlink()
+                detached.replace(stage)
+            return connection
+
+        failure = None
+        try:
+            with patch.object(
+                sqlite3,
+                "connect",
+                side_effect=restore_stage_after_redirected_sqlite_open,
+            ):
+                with self.assertRaises(
+                    CheckpointSourceFailureWithSafeWriterError
+                ) as captured:
+                    self.publish_checkpoint_source(
+                        lease,
+                        checkpoint,
+                        fault_hook=replace_stage_before_sqlite_open,
+                    )
+            failure = captured.exception
+            self.assertEqual(failure.code, "checkpoint_source_path_unsafe")
+            self.assertIsNone(failure.published_source)
+            self.assertTrue(failure.writer_reacquired)
+            self.assertFalse(redirected_stage_opened)
+            self.assertEqual(
+                hashlib.sha256(external.read_bytes()).hexdigest(),
+                original_digest,
+            )
+            verification = sqlite3.connect(external, isolation_level=None)
+            try:
+                self.assertEqual(
+                    verification.execute("SELECT value FROM sentinel").fetchone()[0],
+                    "preserve",
+                )
+            finally:
+                verification.close()
+        finally:
+            if stage.exists() or stage.is_symlink():
+                stage.unlink()
+            if detached.exists():
+                detached.unlink()
+            if failure is not None:
+                self.release_writer(failure.successor_lease)
 
     def test_checkpoint_source_rejects_hardlinks_before_claim_finalize_or_publish(
         self,
@@ -1192,21 +1793,24 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             if phase == "after_checkpoint_source_copy_before_publish":
                 os.link(path, stage_link)
 
-        handoff = self.publish_checkpoint_source(
-            current_lease,
-            checkpoint,
-            fault_hook=link_stage,
-        )
+        with self.assertRaises(
+            CheckpointSourceFailureWithSafeWriterError
+        ) as unsafe_source:
+            self.publish_checkpoint_source(
+                current_lease,
+                checkpoint,
+                fault_hook=link_stage,
+            )
         try:
-            self.assertEqual(handoff.status, "capture_failed_writer_reacquired")
             self.assertEqual(
-                handoff.capture_failure_code,
+                unsafe_source.exception.code,
                 "checkpoint_source_path_unsafe",
             )
+            self.assertIsNotNone(unsafe_source.exception.successor_lease)
         finally:
             if stage_link.exists():
                 stage_link.unlink()
-            self.release_writer(handoff.successor_lease)
+            self.release_writer(unsafe_source.exception.successor_lease)
 
     def test_portable_restore_revalidates_without_original_workspace_paths(self) -> None:
         successor, _checkpoint, _claimed, backup, _report = (

@@ -74,6 +74,7 @@ from research_core.mission_operation_contract import (  # noqa: E402
     validate_semantic_result,
 )
 from research_core.mission_interface import (  # noqa: E402
+    CheckpointCommittedSourceHandoffError,
     MissionInterface,
     MissionInterfaceError,
 )
@@ -193,10 +194,27 @@ MISSION_SEED_RELATIVE_PATH = Path(
 )
 _FULL_GIT_COMMIT = re.compile(r"^[0-9a-f]{40}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
-_CHECKPOINT_SOURCE_WARNING_CODE = (
-    "checkpoint_source_capture_failed_writer_reacquired"
+_CHECKPOINT_SOURCE_WARNING_CODES = frozenset(
+    {
+        "checkpoint_source_capture_failed_writer_reacquired",
+        "checkpoint_source_operation_teardown_failed_writer_revalidated",
+        "checkpoint_source_snapshot_skipped_writer_preserved",
+    }
 )
-_CHECKPOINT_SOURCE_REASON_CODE = re.compile(r"^[a-z0-9_]{1,128}$")
+_CHECKPOINT_SOURCE_PRESERVED_WRITER_REASONS = frozenset(
+    {
+        "checkpoint_source_busy",
+        "checkpoint_source_measurement_unavailable",
+        "checkpoint_source_writer_release_failed",
+    }
+)
+_CHECKPOINT_SOURCE_TEARDOWN_REASONS = frozenset(
+    {
+        "checkpoint_source_published",
+        "checkpoint_source_capture_failed",
+        *_CHECKPOINT_SOURCE_PRESERVED_WRITER_REASONS,
+    }
+)
 
 _CLI_PROJECTION = deep_thaw(project_cli_operations())
 _CLI_ITEMS_BY_VERB = {
@@ -3793,23 +3811,48 @@ def _checkpoint_source_capture_warning(
         event
         for event in observer.events
         if event.kind is EventKind.BACKUP_CHANGED
-        and event.attributes.get("status") == _CHECKPOINT_SOURCE_WARNING_CODE
+        and event.attributes.get("status") in _CHECKPOINT_SOURCE_WARNING_CODES
     )
     if not matching:
         return None
     if len(matching) != 1:
         return None
     attributes = matching[0].attributes
+    warning_code = attributes.get("status")
     reason_code = attributes.get("reason_code")
     database_bytes = attributes.get("byte_count")
     duration_seconds = attributes.get("duration_seconds")
+    reason_code_valid = (
+        warning_code == "checkpoint_source_capture_failed_writer_reacquired"
+        and reason_code == "checkpoint_source_capture_failed"
+    ) or (
+        warning_code == "checkpoint_source_snapshot_skipped_writer_preserved"
+        and reason_code in _CHECKPOINT_SOURCE_PRESERVED_WRITER_REASONS
+    ) or (
+        warning_code
+        == "checkpoint_source_operation_teardown_failed_writer_revalidated"
+        and reason_code in _CHECKPOINT_SOURCE_TEARDOWN_REASONS
+    )
+    nullable_measurement = warning_code == (
+        "checkpoint_source_snapshot_skipped_writer_preserved"
+    ) or (
+        warning_code
+        == "checkpoint_source_operation_teardown_failed_writer_revalidated"
+        and reason_code in _CHECKPOINT_SOURCE_PRESERVED_WRITER_REASONS
+    )
+    database_measurement_valid = (
+        database_bytes is None and nullable_measurement
+    ) or (
+        isinstance(database_bytes, int)
+        and not isinstance(database_bytes, bool)
+        and 0 < database_bytes < 1 << 53
+    )
     if (
-        not isinstance(reason_code, str)
-        or _CHECKPOINT_SOURCE_REASON_CODE.fullmatch(reason_code) is None
-        or isinstance(database_bytes, bool)
-        or not isinstance(database_bytes, int)
-        or database_bytes <= 0
-        or database_bytes >= 1 << 53
+        not isinstance(warning_code, str)
+        or warning_code not in _CHECKPOINT_SOURCE_WARNING_CODES
+        or not isinstance(reason_code, str)
+        or not reason_code_valid
+        or not database_measurement_valid
         or isinstance(duration_seconds, bool)
         or not isinstance(duration_seconds, (int, float))
         or not math.isfinite(float(duration_seconds))
@@ -3820,7 +3863,7 @@ def _checkpoint_source_capture_warning(
     if handoff_elapsed_ms < 0 or handoff_elapsed_ms >= 1 << 53:
         return None
     return {
-        "code": _CHECKPOINT_SOURCE_WARNING_CODE,
+        "code": warning_code,
         "reason_code": reason_code,
         "database_bytes": database_bytes,
         "handoff_elapsed_ms": handoff_elapsed_ms,
@@ -3997,6 +4040,40 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         emit(payload)
         return 0
+    except CheckpointCommittedSourceHandoffError as exc:
+        checkpoint = deep_thaw(exc.checkpoint)
+        payload = _result(
+            status="error",
+            verb=verb,
+            summary=(
+                "Research checkpoint committed, but post-commit operational "
+                "handling failed."
+            ),
+            data={
+                "canonical_effect": "none",
+                "mathematical_effect": "none",
+                "checkpoint_completed": True,
+                "checkpoint": checkpoint,
+                "source_publication_state": exc.source_publication_state,
+                "source_handoff_failure_code": exc.reason_code,
+                "continuation_safety": exc.continuation_safety,
+            },
+            errors=[
+                {
+                    "code": exc.code,
+                    "reason_code": exc.reason_code,
+                    "message": str(exc),
+                    "checkpoint_completed": True,
+                    "checkpoint_id": checkpoint["checkpoint_id"],
+                    "executive_epoch_id": checkpoint["executive_epoch_id"],
+                    "checkpoint_state": checkpoint["state"],
+                    "source_publication_state": exc.source_publication_state,
+                    "continuation_safety": exc.continuation_safety,
+                }
+            ],
+        )
+        emit(payload)
+        return 1
     except (MissionInterfaceError, MissionOperationContractError) as exc:
         payload = _result(
             status="error",

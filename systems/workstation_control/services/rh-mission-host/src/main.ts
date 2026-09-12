@@ -10,7 +10,11 @@ import {
   acquireRuntimeLock,
   readMissionHostConfigFromEnvironment,
 } from './config.js'
-import { MissionBridgeError, PythonMissionBridge } from './mission-bridge.js'
+import {
+  CheckpointCommittedSourceHandoffBridgeError,
+  MissionBridgeError,
+  PythonMissionBridge,
+} from './mission-bridge.js'
 import { MissionLaunchCompatibilityError } from './launch-compatibility.js'
 import { MissionExecutionObserver, observeMissionProcessSource } from './execution-observer.js'
 import { createLogger } from '../../../packages/codex-thread-core/dist/logger.js'
@@ -146,6 +150,41 @@ function stderrTailLogFields(value: string): Record<string, unknown> {
   }
 }
 
+function checkpointSourceHandoffLogFields(error: unknown): Record<string, unknown> {
+  const failure = error instanceof CheckpointCommittedSourceHandoffBridgeError
+    ? error
+    : error instanceof Error && error.cause instanceof CheckpointCommittedSourceHandoffBridgeError
+      ? error.cause
+      : null
+  if (failure === null) return {}
+  const checkpointId = failure.checkpoint.checkpoint_id
+  const executiveEpochId = failure.checkpoint.executive_epoch_id
+  const checkpointState = failure.checkpoint.state
+  if (
+    typeof checkpointId !== 'string' ||
+    !/^checkpoint:[0-9a-f]{64}$/.test(checkpointId) ||
+    typeof executiveEpochId !== 'string' ||
+    !/^epoch:[0-9a-f]{64}$/.test(executiveEpochId) ||
+    checkpointState !== 'checkpointed' ||
+    !['unknown', 'published'].includes(failure.sourcePublicationState) ||
+    !['safe', 'unsafe', 'unverified'].includes(failure.continuationSafety) ||
+    !/^[a-z][a-z0-9_]{0,127}$/.test(failure.sourceHandoffFailureCode)
+  ) {
+    return {}
+  }
+  return {
+    checkpoint_source_handoff: {
+      checkpoint_completed: true,
+      checkpoint_id: checkpointId,
+      executive_epoch_id: executiveEpochId,
+      checkpoint_state: checkpointState,
+      source_publication_state: failure.sourcePublicationState,
+      source_handoff_failure_code: failure.sourceHandoffFailureCode,
+      continuation_safety: failure.continuationSafety,
+    },
+  }
+}
+
 export function serializeErrorForLog(error: unknown): Record<string, unknown> {
   if (error instanceof AggregateError) {
     return {
@@ -171,6 +210,7 @@ export function serializeErrorForLog(error: unknown): Record<string, unknown> {
       },
       owner_error_count: error.ownerErrors.length,
       owner_error_codes: ownerErrorCodes,
+      ...checkpointSourceHandoffLogFields(error),
     }
   }
   if (error instanceof MissionLaunchCompatibilityError) {
@@ -181,6 +221,7 @@ export function serializeErrorForLog(error: unknown): Record<string, unknown> {
     ...(error instanceof Error && errorClassForLog(error) !== 'Error'
       ? { error_class: errorClassForLog(error), ...jsonRpcErrorFieldsForLog(error) }
       : {}),
+    ...checkpointSourceHandoffLogFields(error),
   }
 }
 

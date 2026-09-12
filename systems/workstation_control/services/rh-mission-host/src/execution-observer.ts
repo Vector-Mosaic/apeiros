@@ -177,6 +177,10 @@ export class MissionExecutionObserver {
     warning: CheckpointSourceFailureWarning,
     binding: SemanticOperationBinding,
   ): RhObservationPosition {
+    const writerPreserved =
+      warning.code === 'checkpoint_source_snapshot_skipped_writer_preserved'
+    const operationTeardownFailed =
+      warning.code === 'checkpoint_source_operation_teardown_failed_writer_revalidated'
     return this.observe({
       identity: {
         root_thread_id: binding.rootThreadId,
@@ -192,7 +196,11 @@ export class MissionExecutionObserver {
       phase: 'processed',
       caused_by: null,
       kind: 'error',
-      summary: 'Checkpoint completed but its backup source was not published',
+      summary: operationTeardownFailed
+        ? 'Checkpoint completed; source-operation teardown failed after the active writer was revalidated'
+        : writerPreserved
+          ? 'Checkpoint completed; this snapshot was skipped and the existing writer was preserved'
+          : 'Checkpoint completed; no usable new backup source was reported',
       details: {
         code: warning.code,
         actual: warning.reason_code,

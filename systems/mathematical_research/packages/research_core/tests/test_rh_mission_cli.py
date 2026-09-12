@@ -1939,7 +1939,7 @@ class RhMissionCliTests(unittest.TestCase):
                             "status": (
                                 "checkpoint_source_capture_failed_writer_reacquired"
                             ),
-                            "reason_code": "checkpoint_source_publication_failed",
+                            "reason_code": "checkpoint_source_capture_failed",
                             "byte_count": 4096,
                             "duration_seconds": 0.007,
                         },
@@ -1993,7 +1993,7 @@ class RhMissionCliTests(unittest.TestCase):
             [
                 {
                     "code": "checkpoint_source_capture_failed_writer_reacquired",
-                    "reason_code": "checkpoint_source_publication_failed",
+                    "reason_code": "checkpoint_source_capture_failed",
                     "database_bytes": 4096,
                     "handoff_elapsed_ms": 7,
                 }
@@ -2008,13 +2008,43 @@ class RhMissionCliTests(unittest.TestCase):
                 environment=ObservationEnvironment.PROD,
                 attributes={
                     "status": "checkpoint_source_capture_failed_writer_reacquired",
-                    "reason_code": "checkpoint_source_publication_failed",
+                    "reason_code": "checkpoint_source_capture_failed",
                     "byte_count": 1 << 53,
                     "duration_seconds": 0.007,
                 },
             )
         )
         self.assertIsNone(TOOL._checkpoint_source_capture_warning(unsafe_observer))
+        teardown_observer = TOOL.CaptureWorkspaceObserver()
+        teardown_observer.emit_event(
+            StructuredEvent(
+                kind=EventKind.BACKUP_CHANGED,
+                occurred_at="2026-09-12T12:00:02Z",
+                level=ObservationLevel.WARN,
+                environment=ObservationEnvironment.PROD,
+                attributes={
+                    "status": (
+                        "checkpoint_source_operation_teardown_failed_"
+                        "writer_revalidated"
+                    ),
+                    "reason_code": "checkpoint_source_published",
+                    "byte_count": 4096,
+                    "duration_seconds": 0.009,
+                },
+            )
+        )
+        self.assertEqual(
+            TOOL._checkpoint_source_capture_warning(teardown_observer),
+            {
+                "code": (
+                    "checkpoint_source_operation_teardown_failed_"
+                    "writer_revalidated"
+                ),
+                "reason_code": "checkpoint_source_published",
+                "database_bytes": 4096,
+                "handoff_elapsed_ms": 9,
+            },
+        )
 
     def test_host_bridge_preserves_exact_checkpoint_source_failure_code(self) -> None:
         epoch, epoch_id = _epoch_projection()
@@ -2049,6 +2079,248 @@ class RhMissionCliTests(unittest.TestCase):
                 self.assertEqual(exit_code, 1, result)
                 self.assertEqual(result["warnings"], [])
                 self.assertEqual(result["errors"][0]["code"], failure.code)
+
+    def test_host_bridge_projects_busy_checkpoint_source_as_success_warning(
+        self,
+    ) -> None:
+        from research_core.observability import (
+            EventKind,
+            ObservationEnvironment,
+            ObservationLevel,
+            StructuredEvent,
+        )
+
+        epoch, epoch_id = _epoch_projection()
+        expected = {
+            "schema_version": TOOL.MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
+            "operation": "checkpoint",
+            "status": "completed",
+            "result": {
+                "checkpoint_id": "checkpoint:busy-warning-fixture",
+                "executive_epoch_id": epoch_id,
+                "state": "checkpointed",
+            },
+            "error": None,
+        }
+
+        def opened(*_args: object, **kwargs: object) -> object:
+            observer = kwargs["observer"]
+
+            def checkpoint(
+                _request: object, *, executive_epoch_id: str
+            ) -> dict[str, object]:
+                assert executive_epoch_id == epoch_id
+                observer.emit_event(
+                    StructuredEvent(
+                        kind=EventKind.BACKUP_CHANGED,
+                        occurred_at="2026-09-12T12:00:00Z",
+                        level=ObservationLevel.WARN,
+                        environment=ObservationEnvironment.PROD,
+                        attributes={
+                            "project_id": "project.rh",
+                            "project_commit": 18,
+                            "writer_epoch": 4,
+                            "status": (
+                                "checkpoint_source_snapshot_skipped_writer_preserved"
+                            ),
+                            "reason_code": "checkpoint_source_busy",
+                            "duration_seconds": 0.003,
+                        },
+                    )
+                )
+                return expected
+
+            return SimpleNamespace(
+                current_epoch=lambda: epoch,
+                execute_semantic_operation=checkpoint,
+            )
+
+        bridge = _bridge_request(
+            "execute_semantic_operation",
+            {
+                "request": _request("checkpoint", {}),
+                "binding": {
+                    "rootThreadId": "thread.root",
+                    "executiveEpochId": epoch_id,
+                },
+            },
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            request_path = Path(temporary) / "bridge.json"
+            response_path = Path(temporary) / "bridge-response.json"
+            request_path.write_text(json.dumps(bridge), encoding="utf-8")
+            with patch.object(TOOL.MissionInterface, "open", side_effect=opened):
+                exit_code = TOOL.main(
+                    [
+                        "host-bridge",
+                        "--workspace-root",
+                        "C:\\rh-mission\\workspace",
+                        "--project-id",
+                        "project.rh",
+                        "--mission-id",
+                        "mission.1",
+                        "--request",
+                        str(request_path.resolve()),
+                        "--response",
+                        str(response_path.resolve()),
+                        "--format",
+                        "json",
+                    ]
+                )
+            result = json.loads(response_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(exit_code, 0, result)
+        self.assertEqual(result["data"], expected)
+        self.assertEqual(
+            result["warnings"],
+            [
+                {
+                    "code": "checkpoint_source_snapshot_skipped_writer_preserved",
+                    "reason_code": "checkpoint_source_busy",
+                    "database_bytes": None,
+                    "handoff_elapsed_ms": 3,
+                }
+            ],
+        )
+
+    def test_host_bridge_reports_committed_checkpoint_on_unsafe_handoff(
+        self,
+    ) -> None:
+        epoch, epoch_id = _epoch_projection()
+        completed = {
+            "schema_version": TOOL.MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
+            "operation": "checkpoint",
+            "status": "completed",
+            "result": {
+                "checkpoint_id": "checkpoint:unsafe-handoff-fixture",
+                "executive_epoch_id": epoch_id,
+                "state": "checkpointed",
+            },
+            "error": None,
+        }
+        failure = TOOL.CheckpointCommittedSourceHandoffError(
+            semantic_result=completed,
+            cause=TOOL.CheckpointSourceReacquisitionError(
+                "checkpoint source writer reacquisition failed",
+                capture_failure_code="checkpoint_source_publication_failed",
+                published_source=None,
+            ),
+        )
+        facade = SimpleNamespace(
+            current_epoch=lambda: epoch,
+            execute_semantic_operation=Mock(side_effect=failure),
+        )
+        exit_code, result = self._run_bridge(
+            _bridge_request(
+                "execute_semantic_operation",
+                {
+                    "request": _request("checkpoint", {}),
+                    "binding": {
+                        "rootThreadId": "thread.root",
+                        "executiveEpochId": epoch_id,
+                    },
+                },
+            ),
+            facade,
+        )
+
+        self.assertEqual(exit_code, 1, result)
+        self.assertEqual(result["status"], "error")
+        self.assertTrue(result["data"]["checkpoint_completed"])
+        self.assertEqual(result["data"]["checkpoint"], completed["result"])
+        self.assertEqual(result["data"]["canonical_effect"], "none")
+        self.assertEqual(result["data"]["mathematical_effect"], "none")
+        self.assertEqual(result["data"]["continuation_safety"], "unsafe")
+        self.assertEqual(result["data"]["source_publication_state"], "unknown")
+        self.assertEqual(
+            result["data"]["source_handoff_failure_code"],
+            "checkpoint_source_reacquisition_failed",
+        )
+        self.assertEqual(
+            result["errors"][0]["code"],
+            "checkpoint_committed_source_handoff_failed",
+        )
+        self.assertEqual(
+            result["errors"][0]["reason_code"],
+            "checkpoint_source_reacquisition_failed",
+        )
+        self.assertTrue(result["errors"][0]["checkpoint_completed"])
+        self.assertEqual(
+            result["errors"][0]["checkpoint_id"],
+            completed["result"]["checkpoint_id"],
+        )
+
+        unverified = TOOL.CheckpointCommittedSourceHandoffError(
+            semantic_result=completed,
+            cause=TOOL.CheckpointSourceError(
+                "checkpoint_source_writer_state_unverified",
+                "writer release outcome could not be verified",
+            ),
+        )
+        unverified_facade = SimpleNamespace(
+            current_epoch=lambda: epoch,
+            execute_semantic_operation=Mock(side_effect=unverified),
+        )
+        exit_code, result = self._run_bridge(
+            _bridge_request(
+                "execute_semantic_operation",
+                {
+                    "request": _request("checkpoint", {}),
+                    "binding": {
+                        "rootThreadId": "thread.root",
+                        "executiveEpochId": epoch_id,
+                    },
+                },
+            ),
+            unverified_facade,
+        )
+        self.assertEqual(exit_code, 1, result)
+        self.assertEqual(result["status"], "error")
+        self.assertTrue(result["data"]["checkpoint_completed"])
+        self.assertEqual(result["data"]["checkpoint"], completed["result"])
+        self.assertEqual(result["data"]["continuation_safety"], "unverified")
+        self.assertEqual(
+            result["data"]["source_handoff_failure_code"],
+            "checkpoint_source_writer_state_unverified",
+        )
+
+        safe_cause = TOOL.CheckpointSourceError(
+            "checkpoint_source_invalid",
+            "published source failed exact validation after safe writer reacquisition",
+        )
+        safe_cause.writer_reacquired = True
+        safe_cause.published_source = object()
+        safe = TOOL.CheckpointCommittedSourceHandoffError(
+            semantic_result=completed,
+            cause=safe_cause,
+        )
+        safe_facade = SimpleNamespace(
+            current_epoch=lambda: epoch,
+            execute_semantic_operation=Mock(side_effect=safe),
+        )
+        exit_code, result = self._run_bridge(
+            _bridge_request(
+                "execute_semantic_operation",
+                {
+                    "request": _request("checkpoint", {}),
+                    "binding": {
+                        "rootThreadId": "thread.root",
+                        "executiveEpochId": epoch_id,
+                    },
+                },
+            ),
+            safe_facade,
+        )
+        self.assertEqual(exit_code, 1, result)
+        self.assertEqual(result["status"], "error")
+        self.assertTrue(result["data"]["checkpoint_completed"])
+        self.assertEqual(result["data"]["checkpoint"], completed["result"])
+        self.assertEqual(result["data"]["continuation_safety"], "safe")
+        self.assertEqual(result["data"]["source_publication_state"], "published")
+        self.assertEqual(
+            result["data"]["source_handoff_failure_code"],
+            "checkpoint_source_invalid",
+        )
 
     def test_host_bridge_retains_exact_semantic_validation_location(self) -> None:
         epoch, epoch_id = _epoch_projection()

@@ -105,9 +105,12 @@ export interface SemanticOperationBinding {
 }
 
 export interface CheckpointSourceFailureWarning {
-  readonly code: 'checkpoint_source_capture_failed_writer_reacquired'
+  readonly code:
+    | 'checkpoint_source_capture_failed_writer_reacquired'
+    | 'checkpoint_source_operation_teardown_failed_writer_revalidated'
+    | 'checkpoint_source_snapshot_skipped_writer_preserved'
   readonly reason_code: string
-  readonly database_bytes: number
+  readonly database_bytes: number | null
   readonly handoff_elapsed_ms: number
 }
 
@@ -182,6 +185,43 @@ export class MissionBridgeError extends Error {
   ) {
     super(message)
     this.name = 'MissionBridgeError'
+  }
+}
+
+export class CheckpointCommittedSourceHandoffBridgeError extends MissionBridgeError {
+  constructor(
+    exitCode: number | null,
+    ownerErrors: readonly unknown[],
+    terminationSignal: NodeJS.Signals | null,
+    processDiagnostic: BridgeProcessDiagnostic,
+    readonly checkpoint: JsonObject,
+    readonly continuationSafety: 'safe' | 'unsafe' | 'unverified',
+    readonly sourcePublicationState: 'unknown' | 'published',
+    readonly sourceHandoffFailureCode: string,
+  ) {
+    super(
+      'RH Mission checkpoint committed, but post-commit operational handling requires owner-checkpoint containment; do not replay the research or checkpoint',
+      exitCode,
+      ownerErrors,
+      terminationSignal,
+      processDiagnostic,
+    )
+    this.name = 'CheckpointCommittedSourceHandoffBridgeError'
+  }
+}
+
+export class CheckpointDispositionUnverifiedBridgeError extends MissionBridgeError {
+  constructor(
+    message: string,
+    exitCode: number | null,
+    ownerErrors: readonly unknown[],
+    terminationSignal: NodeJS.Signals | null,
+    processDiagnostic: BridgeProcessDiagnostic,
+    readonly rootThreadId: string,
+    readonly executiveEpochId: string,
+  ) {
+    super(message, exitCode, ownerErrors, terminationSignal, processDiagnostic)
+    this.name = 'CheckpointDispositionUnverifiedBridgeError'
   }
 }
 
@@ -274,6 +314,124 @@ export interface MissionOwnerBridge {
 
 function isRecord(value: unknown): value is JsonObject {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function exactCheckpointInvocation(
+  action: string,
+  payload: JsonObject,
+): Readonly<{ rootThreadId: string; executiveEpochId: string }> | null {
+  const request = isRecord(payload.request) ? payload.request : null
+  const binding = isRecord(payload.binding) ? payload.binding : null
+  if (
+    action !== 'execute_semantic_operation' ||
+    request === null ||
+    Object.keys(request).sort().join(',') !== 'input,operation,schema_version' ||
+    request.schema_version !== 'mathematical_research.mission_semantic_request.v1' ||
+    request.operation !== 'checkpoint' ||
+    !isRecord(request.input) ||
+    Object.keys(request.input).length !== 0 ||
+    binding === null ||
+    Object.keys(binding).sort().join(',') !== 'executiveEpochId,rootThreadId' ||
+    typeof binding.rootThreadId !== 'string' ||
+    binding.rootThreadId.length === 0 ||
+    typeof binding.executiveEpochId !== 'string' ||
+    binding.executiveEpochId.length === 0
+  ) {
+    return null
+  }
+  return {
+    rootThreadId: binding.rootThreadId,
+    executiveEpochId: binding.executiveEpochId,
+  }
+}
+
+function completedCheckpointResult(
+  value: JsonObject,
+  processResult: BridgeCommandResult,
+  action: string,
+  payload: JsonObject,
+): JsonObject | null {
+  const invocation = exactCheckpointInvocation(action, payload)
+  const data = value.data
+  const checkpoint = isRecord(data) && isRecord(data.result) ? data.result : null
+  if (
+    invocation === null ||
+    processResult.exitCode !== 0 ||
+    processResult.terminationSignal !== null ||
+    value.status !== 'ok' ||
+    (value.errors as unknown[]).length !== 0 ||
+    !isRecord(data) ||
+    Object.keys(data).sort().join(',') !== 'error,operation,result,schema_version,status' ||
+    data.schema_version !== 'mathematical_research.mission_semantic_result.v1' ||
+    data.operation !== 'checkpoint' ||
+    data.status !== 'completed' ||
+    data.error !== null ||
+    checkpoint === null ||
+    Object.keys(checkpoint).sort().join(',') !== 'checkpoint_id,executive_epoch_id,state' ||
+    typeof checkpoint.checkpoint_id !== 'string' ||
+    checkpoint.checkpoint_id.length === 0 ||
+    checkpoint.executive_epoch_id !== invocation.executiveEpochId ||
+    checkpoint.state !== 'checkpointed'
+  ) {
+    return null
+  }
+  return checkpoint
+}
+
+function rejectedCheckpointResult(
+  value: JsonObject,
+  processResult: BridgeCommandResult,
+  action: string,
+  payload: JsonObject,
+): JsonObject | null {
+  const invocation = exactCheckpointInvocation(action, payload)
+  const data = value.data
+  const error = isRecord(data) && isRecord(data.error) ? data.error : null
+  const errorKeys = error === null ? [] : Object.keys(error).sort()
+  const requiredErrorKeys = ['code', 'correction', 'failure_scope', 'message', 'property']
+  const checkpointErrors = new Map<string, readonly [string, string, string]>([
+    ['mission_operation_request_invalid', ['request_shape', 'call', 'revise_request']],
+    ['mission_operation_owner_fact_forbidden', ['authority_separation', 'call', 'remove_owner_fact']],
+    ['mission_operation_not_allowed', ['operation_authorization', 'call', 'choose_authorized_operation']],
+    ['mission_operation_state_conflict', ['current_owner_state', 'call', 'refresh_then_rejudge_if_semantics_changed']],
+    ['mission_operation_unavailable', ['interface_availability', 'operation', 'repair_owner_interface']],
+    ['executive_epoch_unavailable', ['executive_authority', 'goal', 'authorize_fresh_goal']],
+    ['mission_authorization_expired', ['mission_authority', 'operation', 'renew_mission_authorization']],
+    ['mission_fenced', ['shared_operational_safety', 'mission', 'owner_reconciliation_required']],
+    ['mission_checkpoint_rejected', ['checkpoint_domain_invariants', 'call', 'continue_epoch_before_checkpoint']],
+  ])
+  const exactError = error === null || typeof error.code !== 'string'
+    ? undefined
+    : checkpointErrors.get(error.code)
+  const errorShapeValid =
+    error !== null &&
+    (errorKeys.join(',') === requiredErrorKeys.join(',') ||
+      errorKeys.join(',') === [...requiredErrorKeys, 'location'].sort().join(',')) &&
+    typeof error.message === 'string' &&
+    error.message.length > 0 &&
+    exactError !== undefined &&
+    error.property === exactError[0] &&
+    error.failure_scope === exactError[1] &&
+    error.correction === exactError[2] &&
+    (!Object.hasOwn(error, 'location') ||
+      (typeof error.location === 'string' && error.location.length > 0))
+  if (
+    invocation === null ||
+    processResult.exitCode !== 0 ||
+    processResult.terminationSignal !== null ||
+    value.status !== 'ok' ||
+    (value.errors as unknown[]).length !== 0 ||
+    !isRecord(data) ||
+    Object.keys(data).sort().join(',') !== 'error,operation,result,schema_version,status' ||
+    data.schema_version !== 'mathematical_research.mission_semantic_result.v1' ||
+    data.operation !== 'checkpoint' ||
+    (data.status !== 'rejected' && data.status !== 'unavailable') ||
+    data.result !== null ||
+    !errorShapeValid
+  ) {
+    return null
+  }
+  return data
 }
 
 const defaultCommandRunner: BridgeCommandRunner = (executable, args, options) =>
@@ -371,7 +529,8 @@ function assertClosedToolResult(
     typeof value.summary !== 'string' ||
     !isRecord(value.data) ||
     !Array.isArray(value.warnings) ||
-    !Array.isArray(value.errors)
+    !Array.isArray(value.errors) ||
+    (value.status === 'ok' && value.errors.length !== 0)
   ) {
     throw new MissionBridgeError(
       'RH Mission bridge emitted the wrong closed result envelope',
@@ -408,6 +567,36 @@ function checkpointSourceFailureWarning(
   const warning = warnings.length === 1 && isRecord(warnings[0]) ? warnings[0] : null
   const expectedKeys = ['code', 'database_bytes', 'handoff_elapsed_ms', 'reason_code']
   const actualKeys = warning === null ? [] : Object.keys(warning).sort()
+  const warningCode = warning?.code
+  const reasonCode = warning?.reason_code
+  const writerPreserved = warningCode === 'checkpoint_source_snapshot_skipped_writer_preserved'
+  const preservedWriterReasons = new Set([
+    'checkpoint_source_busy',
+    'checkpoint_source_measurement_unavailable',
+    'checkpoint_source_writer_release_failed',
+  ])
+  const teardownReasons = new Set([
+    'checkpoint_source_published',
+    'checkpoint_source_capture_failed',
+    ...preservedWriterReasons,
+  ])
+  const warningCodeValid =
+    warningCode === 'checkpoint_source_capture_failed_writer_reacquired' ||
+    warningCode === 'checkpoint_source_operation_teardown_failed_writer_revalidated' ||
+    writerPreserved
+  const reasonCodeValid =
+    (writerPreserved && preservedWriterReasons.has(String(reasonCode))) ||
+    (warningCode === 'checkpoint_source_capture_failed_writer_reacquired' &&
+      reasonCode === 'checkpoint_source_capture_failed') ||
+    (warningCode === 'checkpoint_source_operation_teardown_failed_writer_revalidated' &&
+      teardownReasons.has(String(reasonCode)))
+  const nullableMeasurement =
+    writerPreserved ||
+    (warningCode === 'checkpoint_source_operation_teardown_failed_writer_revalidated' &&
+      preservedWriterReasons.has(String(reasonCode)))
+  const databaseMeasurementValid =
+    (nullableMeasurement && warning?.database_bytes === null) ||
+    (Number.isSafeInteger(warning?.database_bytes) && Number(warning?.database_bytes) > 0)
   if (
     action !== 'execute_semantic_operation' ||
     request === null ||
@@ -438,21 +627,100 @@ function checkpointSourceFailureWarning(
     warning === null ||
     actualKeys.length !== expectedKeys.length ||
     actualKeys.some((key, index) => key !== expectedKeys[index]) ||
-    warning.code !== 'checkpoint_source_capture_failed_writer_reacquired' ||
-    typeof warning.reason_code !== 'string' ||
-    !/^[a-z0-9_]{1,128}$/.test(warning.reason_code) ||
-    !Number.isSafeInteger(warning.database_bytes) ||
-    (warning.database_bytes as number) <= 0 ||
+    !warningCodeValid ||
+    typeof reasonCode !== 'string' ||
+    !reasonCodeValid ||
+    !databaseMeasurementValid ||
     !Number.isSafeInteger(warning.handoff_elapsed_ms) ||
     (warning.handoff_elapsed_ms as number) < 0
   ) {
     throw invalidWarningEnvelope(result)
   }
   return {
-    code: warning.code,
-    reason_code: warning.reason_code,
-    database_bytes: warning.database_bytes as number,
+    code: warningCode as CheckpointSourceFailureWarning['code'],
+    reason_code: reasonCode as string,
+    database_bytes: warning.database_bytes as number | null,
     handoff_elapsed_ms: warning.handoff_elapsed_ms as number,
+  }
+}
+
+function checkpointCommittedSourceHandoffFailure(
+  value: JsonObject,
+  result: BridgeCommandResult,
+  action: string,
+  payload: JsonObject,
+): Readonly<{
+  checkpoint: JsonObject
+  continuationSafety: 'safe' | 'unsafe' | 'unverified'
+  sourcePublicationState: 'unknown' | 'published'
+  sourceHandoffFailureCode: string
+}> | null {
+  const data = value.data
+  const errors = value.errors as unknown[]
+  const error = errors.length === 1 && isRecord(errors[0]) ? errors[0] : null
+  const claimsCommittedCheckpoint = (
+    isRecord(data) && data.checkpoint_completed === true
+  ) || error?.code === 'checkpoint_committed_source_handoff_failed'
+  if (!claimsCommittedCheckpoint) return null
+
+  const request = isRecord(payload.request) ? payload.request : null
+  const binding = isRecord(payload.binding) ? payload.binding : null
+  const checkpoint = isRecord(data) && isRecord(data.checkpoint) ? data.checkpoint : null
+  const dataKeys = isRecord(data) ? Object.keys(data).sort().join(',') : ''
+  const errorKeys = error === null ? '' : Object.keys(error).sort().join(',')
+  const publicationState = isRecord(data) ? data.source_publication_state : null
+  const continuationSafety = isRecord(data) ? data.continuation_safety : null
+  if (
+    action !== 'execute_semantic_operation' ||
+    value.status !== 'error' ||
+    (value.warnings as unknown[]).length !== 0 ||
+    request === null ||
+    Object.keys(request).sort().join(',') !== 'input,operation,schema_version' ||
+    request.schema_version !== 'mathematical_research.mission_semantic_request.v1' ||
+    request.operation !== 'checkpoint' ||
+    !isRecord(request.input) ||
+    Object.keys(request.input).length !== 0 ||
+    binding === null ||
+    Object.keys(binding).sort().join(',') !== 'executiveEpochId,rootThreadId' ||
+    typeof binding.rootThreadId !== 'string' ||
+    binding.rootThreadId.length === 0 ||
+    typeof binding.executiveEpochId !== 'string' ||
+    binding.executiveEpochId.length === 0 ||
+    dataKeys !== 'canonical_effect,checkpoint,checkpoint_completed,continuation_safety,mathematical_effect,source_handoff_failure_code,source_publication_state' ||
+    !isRecord(data) ||
+    data.canonical_effect !== 'none' ||
+    data.mathematical_effect !== 'none' ||
+    data.checkpoint_completed !== true ||
+    !['unknown', 'published'].includes(String(publicationState)) ||
+    !['safe', 'unsafe', 'unverified'].includes(String(continuationSafety)) ||
+    typeof data.source_handoff_failure_code !== 'string' ||
+    !/^[a-z][a-z0-9_]{0,127}$/.test(data.source_handoff_failure_code) ||
+    checkpoint === null ||
+    Object.keys(checkpoint).sort().join(',') !== 'checkpoint_id,executive_epoch_id,state' ||
+    typeof checkpoint.checkpoint_id !== 'string' ||
+    checkpoint.checkpoint_id.length === 0 ||
+    checkpoint.executive_epoch_id !== binding.executiveEpochId ||
+    checkpoint.state !== 'checkpointed' ||
+    error === null ||
+    errorKeys !== 'checkpoint_completed,checkpoint_id,checkpoint_state,code,continuation_safety,executive_epoch_id,message,reason_code,source_publication_state' ||
+    error.code !== 'checkpoint_committed_source_handoff_failed' ||
+    typeof error.message !== 'string' ||
+    error.message.length === 0 ||
+    error.reason_code !== data.source_handoff_failure_code ||
+    error.checkpoint_completed !== true ||
+    error.checkpoint_id !== checkpoint.checkpoint_id ||
+    error.executive_epoch_id !== checkpoint.executive_epoch_id ||
+    error.checkpoint_state !== checkpoint.state ||
+    error.source_publication_state !== publicationState ||
+    error.continuation_safety !== continuationSafety
+  ) {
+    throw invalidWarningEnvelope(result)
+  }
+  return {
+    checkpoint,
+    continuationSafety: continuationSafety as 'safe' | 'unsafe' | 'unverified',
+    sourcePublicationState: publicationState as 'unknown' | 'published',
+    sourceHandoffFailureCode: data.source_handoff_failure_code as string,
   }
 }
 
@@ -500,11 +768,16 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     await Promise.allSettled(active.map(({ pending }) => pending))
   }
 
-  private reconcileStaleBridgeFiles(): Promise<void> {
-    if (this.staleFileReconciliation === null) {
-      this.staleFileReconciliation = this.reconcileStaleBridgeFilesOnce()
+  private prepareRuntimeAndStaleFileReconciliation(mayStart: boolean): Promise<void> {
+    if (this.staleFileReconciliation === null && mayStart) {
+      // Assign synchronously before the first await so concurrent invocations
+      // cannot create live request files ahead of this one-time stale scan.
+      this.staleFileReconciliation = (async () => {
+        await fs.promises.mkdir(this.config.runtimeDir, { recursive: true, mode: 0o700 })
+        await this.reconcileStaleBridgeFilesOnce()
+      })()
     }
-    return this.staleFileReconciliation
+    return this.staleFileReconciliation ?? Promise.resolve()
   }
 
   private async reconcileStaleBridgeFilesOnce(): Promise<void> {
@@ -545,6 +818,12 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     callerSignal?: AbortSignal,
     warningObserver?: CheckpointSourceFailureWarningObserver,
   ): Promise<JsonObject> {
+    if (callerSignal?.aborted) {
+      return Promise.reject(new MissionBridgeCancelledError(callerSignal.reason))
+    }
+    const runtimeReady = this.prepareRuntimeAndStaleFileReconciliation(
+      this.activeInvocations.size === 0,
+    )
     const cancelController = new AbortController()
     const forceController = new AbortController()
     const relayAbort = (): void => {
@@ -570,6 +849,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
       cancelController.signal,
       forceController.signal,
       warningObserver,
+      runtimeReady,
     ).finally(() => {
       callerSignal?.removeEventListener('abort', relayAbort)
       this.activeInvocations.delete(invocation)
@@ -585,7 +865,10 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     signal: AbortSignal,
     forceSignal: AbortSignal,
     warningObserver?: CheckpointSourceFailureWarningObserver,
+    runtimeReady: Promise<void> = Promise.resolve(),
   ): Promise<JsonObject> {
+    let preserveCheckpointOutcome = false
+    const checkpointInvocation = exactCheckpointInvocation(action, payload)
     const request = {
       schema_version: BRIDGE_REQUEST_SCHEMA_VERSION,
       action,
@@ -596,8 +879,13 @@ export class PythonMissionBridge implements MissionOwnerBridge {
       payload,
     }
     const encoded = `${JSON.stringify(request)}\n`
-    await fs.promises.mkdir(this.config.runtimeDir, { recursive: true, mode: 0o700 })
-    await this.reconcileStaleBridgeFiles()
+    await runtimeReady
+    if (forceSignal.aborted) {
+      throw new MissionBridgeCancelledError(forceSignal.reason)
+    }
+    if (signal.aborted) {
+      throw new MissionBridgeCancelledError(signal.reason)
+    }
     const invocationId = `${process.pid}.${randomUUID()}`
     const requestPath = path.join(
       this.config.runtimeDir,
@@ -606,6 +894,12 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     const responsePath = path.join(this.config.runtimeDir, `mission-bridge-response.${invocationId}.json`)
     try {
       await this.writeRequest(requestPath, encoded)
+      if (forceSignal.aborted) {
+        throw new MissionBridgeCancelledError(forceSignal.reason)
+      }
+      if (signal.aborted) {
+        throw new MissionBridgeCancelledError(signal.reason)
+      }
       const args = [
         this.config.missionScriptPath,
         'host-bridge',
@@ -622,29 +916,121 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         '--format',
         'json',
       ] as const
-      const result = await this.run(this.config.pythonPath, args, {
-        cwd: this.config.repoRoot,
-        encoding: 'utf8',
-        env: {
-          PATH: MISSION_BRIDGE_PATH,
-          PYTHONUTF8: '1',
-          PYTHONDONTWRITEBYTECODE: '1',
-        },
-        shell: false,
-        windowsHide: true,
-        signal,
-        forceSignal,
-      })
-      if (forceSignal.aborted) {
-        throw new MissionBridgeCancelledError(forceSignal.reason)
+      // Once an exact checkpoint owner call starts, ordinary cancellation must
+      // wait for its exact owner disposition. SIGTERM could otherwise land
+      // after the durable checkpoint (or writer release) but before successor
+      // ownership and the closed result are emitted. Explicit force-stop remains wired.
+      const commandSignal = checkpointInvocation === null
+        ? signal
+        : new AbortController().signal
+      let result: BridgeCommandResult
+      try {
+        result = await this.run(this.config.pythonPath, args, {
+          cwd: this.config.repoRoot,
+          encoding: 'utf8',
+          env: {
+            PATH: MISSION_BRIDGE_PATH,
+            PYTHONUTF8: '1',
+            PYTHONDONTWRITEBYTECODE: '1',
+          },
+          shell: false,
+          windowsHide: true,
+          signal: commandSignal,
+          forceSignal,
+        })
+      } catch (error) {
+        if (forceSignal.aborted) {
+          if (checkpointInvocation !== null) preserveCheckpointOutcome = true
+          throw new MissionBridgeCancelledError(forceSignal.reason)
+        }
+        if (checkpointInvocation !== null) {
+          preserveCheckpointOutcome = true
+          const responseError =
+            error instanceof Error && 'code' in error
+              ? String((error as NodeJS.ErrnoException).code)
+              : error instanceof Error
+                ? error.name
+                : 'unknown_runner_error'
+          throw new CheckpointDispositionUnverifiedBridgeError(
+            'RH Mission checkpoint runner ended without a verifiable owner disposition',
+            null,
+            [],
+            null,
+            {
+              exitCode: null,
+              terminationSignal: null,
+              stderrTail: '',
+              stderrTruncated: false,
+              responseError,
+            },
+            checkpointInvocation.rootThreadId,
+            checkpointInvocation.executiveEpochId,
+          )
+        }
+        if (signal.aborted) {
+          throw new MissionBridgeCancelledError(signal.reason)
+        }
+        throw error
       }
-      if (signal.aborted) {
-        throw new MissionBridgeCancelledError(signal.reason)
+      const unverifiedCheckpointDisposition = (
+        message: string,
+        responseError: string,
+        ownerErrors: readonly unknown[] = [],
+      ): CheckpointDispositionUnverifiedBridgeError => {
+        if (checkpointInvocation === null) {
+          throw new Error('checkpoint disposition error requires an exact checkpoint invocation')
+        }
+        preserveCheckpointOutcome = true
+        return new CheckpointDispositionUnverifiedBridgeError(
+          message,
+          result.exitCode,
+          ownerErrors,
+          result.terminationSignal,
+          processDiagnostic(result, responseError),
+          checkpointInvocation.rootThreadId,
+          checkpointInvocation.executiveEpochId,
+        )
       }
       let parsed: unknown
+      let warning: CheckpointSourceFailureWarning | null
+      let committedCheckpoint: ReturnType<typeof checkpointCommittedSourceHandoffFailure>
+      let completedCheckpoint: JsonObject | null
+      let rejectedCheckpoint: JsonObject | null
       try {
         parsed = JSON.parse(await fs.promises.readFile(responsePath, 'utf8'))
+        assertClosedToolResult(parsed, result)
+        warning = checkpointSourceFailureWarning(parsed, result, action, payload)
+        committedCheckpoint = checkpointCommittedSourceHandoffFailure(
+          parsed,
+          result,
+          action,
+          payload,
+        )
+        completedCheckpoint = completedCheckpointResult(parsed, result, action, payload)
+        rejectedCheckpoint = rejectedCheckpointResult(parsed, result, action, payload)
       } catch (error) {
+        if (forceSignal.aborted) {
+          if (checkpointInvocation !== null) preserveCheckpointOutcome = true
+          throw new MissionBridgeCancelledError(forceSignal.reason)
+        }
+        if (checkpointInvocation !== null) {
+          const responseError =
+            error instanceof MissionBridgeError
+              ? error.processDiagnostic.responseError ?? error.name
+              : error instanceof Error && 'code' in error
+                ? String((error as NodeJS.ErrnoException).code)
+                : error instanceof Error
+                  ? error.name
+                  : 'unknown_response_error'
+          throw unverifiedCheckpointDisposition(
+            'RH Mission checkpoint process settled without a verifiable owner disposition',
+            responseError,
+          )
+        }
+        if (signal.aborted) {
+          throw new MissionBridgeCancelledError(signal.reason)
+        }
+        if (error instanceof MissionBridgeError) throw error
         throw new MissionBridgeError(
           'RH Mission bridge response file was not one JSON object',
           result.exitCode,
@@ -660,8 +1046,40 @@ export class PythonMissionBridge implements MissionOwnerBridge {
           ),
         )
       }
-      assertClosedToolResult(parsed, result)
-      const warning = checkpointSourceFailureWarning(parsed, result, action, payload)
+      if (committedCheckpoint !== null) {
+        preserveCheckpointOutcome = true
+        throw new CheckpointCommittedSourceHandoffBridgeError(
+          result.exitCode,
+          parsed.errors as readonly unknown[],
+          result.terminationSignal,
+          processDiagnostic(result),
+          committedCheckpoint.checkpoint,
+          committedCheckpoint.continuationSafety,
+          committedCheckpoint.sourcePublicationState,
+          committedCheckpoint.sourceHandoffFailureCode,
+        )
+      }
+      if (completedCheckpoint !== null) {
+        preserveCheckpointOutcome = true
+      } else if (forceSignal.aborted) {
+        if (checkpointInvocation !== null) preserveCheckpointOutcome = true
+        throw new MissionBridgeCancelledError(forceSignal.reason)
+      } else if (
+        checkpointInvocation !== null &&
+        rejectedCheckpoint === null
+      ) {
+        throw unverifiedCheckpointDisposition(
+          'RH Mission checkpoint process settled without the exact completed or precommit owner disposition',
+          'checkpoint_disposition_unverified',
+          parsed.errors as readonly unknown[],
+        )
+      } else if (signal.aborted) {
+        if (checkpointInvocation !== null) preserveCheckpointOutcome = true
+        throw new MissionBridgeCancelledError(signal.reason)
+      } else if (rejectedCheckpoint !== null) {
+        // This is the one exact owner-proven precommit result; it may remain a
+        // normal model-facing rejection/unavailability when not cancelled.
+      }
       if (result.exitCode !== 0 || parsed.status !== 'ok') {
         throw new MissionBridgeError(
           `RH Mission owner rejected host action ${action}`,
@@ -681,8 +1099,9 @@ export class PythonMissionBridge implements MissionOwnerBridge {
       }
       return parsed.data as JsonObject
     } finally {
-      await Promise.all(
-        [requestPath, responsePath].map(async (filePath) => {
+      const cleanupPaths = [requestPath, responsePath]
+      const cleanup = await Promise.allSettled(
+        cleanupPaths.map(async (filePath) => {
           try {
             await fs.promises.unlink(filePath)
           } catch (error) {
@@ -692,6 +1111,18 @@ export class PythonMissionBridge implements MissionOwnerBridge {
           }
         }),
       )
+      const cleanupFailure = cleanup.find(
+        (result): result is PromiseRejectedResult => result.status === 'rejected',
+      )
+      if (cleanupFailure !== undefined) {
+        this.staleFileReconciliation = null
+        if (preserveCheckpointOutcome) {
+          // Re-arm the existing exact-pattern startup reconciler. Calls already
+          // active never rescan; the next call that begins while idle owns it.
+        } else {
+          throw cleanupFailure.reason
+        }
+      }
     }
   }
 

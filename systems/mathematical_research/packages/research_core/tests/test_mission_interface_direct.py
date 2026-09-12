@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -8,9 +9,11 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import threading
 import unittest
 from collections.abc import Mapping
-from contextlib import closing
+from contextlib import closing, contextmanager
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -72,6 +75,7 @@ from research_core.mission_evidence import (  # noqa: E402
     read_raw_capture_artifact,
 )
 from research_core.mission_interface import (  # noqa: E402
+    CheckpointCommittedSourceHandoffError,
     MissionInterface,
     MissionInterfaceError,
 )
@@ -121,6 +125,7 @@ from research_core.workspace_store import (  # noqa: E402
     CheckpointSourceError,
     CheckpointSourceReacquisitionError,
     CommandConflictError,
+    CommittedCommandAcknowledgementError,
     MissionFenceStaleCommandError,
     RevisionCommandFamily,
     RevisionWrite,
@@ -128,6 +133,7 @@ from research_core.workspace_store import (  # noqa: E402
     StaleWriterError,
     WorkspaceIntegrityError,
     WorkspaceStore,
+    WorkspaceStoreError,
 )
 from research_core_test_support import (  # noqa: E402
     independent_root6_body_at_commit,
@@ -5541,10 +5547,7 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         with mock.patch.object(
             self.store,
             "_publish_quiesced_checkpoint_source",
-            side_effect=CheckpointSourceError(
-                "forced_checkpoint_source_capture",
-                "forced checkpoint source capture failure",
-            ),
+            side_effect=OSError(errno.EIO, "forced checkpoint source capture failure"),
         ):
             checkpointed = self._execute(
                 CHECKPOINT,
@@ -5569,11 +5572,298 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertEqual(len(warning), 1)
         self.assertEqual(
             warning[0].attributes["reason_code"],
-            "forced_checkpoint_source_capture",
+            "checkpoint_source_capture_failed",
         )
         self.assertGreater(int(warning[0].attributes["byte_count"]), 0)
         self.assertGreaterEqual(
             float(warning[0].attributes["duration_seconds"]), 0.0
+        )
+
+    def test_checkpoint_source_integrity_failure_preserves_safe_writer_and_commit(
+        self,
+    ) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        self._capture_pending_material(epoch_id)
+        with mock.patch.object(
+            self.store,
+            "_publish_quiesced_checkpoint_source",
+            side_effect=CheckpointSourceError(
+                "checkpoint_source_path_unsafe",
+                "forced unsafe checkpoint source path",
+            ),
+        ):
+            with self.assertRaises(
+                CheckpointCommittedSourceHandoffError
+            ) as captured:
+                self._execute(
+                    CHECKPOINT,
+                    {},
+                    executive_epoch_id=epoch_id,
+                )
+
+        self.assertEqual(
+            captured.exception.reason_code,
+            "checkpoint_source_path_unsafe",
+        )
+        self.assertEqual(captured.exception.source_publication_state, "unknown")
+        self.assertEqual(captured.exception.continuation_safety, "safe")
+        self.assertIsNotNone(
+            self.store.read_continuation_checkpoint(executive_epoch_id=epoch_id)
+        )
+        writer = self.store.reissue_writer_lease(attest_current_principal())
+        self.assertEqual(
+            self.store.read_metadata()["current_writer_epoch"],
+            writer.epoch,
+        )
+
+    def test_checkpoint_lock_contention_preserves_saved_checkpoint_and_writer(
+        self,
+    ) -> None:
+        predecessor_epoch = self._authorize()
+        self._bind(predecessor_epoch)
+        self._capture_pending_material(predecessor_epoch)
+        predecessor = self._execute(
+            CHECKPOINT,
+            {},
+            executive_epoch_id=predecessor_epoch,
+        )
+        self.assertEqual(predecessor["status"], "completed", predecessor)
+
+        prior_preflight = self.store.inspect_checkpoint_source_preflight(
+            mission_id="mission.1",
+            pending_claim_id=None,
+        )
+        prior_projection = prior_preflight["unclaimed_source"]
+        self.assertIsNotNone(prior_projection)
+        assert prior_projection is not None
+        prior_source_path = self.store._checkpoint_source_path(claimed=False)
+        prior_source_bytes = prior_source_path.read_bytes()
+
+        observer = CaptureWorkspaceObserver()
+        self.interface = MissionInterface.open(
+            self.store.paths.root,
+            expected_project_id="project.rh",
+            expected_mission_id="mission.1",
+            observer=observer,
+        )
+        self.store = self.interface._store
+        self.cas = EvidenceCAS(self.store.paths)
+        self.goal_thread_id = "goal-thread:checkpoint-contention-successor"
+        self.goal_workspace = self.goal_workspace.parent / "contention-successor"
+        self.goal_workspace.mkdir()
+        successor_epoch = self._authorize()
+        self._bind(successor_epoch)
+        recorded = self._execute(
+            RECORD_CONTEXT,
+            {
+                "context_id": "context:checkpoint-contention-work",
+                "subject": "Checkpoint contention regression",
+                "question": "Does a competing backup lock preserve the checkpoint?",
+                "material": [
+                    {
+                        "id": "mission:mission.1",
+                        "why": "The Mission fixes the checkpoint handoff scope.",
+                    }
+                ],
+            },
+            executive_epoch_id=successor_epoch,
+        )
+        self.assertEqual(recorded["status"], "completed", recorded)
+        strategy_before = read_mission_strategy_head(
+            self.store,
+            mission_id="mission.1",
+        )
+        metadata_before = self.store.read_metadata()
+        writer_before = self.store.reissue_writer_lease(attest_current_principal())
+        contender = WorkspaceStore.open(
+            self.store.paths,
+            expected_project_id="project.rh",
+        )
+
+        operation_acquired = threading.Event()
+        release_operation = threading.Event()
+        inspection_errors: list[BaseException] = []
+        inspect_source_file = contender._checkpoint_source_from_file
+
+        def hold_public_inspection(*args, **kwargs):
+            operation_acquired.set()
+            if not release_operation.wait(timeout=10):
+                raise AssertionError("timed out holding checkpoint-source inspection")
+            return inspect_source_file(*args, **kwargs)
+
+        def inspect_source() -> None:
+            try:
+                contender.inspect_checkpoint_source_preflight(
+                    mission_id="mission.1",
+                    pending_claim_id=None,
+                )
+            except BaseException as exc:  # surfaced on the test thread below
+                inspection_errors.append(exc)
+
+        with mock.patch.object(
+            contender,
+            "_checkpoint_source_from_file",
+            side_effect=hold_public_inspection,
+        ):
+            inspection_thread = threading.Thread(
+                target=inspect_source,
+                name="checkpoint-source-public-inspection",
+            )
+            inspection_thread.start()
+            try:
+                self.assertTrue(
+                    operation_acquired.wait(timeout=10),
+                    "public source inspection did not acquire its operation lease",
+                )
+                checkpointed = self._execute(
+                    CHECKPOINT,
+                    {},
+                    executive_epoch_id=successor_epoch,
+                )
+            finally:
+                release_operation.set()
+                inspection_thread.join(timeout=10)
+        self.assertFalse(
+            inspection_thread.is_alive(),
+            "public source inspection did not release its operation lease",
+        )
+        self.assertEqual(inspection_errors, [])
+
+        self.assertEqual(checkpointed["status"], "completed", checkpointed)
+        self.assertEqual(checkpointed["operation"], CHECKPOINT)
+        self.assertEqual(checkpointed["result"]["state"], "checkpointed")
+        self.assertIsNotNone(
+            self.store.read_continuation_checkpoint(
+                executive_epoch_id=successor_epoch
+            )
+        )
+        self.assertEqual(self.interface.current_epoch()["state"], "closed")
+        metadata_after = self.store.read_metadata()
+        self.assertEqual(
+            metadata_after["current_writer_epoch"],
+            metadata_before["current_writer_epoch"],
+        )
+        writer_after = self.store.reissue_writer_lease(attest_current_principal())
+        self.assertEqual(writer_after.epoch, writer_before.epoch)
+        self.assertEqual(writer_after.owner, writer_before.owner)
+        strategy_after = read_mission_strategy_head(
+            self.store,
+            mission_id="mission.1",
+        )
+        self.assertEqual(strategy_after.revision, strategy_before.revision)
+        self.assertEqual(
+            strategy_after.record.payload_sha256,
+            strategy_before.record.payload_sha256,
+        )
+        self.assertEqual(prior_source_path.read_bytes(), prior_source_bytes)
+        after_preflight = self.store.inspect_checkpoint_source_preflight(
+            mission_id="mission.1",
+            pending_claim_id=None,
+        )
+        self.assertEqual(
+            after_preflight["latest_checkpoint"]["checkpoint_id"],
+            checkpointed["result"]["checkpoint_id"],
+        )
+        self.assertEqual(after_preflight["unclaimed_source"], prior_projection)
+        warnings = [
+            event
+            for event in observer.events
+            if event.kind is EventKind.BACKUP_CHANGED
+            and event.attributes.get("status")
+            == "checkpoint_source_snapshot_skipped_writer_preserved"
+        ]
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(
+            warnings[0].attributes["reason_code"],
+            "checkpoint_source_busy",
+        )
+        self.assertFalse(
+            any(
+                event.kind is EventKind.BACKUP_CHANGED
+                and event.attributes.get("status")
+                == "checkpoint_source_published"
+                for event in observer.events
+            )
+        )
+        replayed = self._execute(
+            CHECKPOINT,
+            {},
+            executive_epoch_id=successor_epoch,
+        )
+        self.assertEqual(replayed, checkpointed)
+        self.assertEqual(
+            len(
+                [
+                    event
+                    for event in observer.events
+                    if event.kind is EventKind.BACKUP_CHANGED
+                    and event.attributes.get("status")
+                    == "checkpoint_source_snapshot_skipped_writer_preserved"
+                ]
+            ),
+            1,
+        )
+
+    def test_checkpoint_operation_teardown_failure_revalidates_and_succeeds(
+        self,
+    ) -> None:
+        class FailingExitLease:
+            def __enter__(self):
+                return object()
+
+            def __exit__(self, *_args):
+                raise OSError("forced checkpoint-source lease teardown failure")
+
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        self._capture_pending_material(epoch_id)
+        observer = CaptureWorkspaceObserver()
+        self.interface = MissionInterface.open(
+            self.store.paths.root,
+            expected_project_id="project.rh",
+            expected_mission_id="mission.1",
+            observer=observer,
+        )
+        self.store = self.interface._store
+        with mock.patch(
+            "research_core.workspace_store.acquire_kernel_lease",
+            return_value=FailingExitLease(),
+        ):
+            checkpointed = self._execute(
+                CHECKPOINT,
+                {},
+                executive_epoch_id=epoch_id,
+            )
+
+        self.assertEqual(checkpointed["status"], "completed")
+        self.assertEqual(checkpointed["result"]["state"], "checkpointed")
+        self.assertIsNotNone(
+            self.store.read_continuation_checkpoint(executive_epoch_id=epoch_id)
+        )
+        writer = self.store.reissue_writer_lease(attest_current_principal())
+        warnings = [
+            event
+            for event in observer.events
+            if event.kind is EventKind.BACKUP_CHANGED
+            and event.attributes.get("status")
+            == "checkpoint_source_operation_teardown_failed_writer_revalidated"
+        ]
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(
+            warnings[0].attributes["reason_code"],
+            "checkpoint_source_published",
+        )
+        self.assertFalse(
+            any(
+                event.kind is EventKind.BACKUP_CHANGED
+                and event.attributes.get("status") == "checkpoint_source_published"
+                for event in observer.events
+            )
+        )
+        self.assertEqual(
+            self.store.read_metadata()["current_writer_epoch"],
+            writer.epoch,
         )
 
     def test_checkpoint_writer_reacquisition_failure_propagates_fatally(
@@ -5587,18 +5877,365 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             "_claim_writer_without_checkpoint_source_lock",
             side_effect=StaleWriterError("forced successor writer fault"),
         ):
-            with self.assertRaises(CheckpointSourceReacquisitionError):
+            with self.assertRaises(
+                CheckpointCommittedSourceHandoffError
+            ) as captured:
                 self._execute(
                     CHECKPOINT,
                     {},
                     executive_epoch_id=epoch_id,
                 )
+        self.assertIsInstance(
+            captured.exception.original_error,
+            CheckpointSourceReacquisitionError,
+        )
+        self.assertEqual(
+            captured.exception.checkpoint["executive_epoch_id"],
+            epoch_id,
+        )
+        self.assertEqual(captured.exception.source_publication_state, "published")
+        self.assertEqual(captured.exception.continuation_safety, "unsafe")
         self.assertIsNotNone(
             self.store.read_continuation_checkpoint(executive_epoch_id=epoch_id)
         )
         metadata = self.store.read_metadata()
         self.assertEqual(metadata["lifecycle"], "quiesced")
         self.assertIsNone(metadata["current_writer_epoch"])
+        with self.assertRaises(
+            CheckpointCommittedSourceHandoffError
+        ) as replayed:
+            self._execute(
+                CHECKPOINT,
+                {},
+                executive_epoch_id=epoch_id,
+            )
+        self.assertEqual(replayed.exception.checkpoint, captured.exception.checkpoint)
+        self.assertEqual(
+            replayed.exception.reason_code,
+            "checkpoint_source_writer_unavailable",
+        )
+        self.assertEqual(replayed.exception.source_publication_state, "unknown")
+        self.assertEqual(replayed.exception.continuation_safety, "unsafe")
+
+    def test_checkpoint_committed_release_state_unverified_preserves_result(
+        self,
+    ) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        self._capture_pending_material(epoch_id)
+        release_writer = self.store.release_writer
+
+        def release_then_fail(*args, **kwargs):
+            release_writer(*args, **kwargs)
+            raise RuntimeError("forced ambiguous release response")
+
+        with mock.patch.object(
+            self.store,
+            "release_writer",
+            side_effect=release_then_fail,
+        ):
+            with self.assertRaises(
+                CheckpointCommittedSourceHandoffError
+            ) as captured:
+                self._execute(
+                    CHECKPOINT,
+                    {},
+                    executive_epoch_id=epoch_id,
+                )
+        self.assertEqual(
+            captured.exception.reason_code,
+            "checkpoint_source_writer_state_unverified",
+        )
+        self.assertEqual(captured.exception.source_publication_state, "unknown")
+        self.assertEqual(captured.exception.continuation_safety, "unverified")
+        self.assertIsNotNone(
+            self.store.read_continuation_checkpoint(executive_epoch_id=epoch_id)
+        )
+        metadata = self.store.read_metadata()
+        self.assertEqual(metadata["lifecycle"], "quiesced")
+        self.assertIsNone(metadata["current_writer_epoch"])
+
+    def test_checkpoint_write_scope_exit_failure_preserves_committed_result(
+        self,
+    ) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        self._capture_pending_material(epoch_id)
+        checkpoint_scope = self.store.direct_checkpoint_write_scope
+
+        @contextmanager
+        def fail_after_commit():
+            with checkpoint_scope():
+                yield
+            raise OSError("forced checkpoint write-scope exit failure")
+
+        with mock.patch.object(
+            self.store,
+            "direct_checkpoint_write_scope",
+            side_effect=fail_after_commit,
+        ):
+            with self.assertRaises(
+                CheckpointCommittedSourceHandoffError
+            ) as captured:
+                self._execute(
+                    CHECKPOINT,
+                    {},
+                    executive_epoch_id=epoch_id,
+                )
+        self.assertEqual(captured.exception.source_publication_state, "unknown")
+        self.assertEqual(captured.exception.continuation_safety, "unverified")
+        retained = self.store.read_continuation_checkpoint(
+            executive_epoch_id=epoch_id
+        )
+        self.assertIsNotNone(retained)
+        assert retained is not None
+        self.assertEqual(
+            captured.exception.checkpoint["checkpoint_id"],
+            retained["checkpoint_id"],
+        )
+        self.assertEqual(self.interface.current_epoch()["state"], "closed")
+        self.store.reissue_writer_lease(attest_current_principal())
+
+    def test_checkpoint_postcommit_ack_failure_continues_source_handoff(
+        self,
+    ) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        self._capture_pending_material(epoch_id)
+        strategy_before = read_mission_strategy_head(
+            self.store,
+            mission_id="mission.1",
+        )
+
+        with mock.patch.object(
+            self.store,
+            "_after_commit",
+            side_effect=RuntimeError("forced checkpoint acknowledgement failure"),
+        ) as after_commit:
+            checkpointed = self._execute(
+                CHECKPOINT,
+                {},
+                executive_epoch_id=epoch_id,
+            )
+
+        self.assertEqual(checkpointed["status"], "completed")
+        self.assertEqual(checkpointed["result"]["state"], "checkpointed")
+        after_commit.assert_called_once()
+        retained = self.store.read_continuation_checkpoint(
+            executive_epoch_id=epoch_id
+        )
+        self.assertIsNotNone(retained)
+        assert retained is not None
+        self.assertEqual(
+            checkpointed["result"]["checkpoint_id"],
+            retained["checkpoint_id"],
+        )
+        self.assertEqual(self.interface.current_epoch()["state"], "closed")
+        writer = self.store.reissue_writer_lease(attest_current_principal())
+        self.assertEqual(
+            self.store.read_metadata()["current_writer_epoch"],
+            writer.epoch,
+        )
+        latest = self.store.inspect_checkpoint_source_preflight(
+            mission_id="mission.1",
+            pending_claim_id=None,
+        )
+        self.assertIsNotNone(latest["unclaimed_source"])
+        self.assertEqual(
+            latest["unclaimed_source"]["checkpoint_id"],
+            retained["checkpoint_id"],
+        )
+        strategy_after = read_mission_strategy_head(
+            self.store,
+            mission_id="mission.1",
+        )
+        self.assertEqual(strategy_after.revision, strategy_before.revision)
+        self.assertEqual(
+            strategy_after.record.payload_sha256,
+            strategy_before.record.payload_sha256,
+        )
+
+    def test_checkpoint_ack_identity_drift_replays_exact_commit_before_handoff(
+        self,
+    ) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        self._capture_pending_material(epoch_id)
+        commit_checkpoint = self.store.commit_direct_continuation_checkpoint
+        commit_calls = 0
+
+        def commit_then_misreport(*args, **kwargs):
+            nonlocal commit_calls
+            outcome = commit_checkpoint(*args, **kwargs)
+            commit_calls += 1
+            if commit_calls == 1:
+                raise CommittedCommandAcknowledgementError(
+                    "forced mismatched checkpoint acknowledgement",
+                    outcome=replace(outcome, command_id="semantic-checkpoint:wrong"),
+                    cause=RuntimeError("forced mismatched checkpoint acknowledgement"),
+                )
+            return outcome
+
+        with mock.patch.object(
+            self.store,
+            "commit_direct_continuation_checkpoint",
+            side_effect=commit_then_misreport,
+        ):
+            checkpointed = self._execute(
+                CHECKPOINT,
+                {},
+                executive_epoch_id=epoch_id,
+            )
+
+        self.assertEqual(commit_calls, 2)
+        self.assertEqual(checkpointed["status"], "completed")
+        retained = self.store.read_continuation_checkpoint(
+            executive_epoch_id=epoch_id
+        )
+        self.assertIsNotNone(retained)
+        assert retained is not None
+        self.assertEqual(
+            checkpointed["result"]["checkpoint_id"],
+            retained["checkpoint_id"],
+        )
+        source = self.store.inspect_checkpoint_source_preflight(
+            mission_id="mission.1",
+            pending_claim_id=None,
+        )["unclaimed_source"]
+        self.assertIsNotNone(source)
+        self.assertEqual(source["checkpoint_id"], retained["checkpoint_id"])
+
+    def test_checkpoint_ack_identity_drift_does_not_invent_result_when_replay_fails(
+        self,
+    ) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        self._capture_pending_material(epoch_id)
+        commit_checkpoint = self.store.commit_direct_continuation_checkpoint
+        commit_calls = 0
+
+        def commit_then_lose_exact_replay(*args, **kwargs):
+            nonlocal commit_calls
+            commit_calls += 1
+            if commit_calls == 1:
+                outcome = commit_checkpoint(*args, **kwargs)
+                raise CommittedCommandAcknowledgementError(
+                    "forced mismatched checkpoint acknowledgement",
+                    outcome=replace(outcome, command_id="semantic-checkpoint:wrong"),
+                    cause=RuntimeError("forced mismatched checkpoint acknowledgement"),
+                )
+            raise RuntimeError("forced exact replay failure")
+
+        with mock.patch.object(
+            self.store,
+            "commit_direct_continuation_checkpoint",
+            side_effect=commit_then_lose_exact_replay,
+        ):
+            with self.assertRaises(WorkspaceStoreError) as raised:
+                self._execute(
+                    CHECKPOINT,
+                    {},
+                    executive_epoch_id=epoch_id,
+                )
+
+        self.assertEqual(commit_calls, 2)
+        self.assertEqual(
+            getattr(raised.exception, "code", None),
+            "checkpoint_commit_acknowledgement_mismatch",
+        )
+        retained = self.store.read_continuation_checkpoint(
+            executive_epoch_id=epoch_id
+        )
+        self.assertIsNotNone(retained)
+        assert retained is not None
+        self.assertEqual(retained["executive_epoch_id"], epoch_id)
+        self.assertIsNone(
+            self.store.inspect_checkpoint_source_preflight(
+                mission_id="mission.1",
+                pending_claim_id=None,
+            )["unclaimed_source"]
+        )
+        self.assertEqual(self.interface.current_epoch()["state"], "closed")
+        writer = self.store.reissue_writer_lease(attest_current_principal())
+        self.store.release_writer(
+            writer,
+            expected_project_commit=int(
+                self.store.read_metadata()["current_project_commit"]
+            ),
+            expected_root_digest=str(
+                self.store.read_metadata()["current_root_digest"]
+            ),
+            expected_canonical_authority_digest=str(
+                self.store.read_metadata()["canonical_authority_digest"]
+            ),
+        )
+
+    def test_checkpoint_successor_ack_failure_reissues_and_completes(
+        self,
+    ) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        self._capture_pending_material(epoch_id)
+        claim_writer = self.store._claim_writer_without_checkpoint_source_lock
+
+        def claim_then_fail(*args, **kwargs):
+            claim_writer(*args, **kwargs)
+            raise RuntimeError("forced successor acknowledgement failure")
+
+        with mock.patch.object(
+            self.store,
+            "_claim_writer_without_checkpoint_source_lock",
+            side_effect=claim_then_fail,
+        ):
+            checkpointed = self._execute(
+                CHECKPOINT,
+                {},
+                executive_epoch_id=epoch_id,
+            )
+
+        self.assertEqual(checkpointed["status"], "completed")
+        self.assertEqual(checkpointed["result"]["state"], "checkpointed")
+        retained = self.store.read_continuation_checkpoint(
+            executive_epoch_id=epoch_id
+        )
+        self.assertIsNotNone(retained)
+        assert retained is not None
+        self.assertEqual(
+            checkpointed["result"]["checkpoint_id"],
+            retained["checkpoint_id"],
+        )
+        writer = self.store.reissue_writer_lease(attest_current_principal())
+        self.assertGreater(writer.epoch, 1)
+
+    def test_checkpoint_replay_summary_failure_preserves_committed_result(
+        self,
+    ) -> None:
+        epoch_id = self._authorize()
+        self._bind(epoch_id)
+        self._capture_pending_material(epoch_id)
+        checkpointed = self._execute(
+            CHECKPOINT,
+            {},
+            executive_epoch_id=epoch_id,
+        )
+        with mock.patch.object(
+            self.store,
+            "read_current_mission_checkpoint_summary",
+            side_effect=WorkspaceIntegrityError(
+                "forced current checkpoint classification failure"
+            ),
+        ):
+            with self.assertRaises(
+                CheckpointCommittedSourceHandoffError
+            ) as captured:
+                self._execute(
+                    CHECKPOINT,
+                    {},
+                    executive_epoch_id=epoch_id,
+                )
+        self.assertEqual(captured.exception.checkpoint, checkpointed["result"])
+        self.assertEqual(captured.exception.source_publication_state, "unknown")
+        self.assertEqual(captured.exception.continuation_safety, "unverified")
 
     def test_direct_epoch_orients_checkpoints_replays_and_fences_semantics(self) -> None:
         epoch_id = self._authorize()

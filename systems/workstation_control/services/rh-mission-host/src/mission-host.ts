@@ -41,6 +41,8 @@ import {
   type MissionNotificationSink,
 } from './agent-communications.js'
 import {
+  CheckpointCommittedSourceHandoffBridgeError,
+  CheckpointDispositionUnverifiedBridgeError,
   MissionBridgeCancelledError,
   MissionBridgeError,
   type AdmissionBinding,
@@ -249,6 +251,13 @@ type EpochRunResult =
   | Readonly<{ status: 'usage_limited' }>
   | Readonly<{ status: 'operator_stop' }>
 
+type DeferredCheckpointOperationalFailure = Readonly<{
+  rootThreadId: string
+  executiveEpochId: string
+  checkpointId: string
+  errors: readonly Error[]
+}>
+
 type GoalSuspensionResult =
   | Readonly<{
       status: 'suspended'
@@ -300,6 +309,23 @@ class ValidatedCheckpointContainmentReadbackError extends Error {
   constructor() {
     super('owner reconstruction did not expose the validated checkpoint terminal during containment')
     this.name = 'ValidatedCheckpointContainmentReadbackError'
+  }
+}
+
+class CheckpointDispositionReconciliationError extends GoalEpochMissionConsistencyError {
+  constructor(message: string, cause: unknown) {
+    super(message, { cause })
+    this.name = 'CheckpointDispositionReconciliationError'
+  }
+}
+
+class CommittedCheckpointContainmentAttemptError extends GoalEpochMissionConsistencyError {
+  constructor(cause: unknown) {
+    super(
+      'research checkpoint committed, but exact owner-checkpoint containment did not complete; do not replay the research or checkpoint',
+      { cause },
+    )
+    this.name = 'CommittedCheckpointContainmentAttemptError'
   }
 }
 
@@ -1910,6 +1936,9 @@ function checkpointFromCall(
     return false
   }
   if (
+    !exactKeys(result, ['schema_version', 'operation', 'status', 'result', 'error']) ||
+    result.schema_version !== 'mathematical_research.mission_semantic_result.v1' ||
+    result.error !== null ||
     !exactKeys(request, ['schema_version', 'operation', 'input']) ||
     request.schema_version !== 'mathematical_research.mission_semantic_request.v1' ||
     !isRecord(request.input) ||
@@ -3475,6 +3504,7 @@ export class MissionHost {
   private readonly historicalEpochBindings = new Map<string, string>()
   private readonly admittedNotificationOperations = new Set<string>()
   private closeoutOnly = false
+  private deferredCheckpointOperationalFailure: DeferredCheckpointOperationalFailure | null = null
 
   constructor(
     private readonly config: MissionHostConfig,
@@ -3488,6 +3518,149 @@ export class MissionHost {
     private readonly consumeSingleEpochCanaryIntent: SingleEpochCanaryIntentConsumer = async () => false,
     private readonly executionObserver: MissionExecutionObserver | null = null,
   ) {}
+
+  private deferCheckpointOperationalFailure(
+    binding: Readonly<{
+      rootThreadId: string
+      executiveEpochId: string
+      checkpointId: string
+    }>,
+    error: Error,
+  ): void {
+    const deferred = this.deferredCheckpointOperationalFailure
+    if (deferred === null) {
+      this.deferredCheckpointOperationalFailure = {
+        rootThreadId: binding.rootThreadId,
+        executiveEpochId: binding.executiveEpochId,
+        checkpointId: binding.checkpointId,
+        errors: [error],
+      }
+      return
+    }
+    if (
+      deferred.rootThreadId !== binding.rootThreadId ||
+      deferred.executiveEpochId !== binding.executiveEpochId ||
+      deferred.checkpointId !== binding.checkpointId
+    ) {
+      throw new AggregateError(
+        [
+          ...deferred.errors,
+          error,
+          new GoalEpochMissionConsistencyError(
+            'two post-commit operational failures named different checkpoints',
+          ),
+        ],
+        'Post-commit operational failure identity diverged',
+      )
+    }
+    this.deferredCheckpointOperationalFailure = {
+      rootThreadId: deferred.rootThreadId,
+      executiveEpochId: deferred.executiveEpochId,
+      checkpointId: deferred.checkpointId,
+      errors: [...deferred.errors, error],
+    }
+  }
+
+  private armCheckpointTerminalDisposition(
+    binding: Readonly<{
+      rootThreadId: string
+      executiveEpochId: string
+      checkpointId: string
+    }>,
+  ): void {
+    if (this.deferredCheckpointOperationalFailure !== null) {
+      throw new GoalEpochMissionConsistencyError(
+        'a second checkpoint terminal disposition was armed before the first was consumed',
+      )
+    }
+    this.deferredCheckpointOperationalFailure = {
+      rootThreadId: binding.rootThreadId,
+      executiveEpochId: binding.executiveEpochId,
+      checkpointId: binding.checkpointId,
+      errors: [],
+    }
+  }
+
+  private deferPendingCheckpointBoundaryError(error: unknown): void {
+    const pending = this.deferredCheckpointOperationalFailure
+    if (pending === null) {
+      throw new GoalEpochMissionConsistencyError(
+        'checkpointed Host state has no exact armed terminal disposition',
+        { cause: error },
+      )
+    }
+    this.deferCheckpointOperationalFailure(
+      pending,
+      new GoalEpochMissionConsistencyError(
+        'research checkpoint committed before terminal boundary handling failed; do not replay the research or checkpoint',
+        { cause: error },
+      ),
+    )
+  }
+
+  private throwBoundaryFailureWithDeferredCheckpointOperationalFailure(
+    error: unknown,
+  ): never {
+    const deferred = this.deferredCheckpointOperationalFailure
+    if (deferred === null) {
+      throw error
+    }
+    this.deferredCheckpointOperationalFailure = null
+    if (deferred.errors.length === 0) {
+      throw new GoalEpochMissionConsistencyError(
+        'research checkpoint committed before terminal boundary cleanup failed; do not replay the research or checkpoint',
+        { cause: error },
+      )
+    }
+    throw new AggregateError(
+      [...deferred.errors, error],
+      'Committed checkpoint operational handling and terminal boundary cleanup both failed',
+    )
+  }
+
+  private throwDeferredCheckpointOperationalFailureAfterTerminal(
+    result: EpochMonitorResult,
+    binding: Readonly<{ rootThreadId: string; executiveEpochId: string }>,
+    boundaryCleanupCompleted: boolean,
+  ): void {
+    const deferred = this.deferredCheckpointOperationalFailure
+    if (deferred === null) {
+      return
+    }
+    this.deferredCheckpointOperationalFailure = null
+    const terminal = result.status === 'completed'
+      ? epochFromReconstruction(result.reconstruction)
+      : null
+    if (
+      !boundaryCleanupCompleted ||
+      terminal?.state !== 'checkpointed' ||
+      terminal.executiveEpochId !== binding.executiveEpochId ||
+      terminal.epochThreadId !== binding.rootThreadId ||
+      terminal.checkpointId !== deferred.checkpointId ||
+      deferred.executiveEpochId !== binding.executiveEpochId ||
+      deferred.rootThreadId !== binding.rootThreadId
+    ) {
+      throw new AggregateError(
+        [
+          ...deferred.errors,
+          new GoalEpochMissionConsistencyError(
+            'committed checkpoint operational failure lacked exact terminal cleanup and identity',
+          ),
+        ],
+        'Committed checkpoint operational handling failed without verified terminal containment',
+      )
+    }
+    if (deferred.errors.length === 0) {
+      return
+    }
+    if (deferred.errors.length === 1) {
+      throw deferred.errors[0]
+    }
+    throw new AggregateError(
+      deferred.errors,
+      'Committed checkpoint retained multiple post-commit operational failures',
+    )
+  }
 
   private async stopAfterCheckpointIfRequested(
     reconstruction: JsonObject,
@@ -5059,6 +5232,12 @@ export class MissionHost {
     call: DynamicToolCall,
     context: GoalEpochOperationContext,
   ): Promise<DynamicToolCallResult> {
+    let committedCheckpointTerminal: Readonly<{
+      rootThreadId: string
+      executiveEpochId: string
+      checkpointId: string
+      response: DynamicToolCallResult
+    }> | null = null
     try {
       const active = this.requireActive()
       if (active.phase !== 'registered') {
@@ -5448,18 +5627,91 @@ export class MissionHost {
           rootThreadId,
           executiveEpochId,
         }
+        const semanticSignal = operationSignal(this.operatorSignal, context)
         this.requireAdoptedCaptureRecoveryCurrentEpoch(semanticRequest, semanticBinding)
-        const result = await this.requireBridge().executeSemanticOperation(
-          semanticRequest,
-          semanticBinding,
-          operationSignal(this.operatorSignal, context),
-          { cursor_mac_key: this.rootQueryCursorKey },
-          (warning: CheckpointSourceFailureWarning) => {
+        let committedSourceHandoffFailure: CheckpointCommittedSourceHandoffBridgeError | null = null
+        let unverifiedCheckpointDisposition: CheckpointDispositionUnverifiedBridgeError | null = null
+        let result: JsonObject
+        try {
+          result = await this.requireBridge().executeSemanticOperation(
+              semanticRequest,
+              semanticBinding,
+              semanticSignal,
+            { cursor_mac_key: this.rootQueryCursorKey },
+            (warning: CheckpointSourceFailureWarning) => {
+              try {
+                this.executionObserver?.observeCheckpointSourceFailure(warning, semanticBinding)
+              } catch { /* operational visibility cannot reject a completed checkpoint */ }
+            },
+          )
+        } catch (error) {
+          if (error instanceof CheckpointCommittedSourceHandoffBridgeError) {
+            committedSourceHandoffFailure = error
+            result = {
+              schema_version: 'mathematical_research.mission_semantic_result.v1',
+              operation: 'checkpoint',
+              status: 'completed',
+              result: structuredClone(error.checkpoint),
+              error: null,
+            }
+          } else if (error instanceof CheckpointDispositionUnverifiedBridgeError) {
+            if (
+              error.rootThreadId !== rootThreadId ||
+              error.executiveEpochId !== executiveEpochId
+            ) {
+              throw new CheckpointDispositionReconciliationError(
+                'unverified checkpoint disposition differs from the active invocation identity',
+                error,
+              )
+            }
+            let reconstructed: ReconstructedEpoch | null
             try {
-              this.executionObserver?.observeCheckpointSourceFailure(warning, semanticBinding)
-            } catch { /* operational visibility cannot reject a completed checkpoint */ }
-          },
-        )
+              reconstructed = epochFromReconstruction(
+                await this.readCurrentState(),
+              )
+            } catch (readbackError) {
+              throw new CheckpointDispositionReconciliationError(
+                'checkpoint process settled without a verifiable result and exact owner readback failed',
+                new AggregateError([error, readbackError]),
+              )
+            }
+            if (
+              reconstructed?.state === 'bound' &&
+              reconstructed.executiveEpochId === executiveEpochId &&
+              reconstructed.epochThreadId === rootThreadId
+            ) {
+              if (semanticSignal.aborted) {
+                throw new MissionBridgeCancelledError(semanticSignal.reason)
+              }
+              throw error
+            }
+            if (
+              reconstructed?.state !== 'checkpointed' ||
+              reconstructed.executiveEpochId !== executiveEpochId ||
+              reconstructed.epochThreadId !== rootThreadId ||
+              reconstructed.checkpointId === null
+            ) {
+              throw new CheckpointDispositionReconciliationError(
+                'checkpoint process settled without a verifiable result or one exact current owner disposition',
+                error,
+              )
+            }
+            unverifiedCheckpointDisposition = error
+            result = {
+              schema_version: 'mathematical_research.mission_semantic_result.v1',
+              operation: 'checkpoint',
+              status: 'completed',
+              result: {
+                checkpoint_id: reconstructed.checkpointId,
+                executive_epoch_id: reconstructed.executiveEpochId,
+                state: 'checkpointed',
+              },
+              error: null,
+            }
+          } else {
+            throw error
+          }
+        }
         if (result.status !== 'completed') {
           if (!['rejected', 'unavailable'].includes(String(result.status))) {
             throw new Error('Mission owner returned an unsupported semantic result status')
@@ -5480,11 +5732,76 @@ export class MissionHost {
             custody,
           )
         }
-        await this.clearAdoptedCaptureRecoveryRequired(semanticRequest)
         const checkpointed = checkpointFromCall(semanticRequest, result, active)
         if (checkpointed) {
+          const checkpoint = result.result as JsonObject
+          const checkpointId = requiredText(
+            checkpoint.checkpoint_id,
+            'checkpoint result.checkpoint_id',
+          )
           active.phase = 'checkpointed'
           active.failureReason = null
+          committedCheckpointTerminal = {
+            rootThreadId,
+            executiveEpochId,
+            checkpointId,
+            response: {
+              success: true,
+              contentItems: [{ type: 'inputText', text: JSON.stringify(result) }],
+              terminalHandoff: 'owner_checkpoint',
+            },
+          }
+          this.armCheckpointTerminalDisposition(committedCheckpointTerminal)
+        }
+        if (committedSourceHandoffFailure !== null) {
+          if (!checkpointed || committedCheckpointTerminal === null) {
+            throw new GoalEpochMissionConsistencyError(
+              'committed checkpoint operational failure did not bind uniquely to the active checkpoint call',
+              { cause: committedSourceHandoffFailure },
+            )
+          }
+          const message =
+            'research checkpoint committed before post-commit operational handling failed; do not replay the research or checkpoint'
+          const sourceCheckpointId = requiredText(
+            committedSourceHandoffFailure.checkpoint.checkpoint_id,
+            'committed checkpoint source-handoff failure checkpoint_id',
+          )
+          if (sourceCheckpointId !== committedCheckpointTerminal.checkpointId) {
+            throw new GoalEpochMissionConsistencyError(
+              'committed checkpoint source-handoff failure named another checkpoint',
+              { cause: committedSourceHandoffFailure },
+            )
+          }
+          this.deferCheckpointOperationalFailure(
+            committedCheckpointTerminal,
+            committedSourceHandoffFailure.continuationSafety === 'unsafe'
+              ? new GoalEpochSharedAuthorityLossError(
+                  message,
+                  { cause: committedSourceHandoffFailure },
+                )
+              : new GoalEpochMissionConsistencyError(
+                  message,
+                  { cause: committedSourceHandoffFailure },
+                ),
+          )
+        }
+        if (unverifiedCheckpointDisposition !== null) {
+          if (!checkpointed || committedCheckpointTerminal === null) {
+            throw new GoalEpochMissionConsistencyError(
+              'reconstructed checkpoint disposition did not bind uniquely to the active checkpoint call',
+              { cause: unverifiedCheckpointDisposition },
+            )
+          }
+          this.deferCheckpointOperationalFailure(
+            committedCheckpointTerminal,
+            new GoalEpochMissionConsistencyError(
+              'research checkpoint committed, but the bridge result was unverified; do not replay the research or checkpoint',
+              { cause: unverifiedCheckpointDisposition },
+            ),
+          )
+        }
+        await this.clearAdoptedCaptureRecoveryRequired(semanticRequest)
+        if (checkpointed) {
           await this.saveState()
         }
         const projected = await this.projectDynamicToolResult(active, result, true, custody)
@@ -5703,6 +6020,19 @@ export class MissionHost {
       }
       return this.projectHistoricalReadResult(active, historicalGrant, context.signal, result, true)
     } catch (error) {
+      if (committedCheckpointTerminal !== null) {
+        this.deferCheckpointOperationalFailure(
+          committedCheckpointTerminal,
+          new GoalEpochMissionConsistencyError(
+            'research checkpoint committed before Host post-commit handling failed; do not replay the research or checkpoint',
+            { cause: error },
+          ),
+        )
+        return committedCheckpointTerminal.response
+      }
+      if (error instanceof CheckpointDispositionReconciliationError) {
+        throw error
+      }
       const active = this.activeGoal
       const requestedOperation =
         call.tool !== MISSION_TOOL_NAME && call.tool !== MISSION_HISTORY_TOOL_NAME
@@ -5715,17 +6045,22 @@ export class MissionHost {
         : this.closeoutOnly
           ? this.config.closeoutMissionModelProjection.operationGuides
           : this.config.missionModelProjection.operationGuides
-      const failure = dynamicToolFailurePayload(
-        error,
-        requestedOperation,
-        operationGuides,
-      )
       if (!active) {
+        const failure = dynamicToolFailurePayload(
+          error,
+          requestedOperation,
+          operationGuides,
+        )
         return {
           success: false,
           contentItems: [{ type: 'inputText', text: JSON.stringify(failure) }],
         }
       }
+      const failure = dynamicToolFailurePayload(
+        error,
+        requestedOperation,
+        operationGuides,
+      )
       const activeRoot = active.threadId
       const activeEpoch = active.executiveEpochId
       if (
@@ -6273,16 +6608,20 @@ export class MissionHost {
   ): Promise<EpochMonitorResult> {
     const completeCommittedCheckpoint = async (): Promise<EpochMonitorResult | null> => {
       const active = this.requireActive()
-      const rootThreadId = boundThreadId(active)
+      boundThreadId(active)
       if (active.phase !== 'checkpointed') {
         return null
       }
-      const contained = await this.containActive(
-        boundary,
-        'owner_checkpoint',
-        'owner_checkpoint',
-      )
-      return { status: 'completed', reconstruction: contained.reconstruction }
+      try {
+        const contained = await this.containActive(
+          boundary,
+          'owner_checkpoint',
+          'owner_checkpoint',
+        )
+        return { status: 'completed', reconstruction: contained.reconstruction }
+      } catch (error) {
+        throw new CommittedCheckpointContainmentAttemptError(error)
+      }
     }
     for (;;) {
       const committedBeforeRead = await completeCommittedCheckpoint()
@@ -6341,6 +6680,12 @@ export class MissionHost {
     reconstruction: JsonObject,
     signal?: AbortSignal,
   ): Promise<EpochRunResult> {
+    if (this.deferredCheckpointOperationalFailure !== null) {
+      throw new GoalEpochMissionConsistencyError(
+        'RH Mission Host entered an Executive Epoch with an unconsumed post-commit operational failure',
+        { cause: this.deferredCheckpointOperationalFailure.errors[0] },
+      )
+    }
     const snapshot = await this.hostSnapshot(signal)
     const workspaceRoot = prospectiveGoalWorkspacePath(this.config, randomUUID())
     const launch = inspectMissionGoalLaunch(
@@ -6519,11 +6864,15 @@ export class MissionHost {
       try {
         return await this.monitorEpoch(identity, boundary, signal)
       } catch (error) {
-        if (error instanceof ValidatedCheckpointContainmentReadbackError) {
+        if (
+          error instanceof ValidatedCheckpointContainmentReadbackError ||
+          error instanceof CommittedCheckpointContainmentAttemptError
+        ) {
           throw error
         }
         if (this.activeGoal) {
           if (this.requireActive().phase === 'checkpointed') {
+            this.deferPendingCheckpointBoundaryError(error)
             const contained = await this.containActive(
               boundary,
               'owner_checkpoint',
@@ -6558,6 +6907,9 @@ export class MissionHost {
           lifecycle.fatalFenceCompleted && lifecycle.boundaryStopped
       })
     } catch (error) {
+      if (this.deferredCheckpointOperationalFailure !== null) {
+        this.throwBoundaryFailureWithDeferredCheckpointOperationalFailure(error)
+      }
       if (
         !boundaryCallbackEntered &&
         this.activeGoal === planned &&
@@ -6584,6 +6936,14 @@ export class MissionHost {
       }
       throw error
     }
+    this.throwDeferredCheckpointOperationalFailureAfterTerminal(
+      result,
+      {
+        rootThreadId: runRootThreadId ?? '',
+        executiveEpochId: runExecutiveEpochId ?? '',
+      },
+      boundaryCleanupCompleted,
+    )
     if (result.status !== 'completed') {
       return result
     }
@@ -6698,7 +7058,10 @@ export class MissionHost {
     this.activeGoal = active
     this.historicalEpochBindings.set(rootThreadId, executiveEpochId)
     this.closeoutOnly = launch.construction.closeout_only
-    return this.withBoundary(active.workspaceRoot, async (boundary) => {
+    let boundaryCleanupCompleted = false
+    let result: EpochMonitorResult
+    try {
+      result = await this.withBoundary(active.workspaceRoot, async (boundary) => {
       const validateSelectedCut = async (): Promise<void> => {
         const validatedCut = await this.requireBridge().validateSuspendedEpochCut(
           {
@@ -6823,13 +7186,17 @@ export class MissionHost {
         await this.saveState()
         return await this.monitorEpoch(identity, boundary, signal)
       } catch (error) {
-        if (error instanceof ValidatedCheckpointContainmentReadbackError) {
+        if (
+          error instanceof ValidatedCheckpointContainmentReadbackError ||
+          error instanceof CommittedCheckpointContainmentAttemptError
+        ) {
           throw error
         }
         if (!this.activeGoal) {
           throw error
         }
         if (this.requireActive().phase === 'checkpointed') {
+          this.deferPendingCheckpointBoundaryError(error)
           const contained = await this.containActive(
             boundary,
             'owner_checkpoint',
@@ -6855,7 +7222,22 @@ export class MissionHost {
         }
         throw error
       }
-    }, signal)
+      }, signal, (lifecycle) => {
+        boundaryCleanupCompleted =
+          lifecycle.fatalFenceCompleted && lifecycle.boundaryStopped
+      })
+    } catch (error) {
+      if (this.deferredCheckpointOperationalFailure !== null) {
+        this.throwBoundaryFailureWithDeferredCheckpointOperationalFailure(error)
+      }
+      throw error
+    }
+    this.throwDeferredCheckpointOperationalFailureAfterTerminal(
+      result,
+      { rootThreadId, executiveEpochId },
+      boundaryCleanupCompleted,
+    )
+    return result
   }
 
   private async durableGoalSuspensionReason(

@@ -153,6 +153,8 @@ from .workspace_paths import (
 from .workspace_store import (
     _DIRECT_CHECKPOINT_UNRESOLVED_FIELDS,
     CandidateA1StoreBinding,
+    CheckpointSourceReacquisitionError,
+    CommittedCommandAcknowledgementError,
     CommandConflictError,
     MissionHostStoreCutStaleError,
     MissionFenceStaleCommandError,
@@ -161,6 +163,7 @@ from .workspace_store import (
     StaleWriterError,
     WorkspaceIntegrityError,
     WorkspaceStore,
+    WorkspaceStoreError,
     mission_fence_diagnostic_stage,
 )
 from .workspace_schema import IdentityKind, RevisionRef, TypedWorkspaceId
@@ -686,6 +689,63 @@ class MissionInterfaceError(RuntimeError):
 
 class MissionInterfaceUnavailable(MissionInterfaceError):
     """The requested path is unavailable in the current noncanonical owner."""
+
+
+class CheckpointCommittedSourceHandoffError(RuntimeError):
+    """Operational failure after one exact checkpoint already committed."""
+
+    def __init__(
+        self,
+        *,
+        semantic_result: Mapping[str, Any],
+        cause: Exception,
+    ) -> None:
+        closed = deep_thaw(validate_semantic_result(CHECKPOINT, semantic_result))
+        if closed["status"] != "completed" or not isinstance(
+            closed["result"], Mapping
+        ):
+            raise ValueError(
+                "checkpoint handoff failure requires one completed checkpoint result"
+            )
+        reason_code = (
+            "checkpoint_source_writer_unavailable"
+            if isinstance(cause, StaleWriterError)
+            else getattr(cause, "code", "checkpoint_postcommit_operational_failed")
+        )
+        if not isinstance(reason_code, str) or re.fullmatch(
+            r"[a-z][a-z0-9_]{0,127}", reason_code
+        ) is None:
+            reason_code = "checkpoint_postcommit_operational_failed"
+        published_marker = object()
+        published_source = getattr(cause, "published_source", published_marker)
+        self.code = "checkpoint_committed_source_handoff_failed"
+        self.reason_code = reason_code
+        self.checkpoint = deep_freeze(deep_thaw(closed["result"]))
+        self.source_publication_state = (
+            "unknown"
+            if published_source is published_marker
+            or published_source is None
+            else "published"
+        )
+        self.continuation_safety = (
+            "unsafe"
+            if isinstance(cause, (CheckpointSourceReacquisitionError, StaleWriterError))
+            else "safe"
+            if getattr(cause, "writer_reacquired", False) is True
+            else "unverified"
+        )
+        self.original_error = cause
+        operation_failure_code = getattr(cause, "operation_failure_code", None)
+        operation_failure_suffix = (
+            "; checkpoint source operation teardown also failed"
+            if isinstance(operation_failure_code, str)
+            else ""
+        )
+        super().__init__(
+            "research checkpoint committed, but post-commit operational handling "
+            f"failed: {str(cause) or type(cause).__name__}"
+            + operation_failure_suffix
+        )
 
 
 class MissionInterface:
@@ -4900,11 +4960,35 @@ class MissionInterface:
                         raise StaleCommandError(
                             "checkpoint replay belongs to another Mission"
                         )
-                    current_checkpoint = (
-                        self._store.read_current_mission_checkpoint_summary(
-                            self._mission_id
+                    try:
+                        current_checkpoint = (
+                            self._store.read_current_mission_checkpoint_summary(
+                                self._mission_id
+                            )
                         )
-                    )
+                    except Exception as exc:
+                        if (
+                            replayed_checkpoint["checkpoint_id"]
+                            != str(replayed_checkpoint["document"]["checkpoint_id"])
+                            or replayed_checkpoint["executive_epoch_id"]
+                            != executive_epoch_id
+                        ):
+                            raise StaleCommandError(
+                                "checkpoint replay identity differs from its exact cut"
+                            ) from exc
+                        raise CheckpointCommittedSourceHandoffError(
+                            semantic_result=_semantic_result(
+                                CHECKPOINT,
+                                result={
+                                    "checkpoint_id": replayed_checkpoint[
+                                        "checkpoint_id"
+                                    ],
+                                    "executive_epoch_id": executive_epoch_id,
+                                    "state": "checkpointed",
+                                },
+                            ),
+                            cause=exc,
+                        ) from exc
                     is_current_checkpoint = (
                         current_checkpoint is not None
                         and current_checkpoint["checkpoint_id"]
@@ -4920,25 +5004,49 @@ class MissionInterface:
                         # continuity projection. Authenticate that explicit
                         # historical request through the exhaustive retained
                         # journal route in one immutable snapshot.
-                        with self._store.direct_recovery_read_scope():
-                            historical_checkpoint = (
-                                self._store.read_continuation_checkpoint(
-                                    executive_epoch_id=executive_epoch_id
+                        historical_checkpoint: Mapping[str, Any] | None = None
+                        historical_matches_mission = False
+                        try:
+                            with self._store.direct_recovery_read_scope():
+                                historical_checkpoint = (
+                                    self._store.read_continuation_checkpoint(
+                                        executive_epoch_id=executive_epoch_id
+                                    )
                                 )
-                            )
+                                if (
+                                    historical_checkpoint is None
+                                    or historical_checkpoint["mission_id"]
+                                    != self._mission_id
+                                ):
+                                    raise StaleCommandError(
+                                        "checkpoint replay disappeared from its exact Mission"
+                                    )
+                                historical_matches_mission = True
+                                self._store.read_direct_recovery_facts(
+                                    cut_project_commit=int(
+                                        historical_checkpoint["project_commit_no"]
+                                    )
+                                )
+                        except Exception as exc:
                             if (
                                 historical_checkpoint is None
-                                or historical_checkpoint["mission_id"]
-                                != self._mission_id
+                                or not historical_matches_mission
                             ):
-                                raise StaleCommandError(
-                                    "checkpoint replay disappeared from its exact Mission"
-                                )
-                            self._store.read_direct_recovery_facts(
-                                cut_project_commit=int(
-                                    historical_checkpoint["project_commit_no"]
-                                )
-                            )
+                                raise
+                            raise CheckpointCommittedSourceHandoffError(
+                                semantic_result=_semantic_result(
+                                    CHECKPOINT,
+                                    result={
+                                        "checkpoint_id": historical_checkpoint[
+                                            "checkpoint_id"
+                                        ],
+                                        "executive_epoch_id": executive_epoch_id,
+                                        "state": "checkpointed",
+                                    },
+                                ),
+                                cause=exc,
+                            ) from exc
+                        assert historical_checkpoint is not None
                         replayed_checkpoint = historical_checkpoint
                     if (
                         replayed_checkpoint["checkpoint_id"]
@@ -4949,7 +5057,7 @@ class MissionInterface:
                         raise StaleCommandError(
                             "checkpoint replay identity differs from its exact cut"
                         )
-                    return _semantic_result(
+                    replay_result = _semantic_result(
                         CHECKPOINT,
                         result={
                             "checkpoint_id": replayed_checkpoint["checkpoint_id"],
@@ -4957,6 +5065,24 @@ class MissionInterface:
                             "state": "checkpointed",
                         },
                     )
+                    if is_current_checkpoint:
+                        try:
+                            self._store.reissue_committed_checkpoint_writer_lease(
+                                attest_current_principal(),
+                                mission_id=self._mission_id,
+                                checkpoint_id=str(
+                                    replayed_checkpoint["checkpoint_id"]
+                                ),
+                                checkpoint_sha256=str(
+                                    replayed_checkpoint["payload_digest"]
+                                ),
+                            )
+                        except Exception as exc:
+                            raise CheckpointCommittedSourceHandoffError(
+                                semantic_result=replay_result,
+                                cause=exc,
+                            ) from exc
+                    return replay_result
             if operation == RETRIEVE:
                 # Root retrieval owns one immutable read snapshot and its
                 # bounded root6 authority checks.  Dispatch before the generic
@@ -5186,25 +5312,42 @@ class MissionInterface:
                 return self._execute_semantic_strategy(parsed, authority)
             if operation == CHECKPOINT:
                 lease = self._writer_lease()
-                with self._store.direct_checkpoint_write_scope():
-                    result, handoff = self._execute_semantic_checkpoint(
-                        parsed,
-                        authority,
+                result: Mapping[str, Any] | None = None
+                handoff: Mapping[str, Any] | None = None
+                try:
+                    with self._store.direct_checkpoint_write_scope():
+                        result, handoff = self._execute_semantic_checkpoint(
+                            parsed,
+                            authority,
+                            lease=lease,
+                        )
+                except Exception as exc:
+                    if result is not None:
+                        raise CheckpointCommittedSourceHandoffError(
+                            semantic_result=result,
+                            cause=exc,
+                        ) from exc
+                    raise
+                assert result is not None and handoff is not None
+                try:
+                    self._store.publish_checkpoint_source_handoff(
                         lease=lease,
+                        mission_id=self._mission_id,
+                        checkpoint_id=str(handoff["checkpoint_id"]),
+                        checkpoint_sha256=str(handoff["checkpoint_sha256"]),
+                        expected_project_commit=int(handoff["project_commit"]),
+                        expected_root_digest=str(handoff["root_digest"]),
+                        expected_canonical_authority_digest=(
+                            authority.canonical_authority_digest
+                        ),
+                        successor_owner=lease.owner,
+                        successor_creation_basis=str(handoff["creation_basis"]),
                     )
-                self._store.publish_checkpoint_source_handoff(
-                    lease=lease,
-                    mission_id=self._mission_id,
-                    checkpoint_id=str(handoff["checkpoint_id"]),
-                    checkpoint_sha256=str(handoff["checkpoint_sha256"]),
-                    expected_project_commit=int(handoff["project_commit"]),
-                    expected_root_digest=str(handoff["root_digest"]),
-                    expected_canonical_authority_digest=(
-                        authority.canonical_authority_digest
-                    ),
-                    successor_owner=lease.owner,
-                    successor_creation_basis=str(handoff["creation_basis"]),
-                )
+                except Exception as exc:
+                    raise CheckpointCommittedSourceHandoffError(
+                        semantic_result=result,
+                        cause=exc,
+                    ) from exc
                 return result
             raise MissionInterfaceError(
                 "mission_operation_not_allowed", f"Unsupported operation {operation}."
@@ -6353,20 +6496,60 @@ class MissionInterface:
                 }
             )
         ).hexdigest()
-        outcome = self._store.commit_direct_continuation_checkpoint(
-            mission_id=self._mission_id,
-            executive_epoch_id=authority.executive_epoch_id,
-            checkpoint_document=checkpoint,
-            event=event,
-            expected_event_ordinal=authority.bound_event_ordinal,
-            expected_event_digest=authority.bound_event_digest,
-            lease=lease,
-            command_id=command_id,
-            actor=_ACTOR,
-            expected_canonical_authority_digest=(
-                authority.canonical_authority_digest
-            ),
-        )
+        def commit_checkpoint():
+            return self._store.commit_direct_continuation_checkpoint(
+                mission_id=self._mission_id,
+                executive_epoch_id=authority.executive_epoch_id,
+                checkpoint_document=checkpoint,
+                event=event,
+                expected_event_ordinal=authority.bound_event_ordinal,
+                expected_event_digest=authority.bound_event_digest,
+                lease=lease,
+                command_id=command_id,
+                actor=_ACTOR,
+                expected_canonical_authority_digest=(
+                    authority.canonical_authority_digest
+                ),
+            )
+
+        try:
+            outcome = commit_checkpoint()
+        except CommittedCommandAcknowledgementError as exc:
+            if (
+                exc.outcome.command_id != command_id
+                or exc.outcome.project_commit
+                != int(checkpoint.document["project_commit"])
+            ):
+                # The typed acknowledgement is post-COMMIT, but its supplied
+                # outcome is not trusted when its identity drifts.  Re-enter
+                # the existing idempotent command path to authenticate the
+                # exact durable command/result before source handoff.
+                try:
+                    outcome = commit_checkpoint()
+                except Exception as replay_error:
+                    mismatch = WorkspaceStoreError(
+                        "committed checkpoint acknowledgement lost its exact command "
+                        "and exact replay could not authenticate it"
+                    )
+                    mismatch.code = "checkpoint_commit_acknowledgement_mismatch"
+                    mismatch.replay_error = replay_error
+                    raise mismatch from exc
+                if (
+                    outcome.command_id != command_id
+                    or outcome.project_commit
+                    != int(checkpoint.document["project_commit"])
+                    or not outcome.replayed
+                ):
+                    mismatch = WorkspaceStoreError(
+                        "committed checkpoint acknowledgement replay returned another command"
+                    )
+                    mismatch.code = "checkpoint_commit_acknowledgement_mismatch"
+                    raise mismatch from exc
+            # The typed Store error carries the exact durable outcome.  This
+            # writer has not yet entered source handoff, so continue through
+            # that existing boundary rather than misreporting a source failure.
+            else:
+                outcome = exc.outcome
         return (
             _semantic_result(
                 CHECKPOINT,
@@ -8494,6 +8677,7 @@ class MissionInterface:
         }
 
 __all__ = [
+    "CheckpointCommittedSourceHandoffError",
     "MissionInterface",
     "MissionInterfaceError",
     "MissionInterfaceUnavailable",

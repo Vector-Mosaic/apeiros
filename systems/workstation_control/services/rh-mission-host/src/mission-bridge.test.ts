@@ -7,6 +7,8 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import {
+  CheckpointCommittedSourceHandoffBridgeError,
+  CheckpointDispositionUnverifiedBridgeError,
   MissionBridgeCancelledError,
   MissionBridgeError,
   PythonMissionBridge,
@@ -856,7 +858,7 @@ test('Python bridge delivers the exact bounded checkpoint-source warning without
   const fixture = bridgeFixture('rh-mission-bridge-checkpoint-source-warning-')
   const warning = {
     code: 'checkpoint_source_capture_failed_writer_reacquired',
-    reason_code: 'checkpoint_source_copy_failed',
+    reason_code: 'checkpoint_source_capture_failed',
     database_bytes: 4096,
     handoff_elapsed_ms: 17,
   } as const
@@ -894,13 +896,461 @@ test('Python bridge delivers the exact bounded checkpoint-source warning without
   assert.deepEqual(fs.readdirSync(fixture.config.runtimeDir), [])
 })
 
+test('Python bridge delivers a writer-preserved skipped-snapshot checkpoint warning', async () => {
+  const fixture = bridgeFixture('rh-mission-bridge-checkpoint-source-skipped-')
+  const warning = {
+    code: 'checkpoint_source_snapshot_skipped_writer_preserved',
+    reason_code: 'checkpoint_source_busy',
+    database_bytes: null,
+    handoff_elapsed_ms: 3,
+  } as const
+  const data = {
+    schema_version: 'mathematical_research.mission_semantic_result.v1',
+    operation: 'checkpoint',
+    status: 'completed',
+    result: {
+      checkpoint_id: 'checkpoint.fixture.busy',
+      executive_epoch_id: 'epoch.root',
+      state: 'checkpointed',
+    },
+    error: null,
+  }
+  let observed: unknown = null
+  const bridge = new PythonMissionBridge(fixture.config, async (_executable, args) => {
+    writeResponse(args, ownerEnvelope(data, [warning]))
+    return { exitCode: 0, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
+  })
+
+  const result = await bridge.executeSemanticOperation(
+    { schema_version: 'mathematical_research.mission_semantic_request.v1', operation: 'checkpoint', input: {} },
+    { rootThreadId: 'thread.root', executiveEpochId: 'epoch.root' },
+    undefined,
+    undefined,
+    (value) => { observed = structuredClone(value) },
+  )
+
+  assert.deepEqual(result, data)
+  assert.deepEqual(observed, warning)
+  assert.deepEqual(fs.readdirSync(fixture.config.runtimeDir), [])
+})
+
+test('Python bridge delivers a source-operation teardown warning after writer revalidation', async () => {
+  const fixture = bridgeFixture('rh-mission-bridge-checkpoint-source-teardown-')
+  const warning = {
+    code: 'checkpoint_source_operation_teardown_failed_writer_revalidated',
+    reason_code: 'checkpoint_source_published',
+    database_bytes: 4096,
+    handoff_elapsed_ms: 9,
+  } as const
+  const data = {
+    schema_version: 'mathematical_research.mission_semantic_result.v1',
+    operation: 'checkpoint',
+    status: 'completed',
+    result: {
+      checkpoint_id: 'checkpoint.fixture.teardown',
+      executive_epoch_id: 'epoch.root',
+      state: 'checkpointed',
+    },
+    error: null,
+  }
+  let observed: unknown = null
+  const bridge = new PythonMissionBridge(fixture.config, async (_executable, args) => {
+    writeResponse(args, ownerEnvelope(data, [warning]))
+    return { exitCode: 0, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
+  })
+
+  const result = await bridge.executeSemanticOperation(
+    { schema_version: 'mathematical_research.mission_semantic_request.v1', operation: 'checkpoint', input: {} },
+    { rootThreadId: 'thread.root', executiveEpochId: 'epoch.root' },
+    undefined,
+    undefined,
+    (value) => { observed = structuredClone(value) },
+  )
+
+  assert.deepEqual(result, data)
+  assert.deepEqual(observed, warning)
+  assert.deepEqual(fs.readdirSync(fixture.config.runtimeDir), [])
+})
+
+test('Python bridge preserves a committed checkpoint while surfacing unsafe source handoff', async () => {
+  const fixture = bridgeFixture('rh-mission-bridge-checkpoint-source-unsafe-')
+  const checkpoint = {
+    checkpoint_id: 'checkpoint.fixture.unsafe',
+    executive_epoch_id: 'epoch.root',
+    state: 'checkpointed',
+  }
+  const ownerError = {
+    code: 'checkpoint_committed_source_handoff_failed',
+    reason_code: 'checkpoint_source_reacquisition_failed',
+    message: 'research checkpoint committed, but its operational source handoff failed',
+    checkpoint_completed: true,
+    checkpoint_id: checkpoint.checkpoint_id,
+    executive_epoch_id: checkpoint.executive_epoch_id,
+    checkpoint_state: checkpoint.state,
+    source_publication_state: 'published',
+    continuation_safety: 'unsafe',
+  }
+  const bridge = new PythonMissionBridge(fixture.config, async (_executable, args) => {
+    writeResponse(args, {
+      schema_version: 'tool_result.v1',
+      tool_id: 'tool.mathematical_research.rh_mission',
+      status: 'error',
+      verb: 'host-bridge',
+      summary: 'Research checkpoint committed, but its operational source handoff failed.',
+      data: {
+        canonical_effect: 'none',
+        mathematical_effect: 'none',
+        checkpoint_completed: true,
+        checkpoint,
+        source_publication_state: 'published',
+        source_handoff_failure_code: 'checkpoint_source_reacquisition_failed',
+        continuation_safety: 'unsafe',
+      },
+      warnings: [],
+      errors: [ownerError],
+    })
+    return { exitCode: 1, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
+  })
+
+  await assert.rejects(
+    () => bridge.executeSemanticOperation(
+      { schema_version: 'mathematical_research.mission_semantic_request.v1', operation: 'checkpoint', input: {} },
+      { rootThreadId: 'thread.root', executiveEpochId: 'epoch.root' },
+    ),
+    (error: unknown) => {
+      assert.ok(error instanceof CheckpointCommittedSourceHandoffBridgeError)
+      assert.deepEqual(error.checkpoint, checkpoint)
+      assert.equal(error.continuationSafety, 'unsafe')
+      assert.equal(error.sourcePublicationState, 'published')
+      assert.equal(
+        error.sourceHandoffFailureCode,
+        'checkpoint_source_reacquisition_failed',
+      )
+      assert.deepEqual(error.ownerErrors, [ownerError])
+      assert.match(error.message, /checkpoint committed/i)
+      assert.match(error.message, /do not replay/i)
+      return true
+    },
+  )
+  assert.deepEqual(fs.readdirSync(fixture.config.runtimeDir), [])
+})
+
+test('Python bridge preserves a committed checkpoint while surfacing unverified writer state', async () => {
+  const fixture = bridgeFixture('rh-mission-bridge-checkpoint-source-unverified-')
+  const checkpoint = {
+    checkpoint_id: 'checkpoint.fixture.unverified',
+    executive_epoch_id: 'epoch.root',
+    state: 'checkpointed',
+  }
+  const ownerError = {
+    code: 'checkpoint_committed_source_handoff_failed',
+    reason_code: 'checkpoint_source_writer_state_unverified',
+    message: 'research checkpoint committed, but writer state is unverified',
+    checkpoint_completed: true,
+    checkpoint_id: checkpoint.checkpoint_id,
+    executive_epoch_id: checkpoint.executive_epoch_id,
+    checkpoint_state: checkpoint.state,
+    source_publication_state: 'unknown',
+    continuation_safety: 'unverified',
+  }
+  const bridge = new PythonMissionBridge(fixture.config, async (_executable, args) => {
+    writeResponse(args, {
+      schema_version: 'tool_result.v1',
+      tool_id: 'tool.mathematical_research.rh_mission',
+      status: 'error',
+      verb: 'host-bridge',
+      summary: 'Research checkpoint committed, but its operational source handoff failed.',
+      data: {
+        canonical_effect: 'none',
+        mathematical_effect: 'none',
+        checkpoint_completed: true,
+        checkpoint,
+        source_publication_state: 'unknown',
+        source_handoff_failure_code: 'checkpoint_source_writer_state_unverified',
+        continuation_safety: 'unverified',
+      },
+      warnings: [],
+      errors: [ownerError],
+    })
+    return { exitCode: 1, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
+  })
+
+  await assert.rejects(
+    () => bridge.executeSemanticOperation(
+      { schema_version: 'mathematical_research.mission_semantic_request.v1', operation: 'checkpoint', input: {} },
+      { rootThreadId: 'thread.root', executiveEpochId: 'epoch.root' },
+    ),
+    (error: unknown) => {
+      assert.ok(error instanceof CheckpointCommittedSourceHandoffBridgeError)
+      assert.deepEqual(error.checkpoint, checkpoint)
+      assert.equal(error.continuationSafety, 'unverified')
+      assert.equal(error.sourcePublicationState, 'unknown')
+      assert.equal(
+        error.sourceHandoffFailureCode,
+        'checkpoint_source_writer_state_unverified',
+      )
+      return true
+    },
+  )
+  assert.deepEqual(fs.readdirSync(fixture.config.runtimeDir), [])
+})
+
+test('Python bridge preserves a committed checkpoint with safe writer and source integrity failure', async () => {
+  const fixture = bridgeFixture('rh-mission-bridge-checkpoint-source-safe-')
+  const checkpoint = {
+    checkpoint_id: 'checkpoint.fixture.safe',
+    executive_epoch_id: 'epoch.root',
+    state: 'checkpointed',
+  }
+  const ownerError = {
+    code: 'checkpoint_committed_source_handoff_failed',
+    reason_code: 'checkpoint_source_path_unsafe',
+    message: 'research checkpoint committed, but its source path is unsafe',
+    checkpoint_completed: true,
+    checkpoint_id: checkpoint.checkpoint_id,
+    executive_epoch_id: checkpoint.executive_epoch_id,
+    checkpoint_state: checkpoint.state,
+    source_publication_state: 'published',
+    continuation_safety: 'safe',
+  }
+  const bridge = new PythonMissionBridge(fixture.config, async (_executable, args) => {
+    writeResponse(args, {
+      schema_version: 'tool_result.v1',
+      tool_id: 'tool.mathematical_research.rh_mission',
+      status: 'error',
+      verb: 'host-bridge',
+      summary: 'Research checkpoint committed, but its operational source handoff failed.',
+      data: {
+        canonical_effect: 'none',
+        mathematical_effect: 'none',
+        checkpoint_completed: true,
+        checkpoint,
+        source_publication_state: 'published',
+        source_handoff_failure_code: 'checkpoint_source_path_unsafe',
+        continuation_safety: 'safe',
+      },
+      warnings: [],
+      errors: [ownerError],
+    })
+    return { exitCode: 1, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
+  })
+
+  await assert.rejects(
+    () => bridge.executeSemanticOperation(
+      { schema_version: 'mathematical_research.mission_semantic_request.v1', operation: 'checkpoint', input: {} },
+      { rootThreadId: 'thread.root', executiveEpochId: 'epoch.root' },
+    ),
+    (error: unknown) => {
+      assert.ok(error instanceof CheckpointCommittedSourceHandoffBridgeError)
+      assert.deepEqual(error.checkpoint, checkpoint)
+      assert.equal(error.continuationSafety, 'safe')
+      assert.equal(error.sourcePublicationState, 'published')
+      assert.equal(error.sourceHandoffFailureCode, 'checkpoint_source_path_unsafe')
+      return true
+    },
+  )
+  assert.deepEqual(fs.readdirSync(fixture.config.runtimeDir), [])
+})
+
+test('Python bridge lets an exact checkpoint finish across ordinary cancellation', async () => {
+  const fixture = bridgeFixture('rh-mission-bridge-checkpoint-cancel-')
+  const controller = new AbortController()
+  let started!: () => void
+  const didStart = new Promise<void>((resolve) => { started = resolve })
+  let finish!: () => void
+  const mayFinish = new Promise<void>((resolve) => { finish = resolve })
+  const data = {
+    schema_version: 'mathematical_research.mission_semantic_result.v1',
+    operation: 'checkpoint',
+    status: 'completed',
+    result: {
+      checkpoint_id: 'checkpoint.fixture.cancel',
+      executive_epoch_id: 'epoch.root',
+      state: 'checkpointed',
+    },
+    error: null,
+  }
+  let commandSignalAborted = false
+  const bridge = new PythonMissionBridge(fixture.config, async (_executable, args, options) => {
+    options.signal.addEventListener('abort', () => { commandSignalAborted = true }, { once: true })
+    started()
+    await mayFinish
+    writeResponse(args, ownerEnvelope(data))
+    return { exitCode: 0, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
+  })
+
+  const pending = bridge.executeSemanticOperation(
+    { schema_version: 'mathematical_research.mission_semantic_request.v1', operation: 'checkpoint', input: {} },
+    { rootThreadId: 'thread.root', executiveEpochId: 'epoch.root' },
+    controller.signal,
+  )
+  await didStart
+  controller.abort('operator_stop')
+  assert.equal(commandSignalAborted, false)
+  finish()
+
+  assert.deepEqual(await pending, data)
+  assert.equal(commandSignalAborted, false)
+  assert.deepEqual(fs.readdirSync(fixture.config.runtimeDir), [])
+})
+
+test('Python bridge marks a settled malformed checkpoint result as disposition-unverified', async () => {
+  const fixture = bridgeFixture('rh-mission-bridge-checkpoint-unverified-output-')
+  const controller = new AbortController()
+  const bridge = new PythonMissionBridge(fixture.config, async (_executable, args) => {
+    writeResponse(args, ownerEnvelope({
+      operation: 'checkpoint',
+      status: 'completed',
+      result: {
+        checkpoint_id: 'checkpoint.fixture.unverified-output',
+        executive_epoch_id: 'epoch.root',
+        state: 'checkpointed',
+      },
+    }))
+    controller.abort('operator_stop')
+    return { exitCode: 0, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
+  })
+
+  await assert.rejects(
+    () => bridge.executeSemanticOperation(
+      { schema_version: 'mathematical_research.mission_semantic_request.v1', operation: 'checkpoint', input: {} },
+      { rootThreadId: 'thread.root', executiveEpochId: 'epoch.root' },
+      controller.signal,
+    ),
+    (error: unknown) => {
+      assert.ok(error instanceof CheckpointDispositionUnverifiedBridgeError)
+      assert.equal(error.rootThreadId, 'thread.root')
+      assert.equal(error.executiveEpochId, 'epoch.root')
+      assert.equal(error.processDiagnostic.responseError, 'checkpoint_disposition_unverified')
+      return true
+    },
+  )
+  assert.deepEqual(fs.readdirSync(fixture.config.runtimeDir), [])
+})
+
+test('Python bridge distinguishes an exact precommit rejection from a racing ordinary cancellation', async () => {
+  const fixture = bridgeFixture('rh-mission-bridge-checkpoint-precommit-')
+  const controller = new AbortController()
+  let invocation = 0
+  const rejected = {
+    schema_version: 'mathematical_research.mission_semantic_result.v1',
+    operation: 'checkpoint',
+    status: 'rejected',
+    result: null,
+    error: {
+      code: 'mission_checkpoint_rejected',
+      message: 'current work is not ready for a truthful checkpoint',
+      property: 'checkpoint_domain_invariants',
+      failure_scope: 'call',
+      correction: 'continue_epoch_before_checkpoint',
+    },
+  }
+  const bridge = new PythonMissionBridge(fixture.config, async (_executable, args) => {
+    invocation += 1
+    writeResponse(args, ownerEnvelope(rejected))
+    if (invocation === 2) controller.abort('operator_stop')
+    return { exitCode: 0, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
+  })
+  const request = {
+    schema_version: 'mathematical_research.mission_semantic_request.v1',
+    operation: 'checkpoint',
+    input: {},
+  }
+  const binding = { rootThreadId: 'thread.root', executiveEpochId: 'epoch.root' }
+
+  assert.deepEqual(await bridge.executeSemanticOperation(request, binding), rejected)
+  await assert.rejects(
+    () => bridge.executeSemanticOperation(request, binding, controller.signal),
+    (error: unknown) => {
+      assert.ok(error instanceof MissionBridgeCancelledError)
+      assert.equal(error.reason, 'operator_stop')
+      return true
+    },
+  )
+  assert.deepEqual(fs.readdirSync(fixture.config.runtimeDir), [])
+})
+
+test('Python bridge reconciles inconsistent or absent exact checkpoint process results', async () => {
+  const fixture = bridgeFixture('rh-mission-bridge-checkpoint-process-disposition-')
+  let invocation = 0
+  const bridge = new PythonMissionBridge(fixture.config, async (_executable, args) => {
+    invocation += 1
+    if (invocation === 1) {
+      writeResponse(args, ownerEnvelope({
+        schema_version: 'mathematical_research.mission_semantic_result.v1',
+        operation: 'checkpoint',
+        status: 'completed',
+        result: {
+          checkpoint_id: 'checkpoint.fixture.inconsistent-process',
+          executive_epoch_id: 'epoch.root',
+          state: 'checkpointed',
+        },
+        error: null,
+      }))
+      return { exitCode: 1, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
+    }
+    throw new Error('simulated runner disposition loss')
+  })
+  const invoke = () => bridge.executeSemanticOperation(
+    { schema_version: 'mathematical_research.mission_semantic_request.v1', operation: 'checkpoint', input: {} },
+    { rootThreadId: 'thread.root', executiveEpochId: 'epoch.root' },
+  )
+
+  for (const responseError of ['checkpoint_disposition_unverified', 'Error']) {
+    await assert.rejects(invoke, (error: unknown) => {
+      assert.ok(error instanceof CheckpointDispositionUnverifiedBridgeError)
+      assert.equal(error.rootThreadId, 'thread.root')
+      assert.equal(error.executiveEpochId, 'epoch.root')
+      assert.equal(error.processDiagnostic.responseError, responseError)
+      return true
+    })
+  }
+  assert.deepEqual(fs.readdirSync(fixture.config.runtimeDir), [])
+})
+
+test('Python bridge keeps explicit force connected after an exact checkpoint starts', async () => {
+  const fixture = bridgeFixture('rh-mission-bridge-checkpoint-force-')
+  let started!: () => void
+  const didStart = new Promise<void>((resolve) => { started = resolve })
+  let ordinarySignalAborted = false
+  const bridge = new PythonMissionBridge(fixture.config, async (_executable, _args, options) => {
+    options.signal.addEventListener('abort', () => { ordinarySignalAborted = true }, { once: true })
+    started()
+    await new Promise<void>((resolve) => {
+      options.forceSignal.addEventListener('abort', () => resolve(), { once: true })
+    })
+    return { exitCode: null, terminationSignal: 'SIGUSR2', stdout: '', stderr: '', stderrTruncated: false }
+  })
+  const pending = bridge.executeSemanticOperation(
+    { schema_version: 'mathematical_research.mission_semantic_request.v1', operation: 'checkpoint', input: {} },
+    { rootThreadId: 'thread.root', executiveEpochId: 'epoch.root' },
+  )
+
+  await didStart
+  const forcing = bridge.cancelOutstanding('explicit_force_stop')
+  await assert.rejects(pending, (error: unknown) => {
+    assert.ok(error instanceof MissionBridgeCancelledError)
+    assert.equal(error.reason, 'explicit_force_stop')
+    return true
+  })
+  await forcing
+  assert.equal(ordinarySignalAborted, false)
+  assert.deepEqual(fs.readdirSync(fixture.config.runtimeDir), [])
+})
+
 test('Python bridge rejects warning drift and warnings outside a successful checkpoint', async () => {
   const fixture = bridgeFixture('rh-mission-bridge-invalid-checkpoint-source-warning-')
   const valid = {
     code: 'checkpoint_source_capture_failed_writer_reacquired',
-    reason_code: 'checkpoint_source_copy_failed',
+    reason_code: 'checkpoint_source_capture_failed',
     database_bytes: 4096,
     handoff_elapsed_ms: 17,
+  }
+  const validPreserved = {
+    code: 'checkpoint_source_snapshot_skipped_writer_preserved',
+    reason_code: 'checkpoint_source_busy',
+    database_bytes: null,
+    handoff_elapsed_ms: 3,
   }
   const checkpointData = {
     schema_version: 'mathematical_research.mission_semantic_result.v1',
@@ -922,6 +1372,8 @@ test('Python bridge rejects warning drift and warnings outside a successful chec
     ownerEnvelope(checkpointData, [{ ...valid, handoff_elapsed_ms: -1 }]),
     ownerEnvelope(checkpointData, [{ ...valid, handoff_elapsed_ms: Number.MAX_SAFE_INTEGER + 1 }]),
     ownerEnvelope(checkpointData, [valid, valid]),
+    ownerEnvelope(checkpointData, [{ ...valid, database_bytes: null }]),
+    ownerEnvelope(checkpointData, [{ ...validPreserved, reason_code: 'checkpoint_source_copy_failed' }]),
     ownerEnvelope({ operation: 'orient', status: 'completed', result: {} }, [valid]),
   ]
   const bridge = new PythonMissionBridge(fixture.config, async (_executable, args) => {
@@ -932,13 +1384,17 @@ test('Python bridge rejects warning drift and warnings outside a successful chec
   })
   const binding = { rootThreadId: 'thread.root', executiveEpochId: 'epoch.root' }
   await assert.rejects(() => bridge.reconstruct(), /wrong closed result envelope/)
-  for (let index = 0; index < 7; index += 1) {
+  for (let index = 0; index < 9; index += 1) {
     await assert.rejects(
       () => bridge.executeSemanticOperation(
         { schema_version: 'mathematical_research.mission_semantic_request.v1', operation: 'checkpoint', input: {} },
         binding,
       ),
-      /wrong closed result envelope/,
+      (error: unknown) => {
+        assert.ok(error instanceof CheckpointDispositionUnverifiedBridgeError)
+        assert.equal(error.processDiagnostic.responseError, 'invalid_owner_envelope')
+        return true
+      },
     )
   }
   await assert.rejects(

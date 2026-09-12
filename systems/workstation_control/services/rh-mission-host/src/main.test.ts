@@ -19,7 +19,10 @@ import {
   reconcileStoppedEpochAndReleaseLock,
   serializeErrorForLog,
 } from './main.js'
-import { MissionBridgeError } from './mission-bridge.js'
+import {
+  CheckpointCommittedSourceHandoffBridgeError,
+  MissionBridgeError,
+} from './mission-bridge.js'
 import { MissionLaunchCompatibilityError, measureMissionLaunchCompatibility } from './launch-compatibility.js'
 import { PINNED_MODEL_CATALOG_RELATIVE_PATH, type MissionHostConfig } from './config.js'
 import { fileURLToPath } from 'node:url'
@@ -106,6 +109,71 @@ test('fatal containment aggregate logs retain original typed failure and safe ow
     const nested = causes[1]?.causes as Record<string, unknown>[]
     assert.equal(nested[0]?.type, 'MissionBridgeError')
     assert.deepEqual(nested[0]?.owner_error_codes, ['workspace_error'])
+    assert.doesNotMatch(JSON.stringify(serialized), /PRIVATE_/)
+  }
+})
+
+test('committed checkpoint handoff failures retain safe operational facts without private content', () => {
+  const checkpoint = {
+    checkpoint_id: `checkpoint:${'a'.repeat(64)}`,
+    executive_epoch_id: `epoch:${'b'.repeat(64)}`,
+    state: 'checkpointed',
+  }
+  for (const expected of [
+    {
+      continuationSafety: 'unsafe' as const,
+      sourcePublicationState: 'published' as const,
+      reasonCode: 'checkpoint_source_reacquisition_failed',
+      wrap: (cause: Error) => new GoalEpochSharedAuthorityLossError(
+        'PRIVATE_SHARED_AUTHORITY_DETAIL',
+        { cause },
+      ),
+    },
+    {
+      continuationSafety: 'unverified' as const,
+      sourcePublicationState: 'unknown' as const,
+      reasonCode: 'checkpoint_source_writer_state_unverified',
+      wrap: (cause: Error) => new GoalEpochMissionConsistencyError(
+        'PRIVATE_CONSISTENCY_DETAIL',
+        { cause },
+      ),
+    },
+    {
+      continuationSafety: 'safe' as const,
+      sourcePublicationState: 'unknown' as const,
+      reasonCode: 'checkpoint_source_path_unsafe',
+      wrap: (cause: Error) => new GoalEpochMissionConsistencyError(
+        'PRIVATE_SAFE_WRITER_SOURCE_DETAIL',
+        { cause },
+      ),
+    },
+  ]) {
+    const bridgeError = new CheckpointCommittedSourceHandoffBridgeError(
+      1,
+      [{ code: 'checkpoint_committed_source_handoff_failed', message: 'PRIVATE_OWNER' }],
+      null,
+      {
+        exitCode: 1,
+        terminationSignal: null,
+        stderrTail: 'PRIVATE_STDERR',
+        stderrTruncated: false,
+        responseError: 'PRIVATE_RESPONSE',
+      },
+      checkpoint,
+      expected.continuationSafety,
+      expected.sourcePublicationState,
+      expected.reasonCode,
+    )
+    const serialized = serializeErrorForLog(expected.wrap(bridgeError))
+    assert.deepEqual(serialized.checkpoint_source_handoff, {
+      checkpoint_completed: true,
+      checkpoint_id: checkpoint.checkpoint_id,
+      executive_epoch_id: checkpoint.executive_epoch_id,
+      checkpoint_state: 'checkpointed',
+      source_publication_state: expected.sourcePublicationState,
+      source_handoff_failure_code: expected.reasonCode,
+      continuation_safety: expected.continuationSafety,
+    })
     assert.doesNotMatch(JSON.stringify(serialized), /PRIVATE_/)
   }
 })

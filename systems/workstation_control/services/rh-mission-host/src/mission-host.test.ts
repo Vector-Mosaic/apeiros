@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url'
 import {
   GoalEpochCancelledError,
   GoalEpochMissionConsistencyError,
+  GoalEpochSharedAuthorityLossError,
   type GoalEpochDescendantToolGrantBinding,
   type GoalEpochDescendantToolGrantInput,
   type GoalEpochDiagnosticEvent,
@@ -22,6 +23,8 @@ import { consumePendingForceStop } from './main.js'
 import { MissionExecutionObserver } from './execution-observer.js'
 import { readRhObservationRows } from './observation-store.js'
 import {
+  CheckpointCommittedSourceHandoffBridgeError,
+  CheckpointDispositionUnverifiedBridgeError,
   MissionBridgeCancelledError,
   MissionBridgeError,
   PythonMissionBridge,
@@ -457,6 +460,7 @@ type SeededTerminal = Readonly<{
 class MemoryStateStore implements MissionHostStateStore {
   readonly saves: MissionHostState[] = []
   saveFailuresRemaining = 0
+  failCheckpointedSaveOnce = false
   failTerminalGoalClearOnce = false
   deferSaves = false
   private readonly deferredSaves: Array<Readonly<{
@@ -476,6 +480,13 @@ class MemoryStateStore implements MissionHostStateStore {
   }
 
   async save(state: MissionHostState): Promise<void> {
+    if (
+      this.failCheckpointedSaveOnce &&
+      state.activeGoal?.phase === 'checkpointed'
+    ) {
+      this.failCheckpointedSaveOnce = false
+      throw new Error('simulated checkpointed Host-state save failure')
+    }
     if (
       this.failTerminalGoalClearOnce &&
       this.state.activeGoal !== null &&
@@ -784,6 +795,8 @@ class FakeOwnerBridge implements MissionOwnerBridge {
   admitCanonicalResultOnCloseout = true
   malformedCandidateNotificationProjection = false
   checkpointSourceFailureWarning: CheckpointSourceFailureWarning | null = null
+  checkpointCommittedSourceHandoffSafety: 'safe' | 'unsafe' | 'unverified' | null = null
+  checkpointDispositionUnverified = false
   nextLatestExecutiveEpochOverride: JsonObject | null | undefined
 
   private readonly nativeCaptureRefs = new Set<string>()
@@ -1478,6 +1491,57 @@ class FakeOwnerBridge implements MissionOwnerBridge {
         binding.executiveEpochId,
       )
       this.onCheckpointCommitted?.()
+      if (this.checkpointDispositionUnverified) {
+        throw new CheckpointDispositionUnverifiedBridgeError(
+          'simulated settled checkpoint with an unverified bridge result',
+          0,
+          [],
+          null,
+          {
+            exitCode: 0,
+            terminationSignal: null,
+            stderrTail: '',
+            stderrTruncated: false,
+            responseError: 'checkpoint_disposition_unverified',
+          },
+          binding.rootThreadId,
+          binding.executiveEpochId,
+        )
+      }
+      if (this.checkpointCommittedSourceHandoffSafety !== null) {
+        const checkpoint = {
+          checkpoint_id: terminal.ownerId,
+          executive_epoch_id: binding.executiveEpochId,
+          state: 'checkpointed',
+        }
+        throw new CheckpointCommittedSourceHandoffBridgeError(
+          1,
+          [{
+            code: 'checkpoint_committed_source_handoff_failed',
+            reason_code: 'checkpoint_source_reacquisition_failed',
+            checkpoint_completed: true,
+            checkpoint_id: terminal.ownerId,
+          }],
+          null,
+          {
+            exitCode: 1,
+            terminationSignal: null,
+            stderrTail: '',
+            stderrTruncated: false,
+            responseError: null,
+          },
+          checkpoint,
+          this.checkpointCommittedSourceHandoffSafety,
+          this.checkpointCommittedSourceHandoffSafety === 'unsafe'
+            ? 'published'
+            : 'unknown',
+          this.checkpointCommittedSourceHandoffSafety === 'unsafe'
+            ? 'checkpoint_source_reacquisition_failed'
+            : this.checkpointCommittedSourceHandoffSafety === 'safe'
+              ? 'checkpoint_source_path_unsafe'
+              : 'checkpoint_source_writer_state_unverified',
+        )
+      }
       if (this.blockCheckpointResponse) {
         await this.waitForCancellation()
       }
@@ -1485,6 +1549,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
         warningObserver?.(structuredClone(this.checkpointSourceFailureWarning))
       }
       return {
+        schema_version: 'mathematical_research.mission_semantic_result.v1',
         status: 'completed',
         operation,
         result: {
@@ -1492,6 +1557,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
           executive_epoch_id: binding.executiveEpochId,
           state: 'checkpointed',
         },
+        error: null,
       }
     }
     if (
@@ -1991,6 +2057,7 @@ class ScriptedBoundary {
   readonly directChildThreadIds = new Set<string>()
   readonly installedHistoricalGrants: GoalEpochDescendantToolGrantBinding[] = []
   workspacePresentAtStop: boolean | null = null
+  stopFailuresRemaining = 0
 
   constructor(
     readonly workspaceRoot: string,
@@ -4214,6 +4281,10 @@ class ScriptedBoundary {
   ): Promise<any> {
     this.threadId = threadId
     this.stopCalls.push({ threadId, reason })
+    if (this.stopFailuresRemaining > 0) {
+      this.stopFailuresRemaining -= 1
+      throw new Error('simulated first owner-checkpoint containment failure')
+    }
     if (recovery) {
       this.recoveryCalls.push({ threadId, reason, recovery: structuredClone(recovery) })
     }
@@ -6144,10 +6215,10 @@ test('checkpoint-source observation failure cannot change the checkpoint result 
     { kind: 'semantic_stop' },
   ])
   harness.bridge.checkpointSourceFailureWarning = {
-    code: 'checkpoint_source_capture_failed_writer_reacquired',
-    reason_code: 'checkpoint_source_copy_failed',
-    database_bytes: 4096,
-    handoff_elapsed_ms: 17,
+    code: 'checkpoint_source_snapshot_skipped_writer_preserved',
+    reason_code: 'checkpoint_source_busy',
+    database_bytes: null,
+    handoff_elapsed_ms: 3,
   }
   const observer = new MissionExecutionObserver(harness.config, {
     incarnation: 'checkpoint-source-observer-failure',
@@ -6181,6 +6252,363 @@ test('checkpoint-source observation failure cannot change the checkpoint result 
     assert.deepEqual(harness.bridge.failures, [])
   } finally {
     await observer.close()
+    await cleanup(harness)
+  }
+})
+
+test('checkpointed Host-state save failure cannot turn a committed checkpoint into a failed tool call', async () => {
+  const harness = await createHarness([
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
+    { kind: 'semantic_stop' },
+  ])
+  harness.store.failCheckpointedSaveOnce = true
+  try {
+    await assert.rejects(
+      createHost(harness).run(),
+      (error: unknown) => {
+        assert.ok(error instanceof GoalEpochMissionConsistencyError)
+        assert.match(error.message, /checkpoint committed/i)
+        assert.match(String(error.cause), /checkpointed Host-state save failure/)
+        return true
+      },
+    )
+
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
+    assert.equal(harness.bridge.semantics.filter(({ request }) =>
+      isRecordForTest(request) && request.operation === 'checkpoint').length, 1)
+    assert.equal(harness.bridge.semantics.filter(({ request }) =>
+      isRecordForTest(request) && request.operation === 'record_strategy').length, 1)
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.deepEqual(harness.bridge.fences, [])
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]?.checkpointTerminalHandoffs, [
+      'owner_checkpoint',
+    ])
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]?.stopCalls, [
+      { threadId: 'thread.0', reason: 'owner_checkpoint' },
+    ])
+    const checkpointPayloads = harness.boundaryFactory.boundaries[0]?.rootToolResultPayloads.filter(
+      (payload) => payload.operation === 'checkpoint',
+    )
+    assert.equal(checkpointPayloads?.length, 1)
+    assert.equal(checkpointPayloads?.[0]?.status, 'completed')
+    assert.equal((checkpointPayloads?.[0]?.result as JsonObject).state, 'checkpointed')
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.equal(harness.store.state.activeGoal, null)
+    const reconstruction = await harness.bridge.reconstruct()
+    assert.equal((reconstruction.latest_executive_epoch as JsonObject).state, 'checkpointed')
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('unverified checkpoint bridge output is reconciled to the exact committed checkpoint before containment', async () => {
+  const harness = await createHarness([
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
+    { kind: 'semantic_stop' },
+  ])
+  harness.bridge.checkpointDispositionUnverified = true
+  try {
+    await assert.rejects(
+      createHost(harness).run(),
+      (error: unknown) => {
+        assert.ok(error instanceof GoalEpochMissionConsistencyError)
+        assert.match(error.message, /bridge result was unverified/i)
+        assert.ok(error.cause instanceof CheckpointDispositionUnverifiedBridgeError)
+        return true
+      },
+    )
+
+    assert.equal(harness.bridge.semantics.filter(({ request }) =>
+      isRecordForTest(request) && request.operation === 'checkpoint').length, 1)
+    assert.equal(harness.bridge.semantics.filter(({ request }) =>
+      isRecordForTest(request) && request.operation === 'record_strategy').length, 1)
+    assert.equal(harness.bridge.hostSnapshotCalls >= 2, true)
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.deepEqual(harness.bridge.fences, [])
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]?.checkpointTerminalHandoffs, [
+      'owner_checkpoint',
+    ])
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]?.stopCalls, [
+      { threadId: 'thread.0', reason: 'owner_checkpoint' },
+    ])
+    const checkpointPayload = harness.boundaryFactory.boundaries[0]?.rootToolResultPayloads.find(
+      (payload) => payload.operation === 'checkpoint',
+    )
+    assert.equal(checkpointPayload?.status, 'completed')
+    assert.equal((checkpointPayload?.result as JsonObject).state, 'checkpointed')
+    assert.equal(harness.store.state.activeGoal, null)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('a committed-checkpoint containment failure is not retried on the same boundary and recovers on restart', async () => {
+  const harness = await createHarness([
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
+    { kind: 'semantic_stop' },
+  ])
+  let boundaryCount = 0
+  harness.boundaryFactory.onCreate = (boundary) => {
+    if (boundaryCount === 0) {
+      boundary.stopFailuresRemaining = 1
+    }
+    boundaryCount += 1
+  }
+  try {
+    await assert.rejects(
+      createHost(harness).run(),
+      (error: unknown) => {
+        assert.ok(error instanceof GoalEpochMissionConsistencyError)
+        assert.match(error.message, /checkpoint committed/i)
+        assert.match(error.message, /containment did not complete/i)
+        assert.match(String(error.cause), /first owner-checkpoint containment failure/)
+        return true
+      },
+    )
+
+    assert.equal(harness.bridge.semantics.filter(({ request }) =>
+      isRecordForTest(request) && request.operation === 'checkpoint').length, 1)
+    assert.equal(harness.bridge.semantics.filter(({ request }) =>
+      isRecordForTest(request) && request.operation === 'record_strategy').length, 1)
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.deepEqual(harness.bridge.fences, [])
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]?.checkpointTerminalHandoffs, [
+      'owner_checkpoint',
+    ])
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]?.stopCalls, [
+      { threadId: 'thread.0', reason: 'owner_checkpoint' },
+    ])
+    assert.equal(harness.store.state.activeGoal?.phase, 'checkpointed')
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.deepEqual(harness.bridge.failures, [])
+
+    const recovered = await createHost(harness, null, async () => true).run()
+
+    assert.equal(recovered.status, 'operator_stopped_after_checkpoint')
+    assert.deepEqual(harness.boundaryFactory.boundaries[1]?.stopCalls, [
+      { threadId: 'thread.0', reason: 'owner_checkpoint' },
+    ])
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.equal(harness.store.state.activeGoal, null)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('source-handoff and checkpointed-save failures aggregate only after owner checkpoint containment', async () => {
+  const harness = await createHarness([
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
+    { kind: 'semantic_stop' },
+  ])
+  harness.bridge.checkpointCommittedSourceHandoffSafety = 'unsafe'
+  harness.store.failCheckpointedSaveOnce = true
+  try {
+    await assert.rejects(
+      createHost(harness).run(),
+      (error: unknown) => {
+        assert.ok(error instanceof AggregateError)
+        assert.equal(error.errors.length, 2)
+        assert.ok(error.errors[0] instanceof GoalEpochSharedAuthorityLossError)
+        assert.ok(error.errors[1] instanceof GoalEpochMissionConsistencyError)
+        assert.match(String((error.errors[1] as Error).cause), /checkpointed Host-state save failure/)
+        return true
+      },
+    )
+
+    assert.equal(harness.bridge.semantics.filter(({ request }) =>
+      isRecordForTest(request) && request.operation === 'checkpoint').length, 1)
+    assert.equal(harness.bridge.semantics.filter(({ request }) =>
+      isRecordForTest(request) && request.operation === 'record_strategy').length, 1)
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.deepEqual(harness.bridge.fences, [])
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]?.checkpointTerminalHandoffs, [
+      'owner_checkpoint',
+    ])
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]?.stopCalls, [
+      { threadId: 'thread.0', reason: 'owner_checkpoint' },
+    ])
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.equal(harness.store.state.activeGoal, null)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('unsafe source handoff completes exact checkpoint containment before stopping without replay', async () => {
+  const harness = await createHarness([
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
+    { kind: 'semantic_stop' },
+  ])
+  harness.bridge.checkpointCommittedSourceHandoffSafety = 'unsafe'
+  try {
+    await assert.rejects(
+      createHost(harness).run(),
+      (error: unknown) => {
+        assert.ok(error instanceof GoalEpochSharedAuthorityLossError)
+        assert.match(error.message, /checkpoint committed/)
+        assert.ok(error.cause instanceof CheckpointCommittedSourceHandoffBridgeError)
+        assert.equal(error.cause.continuationSafety, 'unsafe')
+        return true
+      },
+    )
+
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
+    assert.equal(harness.bridge.semantics.filter(({ request }) =>
+      isRecordForTest(request) && request.operation === 'checkpoint').length, 1)
+    assert.equal(harness.bridge.semantics.filter(({ request }) =>
+      isRecordForTest(request) && request.operation === 'record_strategy').length, 1)
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.deepEqual(harness.bridge.fences, [])
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]?.stopCalls, [
+      { threadId: 'thread.0', reason: 'owner_checkpoint' },
+    ])
+    assert.deepEqual(
+      harness.boundaryFactory.boundaries[0]?.checkpointTerminalHandoffs,
+      ['owner_checkpoint'],
+    )
+    const checkpointPayload = harness.boundaryFactory.boundaries[0]?.rootToolResultPayloads.find(
+      (payload) => payload.operation === 'checkpoint',
+    )
+    assert.ok(checkpointPayload)
+    assert.deepEqual(Object.keys(checkpointPayload).sort(), [
+      'error',
+      'operation',
+      'result',
+      'schema_version',
+      'status',
+    ])
+    assert.equal(
+      checkpointPayload.schema_version,
+      'mathematical_research.mission_semantic_result.v1',
+    )
+    assert.equal(checkpointPayload.status, 'completed')
+    assert.equal((checkpointPayload.result as JsonObject).state, 'checkpointed')
+    assert.equal(checkpointPayload.error, null)
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.equal(harness.boundaryFactory.boundaries[0]?.workspacePresentAtStop, true)
+    assert.equal(harness.store.state.activeGoal, null)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('unverified source handoff completes checkpoint containment before consistency failure', async () => {
+  const harness = await createHarness([
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
+    { kind: 'semantic_stop' },
+  ])
+  harness.bridge.checkpointCommittedSourceHandoffSafety = 'unverified'
+  try {
+    await assert.rejects(
+      createHost(harness).run(),
+      (error: unknown) => {
+        assert.ok(error instanceof GoalEpochMissionConsistencyError)
+        assert.match(error.message, /checkpoint committed/)
+        assert.ok(error.cause instanceof CheckpointCommittedSourceHandoffBridgeError)
+        assert.equal(error.cause.continuationSafety, 'unverified')
+        return true
+      },
+    )
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
+    assert.equal(harness.bridge.semantics.filter(({ request }) =>
+      isRecordForTest(request) && request.operation === 'checkpoint').length, 1)
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.deepEqual(harness.bridge.fences, [])
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]?.stopCalls, [
+      { threadId: 'thread.0', reason: 'owner_checkpoint' },
+    ])
+    assert.deepEqual(
+      harness.boundaryFactory.boundaries[0]?.checkpointTerminalHandoffs,
+      ['owner_checkpoint'],
+    )
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.equal(harness.store.state.activeGoal, null)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('safe-writer source integrity failure completes checkpoint containment before consistency failure', async () => {
+  const harness = await createHarness([
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
+    { kind: 'semantic_stop' },
+  ])
+  harness.bridge.checkpointCommittedSourceHandoffSafety = 'safe'
+  try {
+    await assert.rejects(
+      createHost(harness).run(),
+      (error: unknown) => {
+        assert.ok(error instanceof GoalEpochMissionConsistencyError)
+        assert.match(error.message, /checkpoint committed/)
+        assert.ok(error.cause instanceof CheckpointCommittedSourceHandoffBridgeError)
+        assert.equal(error.cause.continuationSafety, 'safe')
+        assert.equal(
+          error.cause.sourceHandoffFailureCode,
+          'checkpoint_source_path_unsafe',
+        )
+        return true
+      },
+    )
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
+    assert.equal(harness.bridge.semantics.filter(({ request }) =>
+      isRecordForTest(request) && request.operation === 'checkpoint').length, 1)
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.deepEqual(harness.bridge.fences, [])
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]?.stopCalls, [
+      { threadId: 'thread.0', reason: 'owner_checkpoint' },
+    ])
+    assert.deepEqual(
+      harness.boundaryFactory.boundaries[0]?.checkpointTerminalHandoffs,
+      ['owner_checkpoint'],
+    )
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.equal(harness.store.state.activeGoal, null)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('unsafe source handoff on a resumed epoch cannot be swallowed into successor admission', async () => {
+  const harness = await createHarness([
+    { kind: 'usage_limited' },
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
+    { kind: 'semantic_stop' },
+  ])
+  try {
+    const first = await createHost(harness).run()
+    assert.equal(first.status, 'usage_limited')
+    assert.equal(harness.store.state.activeGoal?.phase, 'suspended')
+    harness.bridge.checkpointCommittedSourceHandoffSafety = 'unsafe'
+
+    await assert.rejects(
+      createHost(harness).run(),
+      (error: unknown) => {
+        assert.ok(error instanceof GoalEpochSharedAuthorityLossError)
+        assert.ok(error.cause instanceof CheckpointCommittedSourceHandoffBridgeError)
+        return true
+      },
+    )
+
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.equal(harness.boundaryFactory.resumeRequests.length, 1)
+    assert.equal(harness.boundaryFactory.boundaries.length, 2)
+    assert.equal(harness.bridge.semantics.filter(({ request }) =>
+      isRecordForTest(request) && request.operation === 'checkpoint').length, 1)
+    assert.deepEqual(harness.bridge.failures, [])
+    assert.deepEqual(harness.bridge.fences, [])
+    assert.deepEqual(harness.boundaryFactory.boundaries[1]?.stopCalls, [
+      { threadId: 'thread.0', reason: 'owner_checkpoint' },
+    ])
+    assert.deepEqual(
+      harness.boundaryFactory.boundaries[1]?.checkpointTerminalHandoffs,
+      ['owner_checkpoint'],
+    )
+    assert.equal(harness.boundaryFactory.boundaries[1]?.workspacePresentAtStop, true)
+    assert.equal(harness.store.state.activeGoal, null)
+    const reconstruction = await harness.bridge.reconstruct()
+    assert.equal((reconstruction.latest_executive_epoch as any)?.state, 'checkpointed')
+  } finally {
     await cleanup(harness)
   }
 })
@@ -6226,7 +6654,13 @@ test('terminal cleanup retries an already-absent exact workspace after the Goal-
   try {
     await assert.rejects(
       createHost(harness).run(),
-      /simulated terminal Goal-clear save failure/,
+      (error: unknown) => {
+        assert.ok(error instanceof GoalEpochMissionConsistencyError)
+        assert.match(error.message, /checkpoint committed/i)
+        assert.match(error.message, /terminal boundary cleanup failed/i)
+        assert.match(String(error.cause), /simulated terminal Goal-clear save failure/)
+        return true
+      },
     )
     const workspace = harness.allocatedWorkspaces[0]!
 
@@ -7233,7 +7667,13 @@ test('lagged checkpoint readback preserves the validated terminal for restart in
   try {
     await assert.rejects(
       createHost(harness).run(),
-      /owner reconstruction did not expose the validated checkpoint terminal during containment/,
+      (error: unknown) => {
+        assert.ok(error instanceof GoalEpochMissionConsistencyError)
+        assert.match(error.message, /checkpoint committed/i)
+        assert.match(error.message, /containment did not complete/i)
+        assert.match(String(error.cause), /owner reconstruction did not expose the validated checkpoint terminal/)
+        return true
+      },
     )
 
     assert.notEqual(harness.store.state.activeGoal, null)
@@ -7245,7 +7685,13 @@ test('lagged checkpoint readback preserves the validated terminal for restart in
 
     await assert.rejects(
       createHost(harness).run(),
-      /owner reconstruction did not expose the validated checkpoint terminal during containment/,
+      (error: unknown) => {
+        assert.ok(error instanceof GoalEpochMissionConsistencyError)
+        assert.match(error.message, /checkpoint committed/i)
+        assert.match(error.message, /containment did not complete/i)
+        assert.match(String(error.cause), /owner reconstruction did not expose the validated checkpoint terminal/)
+        return true
+      },
     )
     assert.equal(harness.store.state.activeGoal?.phase, 'checkpointed')
     assert.deepEqual(harness.bridge.failures, [])
@@ -7279,7 +7725,13 @@ test('conflicting failed readback cannot replace a validated checkpoint terminal
   try {
     await assert.rejects(
       createHost(harness).run(),
-      /owner reconstruction did not expose the validated checkpoint terminal during containment/,
+      (error: unknown) => {
+        assert.ok(error instanceof GoalEpochMissionConsistencyError)
+        assert.match(error.message, /checkpoint committed/i)
+        assert.match(error.message, /containment did not complete/i)
+        assert.match(String(error.cause), /owner reconstruction did not expose the validated checkpoint terminal/)
+        return true
+      },
     )
 
     assert.notEqual(harness.store.state.activeGoal, null)
@@ -7288,7 +7740,13 @@ test('conflicting failed readback cannot replace a validated checkpoint terminal
 
     await assert.rejects(
       createHost(harness).run(),
-      /owner reconstruction did not expose the validated checkpoint terminal during containment/,
+      (error: unknown) => {
+        assert.ok(error instanceof GoalEpochMissionConsistencyError)
+        assert.match(error.message, /checkpoint committed/i)
+        assert.match(error.message, /containment did not complete/i)
+        assert.match(String(error.cause), /owner reconstruction did not expose the validated checkpoint terminal/)
+        return true
+      },
     )
     assert.equal(harness.store.state.activeGoal?.phase, 'checkpointed')
     assert.deepEqual(harness.bridge.failures, [])

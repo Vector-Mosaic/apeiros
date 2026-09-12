@@ -174,17 +174,35 @@ that snapshot, schema/migration history, source workspace, canonical authority,
 and external reconciliation facts. Rebackup after a crash retains the same
 operation owner and exact abandoned lease chain.
 
-For ASR-0A, the checkpoint-source owner briefly prevents successor writer
-claim, durably publishes only one coherent database copy, and immediately
-reacquires writer authority through the ordinary successor claim. Full audit,
-CAS traversal, BackupSet construction, transfer, encryption, and portable
-verification occur later outside that handoff. The bounded source state is one
+For ASR-0A, the checkpoint-source owner acts after checkpoint commit and first
+tries the existing source-operation lease nonblockingly. The acquired path
+quiesces the writer, durably publishes one coherent database copy, and
+reacquires writer authority through the ordinary successor claim. It requires
+an exact `TRUNCATE` WAL checkpoint at the committed cut, streams the live main
+database through fixed verified source and exclusive stage descriptors in
+1 MiB chunks, and normalizes only the copied SQLite header from WAL `2/2` to
+standalone rollback `1/1`. Same-descriptor hash/readback/`fsync` keeps memory
+constant in database size and prevents SQLite from opening the stage pathname
+writable. Unsafe or nonempty `-wal`, `-shm`, and `-journal` sidecars are
+rejected; verified empty sidecars are removed before standalone validation.
+Exact acquisition-phase contention, unavailable measurement, or a failed
+release is a skipped snapshot only after one zero-wait SQLite writer-exclusion
+transaction proves the original writer and checkpoint cut remain current while
+exact marker checks reject incomplete takeover; that handoff retains the
+original lease and creates, replaces, or deletes no source. A concurrent source
+operation remains authoritative. Full audit, CAS traversal, BackupSet
+construction, transfer, encryption, and portable verification occur later
+outside the handoff. The bounded source state is one
 replaceable newest unclaimed copy plus one immutable claimed copy bound to the
 existing ASR pending transaction. The installed current-schema owner selects
 the checkpoint and qualifying closure only from the claimed copied database and
 emits the existing ordinary BackupSet. Portable verification of a moved
 read-only copy preserves the original source-root identity as provenance and
-returns no store, lease, takeover, or mutation capability.
+returns no store, lease, takeover, or mutation capability. Unsafe ownership
+remains an operational error without relabeling the committed checkpoint.
+If operation-lease teardown fails after a complete source outcome, the handoff
+keeps that outcome only after re-proving its exact active writer and emits one
+bounded warning that does not claim source-lock release.
 
 [Private operational or separate-project material omitted.]
 
