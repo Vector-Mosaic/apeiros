@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { spawn, spawnSync } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -74,6 +74,8 @@ const SOURCE_REPO_ROOT = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   '../../../../..',
 )
+const PRESERVED_REHEARSAL_DESCRIPTOR_PATH =
+  process.env.RH_MISSION_PRESERVED_REHEARSAL_DESCRIPTOR?.trim() ?? ''
 
 function stableJsonForTest(value: unknown): string {
   if (Array.isArray(value)) {
@@ -235,6 +237,320 @@ function writeDeterministicFormalMissionBridge(scriptPath: string): void {
   fs.writeFileSync(scriptPath, source, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
 }
 
+type PreservedRehearsalDescriptor = Readonly<{
+  schema_version: 'workstation_control.rh_mission_preserved_rehearsal.v1'
+  source_backup_root: string
+  scratch_parent: string
+  python_path: string
+  codex_cli_path: string
+  release_sha: string
+  project_id: string
+  mission_id: string
+  backup_manifest_sha256: string
+  database_sha256: string
+  project_commit: number
+  root_digest: string
+  transition_head_digest: string
+  checkpoint_id: string
+  checkpoint_sha256: string
+  strategy_handle: string
+  strategy_payload_sha256: string
+}>
+
+function readPreservedRehearsalDescriptor(filePath: string): PreservedRehearsalDescriptor {
+  assert.equal(path.isAbsolute(filePath), true)
+  const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as JsonObject
+  assert.deepEqual(Object.keys(parsed).sort(), [
+    'backup_manifest_sha256',
+    'checkpoint_id',
+    'checkpoint_sha256',
+    'codex_cli_path',
+    'database_sha256',
+    'mission_id',
+    'project_commit',
+    'project_id',
+    'python_path',
+    'release_sha',
+    'root_digest',
+    'schema_version',
+    'scratch_parent',
+    'source_backup_root',
+    'strategy_handle',
+    'strategy_payload_sha256',
+    'transition_head_digest',
+  ].sort())
+  assert.equal(parsed.schema_version, 'workstation_control.rh_mission_preserved_rehearsal.v1')
+  for (const field of [
+    'source_backup_root', 'scratch_parent', 'python_path', 'codex_cli_path',
+  ] as const) {
+    assert.equal(path.isAbsolute(String(parsed[field])), true, field)
+  }
+  assert.match(String(parsed.release_sha), /^[0-9a-f]{40}$/)
+  for (const field of [
+    'backup_manifest_sha256', 'database_sha256', 'root_digest',
+    'transition_head_digest', 'checkpoint_sha256', 'strategy_payload_sha256',
+  ] as const) {
+    assert.match(String(parsed[field]), /^[0-9a-f]{64}$/, field)
+  }
+  assert.equal(typeof parsed.project_commit, 'number')
+  assert.equal(Number.isSafeInteger(parsed.project_commit), true)
+  assert.equal(Number(parsed.project_commit) >= 1, true)
+  for (const field of [
+    'project_id', 'mission_id', 'checkpoint_id', 'strategy_handle',
+  ] as const) {
+    assert.equal(typeof parsed[field], 'string', field)
+    assert.notEqual(String(parsed[field]).length, 0, field)
+  }
+  return parsed as PreservedRehearsalDescriptor
+}
+
+function runPreservedRehearsalPython(
+  descriptor: PreservedRehearsalDescriptor,
+  mode: 'prepare' | 'readback',
+  workspaceRoot: string,
+): JsonObject {
+  const code = mode === 'prepare'
+    ? [
+        'import json, os, shutil, sqlite3, stat, sys',
+        'from pathlib import Path',
+        'repo=Path(sys.argv[1])',
+        'request=json.loads(sys.argv[2])',
+        "research_root=repo/'systems'/'mathematical_research'/'packages'/'research_core'",
+        "wc_packages=repo/'systems'/'workstation_control'/'packages'",
+        'sys.path[:0]=[str(research_root),str(wc_packages)]',
+        'from research_core.mission_interface import MissionInterface',
+        'from research_core.workspace_paths import WorkspacePaths, attest_current_principal, stable_principal_owner_binding',
+        'from research_core.workspace_recovery import verify_portable_backup_set',
+        'from research_core.workspace_store import WorkspaceStore',
+        'source=Path(request["source_backup_root"]).resolve(strict=True)',
+        'parent=Path(request["scratch_parent"]).resolve(strict=True)',
+        'target=Path(sys.argv[3]).resolve(strict=False)',
+        'assert parent.is_dir() and source != parent',
+        'assert source not in parent.parents and parent not in source.parents',
+        'assert target.parent==parent and not target.exists()',
+        'report=verify_portable_backup_set(source)',
+        'assert report.manifest_sha256==request["backup_manifest_sha256"]',
+        'assert report.database_sha256==request["database_sha256"]',
+        'assert report.project_id==request["project_id"]',
+        'assert report.project_commit==request["project_commit"]',
+        'assert report.project_root_digest==request["root_digest"]',
+        'assert report.transition_head==request["transition_head_digest"]',
+        'assert report.checkpoint_id==request["checkpoint_id"]',
+        'assert report.checkpoint_sha256==request["checkpoint_sha256"]',
+        'shutil.copytree(source,target,copy_function=shutil.copy2)',
+        'for item in [target,*target.rglob("*")]:',
+        ' if item.is_dir():',
+        '  item.chmod(stat.S_IMODE(item.stat().st_mode)|stat.S_IRUSR|stat.S_IWUSR|stat.S_IXUSR)',
+        'database=target/"workspace.sqlite3"',
+        'database.chmod(stat.S_IRUSR|stat.S_IWUSR)',
+        '(target/"manifest.json").unlink()',
+        'paths=WorkspacePaths.from_root(target)',
+        'for directory in (paths.staging,paths.backups,paths.recovery): directory.mkdir(mode=0o700,exist_ok=True)',
+        'with sqlite3.connect(database,timeout=0,isolation_level=None) as connection:',
+        ' connection.row_factory=sqlite3.Row',
+        ' connection.execute("PRAGMA foreign_keys = ON")',
+        ' connection.execute("PRAGMA busy_timeout = 0")',
+        ' connection.execute("PRAGMA trusted_schema = OFF")',
+        ' connection.execute("PRAGMA synchronous = FULL")',
+        ' connection.execute("BEGIN IMMEDIATE")',
+        ' metadata=connection.execute("SELECT * FROM workspace_metadata WHERE singleton = 1").fetchone()',
+        ' assert int(metadata["schema_version"])==10 and int(metadata["root_digest_version"])==6',
+        ' assert metadata["current_writer_epoch"] is None and metadata["lifecycle"]=="quiesced"',
+        ' assert int(metadata["current_project_commit"])==request["project_commit"]',
+        ' assert metadata["current_root_digest"]==request["root_digest"]',
+        ' assert metadata["transition_head_digest"]==request["transition_head_digest"]',
+        '# Test-only physical rebinding makes the verified copy executable; it is not recovery qualification.',
+        ' connection.execute("UPDATE workspace_metadata SET root_identity = ? WHERE singleton = 1",(paths.root_identity,))',
+        ' connection.execute("COMMIT")',
+        'store=WorkspaceStore.open(paths,expected_project_id=request["project_id"])',
+        'metadata=store.read_metadata()',
+        'principal=attest_current_principal()',
+        'owner=stable_principal_owner_binding(principal)',
+        'lease=store.claim_writer(owner=owner,creation_basis="test-only preserved-research rehearsal",expected_project_commit=int(metadata["current_project_commit"]),expected_root_digest=str(metadata["current_root_digest"]),expected_canonical_authority_digest=str(metadata["canonical_authority_digest"]),expected_current_epoch=None)',
+        'store.verify_integrity()',
+        'interface=MissionInterface.open(target,request["project_id"],request["mission_id"],canonical_repo_root=repo)',
+        'snapshot=interface.host_snapshot()',
+        'strategy=snapshot["current_state"]["strategy"]["reference"]',
+        'checkpoint=snapshot["current_state"]["checkpoint"]["reference"]',
+        'assert snapshot["executive_orientation"]["current_strategy"]["handle"]==request["strategy_handle"]',
+        'assert strategy["payload_sha256"]==request["strategy_payload_sha256"]',
+        'assert checkpoint=={"checkpoint_id":request["checkpoint_id"],"payload_sha256":request["checkpoint_sha256"]}',
+        'print(json.dumps({"workspace_root":str(target),"writer_epoch":lease.epoch,"writer_owner":lease.owner,"project_commit":snapshot["authorization_cut"]["project_commit"],"root_digest":snapshot["authorization_cut"]["current_root_digest"],"transition_head_digest":snapshot["authorization_cut"]["transition_head_digest"],"checkpoint":checkpoint,"strategy":strategy,"strategy_handle":snapshot["executive_orientation"]["current_strategy"]["handle"],"source_manifest_sha256":report.manifest_sha256,"source_database_sha256":report.database_sha256},sort_keys=True))',
+      ].join('\n')
+    : [
+        'import json, sqlite3, sys',
+        'from pathlib import Path',
+        'repo=Path(sys.argv[1])',
+        'request=json.loads(sys.argv[2])',
+        'target=Path(sys.argv[3]).resolve(strict=True)',
+        "research_root=repo/'systems'/'mathematical_research'/'packages'/'research_core'",
+        "wc_packages=repo/'systems'/'workstation_control'/'packages'",
+        'sys.path[:0]=[str(research_root),str(wc_packages)]',
+        'from research_core.mission_interface import MissionInterface',
+        'from research_core.workspace_recovery import verify_portable_backup_set',
+        'source=Path(request["source_backup_root"]).resolve(strict=True)',
+        'report=verify_portable_backup_set(source)',
+        'interface=MissionInterface.open(target,request["project_id"],request["mission_id"],canonical_repo_root=repo)',
+        'store=interface._store',
+        'store.verify_integrity()',
+        'snapshot=interface.host_snapshot()',
+        'metadata=store.read_metadata()',
+        'with sqlite3.connect(target/"workspace.sqlite3") as connection:',
+        ' connection.row_factory=sqlite3.Row',
+        ' writer=connection.execute("SELECT epoch, owner FROM writer_epoch WHERE epoch = ?",(metadata["current_writer_epoch"],)).fetchone()',
+        'print(json.dumps({"writer_epoch":int(writer["epoch"]),"writer_owner":str(writer["owner"]),"project_commit":snapshot["authorization_cut"]["project_commit"],"root_digest":snapshot["authorization_cut"]["current_root_digest"],"transition_head_digest":snapshot["authorization_cut"]["transition_head_digest"],"checkpoint":snapshot["current_state"]["checkpoint"]["reference"],"strategy":snapshot["current_state"]["strategy"]["reference"],"strategy_handle":snapshot["executive_orientation"]["current_strategy"]["handle"],"source_manifest_sha256":report.manifest_sha256,"source_database_sha256":report.database_sha256},sort_keys=True))',
+      ].join('\n')
+  const completed = spawnSync(
+    descriptor.python_path,
+    ['-c', code, SOURCE_REPO_ROOT, JSON.stringify(descriptor), workspaceRoot],
+    {
+      cwd: SOURCE_REPO_ROOT,
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 300_000,
+      killSignal: 'SIGTERM',
+      env: {
+        PATH: '/usr/bin:/bin', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8',
+        PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1',
+      },
+    },
+  )
+  assert.equal(completed.status, 0, completed.error?.message ?? completed.stderr)
+  return JSON.parse(completed.stdout) as JsonObject
+}
+
+async function holdPublicCheckpointSourcePreflight(
+  descriptor: PreservedRehearsalDescriptor,
+  workspaceRoot: string,
+  markerRoot: string,
+): Promise<() => Promise<void>> {
+  const ready = path.join(markerRoot, 'checkpoint-source-preflight.ready')
+  const release = path.join(markerRoot, 'checkpoint-source-preflight.release')
+  const code = [
+    'import sys, time',
+    'from pathlib import Path',
+    'from unittest.mock import patch',
+    'repo=Path(sys.argv[1])',
+    'workspace=Path(sys.argv[2])',
+    'project_id=sys.argv[3]',
+    'mission_id=sys.argv[4]',
+    'ready=Path(sys.argv[5])',
+    'release=Path(sys.argv[6])',
+    "research_root=repo/'systems'/'mathematical_research'/'packages'/'research_core'",
+    "wc_packages=repo/'systems'/'workstation_control'/'packages'",
+    'sys.path[:0]=[str(research_root),str(wc_packages)]',
+    'from research_core.mission_interface import MissionInterface',
+    'interface=MissionInterface.open(workspace,project_id,mission_id,canonical_repo_root=repo)',
+    'store=interface._store',
+    'original=store._metadata',
+    'held=False',
+    'def hold(connection):',
+    ' global held',
+    ' if not held:',
+    '  held=True',
+    '  ready.write_text("ready\\n",encoding="utf-8")',
+    '  deadline=time.monotonic()+30',
+    '  while not release.exists():',
+    '   if time.monotonic()>=deadline: raise TimeoutError("checkpoint-source contention release timed out")',
+    '   time.sleep(0.02)',
+    ' return original(connection)',
+    'with patch.object(store,"_metadata",side_effect=hold):',
+    ' store.inspect_checkpoint_source_preflight(mission_id=mission_id,pending_claim_id=None)',
+  ].join('\n')
+  const child = spawn(
+    descriptor.python_path,
+    ['-c', code, SOURCE_REPO_ROOT, workspaceRoot, descriptor.project_id,
+      descriptor.mission_id, ready, release],
+    {
+      cwd: SOURCE_REPO_ROOT,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        PATH: '/usr/bin:/bin', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8',
+        PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1',
+      },
+    },
+  )
+  let stdout = ''
+  let stderr = ''
+  child.stdout.setEncoding('utf8')
+  child.stderr.setEncoding('utf8')
+  child.stdout.on('data', (chunk: string) => { stdout += chunk })
+  child.stderr.on('data', (chunk: string) => { stderr += chunk })
+  type ChildResult = Readonly<{
+    code: number | null
+    signal: NodeJS.Signals | null
+    error: Error | null
+  }>
+  let settled: ChildResult | null = null
+  const completion = new Promise<ChildResult>((resolve) => {
+    const finish = (result: ChildResult): void => {
+      if (settled !== null) return
+      settled = result
+      resolve(result)
+    }
+    child.once('error', (error) => {
+      finish({ code: null, signal: null, error })
+    })
+    child.once('close', (code, signal) => {
+      finish({ code, signal, error: null })
+    })
+  })
+  const removeMarkers = async (): Promise<void> => {
+    await Promise.all([ready, release].map(async (filePath) => {
+      try {
+        await fs.promises.unlink(filePath)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      }
+    }))
+  }
+  const stopChild = async (): Promise<void> => {
+    if (settled !== null) return
+    child.kill('SIGTERM')
+    const stopped = await Promise.race([
+      completion.then(() => true),
+      new Promise<false>((resolve) => setTimeout(() => resolve(false), 5_000)),
+    ])
+    if (!stopped && settled === null) {
+      child.kill('SIGKILL')
+      await completion
+    }
+  }
+  try {
+    const deadline = Date.now() + 20_000
+    while (!fs.existsSync(ready)) {
+      if (settled !== null) {
+        const detail = settled.error?.message ?? stderr ?? stdout
+        assert.fail(`checkpoint-source preflight exited before acquisition: ${detail}`)
+      }
+      if (Date.now() >= deadline) {
+        assert.fail('checkpoint-source preflight did not acquire its operation lease')
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25))
+    }
+  } catch (error) {
+    await stopChild()
+    await removeMarkers()
+    throw error
+  }
+  let released = false
+  return async () => {
+    if (released) return
+    released = true
+    try {
+      await fs.promises.writeFile(release, 'release\n', { encoding: 'utf8', flag: 'wx' })
+      const result = await completion
+      assert.equal(result.error, null, result.error?.message ?? stderr ?? stdout)
+      assert.equal(result.signal, null, stderr || stdout)
+      assert.equal(result.code, 0, stderr || stdout)
+    } finally {
+      await stopChild()
+      await removeMarkers()
+    }
+  }
+}
+
 type EpochScenario =
   | Readonly<{
       kind: 'checkpoint'
@@ -279,6 +595,12 @@ type EpochScenario =
   | Readonly<{ kind: 'pre_identity_start_failure'; stopFailure?: string }>
   | Readonly<{ kind: 'resume_contract_failure' }>
   | Readonly<{ kind: 'resume_usage_limited' }>
+  | Readonly<{
+      kind: 'preserved_checkpoint_rehearsal'
+      contextId: string
+      expectedStrategyHandle: string
+      acquireCheckpointSourceContention: () => Promise<() => Promise<void>>
+    }>
   | Readonly<{
       kind: 'recovery'
       stoppedStatus?: 'complete' | 'usageLimited' | 'paused'
@@ -3951,6 +4273,117 @@ class ScriptedBoundary {
       )
       return
     }
+    if (this.scenario.kind === 'preserved_checkpoint_rehearsal') {
+      const oriented = await this.requireSuccessfulToolCall(
+        this.toolCall('rh_mission', { operation: 'orient', input: {} }, 'preserved-orient'),
+      )
+      const orientationEnvelope = JSON.parse(
+        oriented.contentItems[0]?.text ?? '{}',
+      ) as JsonObject
+      const orientation = ((orientationEnvelope.result as JsonObject)
+        .orientation as JsonObject)
+      const strategy = orientation.current_strategy as JsonObject
+      assert.equal(strategy.handle, this.scenario.expectedStrategyHandle)
+      const currentStrategyId = this.scenario.expectedStrategyHandle.replace(/@[1-9][0-9]*$/, '')
+      assert.notEqual(currentStrategyId, this.scenario.expectedStrategyHandle)
+
+      const retrievedStrategy = await this.requireSuccessfulToolCall(
+        this.toolCall('rh_mission', {
+          operation: 'retrieve',
+          input: {
+            mode: 'read',
+            purpose: 'Authenticate the exact current Strategy before the disposable rehearsal write.',
+            ids: [this.scenario.expectedStrategyHandle],
+          },
+        }, 'preserved-strategy'),
+      )
+      const retrievedStrategyEnvelope = JSON.parse(
+        retrievedStrategy.contentItems[0]?.text ?? '{}',
+      ) as JsonObject
+      const retrievedStrategyItems = (retrievedStrategyEnvelope.result as JsonObject)
+        .items as JsonObject[]
+      assert.equal(Array.isArray(retrievedStrategyItems), true)
+      assert.equal(retrievedStrategyItems.length, 1)
+      assert.deepEqual(
+        {
+          requested_id: retrievedStrategyItems[0]?.requested_id,
+          status: retrievedStrategyItems[0]?.status,
+          id: retrievedStrategyItems[0]?.id,
+          kind: retrievedStrategyItems[0]?.kind,
+        },
+        {
+          requested_id: this.scenario.expectedStrategyHandle,
+          status: 'readable',
+          id: this.scenario.expectedStrategyHandle,
+          kind: 'strategy',
+        },
+      )
+
+      const recorded = await this.requireSuccessfulToolCall(
+        this.toolCall('rh_mission', {
+          operation: 'record_context',
+          input: {
+            context_id: this.scenario.contextId,
+            subject: 'Disposable preserved-research Host/Core rehearsal',
+            question: 'Does the exact migrated research copy retain ordinary owner read, write, and checkpoint behavior?',
+            material: [{
+              id: currentStrategyId,
+              why: 'The current Strategy is the exact owner-authored direction preserved across this rehearsal.',
+            }],
+            known_omissions: ['No provider or mathematical canary is invoked.'],
+            restricted_uses: ['This disposable operational rehearsal makes no mathematical claim.'],
+            restrictions: ['Mutate only the disposable copied workspace.'],
+            dependencies: [],
+          },
+        }, 'preserved-context'),
+      )
+      const recordedEnvelope = JSON.parse(recorded.contentItems[0]?.text ?? '{}') as JsonObject
+      const contextHandle = String((recordedEnvelope.result as JsonObject).record_id)
+      const contextRevision = Number((recordedEnvelope.result as JsonObject).revision)
+      assert.equal(contextHandle, this.scenario.contextId)
+      assert.equal(Number.isSafeInteger(contextRevision) && contextRevision >= 1, true)
+      const retrievedContext = await this.requireSuccessfulToolCall(
+        this.toolCall('rh_mission', {
+          operation: 'retrieve',
+          input: {
+            mode: 'read',
+            purpose: 'Read back the exact disposable rehearsal write before checkpoint.',
+            ids: [contextHandle],
+          },
+        }, 'preserved-context-readback'),
+      )
+      const retrievedContextEnvelope = JSON.parse(
+        retrievedContext.contentItems[0]?.text ?? '{}',
+      ) as JsonObject
+      const retrievedContextItems = (retrievedContextEnvelope.result as JsonObject)
+        .items as JsonObject[]
+      assert.equal(Array.isArray(retrievedContextItems), true)
+      assert.equal(retrievedContextItems.length, 1)
+      assert.deepEqual(
+        {
+          requested_id: retrievedContextItems[0]?.requested_id,
+          status: retrievedContextItems[0]?.status,
+          id: retrievedContextItems[0]?.id,
+          kind: retrievedContextItems[0]?.kind,
+        },
+        {
+          requested_id: contextHandle,
+          status: 'readable',
+          id: `${contextHandle}@${contextRevision}`,
+          kind: 'context',
+        },
+      )
+
+      const releaseContention = await this.scenario.acquireCheckpointSourceContention()
+      try {
+        await this.requireSuccessfulToolCall(
+          this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
+        )
+      } finally {
+        await releaseContention()
+      }
+      return
+    }
     if (this.scenario.kind !== 'checkpoint') {
       return
     }
@@ -7349,6 +7782,236 @@ test('real TypeScript Host completes Python formal reconciliation before checkpo
     await cleanup(harness)
   }
 })
+
+test(
+  'preserved migrated workspace checkpoint contention rehearsal',
+  {
+    skip: PRESERVED_REHEARSAL_DESCRIPTOR_PATH
+      ? false
+      : 'requires one explicit preserved-research rehearsal descriptor',
+  },
+  async (t) => {
+    assert.equal(process.platform, 'linux')
+    const descriptor = readPreservedRehearsalDescriptor(
+      PRESERVED_REHEARSAL_DESCRIPTOR_PATH,
+    )
+    assert.equal(SOURCE_REPO_ROOT.endsWith(descriptor.release_sha), true)
+    const sourceBackupRoot = fs.realpathSync.native(descriptor.source_backup_root)
+    const scratchParent = fs.realpathSync.native(descriptor.scratch_parent)
+    assert.notEqual(sourceBackupRoot, scratchParent)
+    assert.equal(sourceBackupRoot.startsWith(`${scratchParent}${path.sep}`), false)
+    assert.equal(scratchParent.startsWith(`${sourceBackupRoot}${path.sep}`), false)
+    const releaseRecord = JSON.parse(fs.readFileSync(
+      path.join(SOURCE_REPO_ROOT, '.vector-mosaic-rh-mission-release.json'),
+      'utf8',
+    )) as JsonObject
+    assert.equal(releaseRecord.release_sha, descriptor.release_sha)
+    const contextId = 'context:preserved-checkpoint-contention-rehearsal'
+    const workspaceRoot = path.join(
+      scratchParent,
+      `preserved-rehearsal-${randomUUID().replaceAll('-', '')}`,
+    )
+    let prepared: JsonObject | null = null
+    let contentionAcquire: (() => Promise<() => Promise<void>>) | null = null
+    const harness = await createHarness([
+      {
+        kind: 'preserved_checkpoint_rehearsal',
+        contextId,
+        expectedStrategyHandle: descriptor.strategy_handle,
+        acquireCheckpointSourceContention: async () => {
+          assert.ok(contentionAcquire)
+          return contentionAcquire()
+        },
+      },
+      { kind: 'usage_limited' },
+    ])
+    let rehearsalSucceeded = false
+    let observer: MissionExecutionObserver | null = null
+    try {
+      const preparedWorkspace = runPreservedRehearsalPython(
+        descriptor,
+        'prepare',
+        workspaceRoot,
+      )
+      prepared = preparedWorkspace
+      assert.equal(String(preparedWorkspace.workspace_root), workspaceRoot)
+      assert.equal(path.dirname(workspaceRoot), scratchParent)
+      assert.equal(preparedWorkspace.source_manifest_sha256, descriptor.backup_manifest_sha256)
+      assert.equal(preparedWorkspace.source_database_sha256, descriptor.database_sha256)
+      assert.equal(preparedWorkspace.project_commit, descriptor.project_commit)
+      assert.equal(preparedWorkspace.root_digest, descriptor.root_digest)
+      assert.equal(preparedWorkspace.transition_head_digest, descriptor.transition_head_digest)
+      assert.deepEqual(preparedWorkspace.checkpoint, {
+        checkpoint_id: descriptor.checkpoint_id,
+        payload_sha256: descriptor.checkpoint_sha256,
+      })
+      assert.equal(preparedWorkspace.strategy_handle, descriptor.strategy_handle)
+      assert.equal(
+        (preparedWorkspace.strategy as JsonObject).payload_sha256,
+        descriptor.strategy_payload_sha256,
+      )
+
+      const config: MissionHostConfig = {
+        ...harness.config,
+        repoRoot: SOURCE_REPO_ROOT,
+        releaseSha: descriptor.release_sha,
+        missionWorkspaceRoot: workspaceRoot,
+        pythonPath: descriptor.python_path,
+        codexCliPath: descriptor.codex_cli_path,
+        missionScriptPath: path.join(SOURCE_REPO_ROOT, 'scripts', 'tools', 'rh_mission.py'),
+        modelCatalogPath: path.join(SOURCE_REPO_ROOT, PINNED_MODEL_CATALOG_RELATIVE_PATH),
+        projectId: descriptor.project_id,
+        missionId: descriptor.mission_id,
+      }
+      contentionAcquire = () => holdPublicCheckpointSourcePreflight(
+        descriptor,
+        workspaceRoot,
+        harness.root,
+      )
+      const bridge = new PythonMissionBridge(config)
+      const checkpointWarnings: CheckpointSourceFailureWarning[] = []
+      const executeSemanticOperation = bridge.executeSemanticOperation.bind(bridge)
+      bridge.executeSemanticOperation = async (
+        request,
+        binding,
+        signal,
+        rootQueryContext,
+        warningObserver,
+      ) => executeSemanticOperation(
+        request,
+        binding,
+        signal,
+        rootQueryContext,
+        (warning) => {
+          checkpointWarnings.push(structuredClone(warning))
+          return warningObserver?.(warning)
+        },
+      )
+      observer = new MissionExecutionObserver(config, {
+        incarnation: 'preserved-checkpoint-contention-rehearsal',
+        limits: { diskReserveBytes: 0, flushMilliseconds: 60_000 },
+      })
+      const store = new JsonMissionHostStateStore(config)
+      const beforeReconstruction = await bridge.reconstruct()
+      const beforeSnapshot = await bridge.hostSnapshot()
+      assert.equal(beforeReconstruction.project_id, descriptor.project_id)
+      assert.equal(beforeReconstruction.mission_id, descriptor.mission_id)
+      assert.equal(beforeReconstruction.observed_project_commit, descriptor.project_commit)
+      assert.equal(
+        (beforeSnapshot.authorization_cut as JsonObject).current_root_digest,
+        descriptor.root_digest,
+      )
+      assert.deepEqual(
+        ((beforeSnapshot.current_state as JsonObject).checkpoint as JsonObject).reference,
+        {
+          checkpoint_id: descriptor.checkpoint_id,
+          payload_sha256: descriptor.checkpoint_sha256,
+        },
+      )
+      assert.equal(
+        ((beforeSnapshot.executive_orientation as JsonObject).current_strategy as JsonObject)
+          .handle,
+        descriptor.strategy_handle,
+      )
+
+      const host = new MissionHost(
+        config,
+        () => bridge,
+        harness.boundaryFactory,
+        store,
+        async () => {},
+        harness.allocateWorkspace,
+        null,
+        async () => false,
+        async () => false,
+        observer,
+      )
+      const result = await host.run()
+
+      assert.equal(result.status, 'usage_limited')
+      assert.equal(harness.boundaryFactory.requests.length, 2)
+      assert.equal(harness.boundaryFactory.boundaries.length, 2)
+      const checkpointBoundary = harness.boundaryFactory.boundaries[0]!
+      assert.equal(checkpointBoundary.actFailure, null)
+      assert.deepEqual(checkpointBoundary.checkpointTerminalHandoffs, [
+        'owner_checkpoint',
+      ])
+      assert.deepEqual(checkpointBoundary.stopCalls, [
+        { threadId: 'thread.0', reason: 'owner_checkpoint' },
+      ])
+      assert.deepEqual(
+        checkpointBoundary.rootToolResultPayloads.map((payload) => payload.operation),
+        ['orient', 'retrieve', 'record_context', 'retrieve', 'checkpoint'],
+      )
+      assert.equal(
+        checkpointBoundary.rootToolResultPayloads.some(
+          (payload) => payload.operation === 'record_strategy',
+        ),
+        false,
+      )
+      assert.equal(checkpointWarnings.length, 1)
+      assert.equal(
+        checkpointWarnings[0]?.code,
+        'checkpoint_source_snapshot_skipped_writer_preserved',
+      )
+      assert.equal(checkpointWarnings[0]?.reason_code, 'checkpoint_source_busy')
+      assert.equal(
+        Number.isSafeInteger(checkpointWarnings[0]?.database_bytes)
+          && Number(checkpointWarnings[0]?.database_bytes) > 0,
+        true,
+      )
+      assert.equal(
+        Number.isSafeInteger(checkpointWarnings[0]?.handoff_elapsed_ms),
+        true,
+      )
+      const persistedHostState = await store.load()
+      assert.equal(persistedHostState.activeGoal?.phase, 'suspended')
+      assert.equal(persistedHostState.activeGoal?.threadId, 'thread.1')
+
+      const afterSnapshot = await bridge.hostSnapshot()
+      const afterStrategy = (afterSnapshot.current_state as JsonObject).strategy as JsonObject
+      assert.deepEqual(
+        afterStrategy.reference,
+        ((beforeSnapshot.current_state as JsonObject).strategy as JsonObject).reference,
+      )
+      const latestCheckpoint = ((afterSnapshot.current_state as JsonObject)
+        .checkpoint as JsonObject).reference as JsonObject
+      assert.notEqual(latestCheckpoint.checkpoint_id, descriptor.checkpoint_id)
+      assert.match(String(latestCheckpoint.payload_sha256), /^[0-9a-f]{64}$/)
+      const readback = runPreservedRehearsalPython(
+        descriptor,
+        'readback',
+        workspaceRoot,
+      )
+      assert.equal(readback.writer_epoch, preparedWorkspace.writer_epoch)
+      assert.equal(readback.writer_owner, preparedWorkspace.writer_owner)
+      assert.equal(readback.strategy_handle, descriptor.strategy_handle)
+      assert.equal(
+        (readback.strategy as JsonObject).payload_sha256,
+        descriptor.strategy_payload_sha256,
+      )
+      assert.deepEqual(readback.checkpoint, latestCheckpoint)
+      assert.equal(
+        Number(readback.project_commit) > descriptor.project_commit,
+        true,
+      )
+      assert.equal(readback.source_manifest_sha256, descriptor.backup_manifest_sha256)
+      assert.equal(readback.source_database_sha256, descriptor.database_sha256)
+      await fs.promises.rm(workspaceRoot, { recursive: true })
+      await fs.promises.rm(path.join(
+        path.dirname(workspaceRoot),
+        `.${path.basename(workspaceRoot)}.checkpoint-source.lock`,
+      ), { force: true })
+      rehearsalSucceeded = true
+    } finally {
+      await observer?.close()
+      if (!rehearsalSucceeded && fs.existsSync(workspaceRoot)) {
+        t.diagnostic(`retained failed disposable workspace: ${workspaceRoot}`)
+      }
+      await cleanup(harness)
+    }
+  },
+)
 
 test('real TypeScript Host rejects Python cut A before allocation and launches only refreshed cut B', async () => {
   const harness = await createHarness([{ kind: 'semantic_stop' }])

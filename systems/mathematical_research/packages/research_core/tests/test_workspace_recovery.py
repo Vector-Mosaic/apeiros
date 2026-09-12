@@ -1315,7 +1315,10 @@ class WorkspaceRecoveryTests(unittest.TestCase):
     def test_checkpoint_source_published_validation_failure_retains_publication(
         self,
     ) -> None:
-        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        principal = attest_current_principal()
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer(
+            writer_owner=stable_principal_owner_binding(principal)
+        )
         with patch.object(
             self.store,
             "_require_checkpoint_source_safe_in_live_store",
@@ -1335,7 +1338,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             captured.exception.published_source.checkpoint_id,
             checkpoint.document["checkpoint_id"],
         )
-        successor = self.store.reissue_writer_lease(attest_current_principal())
+        successor = self.store.reissue_writer_lease(principal)
         self.assertGreater(successor.epoch, lease.epoch)
         self.release_writer(successor)
 
@@ -1471,7 +1474,10 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             def __exit__(self, *_args):
                 raise OSError("forced checkpoint-source lease teardown failure")
 
-        lease, checkpoint = self.complete_checkpoint_and_keep_writer()
+        principal = attest_current_principal()
+        lease, checkpoint = self.complete_checkpoint_and_keep_writer(
+            writer_owner=stable_principal_owner_binding(principal)
+        )
         with (
             patch(
                 "research_core.workspace_store.acquire_kernel_lease",
@@ -1489,7 +1495,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                 self.publish_checkpoint_source(lease, checkpoint)
         self.assertEqual(captured.exception.code, "checkpoint_source_lock_unsafe")
         self.assertIsNotNone(captured.exception.published_source)
-        current = self.store.reissue_writer_lease(attest_current_principal())
+        current = self.store.reissue_writer_lease(principal)
         self.release_writer(current)
 
     def test_checkpoint_source_capture_and_teardown_emit_one_exact_warning(
