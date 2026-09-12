@@ -16185,13 +16185,11 @@ def _validated_commit_envelope(
     if len(journals) != 1 or len(results) != 1:
         raise WorkspaceIntegrityError("exact commit requires one journal and result")
     journal, result = journals[0], results[0]
-    validated = (
-        indexed_journals[0]
-        if indexed is not None
-        else _validated_transition_journal_row(
-            journal, project_id=project_id, expected_sequence=commit_no,
-            predecessor_digest=previous["transition_head_digest"],
-        )
+    validated = _validated_transition_journal_row(
+        journal,
+        project_id=project_id,
+        expected_sequence=commit_no,
+        predecessor_digest=previous["transition_head_digest"],
     )
     try:
         document = loads_strict_json_object(str(result["result_json"]))
