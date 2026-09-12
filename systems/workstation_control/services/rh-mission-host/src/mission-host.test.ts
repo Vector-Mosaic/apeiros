@@ -482,11 +482,11 @@ async function holdPublicCheckpointSourcePreflight(
     signal: NodeJS.Signals | null
     error: Error | null
   }>
-  let settled: ChildResult | null = null
+  const childState: { settled: ChildResult | null } = { settled: null }
   const completion = new Promise<ChildResult>((resolve) => {
     const finish = (result: ChildResult): void => {
-      if (settled !== null) return
-      settled = result
+      if (childState.settled !== null) return
+      childState.settled = result
       resolve(result)
     }
     child.once('error', (error) => {
@@ -506,13 +506,13 @@ async function holdPublicCheckpointSourcePreflight(
     }))
   }
   const stopChild = async (): Promise<void> => {
-    if (settled !== null) return
+    if (childState.settled !== null) return
     child.kill('SIGTERM')
     const stopped = await Promise.race([
       completion.then(() => true),
       new Promise<false>((resolve) => setTimeout(() => resolve(false), 5_000)),
     ])
-    if (!stopped && settled === null) {
+    if (!stopped && childState.settled === null) {
       child.kill('SIGKILL')
       await completion
     }
@@ -520,8 +520,9 @@ async function holdPublicCheckpointSourcePreflight(
   try {
     const deadline = Date.now() + 20_000
     while (!fs.existsSync(ready)) {
-      if (settled !== null) {
-        const detail = settled.error?.message ?? stderr ?? stdout
+      const childResult = childState.settled
+      if (childResult !== null) {
+        const detail = childResult.error?.message ?? stderr ?? stdout
         assert.fail(`checkpoint-source preflight exited before acquisition: ${detail}`)
       }
       if (Date.now() >= deadline) {
