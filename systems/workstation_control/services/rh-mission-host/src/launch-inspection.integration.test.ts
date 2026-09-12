@@ -9,7 +9,6 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { ModuleKind, ScriptTarget, transpileModule } from 'typescript'
 
 import { PINNED_MODEL_CATALOG_RELATIVE_PATH, readMissionHostConfig } from './config.js'
-import type { JsonObject } from './mission-bridge.js'
 import { inspectMissionGoalLaunch, requireMissionHostSnapshot } from './mission-host.js'
 
 const SOURCE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../..')
@@ -158,7 +157,7 @@ test('real owner snapshot and generated projection pass the compiled stopped ins
     assert.deepEqual(emitted.construction, direct.construction)
     assert.deepEqual(emitted.compatibility, direct.compatibility)
     assert.deepEqual(emitted.executive_orientation, source.host_snapshot.executive_orientation)
-    const emittedContinuity = (emitted.executive_orientation as JsonObject).continuity as JsonObject
+    const emittedContinuity = emitted.executive_orientation.continuity
     assert.ok('mission_strategy_changes_since_checkpoint' in emittedContinuity)
     assert.ok(!('owner_changes_since_checkpoint' in emittedContinuity))
     assert.match(emitted.request.developerInstructions, /orient refreshes the current Executive orientation/)
