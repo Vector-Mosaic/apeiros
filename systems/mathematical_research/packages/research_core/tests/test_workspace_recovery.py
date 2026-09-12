@@ -1602,6 +1602,325 @@ recovery.prepare_portable_fixed_target_restore(
         self.assertEqual(permit.actor, successor_owner)
         self.assertEqual(permit.plan.prior_owner, "source-writer")
 
+    def test_takeover_cleanup_faults_fail_closed_release_scope_and_replay(
+        self,
+    ) -> None:
+        import research_core.workspace_recovery as recovery_module
+
+        successor_owner = stable_principal_owner_binding(
+            attest_current_principal()
+        )
+
+        def prepare_case(label: str):
+            backup = self.create_backup(f"takeover-cleanup-{label}")
+            restored = prepare_side_by_side_restore(
+                backup=backup,
+                authority_repo_root=REPO_ROOT,
+            )
+            with patch(
+                "research_core.workspace_recovery._verify_persisted_writer_fence",
+                return_value=(1, "source-writer"),
+            ):
+                plan = prepare_takeover(
+                    restored,
+                    fence_proof=self.fence_reference,
+                )
+                permit = confirm_explicit_takeover(
+                    plan,
+                    restored=restored,
+                    command_id=f"takeover.cleanup.{label}",
+                    actor=successor_owner,
+                    writer_creation_basis="legacy fenced recovery",
+                    expected_manifest_sha256=backup.manifest.manifest_sha256,
+                    authority_repo_root=REPO_ROOT,
+                )
+            paths = WorkspacePaths.from_root(restored.root)
+            store = WorkspaceStore.open_takeover_target(
+                paths,
+                permit,
+                expected_project_id=self.project_id,
+            )
+            return backup, paths, store, permit
+
+        def activate(store, permit, cut):
+            return store.activate_takeover(
+                permit,
+                creation_basis="legacy fenced recovery",
+                expected_project_commit=cut.project_commit_id,
+                expected_root_digest=cut.project_root_digest,
+                expected_canonical_authority_digest=(
+                    cut.canonical_authority_digest
+                ),
+            )
+
+        def assert_failure_fenced(paths, store, *, marker_expected: bool) -> None:
+            marker = paths.root / ".takeover-unseal.json"
+            seal = paths.root / "read_only_seal.json"
+            self.assertEqual(marker.is_file(), marker_expected)
+            self.assertEqual(seal.is_file(), not marker_expected)
+            self.assertFalse(
+                _write_bit_present(
+                    (
+                        os.lstat(paths.root).st_mode,
+                        os.lstat(paths.database).st_mode,
+                        os.lstat(marker if marker_expected else seal).st_mode,
+                    )
+                )
+            )
+            self.assertFalse(store._takeover_activation.get())
+            if marker_expected:
+                with self.assertRaises(CheckpointSourceError) as blocked:
+                    with store._checkpoint_source_operation():
+                        pass
+                self.assertEqual(blocked.exception.code, "checkpoint_source_busy")
+                with recovery_module._takeover_target_operation(
+                    paths,
+                    project_id=self.project_id,
+                ):
+                    pass
+            else:
+                with store._checkpoint_source_operation():
+                    pass
+
+        def release(store, lease, cut) -> None:
+            store.release_writer(
+                lease,
+                expected_project_commit=cut.project_commit_id,
+                expected_root_digest=cut.project_root_digest,
+                expected_canonical_authority_digest=(
+                    cut.canonical_authority_digest
+                ),
+            )
+
+        backup, paths, store, permit = prepare_case("mkdir")
+        cut = backup.manifest.store
+        real_mkdir = Path.mkdir
+        mkdir_error = RuntimeError("simulated recovery-directory failure")
+
+        def fail_target_recovery_mkdir(path: Path, *args, **kwargs):
+            if path == paths.recovery:
+                raise mkdir_error
+            return real_mkdir(path, *args, **kwargs)
+
+        with patch.object(Path, "mkdir", new=fail_target_recovery_mkdir):
+            with self.assertRaises(RuntimeError) as mkdir_failure:
+                activate(store, permit, cut)
+        self.assertIs(mkdir_failure.exception, mkdir_error)
+        assert_failure_fenced(paths, store, marker_expected=False)
+        release(store, activate(store, permit, cut), cut)
+
+        for mode in ("rollback", "first-close"):
+            backup, paths, store, permit = prepare_case(mode)
+            cut = backup.manifest.store
+            real_connect = sqlite3.connect
+            body_error = RuntimeError(f"simulated {mode} transaction failure")
+            rollback_failure = RuntimeError("simulated rollback cleanup failure")
+            close_failure = RuntimeError("simulated first close failure")
+            wrapped_connections = []
+
+            class FaultConnection:
+                def __init__(self, connection):
+                    object.__setattr__(self, "connection", connection)
+                    object.__setattr__(self, "close_attempts", 0)
+
+                def __getattr__(self, name):
+                    return getattr(self.connection, name)
+
+                def __setattr__(self, name, value):
+                    setattr(self.connection, name, value)
+
+                def execute(self, statement, *args):
+                    normalized = statement.strip().upper()
+                    if normalized.startswith("INSERT INTO WRITER_EPOCH"):
+                        raise body_error
+                    result = self.connection.execute(statement, *args)
+                    if mode == "rollback" and normalized == "ROLLBACK":
+                        raise rollback_failure
+                    return result
+
+                def close(self):
+                    self.close_attempts += 1
+                    if mode == "first-close" and self.close_attempts == 1:
+                        self.connection.close()
+                        raise close_failure
+                    self.connection.close()
+
+            def fault_connect(database, *args, **kwargs):
+                connection = real_connect(database, *args, **kwargs)
+                if (
+                    isinstance(database, os.PathLike)
+                    and Path(database) == paths.database
+                ):
+                    wrapped = FaultConnection(connection)
+                    wrapped_connections.append(wrapped)
+                    return wrapped
+                return connection
+
+            with patch(
+                "research_core.workspace_store.sqlite3.connect",
+                side_effect=fault_connect,
+            ):
+                with self.assertRaises(RuntimeError) as transaction_failure:
+                    activate(store, permit, cut)
+            self.assertIs(transaction_failure.exception, body_error)
+            self.assertEqual(
+                wrapped_connections[0].close_attempts,
+                1 if mode == "rollback" else 2,
+            )
+            expected_note = (
+                "transaction rollback also raised RuntimeError"
+                if mode == "rollback"
+                else "the first connection close also raised RuntimeError"
+            )
+            self.assertIn(expected_note, getattr(body_error, "__notes__", ()))
+            assert_failure_fenced(paths, store, marker_expected=False)
+            release(store, activate(store, permit, cut), cut)
+
+        backup, paths, store, permit = prepare_case("postcommit-close")
+        cut = backup.manifest.store
+        real_connect = sqlite3.connect
+        first_close_failure = RuntimeError(
+            "simulated first committed close failure"
+        )
+        second_close_failure = RuntimeError(
+            "simulated persistent committed close failure"
+        )
+        committed_connections = []
+
+        class PersistentCloseConnection:
+            def __init__(self, connection):
+                object.__setattr__(self, "connection", connection)
+                object.__setattr__(self, "close_attempts", 0)
+
+            def __getattr__(self, name):
+                return getattr(self.connection, name)
+
+            def __setattr__(self, name, value):
+                setattr(self.connection, name, value)
+
+            def close(self):
+                self.close_attempts += 1
+                if self.close_attempts == 1:
+                    self.connection.close()
+                    raise first_close_failure
+                raise second_close_failure
+
+        def persistent_close_connect(database, *args, **kwargs):
+            connection = real_connect(database, *args, **kwargs)
+            if (
+                isinstance(database, os.PathLike)
+                and Path(database) == paths.database
+            ):
+                wrapped = PersistentCloseConnection(connection)
+                committed_connections.append(wrapped)
+                return wrapped
+            return connection
+
+        with patch(
+            "research_core.workspace_store.sqlite3.connect",
+            side_effect=persistent_close_connect,
+        ):
+            with self.assertRaises(RecoveryError) as close_failure:
+                activate(store, permit, cut)
+        self.assertEqual(close_failure.exception.code, "takeover_completion_failed")
+        self.assertIs(close_failure.exception.__cause__, second_close_failure)
+        self.assertEqual(committed_connections[0].close_attempts, 2)
+        assert_failure_fenced(paths, store, marker_expected=True)
+
+        replay_completion_error = RuntimeError("simulated committed replay failure")
+        with patch(
+            "research_core.workspace_recovery._complete_takeover_unseal",
+            side_effect=replay_completion_error,
+        ):
+            with self.assertRaises(RecoveryError) as replay_failure:
+                activate(store, permit, cut)
+        self.assertEqual(replay_failure.exception.code, "takeover_completion_failed")
+        self.assertIs(replay_failure.exception.__cause__, replay_completion_error)
+        assert_failure_fenced(paths, store, marker_expected=True)
+        release(store, activate(store, permit, cut), cut)
+
+        backup, paths, store, permit = prepare_case("final-verification")
+        cut = backup.manifest.store
+        final_verification_error = RuntimeError("simulated final verification failure")
+        protection_error = RuntimeError("simulated strict protection failure")
+        protection_scope_error = RuntimeError(
+            "simulated protection operation-scope failure"
+        )
+        real_scope_factory = store._checkpoint_source_operation
+
+        real_force_read_only = recovery_module._force_owner_read_only_tree
+
+        class ProtectionExitFailureScope:
+            def __init__(self):
+                self.inner = real_scope_factory()
+
+            def __enter__(self):
+                return self.inner.__enter__()
+
+            def __exit__(self, exc_type, exc, traceback):
+                self.inner.__exit__(exc_type, exc, traceback)
+                raise protection_scope_error
+
+        def force_under_held_scope_then_fail(root: Path, **kwargs) -> None:
+            with self.assertRaises(CheckpointSourceError):
+                with store._checkpoint_source_operation():
+                    pass
+            real_force_read_only(root, **kwargs)
+            raise protection_error
+
+        with patch(
+            "research_core.workspace_recovery._complete_takeover_unseal",
+            side_effect=final_verification_error,
+        ), patch(
+            "research_core.workspace_recovery._force_owner_read_only_tree",
+            side_effect=force_under_held_scope_then_fail,
+        ), patch.object(
+            store,
+            "_checkpoint_source_operation",
+            side_effect=ProtectionExitFailureScope,
+        ):
+            with self.assertRaises(RuntimeError) as final_failure:
+                activate(store, permit, cut)
+        self.assertIs(final_failure.exception, protection_error)
+        self.assertIs(final_failure.exception.__cause__, final_verification_error)
+        self.assertIn(
+            "operation-scope cleanup also raised RuntimeError",
+            getattr(protection_error, "__notes__", ()),
+        )
+        assert_failure_fenced(paths, store, marker_expected=True)
+        release(store, activate(store, permit, cut), cut)
+
+        backup, paths, store, permit = prepare_case("scope-exit")
+        cut = backup.manifest.store
+        real_scope_factory = store._checkpoint_source_operation
+        scope_exit_error = RuntimeError("simulated operation-scope exit failure")
+
+        class ExitFailureScope:
+            def __init__(self):
+                self.inner = real_scope_factory()
+
+            def __enter__(self):
+                return self.inner.__enter__()
+
+            def __exit__(self, exc_type, exc, traceback):
+                self.inner.__exit__(exc_type, exc, traceback)
+                raise scope_exit_error
+
+        with patch.object(
+            store,
+            "_checkpoint_source_operation",
+            side_effect=ExitFailureScope,
+        ):
+            with self.assertRaises(RecoveryError) as scope_failure:
+                activate(store, permit, cut)
+        self.assertEqual(scope_failure.exception.code, "takeover_completion_failed")
+        self.assertIs(scope_failure.exception.__cause__, scope_exit_error)
+        self.assertFalse(store._takeover_activation.get())
+        with store._checkpoint_source_operation():
+            pass
+        reissued = store.reissue_writer_lease(attest_current_principal())
+        release(store, reissued, cut)
+
     @unittest.skipUnless(
         os.name == "posix"
         and hasattr(os, "geteuid")
@@ -2401,7 +2720,28 @@ recovery.activate_portable_checkpoint_source_takeover_from_owner(
         self.assertEqual(result["writer_owner"], writer_owner)
         self.assertFalse((target_root / ".takeover-unseal.json").exists())
 
-        self.assertFalse((target_root / "workspace.sqlite3-wal").exists())
+        # WAL sidecar deletion on last close is not a SQLite contract.  Build the
+        # following orphan-SHM fixture only after an exact, non-busy checkpoint
+        # and removal of a proven-empty test-owned WAL with no live connection.
+        checkpoint_connection = sqlite3.connect(
+            target_root / "workspace.sqlite3",
+            timeout=0,
+            isolation_level=None,
+        )
+        try:
+            checkpoint_connection.execute("PRAGMA busy_timeout = 0")
+            checkpoint_result = checkpoint_connection.execute(
+                "PRAGMA wal_checkpoint(TRUNCATE)"
+            ).fetchone()
+        finally:
+            checkpoint_connection.close()
+        self.assertEqual(checkpoint_result, (0, 0, 0))
+        residual_wal = target_root / "workspace.sqlite3-wal"
+        if residual_wal.exists():
+            self.assertEqual(residual_wal.stat().st_size, 0)
+            residual_wal.unlink()
+        shared_memory.unlink(missing_ok=True)
+        self.assertFalse(residual_wal.exists())
         shared_memory.write_bytes(orphan_shared_memory)
 
         active_replay = activate_portable_checkpoint_source_takeover_from_owner(

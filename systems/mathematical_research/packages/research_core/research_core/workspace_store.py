@@ -28133,9 +28133,43 @@ class WorkspaceStore:
         except BaseException:
             self._takeover_activation.reset(activation_token)
             raise
+
+        scope_finished = False
+
+        def finish_takeover_scope(
+            error: BaseException | None,
+        ) -> BaseException | None:
+            """Release the operation lease and always restore activation fencing."""
+
+            nonlocal scope_finished
+            if scope_finished:
+                return None
+            scope_finished = True
+            cleanup_error: BaseException | None = None
+            try:
+                checkpoint_scope.__exit__(
+                    None if error is None else type(error),
+                    error,
+                    None if error is None else error.__traceback__,
+                )
+            except BaseException as exc:
+                cleanup_error = exc
+            try:
+                self._takeover_activation.reset(activation_token)
+            except BaseException as reset_error:
+                if cleanup_error is not None:
+                    cleanup_error.add_note(
+                        "activation-context reset also raised "
+                        f"{type(reset_error).__name__}"
+                    )
+                else:
+                    cleanup_error = reset_error
+            return cleanup_error
+
         marker_path = self.paths.root / _TAKEOVER_UNSEAL_MARKER
-        marker_present = marker_path.exists() or marker_path.is_symlink()
+        mutable_takeover_started = False
         try:
+            marker_present = marker_path.exists() or marker_path.is_symlink()
             with _takeover_state_snapshot(
                 self.paths,
                 permit=permit,
@@ -28154,12 +28188,15 @@ class WorkspaceStore:
                     ),
                 )
             if marker_present:
+                mutable_takeover_started = True
                 _resume_takeover_unseal_permissions(self.paths, permit)
             elif takeover_state == "precommit":
                 _unseal_restored_for_takeover(self.paths, permit)
+                mutable_takeover_started = True
             self.paths.recovery.mkdir(mode=0o700, exist_ok=True)
         except BaseException as exc:
-            if marker_present and "takeover_state" in locals():
+            protection_error: BaseException | None = None
+            if mutable_takeover_started and "takeover_state" in locals():
                 try:
                     if takeover_state == "precommit":
                         _reseal_restored_after_failed_takeover(self.paths, permit)
@@ -28167,18 +28204,36 @@ class WorkspaceStore:
                         from .workspace_recovery import _force_owner_read_only_tree
 
                         _force_owner_read_only_tree(self.paths.root)
-                except BaseException:
-                    pass
-            checkpoint_scope.__exit__(type(exc), exc, exc.__traceback__)
-            self._takeover_activation.reset(activation_token)
+                except BaseException as cleanup_error:
+                    protection_error = cleanup_error
+            scope_error = finish_takeover_scope(
+                protection_error if protection_error is not None else exc
+            )
+            if protection_error is not None:
+                if scope_error is not None:
+                    protection_error.add_note(
+                        "operation-scope cleanup also raised "
+                        f"{type(scope_error).__name__}"
+                    )
+                raise protection_error from exc
+            if scope_error is not None:
+                failure = RecoveryError(
+                    "takeover_completion_failed",
+                    "takeover operation scope did not close cleanly",
+                )
+                failure.add_note(
+                    "takeover setup also raised "
+                    f"{type(exc).__name__}"
+                )
+                raise failure from scope_error
             raise
         if takeover_state == "committed":
-            lease = _issue_writer_lease(
-                project_id=self.project_id,
-                epoch=plan.proposed_epoch,
-                owner=permit.actor,
-            )
             try:
+                lease = _issue_writer_lease(
+                    project_id=self.project_id,
+                    epoch=plan.proposed_epoch,
+                    owner=permit.actor,
+                )
                 _verify_takeover_permit_canonical(permit)
                 with self._connection() as current_connection:
                     metadata = self._metadata(current_connection)
@@ -28192,16 +28247,42 @@ class WorkspaceStore:
             except BaseException as exc:
                 from .workspace_recovery import _force_owner_read_only_tree
 
-                checkpoint_scope.__exit__(type(exc), exc, exc.__traceback__)
-                self._takeover_activation.reset(activation_token)
-                if marker_path.exists() or marker_path.is_symlink():
-                    _force_owner_read_only_tree(self.paths.root)
+                protection_error: BaseException | None = None
+                try:
+                    if marker_path.exists() or marker_path.is_symlink():
+                        _force_owner_read_only_tree(self.paths.root)
+                except BaseException as cleanup_error:
+                    protection_error = cleanup_error
+                scope_error = finish_takeover_scope(
+                    protection_error if protection_error is not None else exc
+                )
+                if protection_error is not None:
+                    if scope_error is not None:
+                        protection_error.add_note(
+                            "operation-scope cleanup also raised "
+                            f"{type(scope_error).__name__}"
+                        )
+                    raise protection_error from exc
+                if scope_error is not None:
+                    failure = RecoveryError(
+                        "takeover_completion_failed",
+                        "takeover operation scope did not close cleanly",
+                    )
+                    failure.add_note(
+                        "committed takeover replay also raised "
+                        f"{type(exc).__name__}"
+                    )
+                    raise failure from scope_error
                 raise RecoveryError(
                     "takeover_completion_failed",
                     "committed takeover replay did not complete",
                 ) from exc
-            checkpoint_scope.__exit__(None, None, None)
-            self._takeover_activation.reset(activation_token)
+            scope_error = finish_takeover_scope(None)
+            if scope_error is not None:
+                raise RecoveryError(
+                    "takeover_completion_failed",
+                    "takeover operation scope did not close cleanly",
+                ) from scope_error
             self._observe_event(
                 EventKind.WRITER_EPOCH_CHANGED,
                 {
@@ -28222,8 +28303,13 @@ class WorkspaceStore:
         connection: sqlite3.Connection | None = None
         committed = False
         lease: WriterLease | None = None
-        now = self._clock()
+        operation_error: BaseException | None = None
+        rollback_error: BaseException | None = None
+        first_close_error: BaseException | None = None
+        recovered_close_error: BaseException | None = None
+        persistent_close_error: BaseException | None = None
         try:
+            now = self._clock()
             # Keep the sealed DELETE-mode bytes recoverable until the one
             # authoritative transaction commits.  WAL normalization follows
             # that commit and is part of fail-closed activation completion.
@@ -28314,11 +28400,46 @@ class WorkspaceStore:
                 owner=permit.actor,
             )
         except BaseException as exc:
-            if connection is not None and connection.in_transaction:
-                connection.execute("ROLLBACK")
-            if connection is not None:
-                connection.close()
-                connection = None
+            operation_error = exc
+
+        if operation_error is not None and connection is not None:
+            try:
+                in_transaction = connection.in_transaction
+            except BaseException as cleanup_error:
+                rollback_error = cleanup_error
+            else:
+                if in_transaction:
+                    try:
+                        connection.execute("ROLLBACK")
+                    except BaseException as cleanup_error:
+                        rollback_error = cleanup_error
+
+        if connection is not None:
+            for _close_attempt in range(2):
+                try:
+                    connection.close()
+                except BaseException as cleanup_error:
+                    if first_close_error is None:
+                        first_close_error = cleanup_error
+                    else:
+                        persistent_close_error = cleanup_error
+                else:
+                    connection = None
+                    if first_close_error is not None:
+                        recovered_close_error = first_close_error
+                    persistent_close_error = None
+                    break
+            if connection is not None and persistent_close_error is None:
+                persistent_close_error = first_close_error
+
+        if operation_error is not None or persistent_close_error is not None:
+            primary_error = (
+                persistent_close_error
+                if persistent_close_error is not None
+                else operation_error
+            )
+            assert primary_error is not None
+            protection_error: BaseException | None = None
             try:
                 if not committed:
                     _reseal_restored_after_failed_takeover(self.paths, permit)
@@ -28326,19 +28447,108 @@ class WorkspaceStore:
                     from .workspace_recovery import _force_owner_read_only_tree
 
                     _force_owner_read_only_tree(self.paths.root)
-            finally:
-                checkpoint_scope.__exit__(type(exc), exc, exc.__traceback__)
-                self._takeover_activation.reset(activation_token)
+            except BaseException as cleanup_error:
+                protection_error = cleanup_error
+
+            scope_error = finish_takeover_scope(
+                protection_error if protection_error is not None else primary_error
+            )
+            if protection_error is not None:
+                if rollback_error is not None:
+                    protection_error.add_note(
+                        "transaction rollback also raised "
+                        f"{type(rollback_error).__name__}"
+                    )
+                if recovered_close_error is not None:
+                    protection_error.add_note(
+                        "the first connection close also raised "
+                        f"{type(recovered_close_error).__name__}"
+                    )
+                if persistent_close_error is not None:
+                    protection_error.add_note(
+                        "connection close remained unsuccessful after two attempts"
+                    )
+                    if first_close_error is not None:
+                        protection_error.add_note(
+                            "the first connection close also raised "
+                            f"{type(first_close_error).__name__}"
+                        )
+                if scope_error is not None:
+                    protection_error.add_note(
+                        "operation-scope cleanup also raised "
+                        f"{type(scope_error).__name__}"
+                    )
+                protection_cause = (
+                    operation_error
+                    if operation_error is not None
+                    else primary_error
+                )
+                raise protection_error from protection_cause
+            if persistent_close_error is not None:
+                failure = RecoveryError(
+                    "takeover_completion_failed",
+                    "takeover database connection did not close cleanly",
+                )
+                if operation_error is not None:
+                    failure.add_note(
+                        "takeover transaction also raised "
+                        f"{type(operation_error).__name__}"
+                    )
+                if rollback_error is not None:
+                    failure.add_note(
+                        "transaction rollback also raised "
+                        f"{type(rollback_error).__name__}"
+                    )
+                if first_close_error is not None:
+                    failure.add_note(
+                        "the first connection close also raised "
+                        f"{type(first_close_error).__name__}"
+                    )
+                if scope_error is not None:
+                    failure.add_note(
+                        "operation-scope cleanup also raised "
+                        f"{type(scope_error).__name__}"
+                    )
+                raise failure from persistent_close_error
+            if scope_error is not None:
+                failure = RecoveryError(
+                    "takeover_completion_failed",
+                    "takeover operation scope did not close cleanly",
+                )
+                if operation_error is not None:
+                    failure.add_note(
+                        "takeover transaction also raised "
+                        f"{type(operation_error).__name__}"
+                    )
+                if rollback_error is not None:
+                    failure.add_note(
+                        "transaction rollback also raised "
+                        f"{type(rollback_error).__name__}"
+                    )
+                if recovered_close_error is not None:
+                    failure.add_note(
+                        "the first connection close also raised "
+                        f"{type(recovered_close_error).__name__}"
+                    )
+                raise failure from scope_error
+            assert operation_error is not None
+            if rollback_error is not None:
+                operation_error.add_note(
+                    "transaction rollback also raised "
+                    f"{type(rollback_error).__name__}"
+                )
+            if recovered_close_error is not None:
+                operation_error.add_note(
+                    "the first connection close also raised "
+                    f"{type(recovered_close_error).__name__}"
+                )
             if committed:
                 raise RecoveryError(
                     "takeover_completion_failed",
                     "takeover committed but capability issuance did not complete; "
                     "the target was forced read-only",
-                ) from exc
-            raise
-        finally:
-            if connection is not None:
-                connection.close()
+                ) from operation_error
+            raise operation_error
 
         assert lease is not None
         try:
@@ -28354,17 +28564,54 @@ class WorkspaceStore:
         except BaseException as exc:
             from .workspace_recovery import _force_owner_read_only_tree
 
-            checkpoint_scope.__exit__(type(exc), exc, exc.__traceback__)
-            self._takeover_activation.reset(activation_token)
-            if marker_path.exists() or marker_path.is_symlink():
-                _force_owner_read_only_tree(self.paths.root)
+            if recovered_close_error is not None:
+                exc.add_note(
+                    "the first connection close also raised "
+                    f"{type(recovered_close_error).__name__}"
+                )
+            protection_error: BaseException | None = None
+            try:
+                if marker_path.exists() or marker_path.is_symlink():
+                    _force_owner_read_only_tree(self.paths.root)
+            except BaseException as cleanup_error:
+                protection_error = cleanup_error
+            scope_error = finish_takeover_scope(
+                protection_error if protection_error is not None else exc
+            )
+            if protection_error is not None:
+                if scope_error is not None:
+                    protection_error.add_note(
+                        "operation-scope cleanup also raised "
+                        f"{type(scope_error).__name__}"
+                    )
+                raise protection_error from exc
+            if scope_error is not None:
+                failure = RecoveryError(
+                    "takeover_completion_failed",
+                    "takeover operation scope did not close cleanly",
+                )
+                failure.add_note(
+                    "active Store verification also raised "
+                    f"{type(exc).__name__}"
+                )
+                raise failure from scope_error
             raise RecoveryError(
                 "takeover_completion_failed",
                 "takeover committed but active Store verification did not complete",
             ) from exc
 
-        checkpoint_scope.__exit__(None, None, None)
-        self._takeover_activation.reset(activation_token)
+        scope_error = finish_takeover_scope(None)
+        if scope_error is not None:
+            failure = RecoveryError(
+                "takeover_completion_failed",
+                "takeover operation scope did not close cleanly",
+            )
+            if recovered_close_error is not None:
+                failure.add_note(
+                    "the first connection close also raised "
+                    f"{type(recovered_close_error).__name__}"
+                )
+            raise failure from scope_error
         self._observe_event(
             EventKind.WRITER_EPOCH_CHANGED,
             {
