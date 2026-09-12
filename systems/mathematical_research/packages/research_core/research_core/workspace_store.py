@@ -17154,9 +17154,22 @@ def _issue_schema_root_transition(
         source_index = _validated_journal_index(
             connection, project_id=project_id, validated_journals=validated_journals,
         )
-        _direct_recovery_facts_from_connection(
-            connection, project_id=project_id, cut_project_commit=None, journal_index=source_index,
+        history_cache_token = _ACTIVE_EXPLICIT_HISTORY_READ_CACHE.set(
+            (connection, {})
         )
+        commit_cache_token = _ACTIVE_COMMIT_ENVELOPE_CACHE.set((connection, {}))
+        audit_index_token = _ACTIVE_AUDIT_JOURNAL_INDEX.set(source_index)
+        try:
+            _direct_recovery_facts_from_connection(
+                connection,
+                project_id=project_id,
+                cut_project_commit=None,
+                journal_index=source_index,
+            )
+        finally:
+            _ACTIVE_AUDIT_JOURNAL_INDEX.reset(audit_index_token)
+            _ACTIVE_COMMIT_ENVELOPE_CACHE.reset(commit_cache_token)
+            _ACTIVE_EXPLICIT_HISTORY_READ_CACHE.reset(history_cache_token)
         for kind, (revision_table, head_table) in _REVISION_TABLES.items():
             for head in connection.execute(f"SELECT * FROM {head_table}"):
                 object_id = TypedWorkspaceId(kind, str(head["object_id"]))
