@@ -7905,6 +7905,12 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         epoch_id = self._authorize()
         self._bind(epoch_id)
         capture_id = self._capture_pending_material(epoch_id)
+        strategy_before = read_mission_strategy_head(
+            self.store, mission_id="mission.1"
+        )
+        self.assertEqual(
+            strategy_before.record.document["mission_continuation"], "continue"
+        )
 
         interpreted = self.interface.execute_semantic_operation(
             self._request(
@@ -7937,6 +7943,14 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             executive_epoch_id=epoch_id,
         )
         self.assertEqual(checkpointed["status"], "completed", checkpointed)
+        strategy_after = read_mission_strategy_head(
+            self.store, mission_id="mission.1"
+        )
+        self.assertEqual(strategy_after.revision, strategy_before.revision)
+        self.assertEqual(
+            strategy_after.record.payload_sha256,
+            strategy_before.record.payload_sha256,
+        )
         stored = self.store.read_continuation_checkpoint(
             executive_epoch_id=epoch_id
         )

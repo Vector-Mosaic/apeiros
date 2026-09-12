@@ -1016,7 +1016,7 @@ function ownerCorrectionInstruction(correction: unknown): string {
     case 'wait_for_or_repair_capture_owner':
       return 'Do not invent or repeat material; wait for exact Raw Capture custody or repair that owner boundary before interpretation.'
     case 'continue_epoch_before_checkpoint':
-      return 'Continue the current epoch, preserve useful work through ordinary owner operations, and record a truthful Strategy continue direction before checkpointing again.'
+      return 'Continue the current epoch and either preserve useful work through ordinary owner operations or, when the current direction has materially changed, author a truthful Strategy continue direction before checkpointing again. Do not revise Strategy solely as a checkpoint formality.'
     default:
       return 'Follow the owner error before retrying; preserve the intended mathematics and use the published operation shape only when the operation remains warranted.'
   }
@@ -3356,7 +3356,7 @@ export function constructMissionGoalRequest(
       'When a large owner result uses host_private_json_pages, continue with rh_mission_page at each exact next_offset until complete; concatenate content in order as one JSON result.',
       'When a large delegated historical result uses host_private_json_pages, its assigned child must continue with rh_mission_history_page at each exact next_offset until complete. The handle cannot be shared with siblings or retained after grant revocation.',
       'When a large Candidate A1 review result uses host_private_json_pages, its assigned reviewer must continue with rh_mission_a1_review_page at each exact next_offset until complete. The handle cannot be shared with siblings or retained after grant revocation.',
-      'Checkpoint is a terminal epoch handoff after this epoch has durably preserved work and authored a truthful Strategy continue direction, including any warranted redirect within continue. Its input is exactly empty; it is never a probe or a substitute for research or owner writes. If the owner rejects it, continue in the same Goal and correct the missing work or Strategy decision. An ordinary Executive may write only continue. Strategy closeout is reserved to the separate closeout-only epoch selected by an already-committed canonical admitted result; historical pause and closeout remain readable but are not ordinary write authority. Explicit operator stop, provider suspension, and genuine Host-wide safety or authority failures remain external runtime controls.',
+      'Checkpoint is a terminal epoch handoff after this epoch has durably preserved work or authored a truthful Strategy continue direction, including a warranted redirect. Do not create a new Strategy revision solely as a checkpoint formality when the current continuing Strategy remains appropriate. Its input is exactly empty; it is never a probe or a substitute for research or owner writes. If the owner rejects it, continue in the same Goal and correct the missing work or Strategy decision. An ordinary Executive may write only continue. Strategy closeout is reserved to the separate closeout-only epoch selected by an already-committed canonical admitted result; historical pause and closeout remain readable but are not ordinary write authority. Explicit operator stop, provider suspension, and genuine Host-wide safety or authority failures remain external runtime controls.',
       ...ownerOrientation,
     ].join('\n'),
     dynamicTools,
