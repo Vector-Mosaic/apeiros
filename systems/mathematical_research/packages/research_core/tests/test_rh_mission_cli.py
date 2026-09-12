@@ -586,7 +586,13 @@ class RhMissionCliTests(unittest.TestCase):
                     return_value=migration,
                 ),
                 patch.object(TOOL, "_require_migrated_backup_match") as matched,
-                patch.object(TOOL.MissionInterface, "open") as opened,
+                patch.object(
+                    TOOL.MissionInterface,
+                    "open",
+                    side_effect=AssertionError(
+                        "stopped DELETE-mode transition preparation must not use a WAL runtime open"
+                    ),
+                ) as opened,
                 patch.object(TOOL, "_sqlite_journal_mode", return_value="delete"),
                 patch.object(
                     TOOL, "_read_only_logical_digest", side_effect=logical_for
@@ -614,7 +620,7 @@ class RhMissionCliTests(unittest.TestCase):
                         (exchange_database.parent / ".workspace.sqlite3.pending").exists()
                     )
             self.assertEqual(matched.call_count, 2)
-            self.assertEqual(opened.call_count, 2)
+            opened.assert_not_called()
 
     def test_store_root6_prerequisite_owner_publishes_exact_replayable_inputs(
         self,
