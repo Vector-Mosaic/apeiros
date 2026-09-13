@@ -1948,9 +1948,11 @@ def execute_offline_migration(
                 started_at=started_at,
                 completed_at=_now(),
             )
+            from .workspace_recovery import _offline_migration_root_identity
+
             capability = _offline_migration_capability(
                 database,
-                root_identity=paths.root_identity,
+                root_identity=_offline_migration_root_identity(verified, paths),
             )
             _apply_offline_migration_plan(
                 connection,

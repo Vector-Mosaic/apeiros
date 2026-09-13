@@ -7,7 +7,8 @@
     "build": "pnpm --workspace-root --filter @workstation-control/remote-core build && pnpm --workspace-root --filter @workstation-control/codex-thread-core build && tsc -b --force",
     "typecheck": "pnpm run build",
     "test": "pnpm run build && node ../../ops/run_node_tests.mjs run dist",
-    "start": "node dist/main.js"
+    "start": "node dist/main.js",
+    "staging-rehearsal": "node dist/staging-rehearsal.js"
   },
   "dependencies": {
     "@workstation-control/codex-thread-core": "workspace:*"

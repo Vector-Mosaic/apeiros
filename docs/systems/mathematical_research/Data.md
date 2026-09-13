@@ -632,6 +632,19 @@ vanished source paths. This process-local primitive does not decrypt an ASR
 `payload.gpg`, expose a Host/CLI recovery operation, acquire trusted operational
 readback, issue a source-incarnation fence, or authorize takeover.
 
+`import_portable_backup_to_staging` is the narrower disposable-staging trust
+transition. It accepts only a completely portably verified direct Mission
+generation at schema9/root5 or schema10/root6, an independent physical target
+of the form `research-staging/workspaces/<Mission>`, and an installed source release
+whose immutable canonical archive authenticates the BackupSet. That source
+release identity is distinct from the importer release executing the function.
+The operation copies the BackupSet, rebinds only its physical root identity,
+appends one staging-principal writer epoch, and ends quiesced. Mission revisions,
+project commit/root, canonical authority, checkpoint, CAS, and all mathematical
+meaning remain exact; the source is reverified unchanged. The scalar report
+grants no writer capability. This import is not schema migration, takeover,
+selection, start, source-writer exclusion, or production effect.
+
 [Private operational or separate-project material omitted.]
 
 The ordinary Workstation recovery transaction selects one exact retained ASR

@@ -59,6 +59,8 @@ from research_core.workspace_recovery import (  # noqa: E402
     PortableBackupVerificationReport,
     RecoveryError,
     RecoveryLifecycle,
+    StagingPortableImportReport,
+    StagingPortableMigrationResult,
     TrustedSourceControlVerification,
     WriterFenceProof,
     _LEGACY_CLOSURE_CAS_INVENTORY,
@@ -94,7 +96,10 @@ from research_core.workspace_recovery import (  # noqa: E402
     confirm_explicit_takeover,
     create_bound_backup,
     create_installed_current_backup,
+    derive_staging_portable_migration_operation_id,
     inspect_installed_current_backup,
+    import_portable_backup_to_staging,
+    migrate_portable_backup_to_staging,
     protect_portable_backup_materialization,
     dispose_portable_backup_materialization,
     prepare_offline_migration,
@@ -1880,6 +1885,463 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                     executing_release_sha=release_sha,
                 )
             self.assertEqual(collision.exception.code, "restore_path_collision")
+        finally:
+            self.release_writer(successor)
+
+    def test_staging_import_rebinds_only_physical_and_writer_state(self) -> None:
+        successor, _checkpoint, _claimed, backup, _report = (
+            self.create_claimed_current_backup()
+        )
+        portable = self.portable_copy(backup, "portable-staging-backup")
+        release_root, release_sha = self.installed_release_fixture()
+        target_parent = self.root / "research-staging" / "workspaces"
+        target_parent.mkdir(parents=True)
+        target = (target_parent / self.mission_id).resolve(strict=False)
+        self.addCleanup(
+            _remove_tree,
+            target,
+            owned_parent=target_parent,
+            ignore_errors=True,
+        )
+        source_files_before = {
+            item.relative_to(portable).as_posix(): digest(item.read_bytes())
+            for item in portable.rglob("*")
+            if item.is_file()
+        }
+        source_mission = self.store.get_head(
+            TypedWorkspaceId(IdentityKind.MISSION, self.mission_id)
+        )
+        assert source_mission is not None
+        try:
+            imported = import_portable_backup_to_staging(
+                backup_directory=portable,
+                target_root=target,
+                installed_release_root=release_root,
+                installed_release_sha=release_sha,
+                mission_id=self.mission_id,
+                expected_backup_id=backup.manifest.backup_id,
+                expected_manifest_sha256=backup.manifest.manifest_sha256,
+            )
+            self.assertIsInstance(imported, StagingPortableImportReport)
+            self.assertEqual(imported.status, "staging_imported_quiesced")
+            self.assertEqual(imported.mission_id, self.mission_id)
+            self.assertEqual(imported.project_id, self.project_id)
+            self.assertEqual(imported.backup_id, backup.manifest.backup_id)
+            self.assertEqual(
+                imported.source_manifest_sha256,
+                backup.manifest.manifest_sha256,
+            )
+            self.assertEqual(
+                imported.source_database_sha256,
+                backup.manifest.sqlite_sha256,
+            )
+            self.assertEqual(
+                imported.source_root_identity,
+                backup.manifest.store.root_identity,
+            )
+            self.assertNotEqual(
+                imported.target_root_identity,
+                imported.source_root_identity,
+            )
+            self.assertEqual(
+                imported.project_commit,
+                backup.manifest.store.project_commit_id,
+            )
+            self.assertEqual(
+                imported.project_root_digest,
+                backup.manifest.store.project_root_digest,
+            )
+            self.assertEqual(
+                imported.transition_head,
+                backup.manifest.store.transition_head,
+            )
+            self.assertEqual(
+                imported.canonical_authority_digest,
+                backup.manifest.store.canonical_authority_digest,
+            )
+            self.assertEqual(imported.writer_lifecycle, "quiesced")
+            self.assertEqual(imported.mission_mutations, 0)
+            self.assertFalse(imported.provider_effect)
+            self.assertEqual(imported.canonical_effect, "none")
+            self.assertTrue(imported.source_material_unchanged)
+            self.assertTrue(imported.cas_verification_passed)
+            self.assertTrue(imported.structural_verification_passed)
+            self.assertTrue(imported.semantic_verification_passed)
+            json.dumps(imported.to_payload())
+
+            target_paths = WorkspacePaths.from_root(target)
+            staging_store = WorkspaceStore.open(
+                target_paths,
+                expected_project_id=self.project_id,
+            )
+            integrity = staging_store.verify_integrity()
+            metadata = staging_store.read_metadata()
+            target_mission = staging_store.get_head(
+                TypedWorkspaceId(IdentityKind.MISSION, self.mission_id)
+            )
+            assert target_mission is not None
+            self.assertEqual(target_mission.payload, source_mission.payload)
+            self.assertEqual(
+                target_mission.payload_digest,
+                source_mission.payload_digest,
+            )
+            self.assertEqual(metadata["root_identity"], target_paths.root_identity)
+            self.assertEqual(metadata["current_writer_epoch"], None)
+            self.assertEqual(metadata["lifecycle"], "quiesced")
+            self.assertEqual(
+                integrity.current_project_commit,
+                backup.manifest.store.project_commit_id,
+            )
+            self.assertEqual(
+                integrity.current_root_digest,
+                backup.manifest.store.project_root_digest,
+            )
+            self.assertFalse((target / ".takeover-unseal.json").exists())
+            self.assertFalse((target / "read_only_seal.json").exists())
+            self.assertTrue(target_paths.staging.is_dir())
+            self.assertTrue(target_paths.backups.is_dir())
+            self.assertTrue(target_paths.recovery.is_dir())
+
+            replay = import_portable_backup_to_staging(
+                backup_directory=portable,
+                target_root=target,
+                installed_release_root=release_root,
+                installed_release_sha=release_sha,
+                mission_id=self.mission_id,
+                expected_backup_id=backup.manifest.backup_id,
+                expected_manifest_sha256=backup.manifest.manifest_sha256,
+            )
+            self.assertEqual(replay.to_payload(), imported.to_payload())
+            self.assertEqual(
+                {
+                    item.relative_to(portable).as_posix(): digest(item.read_bytes())
+                    for item in portable.rglob("*")
+                    if item.is_file()
+                },
+                source_files_before,
+            )
+
+            metadata = staging_store.read_metadata()
+            lease = staging_store.claim_writer(
+                owner=imported.writer_owner,
+                creation_basis="staging runtime fixture",
+                expected_project_commit=int(metadata["current_project_commit"]),
+                expected_root_digest=str(metadata["current_root_digest"]),
+                expected_canonical_authority_digest=str(
+                    metadata["canonical_authority_digest"]
+                ),
+            )
+            after_claim = staging_store.read_metadata()
+            staging_store.release_writer(
+                lease,
+                expected_project_commit=int(after_claim["current_project_commit"]),
+                expected_root_digest=str(after_claim["current_root_digest"]),
+                expected_canonical_authority_digest=str(
+                    after_claim["canonical_authority_digest"]
+                ),
+            )
+        finally:
+            self.release_writer(successor)
+
+    def test_staging_import_rejects_production_path_and_provider_environment(
+        self,
+    ) -> None:
+        production_parent = (
+            self.root / "production" / "research-staging" / "workspaces"
+        )
+        production_parent.mkdir(parents=True)
+        with self.assertRaises(RecoveryError) as production:
+            import_portable_backup_to_staging(
+                backup_directory=self.root / "must-not-be-read",
+                target_root=production_parent / self.mission_id,
+                installed_release_root=self.root / "must-not-be-read-release",
+                installed_release_sha="f" * 40,
+                mission_id=self.mission_id,
+                expected_backup_id="backup-1",
+                expected_manifest_sha256="0" * 64,
+            )
+        self.assertEqual(production.exception.code, "staging_path_invalid")
+
+        staging_parent = self.root / "research-staging" / "workspaces"
+        staging_parent.mkdir(parents=True)
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "fixture-never-read"}):
+            with self.assertRaises(RecoveryError) as environment:
+                import_portable_backup_to_staging(
+                    backup_directory=self.root / "must-not-be-read",
+                    target_root=staging_parent / self.mission_id,
+                    installed_release_root=self.root / "must-not-be-read-release",
+                    installed_release_sha="f" * 40,
+                    mission_id=self.mission_id,
+                    expected_backup_id="backup-1",
+                    expected_manifest_sha256="0" * 64,
+                )
+        self.assertEqual(
+            environment.exception.code,
+            "staging_credential_environment_forbidden",
+        )
+        with patch.dict(os.environ, {"RH_ENVIRONMENT": "production"}):
+            with self.assertRaises(RecoveryError) as production_environment:
+                import_portable_backup_to_staging(
+                    backup_directory=self.root / "must-not-be-read",
+                    target_root=staging_parent / self.mission_id,
+                    installed_release_root=self.root / "must-not-be-read-release",
+                    installed_release_sha="f" * 40,
+                    mission_id=self.mission_id,
+                    expected_backup_id="backup-1",
+                    expected_manifest_sha256="0" * 64,
+                )
+        self.assertEqual(
+            production_environment.exception.code,
+            "staging_environment_forbidden",
+        )
+        with self.assertRaises(RecoveryError) as observation_environment:
+            import_portable_backup_to_staging(
+                backup_directory=self.root / "must-not-be-read",
+                target_root=staging_parent / self.mission_id,
+                installed_release_root=self.root / "must-not-be-read-release",
+                installed_release_sha="f" * 40,
+                mission_id=self.mission_id,
+                expected_backup_id="backup-1",
+                expected_manifest_sha256="0" * 64,
+                observation_environment=ObservationEnvironment.PROD,
+            )
+        self.assertEqual(
+            observation_environment.exception.code,
+            "staging_environment_forbidden",
+        )
+        self.assertFalse((staging_parent / self.mission_id).exists())
+
+    def test_staging_import_replays_after_committed_completion_failure(self) -> None:
+        successor, _checkpoint, _claimed, backup, _report = (
+            self.create_claimed_current_backup()
+        )
+        portable = self.portable_copy(backup, "portable-staging-replay")
+        release_root, release_sha = self.installed_release_fixture()
+        target_parent = self.root / "research-staging" / "workspaces"
+        target_parent.mkdir(parents=True)
+        target = (target_parent / self.mission_id).resolve(strict=False)
+        self.addCleanup(
+            _remove_tree,
+            target,
+            owned_parent=target_parent,
+            ignore_errors=True,
+        )
+        arguments = {
+            "backup_directory": portable,
+            "target_root": target,
+            "installed_release_root": release_root,
+            "installed_release_sha": release_sha,
+            "mission_id": self.mission_id,
+            "expected_backup_id": backup.manifest.backup_id,
+            "expected_manifest_sha256": backup.manifest.manifest_sha256,
+        }
+        try:
+            with patch(
+                "research_core.workspace_recovery."
+                "_normalize_staging_database_profile",
+                side_effect=RuntimeError("forced staging completion failure"),
+            ):
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    "forced staging completion failure",
+                ):
+                    import_portable_backup_to_staging(**arguments)
+            marker = target / ".takeover-unseal.json"
+            self.assertTrue(marker.is_file())
+            with self.assertRaises(WorkspaceIntegrityError):
+                WorkspaceStore.open(
+                    WorkspacePaths.from_root(target),
+                    expected_project_id=self.project_id,
+                )
+
+            replay = import_portable_backup_to_staging(**arguments)
+            self.assertEqual(replay.status, "staging_imported_quiesced")
+            self.assertEqual(
+                replay.writer_epoch,
+                backup.manifest.store.writer_epoch_high_watermark + 1,
+            )
+            self.assertFalse(marker.exists())
+            WorkspaceStore.open(
+                WorkspacePaths.from_root(target),
+                expected_project_id=self.project_id,
+            ).verify_integrity()
+        finally:
+            self.release_writer(successor)
+
+    def test_staging_import_holds_store_gate_through_final_publication(self) -> None:
+        import research_core.workspace_recovery as recovery_module
+
+        successor, _checkpoint, _claimed, backup, _report = (
+            self.create_claimed_current_backup()
+        )
+        portable = self.portable_copy(backup, "portable-staging-gate")
+        release_root, release_sha = self.installed_release_fixture()
+        target_parent = self.root / "research-staging" / "workspaces"
+        target_parent.mkdir(parents=True)
+        target = (target_parent / self.mission_id).resolve(strict=False)
+        self.addCleanup(
+            _remove_tree,
+            target,
+            owned_parent=target_parent,
+            ignore_errors=True,
+        )
+        original_fsync = recovery_module._fsync_directory
+        gate_observations: list[str] = []
+
+        def observe_final_publication(path: Path) -> None:
+            original_fsync(path)
+            marker = target / ".takeover-unseal.json"
+            if (
+                Path(path) == target
+                and (target / "workspace.sqlite3").is_file()
+                and not marker.exists()
+                and not (target / "read_only_seal.json").exists()
+            ):
+                competing = WorkspaceStore.open(
+                    WorkspacePaths.from_root(target),
+                    expected_project_id=self.project_id,
+                )
+                metadata = competing.read_metadata()
+                with self.assertRaises(CheckpointSourceError) as blocked:
+                    competing.claim_writer(
+                        owner=stable_principal_owner_binding(attest_current_principal()),
+                        creation_basis="must remain excluded during publication",
+                        expected_project_commit=int(metadata["current_project_commit"]),
+                        expected_root_digest=str(metadata["current_root_digest"]),
+                        expected_canonical_authority_digest=str(
+                            metadata["canonical_authority_digest"]
+                        ),
+                    )
+                gate_observations.append(blocked.exception.code)
+
+        try:
+            with patch(
+                "research_core.workspace_recovery._fsync_directory",
+                side_effect=observe_final_publication,
+            ):
+                imported = import_portable_backup_to_staging(
+                    backup_directory=portable,
+                    target_root=target,
+                    installed_release_root=release_root,
+                    installed_release_sha=release_sha,
+                    mission_id=self.mission_id,
+                    expected_backup_id=backup.manifest.backup_id,
+                    expected_manifest_sha256=backup.manifest.manifest_sha256,
+                )
+            self.assertEqual(imported.status, "staging_imported_quiesced")
+            self.assertEqual(gate_observations, ["checkpoint_source_busy"])
+        finally:
+            self.release_writer(successor)
+
+    def test_staging_import_recovers_exact_abandoned_rollback_journal(self) -> None:
+        successor, _checkpoint, _claimed, backup, _report = (
+            self.create_claimed_current_backup()
+        )
+        portable = self.portable_copy(backup, "portable-staging-journal")
+        release_root, release_sha = self.installed_release_fixture()
+        target_parent = self.root / "research-staging" / "workspaces"
+        target_parent.mkdir(parents=True)
+        target = (target_parent / self.mission_id).resolve(strict=False)
+        self.addCleanup(
+            _remove_tree,
+            target,
+            owned_parent=target_parent,
+            ignore_errors=True,
+        )
+        environment = dict(os.environ)
+        environment["PYTHONPATH"] = os.pathsep.join(
+            (
+                str(PACKAGE_ROOT),
+                str(WORKSTATION_PACKAGES_ROOT),
+                environment.get("PYTHONPATH", ""),
+            )
+        )
+        crash_child = r'''
+import os
+import sys
+from pathlib import Path
+
+import research_core.workspace_recovery as recovery
+
+real_connect = recovery.sqlite3.connect
+
+class CrashConnection:
+    def __init__(self, connection):
+        object.__setattr__(self, "_connection", connection)
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._connection, name, value)
+
+    def execute(self, statement, *args):
+        if statement.lstrip().startswith("INSERT INTO writer_epoch"):
+            self._connection.execute("PRAGMA cache_size = 1")
+        result = self._connection.execute(statement, *args)
+        if statement.lstrip().startswith("INSERT INTO writer_epoch"):
+            os._exit(86)
+        return result
+
+def crash_connect(*args, **kwargs):
+    return CrashConnection(real_connect(*args, **kwargs))
+
+original_commit = recovery._commit_staging_root_rebind
+
+def crash_commit(**kwargs):
+    recovery.sqlite3.connect = crash_connect
+    return original_commit(**kwargs)
+
+recovery._commit_staging_root_rebind = crash_commit
+recovery.import_portable_backup_to_staging(
+    backup_directory=Path(sys.argv[1]),
+    target_root=Path(sys.argv[2]),
+    installed_release_root=Path(sys.argv[3]),
+    installed_release_sha=sys.argv[4],
+    mission_id=sys.argv[5],
+    expected_backup_id=sys.argv[6],
+    expected_manifest_sha256=sys.argv[7],
+)
+'''
+        try:
+            interrupted = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    crash_child,
+                    str(portable),
+                    str(target),
+                    str(release_root),
+                    release_sha,
+                    self.mission_id,
+                    backup.manifest.backup_id,
+                    backup.manifest.manifest_sha256,
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=environment,
+            )
+            self.assertEqual(interrupted.returncode, 86, interrupted.stderr)
+            self.assertTrue((target / ".takeover-unseal.json").is_file())
+            self.assertTrue((target / "workspace.sqlite3-journal").is_file())
+
+            replay = import_portable_backup_to_staging(
+                backup_directory=portable,
+                target_root=target,
+                installed_release_root=release_root,
+                installed_release_sha=release_sha,
+                mission_id=self.mission_id,
+                expected_backup_id=backup.manifest.backup_id,
+                expected_manifest_sha256=backup.manifest.manifest_sha256,
+            )
+            self.assertEqual(replay.status, "staging_imported_quiesced")
+            self.assertFalse((target / ".takeover-unseal.json").exists())
+            self.assertFalse((target / "workspace.sqlite3-journal").exists())
+            WorkspaceStore.open(
+                WorkspacePaths.from_root(target),
+                expected_project_id=self.project_id,
+            ).verify_integrity()
         finally:
             self.release_writer(successor)
 
@@ -5363,6 +5825,364 @@ recovery.activate_portable_checkpoint_source_takeover_from_owner(
                 lifecycle=RecoveryLifecycle.OFFLINE,
             )
         self.assertEqual(captured.exception.code, "migration_target_unregistered")
+
+
+class StagingSchema9ImportTests(unittest.TestCase):
+    def setUp(self) -> None:
+        from test_workspace_schema10_migration import initialize_schema9_fixture
+
+        self.fixture = WorkspaceRecoveryTests(methodName="runTest")
+        self.addCleanup(self.fixture.doCleanups)
+        with patch.object(
+            WorkspaceStore,
+            "initialize_direct_mission_workspace",
+            side_effect=initialize_schema9_fixture,
+        ):
+            self.fixture.setUp()
+
+    def test_staging_import_preserves_schema9_root5_without_auto_migration(
+        self,
+    ) -> None:
+        fixture = self.fixture
+        backup = fixture.create_backup("schema9-staging-source")
+        portable = fixture.portable_copy(backup, "portable-schema9-staging")
+        release_root, release_sha = fixture.installed_release_fixture()
+        target_parent = fixture.root / "research-staging" / "workspaces"
+        target_parent.mkdir(parents=True)
+        target = (target_parent / fixture.mission_id).resolve(strict=False)
+        fixture.addCleanup(
+            _remove_tree,
+            target,
+            owned_parent=target_parent,
+            ignore_errors=True,
+        )
+
+        imported = import_portable_backup_to_staging(
+            backup_directory=portable,
+            target_root=target,
+            installed_release_root=release_root,
+            installed_release_sha=release_sha,
+            mission_id=fixture.mission_id,
+            expected_backup_id=backup.manifest.backup_id,
+            expected_manifest_sha256=backup.manifest.manifest_sha256,
+        )
+
+        target_store = WorkspaceStore.open(
+            WorkspacePaths.from_root(target),
+            expected_project_id=fixture.project_id,
+        )
+        metadata = target_store.read_metadata()
+        mission = target_store.get_head(
+            TypedWorkspaceId(IdentityKind.MISSION, fixture.mission_id)
+        )
+        self.assertIsNotNone(mission)
+        assert mission is not None
+        source_mission = fixture.store.get_head(
+            TypedWorkspaceId(IdentityKind.MISSION, fixture.mission_id)
+        )
+        self.assertIsNotNone(source_mission)
+        assert source_mission is not None
+        self.assertEqual(
+            (metadata["schema_version"], metadata["root_digest_version"]),
+            (9, 5),
+        )
+        self.assertEqual(
+            metadata["current_project_commit"], imported.project_commit
+        )
+        self.assertEqual(
+            metadata["current_root_digest"], imported.project_root_digest
+        )
+        self.assertEqual(metadata["current_writer_epoch"], None)
+        self.assertEqual(metadata["lifecycle"], "quiesced")
+        self.assertEqual(mission.payload_digest, source_mission.payload_digest)
+
+    def test_portable_staging_migration_is_side_by_side_and_source_preserving(
+        self,
+    ) -> None:
+        fixture = self.fixture
+        backup = fixture.create_backup("schema9-portable-migration-source")
+        source_generation_id = "prod-20260906-01"
+        release_root, release_sha = fixture.installed_release_fixture()
+        migration_executor_release_sha = "a" * 40
+        migration_operation_id = derive_staging_portable_migration_operation_id(
+            source_generation_id=source_generation_id,
+            mission_id=fixture.mission_id,
+            source_backup_id=backup.manifest.backup_id,
+            source_manifest_sha256=backup.manifest.manifest_sha256,
+            source_release_sha=release_sha,
+            migration_executor_release_sha=migration_executor_release_sha,
+        )
+        portable = fixture.portable_copy(
+            backup,
+            f"research-staging/imports/{migration_operation_id}/backups/"
+            f"{backup.manifest.backup_id}",
+        )
+        migrated_backup_id = f"{backup.manifest.backup_id}.schema10"
+        source_before = {
+            item.relative_to(portable).as_posix(): digest(item.read_bytes())
+            for item in portable.rglob("*")
+            if item.is_file()
+        }
+
+        result = migrate_portable_backup_to_staging(
+            backup_directory=portable,
+            source_generation_id=source_generation_id,
+            migration_operation_id=migration_operation_id,
+            migration_executor_release_sha=migration_executor_release_sha,
+            mission_id=fixture.mission_id,
+            expected_backup_id=backup.manifest.backup_id,
+            expected_manifest_sha256=backup.manifest.manifest_sha256,
+            installed_release_root=release_root,
+            installed_release_sha=release_sha,
+        )
+
+        self.assertIsInstance(result, StagingPortableMigrationResult)
+        self.assertEqual(
+            result.backup.path,
+            (portable.parent / migrated_backup_id).resolve(strict=True),
+        )
+        self.assertTrue(portable.is_dir())
+        self.assertTrue(result.backup.path.is_dir())
+        self.assertEqual(
+            {
+                item.relative_to(portable).as_posix(): digest(item.read_bytes())
+                for item in portable.rglob("*")
+                if item.is_file()
+            },
+            source_before,
+        )
+        self.assertEqual(
+            (
+                result.source.backup_schema_version,
+                result.source_root_digest_version,
+                result.migrated.backup_schema_version,
+                result.migrated_root_digest_version,
+            ),
+            (9, 5, 10, 6),
+        )
+        payload = result.to_payload()
+        self.assertEqual(
+            payload["schema_version"],
+            "mathematical_research.staging_portable_migration_report.v2",
+        )
+        self.assertEqual(payload["status"], "staging_migrated_side_by_side")
+        self.assertEqual(payload["source_generation_id"], source_generation_id)
+        self.assertEqual(payload["migration_operation_id"], migration_operation_id)
+        self.assertEqual(
+            payload["migration_executor_release_sha"],
+            migration_executor_release_sha,
+        )
+        self.assertEqual(payload["source_release_sha"], release_sha)
+        self.assertEqual(
+            payload["migration"]["operation_id"],
+            migration_operation_id,
+        )
+        self.assertEqual(
+            payload["migration"]["operation_sha256"],
+            migration_operation_id.removeprefix("migration-"),
+        )
+        self.assertEqual(
+            payload["migration"]["executor_release_sha"],
+            migration_executor_release_sha,
+        )
+        self.assertEqual(
+            payload["rollback"],
+            {
+                "source_backup_preserved": True,
+                "source_backup_id": backup.manifest.backup_id,
+                "source_manifest_sha256": backup.manifest.manifest_sha256,
+                "selected_live_root": False,
+                "mission_auto_resume": False,
+            },
+        )
+        self.assertFalse(payload["provider_effect"])
+        self.assertEqual(payload["canonical_effect"], "none")
+        self.assertEqual(payload["mission_mutations"], 0)
+        self.assertTrue(payload["migrated"]["semantic_verification_passed"])
+        self.assertTrue(payload["migrated"]["structural_verification_passed"])
+        json.dumps(payload)
+
+        with self.assertRaises(RecoveryError) as source_bound:
+            verify_backup_set(portable)
+        self.assertEqual(source_bound.exception.code, "backup_store_binding_invalid")
+        with self.assertRaises(RecoveryError) as migrated_source_bound:
+            verify_backup_set(result.backup.path)
+        self.assertEqual(
+            migrated_source_bound.exception.code,
+            "backup_store_binding_invalid",
+        )
+
+        replay = migrate_portable_backup_to_staging(
+            backup_directory=portable,
+            source_generation_id=source_generation_id,
+            migration_operation_id=migration_operation_id,
+            migration_executor_release_sha=migration_executor_release_sha,
+            mission_id=fixture.mission_id,
+            expected_backup_id=backup.manifest.backup_id,
+            expected_manifest_sha256=backup.manifest.manifest_sha256,
+            installed_release_root=release_root,
+            installed_release_sha=release_sha,
+        )
+        self.assertEqual(replay.to_payload(), payload)
+        self.assertEqual(replay.backup, result.backup)
+
+    def test_portable_staging_migration_binds_candidate_operations_and_replays(
+        self,
+    ) -> None:
+        fixture = self.fixture
+        backup = fixture.create_backup("schema9-portable-migration-ab-source")
+        source_generation_id = "prod-20260906-01"
+        release_root, release_sha = fixture.installed_release_fixture()
+        results: dict[str, StagingPortableMigrationResult] = {}
+        source_hashes: dict[str, dict[str, str]] = {}
+
+        for label, executor_sha in (("candidate-a", "c" * 40), ("candidate-b", "d" * 40)):
+            operation_id = derive_staging_portable_migration_operation_id(
+                source_generation_id=source_generation_id,
+                mission_id=fixture.mission_id,
+                source_backup_id=backup.manifest.backup_id,
+                source_manifest_sha256=backup.manifest.manifest_sha256,
+                source_release_sha=release_sha,
+                migration_executor_release_sha=executor_sha,
+            )
+            portable = fixture.portable_copy(
+                backup,
+                f"research-staging/imports/{operation_id}/backups/"
+                f"{backup.manifest.backup_id}",
+            )
+            source_hashes[label] = {
+                item.relative_to(portable).as_posix(): digest(item.read_bytes())
+                for item in portable.rglob("*")
+                if item.is_file()
+            }
+            result = migrate_portable_backup_to_staging(
+                backup_directory=portable,
+                source_generation_id=source_generation_id,
+                migration_operation_id=operation_id,
+                migration_executor_release_sha=executor_sha,
+                mission_id=fixture.mission_id,
+                expected_backup_id=backup.manifest.backup_id,
+                expected_manifest_sha256=backup.manifest.manifest_sha256,
+                installed_release_root=release_root,
+                installed_release_sha=release_sha,
+            )
+            replay = migrate_portable_backup_to_staging(
+                backup_directory=portable,
+                source_generation_id=source_generation_id,
+                migration_operation_id=operation_id,
+                migration_executor_release_sha=executor_sha,
+                mission_id=fixture.mission_id,
+                expected_backup_id=backup.manifest.backup_id,
+                expected_manifest_sha256=backup.manifest.manifest_sha256,
+                installed_release_root=release_root,
+                installed_release_sha=release_sha,
+            )
+            self.assertEqual(replay.to_payload(), result.to_payload())
+            self.assertEqual(replay.backup, result.backup)
+            self.assertEqual(
+                {
+                    item.relative_to(portable).as_posix(): digest(item.read_bytes())
+                    for item in portable.rglob("*")
+                    if item.is_file()
+                },
+                source_hashes[label],
+            )
+            results[label] = result
+
+        candidate_a = results["candidate-a"]
+        candidate_b = results["candidate-b"]
+        self.assertNotEqual(
+            candidate_a.migration_operation_id,
+            candidate_b.migration_operation_id,
+        )
+        self.assertNotEqual(candidate_a.migration_id, candidate_b.migration_id)
+        self.assertNotEqual(candidate_a.backup.path, candidate_b.backup.path)
+        self.assertTrue(candidate_a.backup.path.is_dir())
+        self.assertTrue(candidate_b.backup.path.is_dir())
+        self.assertEqual(candidate_a.source_generation_id, source_generation_id)
+        self.assertEqual(candidate_b.source_generation_id, source_generation_id)
+        self.assertEqual(candidate_a.migration_executor_release_sha, "c" * 40)
+        self.assertEqual(candidate_b.migration_executor_release_sha, "d" * 40)
+        with self.assertRaises(RecoveryError) as rebound_executor:
+            migrate_portable_backup_to_staging(
+                backup_directory=(
+                    candidate_a.backup.path.parent / backup.manifest.backup_id
+                ),
+                source_generation_id=source_generation_id,
+                migration_operation_id=candidate_a.migration_operation_id,
+                migration_executor_release_sha="d" * 40,
+                mission_id=fixture.mission_id,
+                expected_backup_id=backup.manifest.backup_id,
+                expected_manifest_sha256=backup.manifest.manifest_sha256,
+                installed_release_root=release_root,
+                installed_release_sha=release_sha,
+            )
+        self.assertEqual(
+            rebound_executor.exception.code,
+            "portable_migration_identity_invalid",
+        )
+
+    def test_portable_staging_migration_scope_is_failure_closed(self) -> None:
+        fixture = self.fixture
+        backup = fixture.create_backup("schema9-portable-migration-failure")
+        source_generation_id = "prod-20260906-01"
+        release_root, release_sha = fixture.installed_release_fixture()
+        migration_executor_release_sha = "f" * 40
+        migration_operation_id = derive_staging_portable_migration_operation_id(
+            source_generation_id=source_generation_id,
+            mission_id=fixture.mission_id,
+            source_backup_id=backup.manifest.backup_id,
+            source_manifest_sha256=backup.manifest.manifest_sha256,
+            source_release_sha=release_sha,
+            migration_executor_release_sha=migration_executor_release_sha,
+        )
+        portable = fixture.portable_copy(
+            backup,
+            f"research-staging/imports/{migration_operation_id}/backups/"
+            f"{backup.manifest.backup_id}",
+        )
+        source_before = {
+            item.relative_to(portable).as_posix(): digest(item.read_bytes())
+            for item in portable.rglob("*")
+            if item.is_file()
+        }
+
+        with patch(
+            "research_core.migration_executor.execute_offline_migration",
+            side_effect=RuntimeError("injected portable migration failure"),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "injected portable migration failure",
+            ):
+                migrate_portable_backup_to_staging(
+                    backup_directory=portable,
+                    source_generation_id=source_generation_id,
+                    migration_operation_id=migration_operation_id,
+                    migration_executor_release_sha=(
+                        migration_executor_release_sha
+                    ),
+                    mission_id=fixture.mission_id,
+                    expected_backup_id=backup.manifest.backup_id,
+                    expected_manifest_sha256=backup.manifest.manifest_sha256,
+                    installed_release_root=release_root,
+                    installed_release_sha=release_sha,
+                )
+
+        with self.assertRaises(RecoveryError) as source_bound:
+            verify_backup_set(portable)
+        self.assertEqual(source_bound.exception.code, "backup_store_binding_invalid")
+        self.assertEqual(
+            {
+                item.relative_to(portable).as_posix(): digest(item.read_bytes())
+                for item in portable.rglob("*")
+                if item.is_file()
+            },
+            source_before,
+        )
+        self.assertFalse(
+            (portable.parent / f"{backup.manifest.backup_id}.schema10").exists()
+        )
 
 
 if __name__ == "__main__":

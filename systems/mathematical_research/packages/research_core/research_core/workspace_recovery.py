@@ -22,6 +22,7 @@ import stat
 import subprocess
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -79,6 +80,7 @@ from .workspace_store import (
     WorkspaceCheckpointSource,
     WorkspaceIntegrityError,
     WorkspaceStore,
+    _WRITER_DIGEST_COLUMNS,
     _HISTORICAL_SCHEMA6_IMMUTABLE_SNAPSHOT_AUTHORITY,
     _HISTORICAL_SCHEMA7_IMMUTABLE_SNAPSHOT_AUTHORITY,
     _HISTORICAL_SCHEMA8_IMMUTABLE_SNAPSHOT_AUTHORITY,
@@ -87,6 +89,7 @@ from .workspace_store import (
     _validated_journal_index,
     _validated_persisted_closure_authority_at_write,
     _validated_writer_epoch_tail,
+    _writer_digest,
 )
 
 
@@ -152,6 +155,56 @@ _PORTABLE_TAKEOVER_CREATION_BASIS = "portable checkpoint-source takeover"
 _PORTABLE_TAKEOVER_RESULT_SCHEMA = (
     "mathematical_research.portable_checkpoint_source_takeover_owner.v1"
 )
+_STAGING_IMPORT_LOCK_FORMAT = "research-portable-staging-import-lock-v1"
+_STAGING_IMPORT_EVIDENCE_SCHEMA = (
+    "mathematical_research.staging_portable_import.v1"
+)
+_STAGING_IMPORT_REPORT_SCHEMA = (
+    "mathematical_research.staging_portable_import_report.v1"
+)
+_STAGING_MIGRATION_REPORT_SCHEMA = (
+    "mathematical_research.staging_portable_migration_report.v2"
+)
+_STAGING_MIGRATION_OPERATION_SCHEMA = (
+    "mathematical_research.staging_portable_migration_operation.v1"
+)
+_STAGING_MIGRATION_OPERATION_PREFIX = "migration-"
+_STAGING_MIGRATION_SCOPE_ISSUER = object()
+_RH_STAGING_PROJECT_ID = "riemann_hypothesis"
+_STAGING_PATH_COMPONENT = "research-staging"
+_STAGING_WORKSPACES_COMPONENT = "workspaces"
+_PRODUCTION_PATH_MARKERS = frozenset({"production", "prod", "rh-mission"})
+_STAGING_CREDENTIAL_FILENAMES = frozenset(
+    {
+        ".env",
+        ".env.local",
+        ".git-credentials",
+        "auth.json",
+        "cookies.json",
+        "credentials",
+        "credentials.json",
+        "id_ed25519",
+        "id_rsa",
+    }
+)
+_STAGING_FORBIDDEN_ENVIRONMENT_KEYS = (
+    "ANTHROPIC_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "CODEX_HOME",
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "HCLOUD_TOKEN",
+    "remote-host_API_TOKEN",
+    "OPENAI_API_KEY",
+    "OPENAI_API_KEYS",
+)
+_STAGING_ENVIRONMENT_MARKER_KEYS = (
+    "DEPLOYMENT_ENVIRONMENT",
+    "RH_ENVIRONMENT",
+    "RH_MISSION_ENVIRONMENT",
+    "VECTOR_MOSAIC_ENVIRONMENT",
+)
+_PRODUCTION_ENVIRONMENT_MARKERS = frozenset({"live", "prod", "production"})
 
 
 class RecoveryError(RuntimeError):
@@ -1632,6 +1685,139 @@ class BackupSet:
     manifest: BackupManifest
 
 
+def derive_staging_portable_migration_operation_id(
+    *,
+    source_generation_id: str,
+    mission_id: str,
+    source_backup_id: str,
+    source_manifest_sha256: str,
+    source_release_sha: str,
+    migration_executor_release_sha: str,
+) -> str:
+    """Derive the one operation root for an exact source/executor migration."""
+
+    for value, label in (
+        (source_generation_id, "source generation"),
+        (mission_id, "Mission"),
+        (source_backup_id, "source BackupSet"),
+    ):
+        if not isinstance(value, str) or BACKUP_ID_RE.fullmatch(value) is None:
+            raise RecoveryError(
+                "portable_migration_identity_invalid",
+                f"staging portable migration {label} identity is invalid",
+            )
+    try:
+        _require_digest(source_manifest_sha256, "portable migration manifest")
+    except ValueError as exc:
+        raise RecoveryError(
+            "portable_migration_identity_invalid",
+            "staging portable migration manifest identity is invalid",
+        ) from exc
+    for value, label in (
+        (source_release_sha, "source release"),
+        (migration_executor_release_sha, "migration executor release"),
+    ):
+        if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{40}", value) is None:
+            raise RecoveryError(
+                "portable_migration_identity_invalid",
+                f"staging portable migration {label} identity is invalid",
+            )
+    operation_sha256 = _digest(
+        canonical_json_bytes(
+            {
+                "format": _STAGING_MIGRATION_OPERATION_SCHEMA,
+                "mission_id": mission_id,
+                "project_id": _RH_STAGING_PROJECT_ID,
+                "source_generation_id": source_generation_id,
+                "source_backup_id": source_backup_id,
+                "source_manifest_sha256": source_manifest_sha256,
+                "source_release_sha": source_release_sha,
+                "migration_executor_release_sha": migration_executor_release_sha,
+                "target_schema_version": 10,
+                "target_root_digest_version": 6,
+            }
+        )
+    )
+    return f"{_STAGING_MIGRATION_OPERATION_PREFIX}{operation_sha256}"
+
+
+@dataclass(frozen=True, slots=True)
+class _StagingPortableMigrationScope:
+    """Process-local permission to treat two exact staging children as portable."""
+
+    backups_root: Path
+    source_generation_id: str
+    source_backup_id: str
+    source_manifest_sha256: str
+    source_root_identity: str
+    migration_operation_id: str
+    migration_executor_release_sha: str
+    migrated_backup_id: str
+    _issuer: object = field(repr=False, compare=False)
+
+    def _kind(self, path: Path) -> str | None:
+        if (
+            self._issuer is not _STAGING_MIGRATION_SCOPE_ISSUER
+            or self.backups_root.parent.name != self.migration_operation_id
+            or not BACKUP_ID_RE.fullmatch(self.source_generation_id)
+            or re.fullmatch(r"[0-9a-f]{40}", self.migration_executor_release_sha)
+            is None
+        ):
+            raise RecoveryError(
+                "portable_migration_scope_invalid",
+                "portable migration verification scope was not issued by Recovery",
+            )
+        try:
+            resolved = path.resolve(strict=True)
+        except OSError:
+            return None
+        if resolved.parent != self.backups_root:
+            return None
+        if resolved.name == self.source_backup_id:
+            return "source"
+        if resolved.name == self.migrated_backup_id or resolved.name.startswith(
+            f".stage-{self.migrated_backup_id}-"
+        ):
+            return "migrated"
+        return None
+
+    def authorize(self, backup: BackupSet) -> bool:
+        kind = self._kind(backup.path)
+        if kind is None:
+            return False
+        manifest = backup.manifest
+        if manifest.store.root_identity != self.source_root_identity:
+            raise RecoveryError(
+                "portable_migration_scope_invalid",
+                "portable migration BackupSet changed source-root provenance",
+            )
+        if kind == "source" and (
+            manifest.backup_id != self.source_backup_id
+            or manifest.manifest_sha256 != self.source_manifest_sha256
+            or manifest.store.schema_version != 9
+            or manifest.store.root_digest_version != 5
+        ):
+            raise RecoveryError(
+                "portable_migration_scope_invalid",
+                "portable migration source differs from its exact schema9/root5 binding",
+            )
+        if kind == "migrated" and (
+            manifest.backup_id != self.migrated_backup_id
+            or manifest.store.schema_version != 10
+            or manifest.store.root_digest_version != 6
+        ):
+            raise RecoveryError(
+                "portable_migration_scope_invalid",
+                "portable migration result differs from its schema10/root6 identity",
+            )
+        return True
+
+
+_STAGING_PORTABLE_MIGRATION_SCOPE: ContextVar[
+    _StagingPortableMigrationScope | None
+] = ContextVar("research-staging-portable-migration-scope", default=None)
+
+
 @dataclass(frozen=True, slots=True)
 class PortableBackupVerificationReport:
     """Closed facts from full semantic verification of one moved BackupSet."""
@@ -1661,6 +1847,262 @@ class PortableBackupVerificationReport:
     semantic_verification_passed: bool
     read_only_tree_verified: bool
     capability_bearing_values_returned: bool
+
+
+@dataclass(frozen=True, slots=True)
+class StagingPortableImportReport:
+    """Bounded, non-capability result for one disposable staging import."""
+
+    schema_version: str
+    status: str
+    mission_id: str
+    project_id: str
+    backup_id: str
+    source_manifest_sha256: str
+    source_database_sha256: str
+    source_root_identity: str
+    target_database_sha256: str
+    target_root_identity: str
+    project_commit: int
+    project_root_digest: str
+    transition_head: str | None
+    canonical_authority_digest: str
+    mission_revision: int
+    mission_payload_sha256: str
+    writer_owner: str
+    writer_epoch: int
+    writer_lifecycle: str
+    portable_verification_passed: bool
+    structural_verification_passed: bool
+    semantic_verification_passed: bool
+    cas_verification_passed: bool
+    source_material_unchanged: bool
+    mission_mutations: int
+    provider_effect: bool
+    canonical_effect: str
+
+    def __post_init__(self) -> None:
+        if (
+            self.schema_version != _STAGING_IMPORT_REPORT_SCHEMA
+            or self.status != "staging_imported_quiesced"
+            or self.project_id != _RH_STAGING_PROJECT_ID
+            or not self.mission_id
+            or not BACKUP_ID_RE.fullmatch(self.backup_id)
+            or self.writer_lifecycle != RecoveryLifecycle.QUIESCED.value
+            or self.canonical_effect != "none"
+            or self.provider_effect
+            or self.mission_mutations != 0
+            or isinstance(self.project_commit, bool)
+            or self.project_commit < 0
+            or isinstance(self.mission_revision, bool)
+            or self.mission_revision < 1
+            or isinstance(self.writer_epoch, bool)
+            or self.writer_epoch < 1
+            or any(
+                value is not True
+                for value in (
+                    self.portable_verification_passed,
+                    self.structural_verification_passed,
+                    self.semantic_verification_passed,
+                    self.cas_verification_passed,
+                    self.source_material_unchanged,
+                )
+            )
+        ):
+            raise ValueError("staging portable-import report is malformed")
+        for value, label in (
+            (self.source_manifest_sha256, "staging source manifest"),
+            (self.source_database_sha256, "staging source database"),
+            (self.source_root_identity, "staging source root"),
+            (self.target_database_sha256, "staging target database"),
+            (self.target_root_identity, "staging target root"),
+            (self.project_root_digest, "staging project root"),
+            (self.canonical_authority_digest, "staging canonical authority"),
+            (self.mission_payload_sha256, "staging Mission payload"),
+        ):
+            _require_digest(value, label)
+        if self.transition_head is not None:
+            _require_digest(self.transition_head, "staging transition head")
+        if (
+            not self.writer_owner.startswith("os-principal-owner:sha256:")
+            or SHA256_RE.fullmatch(self.writer_owner.removeprefix(
+                "os-principal-owner:sha256:"
+            ))
+            is None
+        ):
+            raise ValueError("staging writer owner is not one redacted OS principal")
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "status": self.status,
+            "mission_id": self.mission_id,
+            "project_id": self.project_id,
+            "backup_id": self.backup_id,
+            "source_manifest_sha256": self.source_manifest_sha256,
+            "source_database_sha256": self.source_database_sha256,
+            "source_root_identity": self.source_root_identity,
+            "target_database_sha256": self.target_database_sha256,
+            "target_root_identity": self.target_root_identity,
+            "project_commit": self.project_commit,
+            "project_root_digest": self.project_root_digest,
+            "transition_head": self.transition_head,
+            "canonical_authority_digest": self.canonical_authority_digest,
+            "mission_revision": self.mission_revision,
+            "mission_payload_sha256": self.mission_payload_sha256,
+            "writer_owner": self.writer_owner,
+            "writer_epoch": self.writer_epoch,
+            "writer_lifecycle": self.writer_lifecycle,
+            "portable_verification_passed": self.portable_verification_passed,
+            "structural_verification_passed": self.structural_verification_passed,
+            "semantic_verification_passed": self.semantic_verification_passed,
+            "cas_verification_passed": self.cas_verification_passed,
+            "source_material_unchanged": self.source_material_unchanged,
+            "mission_mutations": self.mission_mutations,
+            "provider_effect": self.provider_effect,
+            "canonical_effect": self.canonical_effect,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class StagingPortableMigrationResult:
+    """Verified side-by-side staging BackupSet and bounded migration facts."""
+
+    backup: BackupSet = field(repr=False)
+    mission_id: str
+    source_generation_id: str
+    source_release_sha: str
+    migration_operation_id: str
+    migration_operation_sha256: str
+    migration_executor_release_sha: str
+    source: PortableBackupVerificationReport
+    source_root_digest_version: int
+    migration_id: str
+    migration_attempt_id: str
+    migration_plan_sha256: str
+    pre_logical_sha256: str
+    post_logical_sha256: str
+    migrated: PortableBackupVerificationReport
+    migrated_root_digest_version: int
+
+    def __post_init__(self) -> None:
+        try:
+            expected_operation_id = derive_staging_portable_migration_operation_id(
+                source_generation_id=self.source_generation_id,
+                mission_id=self.mission_id,
+                source_backup_id=self.source.backup_id,
+                source_manifest_sha256=self.source.manifest_sha256,
+                source_release_sha=self.source_release_sha,
+                migration_executor_release_sha=(
+                    self.migration_executor_release_sha
+                ),
+            )
+        except RecoveryError as exc:
+            raise ValueError("staging portable-migration result is malformed") from exc
+        if (
+            type(self.backup) is not BackupSet
+            or self.backup.manifest.manifest_sha256 != self.migrated.manifest_sha256
+            or self.backup.manifest.backup_id != self.migrated.backup_id
+            or self.source.backup_schema_version != 9
+            or self.source_root_digest_version != 5
+            or self.migrated.backup_schema_version != 10
+            or self.migrated_root_digest_version != 6
+            or self.source.project_id != _RH_STAGING_PROJECT_ID
+            or self.migrated.project_id != _RH_STAGING_PROJECT_ID
+            or not self.mission_id
+            or not BACKUP_ID_RE.fullmatch(self.source_generation_id)
+            or self.migration_operation_id != expected_operation_id
+            or self.migration_operation_sha256
+            != expected_operation_id.removeprefix(_STAGING_MIGRATION_OPERATION_PREFIX)
+            or self.migration_id
+            != f"research-staging-{self.migration_operation_id}-schema10"
+            or self.migrated.backup_id != f"{self.source.backup_id}.schema10"
+            or not BACKUP_ID_RE.fullmatch(self.migration_id)
+            or not BACKUP_ID_RE.fullmatch(self.migration_attempt_id)
+            or re.fullmatch(r"[0-9a-f]{40}", self.source_release_sha) is None
+            or re.fullmatch(
+                r"[0-9a-f]{40}", self.migration_executor_release_sha
+            )
+            is None
+        ):
+            raise ValueError("staging portable-migration result is malformed")
+        for value, label in (
+            (self.migration_operation_sha256, "staging migration operation"),
+            (self.migration_plan_sha256, "staging migration plan"),
+            (self.pre_logical_sha256, "staging pre-migration logical state"),
+            (self.post_logical_sha256, "staging post-migration logical state"),
+        ):
+            _require_digest(value, label)
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "schema_version": _STAGING_MIGRATION_REPORT_SCHEMA,
+            "status": "staging_migrated_side_by_side",
+            "mission_id": self.mission_id,
+            "project_id": self.source.project_id,
+            "source_generation_id": self.source_generation_id,
+            "source_release_sha": self.source_release_sha,
+            "migration_operation_id": self.migration_operation_id,
+            "migration_operation_sha256": self.migration_operation_sha256,
+            "migration_executor_release_sha": self.migration_executor_release_sha,
+            "source": {
+                "backup_id": self.source.backup_id,
+                "manifest_sha256": self.source.manifest_sha256,
+                "database_sha256": self.source.database_sha256,
+                "schema_version": self.source.backup_schema_version,
+                "root_digest_version": self.source_root_digest_version,
+                "project_commit": self.source.project_commit,
+                "project_root_digest": self.source.project_root_digest,
+                "transition_head": self.source.transition_head,
+                "checkpoint_id": self.source.checkpoint_id,
+                "checkpoint_sha256": self.source.checkpoint_sha256,
+                "source_material_unchanged": True,
+            },
+            "migration": {
+                "operation_id": self.migration_operation_id,
+                "operation_sha256": self.migration_operation_sha256,
+                "executor_release_sha": self.migration_executor_release_sha,
+                "migration_id": self.migration_id,
+                "attempt_id": self.migration_attempt_id,
+                "source_schema_version": self.source.backup_schema_version,
+                "target_schema_version": self.migrated.backup_schema_version,
+                "plan_sha256": self.migration_plan_sha256,
+                "pre_logical_sha256": self.pre_logical_sha256,
+                "post_logical_sha256": self.post_logical_sha256,
+                "selected_live_root": False,
+                "mission_auto_resume": False,
+                "canonical_effect": "none",
+            },
+            "migrated": {
+                "backup_id": self.migrated.backup_id,
+                "manifest_sha256": self.migrated.manifest_sha256,
+                "database_sha256": self.migrated.database_sha256,
+                "schema_version": self.migrated.backup_schema_version,
+                "root_digest_version": self.migrated_root_digest_version,
+                "project_id": self.migrated.project_id,
+                "project_commit": self.migrated.project_commit,
+                "project_root_digest": self.migrated.project_root_digest,
+                "transition_head": self.migrated.transition_head,
+                "checkpoint_id": self.migrated.checkpoint_id,
+                "checkpoint_sha256": self.migrated.checkpoint_sha256,
+                "semantic_verification_passed": (
+                    self.migrated.semantic_verification_passed
+                ),
+                "structural_verification_passed": (
+                    self.migrated.structural_verification_passed
+                ),
+            },
+            "rollback": {
+                "source_backup_preserved": True,
+                "source_backup_id": self.source.backup_id,
+                "source_manifest_sha256": self.source.manifest_sha256,
+                "selected_live_root": False,
+                "mission_auto_resume": False,
+            },
+            "mission_mutations": 0,
+            "provider_effect": False,
+            "canonical_effect": "none",
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -6719,10 +7161,42 @@ def _verify_backup_tree_contents(
 def verify_backup_set(backup_directory: Path | str) -> BackupSet:
     """Verify one BackupSet at its original source-root-bound location."""
 
+    portable_scope = _STAGING_PORTABLE_MIGRATION_SCOPE.get()
+    if (
+        portable_scope is not None
+        and portable_scope._kind(Path(backup_directory)) is not None
+    ):
+        verified = _verify_backup_tree_contents(
+            backup_directory,
+            enforce_source_location=False,
+        )
+        if portable_scope.authorize(verified):
+            return verified
     return _verify_backup_tree_contents(
         backup_directory,
         enforce_source_location=True,
     )
+
+
+def _offline_migration_root_identity(
+    backup: BackupSet,
+    paths: WorkspacePaths,
+) -> str:
+    """Select physical custody except for Recovery's exact portable source scope."""
+
+    portable_scope = _STAGING_PORTABLE_MIGRATION_SCOPE.get()
+    if portable_scope is None or portable_scope._kind(backup.path) is None:
+        return paths.root_identity
+    if (
+        portable_scope._kind(backup.path) != "source"
+        or paths.backups.resolve(strict=True) != portable_scope.backups_root
+        or not portable_scope.authorize(backup)
+    ):
+        raise RecoveryError(
+            "portable_migration_scope_invalid",
+            "portable migration execution escaped its exact source BackupSet",
+        )
+    return backup.manifest.store.root_identity
 
 
 def _issue_verified_backup_integrity_authority(
@@ -6753,10 +7227,17 @@ def _issue_verified_backup_integrity_authority(
             "migration_result_invalid",
             "portable verification cannot issue migration authority",
         )
+    portable_scope = _STAGING_PORTABLE_MIGRATION_SCOPE.get()
+    scoped_portable = (
+        portable_scope is not None and portable_scope.authorize(backup)
+    )
     verified = _verify_backup_tree_contents(
         backup.path,
-        enforce_source_location=not portable_materialization,
+        enforce_source_location=not (portable_materialization or scoped_portable),
     )
+    if scoped_portable:
+        assert portable_scope is not None
+        portable_scope.authorize(verified)
     if verified != backup:
         raise RecoveryError(
             "stale_backup",
@@ -6983,10 +7464,20 @@ def _verify_recovery_snapshot_semantics(
             "backup_integrity_authority_stale",
             "backup snapshot changed after integrity authority issuance",
         )
+    portable_scope = _STAGING_PORTABLE_MIGRATION_SCOPE.get()
+    scoped_portable = (
+        portable_scope is not None
+        and portable_scope._kind(authority.backup_path) is not None
+    )
     source = _verify_backup_tree_contents(
         authority.backup_path,
-        enforce_source_location=not authority.portable_materialization,
+        enforce_source_location=not (
+            authority.portable_materialization or scoped_portable
+        ),
     )
+    if scoped_portable:
+        assert portable_scope is not None
+        portable_scope.authorize(source)
     if (
         source.manifest.manifest_sha256 != authority.source_backup_manifest_sha256
         or source.manifest.closure != authority.closure
@@ -7728,7 +8219,7 @@ def prepare_portable_fixed_target_restore(
         raise RecoveryError(
             "stale_backup", "backup project commit predates recovery floor"
         )
-    reconciliation = _derive_external_reconciliation(
+    _ = _derive_external_reconciliation(
         verified.path / "workspace.sqlite3"
     )
     stage, lock_path = _fixed_target_restore_artifacts(restored_root)
@@ -7945,6 +8436,1029 @@ def _inspect_portable_fixed_target_restore(
     )
     verify_restored_workspace(restored)
     return restored
+
+
+def _validated_staging_target_path(
+    target_root: Path | str,
+    *,
+    mission_id: str,
+) -> tuple[Path, Path, tuple[int, int]]:
+    """Require the one staging-only ``research-staging/workspaces/<Mission>`` shape."""
+
+    if (
+        not isinstance(mission_id, str)
+        or not mission_id
+        or BACKUP_ID_RE.fullmatch(mission_id) is None
+    ):
+        raise RecoveryError(
+            "staging_identity_invalid",
+            "staging import requires one portable Mission identity",
+        )
+    target, parent, parent_identity = _validated_fixed_target_path(target_root)
+    if (
+        target.name != mission_id
+        or parent.name != _STAGING_WORKSPACES_COMPONENT
+        or parent.parent.name != _STAGING_PATH_COMPONENT
+    ):
+        raise RecoveryError(
+            "staging_path_invalid",
+            "staging Workspace must be exactly research-staging/workspaces/<Mission>",
+        )
+    if any(part.casefold() in _PRODUCTION_PATH_MARKERS for part in target.parts):
+        raise RecoveryError(
+            "staging_path_invalid",
+            "staging Workspace path contains a production-only marker",
+        )
+    return target, parent, parent_identity
+
+
+def _reject_production_path(path: Path | str, *, label: str) -> None:
+    supplied = Path(path).expanduser()
+    try:
+        resolved = supplied.resolve(strict=False)
+    except OSError as exc:
+        raise RecoveryError(
+            "staging_path_invalid",
+            f"{label} is not a usable staging path",
+        ) from exc
+    if any(
+        part.casefold() in _PRODUCTION_PATH_MARKERS
+        for candidate in (supplied.absolute(), resolved)
+        for part in candidate.parts
+    ):
+        raise RecoveryError(
+            "staging_path_invalid",
+            f"{label} contains a production-only path marker",
+        )
+
+
+def _reject_staging_credential_material(root: Path) -> None:
+    """Reject credential-shaped filesystem members without reading their bytes."""
+
+    if root.exists() or root.is_symlink():
+        for item in (root, *root.rglob("*")):
+            if item.name.casefold() in _STAGING_CREDENTIAL_FILENAMES:
+                raise RecoveryError(
+                    "staging_credential_material_forbidden",
+                    "staging import tree contains credential-shaped material",
+                )
+
+
+def _require_provider_free_staging_environment(
+    *,
+    target_root: Path,
+    mission_id: str,
+) -> None:
+    inherited = tuple(
+        key for key in _STAGING_FORBIDDEN_ENVIRONMENT_KEYS if os.environ.get(key)
+    )
+    if inherited:
+        raise RecoveryError(
+            "staging_credential_environment_forbidden",
+            "staging import refuses inherited provider, Git, or Codex credentials",
+        )
+    production_markers = tuple(
+        key
+        for key in _STAGING_ENVIRONMENT_MARKER_KEYS
+        if os.environ.get(key, "").strip().casefold()
+        in _PRODUCTION_ENVIRONMENT_MARKERS
+    )
+    if production_markers:
+        raise RecoveryError(
+            "staging_environment_forbidden",
+            "staging import refuses an inherited production environment marker",
+        )
+    configured_mission = os.environ.get("RH_MISSION_HOST_MISSION_ID")
+    if configured_mission is not None and configured_mission != mission_id:
+        raise RecoveryError(
+            "staging_environment_mismatch",
+            "inherited Mission identity differs from the staging import",
+        )
+    configured_workspace = os.environ.get("RH_MISSION_HOST_WORKSPACE_ROOT")
+    if configured_workspace is not None:
+        try:
+            configured = Path(configured_workspace).expanduser().resolve(strict=False)
+        except OSError as exc:
+            raise RecoveryError(
+                "staging_environment_mismatch",
+                "inherited Workspace root is not a usable staging path",
+            ) from exc
+        if configured != target_root:
+            raise RecoveryError(
+                "staging_environment_mismatch",
+                "inherited Workspace root differs from the staging import target",
+            )
+
+
+def _staging_mission_binding_from_connection(
+    connection: sqlite3.Connection,
+    *,
+    mission_id: str,
+) -> tuple[int, str]:
+    rows = tuple(
+        connection.execute(
+            "SELECT h.object_id, h.revision, h.payload_digest, r.payload_json "
+            "FROM mission_head h JOIN mission_revision r "
+            "ON r.object_id = h.object_id AND r.revision = h.revision "
+            "ORDER BY h.object_id"
+        )
+    )
+    if len(rows) != 1 or str(rows[0]["object_id"]) != mission_id:
+        raise RecoveryError(
+            "staging_mission_mismatch",
+            "portable BackupSet does not have the one requested current Mission",
+        )
+    row = rows[0]
+    try:
+        payload = loads_strict_json_object(str(row["payload_json"]).encode("utf-8"))
+    except Exception as exc:
+        raise RecoveryError(
+            "staging_mission_mismatch",
+            "portable BackupSet Mission payload is invalid",
+        ) from exc
+    if (
+        payload.get("mission_id") != mission_id
+        or _digest(canonical_json_bytes(payload)) != str(row["payload_digest"])
+    ):
+        raise RecoveryError(
+            "staging_mission_mismatch",
+            "portable BackupSet Mission identity or digest differs",
+        )
+    return int(row["revision"]), str(row["payload_digest"])
+
+
+def _staging_import_seal_raw(manifest: BackupManifest) -> bytes:
+    protected, root_sha256, _fence_sha256, _evidence_count = (
+        _expected_restored_materialization(manifest)
+    )
+    return canonical_json_bytes(
+        {
+            "format": "research-workspace-read-only-v1",
+            "lifecycle": RecoveryLifecycle.VERIFIED_READ_ONLY.value,
+            "protected_files": list(protected),
+            "protected_root_sha256": root_sha256,
+            "writable": False,
+            "mission_auto_resume": False,
+            "canonical_effect": "none",
+        }
+    )
+
+
+def _staging_import_lock_path(target_root: Path) -> Path:
+    token = _digest(
+        canonical_json_bytes(
+            {
+                "format": "research-portable-staging-import-name-v1",
+                "target_root": os.path.normcase(str(target_root)),
+            }
+        )
+    )[:32]
+    return target_root.parent / f".portable-staging-import-{token}.lock"
+
+
+def _staging_import_evidence(
+    *,
+    manifest: BackupManifest,
+    target_root_identity: str,
+    mission_id: str,
+    installed_release_sha: str,
+    release_binding_sha256: str,
+    release_bundle_sha256: str,
+    release_record_sha256: str,
+) -> dict[str, Any]:
+    return {
+        "schema_version": _STAGING_IMPORT_EVIDENCE_SCHEMA,
+        "environment": "disposable_staging",
+        "mission_id": mission_id,
+        "backup_id": manifest.backup_id,
+        "backup_manifest_sha256": manifest.manifest_sha256,
+        "source_root_identity": manifest.store.root_identity,
+        "target_root_identity": target_root_identity,
+        "installed_release_sha": installed_release_sha,
+        "release_binding_sha256": release_binding_sha256,
+        "release_bundle_sha256": release_bundle_sha256,
+        "release_record_sha256": release_record_sha256,
+        "source_writer_exclusion_claim": "none_independent_copy_only",
+        "mission_auto_resume": False,
+        "provider_effect": False,
+        "canonical_effect": "none",
+    }
+
+
+def _staging_source_and_target_are_disjoint(source: Path, target: Path) -> None:
+    try:
+        source.relative_to(target)
+    except ValueError:
+        pass
+    else:
+        raise RecoveryError(
+            "staging_path_invalid",
+            "portable source cannot be inside the staging Workspace target",
+        )
+    try:
+        target.relative_to(source)
+    except ValueError:
+        return
+    raise RecoveryError(
+        "staging_path_invalid",
+        "staging Workspace target cannot be inside the portable source",
+    )
+
+
+def _classify_staging_import_database(
+    *,
+    paths: WorkspacePaths,
+    manifest: BackupManifest,
+    mission_id: str,
+    writer_owner: str,
+    writer_evidence: Mapping[str, Any],
+) -> tuple[str, int, int, str]:
+    connection = open_snapshot_connection(paths.database)
+    try:
+        metadata = connection.execute(
+            "SELECT * FROM workspace_metadata WHERE singleton = 1"
+        ).fetchone()
+        if metadata is None:
+            raise RecoveryError(
+                "staging_import_state_invalid",
+                "staging import target has no Workspace metadata",
+            )
+        mission_revision, mission_payload_sha256 = (
+            _staging_mission_binding_from_connection(
+                connection,
+                mission_id=mission_id,
+            )
+        )
+        if (
+            str(metadata["project_id"]) != _RH_STAGING_PROJECT_ID
+            or int(metadata["current_project_commit"])
+            != manifest.store.project_commit_id
+            or str(metadata["current_root_digest"])
+            != manifest.store.project_root_digest
+            or metadata["transition_head_digest"]
+            != manifest.store.transition_head
+            or str(metadata["canonical_authority_digest"])
+            != manifest.store.canonical_authority_digest
+        ):
+            raise RecoveryError(
+                "staging_import_state_invalid",
+                "staging import target differs from the verified BackupSet cut",
+            )
+        tail = _validated_writer_epoch_tail(
+            connection,
+            project_id=_RH_STAGING_PROJECT_ID,
+        )
+        source_prestate = (
+            str(metadata["root_identity"]) == manifest.store.root_identity
+            and metadata["current_writer_epoch"] is None
+            and str(metadata["lifecycle"])
+            in {RecoveryLifecycle.OFFLINE.value, RecoveryLifecycle.QUIESCED.value}
+            and (
+                (tail is None and manifest.store.writer_epoch_high_watermark == 0)
+                or (
+                    tail is not None
+                    and int(tail["epoch"])
+                    == manifest.store.writer_epoch_high_watermark
+                )
+            )
+        )
+        if source_prestate:
+            return (
+                "source_prestate",
+                manifest.store.writer_epoch_high_watermark,
+                mission_revision,
+                mission_payload_sha256,
+            )
+        expected_epoch = manifest.store.writer_epoch_high_watermark + 1
+        try:
+            persisted_evidence = (
+                loads_strict_json_object(
+                    str(tail["takeover_evidence_json"]).encode("utf-8")
+                )
+                if tail is not None and tail["takeover_evidence_json"] is not None
+                else None
+            )
+        except Exception as exc:
+            raise RecoveryError(
+                "staging_import_state_invalid",
+                "staging writer provenance is invalid",
+            ) from exc
+        committed = (
+            str(metadata["root_identity"]) == paths.root_identity
+            and metadata["current_writer_epoch"] is None
+            and str(metadata["lifecycle"]) == RecoveryLifecycle.QUIESCED.value
+            and tail is not None
+            and int(tail["epoch"]) == expected_epoch
+            and int(tail["predecessor_epoch"] or 0)
+            == manifest.store.writer_epoch_high_watermark
+            and str(tail["owner"]) == writer_owner
+            and str(tail["lifecycle"]) == RecoveryLifecycle.QUIESCED.value
+            and str(tail["creation_basis"])
+            == f"staging-portable-import:{manifest.manifest_sha256}"
+            and tail["closed_at"] is not None
+            and persisted_evidence == dict(writer_evidence)
+        )
+        if committed:
+            return (
+                "committed",
+                expected_epoch,
+                mission_revision,
+                mission_payload_sha256,
+            )
+    finally:
+        connection.close()
+    raise RecoveryError(
+        "staging_import_state_invalid",
+        "target is neither the verified source copy nor its exact staging rebind",
+    )
+
+
+def _make_staging_workspace_writable(paths: WorkspacePaths) -> None:
+    _remove_windows_write_deny(paths.root, recursive=True)
+    _make_owner_writable(paths.root)
+    for directory in sorted(
+        (item for item in paths.root.rglob("*") if item.is_dir()),
+        key=lambda item: len(item.parts),
+    ):
+        _make_owner_writable(directory)
+    _make_owner_writable(paths.database)
+
+
+def _unseal_staging_import_prestate(
+    *,
+    restored: RestoredWorkspace,
+    paths: WorkspacePaths,
+) -> bytes:
+    verify_restored_workspace(restored)
+    manifest = restored.backup.manifest
+    expected_raw = _staging_import_seal_raw(manifest)
+    seal_name = (
+        TAKEOVER_UNSEAL_MARKER
+        if manifest.checkpoint_source is not None
+        else _READ_ONLY_SEAL
+    )
+    seal_path = paths.root / seal_name
+    marker_path = paths.root / TAKEOVER_UNSEAL_MARKER
+    try:
+        if seal_path.is_symlink() or not seal_path.is_file():
+            raise RecoveryError(
+                "staging_import_state_invalid",
+                "staging import source seal is unavailable",
+            )
+        if seal_path.read_bytes() != expected_raw:
+            raise RecoveryError(
+                "staging_import_state_invalid",
+                "staging import source seal differs from the verified closure",
+            )
+        if seal_name != TAKEOVER_UNSEAL_MARKER:
+            if marker_path.exists() or marker_path.is_symlink():
+                raise RecoveryError(
+                    "staging_import_state_invalid",
+                    "staging import marker already exists",
+                )
+            _remove_windows_write_deny(paths.root, recursive=True)
+            _make_owner_writable(paths.root)
+            _make_owner_writable(seal_path)
+            seal_path.replace(marker_path)
+            _fsync_directory(paths.root)
+        _make_staging_workspace_writable(paths)
+        _make_owner_writable(marker_path)
+        if marker_path.read_bytes() != expected_raw:
+            raise RecoveryError(
+                "staging_import_state_invalid",
+                "staging import marker differs from the verified source closure",
+            )
+    except BaseException as exc:
+        try:
+            _restore_staging_prestate_protection(paths=paths, manifest=manifest)
+        except BaseException as protection_error:
+            protection_error.add_note(
+                "staging unseal also raised " f"{type(exc).__name__}"
+            )
+            raise protection_error from exc
+        raise
+    return expected_raw
+
+
+def _restore_staging_prestate_protection(
+    *,
+    paths: WorkspacePaths,
+    manifest: BackupManifest,
+) -> None:
+    marker_path = paths.root / TAKEOVER_UNSEAL_MARKER
+    expected_name = (
+        TAKEOVER_UNSEAL_MARKER
+        if manifest.checkpoint_source is not None
+        else _READ_ONLY_SEAL
+    )
+    expected_path = paths.root / expected_name
+    try:
+        _remove_windows_write_deny(paths.root, recursive=True)
+        _make_owner_writable(paths.root)
+        if expected_name != TAKEOVER_UNSEAL_MARKER and marker_path.exists():
+            _make_owner_writable(marker_path)
+            marker_path.replace(expected_path)
+        _strictly_protect_closed_tree_or_force(paths.root)
+    except BaseException:
+        _force_owner_read_only_tree(paths.root)
+        raise
+
+
+def _commit_staging_root_rebind(
+    *,
+    paths: WorkspacePaths,
+    manifest: BackupManifest,
+    mission_id: str,
+    writer_owner: str,
+    writer_evidence: Mapping[str, Any],
+) -> int:
+    """Atomically rebind only physical custody and append a quiesced writer."""
+
+    connection = sqlite3.connect(paths.database, timeout=0, isolation_level=None)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("PRAGMA busy_timeout = 0")
+    connection.execute("PRAGMA trusted_schema = OFF")
+    connection.execute("PRAGMA synchronous = FULL")
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        metadata = connection.execute(
+            "SELECT * FROM workspace_metadata WHERE singleton = 1"
+        ).fetchone()
+        tail = _validated_writer_epoch_tail(
+            connection,
+            project_id=_RH_STAGING_PROJECT_ID,
+        )
+        _staging_mission_binding_from_connection(
+            connection,
+            mission_id=mission_id,
+        )
+        if (
+            metadata is None
+            or str(metadata["project_id"]) != _RH_STAGING_PROJECT_ID
+            or str(metadata["root_identity"]) != manifest.store.root_identity
+            or metadata["current_writer_epoch"] is not None
+            or str(metadata["lifecycle"])
+            not in {RecoveryLifecycle.OFFLINE.value, RecoveryLifecycle.QUIESCED.value}
+            or int(metadata["current_project_commit"])
+            != manifest.store.project_commit_id
+            or str(metadata["current_root_digest"])
+            != manifest.store.project_root_digest
+            or metadata["transition_head_digest"]
+            != manifest.store.transition_head
+            or str(metadata["canonical_authority_digest"])
+            != manifest.store.canonical_authority_digest
+            or (
+                (tail is None and manifest.store.writer_epoch_high_watermark != 0)
+                or (
+                    tail is not None
+                    and int(tail["epoch"])
+                    != manifest.store.writer_epoch_high_watermark
+                )
+            )
+        ):
+            raise RecoveryError(
+                "staging_import_state_invalid",
+                "staging rebind source no longer matches the verified BackupSet",
+            )
+        now = _now()
+        writer_epoch = manifest.store.writer_epoch_high_watermark + 1
+        writer_values = {
+            "epoch": writer_epoch,
+            "project_id": _RH_STAGING_PROJECT_ID,
+            "owner": writer_owner,
+            "lifecycle": RecoveryLifecycle.QUIESCED.value,
+            "creation_basis": (
+                f"staging-portable-import:{manifest.manifest_sha256}"
+            ),
+            "predecessor_epoch": (
+                manifest.store.writer_epoch_high_watermark or None
+            ),
+            "takeover_evidence_json": canonical_json_bytes(
+                deep_thaw(writer_evidence)
+            ).decode("utf-8"),
+            "created_at": now,
+            "closed_at": now,
+        }
+        connection.execute(
+            "INSERT INTO writer_epoch("
+            "epoch, project_id, owner, lifecycle, creation_basis, "
+            "predecessor_epoch, takeover_evidence_json, created_at, closed_at, "
+            "row_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                *(writer_values[column] for column in _WRITER_DIGEST_COLUMNS),
+                _writer_digest(writer_values),
+            ),
+        )
+        connection.execute(
+            "UPDATE workspace_metadata SET root_identity = ?, "
+            "current_writer_epoch = NULL, lifecycle = ?, updated_at = ? "
+            "WHERE singleton = 1",
+            (paths.root_identity, RecoveryLifecycle.QUIESCED.value, now),
+        )
+        connection.execute("COMMIT")
+        return writer_epoch
+    except BaseException:
+        if connection.in_transaction:
+            connection.execute("ROLLBACK")
+        raise
+    finally:
+        connection.close()
+
+
+def _normalize_staging_database_profile(paths: WorkspacePaths) -> None:
+    """Move a committed staging copy from sealed DELETE mode to active WAL."""
+
+    connection = sqlite3.connect(paths.database, timeout=0, isolation_level=None)
+    try:
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA busy_timeout = 0")
+        connection.execute("PRAGMA trusted_schema = OFF")
+        mode = str(connection.execute("PRAGMA journal_mode = WAL").fetchone()[0])
+        if mode.casefold() != "wal":
+            raise RecoveryError(
+                "staging_import_state_invalid",
+                "committed staging Store could not enter the required WAL mode",
+            )
+        connection.execute("PRAGMA synchronous = FULL")
+        connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        connection.close()
+
+
+def _complete_staging_import(
+    *,
+    source: BackupSet,
+    paths: WorkspacePaths,
+    manifest: BackupManifest,
+    mission_id: str,
+    writer_owner: str,
+    writer_evidence: Mapping[str, Any],
+    writer_epoch: int,
+    installed_release_root: Path | str,
+    installed_release_sha: str,
+    seal_raw: bytes,
+) -> StagingPortableImportReport:
+    marker = paths.root / TAKEOVER_UNSEAL_MARKER
+    try:
+        if marker.exists() or marker.is_symlink():
+            if marker.is_symlink() or not marker.is_file() or marker.read_bytes() != seal_raw:
+                raise RecoveryError(
+                    "staging_import_state_invalid",
+                    "committed staging import marker is unsafe or changed",
+                )
+        else:
+            _write_exclusive(marker, seal_raw)
+            _fsync_directory(paths.root)
+        _make_staging_workspace_writable(paths)
+        _make_owner_writable(marker)
+        _normalize_staging_database_profile(paths)
+        for directory in (paths.staging, paths.backups, paths.recovery):
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        paths.revalidate_physical(require_root=True, require_database=True)
+        _reject_staging_credential_material(paths.root)
+        store = WorkspaceStore(paths, _RH_STAGING_PROJECT_ID)
+        integrity = store.verify_integrity()
+        metadata = store.read_metadata()
+        mission_revision, mission_payload_sha256 = (
+            _staging_mission_binding_from_database(paths.database, mission_id=mission_id)
+        )
+        state, exact_epoch, _revision, _payload_digest = (
+            _classify_staging_import_database(
+                paths=paths,
+                manifest=manifest,
+                mission_id=mission_id,
+                writer_owner=writer_owner,
+                writer_evidence=writer_evidence,
+            )
+        )
+        if state != "committed" or exact_epoch != writer_epoch:
+            raise RecoveryError(
+                "staging_import_state_invalid",
+                "staging import did not retain its exact quiesced writer rebind",
+            )
+        cas = EvidenceCAS(paths)
+        for record in _restorable_inventory(
+            manifest.evidence_inventory,
+            manifest.deletion_directives,
+        ):
+            cas.verify_record(record)
+        source_reread = _verify_portable_backup_for_trust_transition(source)
+        if source_reread.manifest.manifest_sha256 != manifest.manifest_sha256:
+            raise RecoveryError(
+                "staging_source_changed",
+                "portable source changed during staging import",
+            )
+        _verify_installed_release_canonical_archive(
+            manifest.canonical,
+            installed_release_root,
+            executing_release_sha=installed_release_sha,
+        )
+        target_database_sha256, _target_database_length = _sha256_file(paths.database)
+        if (
+            int(metadata["current_project_commit"]) != manifest.store.project_commit_id
+            or str(metadata["current_root_digest"])
+            != manifest.store.project_root_digest
+            or metadata["transition_head_digest"]
+            != manifest.store.transition_head
+            or str(metadata["canonical_authority_digest"])
+            != manifest.store.canonical_authority_digest
+            or integrity.current_project_commit != manifest.store.project_commit_id
+            or integrity.current_root_digest != manifest.store.project_root_digest
+        ):
+            raise RecoveryError(
+                "staging_import_state_invalid",
+                "staging import changed semantic or canonical Store identity",
+            )
+        report = StagingPortableImportReport(
+            schema_version=_STAGING_IMPORT_REPORT_SCHEMA,
+            status="staging_imported_quiesced",
+            mission_id=mission_id,
+            project_id=_RH_STAGING_PROJECT_ID,
+            backup_id=manifest.backup_id,
+            source_manifest_sha256=manifest.manifest_sha256,
+            source_database_sha256=manifest.sqlite_sha256,
+            source_root_identity=manifest.store.root_identity,
+            target_database_sha256=target_database_sha256,
+            target_root_identity=paths.root_identity,
+            project_commit=manifest.store.project_commit_id,
+            project_root_digest=manifest.store.project_root_digest,
+            transition_head=manifest.store.transition_head,
+            canonical_authority_digest=manifest.store.canonical_authority_digest,
+            mission_revision=mission_revision,
+            mission_payload_sha256=mission_payload_sha256,
+            writer_owner=writer_owner,
+            writer_epoch=writer_epoch,
+            writer_lifecycle=RecoveryLifecycle.QUIESCED.value,
+            portable_verification_passed=True,
+            structural_verification_passed=True,
+            semantic_verification_passed=True,
+            cas_verification_passed=True,
+            source_material_unchanged=True,
+            mission_mutations=0,
+            provider_effect=False,
+            canonical_effect="none",
+        )
+        marker.unlink()
+        _fsync_directory(paths.root)
+        return report
+    except BaseException as exc:
+        containment_error: BaseException | None = None
+        try:
+            _remove_windows_write_deny(paths.root, recursive=True)
+            _make_owner_writable(paths.root)
+            if not marker.exists() and not marker.is_symlink():
+                _write_exclusive(marker, seal_raw)
+            _strictly_protect_closed_tree_or_force(paths.root)
+        except BaseException as failure:
+            containment_error = failure
+        if containment_error is not None:
+            containment_error.add_note(
+                "staging post-import verification also raised "
+                f"{type(exc).__name__}"
+            )
+            raise containment_error from exc
+        raise
+
+
+def _staging_mission_binding_from_database(
+    database: Path,
+    *,
+    mission_id: str,
+) -> tuple[int, str]:
+    connection = open_snapshot_connection(database)
+    try:
+        return _staging_mission_binding_from_connection(
+            connection,
+            mission_id=mission_id,
+        )
+    finally:
+        connection.close()
+
+
+def _staging_source_writer_owner(database: Path) -> str | None:
+    connection = open_snapshot_connection(database)
+    try:
+        tail = _validated_writer_epoch_tail(
+            connection,
+            project_id=_RH_STAGING_PROJECT_ID,
+        )
+        return None if tail is None else str(tail["owner"])
+    finally:
+        connection.close()
+
+
+def import_portable_backup_to_staging(
+    *,
+    backup_directory: Path | str,
+    target_root: Path | str,
+    installed_release_root: Path | str,
+    installed_release_sha: str,
+    mission_id: str,
+    expected_backup_id: str,
+    expected_manifest_sha256: str,
+    observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
+    observation_environment: ObservationEnvironment = ObservationEnvironment.STAGING,
+) -> StagingPortableImportReport:
+    """Materialize one verified BackupSet as a quiesced disposable staging copy.
+
+    This route deliberately does not call ``prepare_takeover`` and makes no
+    source-writer exclusion claim.  The independent copy receives a new
+    physical root and a staging-principal writer-history boundary while all
+    Mission, mathematical, checkpoint, canonical, and CAS meaning stays exact.
+    ``installed_release_*`` authenticates compatible canonical source bytes; it
+    does not claim the identity of the Python release executing this function.
+    """
+
+    try:
+        environment = ObservationEnvironment(observation_environment)
+    except ValueError as exc:
+        raise RecoveryError(
+            "staging_environment_forbidden",
+            "staging import requires the staging observation environment",
+        ) from exc
+    if environment is not ObservationEnvironment.STAGING:
+        raise RecoveryError(
+            "staging_environment_forbidden",
+            "staging import cannot report as a local, CI, or production operation",
+        )
+    try:
+        _require_digest(expected_manifest_sha256, "staging expected manifest")
+    except ValueError as exc:
+        raise RecoveryError(
+            "staging_identity_invalid",
+            "staging import expected manifest is invalid",
+        ) from exc
+    if (
+        not isinstance(expected_backup_id, str)
+        or BACKUP_ID_RE.fullmatch(expected_backup_id) is None
+    ):
+        raise RecoveryError(
+            "staging_identity_invalid",
+            "staging import expected BackupSet identity is invalid",
+        )
+    target, parent, parent_identity = _validated_staging_target_path(
+        target_root,
+        mission_id=mission_id,
+    )
+    _require_provider_free_staging_environment(
+        target_root=target,
+        mission_id=mission_id,
+    )
+    source = _verify_backup_tree_contents(
+        backup_directory,
+        enforce_source_location=False,
+    )
+    verified = _verify_portable_backup_for_trust_transition(source)
+    _reject_production_path(verified.path, label="portable BackupSet")
+    _reject_staging_credential_material(verified.path)
+    manifest = verified.manifest
+    if (
+        manifest.backup_id != expected_backup_id
+        or manifest.manifest_sha256 != expected_manifest_sha256
+    ):
+        raise RecoveryError(
+            "staging_backup_mismatch",
+            "portable BackupSet differs from the exact staging request",
+        )
+    if manifest.store.project_id != _RH_STAGING_PROJECT_ID:
+        raise RecoveryError(
+            "staging_project_mismatch",
+            "portable BackupSet is not the RH project Store",
+        )
+    if not _is_current_takeover_contract(manifest):
+        raise RecoveryError(
+            "staging_backup_unsupported",
+            "staging import requires a supported direct Mission generation",
+        )
+    if (
+        manifest.store.current_writer_epoch is not None
+        or manifest.store.writer_lifecycle
+        not in {RecoveryLifecycle.OFFLINE.value, RecoveryLifecycle.QUIESCED.value}
+    ):
+        raise RecoveryError(
+            "staging_backup_not_quiesced",
+            "staging import requires an offline or quiesced copied Store",
+        )
+    if (
+        manifest.checkpoint_source is not None
+        and manifest.checkpoint_source.mission_id != mission_id
+    ):
+        raise RecoveryError(
+            "staging_mission_mismatch",
+            "checkpoint source names another Mission",
+        )
+    mission_revision, _mission_payload_sha256 = (
+        _staging_mission_binding_from_database(
+            verified.path / "workspace.sqlite3",
+            mission_id=mission_id,
+        )
+    )
+    if mission_revision < 1:
+        raise RecoveryError(
+            "staging_mission_mismatch",
+            "portable BackupSet has no current Mission revision",
+        )
+    _staging_source_and_target_are_disjoint(verified.path, target)
+    _reject_production_path(installed_release_root, label="installed release root")
+    (
+        release_binding_sha256,
+        release_bundle_sha256,
+        release_record_sha256,
+    ) = _verify_installed_release_canonical_archive(
+        manifest.canonical,
+        installed_release_root,
+        executing_release_sha=installed_release_sha,
+    )
+    writer_owner = stable_principal_owner_binding(attest_current_principal())
+    if _staging_source_writer_owner(
+        verified.path / "workspace.sqlite3"
+    ) == writer_owner:
+        raise RecoveryError(
+            "staging_principal_not_distinct",
+            "staging import principal must differ from source writer custody",
+        )
+    lock_path = _staging_import_lock_path(target)
+    scope = {
+        "target_root": os.path.normcase(str(target)),
+        "target_parent_device": parent_identity[0],
+        "target_parent_inode": parent_identity[1],
+        "mission_id": mission_id,
+        "backup_id": manifest.backup_id,
+        "backup_manifest_sha256": manifest.manifest_sha256,
+        "installed_release_sha": installed_release_sha,
+        "release_binding_sha256": release_binding_sha256,
+        "release_bundle_sha256": release_bundle_sha256,
+        "release_record_sha256": release_record_sha256,
+        "writer_owner": writer_owner,
+    }
+    try:
+        with acquire_kernel_lease(
+            lock_path,
+            format_name=_STAGING_IMPORT_LOCK_FORMAT,
+            scope=scope,
+        ) as lease:
+            lease.assert_held()
+            _revalidate_fixed_target_parent(target, parent, parent_identity)
+            if not target.exists():
+                prepare_portable_fixed_target_restore(
+                    backup_directory=verified.path,
+                    target_root=target,
+                    installed_release_root=installed_release_root,
+                    executing_release_sha=installed_release_sha,
+                    observer=observer,
+                    observation_environment=environment,
+                )
+            paths = WorkspacePaths.from_root(target)
+            if paths.root_identity == manifest.store.root_identity:
+                raise RecoveryError(
+                    "staging_root_identity_invalid",
+                    "staging copy did not acquire an independent physical root",
+                )
+            writer_evidence = _staging_import_evidence(
+                manifest=manifest,
+                target_root_identity=paths.root_identity,
+                mission_id=mission_id,
+                installed_release_sha=installed_release_sha,
+                release_binding_sha256=release_binding_sha256,
+                release_bundle_sha256=release_bundle_sha256,
+                release_record_sha256=release_record_sha256,
+            )
+            exact_abandoned_owner = (
+                lease.prior_abandoned
+                and lease.predecessor_scope_sha256 == lease.scope_sha256
+            )
+            with _takeover_target_operation(
+                paths,
+                project_id=_RH_STAGING_PROJECT_ID,
+            ):
+                journal = paths.database.with_name(paths.database.name + "-journal")
+                if journal.exists() or journal.is_symlink():
+                    if not exact_abandoned_owner:
+                        raise RecoveryError(
+                            "staging_import_state_invalid",
+                            "staging target has an unauthorized rollback journal",
+                        )
+                    if not _recover_interrupted_takeover_rollback_journal(
+                        paths,
+                        verified,
+                    ):
+                        raise RecoveryError(
+                            "staging_import_state_invalid",
+                            "staging rollback-journal recovery was not applicable",
+                        )
+                state, writer_epoch, _revision, _payload_digest = (
+                    _classify_staging_import_database(
+                        paths=paths,
+                        manifest=manifest,
+                        mission_id=mission_id,
+                        writer_owner=writer_owner,
+                        writer_evidence=writer_evidence,
+                    )
+                )
+                seal_raw = _staging_import_seal_raw(manifest)
+                if state == "source_prestate":
+                    try:
+                        restored = _inspect_portable_fixed_target_restore(
+                            backup=verified,
+                            target_root=target,
+                        )
+                    except RecoveryError:
+                        if not exact_abandoned_owner:
+                            raise
+                        marker = paths.root / TAKEOVER_UNSEAL_MARKER
+                        original_seal = paths.root / (
+                            TAKEOVER_UNSEAL_MARKER
+                            if manifest.checkpoint_source is not None
+                            else _READ_ONLY_SEAL
+                        )
+                        candidates = tuple(
+                            item
+                            for item in {marker, original_seal}
+                            if item.exists() or item.is_symlink()
+                        )
+                        if (
+                            len(candidates) != 1
+                            or candidates[0].is_symlink()
+                            or not candidates[0].is_file()
+                        ):
+                            raise
+                        if candidates[0].read_bytes() != seal_raw:
+                            raise
+                        _restore_staging_prestate_protection(
+                            paths=paths,
+                            manifest=manifest,
+                        )
+                        restored = _inspect_portable_fixed_target_restore(
+                            backup=verified,
+                            target_root=target,
+                        )
+                    _unseal_staging_import_prestate(restored=restored, paths=paths)
+                    try:
+                        writer_epoch = _commit_staging_root_rebind(
+                            paths=paths,
+                            manifest=manifest,
+                            mission_id=mission_id,
+                            writer_owner=writer_owner,
+                            writer_evidence=writer_evidence,
+                        )
+                    except BaseException:
+                        try:
+                            current_state, writer_epoch, _revision, _payload_digest = (
+                                _classify_staging_import_database(
+                                    paths=paths,
+                                    manifest=manifest,
+                                    mission_id=mission_id,
+                                    writer_owner=writer_owner,
+                                    writer_evidence=writer_evidence,
+                                )
+                            )
+                        except BaseException:
+                            current_state = "unknown"
+                        if current_state == "source_prestate":
+                            _restore_staging_prestate_protection(
+                                paths=paths,
+                                manifest=manifest,
+                            )
+                        else:
+                            _force_owner_read_only_tree(paths.root)
+                        raise
+                lease.assert_held()
+                report = _complete_staging_import(
+                    source=verified,
+                    paths=paths,
+                    manifest=manifest,
+                    mission_id=mission_id,
+                    writer_owner=writer_owner,
+                    writer_evidence=writer_evidence,
+                    writer_epoch=writer_epoch,
+                    installed_release_root=installed_release_root,
+                    installed_release_sha=installed_release_sha,
+                    seal_raw=seal_raw,
+                )
+            lease.assert_held()
+            _revalidate_fixed_target_parent(target, parent, parent_identity)
+    except KernelLeaseError as exc:
+        code = (
+            "staging_import_busy"
+            if exc.code == "kernel_lease_busy"
+            else "staging_path_invalid"
+        )
+        raise RecoveryError(code, str(exc)) from exc
+    emit_event_safely(
+        observer,
+        kind=EventKind.RESTORE_CHANGED,
+        occurred_at=_now(),
+        environment=environment,
+        attributes={
+            "project_id": manifest.store.project_id,
+            "backup_id": manifest.backup_id,
+            "project_commit": manifest.store.project_commit_id,
+            "root_digest": manifest.store.project_root_digest,
+            "status": "staging_imported_quiesced",
+        },
+    )
+    return report
 
 
 def _reconcile_fixed_target_restore_owner_state(
@@ -10244,4 +11758,277 @@ def prepare_offline_migration(
         applied_history_sha256=verified.manifest.store.migration_history_sha256,
         pending_migrations=pending,
         lifecycle=state,
+    )
+
+
+def migrate_portable_backup_to_staging(
+    *,
+    backup_directory: Path | str,
+    source_generation_id: str,
+    migration_operation_id: str,
+    migration_executor_release_sha: str,
+    mission_id: str,
+    expected_backup_id: str,
+    expected_manifest_sha256: str,
+    installed_release_root: Path | str,
+    installed_release_sha: str,
+) -> StagingPortableMigrationResult:
+    """Migrate one protected off-host schema9 copy inside its staging import root.
+
+    The operation root is derived from the immutable source generation, source
+    release, and migration-executor release.  The process-local exception names
+    only that root's exact source, migrated target, and transient rebackup stage.
+    Ordinary source-bound verification remains unchanged outside this call.
+    """
+
+    expected_operation_id = derive_staging_portable_migration_operation_id(
+        source_generation_id=source_generation_id,
+        mission_id=mission_id,
+        source_backup_id=expected_backup_id,
+        source_manifest_sha256=expected_manifest_sha256,
+        source_release_sha=installed_release_sha,
+        migration_executor_release_sha=migration_executor_release_sha,
+    )
+    if migration_operation_id != expected_operation_id:
+        raise RecoveryError(
+            "portable_migration_identity_invalid",
+            "staging migration operation differs from its exact source/executor binding",
+        )
+    migration_operation_sha256 = migration_operation_id.removeprefix(
+        _STAGING_MIGRATION_OPERATION_PREFIX
+    )
+    migration_id = f"research-staging-{migration_operation_id}-schema10"
+    migrated_backup_id = f"{expected_backup_id}.schema10"
+    supplied = Path(backup_directory).expanduser()
+    if not supplied.is_absolute():
+        raise RecoveryError(
+            "portable_migration_path_invalid",
+            "staging portable migration source path must be absolute",
+        )
+    _reject_production_path(supplied, label="portable migration source")
+    source = _verify_backup_tree_contents(
+        supplied,
+        enforce_source_location=False,
+    )
+    verified = _verify_portable_backup_for_trust_transition(source)
+    manifest = verified.manifest
+    paths = _workspace_paths_for_backup(verified.path, expected_backup_id)
+    operation_root = paths.root
+    if (
+        verified.path.name != expected_backup_id
+        or operation_root.name != migration_operation_id
+        or operation_root.parent.name != "imports"
+        or operation_root.parent.parent.name != _STAGING_PATH_COMPONENT
+    ):
+        raise RecoveryError(
+            "portable_migration_path_invalid",
+            "portable migration source must be the exact staging import BackupSet child",
+        )
+    _require_provider_free_staging_environment(
+        target_root=operation_root,
+        mission_id=mission_id,
+    )
+    _reject_staging_credential_material(operation_root)
+    if (
+        manifest.backup_id != expected_backup_id
+        or manifest.manifest_sha256 != expected_manifest_sha256
+    ):
+        raise RecoveryError(
+            "portable_migration_source_mismatch",
+            "portable migration source differs from the exact staging request",
+        )
+    store = manifest.store
+    if (
+        store.project_id != _RH_STAGING_PROJECT_ID
+        or store.schema_version != 9
+        or store.root_digest_version != 5
+        or store.operating_mode != "mission_runtime"
+        or store.current_writer_epoch is not None
+        or store.writer_lifecycle
+        not in {RecoveryLifecycle.OFFLINE.value, RecoveryLifecycle.QUIESCED.value}
+    ):
+        raise RecoveryError(
+            "portable_migration_source_unsupported",
+            "staging portable migration requires exact quiesced schema9/root5 RH state",
+        )
+    source_mission = _staging_mission_binding_from_database(
+        verified.path / "workspace.sqlite3",
+        mission_id=mission_id,
+    )
+    _reject_production_path(installed_release_root, label="installed release root")
+    (
+        release_binding_sha256,
+        release_bundle_sha256,
+        release_record_sha256,
+    ) = _verify_installed_release_canonical_archive(
+        manifest.canonical,
+        installed_release_root,
+        executing_release_sha=installed_release_sha,
+    )
+    backups_root = paths.backups.resolve(strict=True)
+    migrated_path = _contained(
+        backups_root,
+        backups_root / migrated_backup_id,
+    )
+    if migrated_path.parent != backups_root or migrated_path == verified.path:
+        raise RecoveryError(
+            "portable_migration_path_invalid",
+            "migrated BackupSet path escaped the staging import root",
+        )
+    lock_path = operation_root.parent / (
+        ".portable-staging-migration-"
+        + _digest(
+            canonical_json_bytes(
+                {
+                    "format": "research-portable-staging-migration-name-v1",
+                    "operation_root": os.path.normcase(str(operation_root)),
+                }
+            )
+        )[:32]
+        + ".lock"
+    )
+    scope = {
+        "source_generation_id": source_generation_id,
+        "migration_operation_id": migration_operation_id,
+        "migration_operation_sha256": migration_operation_sha256,
+        "migration_executor_release_sha": migration_executor_release_sha,
+        "mission_id": mission_id,
+        "source_backup_id": expected_backup_id,
+        "source_manifest_sha256": expected_manifest_sha256,
+        "migration_id": migration_id,
+        "migrated_backup_id": migrated_backup_id,
+        "source_release_sha": installed_release_sha,
+        "release_binding_sha256": release_binding_sha256,
+        "release_bundle_sha256": release_bundle_sha256,
+        "release_record_sha256": release_record_sha256,
+    }
+    try:
+        with acquire_kernel_lease(
+            lock_path,
+            format_name="research-portable-staging-migration-lock-v2",
+            scope=scope,
+        ) as operation_lease:
+            operation_lease.assert_held()
+            locked = _verify_portable_backup_for_trust_transition(
+                _verify_backup_tree_contents(
+                    verified.path,
+                    enforce_source_location=False,
+                )
+            )
+            if locked != verified:
+                raise RecoveryError(
+                    "portable_migration_source_changed",
+                    "portable migration source changed before execution",
+                )
+            _verify_installed_release_canonical_archive(
+                manifest.canonical,
+                installed_release_root,
+                executing_release_sha=installed_release_sha,
+            )
+            verification_scope = _StagingPortableMigrationScope(
+                backups_root=backups_root,
+                source_generation_id=source_generation_id,
+                source_backup_id=expected_backup_id,
+                source_manifest_sha256=expected_manifest_sha256,
+                source_root_identity=manifest.store.root_identity,
+                migration_operation_id=migration_operation_id,
+                migration_executor_release_sha=migration_executor_release_sha,
+                migrated_backup_id=migrated_backup_id,
+                _issuer=_STAGING_MIGRATION_SCOPE_ISSUER,
+            )
+            scope_token = _STAGING_PORTABLE_MIGRATION_SCOPE.set(verification_scope)
+            try:
+                plan = prepare_offline_migration(
+                    backup=locked,
+                    target_schema_version=10,
+                    lifecycle=RecoveryLifecycle(store.writer_lifecycle),
+                )
+                from .migration_executor import execute_offline_migration
+
+                migration = execute_offline_migration(
+                    plan=plan,
+                    backup=locked,
+                    migration_id=migration_id,
+                    actor=stable_principal_owner_binding(attest_current_principal()),
+                    observation_environment=ObservationEnvironment.STAGING,
+                )
+                migrated = rebackup_verified_offline_migration(
+                    source_backup=locked,
+                    migration_result=migration,
+                    backup_id=migrated_backup_id,
+                    authority_repo_root=installed_release_root,
+                    installed_release_sha=installed_release_sha,
+                )
+            finally:
+                _STAGING_PORTABLE_MIGRATION_SCOPE.reset(scope_token)
+            operation_lease.assert_held()
+            source_after = _verify_portable_backup_for_trust_transition(
+                _verify_backup_tree_contents(
+                    verified.path,
+                    enforce_source_location=False,
+                )
+            )
+            migrated = _verify_portable_backup_for_trust_transition(
+                _verify_backup_tree_contents(
+                    migrated.path,
+                    enforce_source_location=False,
+                )
+            )
+            source_report = verify_portable_backup_set(source_after.path)
+            migrated_report = verify_portable_backup_set(migrated.path)
+            target_mission = _staging_mission_binding_from_database(
+                migrated.path / "workspace.sqlite3",
+                mission_id=mission_id,
+            )
+            if (
+                source_after != verified
+                or source_mission != target_mission
+                or migrated.manifest.store.schema_version != 10
+                or migrated.manifest.store.root_digest_version != 6
+                or migrated.manifest.store.root_identity != store.root_identity
+                or migrated.manifest.canonical != manifest.canonical
+                or migrated.manifest.closure != manifest.closure
+                or migrated.manifest.evidence_inventory != manifest.evidence_inventory
+                or migration.source_schema_version != 9
+                or migration.target_schema_version != 10
+                or migration.backup_manifest_sha256 != manifest.manifest_sha256
+                or migration.selected_live_root
+                or migration.mission_auto_resume
+                or migration.canonical_effect != "none"
+            ):
+                raise RecoveryError(
+                    "portable_migration_result_invalid",
+                    "staging migration changed source or failed to preserve meaning",
+                )
+            _verify_installed_release_canonical_archive(
+                manifest.canonical,
+                installed_release_root,
+                executing_release_sha=installed_release_sha,
+            )
+            _reject_staging_credential_material(operation_root)
+            operation_lease.assert_held()
+    except KernelLeaseError as exc:
+        code = (
+            "portable_migration_busy"
+            if exc.code == "kernel_lease_busy"
+            else "portable_migration_lock_unsafe"
+        )
+        raise RecoveryError(code, str(exc)) from exc
+    return StagingPortableMigrationResult(
+        backup=migrated,
+        mission_id=mission_id,
+        source_generation_id=source_generation_id,
+        source_release_sha=installed_release_sha,
+        migration_operation_id=migration_operation_id,
+        migration_operation_sha256=migration_operation_sha256,
+        migration_executor_release_sha=migration_executor_release_sha,
+        source=source_report,
+        source_root_digest_version=store.root_digest_version,
+        migration_id=migration.migration_id,
+        migration_attempt_id=migration.attempt_id,
+        migration_plan_sha256=migration.plan_sha256,
+        pre_logical_sha256=migration.pre_logical_sha256,
+        post_logical_sha256=migration.post_logical_sha256,
+        migrated=migrated_report,
+        migrated_root_digest_version=migrated.manifest.store.root_digest_version,
     )
