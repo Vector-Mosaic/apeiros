@@ -645,6 +645,19 @@ meaning remain exact; the source is reverified unchanged. The scalar report
 grants no writer capability. This import is not schema migration, takeover,
 selection, start, source-writer exclusion, or production effect.
 
+The initial accepted remote staging materialization used generation
+`checkpoint-5161-82acbf0cebc7d0b97e67fe33eeab3ae4d87d120f07d0b4aa914e040f383aed0f`,
+manifest `bab6dbcbf5c6c9724356365bae5eb57ecaf4998de9ad0cb3e38ae979d7a90c70`,
+source release `0000000000000000000000000000000000000000`, and importer release
+`0000000000000000000000000000000000000000`. Its authenticated
+schema10/root6, quiesced, no-current-writer source took `direct_schema10`; no
+migration evidence was published. Source and selected BackupSet trees remained
+separate, contained, frozen, and equal at tree digest
+`fe9e58a3eccdb01b7df34b252450b0f19bb9f63bbc127b8a957fad1ea7c84e5e`
+while only the staging physical/writer state was rebound. This is accepted
+staging data-path evidence, not production migration, takeover, canonical
+change, or mathematical progress.
+
 [Private operational or separate-project material omitted.]
 
 The ordinary Workstation recovery transaction selects one exact retained ASR
