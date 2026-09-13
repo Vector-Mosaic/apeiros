@@ -170,7 +170,11 @@ _STAGING_MIGRATION_OPERATION_SCHEMA = (
 )
 _STAGING_MIGRATION_OPERATION_PREFIX = "migration-"
 _STAGING_MIGRATION_SCOPE_ISSUER = object()
-_RH_STAGING_PROJECT_ID = "riemann_hypothesis"
+# The v1 operation digest shipped with the historical theorem slug.  Keep that
+# wire identity stable for replay while using the canonical Store identity for
+# every semantic and data-plane check.
+_STAGING_MIGRATION_OPERATION_PROJECT_ID_V1 = "riemann_hypothesis"
+_RH_STAGING_PROJECT_ID = "project.riemann_hypothesis"
 _STAGING_PATH_COMPONENT = "research-staging"
 _STAGING_WORKSPACES_COMPONENT = "workspaces"
 _PRODUCTION_PATH_MARKERS = frozenset({"production", "prod", "rh-mission"})
@@ -1727,7 +1731,7 @@ def derive_staging_portable_migration_operation_id(
             {
                 "format": _STAGING_MIGRATION_OPERATION_SCHEMA,
                 "mission_id": mission_id,
-                "project_id": _RH_STAGING_PROJECT_ID,
+                "project_id": _STAGING_MIGRATION_OPERATION_PROJECT_ID_V1,
                 "source_generation_id": source_generation_id,
                 "source_backup_id": source_backup_id,
                 "source_manifest_sha256": source_manifest_sha256,

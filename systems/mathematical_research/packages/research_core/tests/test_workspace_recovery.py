@@ -456,7 +456,11 @@ class WorkspaceRecoveryTests(unittest.TestCase):
         assert self.snapshot is not None
         self.canonical_path = self.snapshot.authorized_path
         self.canonical_bytes = self.canonical_path.read_bytes()
-        project_id = getattr(self, "fixture_project_id", "riemann_hypothesis")
+        project_id = getattr(
+            self,
+            "fixture_project_id",
+            "project.riemann_hypothesis",
+        )
         mission_id = getattr(self, "fixture_mission_id", "mission.recovery")
         self.project_id = project_id
         self.mission_id = mission_id
@@ -2042,6 +2046,35 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             )
         finally:
             self.release_writer(successor)
+
+    def test_staging_import_rejects_legacy_unprefixed_project_identity(
+        self,
+    ) -> None:
+        legacy = WorkspaceRecoveryTests(methodName="runTest")
+        legacy.fixture_project_id = "riemann_hypothesis"
+        legacy.setUp()
+        self.addCleanup(legacy.doCleanups)
+        backup = legacy.create_backup("legacy-project-id-staging-source")
+        portable = legacy.portable_copy(
+            backup,
+            "portable-legacy-project-id-staging-source",
+        )
+        release_root, release_sha = legacy.installed_release_fixture()
+        target_parent = legacy.root / "research-staging" / "workspaces"
+        target_parent.mkdir(parents=True)
+
+        with self.assertRaises(RecoveryError) as captured:
+            import_portable_backup_to_staging(
+                backup_directory=portable,
+                target_root=target_parent / legacy.mission_id,
+                installed_release_root=release_root,
+                installed_release_sha=release_sha,
+                mission_id=legacy.mission_id,
+                expected_backup_id=backup.manifest.backup_id,
+                expected_manifest_sha256=backup.manifest.manifest_sha256,
+            )
+
+        self.assertEqual(captured.exception.code, "staging_project_mismatch")
 
     def test_staging_import_rejects_production_path_and_provider_environment(
         self,
@@ -5827,6 +5860,29 @@ recovery.activate_portable_checkpoint_source_takeover_from_owner(
         self.assertEqual(captured.exception.code, "migration_target_unregistered")
 
 
+class StagingPortableIdentityTests(unittest.TestCase):
+    def test_portable_staging_migration_operation_id_preserves_v1_wire_identity(
+        self,
+    ) -> None:
+        self.assertEqual(
+            derive_staging_portable_migration_operation_id(
+                source_generation_id="prod-20260906-01",
+                mission_id="mission.example.rh.fixture6",
+                source_backup_id="asr0a.prod-20260906-01",
+                source_manifest_sha256=(
+                    "9142661c46957764f39400703fd10b5eca12b2565ce5f8b10b59c295873fecdd"
+                ),
+                source_release_sha=(
+                    "0000000000000000000000000000000000000000"
+                ),
+                migration_executor_release_sha=(
+                    "0000000000000000000000000000000000000000"
+                ),
+            ),
+            "migration-56cb2519a286de9b91ccfeaaad898e04f151b7d739b3d46618187f26bf3de559",
+        )
+
+
 class StagingSchema9ImportTests(unittest.TestCase):
     def setUp(self) -> None:
         from test_workspace_schema10_migration import initialize_schema9_fixture
@@ -6025,6 +6081,56 @@ class StagingSchema9ImportTests(unittest.TestCase):
         )
         self.assertEqual(replay.to_payload(), payload)
         self.assertEqual(replay.backup, result.backup)
+
+    def test_portable_staging_migration_rejects_legacy_unprefixed_project_identity(
+        self,
+    ) -> None:
+        from test_workspace_schema10_migration import initialize_schema9_fixture
+
+        legacy = WorkspaceRecoveryTests(methodName="runTest")
+        legacy.fixture_project_id = "riemann_hypothesis"
+        with patch.object(
+            WorkspaceStore,
+            "initialize_direct_mission_workspace",
+            side_effect=initialize_schema9_fixture,
+        ):
+            legacy.setUp()
+        self.addCleanup(legacy.doCleanups)
+        backup = legacy.create_backup("legacy-project-id-migration-source")
+        source_generation_id = "prod-legacy-project-id"
+        release_root, release_sha = legacy.installed_release_fixture()
+        migration_executor_release_sha = "a" * 40
+        migration_operation_id = derive_staging_portable_migration_operation_id(
+            source_generation_id=source_generation_id,
+            mission_id=legacy.mission_id,
+            source_backup_id=backup.manifest.backup_id,
+            source_manifest_sha256=backup.manifest.manifest_sha256,
+            source_release_sha=release_sha,
+            migration_executor_release_sha=migration_executor_release_sha,
+        )
+        portable = legacy.portable_copy(
+            backup,
+            f"research-staging/imports/{migration_operation_id}/backups/"
+            f"{backup.manifest.backup_id}",
+        )
+
+        with self.assertRaises(RecoveryError) as captured:
+            migrate_portable_backup_to_staging(
+                backup_directory=portable,
+                source_generation_id=source_generation_id,
+                migration_operation_id=migration_operation_id,
+                migration_executor_release_sha=migration_executor_release_sha,
+                mission_id=legacy.mission_id,
+                expected_backup_id=backup.manifest.backup_id,
+                expected_manifest_sha256=backup.manifest.manifest_sha256,
+                installed_release_root=release_root,
+                installed_release_sha=release_sha,
+            )
+
+        self.assertEqual(
+            captured.exception.code,
+            "portable_migration_source_unsupported",
+        )
 
     def test_portable_staging_migration_binds_candidate_operations_and_replays(
         self,
