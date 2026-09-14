@@ -41,11 +41,13 @@ change a verdict, admit a Candidate, or establish RH.
 The successor uses one owner per semantic job:
 
 - Mission owns purpose, proof standard, non-goals, execution policy, lifecycle,
-  and the identities of its Strategy heads.
+  the identities of its Strategy heads, and the independent enduring
+  `scientific_context_id` binding.
 - Executive Epoch owns one period of coordinating authority and its
   checkpoint/failure disposition.
-- Context owns a purpose-shaped selection and its known omissions,
-  restrictions, dependency notices, and optional independence treatment.
+- Context owns purpose-shaped scientific understanding and selection, with
+  known omissions, restrictions, exact source roles, scoped dependency notices
+  and optional independence treatment. It does not select Strategy.
 - raw capture owns observed bytes and factual provenance only.
 - Evidence owns interpretation, exact scope, strength, limitations, and
   significance.
@@ -70,8 +72,11 @@ or state machine.
 ## Store and identity contract
 
 The Research Workspace uses one SQLite semantic writer and one Evidence CAS.
-The local Store candidate adds schema10/root6 as the current direct-Mission
-generation while retaining exact schema9/root5 support. Semantic writes are
+The inherited local Store foundation adds schema10/root6 while retaining exact
+schema9/root5 support. The accepted cumulative-research change adds schema11
+content-access commitments under root6; its source integration and structural
+verification remain unfinished as recorded in [Status](Status.md#cumulative-research-restoration).
+Semantic writes are
 immutable revisions plus compare-and-swap heads and project commits. The Store derives
 record IDs, revisions, digests, timestamps, command identity, source bindings,
 and current-head checks. A model or CLI caller cannot supply writer leases,
@@ -154,14 +159,18 @@ prefix and a Store-safe identity. Ordinary owner selectors are exactly
 `{id, revision?}`: `id` is an unsuffixed `kind:<identity>` selected from current
 Executive orientation, a successful owner-write result, or bounded retrieval
 discovery. Orientation supplies the Mission, current Strategy, direct Strategy
-ground, proof attention and formal attention, not every owner or Capture.
+ground, independent scientific Context, proof attention and formal attention,
+not every owner or Capture.
 Search, inventory, checkpoint, changes, hooks and captures supply additional
 bounded handles/descriptors. A positive adjacent `revision` selects that
 immutable exact meaning. If the
 selected revision is still the current head, the same write dependency-binds
 it; after a later head exists, the same selector is historical and unbound.
-Only `synthesize.inputs[]` additionally requires `role`, because synthesis
-actually persists the role in its mathematical relation. `retrieve.read.ids[]`
+Among these ordinary selectors, `synthesize.inputs[]` additionally requires
+`role`, because synthesis persists the role in its mathematical relation.
+Scientific Context sources separately declare their own source-role and
+selection wrapper, and Candidate v4 has its exact treatment-selection shape;
+these are not implicit modifications of all owner selectors. `retrieve.read.ids[]`
 instead accepts the exact readable handles returned by search or orientation,
 including version-suffixed owner handles and immutable Raw Capture/artifact
 handles. `retrieve.search.query` remains free nonempty substring text; an exact
@@ -171,10 +180,13 @@ with exact thread filters and paging, followed by reads of only selected
 artifacts. None of these operations requires a ceremonial orient refresh.
 
 The owner contract also closes the Executive orientation, private same-cut
-Host snapshot, and eight root retrieval variants. Root `orient` is not the
-historical specialist's inventory. `mission_host_snapshot.v3` contains exactly
+Host snapshot, and root retrieval variants. Root `orient` is not the
+historical specialist's inventory. Source integration versions these as
+`mathematical_research.executive_orientation.v2`,
+`mathematical_research.mission_host_snapshot.v4` and
+`mathematical_research.mission_host_current_state.v2` together; the snapshot contains exactly
 `schema_version`, `authorization_cut`, bounded
-`mission_host_current_state.v1`, and `executive_orientation`; it is assembled
+`mission_host_current_state.v2`, and `executive_orientation`; it is assembled
 under one Store read transaction and adds no durable schema or semantic
 operation. The closed authorization cut binds the snapshot's exact project
 commit, current-root digest, transition-head digest, and canonical-authority
@@ -189,10 +201,11 @@ only those two roots are unchanged; it is not a statement about other research
 owners. The separate `retrieve(mode="changes_since_checkpoint")` request remains
 the deliberate paged route for changed identities across authorized owner
 kinds.
-The closed `mission_host_current_state.v1` fields are schema, project and
+The closed `mission_host_current_state.v2` fields are schema, project and
 Mission identity, observed commit, Mission and Strategy reference plus summary,
 checkpoint summary, latest compact Epoch, OPEN A1s, admitted result, and
-canonical authority. It contains no complete owner, capture, or failed-interval
+canonical authority; its Mission summary preserves `scientific_context_id`.
+It contains no complete owner, capture, or failed-interval
 inventory.
 The closed current state's `canonical_authority` contains only the verified
 `source_commit`, `canonical_state_sha256` and
@@ -218,8 +231,9 @@ handles and returns item-local readable/unavailable/not-found results;
 ordinary checkpoint IDs are selected through `checkpoint`, not general read.
 See the [owning detailed contract](Subsystems/research_workspace/Architecture.md#executive-orientation-and-deliberate-retrieval).
 
-For `record_context`, `context_id` is exactly `context:<identity>`. Its material
-and dependency references are current-only direct-owner IDs and therefore do
+For legacy `record_context` selection, `context_id` is exactly
+`context:<identity>`. Its material and dependency references are current-only
+direct-owner IDs and therefore do
 not accept `kind:identity@revision` retrieval handles. Targeted `usage`
 publishes the relevant grammar and valid examples. Request-shape rejection
 identifies the deepest unambiguous JSON field through union schemas so the
@@ -273,9 +287,40 @@ remain explicit materialization routes.
 
 [Private operational or separate-project material omitted.]
 
+## Authenticated content search
+
+The schema11 source target preserves these existing search contracts; completed
+Store/retrieval integration and structural parity are separate evidence gates.
+
+| Surface | Complete kinds/families | Defaults and scope |
+|---|---|---|
+| Root `retrieve.search` | `mission`, `strategy`, `branch`, `candidate`, `context`, `evidence`, `session`, `capture`, `capture-annotation` | Omitted kinds select all nine; omitted fields select `content`, `id`, `title`; page size 25; current heads at the first-page cut. |
+| Delegated `history_search` | `branches`, `candidates`, `strategies`, `contexts`, `evidence`, `capture_annotations`, `captures`, `capture_artifacts` | Omitted families select all exact granted families; fields required; page size 50; retained revisions/immutable origins at the grant cut. |
+| Delegated legacy `search` | The same eight granted families | The same historical route, with default fields `title`, `content` and page size 50. |
+
+Each route supports `id`, `title`, `content`, `relationships` and preserves
+nonempty Unicode-casefold substring OR matching, including short strings and
+matches crossing serialized JSON boundaries. Root semantic owner content and
+delegated readable/scrubbed content remain different projections, not a new
+universal document. Mission and Session are root-only; Capture artifacts are
+delegated metadata search entries and exact-readable root artifacts, not a
+tenth root search kind. Capture/artifact search never indexes raw captured
+bodies, including under a raw-enabled delegated grant.
+
+Root Capture content includes the existing dynamic same-cut descriptor, not
+only immutable Capture metadata. Its coverage, checkpoint and epoch changes
+must maintain exact affected projections without an ordinary all-history
+fallback. Historical occurrences and all default/mixed-kind routes must be
+accounted for before this route is qualified; their source integration is not
+yet a demonstrated complete implementation. The private authenticated index
+also supplies unfiltered owner inventory and the five existing checkpoint field
+predicates. None of these facts is a relevance decision, completeness claim
+about science, proof premise or new owner authority. Explicit legacy generation
+read/audit compatibility does not license a silent all-corpus native fallback.
+
 ## Context contract
 
-A Context names a subject, question, and at least one selected material item
+Retained Context v1/v2 names a subject, question, and at least one selected material item
 with a reason for inclusion. It may state known omissions, restrictions,
 restricted uses, dependencies whose change matters, and an independence plan.
 It is purpose-shaped rather than globally complete.
@@ -284,6 +329,63 @@ Context never infers relevance or applicability merely because material exists.
 Changing the question or a material semantic dependency creates a new Context
 revision. A formal Session binds one exact Context revision; later Context
 changes do not rewrite an already-created Session.
+
+Scientific Context v3 instead stores keyed treatments with a question, account,
+qualifications and exact sources. A source records its exact immutable
+reference, selected Context treatments or explicit whole use, one or more
+`recognition`, `reliance`, `history` roles, its purpose, and an optional
+publication-time dependency (`observed_current_reference`,
+`change_that_matters`, `dependent_judgment`). Root-local treatments and explicit
+`exposed_treatments` are scientific exposure, not one record per retained owner
+or recursive expansion. Ordinary Mission succession preserves the same Context
+identity independently of Strategy changes. Missing binding is explicit;
+forming or binding a production Context is not implicit in source installation.
+
+The role projections are deliberately not interchangeable:
+
+| Consumer | Meaning |
+|---|---|
+| Retention/integrity | Preserve/authenticate the exact frozen container and required references, including observed concurrency references, without turning them all into premises. |
+| Discovery | Traverse authored treatment sources of all three roles with exact scope/path; exclude dependency-only observed-current references and bare exposure membership as immutable edges. |
+| Frozen mathematical basis | For Context v3, recursively expand reliance sources from explicitly selected treatments, or all treatments for authored whole use; preserve independent Candidate references and objections. |
+| Current-head concurrency | Check only the explicit observed current dependency, never substitute it for the immutable cited theorem. |
+
+Candidate v4 supporting references and argument-edge authority may carry exact
+Context treatment selection. Absence means authored whole Context use, not an
+inferred small selection. Retained Candidate v2/v3 and Context v1/v2 keep their
+original interpretation. A full Context container can be retained while only
+selected reliance sources become premises; recognition and background history
+alone cannot enlarge proof basis.
+
+Automatic source-change exposure deduplicates by exact reference plus selection,
+not just owner identity. A selected Context use exposes the selected complete
+treatments and their enclosing recognition-critical qualifications; whole use
+exposes the semantic Context body. No current head does not invalidate old
+meaning, and a later head never silently upgrades a citation. Exact history
+stays in existing owners. Source custody/security rejection applies to the exact
+affected use and preserves unrelated scientific material.
+
+Scientific patches explicitly insert, replace or remove treatments and amend
+exposure/metadata; they do not infer relevance, erase parent questions on a
+scoped correction or turn unrelated Context contents into work prerequisites.
+The full selected/affected immutable Context is still read, authenticated,
+validated, hashed and written when required. Exact source validation, CAS
+custody and genuinely whole use retain their real costs; a small patch is not
+a strict delta-local processing guarantee.
+
+## Narrow scientific continuation publication
+
+An explicit `scientific_continuation` pairs one Evidence result with its
+already-authored unfinished scientific treatment and only the necessary
+automatic exposure. The existing sole Store writer commits that pair atomically
+after source custody; `retrieve` can resolve its publication result. Exact
+request/preimage replay returns original effects after interruption without
+requiring the completed research to run again. Whole synthesis is not atomic:
+independent sibling consequences and immediate Candidate/A1 preservation retain
+their own owner transactions. An unrelated Context failure cannot erase them,
+and this path creates no every-result integration rule, continuation ledger or
+new checkpoint/Admission prerequisite. Implementation of the writer/receipt
+paths is not yet crash/replay qualification.
 
 ## Raw capture and Evidence contract
 

@@ -4,6 +4,13 @@
 
 ## Scope
 
+The [September 14 cumulative scientific Context decision](20260914_mathematical_research_cumulative_scientific_context.md)
+amends this decision's Strategy-dependent automatic-ground selection and extends
+its projection/access target. Same-cut authority, exact history, nonrecursive
+exposure, compact checkpoints, canonical request construction and separate
+deployment authority remain. The rationale below describes the September 2
+decision, not proof of later implementation or an August startup causal claim.
+
 This decision controls the model-facing Executive Epoch opening, root owner
 orientation/retrieval, and private Host launch inspection. Mathematical
 Research owns semantic projections and exact retrieval. Workstation Control

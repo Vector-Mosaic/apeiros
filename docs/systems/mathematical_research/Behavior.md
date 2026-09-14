@@ -36,7 +36,16 @@ authorize public disclosure. No green check or other surface establishes RH.
 
 ## Store current trust and explicit integrity audit
 
-The local schema10/root6 candidate separates routine current validation from
+The cumulative scientific Context change is under source integration against
+the [accepted target](../../adr/20260914_mathematical_research_cumulative_scientific_context.md).
+Context v3, Candidate v4, independent Mission binding, orientation and narrow
+publication source paths are present; schema11 authenticated content-access
+integration and its complete route proof remain unfinished. These are source
+facts, not passed structural tests, behavioral restoration, migration or
+deployment evidence. [Status](Status.md#cumulative-research-restoration) owns
+that distinction and remaining gates.
+
+The inherited schema10/root6 foundation separates routine current validation from
 full historical audit. `WorkspaceStore.open()` validates one coherent current
 envelope and transition delta in a read snapshot without SQLite integrity or
 foreign-key sweeps or a complete retained-history scan. Current writer reissue
@@ -131,9 +140,9 @@ The model-visible semantic surface has exactly nine operations:
 
 | Operation | Job |
 |---|---|
-| `orient` | Return the current decision-shaped Executive orientation without writing or enumerating global history. |
+| `orient` | Return current Strategy and independently bound scientific understanding in one cut, without writing or enumerating global history. |
 | `retrieve` | Read selected current or historical material without changing meaning, including resolving a native result by its returned child-thread id. |
-| `record_context` | Preserve one purpose-shaped Context revision; one shared question and ground may serve several workers. |
+| `record_context` | Preserve one purpose-shaped Context revision, including scientific treatments and their exact source roles; one shared question and ground may serve several workers. |
 | `interpret_material` | Attach one independently correctable mathematical meaning to one or several capture scopes, or retain a deliberate complete-artifact no-current-delta judgment. |
 | `record_candidate` | Create or revise one Candidate with exact claims, dependencies, limitations, and genealogy. |
 | `record_branch` | Create, revise, split, merge, revive, link, or supersede one Discovery Branch. |
@@ -149,15 +158,32 @@ operations.
 
 Root `orient` and startup use the same owner projection: the complete current
 Mission and Strategy meaning, the Strategy's exact one-hop authored ground,
-Context caveats, concise continuity facts, every OPEN A1 and separate admitted
-result, and current Strategy-bound formal-work attention. Exact historical
+the Mission's independently bound scientific Context, Context caveats, concise
+continuity facts, every OPEN A1 and separate admitted result, and current
+Strategy-bound formal-work attention. The scientific binding selects a Context
+identity, not a Strategy reference or one entry per retained owner. Its current
+root-local treatments and explicitly exposed deeper treatments preserve parent
+questions, surviving results, exclusions/non-exclusions, qualifications and
+useful interfaces without recursively expanding their backing history. Root
+omissions/restrictions/independence and the enclosing qualifications of selected
+deeper material must remain visible without requiring a Strategy citation.
+Exact historical
 Mission/Strategy references remain readable; only exact current revisions
 already represented are omitted from duplicate ground cards. No cap drops a
 mandatory member. Full reconstruction remains a private, lossless forensic
 surface, not a second model opening.
 
+For exposed recognition or reliance sources, the same-cut scientific projection
+compares exact cited meaning with current same-identity meaning, retaining the
+selected treatment scope and qualification. A missing or newer head is not a
+theorem retraction or a replacement of an immutable citation. Background-only
+history remains authored readable history without generating automatic
+current-head correction notices. Local unreadability remains scoped to its
+affected item; no all-owner reconstruction fallback is allowed.
+
 Root `retrieve` supplies `read`, `search`, `inventory`, `checkpoint`,
-`changes_since_checkpoint`, `hooks`, `captures`, and `proof_attention`.
+`changes_since_checkpoint`, `hooks`, `captures`, and `proof_attention`, plus
+the exact narrow-publication result selector under `retrieve`.
 Discovery returns selected, paged descriptors; exact bodies require deliberate
 reads. Native root6 discovery shares examination quantum `Q=256`; one response
 consumes at most 256 candidate positions and may fetch one unconsumed lookahead
@@ -170,6 +196,16 @@ still checked on every call. Artifact-local unreadability is reported per item
 without erasing readable siblings or weakening shared integrity checks. The
 [Research Workspace contract](Subsystems/research_workspace/Architecture.md#executive-orientation-and-deliberate-retrieval)
 owns exact membership and pagination semantics.
+
+The schema11 content-access target preserves all nine root search kinds and
+all eight delegated families, their actual fields/defaults and exact-cut
+membership. It searches the existing caller-specific owner/metadata strings,
+not raw captured bodies. Root Capture search retains its native dynamic
+checkpoint, epoch, coverage and lineage descriptor; metadata-only narrowing is
+not accepted. Affected-set maintenance, historical descriptor reconstruction
+and complete default-route parity remain integration/verification work, not
+an established bounded-cost result. [Contracts](Contracts.md#authenticated-content-search)
+owns the closed route matrix.
 
 The model projection exposes a compact closed front door. Its safe first call
 is zero-effect `usage`, optionally narrowed to one exact operation. `usage`
@@ -185,17 +221,25 @@ them.
 ## Adaptive research and learning
 
 The coordinating executive may do useful work itself or create whatever branch
-researcher portfolio serves the current mathematical frontier. Under the
-accepted [historical advisory materiality
-contract](../../adr/20260831_mathematical_research_historical_advisory_materiality_obligation.md),
-zero workers is valid when no positive three-predicate historical trigger
-applies or when direct retrieval of already-selected exact material satisfies
-that trigger. A positive trigger with an unselected historical relationship or
-record requires the bounded Scout or Historian dispatch before the affected
-decision is resolved. Current selected/bound release
+researcher portfolio serves the current mathematical frontier. A material
+change in capability prompts consideration of consequences across the Mission,
+including unselected history, before a particular old connection is already
+suspected. Known interfaces can route exact retrieval; genuinely unlinked
+history needs discovery beyond authored links and present Strategy/Context
+membership. The executive may investigate directly or use the existing
+temporary Historical Opportunity Scout or Lifecycle Historian. This adds no
+standing role, every-epoch assignment, no-trigger receipt or completion gate.
+
+The accepted [historical advisory materiality
+contract](../../adr/20260831_mathematical_research_historical_advisory_materiality_obligation.md)
+still governs its narrower three-predicate affected-decision trigger and
+separate lifecycle safeguard: already-selected exact material can be retrieved
+directly; an unselected historical relationship or record satisfying that
+trigger requires bounded Scout/Historian dispatch before the affected decision
+is resolved. The retained deployment observation for release
 `0000000000000000000000000000000000000000`, through ancestor
 `0000000000000000000000000000000000000000`, expresses that obligation in
-the ordinary root developer contract, and provider-free tests exercise known-
+the ordinary root developer contract, and its provider-free tests exercise known-
 exact retrieval, Scout discovery, and named-decision Historian routing without
 Host auto-spawn. Deployment does not establish actual use or universal private
 executive compliance. Multiple branch
@@ -261,7 +305,20 @@ causal relevance. Failed branches retain exact failure causes, non-exclusions,
 surviving lemmas, constraints, revival conditions, and composition hooks.
 Synthesis compares those residues across branches. Strategy then updates both
 the mathematical frontier and the search policy, which is how later work starts
-from a stronger understanding instead of merely repeating prompts.
+from a stronger understanding instead of merely repeating prompts. Scientific
+Context evolves through qualified replacement, correction and synthesis; exact
+history remains in its existing owners. Appending every result, a repeated
+whole-history rewrite or passing the same accumulating panorama to a child is
+not this behavior.
+
+An explicitly paired Evidence result and already-authored unfinished scientific
+treatment may use narrow same-transaction publication with necessary automatic
+exposure. This is not atomic publication of a whole synthesis: independent
+sibling consequences and immediate Candidate/A1 preservation retain their
+ordinary owner boundaries. Custody precedes publication; exact request/preimage
+replay recovers committed effects without requiring completed research to be
+performed again. Missing Context continuation is not a new global Candidate,
+Strategy or checkpoint prerequisite.
 
 `No-Result` is honest and neutral. Productive progress means an owner-level
 semantic delta that improves the mathematical frontier or a consequential
@@ -515,9 +572,10 @@ Explicit owner reconstruction is a raw-artifact-body-free, lossless map of
 strategic owners and the complete Raw Capture descriptor inventory. That
 separate operator/forensic route can append selected complete owner documents
 and lossless text-or-base64 raw artifact content. Routine launch and resume do
-not build it. `mission_host_snapshot.v3` instead carries the closed four-field
-authorization cut, bounded `mission_host_current_state.v1`, and Executive
-orientation; Host continuity v2 adds only launch mode, the
+not build it. Source integration versions the wrapper as
+`mission_host_snapshot.v4`, carrying the closed four-field authorization cut,
+bounded `mission_host_current_state.v2`, and Executive orientation v2 with the
+independent scientific Context view; Host continuity v2 adds only launch mode, the
 no-mathematical-effect marker, an optional resumed Goal, and current
 capture-recovery notices. Historical failures, all-owner deltas, hooks,
 portfolios, post-cut panoramas, and capture inventories remain behind deliberate

@@ -16,9 +16,10 @@ for autonomous work on RH. It must:
 2. let one Goal-mode coordinating Codex Executive Epoch embody
    autonomous Strategy and select and continue mathematical work inside that
    envelope;
-3. give that executive and each delegated role the broadest useful Context for
-   its mathematical job, with lossless retrieval rather than exhaustive packet
-   accounting or artificial deprivation;
+3. automatically supply broad Mission-wide scientific Context independently
+   of Strategy and give each delegated role the useful parent question and
+   exact interfaces for its job, with lossless discovery beyond the maintained
+   account rather than exhaustive packet accounting or artificial deprivation;
 4. use native Codex subagents as the default adaptive workforce, preserve each
    exact explicit assignment and returned output once before classification,
    and give independently correctable mathematical consequences independent
@@ -163,7 +164,13 @@ authority. An exact registered direct child may receive only the zero-effect
 `usage` handshake plus `orient` and `retrieve` through an owner-generated
 read projection.
 
-Every ordinary successor orientation privately evaluates historical relevance.
+The root considers a material capability, normalization, representation or
+scoped-failure change for consequences across the Mission before a particular
+historical counterpart is known. Known relationships support direct reasoning;
+unrecognized applications may require direct investigation or a temporary
+Scout beyond current Strategy, Context and authored edges. This adds no
+automatic child, per-output obligation or integration receipt. Every ordinary
+successor orientation also privately evaluates historical relevance.
 When one named pending decision, one plausible relevant retained-history
 relationship/result/residue/source family, and one potentially decision-changing
 outcome are all present, the executive must answer from already-known exact
@@ -194,8 +201,11 @@ stop, containment, or Host restart.
 
 `MissionInterface` factors one shared read implementation from the root path
 and exposes a closed delegated-read entrypoint that validates the authenticated
-caller/grant and has no writer-lease route. Delegated `orient` derives only the
-authorized current-at-cut panorama. `retrieve` preserves existing root calls
+caller/grant and has no writer-lease route. Delegated `orient` derives an
+assignment-shaped current-at-cut lens, not all current
+Branch/Candidate/Strategy bodies. Wider frontier remains available through
+explicit `history_inventory(revision_scope:"current_at_cut")` descriptor pages
+and exact reads. `retrieve` preserves existing root calls
 and adds paged historical inventory, fielded or full-text search, exact reads,
 and one-hop explicit relationship traversal. `workspace_store.py` derives the
 inventory and stable cursors bound to the same caller, grant, query, and cut
@@ -557,6 +567,140 @@ the warranted nonmathematical schema/root transition in the existing owner.
 This local candidate neither migrates production nor authorizes a Mission
 start; [Status](Status.md) separates source, verification, and runtime truth.
 
+### Authenticated content discovery
+
+Contribution-centered investigation must reach authorized mathematical content
+absent from Strategy, scientific Context and existing relationship edges.
+Store-owned derived indexing serves that access job; it does not infer
+relevance, synthesize mathematics or become a parallel scientific memory.
+The existing root/delegated operation and authorization owners remain the only
+read routes. Exact reads and explicit complete audit retain their separate jobs.
+
+The complete route boundary is:
+
+| Route | Families and defaults | Fields and scope |
+|---|---|---|
+| Root `search` | `mission`, `strategy`, `branch`, `candidate`, `context`, `evidence`, `session`, `capture`, `capture-annotation`; omitted kinds selects all nine. | Omitted fields selects `content`,`id`,`title`; explicit `relationships` also supported. Casefolded substring OR semantics; page default 25; nonretired current heads at a fixed first-page cut. |
+| Delegated `history_search` | `branches`, `candidates`, `strategies`, `contexts`, `evidence`, `capture_annotations`, `captures`, `capture_artifacts`; omitted families selects all granted families. | Fields required from `id`,`title`,`content`,`relationships`, canonical enum ordering; page default 50; retained revisions/origins through exact grant cut, including retired/headless history. |
+| Legacy delegated `search` | Same granted eight-family boundary; no Mission/Session family added. | Existing default `title`,`content`; same historical grant-cut semantics and authenticated access, not hidden scan fallback. |
+| Explicit delegated `history_inventory` with `revision_scope:"current_at_cut"` | Same grant bounds, descriptor-first pages and selected exact reads. | Deliberately selected current-at-cut scope, distinct from retained-history search/default inventory. |
+
+Root has no artifact-search kind; authorized exact artifact reads remain.
+Scientific contribution queries explicitly select the applicable mathematical
+families. That selection never changes ordinary default coverage or silently
+omits another supported family. Mixed-family search cannot label a partial
+result exhausted. Null continuation proves only its exact query boundary,
+not absence of scientifically useful history.
+
+Root semantic text comes from `executive_orientation.semantic_owner_document`.
+Delegated text comes from `MissionInterface._direct_readable_item` and its
+existing `_readable_content` scrub, including internal/provenance/closure/
+lifecycle/digest-key and `ctxh1` treatment, and the existing Strategy formal
+request addition. Index the actual authorized projection, not raw persisted
+documents, and bind the root/delegated projection variant in the index key.
+The existing family-specific id/title/relationship derivations stay explicit.
+Mission/Session/annotation and capture/artifact metadata require faithful
+keyed/indexed routes, not a corpus scan concealed behind the mathematical route.
+
+Delegated captures expose authorized metadata/native lineage and capture-id
+title; delegated artifacts expose capture id, artifact descriptor and the
+withheld-raw-body marker with logical-name title. Annotation search uses the
+exact authorized annotation projection. Neither root nor delegated search
+indexes raw capture/artifact bodies even when an exact raw-body read is allowed.
+
+The root Capture `content` projection remains the full
+`mission_retrieval._native_capture_descriptor`, including current coverage,
+pending state, epoch terminal/late facts and checkpoint-cut relation. Those
+dynamic values cannot be treated as immutable origin metadata or reconstructed
+from today's state for an older cut. Maintain its exact string through keyed
+affected sets: new captures, directly changed coverage, captures belonging to
+newly terminal epochs, checkpoint-crossing capture origins and pending failed
+outputs. Do not enumerate every capture at every checkpoint or move that cost
+into a child. The first checkpoint may change all earlier `no_checkpoint`
+descriptors once; report that real fanout. One-time bootstrap reconstructs each
+distinct historical descriptor occurrence for exact fixed-cut serving.
+Metadata-only narrowing is not selected. No hidden query scan, false exhaustion
+or unreported all-capture recurring maintenance qualifies as implementation
+closure; actual source and structural measurements must establish this route.
+
+#### Index commitment and cost
+
+Use one private content-addressed directory/posting-node table under the
+existing Store and its persistent AVL/path-copy approach. Lexical directory
+keys bind project, Mission, revision scope, projection variant, source family,
+declared field and casefolded character gram. Gram lengths one/two preserve
+short-query semantics; longer queries use positional trigrams at required
+relative offsets, followed by exact candidate-body substring verification.
+No stemming, Unicode equivalence rewrite, ranking or semantic similarity is
+introduced. Common queries may legitimately traverse many postings.
+
+Posting identities bind exact owner/revision/payload digest, authenticated
+origin commit and positions. Directory/posting nodes bind domain/profile,
+key/value, children, balance/height and subtree counts. Negative membership
+requires an authenticated root-to-empty-child path; missing/corrupt referenced
+nodes or invalid counts/order/positions are access errors, not zero matches.
+Deterministic lower-bound/successor traversal pages without materializing and
+sorting the whole result set.
+
+`retained_history` keeps every eligible revision. `current_at_cut` replaces or
+removes memberships on head advancement/retirement in the same authoritative
+transaction; current queries do not traverse all matching retired revisions.
+Typed owner and Evidence auxiliary writes derive affected projection changes
+under the sole writer. Unrelated commits reuse the prior root. Construction
+correctness additionally requires independent relation-to-source rederivation
+in existing complete audit; hashes alone cannot establish missing-source
+coverage. No asynchronous service, lazy per-query build or all-owner fallback
+is added.
+
+Schema11 retains root6's commitment formula and adds a closed transition
+descriptor `owner_content_index` with `contract_version`,
+`projection_profile_digest`, `root_digest`, `entry_count`. The registered
+profile fixes every family/field/projection, text derivation, gram/position,
+scope, ordering and hash-domain rule. Nodes, owner writes, descriptor, sealed
+transition/root and command result commit together. Counts are access metadata,
+not scientific incorporation or progress.
+
+The existing offline migration owner adds exactly `(10,11,6,6)` with a new
+registered migration; do not rewrite schema10 SQL or previous digests. Preserve
+the root6 dependency/coverage roots, WAL-opening behavior and staging schema10
+portable-import compatibility. If B is the verified schema10 source cut, M=B+1
+authenticates the one-time index bootstrap of eligible retained source
+projections/origins through B. An older query C<=B may use that M-authenticated
+bootstrap with exact origin/head-at-cut filtering, disclosing extra historical
+posting work; it never claims an index existed at C. Source cuts C>=M use their
+own sealed descriptor. Cut-dependent metadata requires its actual historical
+projection, not bootstrap-current values.
+
+Historical root6 verification selects the schema contract at the authenticated
+commit boundary, separately from today's physical schema check. Schema10/root6
+remains a retained supported generation after schema11. Preserve old root5 and
+root6 transition interpretation; entering schema11 does not repeat root5-to-root6
+bootstrap. Backup/restore/migration/full-audit routes validate the new index
+and its relation to exact source projections through existing owners.
+
+[Private operational or separate-project material omitted.]
+
+The same index has a separate `current_field_presence` namespace solely for
+the existing checkpoint predicate: Candidate `obligations`, `gaps`,
+`objections`, `circularity_risks` and Context `known_omissions`. Keys bind
+project/Mission/kind/field and exact current references. Preserve exactly
+`bool(document.get(field, ()))`, including head replacement, empty-field
+removal and retirement; do not infer unfinished science from treatment prose.
+Checkpoint construction and completeness validation authenticate only selected
+owners and retain exact pointer/order meaning. Complete audit independently
+rederives membership. This is an access optimization, not a new unresolved
+owner, semantic gate or treatment registry. Actual U owners/P pointers still
+cost O(U/P); bootstrap-current membership does not rewrite old checkpoints.
+
+Verification counts preparation, all-page traversal, posting/candidate reads,
+source projection, bytes decoded/hashed/written, path copies, initial requests,
+children, maintenance and succession. Hold actual science fixed while growing
+irrelevant capture/annotation/retired history, then independently grow real
+science and selected unresolved output. A smaller response alone proves no
+cost bound. Behavioral discovery must separately use held-out differently
+named/unlinked mathematics and almost-compatible negatives; structural index
+success establishes access, not improved scientific judgment.
+
 ### Mission and Executive Epoch
 
 A Mission revision binds at least:
@@ -564,11 +708,43 @@ A Mission revision binds at least:
 - Mission id and revision;
 - project and coordination identity, owner authorization, and control revision;
 - lifecycle, fence state, autonomous/effective state, and Strategy-head ids;
+- explicit `scientific_context_id`, null when unbound or one stable bare
+  Context identity independent of Strategy references;
 - durable objective, proof standard, non-goals, and closeout conditions;
 - fixed model selection, no fallback, baseline and selected capabilities,
   public network, and filesystem policy; and
 - no repository token, time, epoch, worker, attempt, Branch, Context-size,
   objective-length, tool-count, payload, RPC, or shutdown research ceiling.
+
+Historical closed Mission shapes remain exact-readable; absence of
+`scientific_context_id` projects as unbound without changing historical bytes.
+New lifecycle, reauthorization, model-policy and Strategy-identity successors
+preserve the binding, adding explicit null when succeeding an old unbound
+shape. Only the external owner-controlled inactive binding operation can
+select/rebind it. Context title, recency and Strategy citation are never
+selectors. Ordinary scientific Context revisions need no Mission revision.
+
+The owner route `MissionInterface.bind_scientific_context_from_owner` and
+`WorkspaceStore.bind_mission_scientific_context` use the existing writer lease,
+sole transaction and exact command journal. The CLI
+`scripts/tools/rh_mission.py owner-bind-scientific-context` accepts a closed
+`mathematical_research.mission_scientific_context_binding_request.v1` with
+`schema_version`, `project_id`, `mission_id`, `workspace_root`,
+`target_release_sha`, `expected_mission_revision`,
+`expected_mission_payload_sha256`, `expected_canonical_authority_digest`,
+`context_id`, `expected_context_revision` and
+`expected_context_payload_sha256`. The exact release/workspace, canonical
+authority, Mission preimage, target v3 Context head and project/Mission match
+must validate, with no active Executive Epoch. Stable identity derives from
+immutable preimages; replay authenticates and returns the original Mission and
+selected Context references before checking newer heads. No purpose, policy,
+Strategy, mathematics, canonical state or provider authority changes. This is
+not a tenth model operation, generic policy editor or Host-selected binding.
+
+Genesis remains unbound. A separately authorized root forms the initial
+scientific account, followed by explicit owner binding in an inactive window;
+schema migration invents no scientific content. Source support does not
+authorize production formation or binding.
 
 The [model-policy revision decision](../../../../adr/20260904_mathematical_research_model_policy_revision.md)
 permits one explicit owner-only Sol/ultra-to-Astra/ultra successor under the
@@ -669,6 +845,167 @@ relied-on material is an executive-authored Context dependency. Only adopted
 reliance drives local invalidation. Formal Sessions reference exact Context
 revisions and never own or create them. Frozen manifests are derived only for a
 selected formal Attempt, Admission review, reproduction, or external-review job.
+
+#### Scientific treatments and exact source use
+
+Scientific Context schema v3 uses the existing `first_class_context` identity,
+immutable revision and whole-owner CAS. Its closed top-level keys are
+`schema_version`, `kind`, `project_id`, `mission_id`, `context_id`, `purpose`,
+`question`, `treatments`, `exposed_treatments`, `known_omissions`,
+`restricted_uses`, `restrictions` and `independence_treatment`.
+`context_revision.py` remains the schema, issue, patch and reference-projection
+owner. V1/v2 exact readers and v2 historical-advisory authoring remain; a
+scientific Context is not an advisory grant, and an old write form may not
+replace a v3 head and erase its treatments. No automatic conversion is selected.
+
+`treatments` maps unique owner-local keys to closed
+`{question,account,qualifications,sources}` values. They carry parent questions,
+surviving capability, scoped exclusions/non-exclusions, actual limitations and
+consumer interfaces. A treatment is not a task: no independent revision,
+assignee, priority, deadline, processed/integrated state or lifecycle is added.
+New understanding corrects/replaces the affected account. Generalization
+replaces only uses it proves it subsumes; stronger instance properties and
+exceptions remain. Grouping is navigation, not mathematical equivalence.
+
+A source is exactly `{reference,selection,roles,why,dependency}`. `reference`
+retains `{kind,identity,revision,payload_sha256}`. `selection` is null for a
+non-Context reference. A Context source requires
+`{mode:"treatments",treatment_ids:[...]}` with nonempty unique sorted treatment
+keys, or `{mode:"whole_context"}`. That exact revision plus selection is the
+source-use identity. `roles` is a nonempty unique set of `recognition`,
+`reliance`, `history`; `why` describes the local scientific use. Historical
+material used as an actual premise carries reliance as well as history.
+Recognition and background history never become premises merely by exposure.
+
+`dependency` is null or
+`{observed_current_reference,change_that_matters,dependent_judgment}`, permitted
+only for reliance. Its observed reference has the same source kind/identity
+and records a current-sensitive author's exact observed head; it may differ
+from the historically relied-on theorem. It is a concurrency guard, not a
+new citation or automatic theorem-invalidity rule. Only changed treatments'
+explicit current-sensitive uses become mutable guards. Unchanged A's source
+head never forces an unrelated B edit to adopt newer mathematics.
+
+Reference consumers remain separate:
+
+- Retention, integrity audit and historical reconstruction keep all authored
+  exact source uses and observed-current references with their distinct roles.
+- Authorized relationship traversal exposes all authored source-role edges,
+  including recognition/history, but no concurrency-only discovery edge.
+- Frozen Candidate/A1/Admission basis retains independently authored Candidate
+  references and objections. Implicit Context expansion follows only selected
+  treatments' actual reliance, recursively preserving nested selections and
+  genuinely relied-on history. Exact Context containers remain authenticated
+  and inspectable for review/integrity; their entire contents are not thereby
+  asserted as premises.
+- Current-head checking uses only explicit observed-current guards for the
+  changed/current-sensitive uses, never every retained source reference.
+
+Candidate v4 adds optional Context `selection` to existing `supporting_refs`
+and argument-edge authority references. An independently authored Context
+reference with no selection remains a whole-Context use; no selection is
+inferred from Strategy. Multiple selections of one exact Context union their
+selected use without dropping the authenticated container. Context v3 basis
+review identifies that container and its mathematical use explicitly. Old
+Candidate v2/v3 and Context v1/v2 retain their exact historical interpretation;
+the new source-role filter does not rewrite old proof bases. Existing review
+authority, integrity and unfavorable Evidence/objection boundaries remain.
+
+For the discriminating selected-treatment case, E@1 is relied on, R is
+recognition-only, H is background history, and E@2 is solely observed-current.
+Retention sees all four; discovery sees E@1/R/H with roles; implicit basis
+contains E@1; concurrency sees E@2. H genuinely relied on enters the basis,
+and separately Candidate-cited R is preserved there. No path silently replaces
+E@1 with E@2 or suppresses actual objections.
+
+#### Local evolution and opening membership
+
+The bound root Context exposes its local treatments and exactly the unique
+`{context_id,treatment_id}` pairs in `exposed_treatments`. These stable bare
+identities are current-view membership, not immutable mathematical reliance.
+Resolve each selected deeper Context head once in the same cut; require v3 and
+the same project/Mission. Reject self-selection and invalid newly added
+targets. Never expand deeper exposure selections, other treatments or sources
+recursively. Later unavailable selections remain local gaps with readable
+siblings preserved. A new deeper unfinished treatment requiring automatic
+exposure must be root-local or explicitly selected by the bound root; an
+unexpanded immediate-parent link is insufficient.
+Deliberately removing or moving an exposed treatment requires explicit
+adjustment of the bound root's affected membership or a replacement preserving
+the intended meaning. The writer validates the actual bound root and affected
+selections, not every Context. A known authored deletion is not reclassified
+as a later local read-unavailability event to bypass this guard.
+
+The existing `record_context` operation gains the closed scientific form
+`{mode:"scientific",updates,exposure_required}`. Each unique Context update is
+`{context_id,expected_head,create,patch}` with exactly one create/patch nonnull.
+Create supplies a complete v3 document and expects absence. Patch requires an
+exact head and contains `insert`, `replace`, `remove`, `exposure_add`,
+`exposure_remove`, `metadata_replace`. Insert/replace map keys to complete
+treatment values; remove names a treatment and reason; membership removal names
+a pair and reason. Metadata may replace only purpose/question/omission/use/
+restriction/independence fields. Identity/schema/kind cannot be patched.
+Unmentioned values remain unchanged; omission never means deletion.
+
+Expected heads are checked in the sole transaction without silent rebase.
+Conflicting or duplicate edits and wrong presence/absence fail locally. Exact
+retry is checked against immutable request/preimages before current-head CAS
+and returns original committed effects. A group is a semantic no-op only when
+all members are unchanged; unchanged parents never suppress changed children.
+Nonempty input-only `exposure_required` asserts exact post-publication root
+membership in that same transaction. It is not stored as a question registry,
+coverage record or checkpoint prerequisite.
+
+Purpose-local patches preserve scientific meaning but still read, validate,
+copy, canonicalize, hash and write complete affected immutable Context payloads.
+This is O(affected Context size), not strict Delta-local persistence. Unaffected
+sibling Contexts are not rewritten. Measure source validation, view exposure,
+index maintenance and children as well as root output; useful deeper Contexts
+must not become one object per output or another whole-history maintenance job.
+
+#### Narrow authored Evidence continuation
+
+`interpret_material` and each independent Evidence consequence of `synthesize`
+may include `scientific_continuation:{updates,exposure_required}`. This explicit
+pair requires nonempty automatic exposure and recognition/reliance on that
+one Evidence from every required treatment. Modified treatments are exactly
+those required; other Context edits are only necessary root membership and new
+owner identity/purpose. A missing binding rejects only this paired mode.
+Ordinary Evidence writes need no Context update, and later recognized use of
+existing Evidence uses ordinary Context authoring without rewriting Evidence.
+
+The input-only `{source:"this_evidence"}` selector resolves to the prepared
+exact Evidence reference before issuance and is never persisted. It cannot
+name another synthesis sibling. Freeze all input/dependency selectors and
+expected preimages before deriving an individual publication command identity.
+Replay must not resolve unsuffixed selectors again or return latest heads.
+
+`WorkspaceStore.commit_scientific_context_publication` reuses the Context
+family's sole authoritative SQLite transaction, issued owner payloads,
+`RevisionWrite`, ordinary Evidence auxiliary/source rows and one Evidence head,
+writer lease, journal, transition commitments and command result. Its only
+members are explicit Context revisions and optionally one ordinary Evidence;
+no Branch, Strategy, Candidate, Mission, raw capture, Admission or canonical
+write is allowed. Ordinary source-custody, derived-input, epoch and reserved
+Evidence guards apply through their existing owners. Narrowly expand the
+command's family projection, never arbitrary mixed-family writes or a new
+transaction framework.
+
+Raw custody precedes semantic preparation and survives failure. Before COMMIT,
+neither paired Evidence nor treatment/exposure is published; after COMMIT all
+are durable, even if acknowledgement fails. Exact replay authenticates the
+original group and returns original references/cut. The authorized
+`retrieve(mode:"publication_result",command_id:...)` derives that original
+outcome from journal/effects, not current heads or a bare result-row existence
+check. Former epochs gain no authority to execute missing writes.
+
+The entire synthesis remains independently committing consequences. A failed
+Context group cannot roll back accepted siblings, block later valid siblings,
+delay immediate complete-target Candidate/A1 preservation or cause completed
+research to be rerun. No all-sibling Context preflight is allowed. An unrelated
+B edit, checkpoint, read or successor leaves A's authored unfinished meaning
+intact until an explicit scientific replacement changes it. This guarantees
+committed meaning, not unexpressed cognition or integration of every raw result.
 
 ### Candidate and Discovery Branch
 
@@ -904,7 +1241,8 @@ These owner interactions follow mathematical need rather than a required stage
 sequence:
 
 1. The coordinating Codex begins from the decision-shaped Executive orientation
-   defined below: Mission purpose, complete current causal Strategy, exact
+   defined below: independently bound Mission-wide scientific Context, Mission
+   purpose, complete current causal Strategy, exact
    directly authored ground, mandatory proof attention, current formal requests
    and compact continuity. It may deliberately retrieve complete authorized
    current or historical material; the global private recovery view is not its
@@ -930,6 +1268,11 @@ sequence:
    indispensable ground, freezes the pre-exposure result, and receives full
    applicable Context collision before decision use. Ordinary native delegation
    does not become an Attempt merely because it occurred.
+   Assignments retain the parent scientific question and exact consumer
+   interface, permit warranted alternative constructions, and preserve useful
+   unexpected structural results for parent/root synthesis without automatic
+   promotion. Stronger ingredients prompt re-derivation of downstream reach:
+   distinguish obsolete proof limits from genuine remaining premises.
    This general freedom is bounded by the decision-local Historical Advisory
    rule: after all three materiality predicates hold, the executive must use
    direct exact retrieval or the appropriate Scout/Historian route before
@@ -980,10 +1323,13 @@ retrieval, paging, streaming, or staged reasoning without silent truncation.
    `synthesize` checks their exact objects, hypotheses, domains,
    normalizations, interfaces, dependencies, legality, and circularity. It
    writes each independently correctable derivation or incompatibility through
-   the ordinary Evidence or Candidate owner. Any warranted Branch, Context, or
-   Strategy consequence requires a separate explicit call to that owner's
-   operation. `synthesize` never cascades into another owner, creates an
-   aggregate Synthesis transaction, or triggers an automatic transition.
+   the ordinary Evidence or Candidate owner. Branch and Strategy consequences
+   require separate explicit owner calls. Context normally does too; only the
+   explicitly authored one-Evidence continuation described above may pair its
+   unfinished treatment and necessary automatic exposure atomically. There is
+   no implicit cascade, aggregate Synthesis transaction or automatic transition.
+   Independent accepted siblings and immediate complete-target Candidate/A1
+   remain publishable when a Context group fails.
 6. The coordinating Codex revises Branch, Candidate, Context, or Strategy only
    where an exact causal delta exists. `record_strategy` authors one coherent
    multi-Branch comparison and is a no-op when its decision, material basis, and
@@ -1157,10 +1503,11 @@ launches it; recovery itself never dispatches.
 
 ### Executive orientation and deliberate retrieval
 
-The [orientation decision](../../../../adr/20260902_mathematical_research_executive_orientation.md)
+The [orientation decision](../../../../adr/20260902_mathematical_research_executive_orientation.md),
+with the scoped [scientific Context extension](../../../../adr/20260914_mathematical_research_cumulative_scientific_context.md),
 preserves every existing owner and the complete explicit
 `mathematical_research.direct_mission_reconstruction.v4` result. A private
-`mathematical_research.mission_host_snapshot.v3` wrapper contains exactly
+`mathematical_research.mission_host_snapshot.v4` wrapper contains exactly
 `schema_version`, a closed `authorization_cut`, bounded `current_state`, and
 `executive_orientation`. The cut binds project commit, current-root digest,
 transition-head digest, and canonical-authority digest from that same snapshot.
@@ -1178,22 +1525,23 @@ replace the authority commit. The private bounded `current_state` carries the
 verified authority commit, canonical-state hash and authority digest for
 inspection provenance; these facts are not model orientation or write authority.
 
-`mission_host_current_state.v1` contains only schema, project/Mission identity,
-observed commit, Mission and Strategy reference plus bounded summary, checkpoint
+`mission_host_current_state.v2` contains only schema, project/Mission identity,
+observed commit, Mission (including `scientific_context_id`) and Strategy reference plus bounded summary, checkpoint
 summary, latest compact Epoch, OPEN A1s, admitted result, and canonical
 authority. It contains no complete owner, capture, or failed-interval panorama.
 
-The closed `mathematical_research.executive_orientation.v1` contains only
+The closed target `mathematical_research.executive_orientation.v2` contains only
 `schema_version`, `target`, `mission`, `current_strategy`, `strategy_ground`,
-`continuity`, `proof_attention`, `formal_attention` and `retrieval`. Root orient
+`scientific_context`, `continuity`, `proof_attention`, `formal_attention` and `retrieval`. Root orient
 returns exactly `{ "orientation": ... }` inside the semantic envelope and uses
 this same owner projection without building the complete panorama. Host
 continuity is private operational input outside owner orientation.
 
 Target includes the exact RH statement and actual canonical open/proved/disproved
 status, consistent with an admitted result, never inferred from missing fields.
-Mission includes its exact handle, lifecycle/effective/autonomous facts and all
-purpose fields: objective, proof standard, non-goals and closeout conditions.
+Mission includes its exact handle, lifecycle/effective/autonomous facts,
+`scientific_context_id` and all purpose fields: objective, proof standard,
+non-goals and closeout conditions.
 Execution policy, credentials, authority and storage machinery stay private.
 
 Current Strategy preserves every semantic field and persisted array order:
@@ -1230,15 +1578,18 @@ its routing/digest facts or separate proof artifact. An unrecognized Evidence
 subtype has no implicit startup fallback. None of this modifies Evidence or its
 exact current/historical reads, and reserved cards do not duplicate proof bodies.
 
-Context startup cards contain exactly
+Historical v1/v2 Context startup cards retain exactly
 `purpose`, `question`, `indispensable_ground` with exact digestless selectors and
 reasons, `known_omissions`, `restricted_uses`, `restrictions`,
 `independence_treatment`, `invalidation_conditions`, and
 `historical_advisory_scope` when present. They exclude
 `owner_source_references`, `immutable_historical_references` and
 `untrusted_material_locators`; those inventories retain their complete existing
-exact-readable projection behind deliberate `retrieve(mode="read")`. This is
-field selection, not truncation, and changes no durable Context. Branch cards retain questions,
+exact-readable projection behind deliberate `retrieve(mode="read")`. Scientific
+v3 cards preserve purpose/question, selected complete treatments and source
+roles, known omissions, restrictions and independence meaning, using exact
+same-response body reuse where they overlap the independent science projection.
+This is field selection, not truncation, and changes no durable Context. Branch cards retain questions,
 leverage, target hooks, genealogy, scoped failures/non-exclusions, residue,
 composition/recombination/revival conditions, nonclaims and selectors. Ordinary
 Candidate cards preserve semantic hypotheses, domain/quantifiers/normalization,
@@ -1251,6 +1602,88 @@ revision's full semantic Mission projection; historical Strategy cards preserve
 its full semantic Strategy without recursively expanding that Strategy's ground.
 Absent optional facts remain absent. Mathematical strings are never recursively
 parsed and scrubbed because they contain an internal-sounding word.
+
+The independent `scientific_context` projection has exactly `state`, `binding`,
+`root_reference`, `purpose`, `question`, `known_omissions`, `restricted_uses`,
+`restrictions`, `independence_treatment`, `treatments`, `source_changes` and
+`unavailable`. The four qualification fields are the bound root's own exact
+semantic metadata; they remain automatic even when Strategy does not cite it.
+Resolve the bound root and each explicitly selected deeper
+Context in the same held read cut as Mission, Strategy and required attention.
+`unbound` carries no guessed Context, empty arrays and null independence
+treatment. `available` carries the exact root/account/qualification metadata
+with no unavailable entries. `partial` preserves readable root metadata and
+treatment siblings with exact local gaps. `unavailable` retains the binding
+and any authenticated root reference, empty qualification/treatment/change
+arrays and null independence treatment, but claims no readable root body.
+Shared Store/canonical-integrity failure retains its existing operation-level
+boundary; it is not hidden as a harmless local science omission.
+
+Each root-local treatment entry is `{context_reference,treatment_id,content}`
+or uses `content_ref:{orientation_path}` instead of content; its enclosing
+qualifications are the four root fields already exposed above. Each directly
+exposed deeper entry adds `context_qualifications`, exactly the same four-field
+metadata projection from that entry's exact Context revision. It stays visible
+even when that Context has no changed source or separate Strategy citation.
+The deeper metadata is inline per entry, with its real repeated cost included
+in initial-request measurement; there is no new metadata-reference grammar.
+No unrelated treatment bodies or exposure descendants are added. The content
+reference's direct path terminates
+at the identical exact Context revision/treatment body in this same completed
+response; no chains, cycles, cross-response locators or second tool call are
+required to reconstruct automatically supplied content. Similar prose,
+different revisions and stronger Strategy ground are not deduplicated. Preserve
+the existing special OPEN-A1 body-reuse rule separately.
+
+For recognition/reliance sources in exposed treatments, compare the cited exact
+reference and current same-identity head in the same cut. Each `source_changes`
+entry has `cited_reference`, `selection`, nullable `current_reference`, `state`,
+`affected`, `qualification`, `qualification_ref` and `read_call`. States are
+`advanced_same_identity`, `no_current_head`, `current_unavailable`, never
+mathematical invalidity. Affected uses name exact Context/treatment/roles;
+deduplication includes exact cited reference and source selection. A readable
+advanced source supplies either its owner qualification projection or a direct
+same-response reference, not both. Missing sources/selected treatments retain
+local unavailable meaning and exact read routes where authenticated.
+
+A selected deeper Context source qualification is
+`{selection,treatments:{<selected keys>:<complete treatment>},context_qualifications}`;
+`context_qualifications` is exactly the enclosing Context's `known_omissions`,
+`restricted_uses`, `restrictions` and `independence_treatment` from that same
+exact source revision. Whole-Context
+qualification is `{selection,context:<full semantic Context projection>}`.
+Selected use projects complete question/account/qualifications/source roles.
+Local qualifications remain attached to the selected treatment, and enclosing
+restrictions/omissions cannot disappear just because only one treatment is
+used. This includes no unrelated treatment bodies or exposure inventories;
+genuinely whole use must still be authored as whole use. Unrelated treatment
+growth may advance the enclosing current reference while leaving this selected
+projection unchanged; it never exposes unrelated bodies, recursively follows
+sources or expands deeper membership. An authored whole-Context use remains
+whole with its full cost. Normalization, scope, hypotheses, domain, quantifiers
+and limitations necessary for recognition stay visible; extend the actual
+owner's qualification projection if needed rather than asking Host to summarize.
+History-only background requires no automatic current-body exposure. A readable
+exact old source with no current head remains usable at its stated strength;
+the missing current head is a factual notice, not an unavailable old theorem.
+A new
+counterexample under a different identity is not necessarily a head change:
+ordinary consequence investigation, not the renderer, must establish that use.
+
+Local unavailable records identify a Context/treatment or exact source with a
+safe reason (`not_found`, `wrong_scope`, `unsupported_version`,
+`integrity_failure`, `access_denied`) and existing read call when available.
+No raw exception text or global degraded-science verdict is added. Selection
+of current scientific heads never upgrades exact historical reliance.
+
+Successful owner writes return exact changed treatment/membership facts and
+committed references; no automatic full orientation is appended to every call.
+Deliberate refresh and ordinary succession use the complete same-cut view.
+There is no delta-refresh API, consumption watermark or history-clearing
+mechanism. Measure the real initial provider request containing science,
+Strategy, corrections and proof attention together: complete tool-result paging
+does not make an oversized initial request usable. Faithful material exceeding
+physical capacity is an explicit supported-range limit, not a truncation license.
 
 Independent proof attention includes every OPEN A1, including uncited or older
 Candidate revisions and truthful legacy-unspecified direction. Each includes
@@ -1300,7 +1733,9 @@ read/search request acceptance and adds closed, deliberately selected modes:
   capture metadata, with labeled previews, exact handles and match provenance.
   No general capture-body search, score, all-panorama construction or aggregate
   full-body materialization before selecting a page. Exact child-thread lookup
-  still resolves its capture lineage. An on-demand streamed scan is allowed.
+  still resolves its capture lineage. The indexed target and precise remaining
+  root Capture affected-set route are in the authenticated-content-discovery
+  contract above; an old streamed scan is not an ordinary silent fallback.
 - `inventory`: compact current owner descriptors including Mission/Session and
   optional Captures, never all owner bodies.
 - `checkpoint`: an exact Mission-scoped checkpoint ID, or latest pinned at the
@@ -1323,6 +1758,9 @@ read/search request acceptance and adds closed, deliberately selected modes:
   baseline); genesis is explicit. Other filters only narrow it.
 - `proof_attention`: paged refresh of the same OPEN-A1/admitted-result projection,
   with no grant or mathematical effect.
+- `publication_result`: authorized exact original Context/optional Evidence
+  publication outcome authenticated from existing command journal/effects,
+  not latest heads, a new record or permission for a former epoch to write.
 
 Collection pages default to 25 and allow 1–100 records as transport batches, not
 research limits. A selected oversized record uses existing lossless Host byte
@@ -1633,6 +2071,26 @@ smoke, targeted historical bootstrap, fresh-successor exercise, and long
 Mission start requires its own later authorization.
 
 [Private operational or separate-project material omitted.]
+
+## Current implementation delta (as-of 2026-09-14)
+
+The cumulative-science sections above are accepted target contracts, not a
+claim that the integrated source or runtime has passed them. Their source
+implementation, actual structural checks and cost results must be recorded
+against exact owned commits in [system Status](../../Status.md) and affected
+current-truth owners. The dynamic root Capture full-text route must preserve
+its exact semantics through the affected-set mechanism above; do not hide a
+partial search or unmeasured all-capture maintenance behind a T3/T4 completion
+claim.
+
+[Private operational or separate-project material omitted.]
+
+The Evidence-to-source navigation repair retains its independent owner and
+plan. Consume its accepted interface when available and distinguish dependent
+verification gaps; do not build another source adapter. Historical behavior
+cases do not establish unlinked discovery or prove the missing August startup
+causal trace. Ready structural mechanics, qualified research behavior and
+production introduction are separate claims.
 
 ## Current implementation boundary
 

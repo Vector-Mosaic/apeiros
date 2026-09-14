@@ -4,6 +4,13 @@
 
 ## Scope
 
+The [September 14 cumulative scientific Context decision](20260914_mathematical_research_cumulative_scientific_context.md)
+adds contribution-centered consideration/discovery before a particular
+historical counterpart or pending decision is recognized. It does not replace
+the three-predicate affected-decision obligation, separate Historian lifecycle
+safeguard, exact-child grants or executive-only integration below. This record
+retains the rationale and unaffected authority of the August 31 decision.
+
 This decision controls what the Mathematical Research Mission executive must do
 after its private historical-relevance evaluation identifies a materially
 decision-changing historical possibility. It preserves the two advisory roles,

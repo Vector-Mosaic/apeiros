@@ -51,9 +51,12 @@ revision, and Admission Decision. Validation reads but does not rewrite it.
 ## Successor Mission Store
 
 Each Mission workspace has one SQLite database and one Evidence CAS. The
-local asymptotic-foundation candidate introduces schema `10` / root-digest `6`
-as the current direct-Mission generation. Schema9/root5 remains supported;
-this source change does not establish production migration. It contains:
+inherited asymptotic foundation introduces schema `10` / root-digest `6`.
+Cumulative-research source integration declares schema `11` while retaining
+root-digest `6`; its added access structures and verification limits are
+[described below](#schema11-cumulative-research-source-integration). Exact
+schema9/root5 and schema10/root6 histories remain distinct supported contracts;
+source changes do not establish production migration. The Store contains:
 
 - workspace identity, canonical authority binding, schema/migration history,
   project commits, and writer ownership;
@@ -79,10 +82,20 @@ independent. An unchanged owner does not receive a synthetic revision merely
 because another owner advanced. Read-only panoramas and opportunity portfolios
 are regenerated from current heads and are not persisted as authority.
 
+Mission's `scientific_context_id` binds one existing Context identity
+independently of Strategy. Context v3 keeps keyed scientific treatments, their
+exact role-aware sources, explicit deeper exposure selections and its own
+qualification metadata in the existing immutable Context owner. It is not a
+parallel memory database, coverage ledger or an inventory of every owner.
+Candidate v4 adds exact Context-treatment selection to its supporting-reference
+and argument-authority uses. Historical owner bytes and their version-specific
+interpretations are not rewritten by those new logical forms.
+
 Executive orientation is likewise an unpersisted read projection, not a new
-owner or index. The private same-snapshot `mission_host_snapshot.v3` wrapper
+owner or index. The source-integrated same-snapshot `mission_host_snapshot.v4` wrapper
 contains a closed four-field Store authorization cut, bounded
-`mission_host_current_state.v1`, and narrow model orientation. The cut is the
+`mission_host_current_state.v2`, and `executive_orientation.v2` with independent
+scientific Context exposure. The cut is the
 existing project commit, current-root digest, transition-head digest, and
 canonical-authority digest; it is not a new persisted authority.
 Complete `direct_mission_reconstruction.v4` remains a separate explicit
@@ -104,9 +117,12 @@ Its exact formula is `SHA256(ASCII("mathematical_research.workspace_root.v6")
 `schema_contract`, `project_commit_no`, `canonical_authority_digest`,
 `predecessor_project_commit_no`, `predecessor_root_digest`,
 `predecessor_transition_head_digest`, and `transition_head_digest`.
-`schema_contract` has exactly `schema_version=10`, `migration_set_digest`, and
-`schema_object_digest`; the separator is one NUL byte and canonical JSON fixes
-member ordering and encoding.
+`schema_contract` has exactly `schema_version`, `migration_set_digest`, and
+`schema_object_digest`, bound to the authenticated generation: schema10 cuts
+retain `schema_version=10`; schema11 uses `11` with its own registered digests.
+The separator is one NUL byte and canonical JSON fixes member ordering and
+encoding. A schema11 transition does not alter old root formulas or journal
+digest meanings.
 The current transition digest binds the request, changed-head references,
 auxiliary and Evidence-head deltas, the command's canonical semantic-result
 digest, authorization, writer, command, canonical effect, predecessor
@@ -310,6 +326,61 @@ ambiguous rather than silently ignored.
 
 [Private operational or separate-project material omitted.]
 
+## Schema11 cumulative-research source integration
+
+Migration `0011_owner_content_index.sql` widens the existing closed offline
+transition owner for schema10/root6 to schema11/root6. It adds
+`owner_content_index_node` for immutable directory/posting nodes and nullable
+`transition_journal.owner_content_index_json`. Pre-schema11 journals retain
+null and their original meaning; schema11 journals must authenticate their
+closed index descriptor through the existing transition/root6 chain. The
+migration also adds a keyed raw-Capture commit-interval selector. These source
+changes are not a completed migration/restore/audit qualification.
+
+`owner_content_projection.py` owns one digest-bound closed profile for the
+existing root and delegated field strings, exact matching and index codecs.
+`owner_content_index.py` owns persistent authenticated directory/posting
+mechanics; `owner_content_access.py` connects already-authenticated source
+revisions to the same Store. The namespaces are lexical access, unfiltered
+owner inventory and current authored-field presence. There is no second FTS
+database, relevance service, raw-body index, scientific status table or query
+session authority. The field-presence route optimizes only Candidate
+`obligations`, `gaps`, `objections`, `circularity_risks` and Context
+`known_omissions`; it does not index unfinished science as a completion gate.
+
+The registered lexical contract preserves 1/2/3-character grams and ordered
+Unicode-codepoint positions after casefold, with exact query/field/cut
+validation. Its postings bind exact source identity/revision, digest and
+origin. Explicit bootstrap also derives exact journal-selected head and
+retirement facts: Evidence creation origin need not be head-selection time.
+`selected_at_commit` and `retired_at_commit` distinguish current-at-old-cut
+membership from retained history without rewalking every old journal on an
+ordinary page. They are derived access facts, not new semantic events.
+
+Root Capture projections are occurrences of the full native dynamic descriptor
+at relevant cuts, not just one immutable creation row. Checkpoint intervals,
+epoch-terminal membership and exact covered-artifact dependencies define
+affected sets; a first checkpoint can genuinely affect earlier
+`no_checkpoint` descriptors. Explicit bootstrap must reconstruct those
+historical occurrences, while ordinary updates must not silently reindex all
+retained captures. This unchanged-contract mechanism is accepted at source-fit
+level; integration, exact defaults/fields/cuts, actual fanout and all-page costs
+remain to be verified. Delegated Capture/artifact fields stay their existing
+metadata-only readable projections. [Contracts](Contracts.md#authenticated-content-search)
+specifies all nine root kinds and eight delegated families.
+
+Scientific Context access has an independent cost boundary. Reading or changing
+one treatment still authenticates/validates the selected or affected complete
+immutable Context and can hash/write that whole owner. Source-change exposure
+authenticates exact cited and current source records, preserving selected
+treatments and enclosing qualification metadata; truly whole use may expose
+the full semantic Context. Retained source closure, CAS availability/security,
+source-sized decoding and indexing work remain real costs. Measure preparation,
+bootstrap, owner maintenance, index maintenance, ordinary/interrupt succession,
+initial provider request, children and all-page retrieval. No strict delta-local
+cost or fixed-size faithful opening for arbitrarily growing independent science
+is claimed.
+
 ## Historical advisory Context and fixed-cut reads
 
 The bounded direct-child historical-read data path carried forward by the
@@ -323,8 +394,9 @@ obligation in the Mission Host developer contract. The semantic correction
 uses this existing data path and adds no relevance record, no-trigger receipt,
 checkpoint field, queue, or mutable owner.
 
-Context is version-dispatched logical v2 while historical v1 remains
-readable. The logical form distinguishes:
+Historical-advisory Context retains its version-dispatched logical v2 contract
+beside scientific Context v3; historical v1 remains readable. The advisory v2
+form distinguishes:
 
 - current head-sensitive dependencies;
 - immutable exact historical owner references;
@@ -341,7 +413,8 @@ that creates itself.
 The implementation reuses the existing Store, immutable revisions, CAS facts,
 owner references, and authoritative journal origins. Each delegated read opens
 a short verified Store snapshot and exposes only records whose authenticated
-origin is at or before the grant cut. Native root6 inventory and search use v2
+origin is at or before the grant cut. The inherited native root6 inventory and
+search implementation uses v2
 retained-key seek continuation with a shared examination quantum `Q=256`.
 One response consumes at most 256 candidate positions and may pull one
 additional unconsumed lookahead solely to prove continuation. `page_size`
@@ -369,7 +442,7 @@ boundary as well as the grant's source and egress boundaries.
 Migration `0010` adds ordinary indexes for these existing authoritative rows;
 they are not another historical witness or query-state owner. The implementation
 adds no second Store, historical service, FTS database, vector index, global graph, all-pairs scan, queue, ledger, or
-persisted advisory-role entity. The physical schema changes only through
+persisted advisory-role entity. That schema10 generation changes through
 migration `0010`'s root-contract widening, retained-head, current-dependency,
 Capture-coverage, and revision-local root-hook projections, journal commitment columns, nullable
 Evidence-origin field, and

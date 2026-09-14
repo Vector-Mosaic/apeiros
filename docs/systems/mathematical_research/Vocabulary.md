@@ -568,13 +568,35 @@ material.
 
 **Definition and scope.** Context is a first-class versioned owner of the
 purpose-shaped lossless access relationship and active mathematical view for
-one bet or executive decision. It records purpose; exact question and
+one bet, executive decision or enduring Mission-wide scientific purpose. It records purpose; exact question and
 discriminator; indispensable theorem/program ground; consequential current
 mathematics, failures, residue, Candidates, sources, hooks, and uncertainty;
 discovery exposure; materially known omissions; exact retrieval paths;
 independence or anti-anchoring treatment; restrictions; and dependency-local
 invalidation. It need not enumerate every available, viewed, included, or
 omitted record.
+
+For enduring Mission-wide use, Context preserves the parent questions,
+surviving mathematical capability, scoped exclusions and non-exclusions,
+uncertainty and useful interfaces independently of current Strategy selection.
+The executive maintains scientific distinctions, not one entry per retained
+owner. A scientific treatment is a purpose-local account inside Context, not
+a separate task, lifecycle, status owner or memory authority. Correction,
+replacement and genuine synthesis evolve the account; a generalization
+subsumes an instance only for uses it actually covers. Navigation grouping does
+not establish equivalence, and stronger instance-specific results or exceptions
+remain distinguishable.
+
+Recognition exposure, actual reliance and exact historical backing are distinct
+source roles. A source use can name an exact treatment within an exact Context
+revision rather than the entire enclosing account. Relevant qualifications and
+corrections preserve that scope; selecting a treatment does not discard its
+enclosing Context's applicable restrictions, omissions or independence meaning.
+Retention/integrity, authorized discovery,
+Candidate-selected mathematical reliance and current-head concurrency are
+different consumers of those relationships; exposure or an observed newer head
+does not create a premise or replace exact historical mathematics. Independently
+authored Candidate references and actual objections retain their meaning.
 
 For a delegated historical advisory assignment, Context distinguishes current
 head-sensitive dependencies, immutable exact historical owner references,
@@ -606,7 +628,12 @@ that deepens the same bet is ordinary cognition; a material change to question,
 Branch, Strategy purpose, proof strength, independence design, selected bet, or
 authorized envelope returns to the executive for reframing. Historical Context
 revisions remain immutable while corrections or current views narrow or restore
-applicability.
+applicability. Automatically exposed scientific understanding remains distinct
+from a Strategy allocation and from the retained archive. A deeper reference
+does not recursively expose every source or treatment. Recognition-critical
+qualifications cannot be replaced with directory titles. Unselected and
+genuinely unlinked history remains discoverable outside this maintained account;
+Context is not the sole filter on what the Mission may later recognize.
 
 **Applying owners.** [Architecture](Architecture.md) owns context authority,
 anchoring, and invalidation principles. [Contracts](Contracts.md),
@@ -628,12 +655,17 @@ which historical records contain the opportunity.
 
 **Definition and scope.** A Historical Opportunity Scout is an ordinary,
 temporary advisory assignment. Given one current bottleneck, target object,
-missing property, representation, or other bounded mathematical lens, it
+missing property, materially changed capability, representation, or other bounded mathematical lens, it
 independently searches its authorized historical scope for an overlooked
 combination, transfer, application, complementary residue, or newly satisfied
 revival condition. The executive supplies current definitions, hypotheses,
 normalization, domain, proof-strength boundary, portfolio, and known exclusions
 but does not preselect the historical candidates.
+
+A new contribution can supply that lens before its historical counterpart or
+a particular Strategy decision is recognized. This capability-driven discovery
+use is distinct from the existing three-predicate decision-protection
+obligation; it creates neither an every-output dispatch nor a standing role.
 
 Its return identifies exact current and historical references, the proposed
 relationship, what is already compatible, the unresolved bridge or interface,
@@ -776,7 +808,11 @@ Epochs without creating a second proof authority.
 and coordination identity, lifecycle, purpose, proof standard, non-goals,
 closeout conditions, fixed provider/model policy, baseline and selected
 capabilities, network/filesystem containment, and current Strategy-head
-identity. It may span several Proof Programs, Discovery Branches, optional
+identity, together with an explicit independent binding to its enduring
+scientific Context when bound. That relationship identifies the Context's
+purpose; the executive still authors its scientific content and Strategy still
+selects attention. An unbound Mission does not choose a Context by title or
+recency. It may span several Proof Programs, Discovery Branches, optional
 formal Sessions, and any number of checkpointed Executive Epochs useful to the
 objective. At most one effective autonomous Mission may be active for a project
 and coordination epoch.
@@ -826,7 +862,8 @@ summary the Mission's brain.
 
 [Private operational or separate-project material omitted.]
 
-Each epoch begins from a decision-shaped Executive orientation: complete current
+Each epoch begins from an Executive orientation with automatically supplied
+Mission-wide scientific Context independent of Strategy, complete current
 causal Strategy and Mission purpose, directly authored exact ground with its
 caveats, independent OPEN-A1 attention, current selected formal requests, and
 compact factual continuity. Complete current and historical owner material
@@ -866,6 +903,13 @@ receipt. An epoch may instead end with the factual failed-before-checkpoint
 terminal and no fabricated cut. A successor epoch receives new authority, opens
 undecided, and may orient, retrieve, collide, synthesize, continue, revise, or
 stop without an opening disposition gate.
+
+Successfully authored unfinished scientific meaning and its required opening
+membership survive unrelated edits and ordinary/interrupted succession in
+Context. A newer Context revision or checkpoint is not a certificate that all
+earlier Evidence was integrated, and mere reading or deselection does not
+resolve a scientific question. No per-output consumption or universal
+incorporation ledger is implied.
 
 **Truth and non-claim boundary.** An epoch is not the Mission, a proof object,
 an Admission role, a process-health guarantee, or a transcript identity.
