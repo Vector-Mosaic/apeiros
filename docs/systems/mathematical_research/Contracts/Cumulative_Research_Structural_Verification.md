@@ -60,6 +60,9 @@ and only for the exact pushed candidate and deterministic selections supplied
 by the coordinator. Read the owning
 [RH staging runbook](../../workstation_control/Operations/remote-host_RH_Staging.md)
 before operating its controls. This is not Runner setup authority.
+If the assignment supplies `provider_configuration_path`, set the owning
+helper's `remote-host_CLOUD_SECRETS_ENV_FILE` override to that path. Never open or
+display its raw contents or credentials; use only the helper's redacted outputs.
 
 [Private operational or separate-project material omitted.]
 
