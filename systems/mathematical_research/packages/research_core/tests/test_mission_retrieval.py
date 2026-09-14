@@ -63,6 +63,25 @@ from research_core.workspace_store import (
 )
 
 
+class HistoricalRelationshipProjectionTests(unittest.TestCase):
+    def test_candidate_selected_context_reference_remains_discoverable(self):
+        document = {"supporting_refs": [{
+            "kind": "context", "id": "scientific-context", "revision": 7,
+            "digest_sha256": "ab" * 32,
+            "selection": {"mode": "treatments", "treatment_ids": ["bridge"]},
+        }]}
+        edges = MissionInterface._historical_explicit_edges(
+            {"id": "candidate:selection-test@1", "kind": "candidate"},
+            ["owner_reference"], authoritative_document=document,
+        )
+        self.assertEqual(deep_thaw(edges), [{
+            "relationship_kind": "owner_reference",
+            "source_id": "candidate:selection-test@1",
+            "target_id": "context:scientific-context@7",
+            "source_path": "/supporting_refs/0",
+        }])
+
+
 class RootRetrievalTests(unittest.TestCase):
     setUpClass = classmethod(fixtures.DirectMissionInterfaceTests.setUpClass.__func__)
     setUp = fixtures.DirectMissionInterfaceTests.setUp
@@ -196,16 +215,15 @@ class RootRetrievalTests(unittest.TestCase):
             {item["id"] for item in observed},
         )
 
-    def test_sparse_native_search_bounds_examinations_and_preserves_fixed_cut(self):
+    def test_sparse_indexed_search_avoids_owner_scan_and_preserves_fixed_cut(self):
         epoch = self._start()
         lease = self.interface._writer_lease()
         authority_digest = str(
             self.store.read_metadata()["canonical_authority_digest"]
         )
         self.assertEqual(retrieval_module._NATIVE_EXAMINATION_QUANTUM, 256)
-        # branch.theta is already the first Branch candidate.  These 256 rows
-        # therefore put the matching Branch at generator pull 257: the exact
-        # unadvanced lookahead that must be replayed on continuation.
+        # Sparse results must seek indexed candidates, not consume one empty
+        # page per former owner-examination quantum.
         for number in range(retrieval_module._NATIVE_EXAMINATION_QUANTUM):
             branch_id = f"branch.sparse.{number:04d}"
             outcome = self.store.commit_branch_revision(
@@ -218,7 +236,7 @@ class RootRetrievalTests(unittest.TestCase):
                     "question": (
                         "sparse-page-needle"
                         if number
-                        == retrieval_module._NATIVE_EXAMINATION_QUANTUM - 1
+                        >= retrieval_module._NATIVE_EXAMINATION_QUANTUM - 2
                         else f"nonmatching sparse owner {number:04d}"
                     ),
                 },
@@ -230,10 +248,9 @@ class RootRetrievalTests(unittest.TestCase):
                 expected_canonical_authority_digest=authority_digest,
             )
             self.assertEqual(len(outcome.changed_heads), 1)
-        expected_id = (
-            f"branch:branch.sparse."
-            f"{retrieval_module._NATIVE_EXAMINATION_QUANTUM - 1:04d}@1"
-        )
+        expected_ids = [f"branch:branch.sparse.{number:04d}@1" for number in
+                        range(retrieval_module._NATIVE_EXAMINATION_QUANTUM - 2,
+                              retrieval_module._NATIVE_EXAMINATION_QUANTUM)]
 
         observed = []
         with mock.patch.object(
@@ -248,12 +265,9 @@ class RootRetrievalTests(unittest.TestCase):
                 kinds=["branch"],
                 page_size=1,
             )
-        self.assertEqual(
-            owner_reads.call_count,
-            retrieval_module._NATIVE_EXAMINATION_QUANTUM + 1,
-        )
-        self.assertEqual(page["items"], [])
-        self.assertEqual(page["state"], "none")
+        self.assertEqual(owner_reads.call_count, 0)
+        self.assertEqual([item["id"] for item in page["items"]], expected_ids[:1])
+        self.assertEqual(page["state"], "present")
         self.assertEqual(page["completeness"], "page")
         self.assertIsNotNone(page["next_cursor"])
 
@@ -299,11 +313,8 @@ class RootRetrievalTests(unittest.TestCase):
                     cursor=page["next_cursor"],
                     service=fresh,
                 )
-            self.assertLessEqual(
-                owner_reads.call_count,
-                retrieval_module._NATIVE_EXAMINATION_QUANTUM + 1,
-            )
-        self.assertEqual(observed, [expected_id])
+            self.assertEqual(owner_reads.call_count, 0)
+        self.assertEqual(observed, expected_ids)
         self.assertNotIn(f"branch:{post_cut_id}@1", observed)
 
         refreshed = []
@@ -332,7 +343,7 @@ class RootRetrievalTests(unittest.TestCase):
             cursor = page["next_cursor"]
             if cursor is None:
                 break
-        self.assertEqual(refreshed, [expected_id, f"branch:{post_cut_id}@1"])
+        self.assertEqual(refreshed, expected_ids + [f"branch:{post_cut_id}@1"])
 
     def test_shared_native_examination_quantum_counts_filtered_candidates(self):
         first_epoch = self._start()
@@ -762,7 +773,7 @@ class RootRetrievalTests(unittest.TestCase):
         self.assertEqual(denied["status"], "rejected", denied)
         self.assertEqual(before, deep_thaw(self.store.read_metadata()))
 
-    def test_search_scans_one_semantic_body_at_a_time_and_exact_child_lineage_not_raw_content(self):
+    def test_search_indexes_metadata_and_exact_child_lineage_not_raw_content(self):
         epoch = self._start()
         capture = self._capture(epoch, "needle-child")
         self.assertFalse(hasattr(self.interface, "_direct_frontier_panorama_items"))
@@ -774,6 +785,64 @@ class RootRetrievalTests(unittest.TestCase):
             page = self._query(epoch, "search", query="theta", page_size=1)
             self.assertEqual(len(page["items"]), 1)
             self.assertNotIn("readable_content", page["items"][0])
+
+    def test_index_unavailable_is_not_a_partial_default_search_or_scan_fallback(self):
+        epoch = self._start()
+        before = deep_thaw(self.store.read_metadata())
+        with (
+            mock.patch.object(self.store, "read_owner_content_search_page",
+                              side_effect=store_module.OwnerContentIndexUnavailableError("explicit index introduction required")) as indexed,
+            mock.patch.object(self.store, "read_root_owner_page", side_effect=AssertionError("owner scan fallback")),
+            mock.patch.object(self.store, "read_root_capture_page", side_effect=AssertionError("capture scan fallback")),
+            mock.patch.object(self.store, "read_direct_recovery_facts", side_effect=AssertionError("historical fallback")),
+        ):
+            response = self.interface.execute_semantic_operation(
+                self._request(RETRIEVE, {"mode": "search", "purpose": "Default complete route", "query": "theta"}),
+                executive_epoch_id=epoch, root_query_context=self.key,
+            )
+        self.assertEqual(response["status"], "unavailable", response)
+        self.assertEqual(set(indexed.call_args.kwargs["kinds"]), {
+            "mission", "strategy", "branch", "candidate", "context", "evidence",
+            "session", "capture", "capture-annotation",
+        })
+        self.assertEqual(set(indexed.call_args.kwargs["fields"]), {"id", "title", "content"})
+        self.assertEqual(before, deep_thaw(self.store.read_metadata()))
+
+    def test_mathematical_absent_query_does_not_prepare_irrelevant_capture_history(self):
+        epoch = self._start()
+        for number in range(32):
+            self._capture(epoch, f"unrelated-search-custody-{number}")
+        with (
+            mock.patch.object(self.store, "read_root_owner_page", side_effect=AssertionError("owner population scan")),
+            mock.patch.object(self.store, "read_root_capture_page", side_effect=AssertionError("irrelevant capture scan")),
+            mock.patch.object(self.interface, "_read_recovery_owner_revision", wraps=self.interface._read_recovery_owner_revision) as owners,
+        ):
+            result = self._query(epoch, "search", query="no-such-mathematical-consumer-needle",
+                                 kinds=["branch", "candidate", "evidence", "context", "strategy"])
+        self.assertEqual(result["items"], [])
+        self.assertEqual(result["completeness"], "exhausted")
+        self.assertEqual(owners.call_count, 0)
+
+    def test_indexed_cursor_binds_serving_descriptor_not_only_old_source_cut(self):
+        epoch = self._start()
+        selection = {"query": "theta", "kinds": ["branch", "strategy"], "page_size": 1}
+        first = self._query(epoch, "search", **selection)
+        self.assertIsNotNone(first["next_cursor"])
+        original = self.store.read_owner_content_search_page
+
+        def changed_descriptor(**kwargs):
+            batch = deep_thaw(original(**kwargs))
+            batch["owner_content_index"]["entry_count"] += 1
+            return batch
+
+        with mock.patch.object(self.store, "read_owner_content_search_page", side_effect=changed_descriptor):
+            rejected = self.interface.execute_semantic_operation(
+                self._request(RETRIEVE, {"mode": "search", "purpose": "Deliberate test selection.",
+                                         **selection, "cursor": first["next_cursor"]}),
+                executive_epoch_id=epoch, root_query_context=self.key,
+            )
+        self.assertEqual(rejected["status"], "rejected", rejected)
+        self.assertEqual(rejected["error"]["code"], "mission_retrieval_cursor_invalid")
 
     def test_exact_read_outcomes_preserve_order_and_local_unavailability(self):
         epoch, _, _, capture = self._prepare_exact_retrieval_fixture()
@@ -3816,6 +3885,8 @@ class RootRetrievalContractTests(unittest.TestCase):
             selection = {"mode": mode, "purpose": "Root-only bounded discovery."}
             if mode == "checkpoint":
                 selection["section"] = "summary"
+            elif mode == "publication_result":
+                selection = {"mode": mode, "command_id": "scientific-publication.exact"}
             with self.assertRaises(MissionOperationContractError):
                 validate_historical_read_request(fixtures.DirectMissionInterfaceTests._request(RETRIEVE, selection))
 

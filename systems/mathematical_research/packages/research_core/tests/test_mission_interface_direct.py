@@ -411,6 +411,46 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 )
             )
 
+    def test_assignment_orientation_retains_mission_ground_without_expanding_grant(self):
+        epoch = self._authorize()
+        self._bind(epoch)
+        assignment = "Find retained mathematical uses of the Mission's parent question."
+        context_id = "context:mission-purpose-only-advisory"
+        result = self._execute(RECORD_CONTEXT, {
+            "context_id": context_id, "subject": "Mission-purpose historical inquiry",
+            "question": "Which retained construction could advance the parent question?",
+            "material": [{"id": "mission:mission.1", "why": "Preserve the parent purpose and proof boundary."}],
+            "historical_advisory": {
+                "assignment_mode": "historical_opportunity_scout", "search_lens": assignment,
+                "source_families": ["branches", "strategies"], "historical_references": [],
+                "untrusted_material_locators": [], "known_omissions": [], "coverage_limits": [],
+            },
+        }, executive_epoch_id=epoch)
+        self.assertEqual(result["status"], "completed", result)
+        binding = {
+            "project_id": "project.rh", "mission_id": "mission.1", "executive_epoch_id": epoch,
+            "root_thread_id": self.goal_thread_id,
+            "actual_child_thread_id": "child-thread:mission-purpose-only-advisory",
+            "actual_parent_thread_id": self.goal_thread_id, "actual_depth": 1,
+        }
+        grant = self.interface.issue_historical_read_grant({
+            "child_thread_id": binding["actual_child_thread_id"],
+            "assignment_mode": "historical_opportunity_scout", "assignment": assignment,
+            "context": {"id": context_id, "revision": result["result"]["revision"]},
+            "source_families": ["branches", "strategies"], "raw_body_policy": "metadata_only",
+        }, binding=binding)
+        oriented = self.interface.execute_delegated_read(
+            self._request(ORIENT, {}), grant=grant,
+            binding=self._historical_execution_binding(binding, grant),
+        )
+        self.assertEqual(oriented["status"], "completed", oriented)
+        orientation = oriented["result"]["orientation"]
+        self.assertEqual(orientation["assignment_ground"], [])
+        self.assertEqual(orientation["indispensable_ground"][0]["id"], "mission:mission.1")
+        self.assertTrue(orientation["mission_purpose"])
+        self.assertTrue(orientation["proof_boundary"])
+        self.assertTrue(any("mission:mission.1@" in limit for limit in oriented["result"]["coverage"]["limits"]))
+
     def test_delegated_history_is_fixed_cut_scoped_and_cross_open_cursor_safe(
         self,
     ) -> None:
@@ -686,11 +726,13 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 ),
             )
 
-        oriented = self.interface.execute_delegated_read(
-            self._request(ORIENT, {}),
-            grant=grant,
-            binding=self._historical_execution_binding(binding, grant),
-        )
+        with mock.patch.object(self.store, "read_direct_recovery_facts",
+                               side_effect=AssertionError("child orientation reconstructed all history")):
+            oriented = self.interface.execute_delegated_read(
+                self._request(ORIENT, {}),
+                grant=grant,
+                binding=self._historical_execution_binding(binding, grant),
+            )
         self.assertEqual(oriented["status"], "completed", oriented)
         orientation = oriented["result"]["orientation"]
         self.assertEqual(orientation["context_id"], context_id)
@@ -739,16 +781,56 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 }
             ],
         )
-        frontier_ids = {item["id"] for item in orientation["current_frontier"]}
-        self.assertIn("view:opportunity-portfolio", frontier_ids)
-        self.assertIn("branch:branch.history-lineage@2", frontier_ids)
-        self.assertIn("branch:branch.history-overlooked@2", frontier_ids)
+        self.assertEqual(orientation["schema_version"], "mathematical_research.historical_orientation.v2")
+        self.assertTrue(orientation["mission_purpose"])
+        self.assertTrue(orientation["proof_boundary"])
+        ground_ids = {item["id"] for item in orientation["assignment_ground"]}
+        self.assertNotIn("view:opportunity-portfolio", ground_ids)
+        self.assertIn("branch:branch.history-lineage@2", ground_ids)
+        self.assertNotIn("branch:branch.history-overlooked@2", ground_ids)
+        self.assertNotIn("current_frontier", orientation)
         orientation_text = json.dumps(orientation, sort_keys=True)
         self.assertNotIn("immutable_historical_references", orientation_text)
         self.assertNotIn("branch:branch.history-lineage@1", orientation_text)
         self.assertNotIn("branch:branch.history-overlooked@1", orientation_text)
         self.assertNotIn("historical-first-route-phrase", orientation_text)
         self.assertNotIn(f"capture-artifact:{capture_id}#0", orientation_text)
+
+        current_inventory = []
+        current_cursor = None
+        with mock.patch.object(self.interface, "_historical_item_from_record",
+                               side_effect=AssertionError("inventory opened a body")):
+            while True:
+                inventory_input = {
+                    "mode": "history_inventory", "purpose": "Deliberately inspect wider current branches.",
+                    "source_families": ["branches"], "revision_scope": "current_at_cut", "page_size": 1,
+                }
+                if current_cursor is not None:
+                    inventory_input["cursor"] = current_cursor
+                current_page = self.interface.execute_delegated_read(
+                    self._request(RETRIEVE, inventory_input), grant=grant,
+                    binding=self._historical_execution_binding(binding, grant),
+                )["result"]
+                current_inventory.extend(current_page["items"])
+                current_cursor = current_page["next_cursor"]
+                if current_cursor is None:
+                    break
+        current_ids = {item["id"] for item in current_inventory}
+        self.assertIn("branch:branch.history-overlooked@2", current_ids)
+        self.assertIn("branch:branch.history-lineage@2", current_ids)
+        self.assertNotIn("branch:branch.history-lineage@1", current_ids)
+        self.assertTrue(all(item["completeness"] == "descriptor" for item in current_inventory))
+
+        current_matches = self.interface.execute_delegated_read(
+            self._request(RETRIEVE, {
+                "mode": "history_search", "purpose": "Keep current search distinct from retained revisions.",
+                "source_families": ["branches"], "revision_scope": "current_at_cut",
+                "query": "branch.history", "fields": ["id"],
+            }), grant=grant, binding=self._historical_execution_binding(binding, grant),
+        )["result"]
+        self.assertEqual({item["id"] for item in current_matches["items"]}, {
+            "branch:branch.history-lineage@2", "branch:branch.history-overlooked@2",
+        })
 
         searched = self.interface.execute_delegated_read(
             self._request(
@@ -850,11 +932,16 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     expected_mission_id="mission.1",
                 )
             )
-            traverse_page = traverse_reader.execute_delegated_read(
-                self._request(RETRIEVE, traverse_input),
-                grant=grant,
-                binding=self._historical_execution_binding(binding, grant),
-            )["result"]
+            with mock.patch.object(traverse_reader, "_historical_item_from_record",
+                                   wraps=traverse_reader._historical_item_from_record) as body_reads:
+                traverse_page = traverse_reader.execute_delegated_read(
+                    self._request(RETRIEVE, traverse_input),
+                    grant=grant,
+                    binding=self._historical_execution_binding(binding, grant),
+                )["result"]
+            # One explicit source and at most one selected target, never every
+            # outgoing target body before page selection.
+            self.assertLessEqual(body_reads.call_count, 2)
             traversed_items.extend(traverse_page["items"])
             traverse_cursor = traverse_page["next_cursor"]
             if traverse_first_cursor is None:

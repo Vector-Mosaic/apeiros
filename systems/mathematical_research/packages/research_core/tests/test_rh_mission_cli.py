@@ -100,11 +100,17 @@ def _orientation_result() -> dict[str, object]:
     from research_core.mission_operation_contract import validate_semantic_result
     seed = json.loads((REPO_ROOT / "systems/mathematical_research/contracts/rh_autonomous_mission_seed.v1.json").read_text(encoding="utf-8"))
     orientation = {
-        "schema_version": "mathematical_research.executive_orientation.v1",
+        "schema_version": "mathematical_research.executive_orientation.v2",
         "target": {"target": "riemann_hypothesis", "statement": "Every nontrivial zero of the Riemann zeta function has real part one half.", "canonical_status": "open"},
         "mission": {"handle": "mission:mission.1@1", **semantic_owner_document("mission", seed["mission"])},
         "current_strategy": {"handle": "strategy:strategy.1@1", **semantic_owner_document("strategy", seed["strategy"]), "formal_requests": []},
         "strategy_ground": [],
+        "scientific_context": {
+            "state": "unbound", "binding": None, "root_reference": None,
+            "known_omissions": [], "restricted_uses": [], "restrictions": [], "independence_treatment": None,
+            "purpose": None, "question": None, "treatments": [],
+            "source_changes": [], "unavailable": [],
+        },
         "continuity": {"checkpoint": None, "mission_relation_to_checkpoint": "no_checkpoint", "strategy_relation_to_checkpoint": "no_checkpoint",
             "mission_strategy_changes_since_checkpoint": {"state": "no_checkpoint", "counts_by_kind": {}, "retrieve_call": None},
             "checkpoint_attention": {"unresolved_pointer_count": 0, "retrieve_call": None}},
@@ -181,6 +187,7 @@ class RhMissionCliTests(unittest.TestCase):
                 "capabilities",
                 "owner-genesis",
                 "owner-migrate-model-policy",
+                "owner-bind-scientific-context",
                 "owner-reauthorize-mission",
                 "owner-prepare-dot6-backup",
                 "owner-upgrade-dot6-status",
@@ -2928,6 +2935,106 @@ class RhMissionCliTests(unittest.TestCase):
             self.assertNotIn("owner-reauthorize-mission", TOOL._HOST_BRIDGE_ACTIONS)
             self.assertNotIn("owner-reauthorize-mission", [item["verb"] for item in TOOL._CLI_PROJECTION["verbs"]])
 
+    def test_owner_scientific_context_binding_validates_before_owner_access(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            other_root = root / "other"
+            other_root.mkdir()
+            request_path = root / "scientific-context-binding.json"
+            request = {
+                "schema_version": "mathematical_research.mission_scientific_context_binding_request.v1",
+                "project_id": "project.rh",
+                "mission_id": "mission.1",
+                "workspace_root": str(root),
+                "target_release_sha": "a" * 40,
+                "expected_mission_revision": 2,
+                "expected_mission_payload_sha256": "b" * 64,
+                "expected_canonical_authority_digest": "c" * 64,
+                "context_id": "science.rh",
+                "expected_context_revision": 4,
+                "expected_context_payload_sha256": "d" * 64,
+            }
+            owner_result = {
+                "schema_version": "mathematical_research.mission_scientific_context_binding_result.v1",
+                "idempotent": True,
+                "source_mission_ref": {"revision": 2, "payload_sha256": "b" * 64},
+                "target_mission_ref": {"revision": 3, "payload_sha256": "e" * 64},
+                "scientific_context_ref": {
+                    "context_id": "science.rh", "revision": 4, "payload_sha256": "d" * 64,
+                },
+            }
+            bind = Mock(return_value=owner_result)
+            facade = SimpleNamespace(bind_scientific_context_from_owner=bind)
+            argv = [
+                "owner-bind-scientific-context", "--workspace-root", str(root),
+                "--project-id", "project.rh", "--mission-id", "mission.1",
+                "--request", str(request_path), "--format", "json",
+            ]
+            mutations = [
+                {"extra": True}, {"schema_version": "unrecognized.v1"},
+                {"project_id": "other"}, {"mission_id": "other"},
+                {"workspace_root": "relative"}, {"workspace_root": str(other_root)},
+                {"target_release_sha": "f" * 40}, {"target_release_sha": "A" * 40},
+                {"expected_mission_revision": True}, {"expected_mission_revision": 0},
+                {"expected_mission_revision": "2"},
+                {"expected_mission_payload_sha256": "x" * 64},
+                {"expected_mission_payload_sha256": "B" * 64},
+                {"expected_canonical_authority_digest": "c" * 64 + "\n"},
+                {"expected_context_revision": True}, {"expected_context_revision": 0},
+                {"expected_context_revision": -1}, {"expected_context_revision": "4"},
+                {"expected_context_payload_sha256": "D" * 64},
+                {"expected_context_payload_sha256": "d" * 63},
+                {"expected_context_payload_sha256": None},
+                {"context_id": ""}, {"context_id": " science.rh"},
+                {"context_id": "science.rh\n"}, {"context_id": "context:science.rh"},
+                {"context_id": "science.rh@4"}, {"context_id": "Context title"},
+                {"context_id": "science/rh"}, {"context_id": r"C:\science\rh"},
+                {"context_id": None}, {"context_id": {"context_id": "science.rh"}},
+            ]
+            cases = [("valid", request)]
+            cases.extend((str(mutation), {**request, **mutation}) for mutation in mutations)
+            cases.extend(
+                (f"missing {name}", {key: value for key, value in request.items() if key != name})
+                for name in request
+            )
+            for label, payload in cases:
+                with self.subTest(case=label):
+                    request_path.write_text(json.dumps(payload), encoding="utf-8")
+                    output = io.StringIO()
+                    with patch.object(TOOL, "_read_owner_release_commit", return_value="a" * 40), \
+                         patch.object(TOOL.MissionInterface, "open", autospec=True, return_value=facade) as opened, \
+                         patch.object(TOOL, "load_canonical_snapshot") as canonical_load, \
+                         redirect_stdout(output):
+                        code = TOOL.main(argv)
+                    result = json.loads(output.getvalue())
+                    canonical_load.assert_not_called()
+                    if label == "valid":
+                        self.assertEqual(code, 0, result)
+                        self.assertEqual(result["verb"], "owner-bind-scientific-context")
+                        self.assertEqual(result["data"], owner_result)
+                        opened.assert_called_once_with(
+                            root, expected_project_id="project.rh", expected_mission_id="mission.1"
+                        )
+                    else:
+                        self.assertEqual(code, 2, result)
+                        self.assertEqual(
+                            [item["code"] for item in result["errors"]], ["invalid_invocation"]
+                        )
+                        opened.assert_not_called()
+            bind.assert_called_once_with(
+                expected_mission_revision=2,
+                expected_mission_payload_sha256="b" * 64,
+                expected_canonical_authority_digest="c" * 64,
+                context_id="science.rh",
+                expected_context_revision=4,
+                expected_context_payload_sha256="d" * 64,
+            )
+            self.assertNotIn("owner-bind-scientific-context", TOOL._HOST_BRIDGE_ACTIONS)
+            self.assertNotIn("owner-bind-scientific-context", TOOL._DOMAIN_COMMANDS)
+            self.assertNotIn(
+                "owner-bind-scientific-context", [item["verb"] for item in TOOL._CLI_PROJECTION["verbs"]]
+            )
+
     def test_owner_genesis_accepts_one_valid_productive_seed(self) -> None:
         source_commit = "a" * 40
 
@@ -3643,6 +3750,9 @@ class RhMissionCliTests(unittest.TestCase):
                     "limits": ["No raw capture bodies were authorized."],
                 },
                 "orientation": {
+                    "schema_version": "mathematical_research.historical_orientation.v2",
+                    "mission_purpose": "Advance the parent mathematical question.",
+                    "proof_boundary": "Only exact independent reconstruction establishes proof.",
                     "context_id": "context:history-search",
                     "context_revision": 1,
                     "context_purpose": "Test one bounded historical opportunity.",
@@ -3675,7 +3785,7 @@ class RhMissionCliTests(unittest.TestCase):
                     "restrictions": [],
                     "invalidation_conditions": [],
                     "coverage_limits": ["No raw capture bodies were authorized."],
-                    "current_frontier": [
+                    "assignment_ground": [
                         {
                             "id": "branch:active-route@1",
                             "kind": "branch",
@@ -4815,7 +4925,7 @@ class RhMissionCliTests(unittest.TestCase):
         calls = []
         source = {"repo_root": str(REPO_ROOT.parent / ("b" * 40)), "release_sha": "b" * 40}
         snapshot = {
-            "schema_version": "mathematical_research.mission_host_snapshot.v3",
+            "schema_version": "mathematical_research.mission_host_snapshot.v4",
             "authorization_cut": {
                 "project_commit": 7,
                 "current_root_digest": "a" * 64,
@@ -4893,7 +5003,7 @@ class RhMissionCliTests(unittest.TestCase):
         validate_mission_host_snapshot(snapshot)
         self.assertEqual(
             snapshot["current_state"]["schema_version"],
-            "mathematical_research.mission_host_current_state.v1",
+            "mathematical_research.mission_host_current_state.v2",
         )
         self.assertEqual(
             snapshot["current_state"]["latest_executive_epoch"],

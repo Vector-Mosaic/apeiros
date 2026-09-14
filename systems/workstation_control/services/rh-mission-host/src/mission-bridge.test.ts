@@ -1478,6 +1478,18 @@ test('real TypeScript-to-Python formal bridge accepts an install-shaped release 
   }
   const bridge = new PythonMissionBridge(config)
   const staleSnapshot = await bridge.hostSnapshot()
+  assert.equal(staleSnapshot.schema_version, 'mathematical_research.mission_host_snapshot.v4')
+  const initialState = staleSnapshot.current_state as JsonObject
+  const initialOrientation = staleSnapshot.executive_orientation as JsonObject
+  assert.equal(initialState.schema_version, 'mathematical_research.mission_host_current_state.v2')
+  assert.equal(initialOrientation.schema_version, 'mathematical_research.executive_orientation.v2')
+  assert.equal(((initialState.mission as JsonObject).summary as JsonObject).scientific_context_id, null)
+  assert.equal((initialOrientation.mission as JsonObject).scientific_context_id, null)
+  assert.deepEqual(initialOrientation.scientific_context, {
+    state: 'unbound', binding: null, root_reference: null, purpose: null, question: null,
+    known_omissions: [], restricted_uses: [], restrictions: [], independence_treatment: null,
+    treatments: [], source_changes: [], unavailable: [],
+  })
   const predecessor = await bridge.authorizeExecutiveEpoch(
     staleSnapshot.authorization_cut as MissionAuthorizationCut,
   )
@@ -1528,6 +1540,10 @@ test('real TypeScript-to-Python formal bridge accepts an install-shaped release 
     },
   )
   const afterStale = await bridge.hostSnapshot()
+  assert.deepEqual((afterStale.executive_orientation as JsonObject).scientific_context,
+    initialOrientation.scientific_context)
+  assert.equal((((afterStale.current_state as JsonObject).mission as JsonObject).summary as JsonObject)
+    .scientific_context_id, null)
   assert.equal(
     ((afterStale.current_state as JsonObject).latest_executive_epoch as JsonObject).executive_epoch_id,
     predecessorEpochId,

@@ -22,6 +22,7 @@ from research_core.candidate_revision import (  # noqa: E402
     candidate_a1_requirement,
     candidate_schema_digest,
     candidate_schema_digest_v3,
+    candidate_schema_digest_v4,
 )
 from research_core.evidence_store import EvidenceCAS, EvidenceItemRevision  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
@@ -222,9 +223,9 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
             mission_id=mission_id,
             candidate_id=candidate_id,
             payload={
-                "schema_version": 3,
+                "schema_version": 4,
                 "kind": "candidate_revision",
-                "contract_schema_sha256": candidate_schema_digest_v3(REPO_ROOT),
+                "contract_schema_sha256": candidate_schema_digest_v4(REPO_ROOT),
                 "candidate_id": candidate_id,
                 "mission_id": mission_id,
                 "proposal_kind": "mathematical_statement",
@@ -573,9 +574,9 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
         candidate_id: str = "candidate.complete-rh",
     ) -> dict[str, object]:
         return {
-            "schema_version": 3,
+            "schema_version": 4,
             "kind": "candidate_revision",
-            "contract_schema_sha256": candidate_schema_digest_v3(REPO_ROOT),
+            "contract_schema_sha256": candidate_schema_digest_v4(REPO_ROOT),
             "candidate_id": candidate_id,
             "mission_id": "mission.1",
             "proposal_kind": "mathematical_statement",
@@ -816,10 +817,10 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
             )
         self.assertEqual(open_candidate_keys(), expected_open)
 
-    def test_v3_complete_claim_opens_a1_and_later_removal_preserves_history(
+    def test_v4_complete_claim_opens_a1_and_later_removal_preserves_history(
         self,
     ) -> None:
-        candidate_id = "candidate.v3-complete-rh"
+        candidate_id = "candidate.v4-complete-rh"
         v2 = self._ordinary_candidate_v2_payload(
             candidate_id=candidate_id,
             executive_epoch_id=self.executive_epoch_id,
@@ -830,7 +831,7 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
         metadata_before_rejection = self.store.read_metadata()
         with self.assertRaisesRegex(
             WorkspaceIntegrityError,
-            "Candidate-v3.*historical read/recovery",
+            "Candidate-v4.*historical read/recovery",
         ):
             self.store.commit_candidate_revision(
                 executive_epoch_id=self.executive_epoch_id,
@@ -851,9 +852,31 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
                 TypedWorkspaceId(IdentityKind.CANDIDATE, candidate_id)
             )
         )
+        retained_v3 = {
+            **v2,
+            "schema_version": 3,
+            "contract_schema_sha256": candidate_schema_digest_v3(REPO_ROOT),
+        }
+        with self.assertRaisesRegex(
+            WorkspaceIntegrityError, "Candidate-v4.*historical read/recovery"
+        ):
+            self.store.commit_candidate_revision(
+                executive_epoch_id=self.executive_epoch_id,
+                mission_id="mission.1",
+                candidate_id=candidate_id,
+                payload=retained_v3,
+                expected_head_revision=None,
+                expected_head_payload_digest=None,
+                a1_requirement=None,
+                lease=self.lease,
+                command_id="candidate.v3.current-rejected",
+                actor="frontier-owner-test",
+                expected_canonical_authority_digest=self.authority_digest,
+            )
+        self.assertEqual(self.store.read_metadata(), metadata_before_rejection)
         first = self._seed_historical_candidate_v2(
             v2,
-            command_id="candidate.v3.evolution.historical-v2-fixture",
+            command_id="candidate.v4.evolution.historical-v2-fixture",
         )
         first_readback = self.store.read_candidate_revision(
             mission_id="mission.1",
@@ -862,25 +885,25 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
         self.assertEqual(first_readback["revision"], 1)
         self.assertEqual(first_readback["payload"]["schema_version"], 2)
 
-        v3 = dict(v2)
-        v3["schema_version"] = 3
-        v3["contract_schema_sha256"] = candidate_schema_digest_v3(REPO_ROOT)
-        v3["complete_target_claim"] = {
+        v4 = dict(v2)
+        v4["schema_version"] = 4
+        v4["contract_schema_sha256"] = candidate_schema_digest_v4(REPO_ROOT)
+        v4["complete_target_claim"] = {
             "target": "riemann_hypothesis",
             "disposition": "proof",
         }
-        requirement = candidate_a1_requirement(v3)
+        requirement = candidate_a1_requirement(v4)
         self.assertIsNotNone(requirement)
         opened = self.store.commit_candidate_revision(
             executive_epoch_id=self.executive_epoch_id,
             mission_id="mission.1",
             candidate_id=candidate_id,
-            payload=v3,
+            payload=v4,
             expected_head_revision=1,
             expected_head_payload_digest=str(first_readback["payload_digest"]),
             a1_requirement=requirement,
             lease=self.lease,
-            command_id="candidate.v3.evolution.open-a1",
+            command_id="candidate.v4.evolution.open-a1",
             actor="frontier-owner-test",
             expected_canonical_authority_digest=self.authority_digest,
         )
@@ -896,7 +919,7 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
         )
         historical_binding.verify_issued()
 
-        withdrawn = dict(v3)
+        withdrawn = dict(v4)
         del withdrawn["complete_target_claim"]
         withdrawn["standing"] = {
             "status": "withdrawn",
@@ -912,7 +935,7 @@ class SuccessorFrontierOwnerStoreTests(unittest.TestCase):
             expected_head_payload_digest=str(complete_readback["payload_digest"]),
             a1_requirement=None,
             lease=self.lease,
-            command_id="candidate.v3.evolution.withdraw",
+            command_id="candidate.v4.evolution.withdraw",
             actor="frontier-owner-test",
             expected_canonical_authority_digest=self.authority_digest,
         )

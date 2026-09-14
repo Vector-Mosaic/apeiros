@@ -1,0 +1,697 @@
+"""Store-private, authenticated positional access to authorized owner projections.
+
+This module owns no connection, schema, transaction, authorization or source
+projection.  The Store supplies a sealed descriptor and its existing transaction.
+Reads follow authenticated AVL paths; SQL absence alone never proves a miss.
+Keys use Python tuple order with numeric revision ordinals (not JSON text order).
+The directory and each posting tree have distinct hash domains/scopes.  Complete
+source-to-index rederivation remains the Store audit owner's responsibility.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import re
+import sqlite3
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
+
+from .json_support import canonical_json_bytes, loads_strict_json_object
+from .owner_content_projection import (
+    CHECKPOINT_PRESENCE_FIELDS,
+    PROJECTION_FIELDS,
+    SEARCH_FIELDS,
+)
+
+
+DirectoryKey = tuple[str, ...]
+PostingKey = tuple[str, str, int] | tuple[str, str]
+_VARIANT_KINDS = {
+    variant: frozenset(kinds) for variant, kinds in PROJECTION_FIELDS.items()
+}
+_PRESENCE_FIELDS = CHECKPOINT_PRESENCE_FIELDS
+_DOMAIN = "mathematical_research.owner_content_index.v1"
+_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _hash(value: Any) -> str:
+    return hashlib.sha256(canonical_json_bytes(value)).hexdigest()
+
+
+def _digest(value: Any) -> bool:
+    return isinstance(value, str) and _DIGEST.fullmatch(value) is not None
+
+
+def _integer(value: Any, minimum: int = 0) -> bool:
+    return type(value) is int and value >= minimum
+
+
+def _json_metadata(value: Any) -> bool:
+    if isinstance(value, Mapping):
+        return all(isinstance(key, str) and _json_metadata(item) for key, item in value.items())
+    if isinstance(value, (list, tuple)):
+        return all(_json_metadata(item) for item in value)
+    return (value is None or type(value) in (str, int, bool)
+            or (type(value) is float and math.isfinite(value)))
+
+
+def lexical_directory_key(
+    project_id: str, mission_id: str, revision_scope: str, variant: str,
+    kind: str, field: str, gram: str,
+) -> DirectoryKey:
+    key = ("lexical", project_id, mission_id, revision_scope, variant, kind, field, gram)
+    _validate_directory_key(key)
+    return key
+
+
+def presence_directory_key(
+    project_id: str, mission_id: str, kind: str, field: str,
+) -> DirectoryKey:
+    key = ("current_field_presence", project_id, mission_id, kind, field)
+    _validate_directory_key(key)
+    return key
+
+
+def inventory_directory_key(
+    project_id: str, mission_id: str, revision_scope: str, variant: str, kind: str,
+) -> DirectoryKey:
+    key = ("owner_inventory", project_id, mission_id, revision_scope, variant, kind)
+    _validate_directory_key(key)
+    return key
+
+
+def _validate_directory_key(key: DirectoryKey) -> None:
+    if not isinstance(key, tuple) or any(not isinstance(x, str) for x in key):
+        raise ValueError("owner content directory key must be a string tuple")
+    if key and key[0] == "lexical":
+        if (
+            len(key) != 8 or not key[1] or not key[2]
+            or key[3] not in ("retained_history", "current_at_cut")
+            or key[5] not in _VARIANT_KINDS.get(key[4], ())
+            or key[6] not in SEARCH_FIELDS
+            or not 1 <= len(key[7]) <= 3 or key[7] != key[7].casefold()
+        ):
+            raise ValueError("owner content lexical key is outside its closed profile")
+    elif key and key[0] == "owner_inventory":
+        if (
+            len(key) != 6 or not key[1] or not key[2]
+            or key[3] not in ("retained_history", "current_at_cut")
+            or key[5] not in _VARIANT_KINDS.get(key[4], ())
+        ):
+            raise ValueError("owner content inventory key is outside its closed profile")
+    elif key and key[0] == "current_field_presence":
+        if (len(key) != 5 or not key[1] or not key[2]
+                or key[4] not in _PRESENCE_FIELDS.get(key[3], ())):
+            raise ValueError("owner content presence key is outside its closed profile")
+    else:
+        raise ValueError("owner content directory namespace is unknown")
+
+
+@dataclass(frozen=True)
+class Posting:
+    key: PostingKey
+    reference: str
+    payload_digest: str
+    origin_commit: int
+    positions: tuple[int, ...] = ()
+    field_length: int | None = None
+    source_origin_commit: int | None = None
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def to_mapping(self) -> dict[str, Any]:
+        if not isinstance(self.metadata, Mapping) or not _json_metadata(self.metadata):
+            raise ValueError("owner content posting metadata must be finite string-keyed JSON")
+        value = {
+            "reference": self.reference, "payload_digest": self.payload_digest,
+            "origin_commit": self.origin_commit,
+            "source_origin_commit": (
+                self.origin_commit if self.source_origin_commit is None
+                else self.source_origin_commit
+            ),
+            "positions": list(self.positions), "field_length": self.field_length,
+            "metadata": dict(self.metadata),
+        }
+        return dict(loads_strict_json_object(canonical_json_bytes(value)))
+
+
+def _posting_from_value(key: tuple[Any, ...], value: Mapping[str, Any], scope: DirectoryKey) -> Posting:
+    if set(value) != {
+        "reference", "payload_digest", "origin_commit", "source_origin_commit",
+        "positions", "field_length", "metadata",
+    }:
+        raise ValueError("owner content posting value has an unknown shape")
+    lexical = scope[0] == "lexical"
+    revisioned = scope[0] != "current_field_presence"
+    kind = scope[5] if revisioned else scope[3]
+    positions = value["positions"]
+    if (
+        len(key) != (3 if revisioned else 2) or key[0] != kind
+        or not isinstance(key[1], str) or not key[1]
+        or (revisioned and not _integer(key[2]))
+        or not isinstance(value["reference"], str) or not value["reference"]
+        or not _digest(value["payload_digest"])
+        or not _integer(value["origin_commit"])
+        or not _integer(value["source_origin_commit"])
+        or value["source_origin_commit"] > value["origin_commit"]
+        or not isinstance(value["metadata"], Mapping) or not _json_metadata(value["metadata"])
+        or not isinstance(positions, list)
+        or any(not _integer(position) for position in positions)
+        or any(a >= b for a, b in zip(positions, positions[1:]))
+    ):
+        raise ValueError("owner content posting identity, origin or positions are invalid")
+    if lexical:
+        if (not positions or not _integer(value["field_length"], len(scope[7]))
+                or positions[-1] + len(scope[7]) > value["field_length"]):
+            raise ValueError("owner content positions exceed the casefolded field")
+    elif positions or value["field_length"] is not None:
+        raise ValueError("nonlexical postings cannot contain lexical positions")
+    return Posting(
+        key=key, reference=value["reference"], payload_digest=value["payload_digest"],
+        origin_commit=value["origin_commit"], positions=tuple(positions),
+        field_length=value["field_length"], source_origin_commit=value["source_origin_commit"],
+        metadata=loads_strict_json_object(canonical_json_bytes(value["metadata"])),
+    )
+
+
+def entries_for_inventory(
+    *, project_id: str, mission_id: str, revision_scope: str, variant: str,
+    kind: str, owner_id: str, revision: int, reference: str, payload_digest: str,
+    origin_commit: int, source_origin_commit: int | None = None,
+    metadata: Mapping[str, Any] | None = None,
+) -> Iterator[tuple[DirectoryKey, Posting]]:
+    """Descriptor-only keyed inventory; no owner-text or capture-body scan."""
+    directory = inventory_directory_key(project_id, mission_id, revision_scope, variant, kind)
+    posting = Posting(
+        (kind, owner_id, revision), reference, payload_digest, origin_commit,
+        source_origin_commit=source_origin_commit, metadata=metadata or {},
+    )
+    _posting_from_value(posting.key, posting.to_mapping(), directory)
+    yield directory, posting
+
+
+def entries_for_fields(
+    *, project_id: str, mission_id: str, revision_scope: str, variant: str,
+    kind: str, owner_id: str, revision: int, reference: str, payload_digest: str,
+    origin_commit: int, fields: Mapping[str, str], source_origin_commit: int | None = None,
+    metadata: Mapping[str, Any] | None = None,
+) -> Iterator[tuple[DirectoryKey, Posting]]:
+    """Derive only supplied authorized fields, with exact casefold substring rules."""
+    for name in sorted(fields):
+        if not isinstance(fields[name], str):
+            raise ValueError("owner search projections must supply strings")
+        content = fields[name].casefold()
+        grams: dict[str, list[int]] = {}
+        for width in (1, 2, 3):
+            for position in range(len(content) - width + 1):
+                grams.setdefault(content[position:position + width], []).append(position)
+        for gram in sorted(grams):
+            directory = lexical_directory_key(
+                project_id, mission_id, revision_scope, variant, kind, name, gram,
+            )
+            posting = Posting(
+                (kind, owner_id, revision), reference, payload_digest, origin_commit,
+                tuple(grams[gram]), len(content), source_origin_commit, metadata or {},
+            )
+            _posting_from_value(posting.key, posting.to_mapping(), directory)
+            yield directory, posting
+
+
+def entries_for_presence(
+    *, project_id: str, mission_id: str, kind: str, owner_id: str,
+    reference: str, payload_digest: str, origin_commit: int,
+    document: Mapping[str, Any], source_origin_commit: int | None = None,
+    metadata: Mapping[str, Any] | None = None,
+) -> Iterator[tuple[DirectoryKey, Posting]]:
+    """Preserve precisely the five existing bool(document.get(field, ())) predicates."""
+    for name in _PRESENCE_FIELDS.get(kind, ()):
+        if bool(document.get(name, ())):
+            directory = presence_directory_key(project_id, mission_id, kind, name)
+            posting = Posting(
+                (kind, owner_id), reference, payload_digest, origin_commit,
+                source_origin_commit=source_origin_commit, metadata=metadata or {},
+            )
+            _posting_from_value(posting.key, posting.to_mapping(), directory)
+            yield directory, posting
+
+
+def empty_descriptor(profile_digest: str) -> dict[str, Any]:
+    if not _digest(profile_digest):
+        raise ValueError("owner content projection profile digest is invalid")
+    return {
+        "contract_version": 1, "projection_profile_digest": profile_digest,
+        "root_digest": _hash({"domain": _DOMAIN, "profile": profile_digest, "empty": "directory"}),
+        "entry_count": 0,
+    }
+
+
+@dataclass(frozen=True)
+class _Node:
+    digest: str
+    kind: str
+    scope: DirectoryKey
+    key: tuple[Any, ...]
+    value: Mapping[str, Any]
+    left: Mapping[str, Any] | None
+    right: Mapping[str, Any] | None
+    height: int
+    count: int
+
+    def body(self, profile: str) -> dict[str, Any]:
+        return {
+            "domain": _DOMAIN, "profile": profile, "kind": self.kind,
+            "scope": list(self.scope), "key": list(self.key), "value": dict(self.value),
+            "left": self.left, "right": self.right, "height": self.height, "count": self.count,
+        }
+
+
+class OwnerContentIndex:
+    """One request/mutation's bounded-path view of an existing Store descriptor.
+
+    Call ``persist`` only inside the sole Store writer's transaction. It neither
+    opens nor commits a transaction. Cached read nodes are bounded; mutations
+    retain their new paths until persistence, proportional to actual index work.
+    ``node_reads`` and ``nodes_written`` count physical node access, not results.
+    """
+
+    def __init__(
+        self, connection: sqlite3.Connection, profile_digest: str,
+        descriptor: Mapping[str, Any] | None = None,
+        *, integrity_error: Callable[[str], Exception] = ValueError,
+    ) -> None:
+        self.connection = connection
+        self.profile_digest = profile_digest
+        self.integrity_error = integrity_error
+        empty = empty_descriptor(profile_digest)
+        selected = empty if descriptor is None else descriptor
+        if (not isinstance(selected, Mapping) or set(selected) != set(empty) or selected["contract_version"] != 1
+                or type(selected["contract_version"]) is not int
+                or selected["projection_profile_digest"] != profile_digest
+                or not _digest(selected["root_digest"])
+                or not _integer(selected["entry_count"])):
+            self._fail("descriptor is not the registered closed contract")
+        self._empty = empty["root_digest"]
+        self.root_digest = None if selected["root_digest"] == self._empty else selected["root_digest"]
+        self.entry_count = selected["entry_count"]
+        self._cache: OrderedDict[str, _Node] = OrderedDict()
+        self._new: dict[str, _Node] = {}
+        self.node_reads = 0
+        self.nodes_written = 0
+        if self.root_digest is None:
+            if self.entry_count:
+                self._fail("empty directory has nonzero cardinality")
+        else:
+            root = self._checked(self.root_digest, "directory", ())
+            if root.count != self.entry_count:
+                self._fail("directory root cardinality differs from descriptor")
+
+    def _fail(self, message: str) -> None:
+        raise self.integrity_error("owner content index: " + message)
+
+    def _load(self, digest: str, kind: str, scope: DirectoryKey) -> _Node:
+        node = self._new.get(digest) or self._cache.get(digest)
+        if node is None:
+            try:
+                row = self.connection.execute(
+                    "SELECT node_kind, node_json FROM owner_content_index_node WHERE node_digest = ?",
+                    (digest,),
+                ).fetchone()
+                self.node_reads += 1
+                if row is None:
+                    self._fail("authenticated path references an absent node")
+                value = loads_strict_json_object(row[1])
+                if set(value) != {
+                    "domain", "profile", "kind", "scope", "key", "value",
+                    "left", "right", "height", "count",
+                }:
+                    raise ValueError("node has unknown fields")
+                if (value["domain"] != _DOMAIN or value["profile"] != self.profile_digest
+                        or value["kind"] != row[0] or value["kind"] not in ("directory", "posting")
+                        or not isinstance(value["scope"], list) or not isinstance(value["key"], list)
+                        or not isinstance(value["value"], Mapping) or _hash(value) != digest
+                        or canonical_json_bytes(value).decode("utf-8") != row[1]):
+                    raise ValueError("node domain, encoding or digest is invalid")
+                node = _Node(digest, value["kind"], tuple(value["scope"]), tuple(value["key"]),
+                             value["value"], value["left"], value["right"], value["height"], value["count"])
+                self._validate_node(node)
+            except (ValueError, TypeError, KeyError, IndexError, UnicodeError, sqlite3.Error) as exc:
+                self._fail("node cannot be authenticated: " + str(exc))
+            self._cache[digest] = node
+            if len(self._cache) > 512:
+                self._cache.popitem(last=False)
+        elif digest in self._cache:
+            self._cache.move_to_end(digest)
+        if node.kind != kind or node.scope != scope:
+            self._fail("node is bound to another tree scope")
+        return node
+
+    def _validate_node(self, node: _Node, *, balanced: bool = True) -> None:
+        try:
+            if node.kind == "directory":
+                if node.scope:
+                    raise ValueError("directory node has a posting scope")
+                _validate_directory_key(node.key)
+                if (set(node.value) != {"root_digest", "entry_count"}
+                        or not _digest(node.value["root_digest"])
+                        or not _integer(node.value["entry_count"], 1)):
+                    raise ValueError("directory value has invalid posting commitment")
+            elif node.kind == "posting":
+                _validate_directory_key(node.scope)
+                _posting_from_value(node.key, node.value, node.scope)
+            else:
+                raise ValueError("unknown node kind")
+            for child in (node.left, node.right):
+                if child is not None and (
+                    not isinstance(child, Mapping) or set(child) != {"digest", "height", "count"}
+                    or not _digest(child["digest"]) or not _integer(child["height"], 1)
+                    or not _integer(child["count"], 1)
+                ):
+                    raise ValueError("child commitment is invalid")
+            left_height = 0 if node.left is None else node.left["height"]
+            right_height = 0 if node.right is None else node.right["height"]
+            count = 1 + (0 if node.left is None else node.left["count"]) + (0 if node.right is None else node.right["count"])
+            if (not _integer(node.height, 1) or not _integer(node.count, 1)
+                    or node.height != 1 + max(left_height, right_height) or node.count != count
+                    or (balanced and abs(left_height - right_height) > 1)):
+                raise ValueError("node height, balance or cardinality is invalid")
+        except (ValueError, TypeError, KeyError, IndexError) as exc:
+            self._fail(str(exc))
+
+    def _checked(
+        self, digest: str, kind: str, scope: DirectoryKey,
+        lower: tuple[Any, ...] | None = None, upper: tuple[Any, ...] | None = None,
+    ) -> _Node:
+        node = self._load(digest, kind, scope)
+        if ((lower is not None and node.key <= lower) or (upper is not None and node.key >= upper)):
+            self._fail("path violates inherited key bounds")
+        for child, left in ((node.left, True), (node.right, False)):
+            if child is not None:
+                other = self._load(child["digest"], kind, scope)
+                if (other.height != child["height"] or other.count != child["count"]
+                        or (left and other.key >= node.key) or (not left and other.key <= node.key)
+                        or (lower is not None and other.key <= lower)
+                        or (upper is not None and other.key >= upper)):
+                    self._fail("child summary or key order is invalid")
+        return node
+
+    def _summary(self, digest: str | None, kind: str, scope: DirectoryKey) -> Mapping[str, Any] | None:
+        if digest is None:
+            return None
+        node = self._load(digest, kind, scope)
+        return {"digest": digest, "height": node.height, "count": node.count}
+
+    def _make(
+        self, kind: str, scope: DirectoryKey, key: tuple[Any, ...], value: Mapping[str, Any],
+        left: str | None, right: str | None,
+    ) -> _Node:
+        ls, rs = self._summary(left, kind, scope), self._summary(right, kind, scope)
+        body = {
+            "domain": _DOMAIN, "profile": self.profile_digest, "kind": kind,
+            "scope": list(scope), "key": list(key), "value": dict(value),
+            "left": ls, "right": rs,
+            "height": 1 + max(0 if ls is None else ls["height"], 0 if rs is None else rs["height"]),
+            "count": 1 + (0 if ls is None else ls["count"]) + (0 if rs is None else rs["count"]),
+        }
+        # Round-trip isolates caller-owned mutable values from content addressing.
+        body = loads_strict_json_object(canonical_json_bytes(body))
+        node = _Node(_hash(body), kind, scope, key, body["value"], ls, rs, body["height"], body["count"])
+        self._validate_node(node, balanced=False)
+        previous = self._new.get(node.digest)
+        if previous is not None and previous != node:
+            self._fail("content-address collision changed a node")
+        self._new[node.digest] = node
+        return node
+
+    @staticmethod
+    def _child(node: _Node, side: str) -> str | None:
+        value = node.left if side == "left" else node.right
+        return None if value is None else value["digest"]
+
+    def _copy(self, node: _Node, *, left: Any = ..., right: Any = ...) -> _Node:
+        return self._make(node.kind, node.scope, node.key, node.value,
+                          self._child(node, "left") if left is ... else left,
+                          self._child(node, "right") if right is ... else right)
+
+    def _rotate(self, node: _Node, *, left: bool) -> _Node:
+        pivot_digest = self._child(node, "right" if left else "left")
+        if pivot_digest is None:
+            self._fail("AVL rotation lacks a pivot")
+        pivot = self._load(pivot_digest, node.kind, node.scope)
+        if left:
+            moved = self._copy(node, right=self._child(pivot, "left"))
+            return self._copy(pivot, left=moved.digest)
+        moved = self._copy(node, left=self._child(pivot, "right"))
+        return self._copy(pivot, right=moved.digest)
+
+    def _balance(self, node: _Node) -> _Node:
+        lh = 0 if node.left is None else node.left["height"]
+        rh = 0 if node.right is None else node.right["height"]
+        if lh - rh > 1:
+            child = self._load(node.left["digest"], node.kind, node.scope)
+            if (0 if child.left is None else child.left["height"]) < (0 if child.right is None else child.right["height"]):
+                node = self._copy(node, left=self._rotate(child, left=True).digest)
+            return self._rotate(node, left=False)
+        if rh - lh > 1:
+            child = self._load(node.right["digest"], node.kind, node.scope)
+            if (0 if child.right is None else child.right["height"]) < (0 if child.left is None else child.left["height"]):
+                node = self._copy(node, right=self._rotate(child, left=False).digest)
+            return self._rotate(node, left=True)
+        return node
+
+    def _lookup(self, root: str | None, kind: str, scope: DirectoryKey, key: tuple[Any, ...]) -> _Node | None:
+        lower = upper = None
+        while root is not None:
+            node = self._checked(root, kind, scope, lower, upper)
+            if node.key == key:
+                return node
+            if key < node.key:
+                upper, root = node.key, self._child(node, "left")
+            else:
+                lower, root = node.key, self._child(node, "right")
+        return None
+
+    def _set(
+        self, root: str | None, kind: str, scope: DirectoryKey,
+        key: tuple[Any, ...], value: Mapping[str, Any] | None,
+        lower: tuple[Any, ...] | None = None, upper: tuple[Any, ...] | None = None,
+    ) -> str | None:
+        if root is None:
+            return None if value is None else self._make(kind, scope, key, value, None, None).digest
+        node = self._checked(root, kind, scope, lower, upper)
+        if key < node.key:
+            result = self._copy(node, left=self._set(self._child(node, "left"), kind, scope, key, value, lower, node.key))
+        elif key > node.key:
+            result = self._copy(node, right=self._set(self._child(node, "right"), kind, scope, key, value, node.key, upper))
+        elif value is not None:
+            if node.value == value:
+                return node.digest
+            result = self._make(kind, scope, key, value, self._child(node, "left"), self._child(node, "right"))
+        elif node.left is None or node.right is None:
+            return self._child(node, "right" if node.left is None else "left")
+        else:
+            successor = next(self._walk(self._child(node, "right"), kind, scope, lower=node.key, upper=upper))
+            right = self._set(self._child(node, "right"), kind, scope, successor.key, None, node.key, upper)
+            result = self._make(kind, scope, successor.key, successor.value, self._child(node, "left"), right)
+        return self._balance(result).digest
+
+    def _walk(
+        self, root: str | None, kind: str, scope: DirectoryKey,
+        *, after: tuple[Any, ...] | None = None,
+        lower: tuple[Any, ...] | None = None, upper: tuple[Any, ...] | None = None,
+    ) -> Iterator[_Node]:
+        if root is None:
+            return
+        node = self._checked(root, kind, scope, lower, upper)
+        if after is None or after < node.key:
+            yield from self._walk(self._child(node, "left"), kind, scope, after=after, lower=lower, upper=node.key)
+            yield node
+        yield from self._walk(self._child(node, "right"), kind, scope, after=after, lower=node.key, upper=upper)
+
+    def apply_entries(
+        self, *, additions: Iterable[tuple[DirectoryKey, Posting]] = (),
+        removals: Iterable[tuple[DirectoryKey, Posting]] = (),
+    ) -> None:
+        """Path-copy changed entries; strict preimages reject missing/corrupt deltas.
+
+        The owning transaction must discard this instance after an exception.
+        No SQL writes occur until persist. Retained/current scope is explicit;
+        a current-head removal never implicitly removes retained membership.
+        """
+        for remove, entries in ((True, removals), (False, additions)):
+            for directory, posting in entries:
+                _validate_directory_key(directory)
+                value = posting.to_mapping()
+                _posting_from_value(posting.key, value, directory)
+                entry = self._lookup(self.root_digest, "directory", (), directory)
+                root = None if entry is None else entry.value["root_digest"]
+                if entry is not None:
+                    observed_root = self._checked(root, "posting", directory)
+                    if observed_root.count != entry.value["entry_count"]:
+                        self._fail("posting root cardinality differs from directory")
+                previous = self._lookup(root, "posting", directory, posting.key)
+                if remove:
+                    if previous is None or previous.value != value:
+                        self._fail("removal differs from the authenticated posting preimage")
+                elif previous is not None:
+                    if previous.value != value:
+                        self._fail("posting replacement requires its exact removal preimage")
+                    continue
+                updated = self._set(root, "posting", directory, posting.key, None if remove else value)
+                next_value = None if updated is None else {
+                    "root_digest": updated, "entry_count": self._load(updated, "posting", directory).count,
+                }
+                self.root_digest = self._set(self.root_digest, "directory", (), directory, next_value)
+                self.entry_count = 0 if self.root_digest is None else self._load(self.root_digest, "directory", ()).count
+
+    def descriptor(self) -> dict[str, Any]:
+        return {
+            "contract_version": 1, "projection_profile_digest": self.profile_digest,
+            "root_digest": self._empty if self.root_digest is None else self.root_digest,
+            "entry_count": self.entry_count,
+        }
+
+    def persist(self) -> dict[str, Any]:
+        """Append reachable new nodes within the caller's existing transaction."""
+        seen: set[str] = set()
+
+        def write(digest: str | None) -> None:
+            if digest is None or digest in seen or digest not in self._new:
+                return
+            seen.add(digest)
+            node = self._new[digest]
+            self._validate_node(node)
+            write(self._child(node, "left"))
+            write(self._child(node, "right"))
+            if node.kind == "directory":
+                write(node.value["root_digest"])
+            encoded = canonical_json_bytes(node.body(self.profile_digest)).decode("utf-8")
+            existing = self.connection.execute(
+                "SELECT node_kind, node_json FROM owner_content_index_node WHERE node_digest = ?", (digest,),
+            ).fetchone()
+            self.node_reads += 1
+            if existing is not None:
+                if tuple(existing) != (node.kind, encoded):
+                    self._fail("existing content-addressed row differs from new node")
+                return
+            self.connection.execute(
+                "INSERT INTO owner_content_index_node (node_digest,node_kind,node_json) VALUES (?,?,?)",
+                (digest, node.kind, encoded),
+            )
+            self.nodes_written += 1
+
+        write(self.root_digest)
+        return self.descriptor()
+
+    def postings(self, directory_key: DirectoryKey, *, after: PostingKey | None = None) -> Iterator[Posting]:
+        _validate_directory_key(directory_key)
+        entry = self._lookup(self.root_digest, "directory", (), directory_key)
+        if entry is None:
+            return
+        root = self._checked(entry.value["root_digest"], "posting", directory_key)
+        if root.count != entry.value["entry_count"]:
+            self._fail("posting cardinality differs from directory commitment")
+        for node in self._walk(root.digest, "posting", directory_key, after=after):
+            yield _posting_from_value(node.key, node.value, directory_key)
+
+    def posting(self, directory_key: DirectoryKey, key: PostingKey) -> Posting | None:
+        _validate_directory_key(directory_key)
+        entry = self._lookup(self.root_digest, "directory", (), directory_key)
+        if entry is None:
+            return None
+        root = self._checked(entry.value["root_digest"], "posting", directory_key)
+        if root.count != entry.value["entry_count"]:
+            self._fail("posting cardinality differs from directory commitment")
+        node = self._lookup(root.digest, "posting", directory_key, key)
+        return None if node is None else _posting_from_value(node.key, node.value, directory_key)
+
+    def search_field(
+        self, directory_prefix: Sequence[str], query: str, *, after: PostingKey | None = None,
+        origin_commit_at_most: int | None = None,
+    ) -> Iterator[Posting]:
+        """Intersect positions before owner-body reads; caller verifies exact bodies.
+
+        Select the smallest authenticated gram posting tree, then perform keyed
+        probes of the remaining grams. Work is proportional to selectivity and
+        positions; it is not independent of the matching posting population.
+        """
+        normalized = query.casefold()
+        if not normalized:
+            raise ValueError("empty lexical query requires the explicit owner_inventory route")
+        if origin_commit_at_most is not None and not _integer(origin_commit_at_most):
+            raise ValueError("origin cut must be a nonnegative integer")
+        width = min(3, len(normalized))
+        offsets: dict[str, list[int]] = {}
+        for offset in range(len(normalized) - width + 1):
+            offsets.setdefault(normalized[offset:offset + width], []).append(offset)
+        bindings: list[tuple[int, DirectoryKey]] = []
+        absent = False
+        for gram in offsets:
+            directory = tuple(directory_prefix) + (gram,)
+            _validate_directory_key(directory)
+            entry = self._lookup(self.root_digest, "directory", (), directory)
+            if entry is None:
+                absent = True
+            else:
+                root = self._checked(entry.value["root_digest"], "posting", directory)
+                if root.count != entry.value["entry_count"]:
+                    self._fail("query posting cardinality differs from directory")
+                bindings.append((root.count, directory))
+        if absent:
+            return
+        _, base = min(bindings)
+        for candidate in self.postings(base, after=after):
+            if origin_commit_at_most is not None and candidate.origin_commit > origin_commit_at_most:
+                continue
+            starts: set[int] | None = None
+            for _, directory in bindings:
+                posting = candidate if directory == base else self.posting(directory, candidate.key)
+                if posting is None:
+                    starts = set()
+                    break
+                if (posting.reference != candidate.reference or posting.payload_digest != candidate.payload_digest
+                        or posting.origin_commit != candidate.origin_commit
+                        or posting.source_origin_commit != candidate.source_origin_commit
+                        or posting.field_length != candidate.field_length or posting.metadata != candidate.metadata):
+                    self._fail("grams disagree about their exact source projection")
+                for offset in offsets[directory[-1]]:
+                    aligned = {position - offset for position in posting.positions if position >= offset}
+                    starts = aligned if starts is None else starts.intersection(aligned)
+                    if not starts:
+                        break
+                if not starts:
+                    break
+            if starts:
+                yield candidate
+
+    @staticmethod
+    def page(values: Iterable[Posting], limit: int) -> tuple[tuple[Posting, ...], bool]:
+        if not _integer(limit, 1):
+            raise ValueError("page limit must be a positive integer")
+        iterator = iter(values)
+        result: list[Posting] = []
+        for _ in range(limit):
+            value = next(iterator, None)
+            if value is None:
+                return tuple(result), False
+            result.append(value)
+        return tuple(result), next(iterator, None) is not None
+
+    def iter_entries(self) -> Iterator[tuple[DirectoryKey, Posting]]:
+        """Explicit audit/bootstrap traversal, never an ordinary query fallback."""
+        for directory in self._walk(self.root_digest, "directory", ()):
+            for posting in self.postings(directory.key):
+                yield directory.key, posting
+
+    def verify_full(self) -> dict[str, int]:
+        """Authenticate complete reachable graphs, separately from source derivation."""
+        directory_count = posting_count = 0
+        for directory in self._walk(self.root_digest, "directory", ()):
+            directory_count += 1
+            count = sum(1 for _ in self.postings(directory.key))
+            if count != directory.value["entry_count"]:
+                self._fail("full audit posting count differs from commitment")
+            posting_count += count
+        if directory_count != self.entry_count:
+            self._fail("full audit directory count differs from descriptor")
+        return {"directory_entries": directory_count, "posting_entries": posting_count}

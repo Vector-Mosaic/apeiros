@@ -23,6 +23,9 @@ from .complete_claim_admission import (
     admission_decision_evidence_id,
     admission_review_evidence_id,
 )
+from .context_revision import (
+    _validate_first_class_context_document,
+)
 from .formal_session import (
     canonical_formal_session_id,
     discover_formal_requests,
@@ -43,8 +46,8 @@ from .workspace_store import (
 )
 
 
-ORIENTATION_SCHEMA = "mathematical_research.executive_orientation.v1"
-HOST_SNAPSHOT_SCHEMA = "mathematical_research.mission_host_snapshot.v3"
+ORIENTATION_SCHEMA = "mathematical_research.executive_orientation.v2"
+HOST_SNAPSHOT_SCHEMA = "mathematical_research.mission_host_snapshot.v4"
 _REF_KEYS = {"kind", "identity", "revision", "payload_sha256"}
 _STRATEGY_FIELDS = (
     "mission_continuation",
@@ -124,6 +127,13 @@ _CONTEXT_STARTUP_FIELDS = (
     "independence_treatment",
     "invalidation_conditions",
     "historical_advisory_scope",
+)
+_SCIENTIFIC_CONTEXT_FIELDS = (
+    "purpose", "question", "treatments", "exposed_treatments",
+    "known_omissions", "restricted_uses", "restrictions", "independence_treatment",
+)
+_SCIENTIFIC_CONTEXT_QUALIFICATION_FIELDS = (
+    "known_omissions", "restricted_uses", "restrictions", "independence_treatment",
 )
 _CANDIDATE_FIELDS = (
     "proposal_kind",
@@ -260,12 +270,19 @@ def _selector(reference: Mapping[str, Any]) -> dict[str, Any]:
 def _references(value: Any) -> Any:
     """Project known reference-bearing fields, preserving all text literally."""
     if isinstance(value, Mapping):
-        if set(value) == _REF_KEYS:
-            return _selector(value)
-        if set(value) == {"kind", "id", "revision", "digest_sha256"}:
+        if set(value) in (_REF_KEYS, _REF_KEYS | {"selection"}):
+            return {
+                **_selector(value),
+                **({"selection": deep_thaw(value["selection"])} if "selection" in value else {}),
+            }
+        if set(value) in (
+            {"kind", "id", "revision", "digest_sha256"},
+            {"kind", "id", "revision", "digest_sha256", "selection"},
+        ):
             return {
                 "id": f"{value['kind']}:{value['id']}",
                 "revision": value["revision"],
+                **({"selection": deep_thaw(value["selection"])} if "selection" in value else {}),
             }
         if set(value) == {"candidate_id", "revision", "digest_sha256"}:
             return {
@@ -300,7 +317,9 @@ def semantic_owner_document(kind: str, document: Mapping[str, Any]) -> dict[str,
     fields: tuple[str, ...]
     refs: set[str]
     if kind == "mission":
-        fields = ("lifecycle", "effective", "autonomous", "purpose")
+        fields = (
+            "lifecycle", "effective", "autonomous", "purpose", "scientific_context_id"
+        )
         refs = set()
     elif kind == "strategy":
         fields, refs = _STRATEGY_FIELDS, set(_ROLES)
@@ -311,7 +330,11 @@ def semantic_owner_document(kind: str, document: Mapping[str, Any]) -> dict[str,
             - {"question", "leverage_fingerprint", "target_hook", "nonclaims"},
         )
     elif kind == "context":
-        fields = _CONTEXT_READ_FIELDS
+        fields = (
+            _SCIENTIFIC_CONTEXT_FIELDS
+            if document.get("schema_version") == 3 or "treatments" in document
+            else _CONTEXT_READ_FIELDS
+        )
         refs = {
             "indispensable_ground",
             "invalidation_conditions",
@@ -363,6 +386,8 @@ def semantic_owner_document(kind: str, document: Mapping[str, Any]) -> dict[str,
         for field in fields
         if field in document
     }
+    if kind == "mission":
+        projected.setdefault("scientific_context_id", None)
     if kind == "context" and "owner_source_references" in document:
         projected["owner_source_references"] = [
             {
@@ -420,7 +445,11 @@ def strategy_ground_document(kind: str, document: Mapping[str, Any]) -> dict[str
     if kind == "context":
         document = {
             field: document[field]
-            for field in _CONTEXT_STARTUP_FIELDS
+            for field in (
+                _SCIENTIFIC_CONTEXT_FIELDS
+                if document.get("schema_version") == 3
+                else _CONTEXT_STARTUP_FIELDS
+            )
             if field in document
         }
     elif kind == "candidate":
@@ -932,6 +961,345 @@ def _relation(reference: Mapping[str, Any], current: Mapping[str, Any]) -> str:
     )
 
 
+def source_qualification_document(
+    kind: str,
+    document: Mapping[str, Any],
+    selection: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Literal owner qualifications, not recursive source or exposure expansion.
+
+    Context selection happens before copying treatment bodies. Reading and
+    authenticating its immutable owner still costs the complete Context payload;
+    the selected projection does not pretend that cost is Delta-local storage.
+    Missing selected keys are reported separately by the scientific projection.
+    """
+    if kind == "context":
+        if selection is None:
+            raise ValueError("a Context qualification requires its authored selection")
+        if selection["mode"] == "whole_context":
+            return {
+                "selection": deep_thaw(selection),
+                "context": semantic_owner_document(kind, document),
+            }
+        return {
+            "selection": deep_thaw(selection),
+            "context_qualifications": {
+                key: deep_thaw(document[key])
+                for key in _SCIENTIFIC_CONTEXT_QUALIFICATION_FIELDS
+            },
+            "treatments": {
+                key: deep_thaw(document["treatments"][key])
+                for key in selection["treatment_ids"]
+                if key in document["treatments"]
+            },
+        }
+    if selection is not None:
+        raise ValueError("only Context sources have treatment selections")
+    if kind == "evidence" and document.get("subtype") == "evidence_meaning":
+        # The narrower Strategy startup projection remains unchanged. A source
+        # correction additionally needs these declared scientific qualifiers,
+        # not an Evidence dependency inventory or arbitrary future fields.
+        fields = (*_EVIDENCE_STARTUP_SUBJECT_FIELDS["evidence_meaning"],
+                  "objects", "hypotheses", "domain", "normalization", "quantifiers",
+                  "parent_bet_outcome", "standing")
+        return semantic_owner_document(kind, {
+            field: (
+                {key: document["subject"][key] for key in fields
+                 if key in document["subject"]}
+                if field == "subject" else document[field]
+            )
+            for field in _EVIDENCE_FIELDS if field in document
+        })
+    return strategy_ground_document(kind, document)
+
+
+def _scientific_read_call(reference: Mapping[str, Any]) -> dict[str, Any]:
+    return _call(
+        "read", "Inspect the exact scientific owner and its qualifications.",
+        ids=[retrieval_handle(reference)],
+    )
+
+
+def _local_scientific_read_failure(service: Any, error: Exception) -> str:
+    # Reauthenticate the shared root in the SAME held cut. An authority/root
+    # failure must propagate, never become a harmless missing scientific item.
+    # Only after this succeeds is a selected payload/owner failure local.
+    service._store.read_metadata()
+    if isinstance(error, WorkspaceIntegrityError):
+        # A valid current root is not sufficient proof that a failed historical
+        # journal/path commitment was local. Only the selected immutable row's
+        # own digest/shape diagnostics are classified here. Unknown authority,
+        # path, origin, journal and Store failures remain operation-fatal.
+        local_row_errors = {
+            f"{kind.value} revision {suffix}"
+            for kind in IdentityKind
+            for suffix in (
+                "identity, payload, or full-row digest mismatch",
+                "is not one exact persisted owner row",
+            )
+        } | {
+            "selected typed owner payload differs from its exact digest",
+            "selected Evidence payload differs from its exact digest",
+            "Evidence revision payload digest mismatch",
+            "Evidence revision is not one exact persisted payload",
+            "Evidence Blob ordinals are not contiguous",
+        }
+        if str(error) not in local_row_errors:
+            raise error
+    if isinstance(error, PermissionError):
+        return "access_denied"
+    if isinstance(error, StaleCommandError):
+        if str(error).endswith(" is security-disposed"):
+            return "access_denied"
+        return "not_found"
+    return "integrity_failure"
+
+
+def scientific_context_in_snapshot(
+    service: Any,
+    mission_owner: Mapping[str, Any],
+    *,
+    ground_owners: Any = (),
+    strategy_ground: Any = (),
+) -> dict[str, Any]:
+    """Resolve independent scientific membership within the caller's held cut.
+
+    Only the bound root, its explicit deeper selections and exposed source uses
+    are read. There is no inventory, historical fallback, transitive expansion,
+    refresh write, checkpoint prerequisite or scientific truth inference.
+    """
+    service._store.read_metadata()
+    identity = mission_owner["document"].get("scientific_context_id")
+    result: dict[str, Any] = {
+        "state": "unbound", "binding": None, "root_reference": None,
+        "purpose": None, "question": None, "treatments": [],
+        "known_omissions": [], "restricted_uses": [], "restrictions": [],
+        "independence_treatment": None,
+        "source_changes": [], "unavailable": [],
+    }
+    if identity is None:
+        return result
+    if not isinstance(identity, str) or not identity.strip() or identity.startswith("context:"):
+        raise WorkspaceIntegrityError("Mission scientific Context binding is not one bare identity")
+    result["binding"] = {"context_id": identity}
+    contexts: dict[str, tuple[Any, Any, str | None]] = {}
+    sources: dict[tuple[str, str, int, str], tuple[Any, str | None]] = {}
+    body_locations: dict[tuple[Any, ...], str] = {}
+    qualification_locations: dict[tuple[str, str, int, str], tuple[str, Any]] = {}
+    for index, owner in enumerate(ground_owners):
+        key = reference_key(owner["reference"])
+        sources[key] = (owner, None)
+        summary = strategy_ground[index]["summary"]
+        qualification_locations[key] = (f"/strategy_ground/{index}/summary", summary)
+        if owner["reference"]["kind"] == "context" and "treatments" in summary:
+            for treatment_id in summary["treatments"]:
+                escaped = treatment_id.replace("~", "~0").replace("/", "~1")
+                body_locations[(*key, treatment_id)] = (
+                    f"/strategy_ground/{index}/summary/treatments/{escaped}"
+                )
+
+    def context_unavailable(context_id: str, treatment_id: str | None,
+                            reason: str, reference: Any = None) -> None:
+        item = {
+            "kind": "context", "context_id": context_id,
+            "treatment_id": treatment_id, "reason_code": reason,
+            "read_call": None if reference is None else _scientific_read_call(reference),
+        }
+        if item not in result["unavailable"]:
+            result["unavailable"].append(item)
+
+    def source_unavailable(reference: Mapping[str, Any], reason: str,
+                           *, readable_reference: Any = None) -> None:
+        item = {
+            "kind": "source", "reference": deep_thaw(reference),
+            "reason_code": reason,
+            "read_call": None if readable_reference is None
+            else _scientific_read_call(readable_reference),
+        }
+        if item not in result["unavailable"]:
+            result["unavailable"].append(item)
+
+    def context_head(context_id: str) -> tuple[Any, Any, str | None]:
+        if context_id in contexts:
+            return contexts[context_id]
+        reference = None
+        try:
+            stored = service._store.get_head(
+                TypedWorkspaceId(IdentityKind.CONTEXT, context_id)
+            )
+            if stored is None:
+                value = (None, None, "not_found")
+            else:
+                reference = {
+                    "kind": "context", "identity": context_id,
+                    "revision": stored.reference.revision,
+                    "payload_sha256": stored.payload_digest,
+                }
+                document = stored.payload
+                if (document.get("mission_id") != service._mission_id
+                    or document.get("project_id") != service._store.project_id):
+                    value = (None, None, "wrong_scope")
+                elif document.get("schema_version") != 3:
+                    value = (reference, None, "unsupported_version")
+                else:
+                    _validate_first_class_context_document(document)
+                    value = (reference, document, None)
+        except (StaleCommandError, WorkspaceIntegrityError, ValueError, PermissionError) as error:
+            value = (reference, None, _local_scientific_read_failure(service, error))
+        contexts[context_id] = value
+        return value
+
+    root_reference, root, failure = context_head(identity)
+    result["root_reference"] = root_reference
+    if failure is not None:
+        result["state"] = "unavailable"
+        context_unavailable(identity, None, failure, root_reference)
+        return result
+    result.update(state="available", purpose=root["purpose"], question=root["question"])
+    result.update({key: deep_thaw(root[key]) for key in _SCIENTIFIC_CONTEXT_QUALIFICATION_FIELDS})
+    selected = [(root_reference, key, value) for key, value in root["treatments"].items()]
+    for exposure in root["exposed_treatments"]:
+        child_id, treatment_id = exposure["context_id"], exposure["treatment_id"]
+        child_reference, child, failure = context_head(child_id)
+        if failure is not None:
+            context_unavailable(child_id, treatment_id, failure, child_reference)
+        elif treatment_id not in child["treatments"]:
+            context_unavailable(child_id, treatment_id, "not_found", child_reference)
+        else:
+            selected.append((child_reference, treatment_id, child["treatments"][treatment_id]))
+
+    uses: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for context_reference, treatment_id, treatment in selected:
+        key = (*reference_key(context_reference), treatment_id)
+        location = body_locations.get(key)
+        entry = {"context_reference": deep_thaw(context_reference), "treatment_id": treatment_id}
+        if reference_key(context_reference) != reference_key(root_reference):
+            # Direct membership is itself a source-use path: enclosing deeper
+            # restrictions must travel even when no source head has advanced.
+            # Do not substitute this Context's sibling treatments or exposures.
+            _, selected_context, _ = contexts[context_reference["identity"]]
+            entry["context_qualifications"] = {
+                field: deep_thaw(selected_context[field])
+                for field in _SCIENTIFIC_CONTEXT_QUALIFICATION_FIELDS
+            }
+        if location is None:
+            entry["content"] = deep_thaw(treatment)
+        else:
+            entry["content_ref"] = {"orientation_path": location}
+        result["treatments"].append(entry)
+        for source in treatment["sources"]:
+            # Background-only history remains exact authored content but does
+            # not require a current-head correction exposure.
+            if not {"recognition", "reliance"}.intersection(source["roles"]):
+                continue
+            use_key = (*reference_key(source["reference"]), canonical_json_bytes(source["selection"]))
+            use = uses.setdefault(use_key, {
+                "source": source, "affected": [],
+            })
+            affected = {"context_reference": deep_thaw(context_reference),
+                        "treatment_id": treatment_id, "roles": deep_thaw(source["roles"])}
+            if affected not in use["affected"]:
+                use["affected"].append(affected)
+
+    def exact_source(reference: Mapping[str, Any]) -> tuple[Any, str | None]:
+        key = reference_key(reference)
+        if key in sources:
+            return sources[key]
+        try:
+            owner = service._store._read_current_bound_owner_revision(**reference)
+            if (owner["mission_id"] != service._mission_id
+                or owner["document"].get("project_id", service._store.project_id)
+                != service._store.project_id):
+                value = (None, "wrong_scope")
+            elif reference_key(owner["reference"]) != key:
+                value = (None, "integrity_failure")
+            else:
+                if reference["kind"] == "context":
+                    _validate_first_class_context_document(owner["document"])
+                value = (owner, None)
+        except (StaleCommandError, WorkspaceIntegrityError, ValueError, PermissionError) as error:
+            value = (None, _local_scientific_read_failure(service, error))
+        sources[key] = value
+        return value
+
+    for use in uses.values():
+        source = use["source"]
+        reference, selection = source["reference"], source["selection"]
+        pinned, failure = exact_source(reference)
+        change = {
+            "cited_reference": deep_thaw(reference), "selection": deep_thaw(selection),
+            "current_reference": None, "state": "current_unavailable",
+            "affected": use["affected"], "qualification": None,
+            "qualification_ref": None, "read_call": None,
+        }
+        if failure is not None:
+            source_unavailable(reference, failure)
+            result["source_changes"].append(change)
+            continue
+        if reference["kind"] == "context" and selection["mode"] == "treatments":
+            if pinned["document"].get("schema_version") != 3:
+                source_unavailable(reference, "unsupported_version", readable_reference=reference)
+                result["source_changes"].append(change)
+                continue
+            missing = [key for key in selection["treatment_ids"]
+                       if key not in pinned["document"]["treatments"]]
+            if missing:
+                # The newer treatment cannot repair an absent exact cited use.
+                source_unavailable(reference, "not_found", readable_reference=reference)
+                result["source_changes"].append(change)
+                continue
+        current_reference = pinned["current_reference"]
+        if current_reference is None:
+            change["state"] = "no_current_head"
+            change["read_call"] = _scientific_read_call(reference)
+            result["source_changes"].append(change)
+            continue
+        change["current_reference"] = deep_thaw(current_reference)
+        current, failure = exact_source(current_reference)
+        if failure is not None:
+            source_unavailable(current_reference, failure, readable_reference=reference)
+            result["source_changes"].append(change)
+            continue
+        change["read_call"] = _scientific_read_call(current_reference)
+        if reference["kind"] == "context" and selection["mode"] == "treatments":
+            if current["document"].get("schema_version") != 3:
+                source_unavailable(current_reference, "unsupported_version",
+                                   readable_reference=current_reference)
+                result["source_changes"].append(change)
+                continue
+            for treatment_id in selection["treatment_ids"]:
+                if treatment_id not in current["document"]["treatments"]:
+                    context_unavailable(current_reference["identity"], treatment_id,
+                                        "not_found", current_reference)
+            if not any(key in current["document"]["treatments"] for key in selection["treatment_ids"]):
+                result["source_changes"].append(change)
+                continue
+        if reference_key(reference) == reference_key(current_reference):
+            continue
+        try:
+            qualification = source_qualification_document(
+                str(reference["kind"]), current["document"], selection
+            )
+        except WorkspaceIntegrityError as error:
+            if str(error) != "executive_orientation_evidence_subtype_invalid":
+                raise
+            source_unavailable(current_reference, "unsupported_version",
+                               readable_reference=current_reference)
+            result["source_changes"].append(change)
+            continue
+        change["state"] = "advanced_same_identity"
+        existing = qualification_locations.get(reference_key(current_reference))
+        if existing is not None and canonical_json_bytes(existing[1]) == canonical_json_bytes(qualification):
+            change["qualification_ref"] = {"orientation_path": existing[0]}
+        else:
+            change["qualification"] = qualification
+        result["source_changes"].append(change)
+    if result["unavailable"]:
+        result["state"] = "partial"
+    service._store.read_metadata()
+    return result
+
+
 def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
     canonical_snapshot = canonical_snapshot_in_snapshot(service)
     # Authenticate the current root6 boundary before operation-local reads.
@@ -959,6 +1327,7 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
     connections = strategy_connections(strategy.record.document)
     excluded = {reference_key(mission_ref), reference_key(strategy_ref)}
     ground = []
+    ground_owners = []
     for key, selected_connections in connections.items():
         if key in excluded:
             continue
@@ -1020,6 +1389,7 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
                 "summary": summary,
             }
         )
+        ground_owners.append(owner)
     current_strategy = {
         "handle": retrieval_handle(strategy_ref),
         **semantic_owner_document("strategy", strategy.record.document),
@@ -1138,6 +1508,9 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
         },
         "current_strategy": current_strategy,
         "strategy_ground": ground,
+        "scientific_context": scientific_context_in_snapshot(
+            service, mission, ground_owners=ground_owners, strategy_ground=ground
+        ),
         "continuity": continuity,
         "proof_attention": proof,
         "formal_attention": formal,

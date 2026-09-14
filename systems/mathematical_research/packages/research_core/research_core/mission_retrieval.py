@@ -322,13 +322,103 @@ def _normalized(selection: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _search_fields(service: Any, owner: Mapping[str, Any], fields: list[str]) -> dict[str, str]:
-    reference = owner["reference"]
-    values = {"id": _ref_handle(reference), "title": str(reference["identity"])}
-    if "content" in fields:
-        values["content"] = canonical_json_bytes(_semantic_document(str(reference["kind"]), owner["document"])).decode("utf-8")
-    if "relationships" in fields:
-        values["relationships"] = canonical_json_bytes([{"id": _handle(str(ref["kind"]), str(ref["identity"])), "revision": ref["revision"]} for ref in service._exact_references_in(owner["document"])]).decode("utf-8")
-    return values
+    from .owner_content_projection import project_root_owner_fields
+
+    values = project_root_owner_fields(owner["reference"], owner["document"])
+    return {field: values[field] for field in fields}
+
+
+def _indexed_position(value: int | str | None) -> Any:
+    """Unwrap an index seek only after the existing caller/cut MAC is checked."""
+    if value is None or value == 0:
+        return None
+    try:
+        parsed = json.loads(value) if isinstance(value, str) else None
+    except (TypeError, ValueError):
+        parsed = None
+    if not isinstance(parsed, Mapping) or set(parsed) != {"owner_content_after", "index_binding"}:
+        _error("mission_retrieval_cursor_invalid", "Indexed search continuation is invalid.")
+    return parsed["owner_content_after"]
+
+
+def _index_binding(batch: Mapping[str, Any]) -> dict[str, Any]:
+    return {"descriptor_authentication_commit": batch["descriptor_authentication_commit"],
+            "owner_content_index": deep_thaw(batch["owner_content_index"])}
+
+
+def _validate_indexed_binding(position: int | str | None, batch: Mapping[str, Any]) -> None:
+    if position is not None and position != 0:
+        # The outer root/delegated MAC already bound this exact position to its
+        # caller and source cut. Bootstrap search additionally binds the later
+        # descriptor-authentication cut; it never pretends that index existed
+        # at the historical source cut.
+        _indexed_position(position)
+        if json.loads(position)["index_binding"] != _index_binding(batch):
+            _error("mission_retrieval_cursor_invalid", "Indexed search descriptor binding changed.")
+
+
+def _seal_indexed_position(batch: Mapping[str, Any]) -> str:
+    return canonical_json_bytes({"owner_content_after": deep_thaw(batch["next_after"]),
+                                 "index_binding": _index_binding(batch)}).decode("utf-8")
+
+
+def _indexed_search_page(
+    service: Any, selection: Mapping[str, Any], *, cut: int,
+    position: int | str | None,
+) -> tuple[list[dict[str, Any]], str | None, bool]:
+    """Read only authenticated lexical candidates, then check the real strings.
+
+    Missing access is an explicit failure. This function deliberately has no
+    owner/capture scan fallback and does not change the default nine families.
+    """
+    from .owner_content_projection import project_root_capture_fields
+
+    batch = service._store.read_owner_content_search_page(
+        mission_id=service._mission_id,
+        projection_variant="root",
+        kinds=tuple(selection["kinds"]), fields=tuple(selection["fields"]),
+        query=str(selection["query"]), source_project_commit=cut,
+        revision_scope="current_at_cut", after=_indexed_position(position),
+        page_size=int(selection["page_size"]),
+    )
+    _validate_indexed_binding(position, batch)
+    result: list[dict[str, Any]] = []
+    folded = str(selection["query"]).casefold()
+    for candidate in batch["items"]:
+        reference = candidate["reference"]
+        kind, identity = str(reference["kind"]), str(reference["identity"])
+        if kind == "capture":
+            # The Store authenticates the complete cut-dependent metadata
+            # projection; captured artifact bodies are never searched here.
+            item = deep_thaw(candidate["capture_descriptor"])
+            values = project_root_capture_fields(item)
+        else:
+            owner = _owner(service, kind, identity, int(reference["revision"]))
+            if owner is None or owner.get("recovery_internal") is not None:
+                raise WorkspaceIntegrityError("indexed root source is outside its Mission")
+            if owner["reference"] != reference:
+                raise WorkspaceIntegrityError("indexed root source reference changed")
+            values = _search_fields(service, owner, list(selection["fields"]))
+            item = {"id": _ref_handle(reference), "kind": kind, "title": identity,
+                    "completeness": "preview", "trust_class": "semantic_owner_descriptor"}
+        matched = [field for field in selection["fields"]
+                   if folded in values[field].casefold()]
+        if not matched or sorted(matched) != sorted(candidate["matched_fields"]):
+            raise WorkspaceIntegrityError("owner content index differs from authenticated search projection")
+        item["match_provenance"] = [
+            {"field": field, "query": selection["query"]} for field in matched
+        ]
+        if kind != "capture":
+            value = values[matched[0]]
+            offset = value.casefold().find(folded)
+            item["preview"] = value[max(0, offset - 100):offset + len(folded) + 200]
+        result.append(item)
+    more = bool(batch["has_more"])
+    after = batch["next_after"]
+    if more and after is None:
+        raise WorkspaceIntegrityError("indexed root search lost its exact continuation")
+    sealed = _seal_indexed_position(batch) if more else None
+    return result, sealed, more
 
 
 def _discovery(service: Any, selection: Mapping[str, Any], facts: Mapping[str, Any], cut: int, checkpoint: Mapping[str, Any] | None) -> Iterator[dict[str, Any]]:
@@ -570,74 +660,9 @@ def _native_capture_descriptor(
     *,
     checkpoint: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
-    from .executive_orientation import failed_output_is_relevant
+    from .owner_content_capture import build_capture_descriptor
 
-    record = material["record"]
-    capture_id = str(material["capture_id"])
-    origin_commit = int(material["origin_project_commit"])
-    epoch = record["executive_epoch_id"]
-    terminal = material["terminal"]
-    terminal_kind = None if terminal is None else str(terminal["event_kind"])
-    terminal_commit = (
-        None if terminal is None else int(terminal["project_commit_no"])
-    )
-    baseline = 0 if checkpoint is None else int(checkpoint["project_commit_no"])
-    late = (
-        "unbound_to_epoch"
-        if epoch is None
-        else "epoch_not_terminal"
-        if terminal is None
-        else "at_or_before_terminal"
-        if origin_commit <= terminal_commit
-        else "after_failed_terminal"
-        if terminal_kind == "failed_before_checkpoint"
-        else "after_checkpoint_terminal"
-    )
-    artifacts = [
-        {
-            "handle": f"capture-artifact:{capture_id}#{item['ordinal']}",
-            "ordinal": int(item["ordinal"]),
-            "role": str(item["role"]),
-            "logical_name": str(item["logical_name"]),
-            "pending": bool(item["pending"]),
-        }
-        for item in material["artifacts"]
-    ]
-    pending = any(item["pending"] for item in artifacts)
-    lineage = service._native_capture_lineage(record)
-    root_thread = record.get("provenance", {}).get("root_thread_id")
-    if isinstance(root_thread, str) and root_thread:
-        lineage = {**(lineage or {}), "root_thread_id": root_thread}
-    return {
-        "id": _handle("capture", capture_id),
-        "kind": "capture",
-        "title": str(record["assignment_id"]),
-        "capture_kind": str(record["capture_kind"]),
-        "origin_epoch_id": epoch,
-        "origin_epoch_state": terminal_kind
-        or ("unbound_to_epoch" if epoch is None else "epoch_not_terminal"),
-        "late_classification": late,
-        "cut_relation": (
-            "no_checkpoint"
-            if checkpoint is None
-            else "at_or_before_latest_checkpoint"
-            if origin_commit <= baseline
-            else "after_latest_checkpoint"
-        ),
-        "pending_state": "current_pending" if pending else "fully_covered",
-        "native_lineage": lineage,
-        "artifacts": artifacts,
-        "failed_interval_or_late_output": failed_output_is_relevant(
-            capture_kind=str(record["capture_kind"]),
-            origin_commit=origin_commit,
-            terminal_kind=terminal_kind,
-            terminal_commit=terminal_commit,
-            baseline_commit=baseline,
-            pending=pending,
-        ),
-        "trust_class": "custody_descriptor",
-        "completeness": "descriptor",
-    }
+    return build_capture_descriptor(material, checkpoint=checkpoint)
 
 
 def _native_capture_candidates(
@@ -1276,6 +1301,13 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
         )
         if authority is None:
             _error("executive_epoch_unavailable", "No current Executive Epoch authorizes retrieval.")
+        if mode == "publication_result":
+            result = service._store.read_scientific_publication_result(
+                mission_id=service._mission_id, command_id=str(selection["command_id"]),
+            )
+            if result is None:
+                raise StaleCommandError("scientific publication result is absent from this Mission")
+            return deep_thaw(result)
         if mode == "read":
             return {"mode": mode, "purpose": selection["purpose"], "scope": {"basis": "exact_selection", "checkpoint_id": None, "selection": deep_thaw(selection)}, "completeness": "exhausted", "state": "present", "items": [_exact_read(service, value) for value in selection["ids"]], "next_cursor": None}
         query = _normalized(selection)
@@ -1311,7 +1343,9 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
             proof_fingerprint = hashlib.sha256(canonical_json_bytes(proof)).hexdigest()
             basis = "live_proof_attention"
         store_route = str(cut_profile["route"])
-        if mode == "checkpoint":
+        if mode == "search":
+            cursor_route = "authenticated_owner_content_index"
+        elif mode == "checkpoint":
             cursor_route = (
                 "checkpoint_compact_direct"
                 if checkpoint is not None
@@ -1347,7 +1381,11 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
         page: list[dict[str, Any]] = []
         more = False
         next_position: int | str | None = None
-        if native and mode in native_modes:
+        if mode == "search":
+            page, next_position, more = _indexed_search_page(
+                service, query, cut=cut, position=position,
+            )
+        elif native and mode in native_modes:
             horizon, seek = _native_position(position)
             if horizon is None:
                 horizon = deep_thaw(

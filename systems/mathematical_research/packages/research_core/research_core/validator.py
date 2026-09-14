@@ -293,7 +293,7 @@ def _schema_violations(
     root: Mapping[str, Any],
     location: str,
 ) -> list[tuple[str, str]]:
-    """Evaluate the JSON-Schema vocabulary used by Research State v2."""
+    """Evaluate the JSON-Schema vocabulary used by canonical research contracts."""
 
     violations: list[tuple[str, str]] = []
     reference = schema.get("$ref")
@@ -319,6 +319,15 @@ def _schema_violations(
         for branch in all_of:
             if isinstance(branch, Mapping):
                 violations.extend(_schema_violations(value, branch, root, location))
+
+    any_of = schema.get("anyOf")
+    if isinstance(any_of, list):
+        alternatives = [branch for branch in any_of if isinstance(branch, Mapping)]
+        if not any(
+            not _schema_violations(value, branch, root, location)
+            for branch in alternatives
+        ):
+            violations.append((location, "must match at least one schema alternative"))
 
     negation = schema.get("not")
     if isinstance(negation, Mapping) and not _schema_violations(
@@ -370,6 +379,9 @@ def _schema_violations(
             violations.extend(_schema_violations(value, consequence, root, location))
 
     if isinstance(value, Mapping):
+        minimum = schema.get("minProperties")
+        if isinstance(minimum, int) and len(value) < minimum:
+            violations.append((location, f"must contain at least {minimum} property/properties"))
         required = schema.get("required")
         if isinstance(required, list):
             for key in required:
@@ -377,9 +389,21 @@ def _schema_violations(
                     violations.append((location, f"missing required schema field: {key}"))
         properties = schema.get("properties")
         declared = properties if isinstance(properties, Mapping) else {}
-        if schema.get("additionalProperties") is False:
+        property_names = schema.get("propertyNames")
+        if isinstance(property_names, Mapping):
+            for key in value:
+                violations.extend(
+                    _schema_violations(key, property_names, root, f"{location}.{key}")
+                )
+        additional = schema.get("additionalProperties")
+        if additional is False:
             for key in sorted(set(value) - set(declared)):
                 violations.append((f"{location}.{key}", "unknown field under schema"))
+        elif isinstance(additional, Mapping):
+            for key in sorted(set(value) - set(declared)):
+                violations.extend(
+                    _schema_violations(value[key], additional, root, f"{location}.{key}")
+                )
         for key, child_schema in declared.items():
             if key in value and isinstance(child_schema, Mapping):
                 violations.extend(

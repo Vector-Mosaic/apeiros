@@ -19,7 +19,7 @@ from .candidate_revision import (
     candidate_a1_requirement,
     candidate_complete_target_claim,
     commit_candidate_revision,
-    prepare_candidate_revision_v3,
+    prepare_candidate_revision_v4,
     read_candidate_revision,
 )
 from .candidate_a1_triage import (
@@ -51,6 +51,7 @@ from .context_revision import (
     commit_context_revision,
     issue_context_revision,
     issue_context_revision_v2,
+    prepare_scientific_context_update,
     read_context_revision,
 )
 from .evidence_store import EvidenceCAS
@@ -1437,45 +1438,79 @@ class MissionInterface:
         self,
         candidate: Mapping[str, Any],
     ) -> tuple[Mapping[str, Any], ...]:
-        """Project only the transitive mathematical owner basis bound by Candidate."""
+        """Freeze exact owner containers, expanding only authored mathematical use."""
+
+        from .context_revision import context_reference_projection
 
         allowed_kinds = {"evidence", "context", "branch", "candidate"}
+        Use = tuple[OwnerRevisionRef, Mapping[str, Any] | None]
+
+        def use(
+            reference: OwnerRevisionRef,
+            selection: Mapping[str, Any] | None = None,
+        ) -> Use:
+            # An independently authored, unscoped Context reference is whole
+            # Context use, not permission to silently narrow that author's basis.
+            if reference.kind == "context" and selection is None:
+                selection = {"mode": "whole_context"}
+            return reference, selection
 
         def mathematical_outgoing(
             reference: OwnerRevisionRef,
             resolved: ResolvedOwnerRevision,
-        ) -> tuple[OwnerRevisionRef, ...]:
+            selection: Mapping[str, Any] | None = None,
+        ) -> tuple[Use, ...]:
+            document = resolved.validated_document
             if reference.kind == "candidate":
-                document = resolved.validated_document
                 rows = list(document.get("supporting_refs", ()))
                 for edge in document.get("argument_edges", ()):
                     rows.extend(edge["authority"].get("refs", ()))
                 return tuple(
-                    OwnerRevisionRef(
-                        kind=str(item["kind"]),
-                        identity=str(item["id"]),
-                        revision=int(item["revision"]),
-                        payload_sha256=str(item["digest_sha256"]),
+                    use(
+                        OwnerRevisionRef(
+                            kind=str(item["kind"]),
+                            identity=str(item["id"]),
+                            revision=int(item["revision"]),
+                            payload_sha256=str(item["digest_sha256"]),
+                        ),
+                        item.get("selection"),
                     )
                     for item in rows
                     if item["kind"] in allowed_kinds
                 )
+            if reference.kind == "context" and document.get("schema_version") == 3:
+                if selection is None:
+                    raise WorkspaceIntegrityError(
+                        "Candidate Context use lacks its authored selection"
+                    )
+                projected = context_reference_projection(
+                    document,
+                    purpose="mathematical_basis",
+                    treatment_ids=(
+                        selection["treatment_ids"]
+                        if selection["mode"] == "treatments"
+                        else None
+                    ),
+                    whole_context=selection["mode"] == "whole_context",
+                )
+                return tuple(
+                    use(
+                        owner_revision_ref_from_mapping(item["reference"]),
+                        item["selection"],
+                    )
+                    for item in projected
+                    if item["reference"]["kind"] in allowed_kinds
+                )
             if reference.kind == "branch":
                 return tuple(
-                    item
+                    use(item)
                     for item in self._direct_owner_refs(
-                        list(
-                            self._exact_references_in(
-                                resolved.validated_document.get("owner_refs", ())
-                            )
-                        )
+                        list(self._exact_references_in(document.get("owner_refs", ())))
                     )
                     if item.kind in allowed_kinds
                 )
             return tuple(
-                item
-                for item in resolved.outgoing_refs
-                if item.kind in allowed_kinds
+                use(item) for item in resolved.outgoing_refs if item.kind in allowed_kinds
             )
 
         root_reference = owner_revision_ref_from_mapping(candidate["reference"])
@@ -1488,35 +1523,47 @@ class MissionInterface:
                 raise WorkspaceIntegrityError(
                     "Candidate A1 differs from its exact retained owner"
                 )
-            pending = {
-                canonical_json_bytes(reference.to_mapping()): reference
-                for reference in mathematical_outgoing(
-                    root_reference,
-                    persisted_root,
+
+            def use_key(selected: Use) -> bytes:
+                reference, selection = selected
+                return canonical_json_bytes(
+                    {"reference": reference.to_mapping(), "selection": selection}
                 )
-                if reference != root_reference
+
+            pending = {
+                use_key(selected): selected
+                for selected in mathematical_outgoing(root_reference, persisted_root)
+                if selected[0] != root_reference
             }
             closure: dict[bytes, OwnerRevisionRef] = {}
-            root_key = canonical_json_bytes(root_reference.to_mapping())
+            resolved_owners: dict[bytes, ResolvedOwnerRevision] = {}
+            visited: set[bytes] = set()
             while pending:
-                key = min(pending)
-                reference = pending.pop(key)
-                if key in closure or key == root_key:
+                selected_key = min(pending)
+                reference, selection = pending.pop(selected_key)
+                if selected_key in visited or reference == root_reference:
                     continue
-                resolved = resolve_owner(reference)
-                if resolved.reference != reference:
-                    raise WorkspaceIntegrityError(
-                        "Candidate A1 mathematical basis differs from its exact owner"
-                    )
+                visited.add(selected_key)
+                key = canonical_json_bytes(reference.to_mapping())
+                resolved = resolved_owners.get(key)
+                if resolved is None:
+                    resolved = resolve_owner(reference)
+                    if resolved.reference != reference:
+                        raise WorkspaceIntegrityError(
+                            "Candidate A1 mathematical basis differs from its exact owner"
+                        )
+                    resolved_owners[key] = resolved
+                # The exact Context container remains frozen for authentication
+                # and reconstruction. Its unrelated treatments and non-reliance
+                # source roles do not thereby enter the mathematical premises.
                 closure[key] = reference
-                for nested in mathematical_outgoing(reference, resolved):
-                    nested_key = canonical_json_bytes(nested.to_mapping())
-                    if nested_key not in closure and nested_key != root_key:
+                for nested in mathematical_outgoing(reference, resolved, selection):
+                    nested_key = use_key(nested)
+                    if nested_key not in visited and nested[0] != root_reference:
                         pending[nested_key] = nested
             return tuple(
                 deep_freeze(closure[key].to_mapping()) for key in sorted(closure)
             )
-
         if int(self._store.read_metadata()["root_digest_version"]) != 6:
             return build(self._resolve_direct_checkpoint_owner)
 
@@ -1909,11 +1956,28 @@ class MissionInterface:
                 raise WorkspaceIntegrityError(
                     "Candidate A1 review basis differs from its grant"
                 )
+            scientific_context = (
+                reference["kind"] == "context"
+                and persisted["document"].get("schema_version") == 3
+            )
             items.append(
                 {
-                    "role": "candidate_authored_mathematical_basis",
+                    "role": (
+                        "frozen_context_source_container"
+                        if scientific_context
+                        else "candidate_authored_mathematical_basis"
+                    ),
                     "reference": deep_thaw(persisted["reference"]),
                     "document": deep_thaw(persisted["document"]),
+                    **({"mathematical_use": (
+                        "The frozen Candidate and transitive Context source selections "
+                        "determine the selected treatment use; only reliance-role sources "
+                        "expand the implicit mathematical basis. The complete exact "
+                        "Context body remains available for integrity, reconstruction, "
+                        "and scrutiny, not as an assertion that every treatment or "
+                        "reference is a premise. Independently authored Candidate "
+                        "references and objections retain their full scope."
+                    )} if scientific_context else {}),
                 }
             )
         page_size = int(request.get("page_size", 25))
@@ -2547,7 +2611,27 @@ class MissionInterface:
             )
             if owner["reference"] != item.to_payload():
                 raise WorkspaceIntegrityError("Admission source differs from frozen Case")
-            items.append({"role": "candidate_authored_mathematical_basis", "reference": deep_thaw(owner["reference"]), "document": deep_thaw(owner["document"])})
+            scientific_context = (
+                item.kind == "context" and owner["document"].get("schema_version") == 3
+            )
+            items.append({
+                "role": (
+                    "frozen_context_source_container"
+                    if scientific_context
+                    else "candidate_authored_mathematical_basis"
+                ),
+                "reference": deep_thaw(owner["reference"]),
+                "document": deep_thaw(owner["document"]),
+                **({"mathematical_use": (
+                    "The frozen Candidate and transitive Context source selections "
+                    "determine the selected treatment use; only reliance-role sources "
+                    "expand the implicit mathematical basis. The complete exact "
+                    "Context body remains available for integrity, reconstruction, "
+                    "and scrutiny, not as an assertion that every treatment or "
+                    "reference is a premise. Independently authored Candidate "
+                    "references and objections retain their full scope."
+                )} if scientific_context else {}),
+            })
         if grant["review_ref"] is not None:
             review_ref = AdmissionEvidenceRef.from_payload(grant["review_ref"])
             review = self._store.read_complete_claim_admission_review(review_ref)
@@ -2818,6 +2902,92 @@ class MissionInterface:
             "canonical_authority_digest": expected_canonical_authority_digest,
             "canonical_effect": "none",
             "mathematical_effect": "none",
+            "provider_effect": "none",
+        }
+
+    def bind_scientific_context_from_owner(
+        self,
+        *,
+        expected_mission_revision: int,
+        expected_mission_payload_sha256: str,
+        expected_canonical_authority_digest: str,
+        context_id: str,
+        expected_context_revision: int,
+        expected_context_payload_sha256: str,
+    ) -> Mapping[str, Any]:
+        """Bind one explicitly selected scientific Context while inactive.
+
+        This owner-only command is not an ordinary semantic operation. Its
+        identity depends only on immutable supplied preimages; the sole writer
+        checks custody, inactivity, same-scope v3 target and current heads in
+        its existing transaction. Exact replay returns the original Mission
+        revision, not a later head or a new claim of current runtime state.
+        """
+        command_basis = {
+            "schema_version": "mathematical_research.mission_scientific_context_binding_request.v1",
+            "project_id": self._store.project_id,
+            "mission_id": self._mission_id,
+            "expected_mission_revision": expected_mission_revision,
+            "expected_mission_payload_sha256": expected_mission_payload_sha256,
+            "expected_canonical_authority_digest": expected_canonical_authority_digest,
+            "context_id": context_id,
+            "expected_context_revision": expected_context_revision,
+            "expected_context_payload_sha256": expected_context_payload_sha256,
+        }
+        command_id = "owner-scientific-context-binding:" + hashlib.sha256(
+            canonical_json_bytes(command_basis)
+        ).hexdigest()
+        outcome = self._store.bind_mission_scientific_context(
+            mission_id=self._mission_id,
+            expected_head_revision=expected_mission_revision,
+            expected_head_payload_digest=expected_mission_payload_sha256,
+            context_id=context_id,
+            expected_context_revision=expected_context_revision,
+            expected_context_payload_digest=expected_context_payload_sha256,
+            expected_canonical_authority_digest=expected_canonical_authority_digest,
+            lease=self._writer_lease(),
+            command_id=command_id,
+            actor="rh-mission-owner-scientific-context-binding",
+        )
+        if len(outcome.changed_heads) != 1:
+            raise WorkspaceIntegrityError(
+                "Scientific Context binding must have exactly one committed Mission revision"
+            )
+        target = self._store.get_revision(outcome.changed_heads[0])
+        if (
+            target is None
+            or target.reference.object_id != TypedWorkspaceId(
+                IdentityKind.MISSION, self._mission_id
+            )
+            or target.payload.get("scientific_context_id") != context_id
+        ):
+            raise WorkspaceIntegrityError(
+                "Committed scientific Context binding result is absent or inconsistent"
+            )
+        return {
+            "schema_version": "mathematical_research.mission_scientific_context_binding_result.v1",
+            "project_id": self._store.project_id,
+            "mission_id": self._mission_id,
+            "idempotent": outcome.replayed,
+            "source_mission_ref": {
+                "revision": expected_mission_revision,
+                "payload_sha256": expected_mission_payload_sha256,
+            },
+            "target_mission_ref": {
+                "revision": target.reference.revision,
+                "payload_sha256": target.payload_digest,
+            },
+            "scientific_context_ref": {
+                "kind": "context",
+                "identity": context_id,
+                "revision": expected_context_revision,
+                "payload_sha256": expected_context_payload_sha256,
+            },
+            "project_commit": outcome.project_commit,
+            "canonical_authority_digest": expected_canonical_authority_digest,
+            "canonical_effect": "none",
+            "mathematical_effect": "none",
+            "strategy_effect": "none",
             "provider_effect": "none",
         }
 
@@ -3203,12 +3373,15 @@ class MissionInterface:
     def _candidate_owner_reference(reference: Mapping[str, Any]) -> Mapping[str, Any]:
         if reference["kind"] not in {"evidence", "context", "branch", "candidate"}:
             raise ValueError("Candidate references must identify an interpreted owner")
-        return {
+        result = {
             "kind": reference["kind"],
             "id": reference["identity"],
             "revision": reference["revision"],
             "digest_sha256": reference["payload_sha256"],
         }
+        if "selection" in reference:
+            result["selection"] = deep_thaw(reference["selection"])
+        return result
 
     @staticmethod
     def _candidate_genealogy_reference(
@@ -3568,107 +3741,59 @@ class MissionInterface:
             "edge_provenance": [],
         }
 
-    def _historical_current_frontier_at_cut(
-        self,
-        *,
-        project_commit_cut: int,
-    ) -> tuple[Mapping[str, Any], ...]:
-        """Project current semantic frontier owners at the grant's exact cut."""
+    def _historical_assignment_ground(
+        self, context: Mapping[str, Any], *, project_commit_cut: int,
+        source_families: Sequence[str],
+    ) -> tuple[tuple[Mapping[str, Any], ...], tuple[str, ...]]:
+        """Expose the authored assignment, never an automatic whole frontier.
 
-        with self._store.direct_recovery_read_scope():
-            facts = self._store.read_direct_recovery_facts(
-                cut_project_commit=project_commit_cut,
-            )
-            return self._materialize_historical_current_frontier(facts)
-
-    def _materialize_historical_current_frontier(
-        self,
-        facts: Mapping[str, Any],
-    ) -> tuple[Mapping[str, Any], ...]:
-        """Materialize one fixed-cut frontier while its read snapshot is held."""
-
+        The exact advisory Context chooses necessary definitions, qualifications
+        and opportunity comparisons. It does not bound subsequent discovery to
+        those already-known relationships. Wider current heads remain available
+        through descriptor-first current_at_cut inventory and exact reads.
+        """
+        selected = {
+            canonical_json_bytes(item["reference"]): item["reference"]
+            for field in ("indispensable_ground", "owner_source_references")
+            for item in context[field]
+        }
         items: list[Mapping[str, Any]] = []
-        strategies: list[Any] = []
-        branches: list[Any] = []
-        candidate_refs: list[Mapping[str, Any]] = []
-        for head in facts["head_history"]:
-            kind = str(head["kind"])
-            revision = head["at_cut_revision"]
-            if kind not in {"branch", "candidate", "strategy"} or revision is None:
-                continue
-            identity = str(head["identity"])
-            record_id = f"{kind}:{identity}@{int(revision)}"
-            try:
-                readable = self._direct_readable_item(record_id)
-                if kind == "strategy":
-                    persisted = read_strategy_revision(
-                        self._store,
-                        mission_id=self._mission_id,
-                        strategy_id=identity,
-                        revision=int(revision),
-                    )
-                    strategies.append(persisted)
-                elif kind == "branch":
-                    persisted = read_branch_revision(
-                        self._store,
-                        mission_id=self._mission_id,
-                        branch_id=identity,
-                        revision=int(revision),
-                    )
-                    branches.append(persisted)
-                else:
-                    persisted = read_candidate_revision(
-                        self._store,
-                        mission_id=self._mission_id,
-                        candidate_id=identity,
-                        revision=int(revision),
-                    )
-                    candidate_refs.append(
-                        {
-                            "kind": "candidate",
-                            "identity": identity,
-                            "revision": persisted.revision,
-                            "payload_sha256": persisted.payload_digest,
-                        }
-                    )
-            except (StaleCommandError, ValueError) as exc:
-                if "another Mission" in str(exc) or "absent from Mission" in str(exc):
+        omissions: list[str] = []
+        with self._store.direct_recovery_read_scope():
+            for key in sorted(selected):
+                reference = selected[key]
+                record_id = (f"{reference['kind']}:{reference['identity']}"
+                             f"@{reference['revision']}")
+                try:
+                    family = self._historical_source_family(record_id)
+                except ValueError:
+                    family = None
+                if family is None or family not in source_families:
+                    # Advisory Context current ground can include Mission or
+                    # Session, neither a delegated historical source family.
+                    # Retain its exact authored selector in the orientation,
+                    # but never use that authorship to widen a read grant.
+                    reason = ("not a delegated historical source family" if family is None
+                              else "outside this grant's source families")
+                    omissions.append(f"Assignment body {record_id} is withheld: {reason}; its exact authored selector is retained.")
                     continue
-                raise
-            if readable is not None:
-                items.append(readable)
-
-        if len(strategies) == 1:
-            strategy = strategies[0]
-            incorporated = {
-                canonical_json_bytes(item)
-                for item in self._exact_references_in(strategy.record.document)
-            }
-            frontier_refs = [branch.to_reference() for branch in branches]
-            frontier_refs.extend(candidate_refs)
-            portfolio = derive_opportunity_portfolio(
-                strategy=strategy,
-                branch_heads=branches,
-                unincorporated_owner_refs=[
-                    item
-                    for item in frontier_refs
-                    if canonical_json_bytes(item) not in incorporated
-                ],
-            )
-            items.append(
-                {
-                    "id": "view:opportunity-portfolio",
-                    "kind": "opportunity_portfolio_view",
-                    "title": "Current opportunity portfolio at the fixed cut",
-                    "readable_content": _readable_content(portfolio),
-                    "completeness": "structured_view",
-                }
-            )
-        if not items:
-            raise WorkspaceIntegrityError(
-                "historical advisory Context has no current frontier at its fixed cut"
-            )
-        return tuple(sorted(items, key=lambda item: str(item["id"])))
+                record = self._store.read_retained_history_record(
+                    source_family=family, identity=str(reference["identity"]),
+                    revision=int(reference["revision"]),
+                    cut_project_commit=project_commit_cut,
+                )
+                if record is None:
+                    raise MissionInterfaceError(
+                        "historical_read_material_unavailable",
+                        f"Assignment ground {record_id!r} is unavailable at its grant cut.",
+                    )
+                item = self._historical_item_from_record(record, include_raw_body=False)
+                if item is None:
+                    raise WorkspaceIntegrityError("assignment ground crosses Mission custody")
+                # _READABLE_ITEM is a deliberately smaller orientation shape.
+                items.append({name: item[name] for name in
+                              ("id", "kind", "title", "readable_content", "completeness")})
+        return tuple(items), tuple(omissions)
 
     def _historical_authoritative_document(self, record_id: str) -> Any:
         """Read exact retained meaning for relationship extraction only."""
@@ -3772,6 +3897,7 @@ class MissionInterface:
         relationship_kinds: Sequence[str],
         *,
         authoritative_document: Any | None = None,
+        sort_result: bool = True,
     ) -> tuple[Mapping[str, Any], ...]:
         allowed = set(relationship_kinds)
         source_id = str(item["id"])
@@ -3818,12 +3944,12 @@ class MissionInterface:
                     target_kind = str(value["kind"])
                     target_identity = str(value["identity"])
                     target_revision = int(value["revision"])
-                elif reference_keys == {
+                elif reference_keys in ({
                     "kind",
                     "id",
                     "revision",
                     "digest_sha256",
-                }:
+                }, {"kind", "id", "revision", "digest_sha256", "selection"}):
                     # Candidate v2 stores exact interpreted-owner references in
                     # this closed shape. Other authoritative owners may retain
                     # the same exact reference without changing its kind.
@@ -3884,7 +4010,29 @@ class MissionInterface:
                 for index, nested in enumerate(value):
                     visit(nested, f"{path}/{index}")
 
-        visit(document, "")
+        if (
+            source_kind == "context" and isinstance(document, Mapping)
+            and document.get("schema_version") == 3
+        ):
+            # Discovery follows authored scientific source uses, including
+            # recognition and history, but not observed-head-only concurrency.
+            # The source path retains the exact treatment selection and roles
+            # in the authoritative Context; these edges assert no theorem use.
+            from .context_revision import context_reference_projection
+
+            permitted = {
+                canonical_json_bytes(edge["reference"])
+                for edge in context_reference_projection(
+                    document, purpose="discovery", whole_context=True,
+                )
+            }
+            for treatment_id, treatment in document["treatments"].items():
+                escaped = str(treatment_id).replace("~", "~0").replace("/", "~1")
+                for index, source in enumerate(treatment["sources"]):
+                    if canonical_json_bytes(source["reference"]) in permitted:
+                        visit(source["reference"], f"/treatments/{escaped}/sources/{index}/reference")
+        else:
+            visit(document, "")
         if source_kind == "capture-annotation" and isinstance(document, Mapping):
             capture_id = document.get("capture_id")
             if isinstance(capture_id, str) and capture_id:
@@ -3913,7 +4061,7 @@ class MissionInterface:
                     f"capture:{capture_id}",
                     "/capture_id",
                 )
-        return tuple(edges[key] for key in sorted(edges))
+        return tuple(edges[key] for key in sorted(edges)) if sort_result else tuple(edges.values())
 
     def execute_delegated_read(
         self,
@@ -3935,6 +4083,7 @@ class MissionInterface:
         operation = str(parsed["operation"])
         semantic_input = deep_thaw(parsed["input"])
 
+        revision_scope = str(semantic_input.get("revision_scope", "retained_history"))
         if operation == ORIENT:
             mode = "orient"
             query_mode = "history_inventory"
@@ -4049,6 +4198,9 @@ class MissionInterface:
                     }
                 )
 
+        if query_mode in {"history_inventory", "history_search"}:
+            normalized_query["revision_scope"] = revision_scope
+
         if include_raw_bodies and validated_grant["raw_body_policy"] != (
             "allow_untrusted_material"
         ):
@@ -4114,15 +4266,31 @@ class MissionInterface:
             "limits": list(advisory_scope["coverage_limits"]),
         }
         if operation == ORIENT:
+            coverage["meaning"] = (
+                "Assignment-shaped exact scientific ground at the grant cut, not a current-frontier "
+                "or retained-history inventory. The authorized families remain available through "
+                "explicit paged inventory, content search and exact reads; no global coverage is asserted."
+            )
+        elif query_mode in {"history_inventory", "history_search"} and revision_scope == "current_at_cut":
+            coverage["meaning"] = (
+                "Deterministic pagination of the authorized current heads and immutable origins "
+                "at the fixed grant cut, not all retained revisions. Exhausting these pages "
+                "establishes only the selected current-at-cut query boundary, not mathematical completeness."
+            )
+        if operation == ORIENT:
             def current_reference(reference: Mapping[str, Any]) -> Mapping[str, Any]:
                 return {
                     "id": f"{reference['kind']}:{reference['identity']}",
                     "revision": int(reference["revision"]),
                 }
 
-            current_frontier = self._historical_current_frontier_at_cut(
+            assignment_ground, assignment_omissions = self._historical_assignment_ground(
+                context,
                 project_commit_cut=int(validated_grant["project_commit_cut"]),
+                source_families=requested_families,
             )
+            coverage["limits"].extend(assignment_omissions)
+            mission_purpose = self._require_mission()["purpose"]
             return _semantic_result(
                 operation,
                 result={
@@ -4138,6 +4306,9 @@ class MissionInterface:
                     ),
                     "coverage": coverage,
                     "orientation": {
+                        "schema_version": "mathematical_research.historical_orientation.v2",
+                        "mission_purpose": str(mission_purpose["objective"]),
+                        "proof_boundary": str(mission_purpose["proof_standard"]),
                         "context_id": str(validated_grant["context"]["id"]),
                         "context_revision": int(
                             validated_grant["context"]["revision"]
@@ -4180,11 +4351,11 @@ class MissionInterface:
                         "coverage_limits": list(
                             advisory_scope["coverage_limits"]
                         ),
-                        "current_frontier": [
-                            deep_thaw(item) for item in current_frontier
+                        "assignment_ground": [
+                            deep_thaw(item) for item in assignment_ground
                         ],
                         "retrieval_routes": [
-                            "history_inventory: page the authorized retained handles at the fixed cut",
+                            "history_inventory: page authorized retained handles; revision_scope=current_at_cut explicitly selects current-head descriptors at the same fixed cut",
                             "history_search: search authorized id, title, content, or explicit relationships",
                             "history_read: read exact returned handles with grant-bounded raw treatment",
                             "history_traverse: follow one hop of explicit retained relationships",
@@ -4199,31 +4370,8 @@ class MissionInterface:
             root6_history = (
                 int(self._store.read_metadata()["root_digest_version"]) == 6
             )
-            exact_selector_fast_path = True
-            if query_mode in {"history_read", "history_traverse"}:
-                for requested_id in requested_ids:
-                    try:
-                        _kind, _identity, requested_revision = (
-                            self._parse_retrieval_id(requested_id)
-                        )
-                        requested_family = self._historical_source_family(
-                            requested_id
-                        )
-                    except ValueError:
-                        exact_selector_fast_path = False
-                        break
-                    if (
-                        requested_family
-                        not in {"captures", "capture_artifacts"}
-                        and requested_revision is None
-                    ):
-                        # Preserve the legacy bare-selector contract through the
-                        # exhaustive compatibility route.  Only exact handles
-                        # claim the root6 route-local fast path.
-                        exact_selector_fast_path = False
-                        break
 
-            if root6_history and query_mode == "history_inventory" and (
+            if root6_history and query_mode == "history_inventory" and revision_scope == "retained_history" and (
                 position == 0 or isinstance(position, str)
             ):
                 after: Mapping[str, Any] | None = None
@@ -4290,94 +4438,80 @@ class MissionInterface:
                     },
                 )
 
-            if root6_history and query_mode == "history_search" and (
-                position == 0 or isinstance(position, str)
+            if query_mode == "history_search" or (
+                query_mode == "history_inventory" and revision_scope == "current_at_cut"
             ):
-                scan_after: Mapping[str, Any] | None = None
-                if isinstance(position, str):
-                    try:
-                        _kind, after_identity, after_revision = (
-                            self._parse_retrieval_id(position)
-                        )
-                        after_family = self._historical_source_family(position)
-                    except ValueError as exc:
-                        raise MissionInterfaceError(
-                            "historical_read_cursor_invalid",
-                            "Historical search continuation is malformed.",
-                        ) from exc
-                    scan_after = {
-                        "source_family": after_family,
-                        "identity": after_identity,
-                        "revision": after_revision,
-                    }
-                folded_query = search_query.casefold()
-                page: list[Mapping[str, Any]] = []
-                last_returned_record: Mapping[str, Any] | None = None
-                more = False
-                while True:
-                    batch = self._store.read_retained_history_page(
-                        source_families=requested_families,
-                        cut_project_commit=int(
-                            validated_grant["project_commit_cut"]
-                        ),
-                        after=scan_after,
-                        limit=max(32, page_size + 1),
+                from .mission_retrieval import (
+                    _indexed_position, _seal_indexed_position, _validate_indexed_binding,
+                )
+                from .owner_content_projection import (
+                    DELEGATED_FAMILY_KINDS, project_delegated_fields,
+                )
+
+                options = {
+                    "mission_id": self._mission_id,
+                    "projection_variant": "delegated",
+                    "kinds": tuple(DELEGATED_FAMILY_KINDS[family] for family in requested_families),
+                    "source_project_commit": int(validated_grant["project_commit_cut"]),
+                    "revision_scope": revision_scope,
+                    "after": _indexed_position(position),
+                    "page_size": page_size,
+                }
+                if query_mode == "history_search":
+                    batch = self._store.read_owner_content_search_page(
+                        **options, fields=requested_fields, query=search_query,
                     )
-                    for record in batch["records"]:
-                        item = self._historical_item_from_record(
-                            record,
-                            include_raw_body=False,
-                        )
-                        if item is None:
-                            continue
-                        authoritative = (
-                            self._historical_authoritative_document(
-                                self._historical_record_id(record)
-                            )
-                            if "relationships" in requested_fields
-                            else None
-                        )
-                        field_values = {
-                            "id": str(item["id"]),
-                            "title": str(item["title"]),
-                            "content": str(item["readable_content"]),
-                            "relationships": (
-                                ""
-                                if authoritative is None
-                                else canonical_json_bytes(
-                                    self._historical_explicit_edges(
-                                        item,
-                                        HISTORICAL_RELATIONSHIP_KINDS,
-                                        authoritative_document=authoritative,
-                                    )
-                                ).decode("utf-8")
-                            ),
-                        }
-                        matches = [
-                            {"field": field, "query": search_query}
-                            for field in requested_fields
-                            if folded_query in field_values[field].casefold()
-                        ]
-                        if not matches:
-                            continue
-                        if len(page) == page_size:
-                            more = True
-                            break
-                        page.append(
-                            {**deep_thaw(item), "match_provenance": matches}
-                        )
-                        last_returned_record = record
-                    if more or batch["next_after"] is None:
-                        break
-                    scan_after = batch["next_after"]
-                next_cursor = None
-                if more:
-                    assert last_returned_record is not None
-                    next_cursor = self._store.issue_historical_read_cursor(
-                        grant_id=str(validated_grant["grant_id"]),
-                        scope=cursor_scope,
-                        position=self._historical_record_id(last_returned_record),
+                else:
+                    batch = self._store.read_owner_content_inventory_page(**options)
+                _validate_indexed_binding(position, batch)
+                page = []
+                for candidate in batch["items"]:
+                    reference = candidate["reference"]
+                    kind, identity = str(reference["kind"]), str(reference["identity"])
+                    record_id = f"{kind}:{identity}"
+                    if kind not in {"capture", "capture-artifact"}:
+                        record_id += f"@{reference['revision']}"
+                    if query_mode == "history_inventory":
+                        # No candidate bodies are read until explicitly asked.
+                        page.append({
+                            "id": record_id, "kind": kind, "title": identity,
+                            "readable_content": _readable_content({
+                                "id": record_id, "revision_scope": revision_scope,
+                                "project_commit_cut": int(validated_grant["project_commit_cut"]),
+                            }),
+                            "completeness": "descriptor",
+                            "trust_class": self._historical_trust_class(kind),
+                            "match_provenance": [], "edge_provenance": [],
+                        })
+                        continue
+                    record = self._store.read_retained_history_record(
+                        source_family=self._historical_source_family(record_id),
+                        identity=identity,
+                        revision=None if kind in {"capture", "capture-artifact"} else int(reference["revision"]),
+                        cut_project_commit=int(validated_grant["project_commit_cut"]),
                     )
+                    if record is None:
+                        raise WorkspaceIntegrityError("indexed historical source is unavailable at its authenticated cut")
+                    item = self._historical_item_from_record(record, include_raw_body=False)
+                    if item is None:
+                        raise WorkspaceIntegrityError("indexed historical source crosses Mission custody")
+                    field_values = project_delegated_fields(
+                        item, authoritative_document=self._historical_authoritative_document(record_id),
+                    )
+                    matched = [field for field in requested_fields
+                               if search_query.casefold() in field_values[field].casefold()]
+                    if not matched or sorted(matched) != sorted(candidate["matched_fields"]):
+                        raise WorkspaceIntegrityError("historical content index differs from authenticated search projection")
+                    page.append({**deep_thaw(item), "match_provenance": [
+                        {"field": field, "query": search_query} for field in matched
+                    ]})
+                more = bool(batch["has_more"])
+                if more and batch["next_after"] is None:
+                    raise WorkspaceIntegrityError("historical indexed access lost its continuation")
+                next_cursor = (self._store.issue_historical_read_cursor(
+                    grant_id=str(validated_grant["grant_id"]), scope=cursor_scope,
+                    position=_seal_indexed_position(batch),
+                ) if more else None)
                 return _semantic_result(
                     operation,
                     result={
@@ -4398,7 +4532,6 @@ class MissionInterface:
 
             if (
                 root6_history
-                and exact_selector_fast_path
                 and query_mode in {"history_read", "history_traverse"}
             ):
                 cut = int(validated_grant["project_commit_cut"])
@@ -4457,8 +4590,22 @@ class MissionInterface:
                         page.append(item)
                     next_cursor = None
                 else:
+                    from heapq import nsmallest
+
+                    after_target = ""
+                    if position != 0:
+                        try:
+                            decoded = loads_strict_json(position) if isinstance(position, str) else None
+                        except (TypeError, ValueError):
+                            decoded = None
+                        if (not isinstance(decoded, Mapping)
+                            or set(decoded) != {"target_after"}
+                            or not isinstance(decoded["target_after"], str)):
+                            raise MissionInterfaceError(
+                                "historical_read_cursor_invalid", "Historical traversal continuation is invalid.",
+                            )
+                        after_target = decoded["target_after"]
                     target_edges: dict[str, list[Mapping[str, Any]]] = {}
-                    target_items: dict[str, Mapping[str, Any]] = {}
                     for requested_id in requested_ids:
                         source_record = exact_record(requested_id, required=True)
                         assert source_record is not None
@@ -4479,43 +4626,35 @@ class MissionInterface:
                             source,
                             relationship_kinds,
                             authoritative_document=authoritative,
+                            sort_result=False,
                         ):
                             target_id = str(edge["target_id"])
-                            target_record = exact_record(target_id, required=False)
-                            if target_record is None:
-                                continue
-                            resolved_target_id = self._historical_record_id(
-                                target_record
-                            )
-                            target = target_items.get(resolved_target_id)
-                            if target is None:
-                                target = self._historical_item_from_record(
-                                    target_record,
-                                    include_raw_body=False,
-                                )
-                                if target is None:
-                                    continue
-                                target_items[resolved_target_id] = target
-                            target_edges.setdefault(resolved_target_id, []).append(edge)
-                    selected_items = [
-                        {
-                            **deep_thaw(target_items[target_id]),
-                            "edge_provenance": sorted(
-                                target_edges[target_id],
-                                key=canonical_json_bytes,
-                            ),
-                        }
-                        for target_id in sorted(target_edges)
-                    ]
-                    page = selected_items[position : position + page_size]
-                    next_position = position + len(page)
+                            if target_id > after_target:
+                                target_edges.setdefault(target_id, []).append(edge)
+                    # Select the next keys before authenticating/loading target
+                    # bodies. The bounded heap does not sort all targets for
+                    # every page. Source-owner parsing remains proportional to
+                    # the explicitly selected source documents, not the corpus.
+                    selected_targets = nsmallest(page_size + 1, target_edges)
+                    page = []
+                    for target_id in selected_targets[:page_size]:
+                        target_record = exact_record(target_id, required=False)
+                        if target_record is None:
+                            continue
+                        target = self._historical_item_from_record(target_record, include_raw_body=False)
+                        if target is not None:
+                            page.append({**deep_thaw(target), "edge_provenance": sorted(
+                                target_edges[target_id], key=canonical_json_bytes,
+                            )})
                     next_cursor = (
                         None
-                        if next_position >= len(selected_items)
+                        if len(selected_targets) <= page_size
                         else self._store.issue_historical_read_cursor(
                             grant_id=str(validated_grant["grant_id"]),
                             scope=cursor_scope,
-                            position=next_position,
+                            position=canonical_json_bytes({
+                                "target_after": selected_targets[page_size - 1],
+                            }).decode("utf-8"),
                         )
                     )
                 return _semantic_result(
@@ -5114,6 +5253,12 @@ class MissionInterface:
                     result={"orientation": self.executive_orientation()},
                 )
             if operation == RECORD_CONTEXT:
+                if semantic_input.get("mode") == "scientific":
+                    publication = self._publish_scientific_context(
+                        authority=authority, continuation=semantic_input,
+                        request_binding={"operation": RECORD_CONTEXT, "input": semantic_input},
+                    )
+                    return _semantic_result(operation, result=publication)
                 material = list(semantic_input.get("material", ()))
                 context_dependencies = list(
                     semantic_input.get("dependencies", ())
@@ -5175,6 +5320,8 @@ class MissionInterface:
                     expected_revision = None
                     expected_digest = None
                 else:
+                    if prior.record.document.get("schema_version") == 3:
+                        raise ValueError("legacy record_context cannot replace a scientific Context; use mode scientific")
                     expected_revision = prior.revision
                     expected_digest = prior.payload_digest
 
@@ -5411,6 +5558,13 @@ class MissionInterface:
             list(semantic_input.get("supporting_refs", ())),
             allowed_kinds=frozenset({"evidence", "context", "branch", "candidate"}),
         )
+        supporting = [
+            {**reference, "selection": deep_thaw(selector["selection"])}
+            if "selection" in selector else reference
+            for reference, selector in zip(
+                supporting, semantic_input.get("supporting_refs", ()), strict=True
+            )
+        ]
         dependencies = self._merge_dependency_heads(
             dependencies, selected_dependencies
         )
@@ -5436,7 +5590,13 @@ class MissionInterface:
             edge_authority = {"class": edge["authority"]["class"]}
             if edge_refs:
                 edge_authority["refs"] = [
-                    self._candidate_owner_reference(item) for item in edge_refs
+                    self._candidate_owner_reference(
+                        {**item, "selection": deep_thaw(selector["selection"])}
+                        if "selection" in selector else item
+                    )
+                    for item, selector in zip(
+                        edge_refs, edge["authority"].get("refs", ()), strict=True
+                    )
                 ]
             argument_edges.append(
                 {
@@ -5524,7 +5684,7 @@ class MissionInterface:
             ]
         if genealogy:
             candidate_kwargs["genealogy"] = genealogy
-        record = prepare_candidate_revision_v3(
+        record = prepare_candidate_revision_v4(
             authority=authority,
             candidate_id=candidate_id,
             proposal_kind=semantic_input["proposal_kind"],
@@ -5701,10 +5861,90 @@ class MissionInterface:
             },
         )
 
-    def _execute_semantic_synthesis(
-        self, parsed: Mapping[str, Any], authority: Any
+    def _scientific_publication_identity(
+        self, authority: DirectExecutiveEpochAuthority, request_binding: Mapping[str, Any],
+    ) -> tuple[str, str]:
+        digest = hashlib.sha256(canonical_json_bytes({
+            "mission_id": self._mission_id, "executive_epoch_id": authority.executive_epoch_id,
+            "request": request_binding,
+        })).hexdigest()
+        return f"scientific-publication:{digest}", digest
+
+    def _scientific_publication_replay(
+        self, authority: DirectExecutiveEpochAuthority, request_binding: Mapping[str, Any],
+    ) -> Mapping[str, Any] | None:
+        command_id, digest = self._scientific_publication_identity(authority, request_binding)
+        return self._store.read_scientific_publication_result(
+            mission_id=self._mission_id, command_id=command_id, request_sha256=digest,
+        )
+
+    def _paired_evidence_preimage(self, request: Mapping[str, Any], evidence_id: str) -> Any:
+        """Use the authored exact preimage, including explicit creation absence."""
+        from .context_revision import context_reference_key
+        if "expected_head" not in request:
+            raise ValueError("paired Evidence requires explicit expected_head (null for creation)")
+        expected = request["expected_head"]
+        if expected is None:
+            return None
+        kind, identity, revision, digest = context_reference_key(expected)
+        if kind != "evidence" or identity != evidence_id:
+            raise ValueError("paired Evidence expected_head names another owner")
+        previous = read_evidence_meaning(self._store, evidence_id=evidence_id, revision=revision)
+        if previous.payload_digest != digest or previous.evidence.subject.get("mission_id") != self._mission_id:
+            raise StaleCommandError("paired Evidence frozen preimage differs or belongs to another Mission")
+        return previous
+
+    def _publish_scientific_context(
+        self, *, authority: DirectExecutiveEpochAuthority,
+        continuation: Mapping[str, Any], request_binding: Mapping[str, Any],
+        evidence: Any = None,
     ) -> Mapping[str, Any]:
-        semantic_input = parsed["input"]
+        replay = self._scientific_publication_replay(authority, request_binding)
+        if replay is not None:
+            return replay
+        command_id, digest = self._scientific_publication_identity(authority, request_binding)
+        this_evidence = None
+        if evidence is not None:
+            this_evidence = {"kind": "evidence", "identity": evidence.evidence_id,
+                             "revision": evidence.revision, "payload_sha256": evidence.payload_digest}
+            if evidence.expected_head_revision is not None:
+                prior = read_evidence_meaning(self._store, evidence_id=evidence.evidence_id,
+                                              revision=evidence.expected_head_revision)
+                if prior.payload_digest != evidence.expected_head_payload_digest:
+                    raise StaleCommandError("paired Evidence frozen preimage digest differs")
+                if _same_evidence_meaning(prior, evidence):
+                    this_evidence = {"kind": "evidence", "identity": prior.evidence_id,
+                                     "revision": prior.revision, "payload_sha256": prior.payload_digest}
+        updates = []
+        for update in continuation["updates"]:
+            expected = update["expected_head"]
+            previous = None
+            if expected is not None:
+                previous = read_context_revision(self._store, context_id=str(expected["identity"]),
+                                                  revision=int(expected["revision"]))
+            updates.append(prepare_scientific_context_update(
+                authority=authority, update=update, previous=previous,
+                this_evidence_reference=this_evidence,
+            ))
+        outcome = self._store.commit_scientific_context_publication(
+            executive_epoch_id=authority.executive_epoch_id, mission_id=self._mission_id,
+            updates=tuple(updates), exposure_required=continuation["exposure_required"],
+            evidence=evidence, request_sha256=digest,
+            lease=self._writer_lease(), command_id=command_id, actor=_ACTOR,
+            expected_canonical_authority_digest=authority.canonical_authority_digest,
+        )
+        result = self._store.read_scientific_publication_result(
+            mission_id=self._mission_id, command_id=command_id, request_sha256=digest,
+            replayed=outcome.replayed,
+        )
+        if result is None:
+            raise WorkspaceIntegrityError("committed scientific publication has no exact acknowledgement")
+        return result
+
+    def _prepare_semantic_synthesis_inputs(
+        self, semantic_input: Mapping[str, Any],
+    ) -> tuple[Any, ...]:
+        """Freeze a relation's selected inputs once, before publishing a member."""
         exact_inputs, dependency_heads = self._resolve_owner_selectors(
             list(semantic_input["inputs"]),
             allowed_kinds=frozenset({"evidence", "candidate"}),
@@ -5751,13 +5991,43 @@ class MissionInterface:
         }
         if exact_dependencies:
             relation["dependencies"] = exact_dependencies
+        return exact_inputs, exact_dependencies, dependency_heads, interpreted_inputs, relation
+
+    def _execute_semantic_synthesis(
+        self, parsed: Mapping[str, Any], authority: Any
+    ) -> Mapping[str, Any]:
+        semantic_input = parsed["input"]
         records: list[Mapping[str, Any]] = []
         rejections: list[Mapping[str, Any]] = []
         request_digest = hashlib.sha256(canonical_json_bytes(parsed)).hexdigest()
+        common_request = {key: value for key, value in semantic_input.items() if key != "consequences"}
+        frozen_relation: tuple[Any, ...] | None = None
         for index, consequence in enumerate(
             semantic_input.get("consequences", ())
         ):
             try:
+                if consequence["kind"] == "evidence":
+                    from .mission_operation_contract import validate_evidence_consequence_input
+                    validate_evidence_consequence_input(consequence)
+                continuation = consequence.get("scientific_continuation")
+                publication_request = {"operation": SYNTHESIZE, "relation": common_request,
+                                       "consequence": consequence}
+                if continuation is not None:
+                    # This lookup precedes all unsuffixed-current resolution.
+                    # The existing sealed outcome identifies the originally
+                    # frozen mathematical inputs even after their heads move.
+                    replay = self._scientific_publication_replay(authority, publication_request)
+                    if replay is not None:
+                        reference = replay["evidence_reference"]
+                        if reference is None:
+                            raise WorkspaceIntegrityError("paired synthesis replay lost its Evidence")
+                        records.append({"record_id": self._record_id("evidence", reference["identity"]),
+                                        "revision": reference["revision"],
+                                        "semantic_summary": str(consequence["statement"]), "publication": replay})
+                        continue
+                if frozen_relation is None:
+                    frozen_relation = self._prepare_semantic_synthesis_inputs(semantic_input)
+                exact_inputs, exact_dependencies, dependency_heads, interpreted_inputs, relation = frozen_relation
                 if consequence["kind"] == "evidence":
                     evidence_kind, evidence_id = self._parse_record_id(
                         consequence["evidence_id"]
@@ -5766,12 +6036,15 @@ class MissionInterface:
                         raise ValueError(
                             "synthesis Evidence consequence must identify Evidence"
                         )
-                    try:
-                        current = read_evidence_meaning(
-                            self._store, evidence_id=evidence_id
-                        )
-                    except StaleCommandError:
-                        current = None
+                    if continuation is not None:
+                        current = self._paired_evidence_preimage(consequence, evidence_id)
+                    else:
+                        try:
+                            current = read_evidence_meaning(
+                                self._store, evidence_id=evidence_id
+                            )
+                        except StaleCommandError:
+                            current = None
                     prepared = prepare_evidence_meaning(
                         authority=authority,
                         evidence_id=evidence_id,
@@ -5798,6 +6071,18 @@ class MissionInterface:
                         ),
                         expected_dependency_heads=dependency_heads,
                     )
+                    if continuation is not None:
+                        publication = self._publish_scientific_context(
+                            authority=authority, continuation=continuation,
+                            request_binding=publication_request, evidence=prepared,
+                        )
+                        reference = publication["evidence_reference"]
+                        if reference is None:
+                            raise WorkspaceIntegrityError("paired synthesis publication lost its Evidence")
+                        records.append({"record_id": self._record_id("evidence", evidence_id),
+                                        "revision": reference["revision"],
+                                        "semantic_summary": str(consequence["statement"]), "publication": publication})
+                        continue
                     if current is not None and _same_evidence_meaning(
                         current, prepared
                     ):
@@ -6242,6 +6527,20 @@ class MissionInterface:
         )
         if evidence_kind != "evidence":
             raise ValueError("evidence_id must identify an Evidence owner")
+        continuation = semantic_input.get("scientific_continuation")
+        publication_request = {"operation": INTERPRET_MATERIAL, "input": semantic_input}
+        if continuation is not None:
+            replay = self._scientific_publication_replay(authority, publication_request)
+            if replay is not None:
+                reference = replay["evidence_reference"]
+                if reference is None:
+                    raise WorkspaceIntegrityError("paired interpretation replay lost its Evidence")
+                return _semantic_result(INTERPRET_MATERIAL, result={
+                    "records": [{"record_id": self._record_id("evidence", evidence_id),
+                                 "revision": reference["revision"],
+                                 "semantic_summary": str(semantic_input["significance"])}],
+                    "semantic_summary": str(semantic_input["significance"]), "publication": replay,
+                })
 
         # Preflight every existing reference and the Evidence head before any
         # newly adopted root bytes enter immutable custody.  This keeps an
@@ -6276,16 +6575,15 @@ class MissionInterface:
                 )
             )
 
-        try:
-            prior = read_evidence_meaning(
-                self._store, evidence_id=evidence_id
-            )
-        except StaleCommandError:
-            expected_revision = None
-            expected_digest = None
+        if continuation is not None:
+            prior = self._paired_evidence_preimage(semantic_input, evidence_id)
         else:
-            expected_revision = prior.revision
-            expected_digest = prior.payload_digest
+            try:
+                prior = read_evidence_meaning(self._store, evidence_id=evidence_id)
+            except StaleCommandError:
+                prior = None
+        expected_revision = None if prior is None else prior.revision
+        expected_digest = None if prior is None else prior.payload_digest
 
         sources: list[CaptureScope] = []
         for source_input in preflighted_sources:
@@ -6335,15 +6633,20 @@ class MissionInterface:
             expected_head_revision=expected_revision,
             expected_head_payload_digest=expected_digest,
         )
-        commit_evidence_meaning(
-            self._store,
-            record=record,
-            lease=self._writer_lease(),
-            actor=_ACTOR,
-        )
-        persisted = read_evidence_meaning(
-            self._store, evidence_id=evidence_id
-        )
+        publication = None
+        if continuation is not None:
+            publication = self._publish_scientific_context(
+                authority=authority, continuation=continuation,
+                request_binding=publication_request, evidence=record,
+            )
+            reference = publication["evidence_reference"]
+            if reference is None:
+                raise WorkspaceIntegrityError("paired interpretation publication lost its Evidence")
+            persisted = read_evidence_meaning(self._store, evidence_id=evidence_id,
+                                              revision=int(reference["revision"]))
+        else:
+            commit_evidence_meaning(self._store, record=record, lease=self._writer_lease(), actor=_ACTOR)
+            persisted = read_evidence_meaning(self._store, evidence_id=evidence_id)
         row = {
             "record_id": self._record_id("evidence", persisted.evidence_id),
             "revision": persisted.revision,
@@ -6354,6 +6657,7 @@ class MissionInterface:
             result={
                 "records": [row],
                 "semantic_summary": str(semantic_input["significance"]),
+                **({"publication": publication} if publication is not None else {}),
             },
         )
     def _execute_semantic_checkpoint(
@@ -6873,6 +7177,8 @@ class MissionInterface:
             for field in _RECOVERY_OWNER_SUMMARY_FIELDS[kind]
             if field in document
         }
+        if kind == "mission":
+            summary["scientific_context_id"] = document.get("scientific_context_id")
         if kind == "strategy":
             persisted_strategy = read_strategy_revision(
                 self._store,
@@ -8044,7 +8350,7 @@ class MissionInterface:
             )
             current_state = {
                 "schema_version": (
-                    "mathematical_research.mission_host_current_state.v1"
+                    "mathematical_research.mission_host_current_state.v2"
                 ),
                 "project_id": self._store.project_id,
                 "mission_id": self._mission_id,

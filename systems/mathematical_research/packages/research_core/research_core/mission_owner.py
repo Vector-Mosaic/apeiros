@@ -8,6 +8,7 @@ from typing import Any, Mapping, Sequence
 
 from .json_support import canonical_json_bytes
 from .research_model import deep_freeze, deep_thaw
+from .workspace_schema import IdentityKind, TypedWorkspaceId
 
 
 SUCCESSOR_MISSION_OBJECTIVE = (
@@ -31,9 +32,11 @@ _DIRECT_MISSION_KEYS = {
     "autonomous",
     "effective",
     "strategy_ids",
+    "scientific_context_id",
     "purpose",
     "execution_policy",
 }
+_HISTORICAL_DIRECT_MISSION_KEYS = _DIRECT_MISSION_KEYS - {"scientific_context_id"}
 _RETAINED_MISSION_HISTORY_KEYS = {"unresolved_decision_bundle_ceiling"}
 _CONTRACT_KEYS = {"purpose", "execution_policy"}
 _PURPOSE_KEYS = {
@@ -472,7 +475,11 @@ def _direct_mission_lifecycle_source(mission: Mapping[str, Any]) -> Mapping[str,
     # Fresh genesis has its own closed seed shape and cannot create it.
     _exact(
         record,
-        _DIRECT_MISSION_KEYS | (_RETAINED_MISSION_HISTORY_KEYS & set(record)),
+        (
+            _DIRECT_MISSION_KEYS
+            if "scientific_context_id" in record
+            else _HISTORICAL_DIRECT_MISSION_KEYS
+        ) | (_RETAINED_MISSION_HISTORY_KEYS & set(record)),
         "mission",
     )
     successor_mission_contract(
@@ -482,11 +489,73 @@ def _direct_mission_lifecycle_source(mission: Mapping[str, Any]) -> Mapping[str,
         }
     )
     _text(record["mission_id"], "mission.mission_id")
+    _scientific_context_identity(record.get("scientific_context_id"))
     return record
+
+
+def _scientific_context_identity(value: Any) -> str | None:
+    if value is None:
+        return None
+    try:
+        identity = TypedWorkspaceId(IdentityKind.CONTEXT, value)
+    except (TypeError, ValueError) as exc:
+        raise _error(
+            "mission_contract_invalid",
+            "mission.scientific_context_id",
+            "must be null or one bare Context identity",
+        ) from exc
+    if identity.value.startswith("context:"):
+        raise _error(
+            "mission_contract_invalid",
+            "mission.scientific_context_id",
+            "must be a bare Context identity, not a typed reference",
+        )
+    return identity.value
+
+
+def _mission_successor_document(
+    record: Mapping[str, Any], *, preserve_historical_shape: bool,
+) -> dict[str, Any]:
+    """Keep old effects reconstructable; ordinary writes always use new shape.
+
+    The opt-in is solely for exact historical journal-effect authentication,
+    never a write-time fallback. Reading historical input does not mutate it.
+    """
+    successor = deep_thaw(record)
+    if not preserve_historical_shape:
+        successor.setdefault("scientific_context_id", None)
+    return successor
+
+
+def direct_mission_scientific_context_successor(
+    mission: Mapping[str, Any], *, context_id: str,
+) -> Mapping[str, Any]:
+    """Derive an explicitly selected binding, without changing research meaning.
+
+    Writer custody, an inactive Mission runtime, exact target v3 scope and all
+    current-head preimages are checked atomically by the sole Store writer.
+    No Context is created and no target is inferred from Strategy or recency.
+    """
+    record = _direct_mission_lifecycle_source(mission)
+    selected = _scientific_context_identity(context_id)
+    if selected is None:
+        raise _error(
+            "mission_scientific_context_binding_invalid",
+            "context_id",
+            "binding requires one explicitly selected Context identity",
+        )
+    successor = _mission_successor_document(record, preserve_historical_shape=False)
+    successor["scientific_context_id"] = selected
+    successor["control_revision"] = _positive_int(
+        record["control_revision"], "mission.control_revision"
+    ) + 1
+    return deep_freeze(successor)
 
 
 def direct_mission_astra_successor(
     mission: Mapping[str, Any],
+    *,
+    preserve_historical_shape: bool = False,
 ) -> Mapping[str, Any]:
     """Derive only the owner-authorized Sol/ultra to Astra/ultra revision."""
 
@@ -511,7 +580,9 @@ def direct_mission_astra_successor(
     control_revision = _positive_int(
         record["control_revision"], "mission.control_revision"
     )
-    successor = deep_thaw(record)
+    successor = _mission_successor_document(
+        record, preserve_historical_shape=preserve_historical_shape
+    )
     successor["execution_policy"]["model"] = _CURRENT_MODEL
     successor["control_revision"] = control_revision + 1
     return deep_freeze(successor)
@@ -519,6 +590,8 @@ def direct_mission_astra_successor(
 
 def direct_mission_reauthorization_successor(
     mission: Mapping[str, Any],
+    *,
+    preserve_historical_shape: bool = False,
 ) -> Mapping[str, Any]:
     """Derive a fresh owner grant while retaining the revoked revision as history.
 
@@ -542,7 +615,9 @@ def direct_mission_reauthorization_successor(
     control_revision = _positive_int(
         record["control_revision"], "mission.control_revision"
     )
-    successor = deep_thaw(record)
+    successor = _mission_successor_document(
+        record, preserve_historical_shape=preserve_historical_shape
+    )
     successor.update(
         {
             "lifecycle": "active",
@@ -559,6 +634,7 @@ def direct_mission_fence_successor(
     mission: Mapping[str, Any],
     *,
     fenced_at: str,
+    preserve_historical_shape: bool = False,
 ) -> Mapping[str, Any]:
     """Derive the sole revoked successor of one exact direct Mission owner."""
 
@@ -578,7 +654,9 @@ def direct_mission_fence_successor(
         record["control_revision"], "mission.control_revision"
     )
     _iso(fenced_at, "fenced_at")
-    successor = deep_thaw(record)
+    successor = _mission_successor_document(
+        record, preserve_historical_shape=preserve_historical_shape
+    )
     successor.update(
         {
             "lifecycle": "held",
@@ -598,5 +676,6 @@ __all__ = [
     "direct_mission_astra_successor",
     "direct_mission_fence_successor",
     "direct_mission_reauthorization_successor",
+    "direct_mission_scientific_context_successor",
     "successor_mission_contract",
 ]

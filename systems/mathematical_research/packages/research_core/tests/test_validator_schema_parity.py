@@ -13,7 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parents[5]
 if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
-from research_core.validator import validate_file, validate_state  # noqa: E402
+from research_core.validator import _schema_violations, validate_file, validate_state  # noqa: E402
 
 
 STATE_PATH = (
@@ -24,6 +24,41 @@ STATE_PATH = (
     / "riemann_hypothesis"
     / "research_state.json"
 )
+
+
+class ResearchContractVocabularyTests(unittest.TestCase):
+    def test_named_treatment_map_validates_keys_values_and_nested_closed_shapes(self) -> None:
+        schema = {
+            "type": "object", "minProperties": 1,
+            "propertyNames": {"type": "string", "minLength": 1},
+            "additionalProperties": {
+                "type": "object", "additionalProperties": False,
+                "required": ["account"],
+                "properties": {"account": {"type": "string", "minLength": 1}},
+            },
+        }
+        self.assertEqual(_schema_violations({"parent": {"account": "Exact qualified account"}}, schema, schema, "$"), [])
+        for malformed in ({}, {"": {"account": "Exact"}}, {"parent": {"account": ""}},
+                          {"parent": {"account": "Exact", "silently_ignored": True}},
+                          {"parent": "not a treatment"}):
+            with self.subTest(malformed=malformed):
+                self.assertTrue(_schema_violations(malformed, schema, schema, "$"))
+
+    def test_additional_property_schema_does_not_override_declared_properties(self) -> None:
+        schema = {"type": "object", "properties": {"revision": {"type": "integer"}},
+                  "additionalProperties": {"type": "string"}}
+        self.assertEqual(_schema_violations({"revision": 1, "account": "Exact"}, schema, schema, "$"), [])
+        self.assertTrue(_schema_violations({"revision": "wrong"}, schema, schema, "$"))
+        self.assertTrue(_schema_violations({"revision": 1, "account": 2}, schema, schema, "$"))
+
+    def test_any_of_accepts_overlapping_valid_projections_but_not_unmatched_values(self) -> None:
+        schema = {"anyOf": [{"type": "string", "minLength": 2},
+                            {"type": "string", "pattern": "^a"}]}
+        for valid in ("a", "bc", "abc"):
+            self.assertEqual(_schema_violations(valid, schema, schema, "$"), [])
+        for invalid in ("b", "", 5, {}):
+            self.assertTrue(_schema_violations(invalid, schema, schema, "$"))
+        self.assertTrue(_schema_violations("any", {"anyOf": []}, {"anyOf": []}, "$"))
 
 
 class ResearchStateSchemaParityTests(unittest.TestCase):

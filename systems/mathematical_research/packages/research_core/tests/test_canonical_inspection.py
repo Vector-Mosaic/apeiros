@@ -83,7 +83,7 @@ class CanonicalInspectionTests(unittest.TestCase):
         )
         self.assertEqual(
             result["schema_version"],
-            "mathematical_research.mission_host_snapshot.v3",
+            "mathematical_research.mission_host_snapshot.v4",
         )
         self.assertEqual(
             result["authorization_cut"]["project_commit"],

@@ -26,7 +26,7 @@ from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E4
 from research_core import workspace_store as store_module  # noqa: E402
 from research_core.candidate_revision import (  # noqa: E402
     candidate_a1_requirement,
-    candidate_schema_digest_v3,
+    candidate_schema_digest_v4,
 )
 from research_core.evidence_store import EvidenceCAS  # noqa: E402
 from research_core.mission_evidence import (  # noqa: E402
@@ -174,9 +174,9 @@ class _HistoryFixture:
         authority_sha256 = self.authority.authority_sha256
         candidate_id = "candidate.root6.current-a1"
         candidate_payload = {
-            "schema_version": 3,
+            "schema_version": 4,
             "kind": "candidate_revision",
-            "contract_schema_sha256": candidate_schema_digest_v3(REPO_ROOT),
+            "contract_schema_sha256": candidate_schema_digest_v4(REPO_ROOT),
             "candidate_id": candidate_id,
             "mission_id": "mission.1",
             "proposal_kind": "mathematical_statement",

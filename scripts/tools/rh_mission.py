@@ -98,7 +98,11 @@ from research_core.workspace_paths import (  # noqa: E402
     WorkspacePaths,
     attest_current_principal,
 )
-from research_core.workspace_schema import open_immutable_snapshot_connection  # noqa: E402
+from research_core.workspace_schema import (  # noqa: E402
+    IdentityKind,
+    TypedWorkspaceId,
+    open_immutable_snapshot_connection,
+)
 from research_core.workspace_recovery import (  # noqa: E402
     BACKUP_ID_RE,
     RecoveryError,
@@ -447,6 +451,14 @@ def _usage_contract() -> dict[str, Any]:
                 ),
             },
             {
+                "name": "owner-bind-scientific-context",
+                "side_effects": (
+                    "append only one inactive Mission scientific Context binding "
+                    "from exact owner-selected preimages; no Context creation, "
+                    "Strategy, canonical, Goal, or provider effect; no dry-run"
+                ),
+            },
+            {
                 "name": "owner-reauthorize-mission",
                 "side_effects": (
                     "append one explicit new Mission grant after its exact fatal "
@@ -731,6 +743,8 @@ def _parser() -> argparse.ArgumentParser:
     genesis.add_argument("--request", required=True)
     migration = subparsers.add_parser("owner-migrate-model-policy")
     migration.add_argument("--request", required=True)
+    scientific_binding = subparsers.add_parser("owner-bind-scientific-context")
+    scientific_binding.add_argument("--request", required=True)
     reauthorization = subparsers.add_parser("owner-reauthorize-mission")
     reauthorization.add_argument("--request", required=True)
     prepare_backup = subparsers.add_parser("owner-prepare-dot6-backup")
@@ -2493,6 +2507,60 @@ def _run_owner_model_migration(
     )
 
 
+def _run_owner_scientific_context_binding(
+    arguments: argparse.Namespace,
+    options: Mapping[str, str | None],
+) -> Mapping[str, Any]:
+    workspace_root, project_id, mission_id = _require_workspace_options(options)
+    request = _read_request(arguments.request)
+    if set(request) != {
+        "schema_version", "project_id", "mission_id", "workspace_root",
+        "target_release_sha", "expected_mission_revision",
+        "expected_mission_payload_sha256", "expected_canonical_authority_digest",
+        "context_id", "expected_context_revision", "expected_context_payload_sha256",
+    }:
+        raise ValueError("owner scientific Context binding request has the wrong closed shape")
+    if request["schema_version"] != "mathematical_research.mission_scientific_context_binding_request.v1":
+        raise ValueError("owner scientific Context binding request schema is not current")
+    for name, selected in (("project_id", project_id), ("mission_id", mission_id)):
+        if _require_exact_text(request[name], location=f"request.{name}") != selected:
+            raise ValueError(f"owner scientific Context binding differs from the {name} selector")
+    requested_root = Path(_require_exact_text(request["workspace_root"], location="request.workspace_root"))
+    selected_root = Path(workspace_root)
+    if not requested_root.is_absolute() or not selected_root.is_absolute():
+        raise ValueError("owner scientific Context binding workspace root must be absolute")
+    if requested_root.resolve(strict=True) != selected_root.resolve(strict=True):
+        raise ValueError("owner scientific Context binding differs from the workspace selector")
+    release = _require_exact_text(request["target_release_sha"], location="request.target_release_sha")
+    if _FULL_GIT_COMMIT.fullmatch(release) is None or _read_owner_release_commit() != release:
+        raise ValueError("owner scientific Context binding target differs from the installed release")
+    for name in ("expected_mission_revision", "expected_context_revision"):
+        revision = request[name]
+        if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
+            raise ValueError(f"request.{name} must be one positive exact revision")
+    for name in (
+        "expected_mission_payload_sha256", "expected_context_payload_sha256",
+        "expected_canonical_authority_digest",
+    ):
+        digest = request[name]
+        if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise ValueError(f"request.{name} must be one lowercase SHA-256")
+    context_id = TypedWorkspaceId(IdentityKind.CONTEXT, request["context_id"]).value
+    if context_id.startswith("context:"):
+        raise ValueError("owner scientific Context binding requires a bare Context identity")
+    interface = MissionInterface.open(
+        selected_root, expected_project_id=project_id, expected_mission_id=mission_id,
+    )
+    return interface.bind_scientific_context_from_owner(
+        expected_mission_revision=request["expected_mission_revision"],
+        expected_mission_payload_sha256=request["expected_mission_payload_sha256"],
+        expected_canonical_authority_digest=request["expected_canonical_authority_digest"],
+        context_id=context_id,
+        expected_context_revision=request["expected_context_revision"],
+        expected_context_payload_sha256=request["expected_context_payload_sha256"],
+    )
+
+
 def _run_owner_mission_reauthorization(
     arguments: argparse.Namespace,
     options: Mapping[str, str | None],
@@ -4060,6 +4128,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             data = _run_owner_genesis(arguments, options)
         elif verb == "owner-migrate-model-policy":
             data = _run_owner_model_migration(arguments, options)
+        elif verb == "owner-bind-scientific-context":
+            data = _run_owner_scientific_context_binding(arguments, options)
         elif verb == "owner-reauthorize-mission":
             data = _run_owner_mission_reauthorization(arguments, options)
         elif verb == "owner-prepare-dot6-backup":

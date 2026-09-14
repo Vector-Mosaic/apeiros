@@ -14,10 +14,11 @@ from unittest.mock import patch
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+TEST_ROOT = Path(__file__).resolve().parent
 WORKSTATION_PACKAGES = (
     Path(__file__).resolve().parents[5] / "systems" / "workstation_control" / "packages"
 )
-for value in (PACKAGE_ROOT, WORKSTATION_PACKAGES):
+for value in (PACKAGE_ROOT, WORKSTATION_PACKAGES, TEST_ROOT):
     if str(value) not in sys.path:
         sys.path.insert(0, str(value))
 
@@ -45,6 +46,7 @@ from research_attempt_adapter import (  # noqa: E402
 from research_core.context_revision import (  # noqa: E402
     ContextRevisionRecord,
     PersistedContextRevision,
+    issue_context_revision_v3,
 )
 from research_core.evidence_store import EvidenceCAS  # noqa: E402
 from research_core import mission_attempt_runtime as runtime  # noqa: E402
@@ -75,6 +77,7 @@ from research_core.mission_executive import (  # noqa: E402
 )
 from research_core.research_model import deep_thaw  # noqa: E402
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
+from research_core.workspace_store import StaleCommandError  # noqa: E402
 
 
 MISSION_ID = "mission.1"
@@ -669,6 +672,60 @@ class MissionAttemptRuntimeTests(unittest.TestCase):
                     "known terminal and UNKNOWN reconciliation must not poll"
                 ),
             )
+
+    def test_scientific_context_formal_request_rejects_before_any_execution_effect(self) -> None:
+        import test_formal_session as formal_fixtures
+
+        store = formal_fixtures._FormalSessionStoreFake()
+        record = issue_context_revision_v3(
+            authority=store.authority,
+            context_id=formal_fixtures.CONTEXT_ID,
+            purpose="Keep the parent program and qualified surviving construction visible.",
+            question="Can the wider construction advance the parent question?",
+            treatments={
+                "qualified-construction": {
+                    "question": "Does the corrected construction survive?",
+                    "account": "The compact-domain construction survives; its global extension is open.",
+                    "qualifications": ["Compact domain only."],
+                    "sources": [],
+                },
+            },
+            exposed_treatments=(), known_omissions=(), restricted_uses=(),
+            restrictions=(), independence_treatment={"method": "qualified correction"},
+        )
+        store.context = replace(
+            store.context, record=record, payload_digest=record.digest_sha256,
+        )
+        store.context_history = {store.context.revision: store.context}
+        store.strategy = formal_fixtures._strategy_payload(
+            context_ref=formal_fixtures._context_ref(store.context),
+        )
+        store.strategy_history = {store.strategy.revision: store.strategy}
+        selected = formal_fixtures._formal_request(store)
+        facts = self._controller_runtime()
+        adapter, backend = self._controller_adapter(facts, "unsupported-scientific-context")
+        with (
+            patch.object(runtime, "prepare_formal_session_creation", wraps=runtime.prepare_formal_session_creation) as prepare,
+            patch.object(runtime, "commit_formal_session_creation", wraps=runtime.commit_formal_session_creation) as commit,
+            patch.object(runtime, "_stage_formal_context_package", wraps=runtime._stage_formal_context_package) as stage,
+        ):
+            with self.assertRaisesRegex(StaleCommandError, "scientific Context v3 is unsupported"):
+                execute_formal_attempt_operation(
+                    store, cas=self.cas, authority=store.authority,
+                    adapter=adapter, runtime=facts,
+                    selected_bet_sha256=selected.selected_bet_sha256,
+                    correction_basis=None, lease=self.lease,
+                    sleep=lambda _cadence: self.fail("unsupported formal Context cannot poll"),
+                )
+        prepare.assert_not_called()
+        commit.assert_not_called()
+        stage.assert_not_called()
+        self.assertEqual(store.sessions, {})
+        self.assertEqual(store.commit_calls, [])
+        self.assertEqual(store.raw_captures, {})
+        self.assertEqual(adapter.journal.list_attempts(), ())
+        self.assertEqual(backend.launch_calls, 0)
+        self.assertFalse((facts.state_root / "context-packages").exists())
 
     def test_controller_persists_session_before_server_owned_provider_intent(
         self,

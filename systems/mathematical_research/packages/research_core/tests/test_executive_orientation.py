@@ -19,9 +19,11 @@ from research_core.executive_orientation import (
     _canonical_status,
     failed_output_is_relevant,
     recovery_facts_in_snapshot,
+    scientific_context_in_snapshot,
     semantic_owner_document,
     strategy_ground_document,
 )
+from research_core.context_revision import issue_context_revision_v3, read_context_revision
 from research_core.json_support import canonical_json_bytes
 from research_core.mission_frontier import (
     read_mission_strategy_head,
@@ -98,6 +100,450 @@ class ExecutiveOrientationTests(unittest.TestCase):
             self.store.paths.database.read_bytes(),
             self.canonical.authorized_path.read_bytes(),
         )
+
+    @staticmethod
+    def _scientific_treatment(account, *, sources=(), qualifications=()):
+        return {
+            "question": "Which qualified synthetic result survives for the parent program?",
+            "account": account,
+            "qualifications": list(qualifications),
+            "sources": list(sources),
+        }
+
+    @staticmethod
+    def _scientific_source(reference, *, roles=("reliance",), selection=None):
+        return {
+            "reference": deep_thaw(reference),
+            "selection": selection,
+            "roles": list(roles),
+            "why": "Use only the exact selected synthetic mathematics.",
+            "dependency": None,
+        }
+
+    def _scientific_context(self, epoch, identity, treatments, *, exposed=(), previous=None, metadata=None):
+        """Publish real fixture owners through the scientific mutation boundary."""
+        metadata = {} if metadata is None else metadata
+        if previous is None:
+            record = issue_context_revision_v3(
+                authority=self.interface._direct_epoch_authority(epoch),
+                context_id=identity,
+                purpose="Synthetic Mission-wide understanding, not Strategy selection.",
+                question="What remains established across the parent program?",
+                treatments=treatments,
+                exposed_treatments=list(exposed),
+                known_omissions=metadata.get("known_omissions", []),
+                restricted_uses=metadata.get("restricted_uses", []),
+                restrictions=metadata.get("restrictions", ["Synthetic structural fixture; no mathematical proof."]),
+                independence_treatment=metadata.get("independence_treatment", {"approach": "Synthetic fixture; no independence claim."}),
+            )
+            expected = None
+            create = deep_thaw(record.document)
+            patch = None
+        else:
+            expected = {
+                "kind": "context",
+                "identity": identity,
+                "revision": previous.revision,
+                "payload_sha256": previous.payload_digest,
+            }
+            old = previous.record.document["treatments"]
+            create = None
+            patch = {
+                "insert": {key: value for key, value in treatments.items() if key not in old},
+                "replace": {key: value for key, value in treatments.items() if key in old},
+                "remove": [
+                    {"treatment_id": key, "reason": "Explicit fixture withdrawal."}
+                    for key in old if key not in treatments
+                ],
+                "exposure_add": [],
+                "exposure_remove": [],
+                "metadata_replace": metadata,
+            }
+        result = self._execute(
+            "record_context",
+            {
+                "mode": "scientific",
+                "updates": [{
+                    "context_id": f"context:{identity}",
+                    "expected_head": expected,
+                    "create": create,
+                    "patch": patch,
+                }],
+                "exposure_required": [],
+            },
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(result["status"], "completed", result)
+        return read_context_revision(self.store, context_id=identity)
+
+    def _scientific_projection(self, context_id, **ground):
+        # This isolates projection, not owner binding authorization. Every Context,
+        # exact source and head comes from the real Store in the same held cut.
+        with self.store.direct_recovery_read_scope():
+            return self._scientific_projection_in_snapshot(context_id, **ground)
+
+    def _scientific_projection_in_snapshot(self, context_id, **ground):
+        reference, _ = self.interface._resolve_owner_selector({"id": "mission:mission.1"})
+        mission = deep_thaw(self.interface._read_recovery_owner_revision(
+            kind="mission", identity="mission.1", revision=reference["revision"],
+        ))
+        mission["document"]["scientific_context_id"] = context_id
+        return scientific_context_in_snapshot(self.interface, mission, **ground)
+
+    def test_scientific_context_unbound_is_explicit_closed_and_read_only(self):
+        before = self._stored_state()
+        orientation = self.interface.executive_orientation()
+        self.assertEqual(orientation["schema_version"], "mathematical_research.executive_orientation.v2")
+        self.assertEqual(orientation["scientific_context"], {
+            "state": "unbound",
+            "binding": None,
+            "root_reference": None,
+            "purpose": None,
+            "question": None,
+            "known_omissions": [],
+            "restricted_uses": [],
+            "restrictions": [],
+            "independence_treatment": None,
+            "treatments": [],
+            "source_changes": [],
+            "unavailable": [],
+        })
+        self.assertEqual(self._stored_state(), before)
+
+    def test_scientific_exposure_is_root_local_plus_explicit_nonrecursive_selection(self):
+        epoch = self._epoch()
+        leaf = self._scientific_context(epoch, "context.science.leaf", {
+            "leaf": self._scientific_treatment("UNSELECTED-GRANDCHILD-BODY"),
+        })
+        child = self._scientific_context(epoch, "context.science.child", {
+            "chosen": self._scientific_treatment("Chosen interface survives."),
+            "other": self._scientific_treatment("UNSELECTED-SIBLING-BODY"),
+        }, exposed=[{"context_id": leaf.record.document["context_id"], "treatment_id": "leaf"}],
+            metadata={"restrictions": ["fixed-order only"]})
+        root_metadata = {
+            "known_omissions": ["The unselected branch remains scientifically unresolved."],
+            "restricted_uses": ["Do not infer a uniform limit from these finite constructions."],
+            "restrictions": ["All root treatments retain the positive-gap hypothesis."],
+            "independence_treatment": {"approach": "Synthetic account; no independent proof review."},
+        }
+        root = self._scientific_context(epoch, "context.science.root", {
+            "parent": self._scientific_treatment("Keep the parent program alive."),
+            "alternative": self._scientific_treatment("Compare the wider construction."),
+        }, exposed=[{"context_id": child.record.document["context_id"], "treatment_id": "chosen"}], metadata=root_metadata)
+        before = self._stored_state()
+        science = self._scientific_projection("context.science.root")
+        self.assertEqual(science["state"], "available")
+        self.assertEqual(science["root_reference"]["revision"], root.revision)
+        for field, value in root_metadata.items():
+            self.assertEqual(science[field], value)
+        # The root is not selected by Strategy; these qualifications cannot
+        # depend on incidental Strategy-ground duplication.
+        self.assertFalse(any(
+            card["handle"].startswith(("context:context.science.root@", "context:context.science.child@"))
+            for card in self.interface.executive_orientation()["strategy_ground"]
+        ))
+        self.assertEqual({
+            (item["context_reference"]["identity"], item["treatment_id"])
+            for item in science["treatments"]
+        }, {
+            ("context.science.root", "parent"),
+            ("context.science.root", "alternative"),
+            ("context.science.child", "chosen"),
+        })
+        self.assertEqual(science["source_changes"], [])
+        for item in science["treatments"]:
+            if item["context_reference"]["identity"] == "context.science.root":
+                self.assertNotIn("context_qualifications", item)
+            else:
+                self.assertEqual(item["context_qualifications"], {
+                    field: deep_thaw(child.record.document[field])
+                    for field in ("known_omissions", "restricted_uses", "restrictions", "independence_treatment")
+                })
+                self.assertEqual(item["context_qualifications"]["restrictions"], ["fixed-order only"])
+        self.assertNotIn("UNSELECTED-GRANDCHILD-BODY", json.dumps(science))
+        self.assertNotIn("UNSELECTED-SIBLING-BODY", json.dumps(science))
+        self.assertEqual(self._stored_state(), before)
+
+        read_head = self.store.get_head
+        local_failure = "context revision identity, payload, or full-row digest mismatch"
+
+        def fail_child(object_id):
+            if object_id.key == "context:context.science.child":
+                raise WorkspaceIntegrityError(local_failure)
+            return read_head(object_id)
+
+        with mock.patch.object(self.store, "get_head", side_effect=fail_child):
+            partial = self._scientific_projection("context.science.root")
+        self.assertEqual(partial["state"], "partial")
+        for field, value in root_metadata.items():
+            self.assertEqual(partial[field], value)
+        self.assertEqual({item["treatment_id"] for item in partial["treatments"]}, {"parent", "alternative"})
+        self.assertEqual(partial["unavailable"][0]["context_id"], "context.science.child")
+        self.assertEqual(partial["unavailable"][0]["reason_code"], "integrity_failure")
+        self.assertNotIn(local_failure, json.dumps(partial))
+        local_failure = "historical journal commitment failed"
+        with mock.patch.object(self.store, "get_head", side_effect=fail_child):
+            # A valid current metadata root cannot downgrade arbitrary historical
+            # commitment failure to one missing scientific treatment.
+            with self.assertRaisesRegex(WorkspaceIntegrityError, "historical journal"):
+                self._scientific_projection("context.science.root")
+
+    def test_scientific_context_source_correction_keeps_exact_treatment_scope(self):
+        epoch = self._epoch()
+        used = self._scientific_treatment(
+            "A finite endpoint construction survives.",
+            qualifications=["Normalization is 2*pi; no uniform endpoint conclusion."],
+        )
+        original = self._scientific_context(epoch, "context.science.source", {
+            "used": used,
+            "unrelated": self._scientific_treatment("Original unrelated account."),
+        })
+        pinned, _ = self.interface._resolve_owner_selector({"id": "context:context.science.source"})
+        selection = {"mode": "treatments", "treatment_ids": ["used"]}
+        parent = self._scientific_treatment("Use one qualified interface, not its enclosing archive.", sources=[
+            self._scientific_source(pinned, selection=selection),
+        ])
+        self._scientific_context(epoch, "context.science.root", {"parent": parent})
+        self.assertEqual(self._scientific_projection("context.science.root")["source_changes"], [])
+
+        restricted = self._scientific_context(
+            epoch, "context.science.source", deep_thaw(original.record.document["treatments"]),
+            previous=original, metadata={"restrictions": ["All treatments require n>=N"]},
+        )
+        self.assertEqual(restricted.record.document["treatments"], original.record.document["treatments"])
+        restriction_change = self._scientific_projection("context.science.root")["source_changes"][0]
+        self.assertEqual(restriction_change["cited_reference"], pinned)
+        self.assertEqual(restriction_change["qualification"]["treatments"], {"used": used})
+        self.assertEqual(restriction_change["qualification"]["context_qualifications"]["restrictions"], [
+            "All treatments require n>=N",
+        ])
+
+        grown = self._scientific_context(epoch, "context.science.source", {
+            "used": used,
+            "unrelated": self._scientific_treatment("UNRELATED-GROWTH-" + "x" * 65536),
+            "new-unrelated": self._scientific_treatment("NEW-UNRELATED-TREATMENT"),
+        }, previous=restricted)
+        science = self._scientific_projection("context.science.root")
+        self.assertEqual(len(science["source_changes"]), 1)
+        change = science["source_changes"][0]
+        self.assertEqual(change["cited_reference"], pinned)
+        self.assertEqual(change["selection"], selection)
+        self.assertEqual(change["current_reference"]["revision"], grown.revision)
+        self.assertEqual(change["state"], "advanced_same_identity")
+        self.assertEqual(change["qualification"], {
+            "selection": selection,
+            "treatments": {"used": used},
+            "context_qualifications": {
+                field: deep_thaw(grown.record.document[field])
+                for field in ("known_omissions", "restricted_uses", "restrictions", "independence_treatment")
+            },
+        })
+        self.assertIsNone(change["qualification_ref"])
+        self.assertNotIn("UNRELATED-GROWTH", json.dumps(science))
+        self.assertNotIn("NEW-UNRELATED-TREATMENT", json.dumps(science))
+
+        corrected = {**used, "qualifications": [
+            "Corrected normalization is pi, not 2*pi.",
+            "Scope: compact positive domain; hypothesis: positive gap.",
+            "For each fixed degree only; no uniform limit or RH conclusion.",
+        ]}
+        current = self._scientific_context(epoch, "context.science.source", {
+            **deep_thaw(grown.record.document["treatments"]), "used": corrected,
+        }, previous=grown)
+        science = self._scientific_projection("context.science.root")
+        change = science["source_changes"][0]
+        self.assertEqual(change["cited_reference"], pinned)
+        self.assertEqual(change["current_reference"]["revision"], current.revision)
+        self.assertEqual(change["qualification"]["treatments"], {"used": corrected})
+        self.assertEqual(science["treatments"][0]["content"]["sources"][0]["reference"], pinned)
+        self.assertEqual(change["affected"][0]["roles"], ["reliance"])
+
+        self._scientific_context(epoch, "context.science.source", {
+            key: deep_thaw(value) for key, value in current.record.document["treatments"].items()
+            if key != "used"
+        }, previous=current)
+        missing = self._scientific_projection("context.science.root")
+        self.assertEqual(missing["state"], "partial")
+        self.assertTrue(any(
+            item["kind"] == "context" and item["context_id"] == "context.science.source"
+            and item["treatment_id"] == "used" and item["reason_code"] == "not_found"
+            for item in missing["unavailable"]
+        ))
+        self.assertNotIn("UNRELATED-GROWTH", json.dumps(missing))
+
+    def test_scientific_source_changes_preserve_qualifications_not_history_only_bodies(self):
+        epoch = self._epoch()
+        capture_id = self._capture_pending_material(epoch)
+        first = self._evidence(epoch, capture_id, normalization="old normalization")
+        history = self._evidence(epoch, capture_id, identity="evidence.history-only")
+        pinned, _ = self.interface._resolve_owner_selector({"id": "evidence:evidence.startup"})
+        historical, _ = self.interface._resolve_owner_selector({"id": "evidence:evidence.history-only"})
+        self._scientific_context(epoch, "context.science.root", {
+            "qualified": self._scientific_treatment("Retain exact qualified backing.", sources=[
+                self._scientific_source(pinned, roles=("recognition", "reliance")),
+                self._scientific_source(historical, roles=("history",)),
+            ]),
+        })
+        qualifications = {
+            "normalization": "Corrected normalization: pi.",
+            "hypotheses": ["Strictly positive synthetic gap."],
+            "domain": "Compact positive domain only.",
+            "quantifiers": "For each fixed integer degree.",
+            "exact_scope": "Finite scope; no unbounded-degree extension.",
+            "limitations": ["No uniform endpoint estimate."],
+        }
+        self._evidence(epoch, capture_id,
+            expected_head_revision=first.revision,
+            expected_head_payload_digest=first.payload_digest,
+            **qualifications,
+        )
+        self._evidence(epoch, capture_id, identity="evidence.history-only",
+            expected_head_revision=history.revision,
+            expected_head_payload_digest=history.payload_digest,
+            statement="HISTORY-ONLY-CURRENT-BODY-MUST-NOT-APPEAR",
+        )
+        science = self._scientific_projection("context.science.root")
+        self.assertEqual(len(science["source_changes"]), 1)
+        change = science["source_changes"][0]
+        self.assertEqual(change["cited_reference"], pinned)
+        self.assertEqual(change["current_reference"]["revision"], 2)
+        qualification = change["qualification"]
+        for key in ("normalization", "hypotheses", "domain", "quantifiers"):
+            self.assertEqual(qualification["subject"][key], qualifications[key])
+        for key in ("exact_scope", "limitations"):
+            self.assertEqual(qualification[key], qualifications[key])
+        self.assertEqual(change["affected"][0]["roles"], ["recognition", "reliance"])
+        self.assertNotIn("HISTORY-ONLY-CURRENT-BODY-MUST-NOT-APPEAR", json.dumps(science))
+
+        read_source = self.store._read_current_bound_owner_revision
+
+        def deny_exact_source(**reference):
+            if reference["identity"] == pinned["identity"] and reference["revision"] == 1:
+                raise PermissionError("private failure detail must not escape")
+            return read_source(**reference)
+
+        with mock.patch.object(self.store, "_read_current_bound_owner_revision", side_effect=deny_exact_source):
+            partial = self._scientific_projection("context.science.root")
+        self.assertEqual(partial["state"], "partial")
+        self.assertEqual(partial["treatments"], science["treatments"])
+        self.assertEqual(partial["unavailable"][0]["reference"], pinned)
+        self.assertEqual(partial["unavailable"][0]["reason_code"], "access_denied")
+        self.assertNotIn("private failure detail", json.dumps(partial))
+
+    def test_scientific_exact_strategy_treatment_reuse_is_direct_and_revision_specific(self):
+        epoch = self._epoch()
+        treatment = self._scientific_treatment("One exact qualified body, shared in this response.")
+        original = self._scientific_context(epoch, "context.science.root", {"interface/~": treatment})
+        pinned, _ = self.interface._resolve_owner_selector({"id": "context:context.science.root"})
+        self._strategy(epoch, owner_refs=[pinned], **{
+            field: [] for field in (
+                "causal_inputs", "serious_opportunities", "selected_bets",
+                "attention_actions", "context_treatment", "creativity_treatment",
+                "reconsideration_conditions", "reversal_conditions", "revival_conditions",
+            )
+        })
+        orientation = self.interface.executive_orientation()
+        self.assertEqual(len(orientation["strategy_ground"]), 1)
+        with self.store.direct_recovery_read_scope():
+            owner = self.interface._read_current_strategy_selected_owner(pinned)
+            science = self._scientific_projection_in_snapshot(
+                "context.science.root", ground_owners=[owner],
+                strategy_ground=orientation["strategy_ground"],
+            )
+        entry = science["treatments"][0]
+        self.assertNotIn("content", entry)
+        path = entry["content_ref"]["orientation_path"]
+        self.assertEqual(path, "/strategy_ground/0/summary/treatments/interface~1~0")
+        value = orientation
+        for part in path.lstrip("/").split("/"):
+            key = part.replace("~1", "/").replace("~0", "~")
+            value = value[int(key)] if isinstance(value, list) else value[key]
+        self.assertEqual(value, treatment)
+        self.assertEqual(entry["context_reference"], pinned)
+
+        replacement = {**treatment, "qualifications": ["A materially different qualification."]}
+        self._scientific_context(epoch, "context.science.root", {"interface/~": replacement}, previous=original)
+        orientation = self.interface.executive_orientation()
+        with self.store.direct_recovery_read_scope():
+            owner = self.interface._read_current_strategy_selected_owner(pinned)
+            science = self._scientific_projection_in_snapshot(
+                "context.science.root", ground_owners=[owner],
+                strategy_ground=orientation["strategy_ground"],
+            )
+        entry = science["treatments"][0]
+        self.assertEqual(entry["content"], replacement)
+        self.assertNotIn("content_ref", entry)
+        self.assertEqual(entry["context_reference"]["revision"], 2)
+
+    def test_scientific_authored_whole_context_use_preserves_its_full_cost(self):
+        epoch = self._epoch()
+        first = self._scientific_context(epoch, "context.science.source", {
+            "first": self._scientific_treatment("Whole-account component one."),
+            "second": self._scientific_treatment("Whole-account component two."),
+        })
+        pinned, _ = self.interface._resolve_owner_selector({"id": "context:context.science.source"})
+        selection = {"mode": "whole_context"}
+        self._scientific_context(epoch, "context.science.root", {
+            "whole": self._scientific_treatment("Explicitly use the whole authored account.", sources=[
+                self._scientific_source(pinned, selection=selection),
+            ]),
+        })
+        current = self._scientific_context(epoch, "context.science.source", {
+            **deep_thaw(first.record.document["treatments"]),
+            "third": self._scientific_treatment("AUTHORED-WHOLE-CONTEXT-GROWTH-" + "x" * 8192),
+        }, previous=first)
+        change = self._scientific_projection("context.science.root")["source_changes"][0]
+        self.assertEqual(change["cited_reference"], pinned)
+        self.assertEqual(change["qualification"], {
+            "selection": selection,
+            "context": semantic_owner_document("context", current.record.document),
+        })
+        self.assertGreater(len(json.dumps(change["qualification"])), 8192)
+
+    def test_scientific_correction_dedup_keeps_distinct_and_partial_treatment_selections(self):
+        epoch = self._epoch()
+        first = self._scientific_context(epoch, "context.science.source", {
+            key: self._scientific_treatment(f"Synthetic component {key}.")
+            for key in ("a", "b", "unselected")
+        })
+        pinned, _ = self.interface._resolve_owner_selector({"id": "context:context.science.source"})
+        self._scientific_context(epoch, "context.science.root", {
+            "parent": self._scientific_treatment("Two authored uses of the same revision.", sources=[
+                self._scientific_source(pinned, selection={"mode": "treatments", "treatment_ids": ids})
+                for ids in (["a"], ["a", "b"])
+            ]),
+        })
+        survivor = self._scientific_treatment("Corrected a.", qualifications=["Fixed-degree scope only."])
+        self._scientific_context(epoch, "context.science.source", {
+            "a": survivor,
+            "unselected": self._scientific_treatment("UNSELECTED-CORRECTION-BODY"),
+        }, previous=first)
+        science = self._scientific_projection("context.science.root")
+        self.assertEqual(science["state"], "partial")
+        changes = science["source_changes"]
+        self.assertEqual(len(changes), 2)
+        self.assertEqual({tuple(change["selection"]["treatment_ids"]) for change in changes}, {
+            ("a",), ("a", "b"),
+        })
+        for change in changes:
+            self.assertEqual(change["cited_reference"], pinned)
+            self.assertEqual(change["qualification"]["treatments"], {"a": survivor})
+        self.assertEqual([item["treatment_id"] for item in science["unavailable"]], ["b"])
+        self.assertNotIn("UNSELECTED-CORRECTION-BODY", json.dumps(science))
+
+    def test_scientific_selected_root_absence_is_local_but_shared_integrity_is_fatal(self):
+        missing = self._scientific_projection("context.science.absent")
+        self.assertEqual(missing["state"], "unavailable")
+        self.assertEqual(missing["binding"], {"context_id": "context.science.absent"})
+        self.assertIsNone(missing["root_reference"])
+        for field in ("known_omissions", "restricted_uses", "restrictions"):
+            self.assertEqual(missing[field], [])
+        self.assertIsNone(missing["independence_treatment"])
+        self.assertEqual(missing["treatments"], [])
+        self.assertEqual(missing["unavailable"][0]["reason_code"], "not_found")
+        with mock.patch.object(self.store, "read_metadata", side_effect=WorkspaceIntegrityError("shared authority failure")):
+            with self.assertRaises(WorkspaceIntegrityError):
+                self.interface.executive_orientation()
 
     def _evidence(self, epoch, capture_id, *, identity="evidence.startup", **changes):
         from research_core.mission_evidence import (
@@ -404,7 +850,7 @@ class ExecutiveOrientationTests(unittest.TestCase):
         self.assertEqual(orientation["formal_attention"], [])
         self.assertEqual(
             snapshot["current_state"]["schema_version"],
-            "mathematical_research.mission_host_current_state.v1",
+            "mathematical_research.mission_host_current_state.v2",
         )
         self.assertNotIn("reconstruction", snapshot)
         self.assertNotIn("host_recovery_facts", snapshot)
@@ -594,7 +1040,7 @@ class ExecutiveOrientationTests(unittest.TestCase):
         )
         self.assertEqual(
             wrapped["schema_version"],
-            "mathematical_research.mission_host_snapshot.v3",
+            "mathematical_research.mission_host_snapshot.v4",
         )
         self.assertEqual(
             wrapped["authorization_cut"]["project_commit"],
@@ -767,14 +1213,14 @@ class ExecutiveOrientationTests(unittest.TestCase):
             "objections": ["Endpoint control may fail."],
         }
         from research_core.candidate_revision import (
-            prepare_candidate_revision_v3,
+            prepare_candidate_revision_v4,
             commit_candidate_revision,
         )
 
         # Existing owner writer creates retained proof data. Root exact reading is
         # exercised below; this fixture does not claim to fix root edge-authoring.
         authority = self.interface._direct_epoch_authority(epoch)
-        prepared = prepare_candidate_revision_v3(
+        prepared = prepare_candidate_revision_v4(
             authority=authority, **{**candidate, "candidate_id": "candidate.caveats"}
         )
         commit_candidate_revision(
@@ -1025,11 +1471,23 @@ class ExecutiveOrientationTests(unittest.TestCase):
                     }
                 ],
                 "exact_statement": quoted,
+                "supporting_refs": [{
+                    "kind": "context",
+                    "id": "context.selected",
+                    "revision": 7,
+                    "digest_sha256": "a" * 64,
+                    "selection": {"mode": "treatments", "treatment_ids": ["qualified"]},
+                }],
                 "provenance": "private",
             },
         )
         self.assertEqual(candidate["argument_edges"][0]["conclusion"], quoted)
         self.assertNotIn("provenance", candidate)
+        self.assertEqual(candidate["supporting_refs"], [{
+            "id": "context:context.selected",
+            "revision": 7,
+            "selection": {"mode": "treatments", "treatment_ids": ["qualified"]},
+        }])
 
     def test_strategy_cited_context_v2_keeps_large_inventories_exact_read_only(self):
         from research_core.context_revision import (

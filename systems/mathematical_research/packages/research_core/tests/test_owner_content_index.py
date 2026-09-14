@@ -1,0 +1,479 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+import sys
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+
+PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+if str(PACKAGE_ROOT) not in sys.path:
+    sys.path.insert(0, str(PACKAGE_ROOT))
+
+from research_core import owner_content_index as index_module  # noqa: E402
+from research_core.json_support import canonical_json_bytes  # noqa: E402
+
+
+PROFILE = hashlib.sha256(b"owner-content-index-unit-fixture").hexdigest()
+PROJECT = "project.rh"
+MISSION = "mission.index-fixture"
+
+
+class IndexIntegrityError(ValueError):
+    pass
+
+
+class OwnerContentIndexTests(unittest.TestCase):
+    """Private access-graph checks, not Store publication or source-custody proof."""
+
+    def setUp(self):
+        self.connection = sqlite3.connect(":memory:")
+        self.addCleanup(self.connection.close)
+        self.connection.execute(
+            "CREATE TABLE owner_content_index_node ("
+            "node_digest TEXT PRIMARY KEY, node_kind TEXT, node_json TEXT)"
+        )
+
+    def _view(self, descriptor=None):
+        return index_module.OwnerContentIndex(
+            self.connection, PROFILE, descriptor, integrity_error=IndexIntegrityError,
+        )
+
+    def _entries(
+        self, owner_id, content, *, revision=1, origin=None,
+        scope="retained_history", kind="evidence", variant="root", fields=None,
+    ):
+        reference = f"{kind}:{owner_id}@{revision}"
+        return tuple(index_module.entries_for_fields(
+            project_id=PROJECT, mission_id=MISSION, revision_scope=scope,
+            variant=variant, kind=kind, owner_id=owner_id, revision=revision,
+            reference=reference, payload_digest=hashlib.sha256(reference.encode()).hexdigest(),
+            origin_commit=revision if origin is None else origin,
+            fields={"content": content} if fields is None else fields,
+        ))
+
+    def _prefix(self, *, scope="retained_history", kind="evidence", field="content", variant="root"):
+        return ("lexical", PROJECT, MISSION, scope, variant, kind, field)
+
+    def _publish(self, entries, descriptor=None):
+        index = self._view(descriptor)
+        index.apply_entries(additions=entries)
+        result = index.persist()
+        self.connection.commit()
+        return result
+
+    def _keys(self, descriptor, query, **prefix_options):
+        return tuple(item.key for item in self._view(descriptor).search_field(
+            self._prefix(**prefix_options), query,
+        ))
+
+    def _rows(self):
+        return dict((row[0], tuple(row[1:])) for row in self.connection.execute(
+            "SELECT node_digest, node_kind, node_json FROM owner_content_index_node"
+        ))
+
+    def _body(self, digest):
+        row = self.connection.execute(
+            "SELECT node_json FROM owner_content_index_node WHERE node_digest = ?", (digest,),
+        ).fetchone()
+        self.assertIsNotNone(row)
+        return json.loads(row[0])
+
+    def _seal_fixture_node(self, body):
+        """Rehash a test corruption so semantic validation, not just hashing, is exercised."""
+        digest = index_module._hash(body)
+        self.connection.execute(
+            "INSERT OR REPLACE INTO owner_content_index_node VALUES (?, ?, ?)",
+            (digest, body["kind"], canonical_json_bytes(body).decode("utf-8")),
+        )
+        return digest
+
+    def _replace_single_directory_posting_root(self, descriptor, posting_body):
+        directory = self._body(descriptor["root_digest"])
+        self.assertIsNone(directory["left"])
+        self.assertIsNone(directory["right"])
+        directory["value"]["root_digest"] = self._seal_fixture_node(posting_body)
+        return {**descriptor, "root_digest": self._seal_fixture_node(directory)}
+
+    def test_current_replacement_preserves_retained_memberships_and_every_old_root(self):
+        old_history = self._entries("evidence.program", "old lemma")
+        old_current = self._entries("evidence.program", "old lemma", scope="current_at_cut")
+        old_descriptor = self._publish(old_history + old_current)
+        old_rows = self._rows()
+
+        new_history = self._entries("evidence.program", "new lemma", revision=2)
+        new_current = self._entries("evidence.program", "new lemma", revision=2, scope="current_at_cut")
+        mutation = self._view(old_descriptor)
+        mutation.apply_entries(removals=old_current, additions=new_history + new_current)
+        new_descriptor = mutation.persist()
+        self.connection.commit()
+
+        self.assertNotEqual(old_descriptor, new_descriptor)
+        self.assertEqual(self._keys(old_descriptor, "old", scope="current_at_cut"), (
+            ("evidence", "evidence.program", 1),
+        ))
+        self.assertEqual(self._keys(new_descriptor, "old", scope="current_at_cut"), ())
+        self.assertEqual(self._keys(new_descriptor, "new", scope="current_at_cut"), (
+            ("evidence", "evidence.program", 2),
+        ))
+        self.assertEqual(self._keys(new_descriptor, "lemma"), (
+            ("evidence", "evidence.program", 1), ("evidence", "evidence.program", 2),
+        ))
+        current_rows = self._rows()
+        self.assertTrue(all(current_rows[digest] == row for digest, row in old_rows.items()))
+        self._view(old_descriptor).verify_full()
+        self._view(new_descriptor).verify_full()
+
+    def test_positional_intersection_matches_literal_casefolded_substrings(self):
+        bodies = {
+            "evidence.contiguous": "abcde",
+            "evidence.unordered": "abc--bcd--cde",
+            "evidence.short-repeat": "aaa",
+            "evidence.long-repeat": "aaaaa",
+            "evidence.expanding-casefold": "Straße",
+            "evidence.composed": "café",
+            "evidence.decomposed": "cafe\u0301",
+        }
+        descriptor = self._publish(
+            entry for owner, body in bodies.items() for entry in self._entries(owner, body)
+        )
+        for query in ("abcde", "aaaa", "A", "aa", "SS", "STRASSE", "é", "e\u0301", "absent"):
+            with self.subTest(query=query):
+                expected = tuple(
+                    ("evidence", owner, 1) for owner in sorted(bodies)
+                    if query.casefold() in bodies[owner].casefold()
+                )
+                self.assertEqual(self._keys(descriptor, query), expected)
+
+        directory = index_module.lexical_directory_key(
+            PROJECT, MISSION, "retained_history", "root", "evidence", "content", "ss",
+        )
+        folded = self._view(descriptor).posting(
+            directory, ("evidence", "evidence.expanding-casefold", 1),
+        )
+        self.assertEqual(folded.positions, (4,))
+        self.assertEqual(folded.field_length, len("strasse"))
+
+    def test_complete_graph_audit_can_be_compared_with_independent_field_rederivation(self):
+        documents = {
+            "evidence.first": {"title": "Wide", "content": "abaß"},
+            "evidence.second": {"title": "", "content": "ba"},
+        }
+        descriptor = self._publish(
+            entry for owner, fields in documents.items()
+            for entry in self._entries(owner, "", fields=fields)
+        )
+        expected = {}
+        for owner, fields in documents.items():
+            for field_name, original in fields.items():
+                text = original.casefold()
+                # Enumerate every short substring, then locate it independently.
+                grams = {text[start:end] for start in range(len(text))
+                         for end in range(start + 1, min(len(text), start + 3) + 1)}
+                for gram in grams:
+                    key = self._prefix(field=field_name) + (gram,)
+                    positions = tuple(pos for pos in range(len(text)) if text.startswith(gram, pos))
+                    expected[(key, ("evidence", owner, 1))] = (positions, len(text))
+
+        audit = self._view(descriptor)
+        observed = {(directory, posting.key): (posting.positions, posting.field_length)
+                    for directory, posting in audit.iter_entries()}
+        self.assertEqual(observed, expected)
+        self.assertEqual(audit.verify_full(), {
+            "directory_entries": len({directory for directory, _ in expected}),
+            "posting_entries": len(expected),
+        })
+        self.assertEqual(descriptor["entry_count"], len({directory for directory, _ in expected}))
+
+    def test_absent_directory_and_absent_posting_use_authenticated_paths(self):
+        descriptor = self._publish(self._entries("evidence.first", "needle"))
+        directory = self._prefix() + ("nee",)
+        for action in (
+            lambda view: tuple(view.search_field(self._prefix(), "zzz")),
+            lambda view: view.posting(directory, ("evidence", "evidence.absent", 1)),
+        ):
+            with self.subTest(action=action):
+                view = self._view(descriptor)
+                self.assertFalse(action(view))
+                self.assertGreater(view.node_reads, 0)
+
+        self.connection.execute(
+            "DELETE FROM owner_content_index_node WHERE node_digest = ?", (descriptor["root_digest"],),
+        )
+        with self.assertRaisesRegex(IndexIntegrityError, "absent node"):
+            tuple(self._view(descriptor).search_field(self._prefix(), "zzz"))
+
+    def test_missing_posting_node_is_not_a_negative_search_result(self):
+        descriptor = self._publish(self._entries("evidence.first", "a"))
+        directory = self._body(descriptor["root_digest"])
+        self.connection.execute(
+            "DELETE FROM owner_content_index_node WHERE node_digest = ?",
+            (directory["value"]["root_digest"],),
+        )
+        with self.assertRaisesRegex(IndexIntegrityError, "absent node"):
+            self._view(descriptor).posting(self._prefix() + ("a",), ("evidence", "missing", 1))
+
+    def test_digest_mismatch_and_closed_descriptor_mismatch_reject(self):
+        descriptor = self._publish(self._entries("evidence.first", "a"))
+        for changes in (
+            {"entry_count": descriptor["entry_count"] + 1},
+            {"projection_profile_digest": "f" * 64},
+            {"contract_version": True},
+            {"additional_field": "not authorized"},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(IndexIntegrityError):
+                self._view({**descriptor, **changes})
+
+        body = self._body(descriptor["root_digest"])
+        body["value"]["entry_count"] += 1
+        self.connection.execute(
+            "UPDATE owner_content_index_node SET node_json = ? WHERE node_digest = ?",
+            (canonical_json_bytes(body).decode("utf-8"), descriptor["root_digest"]),
+        )
+        with self.assertRaisesRegex(IndexIntegrityError, "digest"):
+            self._view(descriptor)
+
+    def test_rehashed_bad_positions_and_counts_are_rejected(self):
+        descriptor = self._publish(self._entries("evidence.first", "a"))
+        directory = self._body(descriptor["root_digest"])
+        posting_digest = directory["value"]["root_digest"]
+        corruptions = (
+            ("negative position", lambda body: body["value"].update(positions=[-1])),
+            ("duplicate position", lambda body: body["value"].update(positions=[0, 0])),
+            ("outside field", lambda body: body["value"].update(positions=[1])),
+            ("bool position", lambda body: body["value"].update(positions=[False])),
+            ("false subtree count", lambda body: body.update(count=2)),
+            ("false subtree height", lambda body: body.update(height=2)),
+        )
+        for name, corrupt in corruptions:
+            with self.subTest(corruption=name):
+                body = self._body(posting_digest)
+                corrupt(body)
+                forged = self._replace_single_directory_posting_root(descriptor, body)
+                with self.assertRaises(IndexIntegrityError):
+                    tuple(self._view(forged).search_field(self._prefix(), "a"))
+                self.connection.rollback()
+
+        directory = self._body(descriptor["root_digest"])
+        directory["value"]["entry_count"] = 2
+        forged = {**descriptor, "root_digest": self._seal_fixture_node(directory)}
+        with self.assertRaisesRegex(IndexIntegrityError, "cardinality"):
+            tuple(self._view(forged).search_field(self._prefix(), "a"))
+
+    def test_rehashed_posting_order_and_child_summary_are_rejected(self):
+        descriptor = self._publish(
+            entry for owner in ("evidence.a", "evidence.b", "evidence.c")
+            for entry in self._entries(owner, "a")
+        )
+        directory = self._body(descriptor["root_digest"])
+        posting_digest = directory["value"]["root_digest"]
+        for corruption in ("equal child key", "false child count"):
+            with self.subTest(corruption=corruption):
+                posting = self._body(posting_digest)
+                self.assertIsNotNone(posting["left"])
+                if corruption == "equal child key":
+                    child = self._body(posting["left"]["digest"])
+                    child["key"] = posting["key"]
+                    posting["left"]["digest"] = self._seal_fixture_node(child)
+                else:
+                    posting["left"]["count"] += 1
+                    posting["count"] += 1
+                forged = self._replace_single_directory_posting_root(descriptor, posting)
+                with self.assertRaises(IndexIntegrityError):
+                    tuple(self._view(forged).postings(self._prefix() + ("a",)))
+                self.connection.rollback()
+
+    def test_paging_uses_numeric_revisions_and_the_frozen_descriptor(self):
+        descriptor = self._publish(
+            entry for revision in (10, 1, 2)
+            for entry in self._entries("evidence.same", "needle", revision=revision)
+        )
+        first, more = index_module.OwnerContentIndex.page(
+            self._view(descriptor).search_field(self._prefix(), "needle"), 2,
+        )
+        self.assertEqual(tuple(item.key[2] for item in first), (1, 2))
+        self.assertTrue(more)
+        successor = self._publish(
+            self._entries("evidence.same", "needle", revision=3, origin=11), descriptor,
+        )
+
+        remaining, more = index_module.OwnerContentIndex.page(
+            self._view(descriptor).search_field(self._prefix(), "needle", after=first[-1].key), 2,
+        )
+        self.assertEqual(tuple(item.key[2] for item in remaining), (10,))
+        self.assertFalse(more)
+        current = tuple(self._view(successor).search_field(self._prefix(), "needle", after=first[-1].key))
+        self.assertEqual(tuple(item.key[2] for item in current), (3, 10))
+        old_cut = tuple(self._view(successor).search_field(
+            self._prefix(), "needle", origin_commit_at_most=2,
+        ))
+        self.assertEqual(tuple(item.key[2] for item in old_cut), (1, 2))
+
+    def test_descriptor_inventory_retains_owners_with_no_lexical_membership(self):
+        entries = []
+        for revision in (10, 1, 2):
+            entries.extend(index_module.entries_for_inventory(
+                project_id=PROJECT, mission_id=MISSION, revision_scope="retained_history",
+                variant="root", kind="evidence", owner_id="evidence.empty",
+                revision=revision, reference=f"evidence:evidence.empty@{revision}",
+                payload_digest=hashlib.sha256(str(revision).encode()).hexdigest(),
+                origin_commit=revision,
+            ))
+            self.assertEqual(self._entries("evidence.empty", "", revision=revision), ())
+        descriptor = self._publish(entries)
+        directory = index_module.inventory_directory_key(
+            PROJECT, MISSION, "retained_history", "root", "evidence",
+        )
+        page, more = index_module.OwnerContentIndex.page(self._view(descriptor).postings(directory), 2)
+        self.assertEqual(tuple(posting.key[2] for posting in page), (1, 2))
+        self.assertTrue(more)
+        self.assertEqual(self._keys(descriptor, "empty"), ())
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            tuple(self._view(descriptor).search_field(self._prefix(), ""))
+
+    def test_removals_require_exact_preimages_and_replacements_require_removal(self):
+        entries = self._entries("evidence.first", "a")
+        self.assertEqual(len(entries), 1)
+        directory, posting = entries[0]
+        descriptor = self._publish(entries)
+        before = self._rows()
+        changed = replace(posting, payload_digest="f" * 64)
+        missing = replace(posting, key=("evidence", "evidence.missing", 1))
+        for removals, additions in (
+            (((directory, missing),), ()),
+            (((directory, changed),), ()),
+            ((), ((directory, changed),)),
+        ):
+            with self.subTest(removals=removals, additions=additions):
+                with self.assertRaises(IndexIntegrityError):
+                    self._view(descriptor).apply_entries(removals=removals, additions=additions)
+                self.assertEqual(self._rows(), before)
+
+        unchanged = self._view(descriptor)
+        unchanged.apply_entries(additions=entries)
+        self.assertEqual(unchanged.persist(), descriptor)
+        self.assertEqual(unchanged.nodes_written, 0)
+
+        replacement = self._view(descriptor)
+        replacement.apply_entries(removals=entries, additions=((directory, changed),))
+        replaced = replacement.persist()
+        self.assertEqual(self._view(replaced).posting(directory, posting.key).payload_digest, "f" * 64)
+        self.assertEqual(self._view(descriptor).posting(directory, posting.key).payload_digest, posting.payload_digest)
+
+    def test_five_presence_predicates_preserve_bool_meaning_without_harvesting_prose(self):
+        def presence(kind, document, revision=1):
+            return tuple(index_module.entries_for_presence(
+                project_id=PROJECT, mission_id=MISSION, kind=kind, owner_id=f"{kind}.first",
+                reference=f"{kind}:{kind}.first@{revision}", payload_digest=str(revision) * 64,
+                origin_commit=revision, document=document,
+            ))
+
+        candidate = presence("candidate", {
+            "obligations": ["one"], "gaps": "legacy truthy field",
+            "objections": {"legacy": False}, "circularity_risks": 1,
+            "question": "not a fifth Candidate predicate",
+        })
+        context = presence("context", {
+            "known_omissions": ["one"],
+            "treatments": {"unfinished": {"question": "not a checkpoint pointer"}},
+            "gaps": ["not a Context predicate"],
+        })
+        self.assertEqual({(directory[3], directory[4]) for directory, _ in candidate + context}, {
+            ("candidate", "obligations"), ("candidate", "gaps"),
+            ("candidate", "objections"), ("candidate", "circularity_risks"),
+            ("context", "known_omissions"),
+        })
+        for value in (None, False, 0, "", [], {}):
+            with self.subTest(value=value):
+                self.assertEqual(presence("candidate", {"gaps": value}), ())
+                self.assertEqual(presence("context", {"known_omissions": value}), ())
+        self.assertEqual(presence("context", {"treatments": {"unfinished": "open"}}), ())
+        self.assertEqual(presence("branch", {"obligations": ["not applicable"]}), ())
+
+        descriptor = self._publish(candidate + context)
+        mutation = self._view(descriptor)
+        mutation.apply_entries(removals=candidate, additions=presence("candidate", {"gaps": ["new"]}, 2))
+        successor = mutation.persist()
+        observed = tuple(self._view(successor).iter_entries())
+        self.assertEqual({directory[4] for directory, _ in observed}, {"gaps", "known_omissions"})
+        self.assertEqual(len(tuple(self._view(descriptor).iter_entries())), 5)
+
+    def test_input_and_returned_metadata_cannot_mutate_authenticated_cached_values(self):
+        directory, basic = self._entries("evidence.first", "a")[0]
+        metadata = {"qualifications": ({"scope": ["fixed order"]},)}
+        supplied = replace(basic, metadata=metadata)
+        mutation = self._view()
+        mutation.apply_entries(additions=((directory, supplied),))
+        metadata["qualifications"][0]["scope"].append("caller-side mutation")
+        descriptor = mutation.persist()
+
+        view = self._view(descriptor)
+        returned = view.posting(directory, basic.key)
+        expected = {"qualifications": [{"scope": ["fixed order"]}]}
+        self.assertEqual(returned.metadata, expected)
+        returned.metadata["qualifications"][0]["scope"].append("result-side mutation")
+        self.assertEqual(view.posting(directory, basic.key).metadata, expected)
+        self.assertEqual(self._view(descriptor).posting(directory, basic.key).metadata, expected)
+
+        # A fresh detached read remains an exact removal preimage despite the
+        # caller's original tuple/list representation and later alias edits.
+        exact = view.posting(directory, basic.key)
+        view.apply_entries(removals=((directory, exact),))
+        self.assertEqual(view.persist(), index_module.empty_descriptor(PROFILE))
+
+    def test_rare_and_absent_query_node_reads_do_not_scan_growing_posting_populations(self):
+        descriptor = None
+        observations = {"needle": [], "zzq": []}
+        previous_size = 0
+        for size in (96, 384):
+            additions = [entry for ordinal in range(previous_size, size)
+                         for entry in self._entries(f"evidence.ordinary.{ordinal:04}", "ordinary")]
+            if descriptor is None:
+                additions.extend(self._entries("evidence.rare", "needle"))
+            descriptor = self._publish(additions, descriptor)
+            for query in observations:
+                statements = []
+                self.connection.set_trace_callback(statements.append)
+                try:
+                    view = self._view(descriptor)
+                    page, more = view.page(view.search_field(self._prefix(), query), 2)
+                finally:
+                    self.connection.set_trace_callback(None)
+                self.assertEqual(tuple(posting.key[1] for posting in page),
+                                 ("evidence.rare",) if query == "needle" else ())
+                self.assertFalse(more)
+                observations[query].append(view.node_reads)
+                reads = [statement for statement in statements if statement.startswith("SELECT")]
+                self.assertTrue(reads)
+                self.assertTrue(all("WHERE node_digest = " in statement for statement in reads))
+                self.assertEqual(len(reads), view.node_reads)
+            previous_size = size
+
+        for query, counts in observations.items():
+            with self.subTest(query=query, node_reads=counts):
+                self.assertLess(max(counts), 96)
+                self.assertLessEqual(counts[1], counts[0] + 24)
+
+    def test_persistence_uses_and_rolls_back_with_the_callers_transaction(self):
+        descriptor = self._publish(self._entries("evidence.first", "a"))
+        committed_rows = self._rows()
+        mutation = self._view(descriptor)
+        mutation.apply_entries(additions=self._entries("evidence.second", "new fact", revision=2))
+        self.assertEqual(self._rows(), committed_rows)
+        uncommitted = mutation.persist()
+        self.assertTrue(self.connection.in_transaction)
+        self.assertGreater(mutation.nodes_written, 0)
+        self.assertEqual(self._keys(uncommitted, "new"), (("evidence", "evidence.second", 2),))
+
+        self.connection.rollback()
+        self.assertEqual(self._rows(), committed_rows)
+        self.assertEqual(self._keys(descriptor, "a"), (("evidence", "evidence.first", 1),))
+        with self.assertRaisesRegex(IndexIntegrityError, "absent node"):
+            self._view(uncommitted)
+
+
+if __name__ == "__main__":
+    unittest.main()

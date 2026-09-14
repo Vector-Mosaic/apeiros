@@ -826,6 +826,14 @@ def _current_formal_request(
         raise StaleCommandError(
             "selected formal request Context is not the exact current Mission head"
         )
+    if context.record.document["schema_version"] == 3:
+        # Formal requests select one complete v1/v2 Context. They have no
+        # scientific-treatment selection contract, so v3 cannot be expanded
+        # implicitly into an Attempt package after committing its Session.
+        raise StaleCommandError(
+            "scientific Context v3 is unsupported for formal requests: "
+            "no selected-treatment contract is defined"
+        )
     return mission_ref, strategy, selection, context
 
 

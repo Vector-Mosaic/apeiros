@@ -23,7 +23,7 @@ LEGACY_MISSION_RUNTIME_APPLICATION_VERSION = (
     "research-workspace-mission-runtime-v1"
 )
 APPLICATION_VERSION = LEGACY_MISSION_RUNTIME_APPLICATION_VERSION
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 ROOT_DIGEST_VERSION = 6
 ACTIVE_BUSY_RETRY_POLICY = "surface_immediately_for_owner_operation_replay"
 LEGACY_BOUNDED_BUSY_RETRY_POLICY = "legacy_bounded_sqlite_busy_timeout"
@@ -47,11 +47,11 @@ def is_current_store_generation(
 def is_direct_mission_generation(
     schema_version: int, root_digest_version: int, operating_mode: str
 ) -> bool:
-    """Direct-owner semantics shared by current and retained root5 Stores."""
+    """Direct-owner semantics shared by current and retained Store generations."""
 
     return operating_mode == "mission_runtime" and (
         schema_version, root_digest_version
-    ) in {(9, 5), (SCHEMA_VERSION, ROOT_DIGEST_VERSION)}
+    ) in {(9, 5), (10, 6), (SCHEMA_VERSION, ROOT_DIGEST_VERSION)}
 
 
 class IdentityKind(str, Enum):
@@ -275,6 +275,8 @@ _SCHEMA10_REQUIRED_TABLES = frozenset(
     }
 )
 
+_SCHEMA11_REQUIRED_TABLES = frozenset({"owner_content_index_node"})
+
 
 @lru_cache(maxsize=1)
 def load_migrations() -> tuple[Migration, ...]:
@@ -480,7 +482,7 @@ def _apply_migrations(
 
     migrations = load_migrations()
     rebuilds_runtime_parents = any(
-        migration.version in {5, 7, 8, 9, 10} for migration in migrations
+        migration.version in {5, 7, 8, 9, 10, 11} for migration in migrations
     )
     if rebuilds_runtime_parents:
         # Migrations 0005, 0007, 0008, 0009, and 0010 rebuild parent tables while
@@ -612,9 +614,15 @@ def _apply_offline_migration_plan(
         raise WorkspaceSchemaError(
             "schema 10 offline migration requires the exact schema-9 suffix"
         )
+    if execution.target_schema_version == 11 and (
+        execution.source_schema_version != 10 or expected_versions != (11,)
+    ):
+        raise WorkspaceSchemaError(
+            "schema 11 offline migration requires the exact schema-10 suffix"
+        )
 
     rebuilds_runtime_parents = any(
-        version in {5, 7, 8, 10}
+        version in {5, 7, 8, 10, 11}
         for version, _name, _digest_sha256 in pending_migrations
     )
     root_transition = None
@@ -647,6 +655,12 @@ def _apply_offline_migration_plan(
             from .workspace_store import _issue_schema_v10_root_transition
 
             root_transition = _issue_schema_v10_root_transition(
+                connection, execution=execution, capability=capability,
+            )
+        elif execution.target_schema_version == 11:
+            from .workspace_store import _issue_schema_v11_root_transition
+
+            root_transition = _issue_schema_v11_root_transition(
                 connection, execution=execution, capability=capability,
             )
         applied = _applied_migrations(connection)
@@ -682,7 +696,7 @@ def _apply_offline_migration_plan(
                 },
             )
 
-        if execution.target_schema_version not in {7, 8, 10}:
+        if execution.target_schema_version not in {7, 8, 10, 11}:
             connection.execute(
                 "UPDATE workspace_metadata SET schema_version = ?, application_version = ? "
                 "WHERE singleton = 1",
@@ -754,6 +768,14 @@ def _apply_offline_migration_plan(
             if root_transition is None:
                 raise WorkspaceSchemaError("schema10 root transition capture is absent")
             _apply_schema_v10_root_transition(
+                connection, transition=root_transition, fault_hook=fault_hook,
+            )
+        elif execution.target_schema_version == 11:
+            from .workspace_store import _apply_schema_v11_root_transition
+
+            if root_transition is None:
+                raise WorkspaceSchemaError("schema11 root transition capture is absent")
+            _apply_schema_v11_root_transition(
                 connection, transition=root_transition, fault_hook=fault_hook,
             )
         if fault_hook is not None:
@@ -839,6 +861,30 @@ def expected_schema_object_digest() -> str:
     return _expected_schema_object_digest_for_version(SCHEMA_VERSION)
 
 
+def registered_schema_contract(schema_version: int) -> dict[str, Any]:
+    """Return immutable registered digests, not a physical-schema verification.
+
+    Historical root verification must select the generation at its authenticated
+    commit boundary. A later physical schema is checked separately and must not
+    replace the schema contract committed by an earlier root.
+    """
+
+    migrations = tuple(
+        item for item in load_migrations() if item.version <= schema_version
+    )
+    if (
+        type(schema_version) is not int
+        or not migrations
+        or migrations[-1].version != schema_version
+    ):
+        raise WorkspaceSchemaError("schema-contract target is not registered")
+    return {
+        "schema_version": schema_version,
+        "migration_set_digest": migration_set_digest(migrations),
+        "schema_object_digest": _expected_schema_object_digest_for_version(schema_version),
+    }
+
+
 def verify_schema_contract(
     connection: sqlite3.Connection,
     *,
@@ -893,6 +939,8 @@ def verify_schema_contract(
     # current direct-owner tables are required only where they exist.
     required_tables = REQUIRED_TABLES | (
         _SCHEMA10_REQUIRED_TABLES if schema_version >= 10 else frozenset()
+    ) | (
+        _SCHEMA11_REQUIRED_TABLES if schema_version >= 11 else frozenset()
     )
     missing = sorted(required_tables - tables) if schema_version >= 9 else []
     if missing:

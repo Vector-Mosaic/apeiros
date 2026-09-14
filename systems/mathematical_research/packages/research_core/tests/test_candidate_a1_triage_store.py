@@ -33,7 +33,7 @@ from research_core.candidate_a1_triage import (  # noqa: E402
 )
 from research_core.candidate_revision import (  # noqa: E402
     candidate_a1_requirement,
-    candidate_schema_digest_v3,
+    candidate_schema_digest_v4,
 )
 from research_core.evidence_store import EvidenceCAS, EvidenceItemRevision  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
@@ -232,9 +232,9 @@ class CandidateA1TriageStoreTests(unittest.TestCase):
         supporting_refs: tuple[EvidenceRevisionRef, ...] = (),
     ) -> dict[str, object]:
         payload: dict[str, object] = {
-            "schema_version": 3,
+            "schema_version": 4,
             "kind": "candidate_revision",
-            "contract_schema_sha256": candidate_schema_digest_v3(REPO_ROOT),
+            "contract_schema_sha256": candidate_schema_digest_v4(REPO_ROOT),
             "candidate_id": candidate_id,
             "mission_id": "mission.1",
             "proposal_kind": "mathematical_statement",

@@ -46,6 +46,7 @@ from research_core.mission_operation_contract import (  # noqa: E402
     validate_candidate_a1_review_grant_request,
     validate_candidate_a1_review_request,
     validate_executive_orientation,
+    validate_evidence_consequence_input,
     validate_historical_read_grant_request,
     validate_historical_read_request,
     validate_semantic_request,
@@ -62,10 +63,47 @@ def _request(operation: str, input_value: dict[str, object]) -> dict[str, object
     }
 
 
+def _scientific_context_input() -> dict[str, object]:
+    reference = {"kind": "context", "identity": "endpoint", "revision": 1,
+                 "payload_sha256": "a" * 64}
+    treatment = {
+        "question": "Which consumer restrictions does the endpoint ingredient remove?",
+        "account": "Retain the parent program while the normalized consumer reach is unresolved.",
+        "qualifications": ["A lower physical-gap bound is not an upper mismatch estimate."],
+        "sources": [{
+            "reference": reference,
+            "selection": {"mode": "treatments", "treatment_ids": ["physical-gap"]},
+            "roles": ["reliance"], "why": "Use the exact historically established ingredient.",
+            "dependency": {
+                "observed_current_reference": {**reference, "revision": 2, "payload_sha256": "b" * 64},
+                "change_that_matters": "A change to the literal normalization or domain.",
+                "dependent_judgment": "Reconsider the consumer interface, not the parent program.",
+            },
+        }],
+    }
+    return {
+        "mode": "scientific",
+        "updates": [{
+            "context_id": "context:mission-science", "expected_head": None,
+            "create": {
+                "schema_version": 3, "kind": "first_class_context",
+                "project_id": "project.rh", "mission_id": "mission.fixture",
+                "context_id": "mission-science", "purpose": "Preserve Mission-wide scientific understanding.",
+                "question": "What survives and what follows across the Mission?",
+                "treatments": {"endpoint-to-consumer": treatment}, "exposed_treatments": [],
+                "known_omissions": [], "restricted_uses": [], "restrictions": [],
+                "independence_treatment": {"meaning": "No independent proof review is claimed."},
+            },
+            "patch": None,
+        }],
+        "exposure_required": [{"context_id": "mission-science", "treatment_id": "endpoint-to-consumer"}],
+    }
+
+
 def _orientation_with_ground(kind: str, summary: dict[str, object]) -> dict[str, object]:
     """Disposable contract input, never a production mathematical body."""
     return {
-        "schema_version": "mathematical_research.executive_orientation.v1",
+        "schema_version": "mathematical_research.executive_orientation.v2",
         "target": {
             "target": "riemann_hypothesis",
             "statement": "Every nontrivial zero of the Riemann zeta function has real part one half.",
@@ -74,6 +112,7 @@ def _orientation_with_ground(kind: str, summary: dict[str, object]) -> dict[str,
         "mission": {
             "handle": "mission:mission.fixture@1", "lifecycle": "active",
             "effective": True, "autonomous": True,
+            "scientific_context_id": None,
             "purpose": {"objective": "Fixture objective", "proof_standard": "Exact proof",
                         "non_goals": [], "closeout_conditions": {
                             "strategy_mission_continuation": "closeout",
@@ -95,6 +134,12 @@ def _orientation_with_ground(kind: str, summary: dict[str, object]) -> dict[str,
             "strategy_connections": [{"json_pointer": "/causal_inputs/0", "role": "causal_input"}],
             "summary": summary,
         }],
+        "scientific_context": {
+            "state": "unbound", "binding": None, "root_reference": None,
+            "known_omissions": [], "restricted_uses": [], "restrictions": [], "independence_treatment": None,
+            "purpose": None, "question": None, "treatments": [],
+            "source_changes": [], "unavailable": [],
+        },
         "continuity": {
             "checkpoint": None, "mission_relation_to_checkpoint": "no_checkpoint",
             "strategy_relation_to_checkpoint": "no_checkpoint",
@@ -110,6 +155,239 @@ def _orientation_with_ground(kind: str, summary: dict[str, object]) -> dict[str,
 
 
 class MissionOperationContractTests(unittest.TestCase):
+    def test_scientific_context_create_and_patch_preserve_exact_source_selectors(self) -> None:
+        create = _request(RECORD_CONTEXT, _scientific_context_input())
+        self.assertEqual(deep_thaw(validate_semantic_request(create)), create)
+        patch = deep_thaw(create)
+        update = patch["input"]["updates"][0]
+        treatment = update["create"]["treatments"]["endpoint-to-consumer"]
+        update["create"] = None
+        update["expected_head"] = {"kind": "context", "identity": "mission-science",
+                                   "revision": 4, "payload_sha256": "c" * 64}
+        update["patch"] = {
+            "insert": {}, "replace": {"endpoint-to-consumer": treatment}, "remove": [],
+            "exposure_add": [], "exposure_remove": [], "metadata_replace": {},
+        }
+        accepted = deep_thaw(validate_semantic_request(patch))
+        self.assertEqual(accepted, patch)
+        source = accepted["input"]["updates"][0]["patch"]["replace"]["endpoint-to-consumer"]["sources"][0]
+        self.assertEqual(source["reference"]["revision"], 1)
+        self.assertEqual(source["dependency"]["observed_current_reference"]["revision"], 2)
+        self.assertEqual(source["selection"], {"mode": "treatments", "treatment_ids": ["physical-gap"]})
+
+    def test_scientific_treatment_map_schema_validates_values_and_exact_references(self) -> None:
+        base = _request(RECORD_CONTEXT, _scientific_context_input())
+        malformed = []
+        missing_account = deep_thaw(base)
+        del missing_account["input"]["updates"][0]["create"]["treatments"]["endpoint-to-consumer"]["account"]
+        malformed.append(missing_account)
+        invalid_map_value = deep_thaw(base)
+        invalid_map_value["input"]["updates"][0]["create"]["treatments"]["endpoint-to-consumer"] = "not a treatment"
+        malformed.append(invalid_map_value)
+        missing_selection = deep_thaw(base)
+        del missing_selection["input"]["updates"][0]["create"]["treatments"]["endpoint-to-consumer"]["sources"][0]["selection"]
+        malformed.append(missing_selection)
+        empty_selection = deep_thaw(base)
+        empty_selection["input"]["updates"][0]["create"]["treatments"]["endpoint-to-consumer"]["sources"][0]["selection"]["treatment_ids"] = []
+        malformed.append(empty_selection)
+        invalid_digest = deep_thaw(base)
+        invalid_digest["input"]["updates"][0]["create"]["treatments"]["endpoint-to-consumer"]["sources"][0]["reference"]["payload_sha256"] = "not-an-exact-digest"
+        malformed.append(invalid_digest)
+        empty_independence = deep_thaw(base)
+        empty_independence["input"]["updates"][0]["create"]["independence_treatment"] = {}
+        malformed.append(empty_independence)
+        empty_name = deep_thaw(base)
+        treatments = empty_name["input"]["updates"][0]["create"]["treatments"]
+        treatments[""] = treatments.pop("endpoint-to-consumer")
+        malformed.append(empty_name)
+        for index, request in enumerate(malformed):
+            with self.subTest(case=index), self.assertRaises(MissionOperationContractError) as caught:
+                validate_semantic_request(request)
+            self.assertEqual(caught.exception.code, "mission_operation_request_invalid")
+
+    def test_scientific_exact_reference_exceptions_do_not_exempt_nested_owner_facts(self) -> None:
+        base = _request(RECORD_CONTEXT, _scientific_context_input())
+        for key, value in (("writer_epoch", 3), ("command_id", "caller-selected"),
+                           ("payload_sha256", "d" * 64), ("mission_id", "another-mission")):
+            request = deep_thaw(base)
+            request["input"]["updates"][0]["create"]["independence_treatment"][key] = value
+            with self.subTest(key=key), self.assertRaises(MissionOperationContractError) as caught:
+                validate_semantic_request(request)
+            self.assertEqual(caught.exception.code, "mission_operation_owner_fact_forbidden")
+            self.assertIn("independence_treatment", caught.exception.location)
+        unrelated = _request(ORIENT, {"reference": {"kind": "context", "identity": "endpoint",
+                                                   "revision": 1, "payload_sha256": "a" * 64}})
+        with self.assertRaises(MissionOperationContractError) as caught:
+            validate_semantic_request(unrelated)
+        self.assertEqual(caught.exception.code, "mission_operation_owner_fact_forbidden")
+
+    def test_this_evidence_and_evidence_head_are_confined_to_paired_continuation(self) -> None:
+        ordinary = _request(RECORD_CONTEXT, _scientific_context_input())
+        source = ordinary["input"]["updates"][0]["create"]["treatments"]["endpoint-to-consumer"]["sources"][0]
+        source["reference"] = {"source": "this_evidence"}
+        source["selection"] = None
+        source["dependency"] = None
+        with self.assertRaises(MissionOperationContractError):
+            validate_semantic_request(ordinary)
+        continuation = deep_thaw(ordinary["input"])
+        del continuation["mode"]
+        evidence_input = deep_thaw(project_model_usage(for_operation=INTERPRET_MATERIAL))["examples"][0]["call"]["input"]
+        evidence_input["scientific_continuation"] = continuation
+        evidence_input["expected_head"] = {"kind": "evidence", "identity": "meaning", "revision": 1,
+                                           "payload_sha256": "d" * 64}
+        paired = _request(INTERPRET_MATERIAL, evidence_input)
+        self.assertEqual(deep_thaw(validate_semantic_request(paired)), paired)
+        unpaired = deep_thaw(paired)
+        del unpaired["input"]["scientific_continuation"]
+        with self.assertRaises(MissionOperationContractError) as caught:
+            validate_semantic_request(unpaired)
+        self.assertEqual(caught.exception.code, "mission_operation_owner_fact_forbidden")
+        forged = deep_thaw(paired)
+        forged["input"]["scientific_continuation"]["updates"][0]["create"]["independence_treatment"]["writer_epoch"] = 5
+        with self.assertRaises(MissionOperationContractError) as caught:
+            validate_semantic_request(forged)
+        self.assertEqual(caught.exception.code, "mission_operation_owner_fact_forbidden")
+
+    def test_publication_lookup_is_exact_root_read_not_a_child_command_grant(self) -> None:
+        lookup = _request(RETRIEVE, {"mode": "publication_result", "command_id": "scientific-publication.fixture"})
+        self.assertEqual(deep_thaw(validate_semantic_request(lookup)), lookup)
+        with self.assertRaises(MissionOperationContractError):
+            validate_historical_read_request(lookup)
+        for field in ("project_commit", "writer_epoch", "root_digest"):
+            altered = deep_thaw(lookup)
+            altered["input"][field] = 7
+            with self.subTest(field=field), self.assertRaises(MissionOperationContractError) as caught:
+                validate_semantic_request(altered)
+            self.assertEqual(caught.exception.code, "mission_operation_owner_fact_forbidden")
+
+    def test_paired_synthesis_validation_is_local_before_independent_candidate_siblings(self) -> None:
+        strategy_schema = deep_thaw(project_model_usage(for_operation=RECORD_STRATEGY))["input_schema"]
+        causal_input = strategy_schema["properties"]["causal_inputs"]["items"]
+        self.assertEqual(set(causal_input["properties"]), {"source", "decision_consequence"})
+        continuation = _scientific_context_input()
+        del continuation["mode"]
+        source = continuation["updates"][0]["create"]["treatments"]["endpoint-to-consumer"]["sources"][0]
+        source.update(reference={"source": "this_evidence"}, selection=None, dependency=None)
+        consequence = {
+            "kind": "evidence", "evidence_id": "evidence:combined-endpoint",
+            "statement": "The exact endpoint construction survives the scoped correction.",
+            "scope": "The authored normalized domain.", "strength": "conditional_theorem",
+            "semantic_role": "surviving ingredient", "non_inferences": ["No complete proof is asserted."],
+            "expected_head": None, "scientific_continuation": continuation,
+        }
+        self.assertEqual(deep_thaw(validate_evidence_consequence_input(consequence)), consequence)
+        synthesis = deep_thaw(project_model_usage(for_operation=SYNTHESIZE))["examples"][0]["call"]["input"]
+        candidate = deep_thaw(project_model_usage(for_operation=RECORD_CANDIDATE))["examples"][0]["call"]["input"]
+        candidate["complete_target_claim"] = {"target": "riemann_hypothesis", "disposition": "proof"}
+        for invalid_group in ({"updates": "malformed"}, {"writer_epoch": 99}, None):
+            malformed = deep_thaw(consequence)
+            malformed["scientific_continuation"] = invalid_group
+            synthesis["consequences"] = [malformed, {"kind": "candidate", "candidate": candidate}]
+            request = _request(SYNTHESIZE, synthesis)
+            with self.subTest(invalid_group=invalid_group):
+                self.assertEqual(deep_thaw(validate_semantic_request(request)), request)
+                with self.assertRaises(MissionOperationContractError):
+                    validate_evidence_consequence_input(malformed)
+        # Schema admission preserves the sibling for its owning loop; it does
+        # not prove that loop wrote a Candidate or committed any publication.
+        self.assertEqual(request["input"]["consequences"][1]["candidate"]["complete_target_claim"]["disposition"], "proof")
+
+    def test_candidate_context_selection_is_optional_and_preserves_explicit_other_sources(self) -> None:
+        candidate = deep_thaw(project_model_usage(for_operation=RECORD_CANDIDATE))["examples"][0]["call"]["input"]
+        candidate["supporting_refs"] = [
+            {"id": "context:mission-science", "revision": 4,
+             "selection": {"mode": "treatments", "treatment_ids": ["endpoint-to-consumer"]}},
+            {"id": "evidence:independent-objection", "revision": 1},
+        ]
+        request = _request(RECORD_CANDIDATE, candidate)
+        self.assertEqual(deep_thaw(validate_semantic_request(request)), request)
+        implicit_whole = deep_thaw(request)
+        del implicit_whole["input"]["supporting_refs"][0]["selection"]
+        self.assertEqual(deep_thaw(validate_semantic_request(implicit_whole)), implicit_whole)
+        explicit_whole = deep_thaw(request)
+        explicit_whole["input"]["supporting_refs"][0]["selection"] = {"mode": "whole_context"}
+        self.assertEqual(deep_thaw(validate_semantic_request(explicit_whole)), explicit_whole)
+        missing_key = deep_thaw(request)
+        missing_key["input"]["supporting_refs"][0]["selection"]["treatment_ids"] = []
+        with self.assertRaises(MissionOperationContractError):
+            validate_semantic_request(missing_key)
+
+    def test_historical_inventory_and_search_scope_remain_explicit_and_child_bounded(self) -> None:
+        for mode in ("history_inventory", "history_search"):
+            for scope in (None, "retained_history", "current_at_cut"):
+                input_value = {"mode": mode, "purpose": "Inspect the authorized fixed-cut scientific family.",
+                               "source_families": ["branches", "contexts", "evidence"], "page_size": 1}
+                if mode == "history_search":
+                    input_value.update(query="physical gap", fields=["content"])
+                if scope is not None:
+                    input_value["revision_scope"] = scope
+                request = _request(RETRIEVE, input_value)
+                with self.subTest(mode=mode, scope=scope):
+                    self.assertEqual(deep_thaw(validate_historical_read_request(request)), request)
+                    with self.assertRaises(MissionOperationContractError):
+                        validate_semantic_request(request)
+                invalid = deep_thaw(request)
+                invalid["input"]["revision_scope"] = "latest_live_state"
+                with self.assertRaises(MissionOperationContractError):
+                    validate_historical_read_request(invalid)
+
+    def test_scientific_orientation_preserves_root_and_selected_source_qualifications(self) -> None:
+        orientation = _orientation_with_ground("branch", {"question": "Fixture", "revival_conditions": [], "nonclaims": []})
+        orientation["strategy_ground"] = []
+        document = _scientific_context_input()["updates"][0]["create"]
+        treatment = document["treatments"]["endpoint-to-consumer"]
+        source = treatment["sources"][0]
+        root = {"kind": "context", "identity": "mission-science", "revision": 4,
+                "payload_sha256": "c" * 64}
+        root_qualifications = {
+            "known_omissions": ["A complete-target proof remains absent."],
+            "restricted_uses": ["ROOT_RESTRICTION: preserve the scoped parent program."],
+            "restrictions": ["Retain exact consumer hypotheses."],
+            "independence_treatment": {"meaning": "Review remains separately owned."},
+        }
+        orientation["mission"]["scientific_context_id"] = "mission-science"
+        orientation["scientific_context"] = {
+            "state": "available", "binding": {"context_id": "mission-science"}, "root_reference": root,
+            "purpose": document["purpose"], "question": document["question"], **root_qualifications,
+            "treatments": [{"context_reference": root, "treatment_id": "endpoint-to-consumer", "content": treatment}],
+            "source_changes": [{
+                "cited_reference": source["reference"], "selection": source["selection"],
+                "current_reference": source["dependency"]["observed_current_reference"],
+                "state": "advanced_same_identity",
+                "affected": [{"context_reference": root, "treatment_id": "endpoint-to-consumer", "roles": ["reliance"]}],
+                "qualification": {
+                    "selection": source["selection"],
+                    "context_qualifications": {**root_qualifications,
+                                               "restricted_uses": ["SOURCE_RESTRICTION: only the stated real domain."]},
+                    "treatments": {"physical-gap": {
+                        "question": "Which domain supports the corrected gap normalization?",
+                        "account": "The estimate applies to real x >= 1, not all complex x.",
+                        "qualifications": ["No upper mismatch estimate follows."], "sources": [],
+                    }},
+                },
+                "qualification_ref": None,
+                "read_call": {"operation": "retrieve", "input": {"mode": "read", "purpose": "Read the exact changed source.", "ids": ["context:endpoint@2"]}},
+            }],
+            "unavailable": [],
+        }
+        self.assertEqual(deep_thaw(validate_executive_orientation(orientation)), orientation)
+        self.assertIn("ROOT_RESTRICTION", json.dumps(orientation))
+        self.assertIn("SOURCE_RESTRICTION", json.dumps(orientation))
+        for field in ("restricted_uses", "known_omissions", "restrictions", "independence_treatment"):
+            omitted = deep_thaw(orientation)
+            del omitted["scientific_context"]["source_changes"][0]["qualification"]["context_qualifications"][field]
+            with self.subTest(field=field), self.assertRaises(MissionOperationContractError):
+                validate_executive_orientation(omitted)
+        unrelated = deep_thaw(orientation)
+        qualifications = unrelated["scientific_context"]["source_changes"][0]["qualification"]["treatments"]
+        qualifications["unselected"] = deep_thaw(qualifications["physical-gap"])
+        with self.assertRaises(MissionOperationContractError):
+            validate_executive_orientation(unrelated)
+        omitted = deep_thaw(orientation)
+        omitted["scientific_context"]["source_changes"][0]["qualification"]["treatments"] = {}
+        with self.assertRaises(MissionOperationContractError):
+            validate_executive_orientation(omitted)
+
     def test_continuity_change_summary_is_closed_to_mission_and_strategy_roots(self) -> None:
         orientation = _orientation_with_ground(
             "branch",
@@ -540,7 +818,7 @@ class MissionOperationContractTests(unittest.TestCase):
                 branch["properties"]["mode"]["const"]  # type: ignore[index]
                 for branch in schema["oneOf"]  # type: ignore[union-attr]
             }
-        self.assertEqual(retrieve_modes(root_retrieve), {"read", "search", "inventory", "checkpoint", "changes_since_checkpoint", "hooks", "captures", "proof_attention"})
+        self.assertEqual(retrieve_modes(root_retrieve), {"read", "search", "inventory", "checkpoint", "changes_since_checkpoint", "hooks", "captures", "proof_attention", "publication_result"})
         self.assertEqual(
             retrieve_modes(historical_retrieve),
             {
@@ -700,6 +978,10 @@ class MissionOperationContractTests(unittest.TestCase):
         projection = deep_thaw(project_mission_host_model_projection())["root_tool"]["model_projection"]
         guides = projection["usage"]["operation_guides"]
         properties = {name: guide["input_schema"].get("properties", {}) for name, guide in guides.items()}
+        properties[RECORD_CONTEXT] = next(
+            variant["properties"] for variant in guides[RECORD_CONTEXT]["input_schema"]["oneOf"]
+            if "material" in variant["properties"]
+        )
         selectors = {
             "current_owner": properties[RECORD_CONTEXT]["material"]["items"]["properties"]["id"],
             "owner_selector": properties[RECORD_BRANCH]["owner_refs"]["items"]["properties"]["id"],
@@ -720,14 +1002,17 @@ class MissionOperationContractTests(unittest.TestCase):
         capture = guides[INTERPRET_MATERIAL]["input_schema"]["oneOf"][0]["properties"]["capture_scopes"]["items"]["oneOf"][0]["properties"]["captured_material_id"]
         self.assertIn("retrieve search or captures", capture["description"])
         self.assertNotIn("orient", capture["description"])
-        retrieval = guides[RETRIEVE]["input_schema"]["oneOf"][0]["properties"]["ids"]["items"]
+        retrieval = next(
+            variant for variant in guides[RETRIEVE]["input_schema"]["oneOf"]
+            if variant["properties"]["mode"]["const"] == "read"
+        )["properties"]["ids"]["items"]
         self.assertIn("selected", retrieval["description"])
         self.assertIn("bounded retrieve", retrieval["description"])
         self.assertIn("@revision", retrieval["description"])
         self.assertEqual(projection["allowed_operations"], list(MISSION_OPERATION_ORDER))
         self.assertEqual(
             [variant["properties"]["mode"]["const"] for variant in guides[RETRIEVE]["input_schema"]["oneOf"]],
-            ["read", "search", "inventory", "checkpoint", "changes_since_checkpoint", "hooks", "captures", "proof_attention"],
+            ["publication_result", "read", "search", "inventory", "checkpoint", "changes_since_checkpoint", "hooks", "captures", "proof_attention"],
         )
 
         def descriptions(value):
@@ -747,7 +1032,8 @@ class MissionOperationContractTests(unittest.TestCase):
 
     def test_record_context_teaches_and_enforces_current_owner_id_grammar(self) -> None:
         guide = deep_thaw(project_model_usage(for_operation=RECORD_CONTEXT))
-        properties = guide["input_schema"]["properties"]
+        properties = next(variant["properties"] for variant in guide["input_schema"]["oneOf"]
+                          if "material" in variant["properties"])
         self.assertEqual(
             properties["context_id"]["examples"],
             ["context:shared-research-question"],
@@ -924,7 +1210,8 @@ class MissionOperationContractTests(unittest.TestCase):
             return deep_thaw(project_model_usage(for_operation=operation))["input_schema"]
 
         retrieve = operation_input(RETRIEVE)
-        context = operation_input(RECORD_CONTEXT)
+        context = next(variant for variant in operation_input(RECORD_CONTEXT)["oneOf"]
+                       if "material" in variant["properties"])
         interpretation = operation_input(INTERPRET_MATERIAL)
         candidate = operation_input(RECORD_CANDIDATE)
         branch = operation_input(RECORD_BRANCH)

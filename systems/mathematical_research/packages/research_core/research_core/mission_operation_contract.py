@@ -11,6 +11,11 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping, Sequence
 
+from .context_revision import (
+    _validate_scientific_treatment,
+    context_reference_key,
+    validate_context_source_selection,
+)
 from .json_support import loads_strict_json_object
 from .research_model import deep_freeze, deep_thaw
 from .validator import _schema_violations
@@ -373,6 +378,92 @@ _SYNTHESIS_INPUT_SELECTOR = _synthesis_input_selector(_SYNTHESIS_INPUT_RECORD_ID
 _CANDIDATE_SELECTOR = _selector(_EXISTING_CANDIDATE_RECORD_ID)
 _BRANCH_SELECTOR = _selector(_EXISTING_BRANCH_RECORD_ID)
 _CONTEXT_SELECTOR = _selector(_EXISTING_CONTEXT_RECORD_ID)
+_CONTEXT_SOURCE_SELECTION = {"oneOf": [
+    _closed({"mode": {"const": "treatments"},
+             "treatment_ids": _array(_TEXT, nonempty=True)}),
+    _closed({"mode": {"const": "whole_context"}}),
+]}
+_CANDIDATE_BASIS_SELECTOR = _closed({
+    **deep_thaw(_INTERPRETED_OWNER_SELECTOR["properties"]),
+    "selection": _CONTEXT_SOURCE_SELECTION,
+}, required=("id",))
+_EXACT_OWNER_REFERENCE = _closed({
+    "kind": _enum("mission", "strategy", "branch", "candidate", "context",
+                  "evidence", "session", "capture-annotation"),
+    "identity": _TEXT, "revision": {"type": "integer", "minimum": 1},
+    "payload_sha256": _LOWER_SHA256,
+})
+_EXACT_CONTEXT_REFERENCE = _closed({
+    **deep_thaw(_EXACT_OWNER_REFERENCE["properties"]), "kind": {"const": "context"},
+})
+_SCIENTIFIC_EXPOSURE = _closed({"context_id": _TEXT, "treatment_id": _TEXT})
+_SCIENTIFIC_SOURCE = _closed({
+    "reference": _EXACT_OWNER_REFERENCE,
+    "selection": _nullable(_CONTEXT_SOURCE_SELECTION),
+    "roles": _array(_enum("history", "recognition", "reliance"), nonempty=True),
+    "why": _TEXT,
+    "dependency": _nullable(_closed({
+        "observed_current_reference": _EXACT_OWNER_REFERENCE,
+        "change_that_matters": _TEXT, "dependent_judgment": _TEXT,
+    })),
+})
+
+
+def _scientific_treatment_schema(*, paired: bool = False) -> dict[str, Any]:
+    source = deep_thaw(_SCIENTIFIC_SOURCE)
+    if paired:
+        source["properties"]["reference"] = {"oneOf": [
+            _EXACT_OWNER_REFERENCE, _closed({"source": {"const": "this_evidence"}}),
+        ]}
+    return _closed({"question": _TEXT, "account": _TEXT,
+                    "qualifications": {"type": "array", "items": _TEXT},
+                    "sources": _array(source)})
+
+
+_SCIENTIFIC_TREATMENT = _scientific_treatment_schema()
+_SCIENTIFIC_METADATA = {
+    "purpose": _TEXT, "question": _TEXT, "known_omissions": _TEXTS,
+    "restricted_uses": _TEXTS, "restrictions": _TEXTS,
+    # This is the existing Context-owned representation, not a second
+    # independence schema. The owner validates its nonempty JSON object.
+    "independence_treatment": {"type": "object", "minProperties": 1},
+}
+
+
+def _scientific_updates_schema(*, paired: bool = False) -> dict[str, Any]:
+    treatments = {"type": "object", "propertyNames": _TEXT,
+                  "additionalProperties": _scientific_treatment_schema(paired=paired)}
+    document = _closed({
+        "schema_version": {"const": 3}, "kind": {"const": "first_class_context"},
+        "project_id": _TEXT, "mission_id": _TEXT, "context_id": _TEXT,
+        **_SCIENTIFIC_METADATA, "treatments": treatments,
+        "exposed_treatments": _array(_SCIENTIFIC_EXPOSURE),
+    })
+    patch = _closed({
+        "insert": treatments, "replace": treatments,
+        "remove": _array(_closed({"treatment_id": _TEXT, "reason": _TEXT})),
+        "exposure_add": _array(_SCIENTIFIC_EXPOSURE),
+        "exposure_remove": _array(_closed({
+            **_SCIENTIFIC_EXPOSURE["properties"], "reason": _TEXT,
+        })),
+        "metadata_replace": _closed(_SCIENTIFIC_METADATA, required=()),
+    })
+    return _array({"oneOf": [
+        _closed({"context_id": _CONTEXT_RECORD_ID, "expected_head": {"type": "null"},
+                 "create": document, "patch": {"type": "null"}}),
+        _closed({"context_id": _CONTEXT_RECORD_ID, "expected_head": _EXACT_CONTEXT_REFERENCE,
+                 "create": {"type": "null"}, "patch": patch}),
+    ]}, nonempty=True)
+
+
+_SCIENTIFIC_CONTEXT_INPUT = _closed({
+    "mode": {"const": "scientific"}, "updates": _scientific_updates_schema(),
+    "exposure_required": _array(_SCIENTIFIC_EXPOSURE),
+})
+_SCIENTIFIC_CONTINUATION = _closed({
+    "updates": _scientific_updates_schema(paired=True),
+    "exposure_required": _array(_SCIENTIFIC_EXPOSURE, nonempty=True),
+})
 _REF = _closed({"id": _CURRENT_OWNER_RECORD_ID, "why": _TEXT})
 _DEPENDENCY = _closed(
     {
@@ -446,7 +537,7 @@ _ARGUMENT_AUTHORITY = _closed(
             "canonical_mathematics",
             "formal_verification",
         ),
-        "refs": _array(_INTERPRETED_OWNER_SELECTOR),
+        "refs": _array(_CANDIDATE_BASIS_SELECTOR),
     },
     required=("class",),
 )
@@ -499,7 +590,7 @@ _CANDIDATE_INPUT = _closed(
         "quantifiers": _TEXTS,
         "normalization": _TEXTS,
         "argument_edges": _array(_ARGUMENT_EDGE),
-        "supporting_refs": _array(_INTERPRETED_OWNER_SELECTOR),
+        "supporting_refs": _array(_CANDIDATE_BASIS_SELECTOR),
         "obligations": _TEXTS,
         "gaps": _TEXTS,
         "objections": _TEXTS,
@@ -651,6 +742,10 @@ _EVIDENCE_CONSEQUENCE = _closed(
         "limitations": _TEXTS,
         "non_inferences": _array(_TEXT, nonempty=True),
         "decision_consequence": _TEXT,
+        "expected_head": _nullable(_closed({
+            **_EXACT_OWNER_REFERENCE["properties"], "kind": {"const": "evidence"},
+        })),
+        "scientific_continuation": _SCIENTIFIC_CONTINUATION,
     },
     required=(
         "kind",
@@ -718,7 +813,7 @@ _LEGACY_RETRIEVE_INPUT_SCHEMA = {
 }
 ROOT_RETRIEVE_MODES = (
     "read", "search", "inventory", "checkpoint", "changes_since_checkpoint",
-    "hooks", "captures", "proof_attention",
+    "hooks", "captures", "proof_attention", "publication_result",
 )
 ROOT_RETRIEVAL_KINDS = (
     "mission", "strategy", "branch", "candidate", "context", "evidence",
@@ -748,6 +843,7 @@ def _root_query_schema(mode: str, properties: Mapping[str, Any], *, required: Se
 
 _ROOT_RETRIEVE_INPUT_SCHEMA = {
     "oneOf": [
+        _closed({"mode": {"const": "publication_result"}, "command_id": _TEXT}),
         _closed({"mode": {"const": "read"}, "purpose": _TEXT,
                  "ids": _array(_ROOT_RETRIEVAL_RECORD_ID, nonempty=True)}),
         _root_query_schema("search", {
@@ -793,6 +889,7 @@ _HISTORICAL_RETRIEVE_INPUT_SCHEMA = {
             {
                 "mode": {"const": "history_inventory"},
                 "purpose": _TEXT,
+                "revision_scope": _enum("retained_history", "current_at_cut"),
                 "source_families": _HISTORICAL_SOURCE_FAMILIES,
                 "page_size": _HISTORICAL_PAGE_SIZE,
                 "cursor": _HISTORICAL_CURSOR,
@@ -803,6 +900,7 @@ _HISTORICAL_RETRIEVE_INPUT_SCHEMA = {
             {
                 "mode": {"const": "history_search"},
                 "purpose": _TEXT,
+                "revision_scope": _enum("retained_history", "current_at_cut"),
                 "query": _RETRIEVAL_SEARCH_QUERY,
                 "fields": _array(_HISTORICAL_SEARCH_FIELD, nonempty=True),
                 "source_families": _HISTORICAL_SOURCE_FAMILIES,
@@ -839,7 +937,7 @@ _HISTORICAL_RETRIEVE_INPUT_SCHEMA = {
 _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
     ORIENT: _closed({}),
     RETRIEVE: _ROOT_RETRIEVE_INPUT_SCHEMA,
-    RECORD_CONTEXT: _closed(
+    RECORD_CONTEXT: {"oneOf": [_SCIENTIFIC_CONTEXT_INPUT, _closed(
         {
             "context_id": _CONTEXT_RECORD_ID,
             "subject": _TEXT,
@@ -881,7 +979,7 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
             ),
         },
         required=("context_id", "subject", "question", "material"),
-    ),
+    )]},
     INTERPRET_MATERIAL: {
         "oneOf": [
             _closed(
@@ -904,7 +1002,13 @@ _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
                     ),
                     "limitations": _TEXTS,
                     "significance": _TEXT,
-                }
+                    "expected_head": _nullable(_closed({
+                        **_EXACT_OWNER_REFERENCE["properties"], "kind": {"const": "evidence"},
+                    })),
+                    "scientific_continuation": _SCIENTIFIC_CONTINUATION,
+                },
+                required=("evidence_id", "capture_scopes", "interpretation", "scope",
+                          "strength", "limitations", "significance"),
             ),
             _CAPTURE_ANNOTATION_INPUT,
         ]
@@ -1133,7 +1237,7 @@ _READABLE_ITEM = _closed(
         "kind": _TEXT,
         "title": _TEXT,
         "readable_content": _TEXT,
-        "completeness": _enum("complete", "bounded_fragment", "structured_view"),
+        "completeness": _enum("complete", "bounded_fragment", "structured_view", "descriptor"),
     }
 )
 _HISTORICAL_MATCH_PROVENANCE = _closed(
@@ -1156,7 +1260,7 @@ _HISTORICAL_READABLE_ITEM = _closed(
         "kind": _TEXT,
         "title": _TEXT,
         "readable_content": _TEXT,
-        "completeness": _enum("complete", "bounded_fragment", "structured_view"),
+        "completeness": _enum("complete", "bounded_fragment", "structured_view", "descriptor"),
         "trust_class": _enum(
             "canonical_semantic_owner",
             "immutable_capture",
@@ -1191,6 +1295,9 @@ _HISTORICAL_INVALIDATION = _closed(
 )
 _HISTORICAL_ORIENTATION = _closed(
     {
+        "schema_version": {"const": "mathematical_research.historical_orientation.v2"},
+        "mission_purpose": _TEXT,
+        "proof_boundary": _TEXT,
         "context_id": _EXISTING_CONTEXT_RECORD_ID,
         "context_revision": {"type": "integer", "minimum": 1},
         "context_purpose": _TEXT,
@@ -1212,7 +1319,7 @@ _HISTORICAL_ORIENTATION = _closed(
         "restrictions": _TEXTS,
         "invalidation_conditions": _array(_HISTORICAL_INVALIDATION),
         "coverage_limits": _TEXTS,
-        "current_frontier": _array(_READABLE_ITEM, nonempty=True),
+        "assignment_ground": _array(_READABLE_ITEM),
         "retrieval_routes": _array(_TEXT, nonempty=True),
     }
 )
@@ -1299,7 +1406,7 @@ _EVIDENCE_STARTUP_SUBJECTS = {
 }
 _GROUND_SUMMARY_SCHEMAS = {
     "mission": _closed({field: {} for field in (
-        "lifecycle", "effective", "autonomous", "purpose",
+        "lifecycle", "effective", "autonomous", "purpose", "scientific_context_id",
     )}, required=()),
     "strategy": _closed({
         **{field: {} for field in _STRATEGY_READ_FIELDS},
@@ -1314,7 +1421,7 @@ _GROUND_SUMMARY_SCHEMAS = {
     "context": _closed({field: {} for field in (
         "purpose", "question", "indispensable_ground", "known_omissions",
         "restricted_uses", "restrictions", "independence_treatment",
-        "invalidation_conditions", "historical_advisory_scope",
+        "invalidation_conditions", "historical_advisory_scope", "treatments", "exposed_treatments",
     )}, required=()),
     "candidate": {"oneOf": [
         _closed({field: {} for field in (
@@ -1350,12 +1457,96 @@ _STRATEGY_GROUND_CARD = {"oneOf": [
              "strategy_connections": _array(_STRATEGY_CONNECTION), "summary": summary})
     for kind, summary in _GROUND_SUMMARY_SCHEMAS.items()
 ]}
+_ORIENTATION_CONTENT_REF = _closed({"orientation_path": _TEXT})
+_SCIENTIFIC_CONTEXT_VIEW = _closed({
+    **_SCIENTIFIC_METADATA,
+    "treatments": {"type": "object", "propertyNames": _TEXT,
+                   "additionalProperties": _SCIENTIFIC_TREATMENT},
+    "exposed_treatments": _array(_SCIENTIFIC_EXPOSURE),
+})
+_SCIENTIFIC_QUALIFICATION_METADATA = _closed({
+    field: _SCIENTIFIC_METADATA[field]
+    for field in ("known_omissions", "restricted_uses", "restrictions", "independence_treatment")
+})
+_LEGACY_CONTEXT_VIEW = _closed({field: {} for field in (
+    "purpose", "question", "indispensable_ground", "owner_source_references",
+    "known_omissions", "restricted_uses", "independence_treatment", "restrictions",
+    "invalidation_conditions", "immutable_historical_references",
+    "untrusted_material_locators", "historical_advisory_scope",
+)}, required=("purpose", "question", "indispensable_ground", "owner_source_references",
+              "known_omissions", "restricted_uses", "independence_treatment",
+              "restrictions", "invalidation_conditions"))
+_SOURCE_EVIDENCE_QUALIFICATION = {"oneOf": [
+    _closed({"subtype": {"const": subtype}, "subject": (
+        _closed({**subject["properties"], **{field: {} for field in (
+            "objects", "hypotheses", "domain", "normalization", "quantifiers",
+            "parent_bet_outcome", "standing",
+        )}}, required=subject["required"])
+        if subtype == "evidence_meaning" else subject),
+        "exact_scope": {}, "rigor": {}, "limitations": {}, "non_inferences": {}})
+    for subtype, subject in _EVIDENCE_STARTUP_SUBJECTS.items()
+]}
+_SOURCE_QUALIFICATION = {"anyOf": [
+    _closed({"selection": _closed({"mode": {"const": "treatments"},
+                                    "treatment_ids": _array(_TEXT, nonempty=True)}),
+             "treatments": {"type": "object", "propertyNames": _TEXT,
+                            "additionalProperties": _SCIENTIFIC_TREATMENT},
+             "context_qualifications": _SCIENTIFIC_QUALIFICATION_METADATA}),
+    _closed({"selection": _closed({"mode": {"const": "whole_context"}}),
+             "context": {"oneOf": [_SCIENTIFIC_CONTEXT_VIEW, _LEGACY_CONTEXT_VIEW]}}),
+    # Non-Context projections retain their owning semantic qualification fields;
+    # their kind and exact identity are supplied by current_reference.
+    _SOURCE_EVIDENCE_QUALIFICATION,
+    *[_GROUND_SUMMARY_SCHEMAS[kind] for kind in _GROUND_SUMMARY_SCHEMAS if kind not in {"context", "evidence"}],
+]}
+_SCIENTIFIC_READ_CALL = _closed({
+    "operation": {"const": "retrieve"},
+    "input": _closed({"mode": {"const": "read"}, "purpose": _TEXT,
+                      "ids": _array(_ROOT_RETRIEVAL_RECORD_ID, nonempty=True)}),
+})
+_SCIENTIFIC_UNAVAILABLE = {"oneOf": [
+    _closed({"kind": {"const": "context"}, "context_id": _TEXT,
+             "treatment_id": _nullable(_TEXT),
+             "reason_code": _enum("not_found", "wrong_scope", "unsupported_version", "integrity_failure", "access_denied"),
+             "read_call": _nullable(_SCIENTIFIC_READ_CALL)}),
+    _closed({"kind": {"const": "source"}, "reference": _EXACT_OWNER_REFERENCE,
+             "reason_code": _enum("not_found", "wrong_scope", "unsupported_version", "integrity_failure", "access_denied"),
+             "read_call": _nullable(_SCIENTIFIC_READ_CALL)}),
+]}
+_SCIENTIFIC_CONTEXT = _closed({
+    "state": _enum("unbound", "available", "partial", "unavailable"),
+    "binding": _nullable(_closed({"context_id": _TEXT})),
+    "root_reference": _nullable(_EXACT_CONTEXT_REFERENCE),
+    "purpose": _nullable(_TEXT), "question": _nullable(_TEXT),
+    "known_omissions": _TEXTS, "restricted_uses": _TEXTS, "restrictions": _TEXTS,
+    "independence_treatment": _nullable(_SCIENTIFIC_METADATA["independence_treatment"]),
+    "treatments": _array({"oneOf": [
+        _closed({"context_reference": _EXACT_CONTEXT_REFERENCE, "treatment_id": _TEXT,
+                 "content": _SCIENTIFIC_TREATMENT}),
+        _closed({"context_reference": _EXACT_CONTEXT_REFERENCE, "treatment_id": _TEXT,
+                 "content_ref": _ORIENTATION_CONTENT_REF}),
+    ]}),
+    "source_changes": _array(_closed({
+        "cited_reference": _EXACT_OWNER_REFERENCE,
+        "current_reference": _nullable(_EXACT_OWNER_REFERENCE),
+        "selection": _nullable(_CONTEXT_SOURCE_SELECTION),
+        "state": _enum("advanced_same_identity", "no_current_head", "current_unavailable"),
+        "affected": _array(_closed({"context_reference": _EXACT_CONTEXT_REFERENCE,
+                                     "treatment_id": _TEXT,
+                                     "roles": _array(_enum("history", "recognition", "reliance"), nonempty=True)}), nonempty=True),
+        "qualification": _nullable(_SOURCE_QUALIFICATION),
+        "qualification_ref": _nullable(_ORIENTATION_CONTENT_REF),
+        "read_call": _nullable(_SCIENTIFIC_READ_CALL),
+    })),
+    "unavailable": _array(_SCIENTIFIC_UNAVAILABLE),
+})
 _EXECUTIVE_ORIENTATION = _closed({
-    "schema_version": {"const": "mathematical_research.executive_orientation.v1"},
+    "schema_version": {"const": "mathematical_research.executive_orientation.v2"},
     "target": _closed({"target": {"const": "riemann_hypothesis"}, "statement": {"const": "Every nontrivial zero of the Riemann zeta function has real part one half."}, "canonical_status": _enum("open", "proved", "disproved")}),
-    "mission": _closed({"handle": _TEXT, "lifecycle": _TEXT, "effective": {"type": "boolean"}, "autonomous": {"type": "boolean"}, "purpose": _PURPOSE_READ}),
+    "mission": _closed({"handle": _TEXT, "lifecycle": _TEXT, "effective": {"type": "boolean"}, "autonomous": {"type": "boolean"}, "purpose": _PURPOSE_READ, "scientific_context_id": _nullable(_TEXT)}),
     "current_strategy": _closed({"handle": _TEXT, **{field: {} for field in _STRATEGY_READ_FIELDS}, "formal_requests": _array(_FORMAL_REQUEST)}),
     "strategy_ground": _array(_STRATEGY_GROUND_CARD),
+    "scientific_context": _SCIENTIFIC_CONTEXT,
     "continuity": _closed({"checkpoint": _nullable(_CHECKPOINT_SUMMARY),
         "mission_relation_to_checkpoint": _enum("no_checkpoint", "same_revision", "advanced_same_identity", "different_lineage"),
         "strategy_relation_to_checkpoint": _enum("no_checkpoint", "same_revision", "advanced_same_identity", "different_lineage"),
@@ -1409,7 +1600,7 @@ _ROOT_RETRIEVAL_RESULT = {"oneOf": [
         "completeness": _enum("page", "exhausted"), "state": _enum("no_checkpoint", "none", "present"),
         "items": _array(_ROOT_QUERY_ITEMS[mode]), "next_cursor": _nullable(_TEXT),
         **({"admitted_result": _nullable(_ADMITTED_RESULT)} if mode == "proof_attention" else {})})
-    for mode in ROOT_RETRIEVE_MODES
+    for mode in ROOT_RETRIEVE_MODES if mode != "publication_result"
 ]}
 _HOST_OWNER_REFERENCE = _closed({
     "kind": _enum("mission", "strategy", "branch", "candidate", "context", "evidence", "session", "capture-annotation"),
@@ -1430,7 +1621,7 @@ _HOST_OPEN_A1 = _closed({
 }, required=("candidate_ref", "retrieval_handle", "classification", "disposition",
              "hold_lifecycle", "canonical_effect", "mathematical_effect"))
 _HOST_CURRENT_STATE = _closed({
-    "schema_version": {"const": "mathematical_research.mission_host_current_state.v1"},
+    "schema_version": {"const": "mathematical_research.mission_host_current_state.v2"},
     "project_id": _TEXT,
     "mission_id": _TEXT,
     "observed_project_commit": {"type": "integer", "minimum": 0},
@@ -1441,6 +1632,7 @@ _HOST_CURRENT_STATE = _closed({
             "autonomous": {"type": "boolean"}, "fence_reason": {},
             "fenced_at": {}, "strategy_ids": _array(_TEXT),
             "purpose": {"type": "object"}, "execution_policy": {"type": "object"},
+            "scientific_context_id": _nullable(_TEXT),
         }),
     }),
     "strategy": _closed({
@@ -1485,7 +1677,7 @@ def executive_orientation_schema() -> Mapping[str, Any]:
 
 
 def mission_host_snapshot_schema() -> Mapping[str, Any]:
-    return deep_freeze(_closed({"schema_version": {"const": "mathematical_research.mission_host_snapshot.v3"},
+    return deep_freeze(_closed({"schema_version": {"const": "mathematical_research.mission_host_snapshot.v4"},
         "authorization_cut": _HOST_AUTHORIZATION_CUT,
         "current_state": _HOST_CURRENT_STATE, "executive_orientation": _EXECUTIVE_ORIENTATION}))
 
@@ -1513,7 +1705,143 @@ def validate_executive_orientation(value: Mapping[str, Any]) -> Mapping[str, Any
     if violations:
         location, message = violations[0]
         raise MissionOperationContractError("executive_orientation_invalid", location, message)
+    try:
+        _validate_scientific_orientation_relationships(value)
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        raise MissionOperationContractError(
+            "executive_orientation_invalid", "$.scientific_context", str(exc),
+        ) from exc
     return deep_freeze(deep_thaw(value))
+
+
+def _validate_scientific_orientation_relationships(value: Mapping[str, Any]) -> None:
+    """Validate closed projection relationships, without judging the science.
+
+    Ground cards retain their existing handle-only identity. Exact digest-keyed
+    deduplication is the producer's responsibility; this boundary checks direct
+    same-response location, exact kind/identity/revision, and selected treatment.
+    It never resolves a reference using a second owner read or follows chains.
+    """
+    science = value["scientific_context"]
+    binding, root = science["binding"], science["root_reference"]
+    if (None if binding is None else binding["context_id"]) != value["mission"]["scientific_context_id"]:
+        raise ValueError("scientific Context binding differs from the Mission")
+    if root is not None and (binding is None or root["identity"] != binding["context_id"]):
+        raise ValueError("scientific Context root differs from the binding")
+    if science["state"] == "unbound":
+        if any(science[field] is not None for field in ("binding", "root_reference", "purpose", "question", "independence_treatment")) or any(science[field] for field in ("treatments", "source_changes", "unavailable", "known_omissions", "restricted_uses", "restrictions")):
+            raise ValueError("unbound scientific Context contains selected content")
+        return
+    if binding is None:
+        raise ValueError("selected scientific Context has no binding")
+    if science["state"] == "unavailable":
+        if science["purpose"] is not None or science["question"] is not None or science["independence_treatment"] is not None or any(science[field] for field in ("treatments", "source_changes", "known_omissions", "restricted_uses", "restrictions")) or not science["unavailable"]:
+            raise ValueError("unavailable scientific root has inconsistent content")
+    elif root is None or science["purpose"] is None or science["question"] is None or science["independence_treatment"] is None or ((science["state"] == "available") != (not science["unavailable"])):
+        raise ValueError("scientific Context availability differs from its content")
+
+    def handle(reference: Mapping[str, Any]) -> str:
+        return f"{reference['kind']}:{reference['identity']}@{reference['revision']}"
+
+    def pointer(reference: Mapping[str, Any]) -> list[str]:
+        text = reference["orientation_path"]
+        if not text.startswith("/"):
+            raise ValueError("same-response reference must be a JSON pointer")
+        import re
+        if re.search(r"~(?![01])", text):
+            raise ValueError("same-response reference has invalid escaping")
+        return [part.replace("~1", "/").replace("~0", "~") for part in text[1:].split("/")]
+
+    def index(part: str) -> int:
+        if not part.isascii() or not part.isdigit() or str(int(part)) != part:
+            raise ValueError("same-response reference requires an exact array index")
+        return int(part)
+
+    treatments: dict[tuple[Any, ...], Mapping[str, Any]] = {}
+    for entry in science["treatments"]:
+        key = (*context_reference_key(entry["context_reference"]), entry["treatment_id"])
+        if key in treatments:
+            raise ValueError("scientific exposure repeats an exact treatment")
+        content = entry.get("content")
+        if "content_ref" in entry:
+            path = pointer(entry["content_ref"])
+            if len(path) == 5 and path[0] == "strategy_ground" and path[2:4] == ["summary", "treatments"] and path[4] == entry["treatment_id"]:
+                ground = value["strategy_ground"][index(path[1])]
+                if ground["kind"] != "context" or ground["handle"] != handle(entry["context_reference"]):
+                    raise ValueError("treatment reference differs from exact Strategy ground")
+                content = ground["summary"]["treatments"][path[4]]
+            elif len(path) == 4 and path[:2] == ["scientific_context", "treatments"] and path[3] == "content":
+                other = science["treatments"][index(path[2])]
+                if "content" not in other or other["context_reference"] != entry["context_reference"] or other["treatment_id"] != entry["treatment_id"]:
+                    raise ValueError("treatment reference is chained or changes exact identity")
+                content = other["content"]
+            else:
+                raise ValueError("treatment reference must name one direct exact treatment body")
+        _validate_scientific_treatment(content, "scientific treatment")
+        treatments[key] = content
+    seen: set[tuple[Any, ...]] = set()
+    for change in science["source_changes"]:
+        cited, current, selection = change["cited_reference"], change["current_reference"], change["selection"]
+        validate_context_source_selection(cited, selection)
+        selection_key = None if selection is None else (selection["mode"], tuple(selection.get("treatment_ids", ())))
+        key = (*context_reference_key(cited), selection_key)
+        if key in seen:
+            raise ValueError("source change repeats an exact source selection")
+        seen.add(key)
+        if current is not None and (current["kind"], current["identity"]) != (cited["kind"], cited["identity"]):
+            raise ValueError("source change substitutes another source identity")
+        for affected in change["affected"]:
+            treatment_key = (*context_reference_key(affected["context_reference"]), affected["treatment_id"])
+            treatment = treatments.get(treatment_key)
+            if treatment is None or not {"recognition", "reliance"}.intersection(affected["roles"]):
+                raise ValueError("source change names an unexposed or history-only use")
+            if not any(source["reference"] == cited and source["selection"] == selection and set(affected["roles"]) == set(source["roles"]) for source in treatment["sources"]):
+                raise ValueError("source change differs from the treatment's exact authored use")
+        if change["state"] != "advanced_same_identity":
+            if (change["state"] == "no_current_head" and current is not None) or change["qualification"] is not None or change["qualification_ref"] is not None:
+                raise ValueError("unavailable source has inconsistent qualification")
+            continue
+        if current is None or current["revision"] == cited["revision"] or ((change["qualification"] is None) == (change["qualification_ref"] is None)):
+            raise ValueError("advanced source requires exactly one current qualification")
+        qualification = change["qualification"]
+        if change["qualification_ref"] is not None:
+            path = pointer(change["qualification_ref"])
+            if len(path) == 3 and path[0] == "strategy_ground" and path[2] == "summary":
+                ground = value["strategy_ground"][index(path[1])]
+                if current["kind"] == "context" or ground["kind"] != current["kind"] or ground["handle"] != handle(current):
+                    raise ValueError("qualification reference differs from its exact source selection")
+                qualification = ground["summary"]
+            elif len(path) == 4 and path[:2] == ["scientific_context", "source_changes"] and path[3] == "qualification":
+                other = science["source_changes"][index(path[2])]
+                if other["qualification"] is None or other["qualification_ref"] is not None or other["current_reference"] != current or other["selection"] != selection:
+                    raise ValueError("qualification reference is chained or changes source selection")
+                qualification = other["qualification"]
+            else:
+                raise ValueError("qualification reference must name one direct exact source projection")
+        if current["kind"] == "context":
+            if not isinstance(qualification, Mapping) or qualification.get("selection") != selection:
+                raise ValueError("Context qualification changed selected use")
+            if selection["mode"] == "treatments":
+                selected = qualification.get("treatments")
+                if not isinstance(selected, Mapping) or not selected or set(selected) - set(selection["treatment_ids"]):
+                    raise ValueError("Context qualification escaped or omitted selected treatments")
+                for treatment in selected.values():
+                    _validate_scientific_treatment(treatment, "source qualification treatment")
+                for missing in set(selection["treatment_ids"]) - set(selected):
+                    if not any(item["kind"] == "context" and item["context_id"] == current["identity"] and item["treatment_id"] == missing for item in science["unavailable"]):
+                        raise ValueError("missing selected qualification lacks exact unavailability")
+            elif "context" not in qualification:
+                raise ValueError("whole-Context qualification lacks its declared body")
+        else:
+            selected_schema = deep_thaw(
+                _SOURCE_EVIDENCE_QUALIFICATION
+                if current["kind"] == "evidence"
+                else _GROUND_SUMMARY_SCHEMAS[current["kind"]]
+            )
+            if not isinstance(qualification, Mapping) or not qualification or _schema_violations(
+                qualification, selected_schema, selected_schema, "$.qualification",
+            ):
+                raise ValueError("source qualification differs from its declared owner projection")
 
 
 def validate_mission_host_snapshot(value: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -1523,6 +1851,7 @@ def validate_mission_host_snapshot(value: Mapping[str, Any]) -> Mapping[str, Any
         location, message = violations[0]
         raise MissionOperationContractError("mission_host_snapshot_invalid", location, message)
     frozen = deep_freeze(deep_thaw(value))
+    validate_executive_orientation(value["executive_orientation"])
     cut = frozen["authorization_cut"]
     current_state = frozen["current_state"]
     if cut["project_commit"] != current_state["observed_project_commit"]:
@@ -1543,6 +1872,20 @@ def validate_mission_host_snapshot(value: Mapping[str, Any]) -> Mapping[str, Any
     return frozen
 
 
+_SCIENTIFIC_PUBLICATION_RESULT = _closed({
+    "schema_version": {"const": "mathematical_research.scientific_publication_result.v1"},
+    "command_id": _TEXT, "project_commit": {"type": "integer", "minimum": 0},
+    "replayed": {"type": "boolean"}, "semantic_noop": {"type": "boolean"},
+    "evidence_reference": _nullable(_closed({
+        **_EXACT_OWNER_REFERENCE["properties"], "kind": {"const": "evidence"},
+    })),
+    "context_references": _array(_EXACT_CONTEXT_REFERENCE),
+    "changed_treatments": _array(_closed({
+        "context_reference": _EXACT_CONTEXT_REFERENCE, "treatment_id": _TEXT,
+        "content": _nullable(_SCIENTIFIC_TREATMENT),
+    })),
+    "exposure_required": _array(_SCIENTIFIC_EXPOSURE),
+})
 _READ_RESULTS: Mapping[str, Mapping[str, Any]] = {
     ORIENT: {
         "oneOf": [
@@ -1554,6 +1897,7 @@ _READ_RESULTS: Mapping[str, Mapping[str, Any]] = {
         "oneOf": [
             _ROOT_RETRIEVAL_RESULT,
             _HISTORICAL_READ_RESULT,
+            _SCIENTIFIC_PUBLICATION_RESULT,
         ]
     },
 }
@@ -1562,8 +1906,11 @@ _WRITE_RESULT = _closed(
         "record_id": _TEXT,
         "revision": {"type": "integer", "minimum": 1},
         "semantic_summary": _TEXT,
-    }
+    },
 )
+_PUBLICATION_WRITE_RESULT = _closed({
+    **_WRITE_RESULT["properties"], "publication": _SCIENTIFIC_PUBLICATION_RESULT,
+}, required=("record_id", "revision", "semantic_summary"))
 _FORMAL_REQUEST_RESULT = _closed(
     {
         "selected_bet_sha256": _LOWER_SHA256,
@@ -1607,9 +1954,10 @@ _CANDIDATE_WRITE_RESULT = _closed(
 )
 _INTERPRET_RESULT = _closed(
     {
-        "records": _array(_WRITE_RESULT, nonempty=True),
+        "records": _array(_PUBLICATION_WRITE_RESULT, nonempty=True),
         "semantic_summary": _TEXT,
-    }
+        "publication": _SCIENTIFIC_PUBLICATION_RESULT,
+    }, required=("records", "semantic_summary"),
 )
 _SYNTHESIS_REJECTION = _closed(
     {
@@ -1619,7 +1967,7 @@ _SYNTHESIS_REJECTION = _closed(
 )
 _SYNTHESIS_RESULT = _closed(
     {
-        "records": _array(_WRITE_RESULT),
+        "records": _array(_PUBLICATION_WRITE_RESULT),
         "rejections": _array(_SYNTHESIS_REJECTION),
         "semantic_summary": _TEXT,
     }
@@ -1633,6 +1981,7 @@ _CHECKPOINT_RESULT = _closed(
 )
 _RESULT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
     **_READ_RESULTS,
+    RECORD_CONTEXT: {"oneOf": [_WRITE_RESULT, _SCIENTIFIC_PUBLICATION_RESULT]},
     RECORD_CANDIDATE: _CANDIDATE_WRITE_RESULT,
     RECORD_STRATEGY: _STRATEGY_WRITE_RESULT,
     INTERPRET_MATERIAL: _INTERPRET_RESULT,
@@ -1750,7 +2099,8 @@ _OPERATIONS = (
         ORIENT,
         "orient",
         "Receive or refresh the current decision-relevant Executive orientation. "
-        "Root orient supplies the Mission, current Strategy, direct Strategy ground, "
+        "Root orient supplies the Mission, independent Mission-wide scientific Context, "
+        "current Strategy, direct Strategy ground, "
         "proof attention and formal attention, not a capture or all-owner inventory.",
         "read_only",
         True,
@@ -1766,6 +2116,10 @@ _OPERATIONS = (
             "native result to capture:<id> and its artifact handle. For the root console, "
             "bounded inventory, checkpoint, changes_since_checkpoint, hooks and captures "
             "provide additional handles and descriptors; proof_attention selects proof attention. "
+            "Search defaults preserve all declared kinds and fields; contribution-centered "
+            "mathematical inquiries explicitly select applicable mathematical kinds. "
+            "Capture search is metadata-only. Exact publication_result lookup authenticates "
+            "the original committed group, not the latest heads. "
             "Use captures with exact thread_ids filters and page_size/cursor paging when "
             "selecting several capture descriptors. Read consumes only exact selected handles."
         ),
@@ -1798,7 +2152,11 @@ _OPERATIONS = (
         (
             "Record consequential Context relevance, limits, and dependencies. One "
             "question-shaped Context may ground several workers; exploratory work "
-            "needs Context only if it becomes relied on."
+            "needs Context only if it becomes relied on. Scientific mode applies named "
+            "create/patch updates against exact heads; unmentioned treatments survive. "
+            "Explicit exposure_required guarantees only those post-publication root/deeper "
+            "treatments. Exact source roles, selected Context treatments and qualifications "
+            "remain distinct from Strategy selection and mathematical proof."
         ),
         "noncanonical_context_state",
         False,
@@ -1818,7 +2176,10 @@ _OPERATIONS = (
         (
             "Attach scoped executive meaning to already preserved material. One "
             "Evidence meaning may cite several capture scopes; unrelied captures may "
-            "remain pending without an annotation."
+            "remain pending without an annotation. Optional scientific_continuation with "
+            "an exact expected Evidence head pairs only this Evidence, its authored "
+            "unfinished question and necessary automatic exposure; ordinary Evidence "
+            "does not require Context changes."
         ),
         "noncanonical_evidence_interpretation",
         False,
@@ -1876,7 +2237,9 @@ _OPERATIONS = (
             "Relate exact interpreted meanings and write only explicit ordinary "
             "consequences. Consequences are independent: inspect both records and "
             "indexed rejections, keep accepted records, and never retry the whole "
-            "call to correct one rejected consequence."
+            "call to correct one rejected consequence. One Evidence consequence may "
+            "explicitly pair scientific_continuation with exact expected heads; a failure "
+            "is local to that group and never delays complete-target Candidate/A1 preservation."
         ),
         "noncanonical_research_state",
         False,
@@ -2981,6 +3344,7 @@ def _owner_fact_violation(
     location: str = "$",
     *,
     mathematical_authority_paths: frozenset[tuple[str | int, ...]] = frozenset(),
+    selector_fact_paths: frozenset[tuple[str | int, ...]] = frozenset(),
     _path: tuple[str | int, ...] = (),
 ) -> tuple[str, str] | None:
     if isinstance(value, Mapping):
@@ -2990,15 +3354,16 @@ def _owner_fact_violation(
             typed_mathematical_authority = (
                 key == "authority" and path in mathematical_authority_paths
             )
-            if (
+            if path not in selector_fact_paths and ((
                 normalized in _FORBIDDEN_OWNER_KEYS and not typed_mathematical_authority
             ) or normalized.endswith(
                 ("_sha256", "_base64", "_byte_length", "_bytes")
-            ):
+            )):
                 return f"{location}.{key}", f"{key} is owner-derived"
             nested = _owner_fact_violation(
                 item, f"{location}.{key}",
                 mathematical_authority_paths=mathematical_authority_paths,
+                selector_fact_paths=selector_fact_paths,
                 _path=path,
             )
             if nested is not None:
@@ -3008,11 +3373,96 @@ def _owner_fact_violation(
             nested = _owner_fact_violation(
                 item, f"{location}[{index}]",
                 mathematical_authority_paths=mathematical_authority_paths,
+                selector_fact_paths=selector_fact_paths,
                 _path=(*_path, index),
             )
             if nested is not None:
                 return nested
     return None
+
+
+def _scientific_selector_fact_paths(
+    request: Mapping[str, Any],
+) -> frozenset[tuple[str | int, ...]]:
+    """Permit only typed immutable selectors, never caller-supplied authority.
+
+    Complete scientific Context creates retain explicit owner identities, which
+    the Context owner checks against the bound Mission. Digests select exact
+    returned references; neither they nor publication lookup identities grant a
+    writer, epoch, current-state claim or an arbitrary nested exemption.
+    """
+    value = request.get("input")
+    if not isinstance(value, Mapping):
+        return frozenset()
+    paths: set[tuple[str | int, ...]] = set()
+    if request.get("operation") == RETRIEVE and value.get("mode") == "publication_result":
+        return frozenset({("input", "command_id")})
+    groups: list[tuple[tuple[str | int, ...], Mapping[str, Any]]] = []
+    if request.get("operation") == RECORD_CONTEXT and value.get("mode") == "scientific":
+        groups.append((("input",), value))
+    elif request.get("operation") == INTERPRET_MATERIAL and isinstance(value.get("scientific_continuation"), Mapping):
+        groups.append((("input", "scientific_continuation"), value["scientific_continuation"]))
+        paths.add(("input", "expected_head", "payload_sha256"))
+    elif request.get("operation") == SYNTHESIZE:
+        consequences = value.get("consequences")
+        for index, item in enumerate(consequences if isinstance(consequences, (list, tuple)) else ()):
+            if isinstance(item, Mapping) and item.get("kind") == "evidence" and isinstance(item.get("scientific_continuation"), Mapping):
+                base = ("input", "consequences", index)
+                groups.append(((*base, "scientific_continuation"), item["scientific_continuation"]))
+                paths.add((*base, "expected_head", "payload_sha256"))
+    for base, group in groups:
+        updates = group.get("updates")
+        if not isinstance(updates, (list, tuple)):
+            continue
+        for index, update in enumerate(updates):
+            if not isinstance(update, Mapping):
+                continue
+            update_path = (*base, "updates", index)
+            paths.add((*update_path, "expected_head", "payload_sha256"))
+            treatment_maps: list[tuple[tuple[str | int, ...], Any]] = []
+            create = update.get("create")
+            if isinstance(create, Mapping):
+                paths.add((*update_path, "create", "mission_id"))
+                treatment_maps.append(((*update_path, "create", "treatments"), create.get("treatments")))
+            patch = update.get("patch")
+            if isinstance(patch, Mapping):
+                for operation in ("insert", "replace"):
+                    treatment_maps.append(((*update_path, "patch", operation), patch.get(operation)))
+            for treatment_path, treatments in treatment_maps:
+                if not isinstance(treatments, Mapping):
+                    continue
+                for treatment_id, treatment in treatments.items():
+                    # A map key is a local treatment identity, not an owner
+                    # field. Its value still receives full recursive checking.
+                    paths.add((*treatment_path, treatment_id))
+                    if not isinstance(treatment, Mapping) or not isinstance(treatment.get("sources"), (list, tuple)):
+                        continue
+                    for source_index, source in enumerate(treatment["sources"]):
+                        if isinstance(source, Mapping):
+                            source_path = (*treatment_path, treatment_id, "sources", source_index)
+                            paths.add((*source_path, "reference", "payload_sha256"))
+                            paths.add((*source_path, "dependency", "observed_current_reference", "payload_sha256"))
+    return frozenset(paths)
+
+
+def validate_evidence_consequence_input(value: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Validate one Evidence consequence inside the independent sibling loop."""
+    request = {"operation": SYNTHESIZE, "input": {"consequences": [value]}}
+    forbidden = _owner_fact_violation(
+        request, selector_fact_paths=_scientific_selector_fact_paths(request),
+    )
+    if forbidden:
+        raise MissionOperationContractError("mission_operation_owner_fact_forbidden", *forbidden)
+    schema = deep_thaw(_EVIDENCE_CONSEQUENCE)
+    violations = _schema_violations(value, schema, schema, "$.consequence")
+    if violations:
+        raise MissionOperationContractError("mission_operation_request_invalid", *violations[0])
+    if ("scientific_continuation" in value) != ("expected_head" in value):
+        raise MissionOperationContractError(
+            "mission_operation_request_invalid", "$.consequence",
+            "scientific_continuation and its exact expected_head must be supplied together",
+        )
+    return deep_freeze(deep_thaw(value))
 
 
 def _validate_semantic_request(
@@ -3025,8 +3475,21 @@ def _validate_semantic_request(
         raise MissionOperationContractError(
             "mission_operation_request_invalid", "$", "Request must be one object."
         )
+    fact_input = value
+    if value.get("operation") == SYNTHESIZE and isinstance(value.get("input"), Mapping):
+        # The writer validates these two paired-group containers inside the
+        # existing per-consequence try. A malformed group must not suppress an
+        # independent complete-target Candidate before that loop even starts.
+        fact_input = deep_thaw(value)
+        consequences = fact_input["input"].get("consequences")
+        if isinstance(consequences, list):
+            for consequence in consequences:
+                if isinstance(consequence, dict) and consequence.get("kind") == "evidence":
+                    consequence.pop("scientific_continuation", None)
+                    consequence.pop("expected_head", None)
     forbidden = _owner_fact_violation(
-        value, mathematical_authority_paths=_candidate_argument_authority_paths(value)
+        fact_input, mathematical_authority_paths=_candidate_argument_authority_paths(value),
+        selector_fact_paths=_scientific_selector_fact_paths(value),
     )
     if forbidden:
         raise MissionOperationContractError(
@@ -3049,12 +3512,23 @@ def _validate_semantic_request(
             historical_read=historical_read,
         )
     )
+    if operation == SYNTHESIZE:
+        evidence = schema["properties"]["input"]["properties"]["consequences"]["items"]["oneOf"][0]
+        evidence["properties"]["scientific_continuation"] = {}
+        evidence["properties"]["expected_head"] = {}
     violations = _schema_violations(value, schema, schema, "$")
     if violations:
         location, message = violations[0]
         raise MissionOperationContractError(
             "mission_operation_request_invalid", location, message
         )
+    if operation == INTERPRET_MATERIAL:
+        semantic_input = value["input"]
+        if ("scientific_continuation" in semantic_input) != ("expected_head" in semantic_input):
+            raise MissionOperationContractError(
+                "mission_operation_request_invalid", "$.input",
+                "scientific_continuation and its exact expected_head must be supplied together",
+            )
     return deep_freeze(deep_thaw(value))
 
 
@@ -3112,8 +3586,20 @@ def validate_semantic_result(operation: str, value: Mapping[str, Any]) -> Mappin
         # selectors and explicit semantic projections. Do not recursively treat
         # authored mathematical JSON as model-authored authority. Request/write
         # validation and the separate delegated history lane remain unchanged.
+        if operation == ORIENT:
+            validate_executive_orientation(value["result"]["orientation"])
         return deep_freeze(deep_thaw(value))
     owner_fact_view = deep_thaw(value)
+    if owner_fact_view.get("status") == "completed":
+        result = owner_fact_view["result"]
+        # The closed publication result binds authenticated original effects.
+        # These digest-bearing exact selectors are not raw custody encodings.
+        if operation == RECORD_CONTEXT and result.get("schema_version") == "mathematical_research.scientific_publication_result.v1":
+            owner_fact_view["result"] = {}
+        elif operation in {INTERPRET_MATERIAL, SYNTHESIZE}:
+            result.pop("publication", None)
+            for record in result.get("records", ()):
+                record.pop("publication", None)
     if operation == RECORD_STRATEGY and owner_fact_view.get("status") == "completed":
         # This one digest is an owner-derived selector for the separate formal
         # execution capability. It is not model-authored Strategy meaning or
@@ -3217,5 +3703,6 @@ __all__ = [
     "validate_historical_read_request",
     "validate_historical_read_grant_request",
     "validate_semantic_request",
+    "validate_evidence_consequence_input",
     "validate_semantic_result",
 ]

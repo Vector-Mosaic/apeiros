@@ -1351,7 +1351,7 @@ class StoreBinding:
             (self.root_digest_version == 3 and self.schema_version > 6)
             or (self.root_digest_version == 4 and self.schema_version not in {7, 8})
             or (self.root_digest_version == 5 and self.schema_version != 9)
-            or (self.root_digest_version == 6 and self.schema_version != 10)
+            or (self.root_digest_version == 6 and self.schema_version not in {10, 11})
         ):
             raise ValueError(
                 "Mission Store schema and root-digest generations disagree"
@@ -4761,7 +4761,7 @@ def _derive_external_reconciliation(
                 "external_reconciliation_invalid",
                 "workspace metadata is absent",
             )
-        if int(metadata["schema_version"]) in {7, 8, 9, 10}:
+        if int(metadata["schema_version"]) in {7, 8, 9, 10, 11}:
             return _derive_external_reconciliation_v7(connection)
         attempts = tuple(
             connection.execute("SELECT * FROM attempt_reference ORDER BY attempt_id")
@@ -6245,9 +6245,11 @@ def rebackup_verified_offline_migration(
         migration_pair in {(5, 6), (6, 7)} and source_store.root_digest_version == 3
     ) or (migration_pair == (7, 8) and source_store.root_digest_version == 4) or (
         migration_pair == (9, 10) and source_store.root_digest_version == 5
+    ) or (
+        migration_pair == (10, 11) and source_store.root_digest_version == 6
     )
     if (
-        migration_pair not in {(5, 6), (6, 7), (7, 8), (9, 10)}
+        migration_pair not in {(5, 6), (6, 7), (7, 8), (9, 10), (10, 11)}
         or source_store.operating_mode != "mission_runtime"
         or not source_generation_matches
         or source_store.current_writer_epoch is not None
@@ -6257,7 +6259,8 @@ def rebackup_verified_offline_migration(
         raise RecoveryError(
             "migration_history_unsupported",
             "rebackup supports only exact quiesced Mission/root3 5-to-6 or "
-            "6-to-7, Mission/root4 7-to-8, or Mission/root5 9-to-10",
+            "6-to-7, Mission/root4 7-to-8, Mission/root5 9-to-10, "
+            "or Mission/root6 10-to-11",
         )
     plan = prepare_offline_migration(
         backup=verified_source,
@@ -7562,7 +7565,7 @@ def _verify_recovery_snapshot_semantics(
             historical_schema8_authority = (
                 _HISTORICAL_SCHEMA8_IMMUTABLE_SNAPSHOT_AUTHORITY
             )
-        elif target_version in {9, 10}:
+        elif target_version in {9, 10, 11}:
             historical_schema6_authority = None
             historical_schema7_authority = None
             historical_schema8_authority = None
@@ -7570,7 +7573,8 @@ def _verify_recovery_snapshot_semantics(
             raise RecoveryError(
                 "backup_semantic_schema_unsupported",
                 "strong backup semantics support only schema6/root3, "
-                "historical schema7-8/root4, retained schema9/root5, or current schema10/root6",
+                "historical schema7-8/root4, retained schema9/root5 and "
+                "schema10/root6, or current schema11/root6",
             )
         integrity = store.verify_integrity(
             _connection_override=connection,
@@ -7773,7 +7777,7 @@ def verify_portable_backup_set(
 
 
 def _verify_backup_for_trust_transition(backup: BackupSet) -> BackupSet:
-    """Use strong semantics for current v9 and exact quiesced bridge snapshots."""
+    """Use strong semantics for direct generations and quiesced bridge snapshots."""
 
     verified = verify_backup_set(backup.path)
     store = verified.manifest.store
@@ -11743,6 +11747,19 @@ def prepare_offline_migration(
         raise RecoveryError(
             "migration_history_unsupported",
             "schema10 requires an exact quiesced schema9 Mission/root5 source",
+        )
+    if target_schema_version == 11 and (
+        current_schema_version != 10
+        or verified.manifest.store.operating_mode != "mission_runtime"
+        or verified.manifest.store.root_digest_version != 6
+        or verified.manifest.store.current_writer_epoch is not None
+        or verified.manifest.store.writer_lifecycle not in {
+            RecoveryLifecycle.OFFLINE.value, RecoveryLifecycle.QUIESCED.value,
+        }
+    ):
+        raise RecoveryError(
+            "migration_history_unsupported",
+            "schema11 requires an exact quiesced schema10 Mission/root6 source",
         )
     pending = tuple(
         (item.version, item.name, item.digest_sha256)

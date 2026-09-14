@@ -20,15 +20,19 @@ if str(PACKAGE_ROOT) not in sys.path:
 from research_core.candidate_revision import (  # noqa: E402
     CANDIDATE_REVISION_SCHEMA_REPO_PATH,
     CANDIDATE_REVISION_V3_SCHEMA_REPO_PATH,
+    CANDIDATE_REVISION_V4_SCHEMA_REPO_PATH,
     CandidateRevisionV2,
     CandidateRevisionV3,
+    CandidateRevisionV4,
     PersistedCandidateRevisionV2,
     PersistedCandidateRevisionV3,
+    PersistedCandidateRevisionV4,
     candidate_a1_requirement,
     candidate_complete_target_claim,
     candidate_requires_a1,
     candidate_schema_digest,
     candidate_schema_digest_v3,
+    candidate_schema_digest_v4,
     commit_candidate_revision,
     _prepare_candidate_revision_v2_legacy_document,
     prepare_candidate_revision,
@@ -36,6 +40,7 @@ from research_core.candidate_revision import (  # noqa: E402
     read_candidate_revision,
     validate_candidate_revision_v2,
     validate_candidate_revision_v3,
+    validate_candidate_revision_v4,
 )
 from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.mission_executive import (  # noqa: E402
@@ -136,12 +141,12 @@ class _CandidateStoreFake:
 
 
 def _persisted(
-    record: CandidateRevisionV3,
+    record: CandidateRevisionV4,
     *,
     revision: int = 1,
     current: bool = True,
-) -> PersistedCandidateRevisionV3:
-    return PersistedCandidateRevisionV3(
+) -> PersistedCandidateRevisionV4:
+    return PersistedCandidateRevisionV4(
         record=record,
         revision=revision,
         payload_digest=record.digest_sha256,
@@ -172,7 +177,7 @@ def _persisted_v3(
 def _base_candidate(
     authority: DirectExecutiveEpochAuthority,
     **overrides: Any,
-) -> CandidateRevisionV3:
+) -> CandidateRevisionV4:
     values: dict[str, Any] = {
         "authority": authority,
         "candidate_id": "candidate.theta-transfer.1",
@@ -250,7 +255,7 @@ class CandidateSuccessorContractTests(unittest.TestCase):
             candidate_id=str(historical.document["candidate_id"]),
         )
         self.assertIsInstance(readback, PersistedCandidateRevisionV2)
-        with self.assertRaisesRegex(TypeError, "Candidate-v3"):
+        with self.assertRaisesRegex(TypeError, "Candidate-v4"):
             commit_candidate_revision(
                 store,
                 authority=authority,
@@ -325,6 +330,15 @@ class CandidateSuccessorContractTests(unittest.TestCase):
             ),
             PersistedCandidateRevisionV3,
         )
+        with self.assertRaisesRegex(TypeError, "Candidate-v4"):
+            commit_candidate_revision(
+                store,
+                authority=authority,
+                record=structured,
+                lease="lease.1",
+                actor="coordinating-codex",
+            )
+        self.assertEqual(store.commit_calls, [])
 
         invalid = deep_thaw(structured.document)
         invalid["complete_target_claim"]["disposition"] = "unknown"
@@ -414,6 +428,7 @@ class CandidateSuccessorContractTests(unittest.TestCase):
         expected_candidate_schemas = [
             "contracts/schemas/candidate_revision.v2.schema.json",
             "contracts/schemas/candidate_revision.v3.schema.json",
+            "contracts/schemas/candidate_revision.v4.schema.json",
         ]
         registered = sorted(
             row["path"]
@@ -430,8 +445,16 @@ class CandidateSuccessorContractTests(unittest.TestCase):
             ).ok
         )
         candidate = _base_candidate(_authority())
-        self.assertTrue(validate_candidate_revision_v3(candidate.document).ok)
-        self.assertEqual(candidate.document["schema_version"], 3)
+        current_schema_path = REPO_ROOT / CANDIDATE_REVISION_V4_SCHEMA_REPO_PATH
+        Draft202012Validator.check_schema(
+            json.loads(current_schema_path.read_text(encoding="utf-8"))
+        )
+        self.assertEqual(
+            candidate_schema_digest_v4(REPO_ROOT),
+            hashlib.sha256(current_schema_path.read_bytes()).hexdigest(),
+        )
+        self.assertTrue(validate_candidate_revision_v4(candidate.document).ok)
+        self.assertEqual(candidate.document["schema_version"], 4)
         self.assertEqual(candidate.document["authority_class"], "candidate_only")
         self.assertEqual(candidate.document["canonical_effect"], "none")
         for forbidden in (
@@ -630,7 +653,7 @@ class CandidateSuccessorContractTests(unittest.TestCase):
         self.assertEqual(formal.document["provenance"]["kind"], "formal_attempt")
         self.assertNotIn("executive_epoch_id", formal.document["provenance"])
 
-    def test_commit_forwards_exact_a1_requirement_and_read_reissues_v3(self) -> None:
+    def test_commit_forwards_exact_a1_requirement_and_read_reissues_v4(self) -> None:
         authority = _authority()
         store = _CandidateStoreFake()
         ordinary = _base_candidate(authority)
@@ -741,6 +764,7 @@ class CandidateSuccessorContractTests(unittest.TestCase):
             mission_id="mission.1",
             candidate_id=str(ordinary.document["candidate_id"]),
         )
+        self.assertIsInstance(readback, PersistedCandidateRevisionV4)
         self.assertEqual(readback.record.document, ordinary.document)
         self.assertEqual(readback.record.digest_sha256, ordinary.digest_sha256)
         self.assertEqual(

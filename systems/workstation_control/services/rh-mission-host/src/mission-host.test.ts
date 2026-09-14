@@ -625,13 +625,68 @@ function isRecordForTest(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+function scientificSnapshotForTest(snapshot: JsonObject): JsonObject {
+  const rootReference = { kind: 'context', identity: 'mission-science', revision: 4,
+    payload_sha256: '4'.repeat(64) }
+  const citedReference = { kind: 'context', identity: 'endpoint-source', revision: 1,
+    payload_sha256: '5'.repeat(64) }
+  const currentReference = { ...citedReference, revision: 2, payload_sha256: '6'.repeat(64) }
+  const selection = { mode: 'treatments', treatment_ids: ['physical-gap'] }
+  const treatment = {
+    question: 'What can the surviving endpoint capability establish for the parent program?',
+    account: 'Keep the endpoint construction while the consumer normalization is corrected.',
+    qualifications: ['Lower physical-gap bounds do not establish an upper mismatch estimate.'],
+    sources: [{ reference: citedReference, selection, roles: ['reliance'],
+      why: 'Use the exact historical physical-gap ingredient, not its current-head substitute.',
+      dependency: null }],
+  }
+  const orientation = snapshot.executive_orientation as JsonObject
+  ;(orientation.mission as JsonObject).scientific_context_id = rootReference.identity
+  ;(((snapshot.current_state as JsonObject).mission as JsonObject).summary as JsonObject)
+    .scientific_context_id = rootReference.identity
+  orientation.scientific_context = {
+    state: 'available', binding: { context_id: rootReference.identity }, root_reference: rootReference,
+    purpose: 'Mission-wide scientific understanding independent of current Strategy selection.',
+    question: 'Which surviving constructions can address the parent question?',
+    known_omissions: ['No complete-target proof has been reconstructed.'],
+    restricted_uses: ['ROOT_RESTRICTION: do not treat a surviving contour as its discarded saddle normalization.'],
+    restrictions: ['Preserve each consumer domain and quantifier.'],
+    independence_treatment: { meaning: 'Independent proof review remains separate.' },
+    treatments: [{ context_reference: rootReference, treatment_id: 'endpoint-to-consumer', content: treatment }],
+    source_changes: [{ cited_reference: citedReference, selection, current_reference: currentReference,
+      state: 'advanced_same_identity',
+      affected: [{ context_reference: rootReference, treatment_id: 'endpoint-to-consumer', roles: ['reliance'] }],
+      qualification: { selection,
+        context_qualifications: {
+          known_omissions: ['The endpoint estimate does not supply the missing upper bound.'],
+          restricted_uses: ['SOURCE_RESTRICTION: no uniform complex-domain inference.'],
+          restrictions: ['Keep the literal physical-gap normalization.'],
+          independence_treatment: { meaning: 'Source correction is not independent proof review.' },
+        },
+        treatments: { 'physical-gap': {
+        question: 'For which normalized domain does the physical-gap estimate hold?',
+        account: 'The physical-gap estimate survives on the explicitly qualified domain.',
+        qualifications: ['NORMALIZATION_CORRECTION: gap > 0 only for every real x >= 1, not every complex x.'],
+        sources: [],
+      } } },
+      qualification_ref: null,
+      read_call: { operation: 'retrieve', input: { mode: 'read',
+        purpose: 'Inspect the exact scientific owner and its qualifications.', ids: ['context:endpoint-source@2'] } },
+    }],
+    unavailable: [],
+  }
+  return snapshot
+}
+
 function assertHistoricalAdvisoryMaterialityContract(prompt: string): void {
-  assert.match(prompt, /At every successor orientation, perform a lightweight historical-relevance evaluation/)
-  assert.match(prompt, /Historical action is required only when all three materiality predicates hold together/)
+  assert.doesNotMatch(prompt, /At every successor orientation, perform a lightweight historical-relevance evaluation/)
+  assert.match(prompt, /separate decision-local historical-action obligation applies when all three materiality predicates hold together/)
   assert.match(prompt, /\(1\) one named current decision is pending/)
   assert.match(prompt, /\(2\) one plausible retained-history relationship, result, residue, or source family is relevant to it/)
   assert.match(prompt, /\(3\) the possible historical outcome could reverse, narrow, strengthen, qualify, unlock, or otherwise change that decision rather than merely add background, confidence, or interest/)
   assert.match(prompt, /Every predicate is required/)
+  assert.match(prompt, /they do not restrict earlier capability-driven inquiry/)
+  assert.match(prompt, /retain the existing private historical-relevance judgment/)
   assert.match(prompt, /successor boundary, elapsed time, worker completion, ordinary assignment ending, end-of-epoch timing, or an abstract possibility that history might help is insufficient by itself/)
   assert.match(prompt, /private executive cognition, not a Host decision, automatic dispatch, timer, persisted record, persistent state, validator, standing review, opening gate, or checkpoint precondition/)
   assert.match(prompt, /A valid no-trigger judgment creates no record or assignment/)
@@ -888,6 +943,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
       fence_reason: this.missionFenceReason,
       fenced_at: this.missionFencedAt,
       autonomous: true,
+      scientific_context_id: null,
       strategy_ids: this.strategyAvailable ? ['strategy.current'] : [],
       purpose: structuredClone(this.missionPurpose),
       execution_policy: structuredClone(this.missionExecutionPolicy),
@@ -981,10 +1037,10 @@ class FakeOwnerBridge implements MissionOwnerBridge {
           authoring_epoch_id: checkpointDocument.authoring_epoch_id,
         }
     const snapshot = {
-      schema_version: 'mathematical_research.mission_host_snapshot.v3',
+      schema_version: 'mathematical_research.mission_host_snapshot.v4',
       authorization_cut: this.currentAuthorizationCut(),
       current_state: {
-        schema_version: 'mathematical_research.mission_host_current_state.v1',
+        schema_version: 'mathematical_research.mission_host_current_state.v2',
         project_id: 'project.riemann_hypothesis',
         mission_id: 'mission.example.rh.fixture6',
         observed_project_commit: this.observedProjectCommit,
@@ -1009,10 +1065,13 @@ class FakeOwnerBridge implements MissionOwnerBridge {
         },
       },
       executive_orientation: {
-        schema_version: 'mathematical_research.executive_orientation.v1',
+        schema_version: 'mathematical_research.executive_orientation.v2',
         target: { target: 'riemann_hypothesis', statement: 'Every nontrivial zero of the Riemann zeta function has real part one half.', canonical_status: isRecordForTest(this.admittedResult) ? this.admittedResult.disposition : 'open' },
-        mission: { handle: 'mission:mission.example.rh.fixture6@1', lifecycle: mission.lifecycle, effective: mission.effective, autonomous: mission.autonomous, purpose: mission.purpose },
+        mission: { handle: 'mission:mission.example.rh.fixture6@1', lifecycle: mission.lifecycle, effective: mission.effective, autonomous: mission.autonomous, purpose: mission.purpose, scientific_context_id: mission.scientific_context_id },
         current_strategy: currentStrategy, strategy_ground: [],
+        scientific_context: { state: 'unbound', binding: null, root_reference: null, purpose: null,
+          question: null, known_omissions: [], restricted_uses: [], restrictions: [], independence_treatment: null,
+          treatments: [], source_changes: [], unavailable: [] },
         continuity: { checkpoint: checkpointDocument === null ? null : { checkpoint_id: checkpointDocument.checkpoint_id,
           mission_root_handle: handle(checkpointDocument.mission_root as JsonObject), strategy_root_handle: handle(checkpointDocument.strategy_root as JsonObject),
           predecessor_checkpoint_id: checkpointDocument.predecessor_checkpoint === null ? null : (checkpointDocument.predecessor_checkpoint as JsonObject).checkpoint_id },
@@ -5841,6 +5900,155 @@ test('private canonical authority facts validate without changing any model laun
   } finally { await cleanup(harness) }
 })
 
+test('the initial request preserves independent science, Strategy, scoped corrections and OPEN A1 together', async () => {
+  const harness = await createHarness([])
+  try {
+    harness.bridge.openCandidateA1 = [{
+      candidate_ref: { kind: 'candidate', identity: 'complete-rh-snapshot', revision: 3,
+        payload_sha256: '8'.repeat(64) },
+      retrieval_handle: 'candidate:complete-rh-snapshot@3',
+      classification: 'purported_complete_rh_proof_or_disproof', disposition: 'proof',
+      hold_lifecycle: 'open', canonical_effect: 'none', mathematical_effect: 'none',
+    }]
+    const raw = scientificSnapshotForTest(await harness.bridge.hostSnapshot())
+    const expectedOrientation = structuredClone(raw.executive_orientation as JsonObject)
+    const expectedScience = expectedOrientation.scientific_context as JsonObject
+    const workspace = prospectiveGoalWorkspacePath(harness.config, 'feedface-7c76-4f3e-871a-3ceeb0d2d772')
+    const snapshot = requireMissionHostSnapshot(raw, harness.config)
+    const continuity = constructHostContinuity(snapshot, null)
+    const contract = { objective: MISSION_PURPOSE.objective as string,
+      selectedCapabilities: { localRoots: [], mcpServers: [], apps: [], browser: null } }
+    const constructed = constructMissionGoalRequest(contract, snapshot.executive_orientation,
+      continuity, workspace, harness.config)
+    const inspected = inspectMissionGoalLaunch(harness.config, raw, workspace)
+    const requestJson = JSON.stringify(constructed.request)
+    assert.deepEqual(inspected.request, constructed.request)
+    const initial = instructionJson(String(constructed.request.developerInstructions), 'executive_orientation')
+    assert.deepEqual(initial, expectedOrientation)
+    assert.deepEqual(initial.current_strategy, expectedOrientation.current_strategy)
+    assert.deepEqual(initial.proof_attention, expectedOrientation.proof_attention)
+    assert.deepEqual(initial.scientific_context, expectedScience)
+    assert.equal((initial.strategy_ground as JsonObject[]).length, 0)
+    const sourceChange = (expectedScience.source_changes as JsonObject[])[0]!
+    assert.equal((sourceChange.cited_reference as JsonObject).revision, 1)
+    assert.equal((sourceChange.current_reference as JsonObject).revision, 2)
+    assert.match(requestJson, /NORMALIZATION_CORRECTION/)
+    assert.match(requestJson, /ROOT_RESTRICTION/)
+    assert.match(requestJson, /SOURCE_RESTRICTION/)
+    assert.match(requestJson, /every real x >= 1, not every complex x/)
+    assert.match(requestJson, /Lower physical-gap bounds do not establish an upper mismatch estimate/)
+    assert.equal(inspected.compatibility.measurement.components.request_json.utf8_bytes,
+      Buffer.byteLength(requestJson, 'utf8'))
+    assert.deepEqual(harness.bridge.authorizations, [])
+    assert.deepEqual(harness.boundaryFactory.requests, [])
+    assert.deepEqual(harness.allocatedWorkspaces, [])
+  } finally { await cleanup(harness) }
+})
+
+test('scientific body reuse resolves the same exact treatment without cross-revision substitution or chains', async () => {
+  const harness = await createHarness([])
+  try {
+    const raw = scientificSnapshotForTest(await harness.bridge.hostSnapshot())
+    const orientation = raw.executive_orientation as JsonObject
+    const science = orientation.scientific_context as JsonObject
+    const treatment = (science.treatments as JsonObject[])[0]!
+    const content = treatment.content
+    orientation.strategy_ground = [{ kind: 'context', handle: 'context:mission-science@4',
+      selected_revision_state: 'current_head', current_head_handle: 'context:mission-science@4',
+      strategy_connections: [{ json_pointer: '/owner_refs/0', role: 'strategy_owner_ref' }],
+      summary: { treatments: { 'endpoint-to-consumer': content } } }]
+    delete treatment.content
+    treatment.content_ref = { orientation_path: '/strategy_ground/0/summary/treatments/endpoint-to-consumer' }
+    assert.doesNotThrow(() => requireMissionHostSnapshot(raw, harness.config))
+    for (const [label, mutate] of [
+      ['different revision', (copy: JsonObject) => {
+        const ground = ((copy.executive_orientation as JsonObject).strategy_ground as JsonObject[])[0]!
+        ground.handle = 'context:mission-science@5'
+        ground.current_head_handle = 'context:mission-science@5'
+      }],
+      ['missing body', (copy: JsonObject) => {
+        const entry = ((((copy.executive_orientation as JsonObject).scientific_context as JsonObject)
+          .treatments as JsonObject[])[0]!)
+        entry.content_ref = { orientation_path: '/strategy_ground/9/summary/treatments/endpoint-to-consumer' }
+      }],
+      ['self reference', (copy: JsonObject) => {
+        const entry = ((((copy.executive_orientation as JsonObject).scientific_context as JsonObject)
+          .treatments as JsonObject[])[0]!)
+        entry.content_ref = { orientation_path: '/scientific_context/treatments/0/content_ref' }
+      }],
+      ['reference chain', (copy: JsonObject) => {
+        const ground = ((copy.executive_orientation as JsonObject).strategy_ground as JsonObject[])[0]!
+        ;((ground.summary as JsonObject).treatments as JsonObject)['endpoint-to-consumer'] = {
+          content_ref: { orientation_path: '/scientific_context/treatments/0/content_ref' },
+        }
+      }],
+    ] as const) {
+      const malformed = structuredClone(raw)
+      mutate(malformed)
+      assert.throws(() => requireMissionHostSnapshot(malformed, harness.config), Error, label)
+    }
+  } finally { await cleanup(harness) }
+})
+
+test('ordinary successor requests retain the independent scientific projection without Strategy citations', async () => {
+  const harness = await createHarness([
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
+    { kind: 'semantic_stop' },
+  ])
+  try {
+    harness.bridge.snapshotTransform = scientificSnapshotForTest
+    const expected = ((await harness.bridge.hostSnapshot()).executive_orientation as JsonObject)
+      .scientific_context
+    assert.equal((await createHost(harness).run()).status, 'stopped_semantically')
+    assert.equal(harness.boundaryFactory.requests.length, 2)
+    for (const request of harness.boundaryFactory.requests) {
+      const orientation = instructionJson(String(request.developerInstructions), 'executive_orientation')
+      assert.deepEqual(orientation.scientific_context, expected)
+      assert.deepEqual(orientation.strategy_ground, [])
+      assert.equal((orientation.mission as JsonObject).scientific_context_id, 'mission-science')
+    }
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0', 'epoch.1'])
+  } finally { await cleanup(harness) }
+})
+
+test('scientific source correction cannot substitute an identity or expose unrelated enclosing Context bodies', async () => {
+  const harness = await createHarness([])
+  try {
+    const raw = scientificSnapshotForTest(await harness.bridge.hostSnapshot())
+    const orientation = raw.executive_orientation as JsonObject
+    const science = orientation.scientific_context as JsonObject
+    const change = (science.source_changes as JsonObject[])[0]!
+    assert.doesNotThrow(() => requireMissionHostSnapshot(raw, harness.config))
+    const enclosing = structuredClone(raw)
+    const enclosingOrientation = enclosing.executive_orientation as JsonObject
+    enclosingOrientation.strategy_ground = [{ kind: 'context', handle: 'context:endpoint-source@2',
+      selected_revision_state: 'current_head', current_head_handle: 'context:endpoint-source@2',
+      strategy_connections: [{ json_pointer: '/owner_refs/0', role: 'strategy_owner_ref' }],
+      summary: { purpose: 'Deeper Context', treatments: structuredClone((change.qualification as JsonObject).treatments) } }]
+    const enclosingChange = (((enclosingOrientation.scientific_context as JsonObject).source_changes) as JsonObject[])[0]!
+    enclosingChange.qualification = null
+    enclosingChange.qualification_ref = { orientation_path: '/strategy_ground/0/summary' }
+    assert.throws(() => requireMissionHostSnapshot(enclosing, harness.config))
+    const wrongIdentity = structuredClone(raw)
+    const wrongChange = ((((wrongIdentity.executive_orientation as JsonObject).scientific_context as JsonObject)
+      .source_changes) as JsonObject[])[0]!
+    ;(wrongChange.current_reference as JsonObject).identity = 'unrelated-context'
+    assert.throws(() => requireMissionHostSnapshot(wrongIdentity, harness.config))
+    const expanded = structuredClone(raw)
+    const expandedChange = ((((expanded.executive_orientation as JsonObject).scientific_context as JsonObject)
+      .source_changes) as JsonObject[])[0]!
+    ;((expandedChange.qualification as JsonObject).treatments as JsonObject).unselected = {
+      question: 'UNRELATED_DEEP_CONTEXT', account: 'This treatment was not selected.', qualifications: [], sources: [],
+    }
+    assert.throws(() => requireMissionHostSnapshot(expanded, harness.config))
+    const silentlyOmitted = structuredClone(raw)
+    const omittedChange = ((((silentlyOmitted.executive_orientation as JsonObject).scientific_context as JsonObject)
+      .source_changes) as JsonObject[])[0]!
+    ;(omittedChange.qualification as JsonObject).treatments = {}
+    assert.throws(() => requireMissionHostSnapshot(silentlyOmitted, harness.config))
+  } finally { await cleanup(harness) }
+})
+
 test('the narrow constructor cannot accept private current state and ignores unrelated private growth', async () => {
   const harness = await createHarness([])
   try {
@@ -5861,8 +6069,41 @@ test('the narrow constructor cannot accept private current state and ignores unr
   } finally { await cleanup(harness) }
 })
 
-for (const mode of ['fresh', 'resume'] as const) {
-  test(`inconclusive ${mode} launch compatibility fails before any launch effect or mathematical failure`, async () => {
+test('explicit whole-Context source use preserves the complete legacy qualification projection and its cost', async () => {
+  const harness = await createHarness([])
+  try {
+    const raw = scientificSnapshotForTest(await harness.bridge.hostSnapshot())
+    const science = (raw.executive_orientation as JsonObject).scientific_context as JsonObject
+    const treatment = ((science.treatments as JsonObject[])[0]!.content as JsonObject)
+    const source = (treatment.sources as JsonObject[])[0]!
+    const change = (science.source_changes as JsonObject[])[0]!
+    const selection = { mode: 'whole_context' }
+    source.selection = selection
+    change.selection = selection
+    const legacy = {
+      purpose: 'Retained exact scientific source.', question: 'What are the literal legacy normalization limits?',
+      indispensable_ground: [], owner_source_references: [],
+      known_omissions: ['No upper mismatch estimate has been established.'],
+      restricted_uses: ['Do not extend the declared real domain to all complex arguments.'],
+      independence_treatment: {}, restrictions: ['WHOLE_CONTEXT_LIMITATION '.repeat(100).trim()],
+      invalidation_conditions: [],
+    }
+    change.qualification = { selection, context: legacy }
+    const workspace = prospectiveGoalWorkspacePath(harness.config, 'feedface-7c76-4f3e-871a-3ceeb0d2d772')
+    const inspected = inspectMissionGoalLaunch(harness.config, raw, workspace)
+    const initial = instructionJson(String(inspected.request.developerInstructions), 'executive_orientation')
+    assert.deepEqual(initial.scientific_context, science)
+    assert.ok(inspected.construction.request_json.includes(legacy.restrictions[0]!))
+    assert.equal(inspected.compatibility.measurement.components.request_json.utf8_bytes,
+      Buffer.byteLength(inspected.construction.request_json, 'utf8'))
+  } finally { await cleanup(harness) }
+})
+
+for (const [mode, oversizedField] of [
+  ['fresh', 'strategy'], ['fresh', 'scientific_context'],
+  ['resume', 'strategy'], ['resume', 'scientific_context'],
+] as const) {
+  test(`inconclusive ${mode} ${oversizedField} launch compatibility fails before any launch effect or mathematical failure`, async () => {
     const harness = await createHarness(mode === 'resume' ? [{ kind: 'usage_limited' }, { kind: 'semantic_stop' }] : [])
     try {
       if (mode === 'resume') assert.equal((await createHost(harness).run()).status, 'usage_limited')
@@ -5872,10 +6113,29 @@ for (const mode of ['fresh', 'resume'] as const) {
       const authorizations = harness.bridge.authorizations.length
       const boundaries = harness.boundaryFactory.boundaries.length
       harness.bridge.snapshotTransform = (snapshot) => {
+        scientificSnapshotForTest(snapshot)
         const orientation = snapshot.executive_orientation as JsonObject
-        ;(orientation.current_strategy as JsonObject).selected_bets = [{ bet: '🧭PRIVATE_MATH'.repeat(40000), discriminator: 'Exact oversized selected owner field.' }]
+        if (oversizedField === 'scientific_context') {
+          const science = orientation.scientific_context as JsonObject
+          const treatment = (science.treatments as JsonObject[])[0]!
+          ;(treatment.content as JsonObject).account = '🧭PRIVATE_MATH'.repeat(40000)
+        } else {
+          ;(orientation.current_strategy as JsonObject).selected_bets = [{
+            bet: '🧭PRIVATE_MATH'.repeat(40000), discriminator: 'Exact oversized selected owner field.',
+          }]
+        }
         return snapshot
       }
+      const oversized = await harness.bridge.hostSnapshot()
+      const workspace = harness.store.state.activeGoal?.workspaceRoot
+        ?? prospectiveGoalWorkspacePath(harness.config, 'feedface-7c76-4f3e-871a-3ceeb0d2d772')
+      const inspection = inspectMissionGoalLaunch(harness.config, oversized, workspace,
+        mode === 'resume' ? harness.store.state : null)
+      assert.equal(inspection.compatibility.status, 'compatibility_not_established')
+      assert.match(inspection.construction.request_json, /NORMALIZATION_CORRECTION/)
+      assert.ok(inspection.construction.request_json.includes('🧭PRIVATE_MATH'.repeat(40000)))
+      assert.equal(inspection.compatibility.measurement.components.request_json.utf8_bytes,
+        Buffer.byteLength(inspection.construction.request_json, 'utf8'))
       await assert.rejects(createHost(harness).run(), (error: unknown) => {
         assert.ok(error instanceof Error)
         assert.equal((error as Error & { code: string }).code, 'compatibility_not_established')
@@ -6359,12 +6619,18 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.match(prompt, /role-disjoint Admission reviewer or admitter may receive rh_mission_admission and rh_mission_admission_page/)
     assert.match(prompt, /Both are advisory specialist staff/)
     assertHistoricalAdvisoryMaterialityContract(prompt)
-    assert.match(prompt, /material representation, normalization, target-object, or lemma change/)
+    assert.match(prompt, /material theorem, representation, normalization correction or scoped failure/)
     assert.match(prompt, /distinct branches leave complementary residue or repeatedly meet the same obstruction/)
     assert.match(prompt, /first exact obstruction before abandonment/)
     assert.match(prompt, /explicit revival condition may have become true/)
-    assert.match(prompt, /before a consequential abandonment, supersession, or affected closeout decision/)
-    assert.match(prompt, /checkpoint continuity exposes such a relationship/)
+    assert.match(prompt, /before consequential abandonment, supersession or affected closeout/)
+    assert.match(prompt, /continuity exposes such a relationship/)
+    assert.match(prompt, /including unselected and genuinely unlinked history/)
+    assert.match(prompt, /without first requiring a recognized historical counterpart or named Strategy decision/)
+    assert.match(prompt, /unrecognized relationships require alternate mathematical descriptions, contribution-centered search and exact compatibility reasoning/)
+    assert.match(prompt, /Use explicitly selected mathematical families for those queries/)
+    assert.match(prompt, /Do not repeatedly summarize the whole archive or move its panorama into a maintenance task or child/)
+    assert.match(prompt, /duplicate or no-useful-capability-delta judgment creates no record or assignment/)
     assert.match(prompt, /without preselecting historical candidates or a historical cluster/)
     assert.match(prompt, /Give a Historian one named decision and its current basis/)
     assert.match(prompt, /Require a Scout return to identify exact current and historical references/)
@@ -6395,7 +6661,12 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.match(prompt, /A leaf helper cannot create descendants/)
     assert.match(prompt, /branch researcher chooses its own helper roles/)
     assert.match(prompt, /returns a synthesis rather than a transcript bundle/)
-    assert.match(prompt, /compare their synthesized conclusions against the Mission-wide Strategy/)
+    assert.match(prompt, /compare their synthesized conclusions against Mission-wide scientific understanding and current Strategy/)
+    assert.match(prompt, /parent purpose, consumer interface and indispensable qualified ground/)
+    assert.match(prompt, /permit an alternative representation or construction that serves that same parent purpose/)
+    assert.match(prompt, /Preserve useful unexpected structural findings outside the requested calculation/)
+    assert.match(prompt, /retain the parent program and valid reusable residue/)
+    assert.match(prompt, /rederive downstream reach instead of inheriting the old proof restriction or discarding a still-required consumer premise/)
     assert.match(prompt, /preserve useful composition hooks and exact conflicts across branches/)
     assert.match(prompt, /Honor the current Mission-owned purpose/)
     assert.match(prompt, /every Mission owner-console operation in this root executive/)
@@ -6586,7 +6857,7 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
     assert.ok(waitGuardOffset >= 0 && waitGuardOffset < openingOffset)
     const injected = instructionJson(successorInstructions, 'executive_orientation')
     assert.deepEqual(Object.keys(injected).sort(), ['schema_version', 'target', 'mission', 'current_strategy',
-      'strategy_ground', 'continuity', 'proof_attention', 'formal_attention', 'retrieval'].sort())
+      'strategy_ground', 'scientific_context', 'continuity', 'proof_attention', 'formal_attention', 'retrieval'].sort())
     assert.deepEqual((injected.mission as JsonObject).purpose, MISSION_PURPOSE)
     assert.equal('execution_policy' in (injected.mission as JsonObject), false)
     const injectedJson = JSON.stringify(injected)

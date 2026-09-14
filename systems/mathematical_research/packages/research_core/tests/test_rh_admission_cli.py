@@ -95,7 +95,7 @@ def _authorizing_fetch(
         "Every nontrivial zero of the Riemann zeta function has real part 1/2."
     )
     candidate_document = {
-        "schema_version": 3,
+        "schema_version": 4,
         "exact_statement": exact_claim,
         "complete_target_claim": {
             "target": "riemann_hypothesis",
