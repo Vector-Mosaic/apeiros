@@ -55,16 +55,29 @@ gate. The loop follows mathematical decision relevance.
 
 ## Orient and derive opportunities
 
-At the beginning of an Epoch or after a material result, use `orient` to view:
+At the beginning of an Epoch, and when a deliberate refresh is useful, use
+`orient` to view:
 
 - the canonical RH target;
 - current Mission purpose and proof standard;
+- independent Mission-wide scientific Context: parent questions, surviving
+  capability, scoped exclusions/non-exclusions, interfaces and qualifications;
 - the current Strategy and its exact selected one-hop ground;
 - compact Mission/Strategy-root checkpoint continuity and unresolved-pointer
   attention;
 - OPEN Candidate A1, admitted-result, and selected formal attention; and
 - deliberate retrieval calls for any wider owner, Branch, Evidence, Context,
   capture, historical, hook, or portfolio material actually needed.
+
+Scientific exposure is independent of Strategy selection, nonrecursive, and
+qualified by its exact root/deeper Context metadata and selected-source changes.
+An unbound or locally unavailable view is an explicit awareness limit, not
+permission to infer a Context or reconstruct every retained owner. Successful
+owner-write results already expose the exact changed meaning; a material
+result does not require a full `orient` after every operation. The
+[Context constitution](../Architecture.md#purpose-shaped-context-and-derived-execution-views) owns the full behavior;
+[Status](../Status.md#cumulative-research-restoration) distinguishes source
+support from verified or deployed behavior.
 
 The opportunity portfolio is a disposable comparison view, not a queue. It may
 include:
@@ -104,8 +117,22 @@ factual lifecycle events, and this protocol requires the executive to perform
 the relevance evaluation; the Host never decides that a trigger fired or
 spawns either role.
 
-The materiality threshold is satisfied only when there is one named pending
-current decision, one plausible relevant retained-history relationship, result,
+Separately, consider what a material theorem, representation, normalization
+correction or scoped failure changes for its parent program and elsewhere in
+the Mission, including unselected and genuinely unlinked history. Begin with
+the contribution's reusable property, changed assumption and consumer
+interfaces without first requiring a recognized counterpart or named Strategy
+decision. Known connections permit exact retrieval; unrecognized connections
+need alternate mathematical descriptions, contribution-centered search and
+exact compatibility reasoning, directly or through an existing temporary Scout.
+Use the appropriate mathematical search families; a lexical hit or exhausted
+query proves neither compatibility nor absence of useful history. Do not
+repeat the whole archive in a child or maintenance task, and do not manufacture
+a record or assignment for duplicate/no-useful-capability-delta output.
+
+The separate affected-decision materiality threshold is satisfied only when
+there is one named pending current decision, one plausible relevant
+retained-history relationship, result,
 residue, or source family, and a possible outcome capable of reversing,
 narrowing, strengthening, qualifying, unlocking, or otherwise changing that
 decision rather than merely adding background, confidence, or interest. Before
@@ -114,6 +141,9 @@ known exact material or dispatch the appropriate specialist when the relevant
 relationship or records are not already selected. Use a Scout for unseeded
 historical search under a current lens and a Historian for one named
 consequential decision and lineage.
+
+These three predicates preserve the decision-local action obligation; they do
+not restrict earlier contribution-driven inquiry or require a standing agent.
 
 This is neither an automatic schedule, successor-opening gate, nor worker-
 completion ritual. A successor boundary, elapsed time, worker completion,
@@ -166,6 +196,8 @@ For each delegated bet, supply enough Context to answer the exact question and
 state:
 
 - the mathematical target and why it matters;
+- its parent question and consumer interface, including warranted changes of
+  construction when the obstruction justifies them;
 - known assumptions and non-goals;
 - useful source and prior-result references;
 - the discriminator or desired construction;
@@ -185,6 +217,13 @@ the same background or incumbent approach.
 Context is purpose-shaped. Include the material most likely to support the
 assigned reasoning, state known omissions and restrictions, and preserve
 lossless retrieval to the underlying corpus.
+
+Maintain the Mission-wide scientific account by qualified correction,
+replacement and genuine synthesis, not one entry per output. Preserve the
+parent program and unaffected results through a scoped correction, and retain
+unexpected structural findings beyond an assignment's immediate discriminator.
+Recognition, reliance, history and current-head guards remain distinct; exact
+Candidate-selected reliance is not widened by exposure or a newer source head.
 
 Creativity is injected deliberately through:
 
@@ -231,6 +270,15 @@ mixed output may yield several meanings. Pending material is captured but not
 yet selected, not bureaucratic debt; unrelied output may remain pending. Use a
 complete-artifact no-current-delta annotation only for a deliberate judgment
 worth retaining, not as a required disposition for every output.
+
+When one ordinary Evidence result has an explicitly authored unfinished
+scientific continuation and necessary opening exposure, the narrow
+`scientific_continuation` publication preserves that pair atomically under
+the [existing writer contract](../Contracts.md#narrow-scientific-continuation-publication).
+Do not turn this into a whole-synthesis transaction, a duty for every result,
+or a reason to delay immediate Candidate/A1 preservation. Independent valid
+siblings survive a Context failure; completed research is not rerun merely to
+recover the exact committed publication result.
 
 Incidental nickname, task path, event order, lifecycle notification, model
 attestation, or release-hash differences do not erase attributable
@@ -316,6 +364,12 @@ delta that none contains alone. Synthesis should identify:
 - viable recombinations; and
 - which purported opportunities are duplicates or restatements.
 
+Reassess the strongest downstream reach actually justified by stronger
+ingredients; an old consumer proof's restriction is not automatically a premise
+of the stronger construction. A proposed generalization still needs its own
+exact compatibility and proof argument. Scientific Context evolves independently
+of which opportunity Strategy selects next.
+
 Then use `record_strategy` for one coherent Mission-wide judgment. Strategy
 must compare serious alternatives, explain selected/rejected bets, record
 causal learning from successes and failures, state creativity treatment,
@@ -381,7 +435,10 @@ work, and pending captures do not become unresolved pointers merely by existing.
 Transitive owner, causal-pointer, and pending-capture views are explicit
 retrieval materializations, not stored checkpoint fields. A checkpoint is not a
 transcript, receipt set, hash inventory, worker census, or completed-epoch
-attestation. A fresh Executive Epoch begins undecided from bounded orientation
+attestation. Scientific treatments do not become another unresolved-pointer
+registry or checkpoint prerequisite; the index optimizes only the same five
+authored-field predicates. A fresh Executive Epoch resolves its enduring
+scientific Context afresh, begins undecided from qualified same-cut orientation
 and retrieves additional exact facts only as needed. A reopened historical
 `pause` or unsolved `closeout` must first record an ordinary current `continue`;
 an admitted result instead requires the exact closeout-only Strategy reaction
@@ -398,7 +455,7 @@ ordinary executive judgment, not a mandatory review, persisted recognition
 fact, completeness assertion, or checkpoint precondition. If there was no
 consequential target-facing mathematical change, create no recognition record
 or completion ceremony. When a Candidate
-purports to prove or disprove RH, record that meaning through v3
+purports to prove or disprove RH, record that meaning through current Candidate v4
 `complete_target_claim`; the Candidate and OPEN A1 are then preserved
 atomically. Do not wait for proof-material linkage, review preparation,
 confidence, source readiness, formal output, or a green test before triage.
@@ -414,7 +471,11 @@ reach with mathematical basis; the earlier revision and A1 remain preserved.
 
 Assign one role-disjoint direct-child Candidate A1 triage reviewer to the exact
 frozen Candidate and only the transitive mathematical owner revisions that the
-Candidate itself cites. The reviewer may use only `usage`, `retrieve`, and
+Candidate actually relies on, including its explicit selected Context use.
+Frozen Context containers remain available for integrity and review without
+asserting every recognition/background reference as a premise. Historical
+Candidate and Context versions retain their original interpretation.
+The reviewer may use only `usage`, `retrieve`, and
 `submit`. Treat the exact captured submission as the source for the reserved
 triage Evidence; optional cited Evidence must already be inside that frozen
 closure. Do not expand the review or any later Admission case merely because

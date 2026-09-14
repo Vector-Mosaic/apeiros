@@ -12,8 +12,8 @@ approval system, provider owner, canonical-result writer, or public surface.
 
 ## Writer and state behavior
 
-One writer lease owns semantic mutation. Every current write uses one direct
-successor owner, immutable revision content, compare-and-swap head state,
+One writer lease owns semantic mutation. Current writes use direct
+successor owners, immutable revision content, compare-and-swap head state,
 deterministic command identity, and one project commit. Stale leases, stale
 heads, conflicting replay, broken source bindings, or Store/CAS integrity
 failures reject the exact write.
@@ -29,16 +29,27 @@ Mission owns purpose, proof standard, non-goals, closeout conditions, the fixed
 current `gpt-6-astra`/`ultra`/no-fallback execution policy, selected
 capabilities, and lifecycle. Historical Sol/ultra revisions remain exact
 history; policy presence does not establish a successful Astra outcome.
+An explicit owner-only binding selects one enduring scientific Context identity
+independently of Strategy. Unbound historical Missions remain unbound, and
+ordinary successor revisions preserve the relationship.
 An Executive Epoch receives explicit authority for one current Mission
 revision, binds one Goal thread/workspace, and ends with a checkpoint or an
 exact failure-before-checkpoint fact.
 
 A fresh Epoch starts undecided. It does not inherit a predecessor transcript,
 research score, receipt obligation, fixed worker choreography, or stopping
-budget. It receives bounded current orientation with the latest compact
-checkpoint/Epoch anchors and unresolved-pointer count, then deliberately
+budget. It receives same-cut current Strategy, independent scientific Context,
+proof/formal attention, and the latest compact checkpoint/Epoch anchors and
+unresolved-pointer count, then deliberately
 retrieves checkpoint pointers or other exact owner and capture history required
 for its decision.
+
+Scientific exposure includes the root's qualifications, root-local and
+explicitly selected deeper treatments with their enclosing qualifications,
+and exact scoped source-change notices. It does not recursively expose history
+or replace a cited theorem with its current head. The full contract is in
+[Architecture](Architecture.md#context); [Status](Status.md) distinguishes
+this source behavior from deployment and the still-unrun structural tests.
 
 ## Semantic operation behavior
 
@@ -74,6 +85,14 @@ A complete artifact may instead receive a
 review without pretending that the artifact is useless or mathematically
 false.
 
+Source now permits one explicitly paired ordinary Evidence result and its
+authored scientific continuation/necessary exposure to commit atomically through
+the existing writer. This is not whole-synthesis atomicity: unrelated valid
+siblings and immediate Candidate/A1 preservation remain independent. Raw custody
+precedes publication; exact replay authenticates the original result without
+rerunning completed research. The [publication contract](../../Contracts.md#narrow-scientific-continuation-publication)
+owns the precise pair and failure boundary.
+
 Missing, corrupt, quarantined, or security-disposed bytes block only use of the
 affected material and demonstrated dependents. Exact-Evidence tombstones remain
 permanent; closing a directive releases an otherwise valid shared Blob but does
@@ -84,8 +103,12 @@ until reconciled.
 ## Context, Candidate, Branch, and Strategy behavior
 
 Context is purpose-shaped and may state omissions, restrictions, dependencies,
-and temporary independence treatment. It is revised when its question or
-material dependency changes.
+and temporary independence treatment. Scientific Context v3 evolves its
+treatments through qualified correction, replacement and synthesis, separately
+from Strategy allocation. It does not add one entry per retained owner or treat
+deselection as resolution. Exact source roles separate retention/discovery,
+Candidate-selected reliance and current-head concurrency; independent Candidate
+references, actual objections and historical schema meaning remain preserved.
 
 Candidate revisions preserve exact claims, argument/dependency structure,
 Evidence, objections, limitations, nonclaims, status, and genealogy. A

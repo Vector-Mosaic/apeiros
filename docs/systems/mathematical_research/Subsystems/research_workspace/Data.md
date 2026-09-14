@@ -24,7 +24,7 @@ the owning path policy.
 
 ## Current owner families
 
-The local schema10/root6 Store candidate preserves schema9/root5's independent
+The source-side schema11/root6 Store preserves the independent
 immutable revisions and current heads for:
 
 - Mission and Executive Epoch;
@@ -42,8 +42,15 @@ owners. They do not become additional semantic owner families.
 
 The [system Store data contract](../../Data.md#successor-mission-store) owns
 root6's fixed incremental commitment, exact historical-generation support,
-and the offline9→10 transition. No mathematical owner payload or CAS binding
-changes meaning with the new root contract.
+and the offline9→10 transition. The
+[schema11 source integration](../../Data.md#schema11-cumulative-research-source-integration)
+adds the exact offline10→11/root6 transition and Store-owned authenticated
+content access while retaining schema9/root5 and schema10/root6 history. Its
+`owner_content_index_node` table and journal-bound projection are derived
+access, not another semantic owner or raw-body index. Existing root/delegated
+search projections, fixed cuts and full dynamic Capture metadata remain
+distinct; historical bootstrap, audit and actual maintenance cost are explicit.
+No retained mathematical payload or CAS binding is reinterpreted by migration.
 
 The private root6 current-dependency projection is derived, replaceable Store
 integrity/continuity state. Candidate-A1 entries carry only exact current route
@@ -76,7 +83,8 @@ authoritative seeds for the new route.
 ## Mission and checkpoint data
 
 Mission records purpose, proof standard, non-goals, closeout conditions,
-lifecycle, Strategy-head identity, the fixed `gpt-6-astra`/`ultra`/no-fallback
+lifecycle, Strategy-head identity, independent `scientific_context_id` binding,
+the fixed `gpt-6-astra`/`ultra`/no-fallback
 policy, baseline capabilities, deliberate optional selections, secretless
 public-egress policy, and protected filesystem/network/credential exclusions.
 Historical Sol/ultra revisions remain exact history. The Mission record contains
@@ -101,7 +109,12 @@ copy owner meaning, a transcript, or an operational receipt inventory.
 
 Context records subject, question, selected material and why, known omissions,
 restrictions, dependent judgments, and optional temporary independence
-treatment.
+treatment. Scientific Context v3 stores purpose-local treatments, explicit
+deeper exposure and exact role-qualified source selections. Recognition,
+reliance, history and observed-current guards have different consumers; old
+Context versions retain their original interpretation. The
+[Context owner contract](Architecture.md#context) owns the exact schema and
+whole-owner patch/replay costs.
 
 Raw capture records observation identity, exact factual provenance, artifact
 metadata, CAS digests, and verified byte custody. Evidence meaning separately
@@ -111,6 +124,11 @@ A complete artifact may instead receive a no-current-delta annotation.
 Candidate records exact mathematical content, argument/dependency edges,
 Evidence, objections, limitations, nonclaims, status, and genealogy. Candidate
 A1 is committed atomically for purported complete RH proof/disproof material.
+Candidate v4 can select exact Context treatments or whole use. Frozen Context
+containers remain available for integrity and review, but only the selected
+genuine reliance expands implicitly into mathematical premises; independently
+authored Candidate references and objections remain intact. Retained Candidate
+versions are not retroactively reinterpreted.
 Current source can bind one exact OPEN A1 to one direct-child reviewer and one
 Candidate-authored transitive mathematical closure. The review submission is
 captured through the existing Raw Capture/CAS owner and is the sole source for
@@ -234,7 +252,9 @@ the complete successor. Retention is not a compatibility lane.
 ## Current boundary
 
 Current implementation and deployment evidence lives in [Status](Status.md)
-and [Testing](Testing.md). Historical-advisory, Candidate-v3, checkpoint-stop,
+and [Testing](Testing.md). Schema11/Context-v3/Candidate-v4 source presence is
+not structural verification, production migration or live use.
+Historical-advisory, Candidate-v3, checkpoint-stop,
 and capture-recovery data paths were deployed and canaried in exact release
 `0000000000000000000000000000000000000000`. Current selected/bound release
 `0000000000000000000000000000000000000000` also contains those paths plus
