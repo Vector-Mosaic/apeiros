@@ -61,7 +61,7 @@ class MissionObservationTests(unittest.TestCase):
             "parent": {"question": "Which qualified result survives a scoped correction?",
                        "account": "The parent question remains open; the finite result survives.",
                        "qualifications": ["Finite support does not establish a uniform bound."], "sources": []},
-        }, exposed=("parent",))
+        })  # Root-local treatments are exposed without cross-Context selectors.
         checkpoint = self._execute(CHECKPOINT, {}, executive_epoch_id=epoch)
         self.assertEqual(checkpoint["status"], "completed", checkpoint)
         mission, _ = self.interface._resolve_owner_selector({"id": f"mission:{self.interface._mission_id}"})
