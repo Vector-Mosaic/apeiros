@@ -5176,7 +5176,7 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
     lockPath: path.join(runtimeDir, 'host.lock'),
     pythonPath: '/usr/bin/python3',
     codexCliPath: '/usr/bin/codex',
-    modelCatalogPath: path.join(repoRoot, 'codex-model-catalog.0.153.4.json'),
+    modelCatalogPath: path.join(SOURCE_REPO_ROOT, PINNED_MODEL_CATALOG_RELATIVE_PATH),
     missionScriptPath: path.join(repoRoot, 'scripts', 'rh_mission.py'),
     missionModelProjectionPath: path.join(repoRoot, '.vector-mosaic-rh-mission-model-projection.json'),
     missionModelProjection: {
@@ -5502,7 +5502,6 @@ async function createHarness(scenarios: EpochScenario[]): Promise<Harness> {
     reasoningEffort: 'ultra',
   }
   let workspaceSequence = 0
-  await fs.promises.copyFile(path.join(SOURCE_REPO_ROOT, PINNED_MODEL_CATALOG_RELATIVE_PATH), config.modelCatalogPath)
   const allocatedWorkspaces: string[] = []
   const allocateWorkspace = async (prospectivePath?: string): Promise<string> => {
     const workspace = prospectivePath ?? path.join(goalsRoot, `epoch-${workspaceSequence++}`)
@@ -6481,7 +6480,7 @@ test('a fresh historical unsolved closeout discovered after stale authorization 
   }
 })
 
-test('local compatibility uses exact catalog allowance and one resolved base template, not a tokenizer estimate', async () => {
+test('local compatibility uses exact catalog allowance and one resolved base template, not a tokenizer estimate', async (t) => {
   const harness = await createHarness([])
   try {
     const snapshot = await harness.bridge.hostSnapshot()
@@ -6506,10 +6505,22 @@ test('local compatibility uses exact catalog allowance and one resolved base tem
     assert.ok(report.unmeasured.includes('runtime_builtin_tools'))
     assert.equal(report.provider_wire_equivalence_claimed, false)
     assert.doesNotMatch(JSON.stringify(report), /Act as the sole|Current Executive orientation|cursor_mac_key/)
-    const catalog = JSON.parse(await fs.promises.readFile(harness.config.modelCatalogPath, 'utf8')) as { models: JsonObject[] }
+    const catalogBytes = await fs.promises.readFile(harness.config.modelCatalogPath)
+    const catalog = JSON.parse(catalogBytes.toString('utf8')) as { models: JsonObject[] }
     catalog.models[0]!.effective_context_window_percent = 0
-    await fs.promises.writeFile(harness.config.modelCatalogPath, JSON.stringify(catalog))
-    assert.throws(() => inspectMissionGoalLaunch(harness.config, snapshot, workspace), /accounting is not established/)
+    const readFileSync = fs.readFileSync
+    const malformedRead = t.mock.method(fs, 'readFileSync', (...args: Parameters<typeof fs.readFileSync>) => {
+      const [file, options] = args
+      if (file === harness.config.modelCatalogPath && options === 'utf8') return JSON.stringify(catalog)
+      return readFileSync(...args)
+    })
+    try {
+      assert.throws(() => inspectMissionGoalLaunch(harness.config, snapshot, workspace), /accounting is not established/)
+    } finally {
+      malformedRead.mock.restore()
+      assert.deepEqual(await fs.promises.readFile(harness.config.modelCatalogPath), catalogBytes)
+    }
+    assert.equal(inspectMissionGoalLaunch(harness.config, snapshot, workspace).compatibility.status, 'compatible')
     assert.deepEqual(harness.allocatedWorkspaces, [])
     assert.deepEqual(harness.bridge.authorizations, [])
   } finally { await cleanup(harness) }
