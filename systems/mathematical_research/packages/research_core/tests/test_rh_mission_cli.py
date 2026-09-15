@@ -1026,7 +1026,14 @@ class RhMissionCliTests(unittest.TestCase):
         self._assert_store_root6_real_migration_and_runtime(target_schema_version=10)
 
     def test_store_schema11_prerequisite_owner_runs_real_quiesce_migration_and_replay(self) -> None:
-        self._assert_store_root6_real_migration_and_runtime(target_schema_version=11)
+        try:
+            self._assert_store_root6_real_migration_and_runtime(target_schema_version=11)
+        except TOOL.MissionInterfaceError as failure:
+            # The closed staging reporter retains only the raised traceback's
+            # type/file/line, so expose the original failure, not its CLI wrapper.
+            while failure.__cause__ is not None:
+                failure = failure.__cause__
+            raise failure from None
 
     def _assert_store_root6_real_migration_and_runtime(self, *, target_schema_version: int) -> None:
         import test_workspace_recovery as recovery_fixture

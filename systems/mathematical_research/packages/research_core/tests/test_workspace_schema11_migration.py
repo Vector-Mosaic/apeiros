@@ -180,13 +180,20 @@ class Schema11MigrationTests(unittest.TestCase):
             backup=source, target_schema_version=target,
             lifecycle=RecoveryLifecycle.QUIESCED,
         )
-        result = execute_offline_migration(
-            plan=plan, backup=source, migration_id=label, actor="test.schema11",
-        )
-        return rebackup_verified_offline_migration(
-            source_backup=source, migration_result=result, backup_id=label + "-backup",
-            authority_repo_root=recovery_fixture.REPO_ROOT,
-        )
+        try:
+            result = execute_offline_migration(
+                plan=plan, backup=source, migration_id=label, actor="test.schema11",
+            )
+            return rebackup_verified_offline_migration(
+                source_backup=source, migration_result=result, backup_id=label + "-backup",
+                authority_repo_root=recovery_fixture.REPO_ROOT,
+            )
+        except MigrationExecutionError as failure:
+            # Preserve the failure while letting the existing safe staging
+            # type/file/line projection identify its originating owner boundary.
+            while failure.__cause__ is not None:
+                failure = failure.__cause__
+            raise failure from None
 
     def test_native_and_previously_migrated_root6_keep_their_old_cut_contracts(self):
         for retained_root5 in (False, True):

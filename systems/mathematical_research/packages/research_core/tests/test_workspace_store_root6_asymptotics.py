@@ -23,6 +23,8 @@ for candidate in (PACKAGE_ROOT, TEST_ROOT):
         sys.path.insert(0, str(candidate))
 
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
+from research_core import owner_content_access as content_access  # noqa: E402
+from research_core import owner_content_capture as content_capture  # noqa: E402
 from research_core import workspace_store as store_module  # noqa: E402
 from research_core.candidate_revision import (  # noqa: E402
     candidate_a1_requirement,
@@ -387,8 +389,10 @@ class _SqlWork:
 
 def _measure(
     operation: Callable[[], _T], *, routine: bool, retain_statements: bool = True,
+    work: _SqlWork | None = None,
 ) -> tuple[_T, _SqlWork]:
-    work = _SqlWork(retain_statements=retain_statements)
+    if work is None:
+        work = _SqlWork(retain_statements=retain_statements)
     connect = sqlite3.connect
 
     def instrumented_connect(*args, **kwargs):
@@ -425,7 +429,9 @@ class Root6SqlMeasurementTests(unittest.TestCase):
                 connection.commit()
                 return result
 
-        retained_result, retained = _measure(operation, routine=False)
+        supplied = _SqlWork()
+        retained_result, retained = _measure(operation, routine=False, work=supplied)
+        self.assertIs(retained, supplied)
         counted_result, counted = _measure(operation, routine=False, retain_statements=False)
         self.assertEqual(retained_result, (128, 8256))
         self.assertEqual(counted_result, retained_result)
@@ -605,7 +611,64 @@ class Root6AsymptoticTests(unittest.TestCase):
                     "operation": CHECKPOINT,
                     "input": {},
                 }
+                work = _SqlWork()
+                projection_work = _SqlWork(retain_statements=False)
+                index_work = _SqlWork(retain_statements=False)
+                projection_calls = 0
+                index_calls = 0
+                expected_captures = set(fixture.captures)
+                original_projection = content_capture.capture_projection_changes
+                original_index_delta = content_access.apply_owner_content_delta
+
+                def measured_maintenance(operation, measured):
+                    statements, steps = work.statement_count, work.vm_steps
+                    started = time.perf_counter()
+                    try:
+                        return operation()
+                    finally:
+                        measured.statement_count += work.statement_count - statements
+                        measured.vm_steps += work.vm_steps - steps
+                        measured.elapsed_seconds += time.perf_counter() - started
+
+                def capture_projection(*args, **kwargs):
+                    nonlocal projection_calls
+                    projection_calls += 1
+                    changes = measured_maintenance(
+                        lambda: original_projection(*args, **kwargs), projection_work,
+                    )
+                    self.assertEqual(len(changes), len(expected_captures))
+                    self.assertEqual({after.identity for _before, after in changes}, expected_captures)
+                    for before, after in changes:
+                        self.assertIsNotNone(before)
+                        self.assertEqual(before.identity, after.identity)
+                        self.assertEqual(before.kind, "capture")
+                        self.assertEqual(after.kind, "capture")
+                        self.assertEqual(set(before.fields), {"root"})
+                        self.assertEqual(set(after.fields), {"root"})
+                    return changes
+
+                def capture_index_delta(*args, **kwargs):
+                    nonlocal index_calls
+                    index_calls += 1
+                    delta = kwargs["delta"]
+                    # This checkpoint has no other owner-content change. Only
+                    # these exact, necessary Capture memberships may be metered
+                    # separately from compact checkpoint work.
+                    self.assertFalse(delta.pending_capture_projection)
+                    self.assertEqual(delta.removed_retained, ())
+                    for sources in (delta.removed_current, delta.added_current, delta.added_retained):
+                        self.assertEqual(len(sources), len(expected_captures))
+                        self.assertEqual({source.identity for source in sources}, expected_captures)
+                        for source in sources:
+                            self.assertEqual(source.kind, "capture")
+                            self.assertEqual(set(source.fields), {"root"})
+                    return measured_maintenance(
+                        lambda: original_index_delta(*args, **kwargs), index_work,
+                    )
+
                 with (
+                    patch.object(content_capture, "capture_projection_changes", capture_projection),
+                    patch.object(content_access, "apply_owner_content_delta", capture_index_delta),
                     patch.object(
                         interface,
                         "_current_open_candidate_a1",
@@ -639,8 +702,12 @@ class Root6AsymptoticTests(unittest.TestCase):
                             executive_epoch_id=fixture.epoch_id,
                         ),
                         routine=True,
+                        work=work,
                     )
                 self.assertEqual(result["status"], "completed", result)
+                self.assertEqual((projection_calls, index_calls), (1, 1))
+                self.assertGreater(projection_work.statement_count, 0)
+                self.assertGreater(index_work.statement_count, 0)
                 checkpoint = fixture.store.read_continuation_checkpoint(
                     executive_epoch_id=fixture.epoch_id
                 )
@@ -651,7 +718,8 @@ class Root6AsymptoticTests(unittest.TestCase):
                     len(json.dumps(checkpoint["document"], sort_keys=True)),
                     1024,
                 )
-                fixture.store.verify_integrity()
+                _, audit_work = _measure(fixture.store.verify_integrity, routine=False,
+                                         retain_statements=False)
                 self.assertFalse(
                     any(
                         "SELECT * FROM transition_journal ORDER BY sequence_no"
@@ -661,17 +729,37 @@ class Root6AsymptoticTests(unittest.TestCase):
                     work.statements,
                 )
                 self._assert_routine_plans(fixture, work)
-                observations.append(work.summary())
+                compact_work = _SqlWork(
+                    retain_statements=False,
+                    statement_count=work.statement_count - projection_work.statement_count - index_work.statement_count,
+                    vm_steps=work.vm_steps - projection_work.vm_steps - index_work.vm_steps,
+                    elapsed_seconds=work.elapsed_seconds - projection_work.elapsed_seconds - index_work.elapsed_seconds,
+                )
+                self.assertGreater(compact_work.statement_count, 0)
+                self.assertGreaterEqual(compact_work.vm_steps, 0)
+                self.assertGreaterEqual(compact_work.elapsed_seconds, 0)
+                observations.append({
+                    "history_size": size, "affected_captures": len(expected_captures),
+                    "total_checkpoint": work.summary(),
+                    "capture_projection": projection_work.summary(),
+                    "capture_index_delta": index_work.summary(),
+                    "compact_checkpoint": compact_work.summary(),
+                    "full_audit": audit_work.summary(),
+                })
 
-        statement_counts = [item["statements"] for item in observations]
-        # Authenticated AVL lookups may cross a few different tree levels; no
-        # statement family may scale with the retained transition population.
+        print("ROOT6_COMPACT_CHECKPOINT_MEASUREMENTS=" + json.dumps(observations))
+        statement_counts = [item["compact_checkpoint"]["statements"] for item in observations]
+        # First-checkpoint/terminal Capture descriptors really change. Their
+        # fully executed, exact-identity-checked maintenance is reported above;
+        # it is not a claim of constant total checkpoint cost. The compact
+        # checkpoint itself must still avoid retained-history traversal, and
+        # every SQL plan (including maintenance) remains checked above.
         self.assertLessEqual(
             max(statement_counts) - min(statement_counts),
             6,
             observations,
         )
-        steps = [item["vm_steps_100_quantum"] for item in observations]
+        steps = [item["compact_checkpoint"]["vm_steps_100_quantum"] for item in observations]
         self.assertLessEqual(max(steps), min(steps) * 1.15 + 1000, observations)
 
     def test_exact_historical_origin_and_seek_page_do_not_build_history_index(self):

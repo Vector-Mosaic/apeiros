@@ -3,6 +3,8 @@
 Run the named module with RH_CUMULATIVE_RESEARCH_GROWTH_QUALIFICATION=1, or its
 --cumulative-research-growth-qualification flag. The approved staging suite must
 assert both tests executed, not merely report a successful skipped test run.
+The separate unskipped Capture checkpoint discriminator is ordinary focused
+verification, not either full-growth qualification or its aggregate evidence.
 No owner/provider/service is operated except this fixture's disposable Store.
 
 Counters observe real writer/read paths. SQL VM steps are sampled at 100-op
@@ -40,6 +42,7 @@ from research_core import context_revision as context_module
 from research_core import executive_orientation as orientation_module
 from research_core import mission_interface as interface_module
 from research_core import owner_content_access as access_module
+from research_core import owner_content_capture as capture_module
 from research_core import owner_content_index as index_module
 from research_core import workspace_store as store_module
 from research_core.evidence_store import EvidenceCAS
@@ -490,6 +493,117 @@ class CumulativeResearchGrowthTests(unittest.TestCase):
                 "No provider/model behavioral experiment executed.",
             ],
         }, sort_keys=True), flush=True)
+
+
+class CaptureCheckpointMaintenanceTests(unittest.TestCase):
+    """Small real-Store discriminator, not a reduced growth qualification."""
+
+    setUpClass = classmethod(direct_fixture.DirectMissionInterfaceTests.setUpClass.__func__)
+    setUp = direct_fixture.DirectMissionInterfaceTests.setUp
+    _request = staticmethod(direct_fixture.DirectMissionInterfaceTests._request)
+    _authorize = direct_fixture.DirectMissionInterfaceTests._authorize
+    _bind = direct_fixture.DirectMissionInterfaceTests._bind
+    _execute = direct_fixture.DirectMissionInterfaceTests._execute
+    _start = retrieval_fixture.RootRetrievalTests._start
+    _successor = retrieval_fixture.RootRetrievalTests._successor
+    _append_capture = CumulativeResearchGrowthTests._append_capture
+    _checkpoint_successor = CumulativeResearchGrowthTests._checkpoint_successor
+
+    def test_checkpoint_successor_updates_only_new_epoch_captures_and_preserves_fixed_cuts(self):
+        epoch = self._start()
+        blob = replace(EvidenceCAS(self.store.paths).ingest_bytes(
+            b"Synthetic checkpoint cost discriminator; no mathematical claim.",
+            original_name="growthfixture.txt", media_type="text/plain", encoding="utf-8",
+        ).record, availability_state="verified_available")
+        original_projection = capture_module.capture_projection_changes
+        original_issued = capture_module._issued_capture
+        measurements = []
+        fixed_cuts = []
+        previous_current = {}
+        all_captures = set()
+        ordinal = 0
+
+        def descriptors_at(cut):
+            with self.store.direct_recovery_read_scope():
+                page = self.store.read_owner_content_search_page(
+                    mission_id="mission.1", projection_variant="root", kinds=("capture",),
+                    fields=("content",), query="growthfixture", source_project_commit=cut,
+                    revision_scope="current_at_cut", page_size=10,
+                )
+            self.assertFalse(page["has_more"])
+            self.assertIsNone(page["next_after"])
+            return {str(item["reference"]["identity"]): deep_thaw(item["capture_descriptor"])
+                    for item in page["items"]}
+
+        for new_count in (2, 3):
+            expected_new = {
+                canonical_raw_capture_id(project_id="project.rh", capture_kind="output",
+                    observation_id=f"observation.growthfixture.{number:05d}")
+                for number in range(ordinal, ordinal + new_count)
+            }
+
+            def append_batch():
+                for number in range(ordinal, ordinal + new_count):
+                    self._append_capture(epoch, number, blob)
+
+            _, append_work = _measure(append_batch)
+            ordinal += new_count
+            all_captures.update(expected_new)
+            cut = int(self.store.read_metadata()["current_project_commit"])
+            before = descriptors_at(cut)
+            self.assertEqual(set(before), all_captures)
+            for identity in expected_new:
+                self.assertEqual(before[identity]["origin_epoch_state"], "epoch_not_terminal")
+                self.assertEqual(before[identity]["cut_relation"],
+                                 "no_checkpoint" if new_count == 2 else "after_latest_checkpoint")
+            fixed_cuts.append((cut, before))
+            issued = Counter()
+            changed = Counter()
+
+            def observed_issued(connection, capture_id, **kwargs):
+                issued[capture_id] += 1
+                return original_issued(connection, capture_id, **kwargs)
+
+            def observed_projection(*args, **kwargs):
+                changes = original_projection(*args, **kwargs)
+                changed.update(after.identity for _before, after in changes)
+                return changes
+
+            with (
+                mock.patch.object(capture_module, "_issued_capture", observed_issued),
+                mock.patch.object(capture_module, "capture_projection_changes", observed_projection),
+            ):
+                (epoch, _snapshot), checkpoint_work = _measure(
+                    lambda: self._checkpoint_successor(epoch, ordinal),
+                )
+            # Recomputing every old Capture and merely discarding unchanged
+            # descriptors must fail, as must writing duplicate/new occurrences.
+            expected_calls = Counter({identity: 1 for identity in expected_new})
+            self.assertEqual(issued, expected_calls, checkpoint_work.summary())
+            self.assertEqual(changed, expected_calls, checkpoint_work.summary())
+            current = descriptors_at(int(self.store.read_metadata()["current_project_commit"]))
+            self.assertEqual(set(current), all_captures)
+            for identity, descriptor in previous_current.items():
+                self.assertEqual(current[identity], descriptor)
+            for identity in expected_new:
+                self.assertEqual(current[identity]["origin_epoch_state"], "checkpointed")
+                self.assertEqual(current[identity]["cut_relation"], "at_or_before_latest_checkpoint")
+            for fixed_cut, expected in fixed_cuts:
+                self.assertEqual(descriptors_at(fixed_cut), expected)
+            _, audit_work = _measure(self.store.verify_integrity, routine=False)
+            measurements.append({
+                "new_captures": new_count, "retained_captures": len(all_captures),
+                "authenticated_previous_captures": sum(issued.values()),
+                "changed_capture_projections": sum(changed.values()),
+                "append": append_work.summary(),
+                "strategy_checkpoint_authorization_binding_successor_snapshot": checkpoint_work.summary(),
+                "full_audit": audit_work.summary(),
+            })
+            previous_current = current
+
+        # Diagnostic output only: this is not either closed full-growth metric,
+        # and its 2/3 population must never impersonate 100/1000/10000 evidence.
+        print("CAPTURE_CHECKPOINT_DIAGNOSTIC=" + json.dumps(measurements, sort_keys=True), flush=True)
 
 
 if __name__ == "__main__":
