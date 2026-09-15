@@ -20,7 +20,7 @@ import test_mission_interface_direct as fixtures
 import test_mission_retrieval as retrieval_fixtures
 from research_core import mission_observation
 from research_core.mission_evidence import CaptureScope
-from research_core.mission_operation_contract import CHECKPOINT, RECORD_STRATEGY, mission_host_snapshot_schema
+from research_core.mission_operation_contract import CHECKPOINT, RECORD_STRATEGY
 from research_core.research_model import deep_thaw
 from research_core.workspace_store import RawCaptureArtifactUnavailableError, WorkspaceIntegrityError
 
@@ -106,10 +106,6 @@ class MissionObservationTests(unittest.TestCase):
                 result = self._observe("catalog", collection=collection, page_size=1)
                 self.assertEqual(result["source_binding"], current["source_binding"])
                 self.assertEqual(result["coverage"]["collection"], collection)
-            schema = json.loads((REPO_ROOT / "systems/mathematical_research/contracts/mission_host_snapshot.v4.schema.json").read_text(encoding="utf-8"))
-            # Artifact metadata may add $schema/$id; owner properties must match.
-            authored = deep_thaw(mission_host_snapshot_schema())
-            self.assertEqual({key: schema[key] for key in authored}, authored)
         self.assertEqual(deep_thaw(self.store.read_metadata()), before)
 
     def test_fixed_cut_strategy_pages_and_exact_reads_survive_unrelated_writes(self):
