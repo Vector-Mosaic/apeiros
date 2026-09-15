@@ -32,7 +32,7 @@ const SOURCE_REPO_ROOT = path.resolve(
 
 function resolvePythonExecutable(): string {
   const completed = spawnSync(
-    'python',
+    process.platform === 'linux' ? '/usr/bin/python3' : 'python',
     ['-c', 'import sys; print(sys.executable)'],
     { cwd: SOURCE_REPO_ROOT, encoding: 'utf8', windowsHide: true },
   )

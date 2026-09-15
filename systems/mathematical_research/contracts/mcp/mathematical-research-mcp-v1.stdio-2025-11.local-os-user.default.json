@@ -256,7 +256,7 @@
       "systems/workstation_control/contracts/remote-compute-receipt.v2.schema.json",
       "normalized-live-catalog"
     ],
-    "source_sha256": "2cba0184f8f9eef28b474f94b2490e726ca189aa9d074dba7613817c05b82e14",
+    "source_sha256": "98ad09f5f43f0bb6158df3b03b5384015693f56d395e21e55657f4a6202ce227",
     "version_gate_source": "systems/mathematical_research/services/mathematical-research-mcp/src/transport.ts"
   },
   "interface_id": "if.mathematical_research.local_operator_mcp",
