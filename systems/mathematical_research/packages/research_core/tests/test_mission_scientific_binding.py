@@ -265,10 +265,20 @@ class MissionScientificBindingTests(unittest.TestCase):
         epoch_id = self._authorize()
         self._bind(epoch_id)
         authority = self.interface._direct_epoch_authority(epoch_id)
+        mission_ref = deep_thaw(authority.mission_root)
         record = issue_context_revision(
             authority=authority, context_id="context.legacy",
             purpose="Retain an ordinary historical Context.", question="What was known?",
-            indispensable_ground=(), owner_source_references=(), known_omissions=(),
+            indispensable_ground=({
+                "reference": mission_ref,
+                "why": "The exact Mission root defines this historical Context's research purpose.",
+            },),
+            owner_source_references=({
+                "reference": mission_ref,
+                "retrieval": "Direct current Mission owner revision.",
+                "provenance": "Active Executive Epoch Mission root.",
+            },),
+            known_omissions=(),
             restricted_uses=(), independence_treatment={"method": "ordinary authoring"},
             restrictions=(), invalidation_conditions=(),
         )
