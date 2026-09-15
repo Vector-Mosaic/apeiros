@@ -9,25 +9,19 @@ structural verification of the accepted cumulative-research implementation.
 It does not define scientific policy, replace the existing Store or Runner,
 or authorize behavioral qualification or production introduction.
 
-Read [Architecture](../Architecture.md), the
-[cumulative scientific Context ADR](../../../adr/20260914_mathematical_research_cumulative_scientific_context.md),
-the relevant [Research Workspace architecture](../Subsystems/research_workspace/Architecture.md)
-sections, and [Testing](../Testing.md), then the actual assigned code and tests.
-Their accepted meaning controls; tests and runtime observations establish only
-the properties they actually exercise. The Runner work plan supplies the
-sequence, exact source revision, assigned unit, and output paths. It must not
-replace these authorities or depend on hidden conversation context.
+[Private operational or separate-project material omitted.]
 
-The coordinator owns integration, source repair, checkpointing, Runner setup,
-and the final workstream disposition. Workers share the checkout and must
+The coordinator owns integration, source repair, checkpointing, staging
+operations and the final workstream disposition. Workers share the checkout and must
 preserve all source and unrelated changes. A review finding is not authority
 to repair it or expand the workstream.
 
 ## Required assignment
 
 Each item supplies `unit`, `source_commit`, and `source_paths`; a staging item
-also supplies `verification_selection`. Its Runner
-sealed-output descriptor supplies its exclusive output directory. The source
+also supplies `verification_selection`. Direct review returns findings to the
+coordinator; it requires no sealed-output directory. A separately selected
+Runner assignment uses its own sealed-output descriptor. The source
 commit must be an exact pushed 40-character Git revision, not a moving branch.
 Read the assigned revision through Git when the working file differs; do not
 checkout, stash, reset, create a worktree, or assume the dirty checkout is the
@@ -55,9 +49,9 @@ explicit historical audit/bootstrap from routine unrelated-history growth.
 
 ## Staging structural unit
 
-Only the `staging_structural` worker is assigned staging operator authority,
-and only for the exact pushed candidate and deterministic selections supplied
-by the coordinator. Read the owning
+The coordinator retains staging operator authority in the current direct
+execution. A future explicit `staging_structural` worker assignment may delegate
+only the exact pushed candidate and deterministic selection. Read the owning
 [RH staging runbook](../../workstation_control/Operations/remote-host_RH_Staging.md)
 before operating its controls. This is not Runner setup authority.
 If the assignment supplies `provider_configuration_path`, set the owning
@@ -74,18 +68,19 @@ remote shell, root bootstrap bypass, or unapproved controller update is allowed.
 Missing verification/catalog/report/update capability is an exact blocker,
 not permission to substitute production or heavy local execution.
 
-The `installation_baseline` selection performs only fresh status, exact-source
-preparation and installation through the existing controller, and bounded
-readback of its fixed installation-test result. It does not activate or start
-the candidate. This selection is useful build/import/recovery evidence but is
-not the cumulative structural suite, cost qualification, or full integration
-verification. An installed catalog's explicitly prescribed live-composition
-skip remains an unrun property, not a pass.
+The earlier `installation_baseline` selection performed fresh status,
+exact-source preparation and installation through the existing controller,
+and readback of its then-fixed legacy tests. Current candidate installation
+also executes the fixed cumulative catalog described below. It does not
+activate or start the candidate. Keep the legacy build/import/recovery results
+separate from the cumulative results. The legacy catalog's explicitly
+prescribed live-composition skip remains an unrun property, not a pass.
 
 The `cumulative_structural` selection requires an actually supported fixed
 cumulative suite and bounded report route; it must block if those capabilities
 or the needed controller-update authority are unavailable. Execute the assigned
-structural selectors against the exact installed source. Require actual
+structural selectors against the authenticated candidate archive before
+immutable release publication, through the existing staging installer. Require actual
 execution of selected tests, including opt-in growth cases; skips are not
 passes. Preserve real exit status, failures, fault-injection
 results, synthetic migration/restore cuts, actual index/preparation/traversal
@@ -107,15 +102,19 @@ qualification, and production introduction are separate dispositions.
 
 ## Output and procedural status
 
-Write only `result.json` within the assigned sealed-output directory, plus
-Runner-required `status_report.json`. The result contains `unit`, exact
+Direct execution reports the exact source and integrated findings in the
+existing system Status/Testing owners and visible response, using the staging
+controller's retained result for actual execution evidence. It creates no
+parallel output ledger. For a separately selected Runner assignment, write
+only `result.json` within its sealed-output directory, plus Runner-required
+`status_report.json`. That result contains `unit`, exact
 `source_commit`, `review_result` (`passed` or `needs_attention`), `findings`
 with exact source/evidence locations and smallest corrections, `checks_performed`,
 `unrun_or_blocked`, and `cost_findings`. Include actual commands and outcomes
 when executed, without secrets, raw scientific captures, or unrelated logs.
 The output is review evidence, not a new memory authority or completion ledger.
 
-A worker reports procedural `completed` after performing its assigned unit and
+A Runner worker reports procedural `completed` after performing its assigned unit and
 writing its output/status, even when the result needs attention. Use procedural
 `blocked` only when unreadable/missing required inputs, unsafe output binding,
 unavailable authorized execution, or a contract conflict prevents the assigned
