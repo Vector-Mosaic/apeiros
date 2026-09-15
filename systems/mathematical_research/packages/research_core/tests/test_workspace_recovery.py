@@ -5861,6 +5861,41 @@ recovery.activate_portable_checkpoint_source_takeover_from_owner(
 
 
 class StagingPortableIdentityTests(unittest.TestCase):
+    def test_portable_staging_schema11_operation_identity_binds_the_closed_pair(
+        self,
+    ) -> None:
+        arguments = {
+            "source_generation_id": "prod-20260906-01",
+            "mission_id": "mission.example.rh.fixture6",
+            "source_backup_id": "asr0a.prod-20260906-01",
+            "source_manifest_sha256": (
+                "9142661c46957764f39400703fd10b5eca12b2565ce5f8b10b59c295873fecdd"
+            ),
+            "source_release_sha": "0000000000000000000000000000000000000000",
+            "migration_executor_release_sha": "0000000000000000000000000000000000000000",
+        }
+        self.assertEqual(
+            derive_staging_portable_migration_operation_id(
+                **arguments, source_schema_version=10,
+            ),
+            "migration-18ea17488025301add8c3bb04e7bab6f2ecfcf6a3a8a174e83d44fc2d8c0b8da",
+        )
+        self.assertEqual(
+            derive_staging_portable_migration_operation_id(
+                **arguments, source_schema_version=9,
+            ),
+            derive_staging_portable_migration_operation_id(**arguments),
+        )
+        for invalid in (8, 11, True, "10"):
+            with self.subTest(source_schema_version=invalid):
+                with self.assertRaises(RecoveryError) as rejected:
+                    derive_staging_portable_migration_operation_id(
+                        **arguments, source_schema_version=invalid,
+                    )
+                self.assertEqual(
+                    rejected.exception.code, "portable_migration_identity_invalid",
+                )
+
     def test_portable_staging_migration_operation_id_preserves_v1_wire_identity(
         self,
     ) -> None:
@@ -5881,6 +5916,222 @@ class StagingPortableIdentityTests(unittest.TestCase):
             ),
             "migration-56cb2519a286de9b91ccfeaaad898e04f151b7d739b3d46618187f26bf3de559",
         )
+
+
+class StagingSchema10MigrationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        from test_workspace_schema11_migration import initialize_schema10_fixture
+
+        self.fixture = WorkspaceRecoveryTests(methodName="runTest")
+        self.addCleanup(self.fixture.doCleanups)
+        with patch.object(
+            WorkspaceStore,
+            "initialize_direct_mission_workspace",
+            side_effect=initialize_schema10_fixture,
+        ):
+            self.fixture.setUp()
+        self.backup = self.fixture.create_backup("schema10-portable-migration-source")
+        self.release_root, self.release_sha = self.fixture.installed_release_fixture()
+
+    @staticmethod
+    def _files(root: Path) -> dict[str, str]:
+        return {
+            item.relative_to(root).as_posix(): digest(item.read_bytes())
+            for item in root.rglob("*")
+            if item.is_file()
+        }
+
+    def _arguments(
+        self,
+        *,
+        source_schema_version: int = 10,
+        expected_manifest_sha256: str | None = None,
+    ) -> dict[str, object]:
+        manifest_sha256 = (
+            self.backup.manifest.manifest_sha256
+            if expected_manifest_sha256 is None else expected_manifest_sha256
+        )
+        identity = {
+            "source_generation_id": "checkpoint-schema10-fixture",
+            "mission_id": self.fixture.mission_id,
+            "source_backup_id": self.backup.manifest.backup_id,
+            "source_manifest_sha256": manifest_sha256,
+            "source_release_sha": self.release_sha,
+            "migration_executor_release_sha": "a" * 40,
+        }
+        operation_id = derive_staging_portable_migration_operation_id(
+            **identity, source_schema_version=source_schema_version,
+        )
+        portable = self.fixture.portable_copy(
+            self.backup,
+            f"research-staging/imports/{operation_id}/backups/"
+            f"{self.backup.manifest.backup_id}",
+        )
+        return {
+            "backup_directory": portable,
+            "source_generation_id": identity["source_generation_id"],
+            "migration_operation_id": operation_id,
+            "migration_executor_release_sha": identity["migration_executor_release_sha"],
+            "mission_id": self.fixture.mission_id,
+            "expected_backup_id": self.backup.manifest.backup_id,
+            "expected_manifest_sha256": manifest_sha256,
+            "installed_release_root": self.release_root,
+            "installed_release_sha": self.release_sha,
+        }
+
+    def test_schema10_portable_migration_replays_and_imports_once_without_source_changes(
+        self,
+    ) -> None:
+        fixture = self.fixture
+        arguments = self._arguments()
+        portable = arguments["backup_directory"]
+        assert isinstance(portable, Path)
+        original_before = self._files(self.backup.path)
+        portable_before = self._files(portable)
+        source_metadata = fixture.store.read_metadata()
+        source_mission = fixture.store.get_head(
+            TypedWorkspaceId(IdentityKind.MISSION, fixture.mission_id)
+        )
+        assert source_mission is not None
+
+        result = migrate_portable_backup_to_staging(**arguments)
+        self.assertEqual(
+            (
+                result.source.backup_schema_version,
+                result.source_root_digest_version,
+                result.migrated.backup_schema_version,
+                result.migrated_root_digest_version,
+            ),
+            (10, 6, 11, 6),
+        )
+        self.assertEqual(
+            result.backup.path,
+            (portable.parent / f"{self.backup.manifest.backup_id}.schema11").resolve(),
+        )
+        self.assertEqual(result.backup.manifest.canonical, self.backup.manifest.canonical)
+        self.assertEqual(result.backup.manifest.closure, self.backup.manifest.closure)
+        self.assertEqual(
+            result.backup.manifest.evidence_inventory,
+            self.backup.manifest.evidence_inventory,
+        )
+        payload = result.to_payload()
+        self.assertEqual(
+            payload["schema_version"],
+            "mathematical_research.staging_portable_migration_report.v3",
+        )
+        self.assertEqual(payload["migration"]["source_schema_version"], 10)
+        self.assertEqual(payload["migration"]["target_schema_version"], 11)
+        self.assertFalse(payload["migration"]["selected_live_root"])
+        self.assertFalse(payload["migration"]["mission_auto_resume"])
+        self.assertTrue(payload["rollback"]["source_backup_preserved"])
+        self.assertEqual(payload["mission_mutations"], 0)
+        self.assertFalse(payload["provider_effect"])
+        self.assertEqual(payload["canonical_effect"], "none")
+        migrated_before = self._files(result.backup.path)
+        replay = migrate_portable_backup_to_staging(**arguments)
+        self.assertEqual(replay.to_payload(), payload)
+        self.assertEqual(replay.backup, result.backup)
+
+        for relocated in (portable, result.backup.path):
+            with self.subTest(relocated=relocated.name):
+                with self.assertRaises(RecoveryError) as source_bound:
+                    verify_backup_set(relocated)
+                self.assertEqual(
+                    source_bound.exception.code, "backup_store_binding_invalid",
+                )
+
+        target_parent = fixture.root / "research-staging" / "workspaces"
+        target_parent.mkdir(parents=True)
+        target = (target_parent / fixture.mission_id).resolve(strict=False)
+        fixture.addCleanup(
+            _remove_tree, target, owned_parent=target_parent, ignore_errors=True,
+        )
+        import_arguments = {
+            "backup_directory": result.backup.path,
+            "target_root": target,
+            "installed_release_root": self.release_root,
+            "installed_release_sha": self.release_sha,
+            "mission_id": fixture.mission_id,
+            "expected_backup_id": result.backup.manifest.backup_id,
+            "expected_manifest_sha256": result.backup.manifest.manifest_sha256,
+        }
+        with self.assertRaises(RecoveryError) as wrong_release:
+            import_portable_backup_to_staging(
+                **{**import_arguments, "installed_release_sha": "e" * 40},
+            )
+        self.assertEqual(wrong_release.exception.code, "installed_release_invalid")
+        self.assertFalse(target.exists())
+
+        imported = import_portable_backup_to_staging(**import_arguments)
+        self.assertEqual(imported.status, "staging_imported_quiesced")
+        self.assertEqual(
+            imported.writer_owner,
+            stable_principal_owner_binding(attest_current_principal()),
+        )
+        self.assertEqual(imported.source_root_identity, self.backup.manifest.store.root_identity)
+        self.assertNotEqual(imported.target_root_identity, imported.source_root_identity)
+        self.assertEqual(imported.mission_mutations, 0)
+        self.assertFalse(imported.provider_effect)
+        self.assertEqual(imported.canonical_effect, "none")
+        self.assertTrue(imported.source_material_unchanged)
+        staging_store = WorkspaceStore.open(
+            WorkspacePaths.from_root(target), expected_project_id=fixture.project_id,
+        )
+        metadata = staging_store.read_metadata()
+        self.assertEqual((metadata["schema_version"], metadata["root_digest_version"]), (11, 6))
+        self.assertEqual(metadata["lifecycle"], "quiesced")
+        self.assertIsNone(metadata["current_writer_epoch"])
+        integrity = staging_store.verify_integrity()
+        self.assertEqual(integrity.current_project_commit, result.migrated.project_commit)
+        self.assertEqual(integrity.current_root_digest, result.migrated.project_root_digest)
+        imported_mission = staging_store.get_head(
+            TypedWorkspaceId(IdentityKind.MISSION, fixture.mission_id)
+        )
+        assert imported_mission is not None
+        self.assertEqual(imported_mission.payload, source_mission.payload)
+        self.assertEqual(imported_mission.payload_digest, source_mission.payload_digest)
+        self.assertEqual(self._files(self.backup.path), original_before)
+        self.assertEqual(self._files(portable), portable_before)
+        self.assertEqual(self._files(result.backup.path), migrated_before)
+        self.assertEqual(fixture.store.read_metadata(), source_metadata)
+
+    def test_schema10_portable_migration_rejects_mismatched_pair_source_and_operation(
+        self,
+    ) -> None:
+        original_before = self._files(self.backup.path)
+        valid = self._arguments()
+        cases = (
+            (
+                self._arguments(source_schema_version=9),
+                "portable_migration_source_unsupported",
+            ),
+            (
+                self._arguments(expected_manifest_sha256="0" * 64),
+                "portable_migration_source_mismatch",
+            ),
+            (
+                {**valid, "migration_executor_release_sha": "b" * 40},
+                "portable_migration_identity_invalid",
+            ),
+            (
+                {**valid, "migration_operation_id": "migration-" + "0" * 64},
+                "portable_migration_identity_invalid",
+            ),
+        )
+        for arguments, code in cases:
+            with self.subTest(expected_error=code, operation=arguments["migration_operation_id"]):
+                portable = arguments["backup_directory"]
+                assert isinstance(portable, Path)
+                before = self._files(portable)
+                with self.assertRaises(RecoveryError) as rejected:
+                    migrate_portable_backup_to_staging(**arguments)
+                self.assertEqual(rejected.exception.code, code)
+                self.assertEqual(self._files(portable), before)
+                self.assertEqual(
+                    {item.name for item in portable.parent.iterdir()},
+                    {self.backup.manifest.backup_id},
+                )
+        self.assertEqual(self._files(self.backup.path), original_before)
 
 
 class StagingSchema9ImportTests(unittest.TestCase):

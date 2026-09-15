@@ -716,7 +716,7 @@ readback, issue a source-incarnation fence, or authorize takeover.
 
 `import_portable_backup_to_staging` is the narrower disposable-staging trust
 transition. It accepts only a completely portably verified direct Mission
-generation at schema9/root5 or schema10/root6, an independent physical target
+generation at schema9/root5, schema10/root6 or schema11/root6, an independent physical target
 of the form `research-staging/workspaces/<Mission>`, and an installed source release
 whose immutable canonical archive authenticates the BackupSet. That source
 release identity is distinct from the importer release executing the function.
@@ -739,6 +739,26 @@ separate, contained, frozen, and equal at tree digest
 while only the staging physical/writer state was rebound. This is accepted
 staging data-path evidence, not production migration, takeover, canonical
 change, or mathematical progress.
+
+The same `migrate_portable_backup_to_staging` owner admits exactly two
+side-by-side transitions: schema9/root5 to schema10/root6 and schema10/root6
+to schema11/root6. The latter supports retained-source observer verification
+without changing the protected source generation. The source/executor-bound
+operation identity explicitly distinguishes the pairs: the default schema9
+identity and report v2 remain byte-compatible, while explicit schema10 uses
+operation v2 and report v3. There is no caller-selected target schema or
+general portable-migration exception. The process-issued verification scope
+binds the source pair, exact operation root, source BackupSet and migrated
+successor; ordinary source-location checks remain unchanged outside that scope.
+
+The schema11 output is a separate protected BackupSet. A single ordinary
+staging import materializes its independent runtime copy through the existing
+physical-root and principal checks; no test replaces a database or bypasses
+sealed-image admission to obtain observation access. Migration/setup effects
+on that disposable derivative are distinct from the subsequent read-only
+Evidence/source roundtrip. Original encrypted/frozen material and the selected
+staging import are preserved. Source support is not evidence of an actual
+retained-data run; [Testing](Testing.md) records that result separately.
 
 [Private operational or separate-project material omitted.]
 

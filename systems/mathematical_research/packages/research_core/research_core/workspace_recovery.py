@@ -165,6 +165,9 @@ _STAGING_IMPORT_REPORT_SCHEMA = (
 _STAGING_MIGRATION_REPORT_SCHEMA = (
     "mathematical_research.staging_portable_migration_report.v2"
 )
+_STAGING_SCHEMA11_MIGRATION_REPORT_SCHEMA = (
+    "mathematical_research.staging_portable_migration_report.v3"
+)
 _STAGING_MIGRATION_OPERATION_SCHEMA = (
     "mathematical_research.staging_portable_migration_operation.v1"
 )
@@ -1697,8 +1700,15 @@ def derive_staging_portable_migration_operation_id(
     source_manifest_sha256: str,
     source_release_sha: str,
     migration_executor_release_sha: str,
+    source_schema_version: int = 9,
 ) -> str:
-    """Derive the one operation root for an exact source/executor migration."""
+    """Bind one of the two admitted staging source/executor migration pairs."""
+
+    if type(source_schema_version) is not int or source_schema_version not in {9, 10}:
+        raise RecoveryError(
+            "portable_migration_identity_invalid",
+            "staging migration source must be schema9/root5 or schema10/root6",
+        )
 
     for value, label in (
         (source_generation_id, "source generation"),
@@ -1729,15 +1739,23 @@ def derive_staging_portable_migration_operation_id(
     operation_sha256 = _digest(
         canonical_json_bytes(
             {
-                "format": _STAGING_MIGRATION_OPERATION_SCHEMA,
+                "format": (
+                    _STAGING_MIGRATION_OPERATION_SCHEMA if source_schema_version == 9
+                    else "mathematical_research.staging_portable_migration_operation.v2"
+                ),
                 "mission_id": mission_id,
-                "project_id": _STAGING_MIGRATION_OPERATION_PROJECT_ID_V1,
+                "project_id": (
+                    _STAGING_MIGRATION_OPERATION_PROJECT_ID_V1
+                    if source_schema_version == 9 else _RH_STAGING_PROJECT_ID
+                ),
                 "source_generation_id": source_generation_id,
                 "source_backup_id": source_backup_id,
                 "source_manifest_sha256": source_manifest_sha256,
                 "source_release_sha": source_release_sha,
                 "migration_executor_release_sha": migration_executor_release_sha,
-                "target_schema_version": 10,
+                **({"source_schema_version": 10, "source_root_digest_version": 6}
+                   if source_schema_version == 10 else {}),
+                "target_schema_version": 10 if source_schema_version == 9 else 11,
                 "target_root_digest_version": 6,
             }
         )
@@ -1757,6 +1775,7 @@ class _StagingPortableMigrationScope:
     migration_operation_id: str
     migration_executor_release_sha: str
     migrated_backup_id: str
+    source_schema_version: int
     _issuer: object = field(repr=False, compare=False)
 
     def _kind(self, path: Path) -> str | None:
@@ -1766,6 +1785,8 @@ class _StagingPortableMigrationScope:
             or not BACKUP_ID_RE.fullmatch(self.source_generation_id)
             or re.fullmatch(r"[0-9a-f]{40}", self.migration_executor_release_sha)
             is None
+            or type(self.source_schema_version) is not int
+            or self.source_schema_version not in {9, 10}
         ):
             raise RecoveryError(
                 "portable_migration_scope_invalid",
@@ -1798,21 +1819,22 @@ class _StagingPortableMigrationScope:
         if kind == "source" and (
             manifest.backup_id != self.source_backup_id
             or manifest.manifest_sha256 != self.source_manifest_sha256
-            or manifest.store.schema_version != 9
-            or manifest.store.root_digest_version != 5
+            or manifest.store.schema_version != self.source_schema_version
+            or manifest.store.root_digest_version
+            != (5 if self.source_schema_version == 9 else 6)
         ):
             raise RecoveryError(
                 "portable_migration_scope_invalid",
-                "portable migration source differs from its exact schema9/root5 binding",
+                "portable migration source differs from its exact admitted generation",
             )
         if kind == "migrated" and (
             manifest.backup_id != self.migrated_backup_id
-            or manifest.store.schema_version != 10
+            or manifest.store.schema_version != self.source_schema_version + 1
             or manifest.store.root_digest_version != 6
         ):
             raise RecoveryError(
                 "portable_migration_scope_invalid",
-                "portable migration result differs from its schema10/root6 identity",
+                "portable migration result differs from its exact successor generation",
             )
         return True
 
@@ -2000,6 +2022,7 @@ class StagingPortableMigrationResult:
                 migration_executor_release_sha=(
                     self.migration_executor_release_sha
                 ),
+                source_schema_version=self.source.backup_schema_version,
             )
         except RecoveryError as exc:
             raise ValueError("staging portable-migration result is malformed") from exc
@@ -2007,10 +2030,10 @@ class StagingPortableMigrationResult:
             type(self.backup) is not BackupSet
             or self.backup.manifest.manifest_sha256 != self.migrated.manifest_sha256
             or self.backup.manifest.backup_id != self.migrated.backup_id
-            or self.source.backup_schema_version != 9
-            or self.source_root_digest_version != 5
-            or self.migrated.backup_schema_version != 10
-            or self.migrated_root_digest_version != 6
+            or (
+                self.source.backup_schema_version, self.source_root_digest_version,
+                self.migrated.backup_schema_version, self.migrated_root_digest_version,
+            ) not in {(9, 5, 10, 6), (10, 6, 11, 6)}
             or self.source.project_id != _RH_STAGING_PROJECT_ID
             or self.migrated.project_id != _RH_STAGING_PROJECT_ID
             or not self.mission_id
@@ -2019,8 +2042,8 @@ class StagingPortableMigrationResult:
             or self.migration_operation_sha256
             != expected_operation_id.removeprefix(_STAGING_MIGRATION_OPERATION_PREFIX)
             or self.migration_id
-            != f"research-staging-{self.migration_operation_id}-schema10"
-            or self.migrated.backup_id != f"{self.source.backup_id}.schema10"
+            != f"research-staging-{self.migration_operation_id}-schema{self.migrated.backup_schema_version}"
+            or self.migrated.backup_id != f"{self.source.backup_id}.schema{self.migrated.backup_schema_version}"
             or not BACKUP_ID_RE.fullmatch(self.migration_id)
             or not BACKUP_ID_RE.fullmatch(self.migration_attempt_id)
             or re.fullmatch(r"[0-9a-f]{40}", self.source_release_sha) is None
@@ -2040,7 +2063,10 @@ class StagingPortableMigrationResult:
 
     def to_payload(self) -> dict[str, Any]:
         return {
-            "schema_version": _STAGING_MIGRATION_REPORT_SCHEMA,
+            "schema_version": (
+                _STAGING_MIGRATION_REPORT_SCHEMA if self.source.backup_schema_version == 9
+                else _STAGING_SCHEMA11_MIGRATION_REPORT_SCHEMA
+            ),
             "status": "staging_migrated_side_by_side",
             "mission_id": self.mission_id,
             "project_id": self.source.project_id,
@@ -11794,7 +11820,7 @@ def migrate_portable_backup_to_staging(
     installed_release_root: Path | str,
     installed_release_sha: str,
 ) -> StagingPortableMigrationResult:
-    """Migrate one protected off-host schema9 copy inside its staging import root.
+    """Migrate one protected off-host copy through an admitted staging pair.
 
     The operation root is derived from the immutable source generation, source
     release, and migration-executor release.  The process-local exception names
@@ -11802,15 +11828,23 @@ def migrate_portable_backup_to_staging(
     Ordinary source-bound verification remains unchanged outside this call.
     """
 
-    expected_operation_id = derive_staging_portable_migration_operation_id(
-        source_generation_id=source_generation_id,
-        mission_id=mission_id,
-        source_backup_id=expected_backup_id,
-        source_manifest_sha256=expected_manifest_sha256,
-        source_release_sha=installed_release_sha,
-        migration_executor_release_sha=migration_executor_release_sha,
+    operation_ids = {
+        schema: derive_staging_portable_migration_operation_id(
+            source_generation_id=source_generation_id,
+            mission_id=mission_id,
+            source_backup_id=expected_backup_id,
+            source_manifest_sha256=expected_manifest_sha256,
+            source_release_sha=installed_release_sha,
+            migration_executor_release_sha=migration_executor_release_sha,
+            source_schema_version=schema,
+        )
+        for schema in (9, 10)
+    }
+    source_schema_version = next(
+        (schema for schema, identity in operation_ids.items()
+         if identity == migration_operation_id), None,
     )
-    if migration_operation_id != expected_operation_id:
+    if source_schema_version is None:
         raise RecoveryError(
             "portable_migration_identity_invalid",
             "staging migration operation differs from its exact source/executor binding",
@@ -11818,8 +11852,10 @@ def migrate_portable_backup_to_staging(
     migration_operation_sha256 = migration_operation_id.removeprefix(
         _STAGING_MIGRATION_OPERATION_PREFIX
     )
-    migration_id = f"research-staging-{migration_operation_id}-schema10"
-    migrated_backup_id = f"{expected_backup_id}.schema10"
+    target_schema_version = source_schema_version + 1
+    source_root_digest_version = 5 if source_schema_version == 9 else 6
+    migration_id = f"research-staging-{migration_operation_id}-schema{target_schema_version}"
+    migrated_backup_id = f"{expected_backup_id}.schema{target_schema_version}"
     supplied = Path(backup_directory).expanduser()
     if not supplied.is_absolute():
         raise RecoveryError(
@@ -11861,8 +11897,8 @@ def migrate_portable_backup_to_staging(
     store = manifest.store
     if (
         store.project_id != _RH_STAGING_PROJECT_ID
-        or store.schema_version != 9
-        or store.root_digest_version != 5
+        or store.schema_version != source_schema_version
+        or store.root_digest_version != source_root_digest_version
         or store.operating_mode != "mission_runtime"
         or store.current_writer_epoch is not None
         or store.writer_lifecycle
@@ -11870,7 +11906,7 @@ def migrate_portable_backup_to_staging(
     ):
         raise RecoveryError(
             "portable_migration_source_unsupported",
-            "staging portable migration requires exact quiesced schema9/root5 RH state",
+            "staging portable migration source differs from its exact admitted RH pair",
         )
     source_mission = _staging_mission_binding_from_database(
         verified.path / "workspace.sqlite3",
@@ -11955,13 +11991,14 @@ def migrate_portable_backup_to_staging(
                 migration_operation_id=migration_operation_id,
                 migration_executor_release_sha=migration_executor_release_sha,
                 migrated_backup_id=migrated_backup_id,
+                source_schema_version=source_schema_version,
                 _issuer=_STAGING_MIGRATION_SCOPE_ISSUER,
             )
             scope_token = _STAGING_PORTABLE_MIGRATION_SCOPE.set(verification_scope)
             try:
                 plan = prepare_offline_migration(
                     backup=locked,
-                    target_schema_version=10,
+                    target_schema_version=target_schema_version,
                     lifecycle=RecoveryLifecycle(store.writer_lifecycle),
                 )
                 from .migration_executor import execute_offline_migration
@@ -12004,14 +12041,14 @@ def migrate_portable_backup_to_staging(
             if (
                 source_after != verified
                 or source_mission != target_mission
-                or migrated.manifest.store.schema_version != 10
+                or migrated.manifest.store.schema_version != target_schema_version
                 or migrated.manifest.store.root_digest_version != 6
                 or migrated.manifest.store.root_identity != store.root_identity
                 or migrated.manifest.canonical != manifest.canonical
                 or migrated.manifest.closure != manifest.closure
                 or migrated.manifest.evidence_inventory != manifest.evidence_inventory
-                or migration.source_schema_version != 9
-                or migration.target_schema_version != 10
+                or migration.source_schema_version != source_schema_version
+                or migration.target_schema_version != target_schema_version
                 or migration.backup_manifest_sha256 != manifest.manifest_sha256
                 or migration.selected_live_root
                 or migration.mission_auto_resume
