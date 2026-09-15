@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 from pathlib import Path
 import sqlite3
 import sys
@@ -89,6 +90,89 @@ class CaptureAffectedBoundaryTests(unittest.TestCase):
                              {"old-failed", "new"})
             self.assertEqual(projection._checkpoint_affected(connection, mission_id="m", old_baseline=None, new_baseline=8),
                              {"old-failed", "old-stable", "new", "failed-assignment"})
+
+
+class IssuedCaptureCustodyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.connection = sqlite3.connect(":memory:")
+        self.connection.row_factory = sqlite3.Row
+        self.addCleanup(self.connection.close)
+        self.connection.executescript("""
+            CREATE TABLE raw_capture(capture_id TEXT PRIMARY KEY, project_id TEXT,
+                mission_id TEXT, executive_epoch_id TEXT, capture_kind TEXT,
+                observation_id TEXT, assignment_id TEXT, provenance_json TEXT,
+                completion_json TEXT, created_at TEXT, row_digest TEXT);
+            CREATE TABLE raw_capture_artifact(capture_id TEXT, ordinal INTEGER,
+                role TEXT, logical_name TEXT, blob_sha256 TEXT,
+                PRIMARY KEY(capture_id, ordinal));
+        """)
+        self.expected = capture(epoch=None)
+        raw = {key: self.expected[key] for key in (
+            "capture_id", "project_id", "mission_id", "executive_epoch_id",
+            "capture_kind", "observation_id", "assignment_id")}
+        raw.update(provenance_json=canonical_json_bytes(self.expected["provenance"]).decode("utf-8"),
+                   completion_json=None, created_at="2026-09-14T00:00:00Z")
+        artifact = {"capture_id": "c", **self.expected["artifacts"][0]}
+        references = []
+        for table, values in ((store.AuxiliaryTable.RAW_CAPTURE, raw),
+                              (store.AuxiliaryTable.RAW_CAPTURE_ARTIFACT, artifact)):
+            spec = store._AUXILIARY_SPECS[table]
+            self.assertEqual(set(values), set(spec.columns))
+            digest = store._row_digest(table.value, values)
+            references.append({"table": table.value,
+                "primary_key": {key: values[key] for key in spec.primary_key}, "row_digest": digest})
+            persisted = {**values, **({"row_digest": digest} if spec.stored_row_digest else {})}
+            self.connection.execute(f"INSERT INTO {table.value} ({','.join(persisted)}) VALUES ({','.join('?' for _ in persisted)})",
+                                    tuple(persisted.values()))
+        self.journal = SimpleNamespace(row={"command_kind": "commit_raw_capture"}, auxiliary_writes=references,
+            auxiliary_writes_by_identity={(ref["table"], canonical_json_bytes(ref["primary_key"])): ref for ref in references})
+        pending = projection.build_capture_descriptor({"capture_id": "c", "record": self.expected,
+            "origin_project_commit": 1, "terminal": None,
+            "artifacts": [{**artifact, "pending": True}]}, checkpoint=None)
+        self.posting = SimpleNamespace(source_origin_commit=1, origin_commit=1,
+            payload_digest=hashlib.sha256(canonical_json_bytes(self.expected)).hexdigest(),
+            metadata={"capture_descriptor": pending})
+        self.addCleanup(patch.stopall)
+        patch.object(projection, "_current_posting", return_value=self.posting).start()
+        self.read_envelope = patch.object(store, "_validated_commit_envelope", return_value=self.journal).start()
+
+    def test_coverage_publication_authenticates_artifacts_without_stored_digest_column(self) -> None:
+        self.assertNotIn("row_digest", {row["name"] for row in self.connection.execute("PRAGMA table_info(raw_capture_artifact)")})
+        with patch.object(store, "_CaptureCoverageMutation", return_value=SimpleNamespace(lookup=lambda **_: 1)), \
+             patch.object(projection, "_checkpoint_at_cut", return_value=None), \
+             patch.object(projection, "_terminal_at_cut", return_value=None):
+            changes = projection.capture_projection_changes(self.connection, project_id="p", project_commit=3,
+                descriptor={}, prepared_auxiliary=(), coverage_commitment=object(),
+                coverage_changes=(({"mission_id": "m", "capture_id": "c", "artifact_ordinal": 0}, 1, False),))
+        self.assertEqual(len(changes), 1)
+        before, after = changes[0]
+        self.assertEqual(before.source_origin_commit, 1)
+        self.assertEqual(after.origin_commit, 3)
+        self.assertEqual(after.inventory_metadata["capture_descriptor"]["pending_state"], "fully_covered")
+        self.read_envelope.assert_called_once_with(self.connection, project_id="p", commit_no=1)
+
+    def test_artifact_mutation_and_inventory_drift_fail_against_original_journal(self) -> None:
+        for sql in (
+            "UPDATE raw_capture_artifact SET role='changed'",
+            "UPDATE raw_capture_artifact SET logical_name='changed'",
+            "UPDATE raw_capture_artifact SET blob_sha256='bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'",
+            "DELETE FROM raw_capture_artifact",
+            "INSERT INTO raw_capture_artifact VALUES ('c',1,'output','extra','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')",
+        ):
+            with self.subTest(sql=sql):
+                self.connection.execute("SAVEPOINT corruption")
+                try:
+                    self.connection.execute(sql)
+                    with self.assertRaises(store.WorkspaceIntegrityError):
+                        projection._issued_capture(self.connection, "c", project_id="p", descriptor={})
+                finally:
+                    self.connection.execute("ROLLBACK TO corruption")
+                    self.connection.execute("RELEASE corruption")
+
+    def test_exact_rows_still_require_the_sealed_combined_payload(self) -> None:
+        self.posting.payload_digest = "f" * 64
+        with self.assertRaisesRegex(store.WorkspaceIntegrityError, "predecessor inventory"):
+            projection._issued_capture(self.connection, "c", project_id="p", descriptor={})
 
 
 class CaptureOccurrenceReplayTests(unittest.TestCase):

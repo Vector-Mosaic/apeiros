@@ -551,6 +551,8 @@ def _same_evidence_meaning(left: Any, right: Any) -> bool:
 
 def _semantic_owner_failure_code(operation: str, exc: BaseException) -> str:
     if isinstance(exc, MissionOperationContractError):
+        if exc.code == "mission_operation_result_invalid":
+            return "mission_operation_unavailable"
         return exc.code
     if isinstance(exc, MissionInterfaceError):
         declared = {

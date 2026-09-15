@@ -4895,7 +4895,7 @@ def _scientific_publication_result_from_receipt(
             raise WorkspaceIntegrityError("scientific change is not a publication member")
         changes.append({**deep_thaw(item), "content": deep_thaw(document["treatments"].get(item["treatment_id"]))})
     return deep_freeze({
-        "schema_version": "scientific_publication_result.v1", "command_id": command_id,
+        "schema_version": "mathematical_research.scientific_publication_result.v1", "command_id": command_id,
         "project_commit": project_commit, "replayed": replayed,
         "semantic_noop": bool(receipt["semantic_noop"]),
         "evidence_reference": deep_thaw(evidence_reference),
@@ -4942,7 +4942,9 @@ def _validate_scientific_publication_transaction(
                 raise ValueError("scientific publication cannot convert a legacy Context")
             previous_documents[identity] = before
         before_treatments = {} if before is None else before["treatments"]
-        changed_ids = sorted(key for key, value in document["treatments"].items() if key not in before_treatments or value != before_treatments[key])
+        changed_ids = sorted(key for key, value in document["treatments"].items()
+                             if key not in before_treatments
+                             or canonical_json_bytes(value) != canonical_json_bytes(before_treatments[key]))
         removed_ids = sorted(set(before_treatments) - set(document["treatments"]))
         if changed_ids != list(member["changed_treatment_ids"]) or removed_ids != list(member["removed_treatment_ids"]):
             raise WorkspaceIntegrityError("scientific changed-treatment projection differs from exact preimages")
@@ -5034,7 +5036,8 @@ def _validate_scientific_publication_transaction(
             before = previous_documents.get(identity)
             if before is not None:
                 metadata_keys = set(before) - {"treatments", "exposed_treatments"}
-                if any(before[key] != member["payload"][key] for key in metadata_keys):
+                if any(canonical_json_bytes(before[key]) != canonical_json_bytes(member["payload"][key])
+                       for key in metadata_keys):
                     raise ValueError("paired publication includes unrelated Context metadata")
             old_exposed = set() if before is None else {_exposure_key(item) for item in before["exposed_treatments"]}
             new_exposed = {_exposure_key(item) for item in member["payload"]["exposed_treatments"]}
@@ -8513,6 +8516,86 @@ def _require_retained_genesis_revision(
         raise WorkspaceIntegrityError("typed revision is not an authenticated retained genesis prefix")
 
 
+def _schema11_indexed_typed_origin_journal(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    object_id: TypedWorkspaceId,
+    row: sqlite3.Row,
+    metadata: sqlite3.Row,
+) -> tuple[_ValidatedTransitionJournalRow | None, int]:
+    """Resolve one multi-head origin through the existing sealed inventory.
+
+    The posting is a routing witness, not a substitute for the exact journal's
+    typed-row commitment. Full audit does not call this route: it independently
+    derives origins from its already-authenticated transition chain.
+    """
+
+    from .owner_content_access import _mission_id
+    from .owner_content_index import OwnerContentIndex, inventory_directory_key
+    from .owner_content_projection import PROFILE_SHA256
+
+    reference = RevisionRef(object_id, int(row["revision"]))
+    document = loads_strict_json_object(str(row["payload_json"]))
+    mission_id = _mission_id(document, object_id.kind.value)
+    if mission_id is None:
+        raise WorkspaceIntegrityError(
+            "indexed historical typed revision lacks its Mission scope"
+        )
+    current_commit = int(metadata["current_project_commit"])
+    bindings = _root6_transition_bindings_at_cut(
+        connection, project_id=project_id, project_commit_no=current_commit,
+    )
+    if bindings.owner_content_index is None:
+        raise WorkspaceIntegrityError(
+            "schema11 historical typed origin lacks its sealed inventory"
+        )
+    index = OwnerContentIndex(
+        connection, PROFILE_SHA256, bindings.owner_content_index,
+        integrity_error=WorkspaceIntegrityError,
+    )
+    posting = index.posting(
+        inventory_directory_key(
+            project_id, mission_id, "retained_history", "root",
+            object_id.kind.value,
+        ),
+        (object_id.kind.value, object_id.value, reference.revision),
+    )
+    exact_reference = {
+        "kind": object_id.kind.value,
+        "identity": object_id.value,
+        "revision": reference.revision,
+        "payload_sha256": str(row["payload_digest"]),
+    }
+    if posting is None or (
+        posting.reference != reference.key
+        or posting.payload_digest != str(row["payload_digest"])
+        or posting.metadata.get("reference") != exact_reference
+        or posting.source_origin_commit != posting.origin_commit
+        or posting.metadata.get("selected_at_commit") != posting.origin_commit
+        or not 0 <= posting.origin_commit <= current_commit
+    ):
+        raise WorkspaceIntegrityError(
+            "historical typed revision lacks its exact sealed inventory origin"
+        )
+    origin_commit = posting.origin_commit
+    if origin_commit == 0:
+        # Retained pre-root6 genesis has no typed-row journal commitment. The
+        # caller must still use its existing migrated-source authentication;
+        # inventory membership does not manufacture that missing authority.
+        return None, 0
+    journal = _validated_commit_envelope(
+        connection, project_id=project_id, commit_no=origin_commit,
+    )
+    if journal is None or reference.key not in journal.changed_head_references:
+        raise WorkspaceIntegrityError(
+            "indexed historical typed origin differs from its exact journal"
+        )
+    if journal.changed_head_rows_by_reference is not None:
+        _require_typed_revision_binding(journal, object_id, row)
+    return journal, origin_commit
+
+
 def _require_historical_typed_revision_origin(
     connection: sqlite3.Connection,
     *,
@@ -8679,6 +8762,33 @@ def _require_historical_typed_revision_origin(
             )
         return origin_commit
 
+    audit_index = _ACTIVE_AUDIT_JOURNAL_INDEX.get()
+    active_audit = (
+        audit_index is not None
+        and audit_index.connection is connection
+        and audit_index.project_id == project_id
+    )
+    if active_audit:
+        # The existing complete audit/bootstrap already owns this chain. Its
+        # transient map is independently derived, never read from the content
+        # index whose full source relation is being verified.
+        audit_origins = audit_index.typed_origins.get(reference.key, ())
+        if len(audit_origins) > 1:
+            raise WorkspaceIntegrityError(
+                "historical typed revision has multiple authenticated origins"
+            )
+        if audit_origins:
+            audit_journal = audit_origins[0]
+            audit_origin = int(audit_journal.row["project_commit_no"])
+            if audit_journal.changed_head_rows_by_reference is not None:
+                _require_typed_revision_binding(audit_journal, object_id, row)
+                return audit_origin
+            if not allow_legacy_fallback:
+                raise WorkspaceIntegrityError(
+                    "native root6 historical typed revision has only legacy origin authority"
+                )
+            return require_migrated_source_origin(audit_origin)
+
     origins = tuple(
         connection.execute(
             "SELECT project_commit_no FROM transition_journal "
@@ -8722,6 +8832,16 @@ def _require_historical_typed_revision_origin(
         ):
             _require_typed_revision_binding(genesis, object_id, row)
             return 1
+    if (
+        journal is None
+        and int(metadata["schema_version"]) == 11
+        and root_digest_version == 6
+        and not active_audit
+    ):
+        journal, origin_commit = _schema11_indexed_typed_origin_journal(
+            connection, project_id=project_id, object_id=object_id,
+            row=row, metadata=metadata,
+        )
     if journal is None:
         # Legacy schema/root transitions can introduce several typed heads in
         # one non-genesis envelope.  This uncommon compatibility route may
@@ -22356,6 +22476,7 @@ class _ValidatedJournalIndex:
     results_by_commit: Mapping[int, tuple[sqlite3.Row, ...]]
     journals_by_command: Mapping[str, _ValidatedTransitionJournalRow]
     journals_by_kind: Mapping[str, tuple[_ValidatedTransitionJournalRow, ...]]
+    typed_origins: Mapping[str, tuple[_ValidatedTransitionJournalRow, ...]]
     hold_resolutions: Mapping[str, tuple[sqlite3.Row, ...]]
     annotation_revisions: Mapping[tuple[int, str], tuple[Mapping[str, Any], ...]]
     candidate_revisions: Mapping[tuple[str, str], tuple[sqlite3.Row, ...]]
@@ -22405,10 +22526,13 @@ def _validated_journal_index(
         list[tuple[_ValidatedTransitionJournalRow, Mapping[str, Any]]],
     ] = {}
     journals_by_kind: dict[str, list[_ValidatedTransitionJournalRow]] = {}
+    typed_origins: dict[str, list[_ValidatedTransitionJournalRow]] = {}
     annotation_revisions: dict[tuple[int, str], list[Mapping[str, Any]]] = {}
     for item in journals:
         journals_by_kind.setdefault(str(item.row["command_kind"]), []).append(item)
         journals_by_commit.setdefault(int(item.row["project_commit_no"]), []).append(item)
+        for reference in item.changed_head_references:
+            typed_origins.setdefault(reference, []).append(item)
         for reference in item.auxiliary_writes:
             if not isinstance(reference, Mapping) or not isinstance(
                 reference.get("primary_key"), Mapping
@@ -22439,6 +22563,7 @@ def _validated_journal_index(
         results_by_commit=MappingProxyType({k: tuple(v) for k, v in results_by_commit.items()}),
         journals_by_command=MappingProxyType({str(i.row["command_id"]): i for i in journals}),
         journals_by_kind=MappingProxyType({k: tuple(v) for k, v in journals_by_kind.items()}),
+        typed_origins=MappingProxyType({k: tuple(v) for k, v in typed_origins.items()}),
         hold_resolutions=MappingProxyType({k: tuple(v) for k, v in hold_resolutions.items()}),
         annotation_revisions=MappingProxyType({k: tuple(v) for k, v in annotation_revisions.items()}),
         candidate_revisions=MappingProxyType({k: tuple(v) for k, v in candidate_revisions.items()}),
@@ -26341,7 +26466,7 @@ class WorkspaceStore:
             expected_root = _root6_commitment(
                 project_id=self.project_id,
                 schema_contract={
-                    "schema_version": 10,
+                    "schema_version": schema.schema_version,
                     "migration_set_digest": schema.migration_digest,
                     "schema_object_digest": schema.schema_object_digest,
                 },
@@ -27097,7 +27222,7 @@ class WorkspaceStore:
                     "native root retrieval current commit differs from metadata"
                 )
             schema_contract = {
-                "schema_version": 10,
+                "schema_version": schema.schema_version,
                 "migration_set_digest": schema.migration_digest,
                 "schema_object_digest": schema.schema_object_digest,
             }

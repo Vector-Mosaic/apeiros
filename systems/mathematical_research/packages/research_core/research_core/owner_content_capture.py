@@ -187,27 +187,45 @@ def _current_posting(connection: sqlite3.Connection, *, project_id: str,
     return posting
 
 
-def _issued_capture(connection: sqlite3.Connection, capture_id: str) -> dict[str, Any]:
+def _issued_capture(connection: sqlite3.Connection, capture_id: str, *,
+                    project_id: str, descriptor: Mapping[str, Any]) -> tuple[dict[str, Any], Any]:
     """Exact metadata rows whose custody is bound by a sealed index posting.
 
     Unlike the public raw-Capture read this does not require the *new*, already
     physical terminal event to have its not-yet-written journal. The predecessor
-    posting seals the immutable payload and source origin; every row digest and
-    the combined payload digest are checked at the caller.
+    posting seals the immutable payload and source origin. Artifact rows do not
+    store a row_digest column: their computed digests and complete inventory are
+    checked against that authenticated original Capture journal instead.
     """
     from . import workspace_store as store
     row = connection.execute("SELECT * FROM raw_capture WHERE capture_id=?", (capture_id,)).fetchone()
     if row is None:
         _integrity("indexed Capture lost its immutable custody row")
+    posting = _current_posting(connection, project_id=project_id,
+        mission_id=str(row["mission_id"]), capture_id=capture_id, descriptor=descriptor)
+    if row["project_id"] != project_id or posting.source_origin_commit is None:
+        _integrity("affected Capture lost its authenticated predecessor scope or origin")
+    journal = store._validated_commit_envelope(connection, project_id=project_id,
+                                               commit_no=int(posting.source_origin_commit))
+    if journal is None or journal.row["command_kind"] != "commit_raw_capture":
+        _integrity("affected Capture lost its exact custody transition")
+    store._require_auxiliary_reference(journal, store.AuxiliaryTable.RAW_CAPTURE, row)
     artifacts = tuple(connection.execute(
         "SELECT * FROM raw_capture_artifact WHERE capture_id=? ORDER BY ordinal", (capture_id,)))
-    spec = store._AUXILIARY_SPECS[store.AuxiliaryTable.RAW_CAPTURE_ARTIFACT]
+    expected_ordinals = {
+        int(ref["primary_key"]["ordinal"]) for ref in journal.auxiliary_writes
+        if ref["table"] == store.AuxiliaryTable.RAW_CAPTURE_ARTIFACT.value
+        and ref["primary_key"].get("capture_id") == capture_id
+    }
+    if expected_ordinals != {int(artifact["ordinal"]) for artifact in artifacts}:
+        _integrity("indexed Capture artifact inventory differs from exact custody")
     for artifact in artifacts:
-        if store._row_digest(store.AuxiliaryTable.RAW_CAPTURE_ARTIFACT.value,
-                {column: artifact[column] for column in spec.columns}) != artifact["row_digest"]:
-            _integrity("indexed Capture artifact metadata differs from exact custody")
+        store._require_auxiliary_reference(journal, store.AuxiliaryTable.RAW_CAPTURE_ARTIFACT, artifact)
     payload = store._raw_capture_payload_from_rows(row, artifacts)
-    return {**dict(payload["record"]), "artifacts": [dict(a) for a in payload["artifacts"]]}
+    capture = {**dict(payload["record"]), "artifacts": [dict(a) for a in payload["artifacts"]]}
+    if hashlib.sha256(canonical_json_bytes(capture)).hexdigest() != posting.payload_digest:
+        _integrity("affected Capture differs from authenticated predecessor inventory")
+    return capture, posting
 
 
 def _checkpoint_affected(connection: sqlite3.Connection, *, mission_id: str,
@@ -288,13 +306,8 @@ def capture_projection_changes(
     for identity in sorted(affected):
         capture = new_captures.get(identity)
         if capture is None:
-            capture = _issued_capture(connection, identity)
-            posting = _current_posting(connection, project_id=project_id,
-                mission_id=str(capture["mission_id"]), capture_id=identity, descriptor=descriptor)
-            if (capture["project_id"] != project_id
-                    or hashlib.sha256(canonical_json_bytes(capture)).hexdigest() != posting.payload_digest
-                    or posting.source_origin_commit is None):
-                _integrity("affected Capture differs from authenticated predecessor inventory")
+            capture, posting = _issued_capture(connection, identity,
+                                               project_id=project_id, descriptor=descriptor)
             origin = int(posting.source_origin_commit)
             before = posting.metadata.get("capture_descriptor")
             if not isinstance(before, Mapping):

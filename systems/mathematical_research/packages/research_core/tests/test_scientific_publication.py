@@ -6,18 +6,22 @@ These deterministic checks are not model-bearing behavioral qualification.
 from __future__ import annotations
 
 import json
+import sqlite3
 import unittest
+from contextlib import closing
+from dataclasses import replace
 from unittest import mock
 
 import test_mission_interface_direct as direct_fixture
-from research_core.context_revision import read_context_revision
+from research_core import owner_content_index, workspace_store
+from research_core.context_revision import prepare_scientific_context_update, read_context_revision
 from research_core.mission_evidence import read_evidence_meaning
 from research_core.mission_operation_contract import (
     CHECKPOINT, INTERPRET_MATERIAL, RECORD_CANDIDATE, RECORD_CONTEXT, RETRIEVE, SYNTHESIZE,
 )
 from research_core.research_model import deep_thaw
-from research_core.workspace_schema import IdentityKind, TypedWorkspaceId
-from research_core.workspace_store import StaleCommandError, WorkspaceIntegrityError
+from research_core.workspace_schema import IdentityKind, RevisionRef, TypedWorkspaceId, verify_schema_contract
+from research_core.workspace_store import CommandConflictError, StaleCommandError, WorkspaceIntegrityError
 from research_core.workspace_store import _scientific_publication_result_from_receipt
 
 
@@ -115,6 +119,62 @@ class ScientificPublicationTests(unittest.TestCase):
             updates = [self._patch("science", insert={"a": treatment})]
         return {"updates": updates, "exposure_required": [pair]}
 
+    def test_fresh_schema11_root6_metadata_read_uses_authenticated_current_schema(self):
+        metadata = self.store.read_metadata()
+        self.assertEqual(metadata["schema_version"], 11)
+        self.assertEqual(metadata["root_digest_version"], 6)
+        with self.store._connection(read_only=True) as connection:
+            schema = verify_schema_contract(connection, schema_version=11)
+            body, persisted_root = direct_fixture.independent_root6_body_at_commit(
+                connection,
+                schema_contract={
+                    "schema_version": schema.schema_version,
+                    "migration_set_digest": schema.migration_digest,
+                    "schema_object_digest": schema.schema_object_digest,
+                },
+                project_commit_no=metadata["current_project_commit"],
+            )
+        self.assertEqual(direct_fixture.independent_root6_digest(body), persisted_root)
+        self.assertEqual(metadata["current_root_digest"], persisted_root)
+        body["schema_contract"]["schema_version"] = 10
+        self.assertNotEqual(direct_fixture.independent_root6_digest(body), persisted_root)
+        self.assertEqual(self.store.read_metadata()["current_root_digest"], persisted_root)
+        with self.store.direct_recovery_read_scope():
+            cut = self.store.read_root_retrieval_cut()
+        self.assertEqual(cut["route"], "native_root6_indexed")
+        self.assertEqual(cut["project_commit"], metadata["current_project_commit"])
+        self.assertEqual(cut["root_digest"], persisted_root)
+
+    def test_internal_result_contract_failure_is_unavailable_without_reclassifying_invalid_request(self):
+        self._open()
+        request = {"mode": "scientific", "updates": [self._patch("science", insert={"a": self._treatment()})],
+                   "exposure_required": []}
+        publish = self.interface._publish_scientific_context
+        published = {}
+
+        def corrupt_result(*args, **kwargs):
+            result = deep_thaw(publish(*args, **kwargs))
+            published.update(result)
+            result["schema_version"] = "invalid-publication-result"
+            return result
+
+        with mock.patch.object(self.interface, "_publish_scientific_context", side_effect=corrupt_result):
+            response = self._execute(RECORD_CONTEXT, request, executive_epoch_id=self.epoch)
+        self.assertEqual(response["status"], "unavailable", response)
+        self.assertEqual(response["error"]["code"], "mission_operation_unavailable")
+        self.assertEqual(response["error"]["correction"], "repair_owner_interface")
+        retained = self.store.read_scientific_publication_result(
+            mission_id="mission.1", command_id=published["command_id"],
+        )
+        self.assertEqual(retained["schema_version"], "mathematical_research.scientific_publication_result.v1")
+        self.assertEqual(retained["context_references"], tuple(published["context_references"]))
+        metadata = deep_thaw(self.store.read_metadata())
+        invalid = self._execute(RECORD_CONTEXT, {**request, "not_in_contract": True}, executive_epoch_id=self.epoch)
+        self.assertEqual(invalid["status"], "rejected", invalid)
+        self.assertEqual(invalid["error"]["code"], "mission_operation_request_invalid")
+        self.assertEqual(invalid["error"]["correction"], "revise_request")
+        self.assertEqual(deep_thaw(self.store.read_metadata()), metadata)
+
     def test_all_member_noop_journals_exact_acknowledgement_without_owner_revision(self):
         self._open()
         before = self._reference("science")
@@ -169,6 +229,30 @@ class ScientificPublicationTests(unittest.TestCase):
         self.assertEqual(successor_read["status"], "completed", successor_read)
         self.assertEqual(successor_read["result"]["project_commit"], publication["project_commit"])
 
+    def test_paired_publication_rejects_real_metadata_and_unrelated_treatment_changes(self):
+        self._open(bound=True)
+        self._context([self._patch("science", insert={"unrelated": self._treatment()})])
+        before = self._reference("science")
+        for change in ("metadata", "unrelated_treatment"):
+            with self.subTest(change=change):
+                continuation = self._continuation()
+                patch = continuation["updates"][0]["patch"]
+                if change == "metadata":
+                    patch["metadata_replace"] = {"restrictions": ["A material but unrelated restriction."]}
+                    message = "unrelated Context metadata"
+                else:
+                    patch["replace"] = {"unrelated": self._treatment("A genuinely changed independent account.")}
+                    message = "unrelated treatment change"
+                response = self._execute(
+                    INTERPRET_MATERIAL, self._interpretation(change, continuation=continuation),
+                    executive_epoch_id=self.epoch,
+                )
+                self.assertEqual(response["status"], "rejected", response)
+                self.assertIn(message, response["error"]["message"])
+                self.assertEqual(self._reference("science"), before)
+                with self.assertRaises(StaleCommandError):
+                    read_evidence_meaning(self.store, evidence_id=change)
+
     def test_missing_exposure_is_atomic_and_custody_survives_rejection(self):
         self._open(bound=True)
         continuation = self._continuation(deeper=True)
@@ -189,6 +273,128 @@ class ScientificPublicationTests(unittest.TestCase):
         self.assertEqual(self._reference("science"), before)
         self.assertEqual(self._reference("other")["revision"], 1)
 
+    def _superseded_multi_context_publication(self):
+        self._open()
+        original = self._context([
+            self._patch("science", insert={"a": self._treatment()}),
+            self._create("other", self._document("other", {"a": self._treatment()})),
+        ])
+        self.assertEqual(len(original["context_references"]), 2)
+        successor = self._context([
+            self._patch("science", insert={"b": self._treatment("A separate successor question.")}),
+            self._patch("other", insert={"b": self._treatment("Another successor question.")}),
+        ])
+        with self.store._connection(read_only=True) as connection:
+            for publication in (original, successor):
+                row = connection.execute(
+                    "SELECT changed_heads_json FROM transition_journal WHERE project_commit_no = ?",
+                    (publication["project_commit"],),
+                ).fetchone()
+                self.assertEqual(len(json.loads(str(row["changed_heads_json"]))), 2)
+        return original, successor
+
+    @staticmethod
+    def _exact_context_reference(reference):
+        return RevisionRef(
+            TypedWorkspaceId(IdentityKind.CONTEXT, reference["identity"]),
+            reference["revision"],
+        )
+
+    def test_multi_context_historical_origin_uses_sealed_index_without_journal_scan(self):
+        original, _ = self._superseded_multi_context_publication()
+        with mock.patch.object(
+            workspace_store, "_validated_journal_index",
+            side_effect=AssertionError("An exact historical read must not rebuild the journal index."),
+        ), mock.patch.object(
+            workspace_store, "_validated_transition_journal_chain",
+            side_effect=AssertionError("An exact historical read must not scan the journal chain."),
+        ), mock.patch.object(
+            workspace_store, "_schema11_indexed_typed_origin_journal",
+            wraps=workspace_store._schema11_indexed_typed_origin_journal,
+        ) as indexed_origin:
+            for reference in original["context_references"]:
+                with self.subTest(context=reference["identity"]):
+                    stored = self.store.get_revision(self._exact_context_reference(reference))
+                    self.assertIsNotNone(stored)
+                    self.assertEqual(stored.payload_digest, reference["payload_sha256"])
+                    self.assertEqual(stored.reference.revision, reference["revision"])
+                    self.assertEqual(set(stored.payload["treatments"]), {"a"})
+            self.assertGreaterEqual(indexed_origin.call_count, 2)
+
+    def test_multi_context_historical_origin_rejects_missing_index_path_without_fallback(self):
+        original, _ = self._superseded_multi_context_publication()
+        # Remove only the current sealed index's directory root in this test's
+        # disposable Store. Exact owner rows, commands and journals remain.
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            row = connection.execute(
+                "SELECT owner_content_index_json FROM transition_journal WHERE project_commit_no = "
+                "(SELECT current_project_commit FROM workspace_metadata WHERE singleton = 1)",
+            ).fetchone()
+            descriptor = json.loads(row[0])
+            removed = connection.execute(
+                "DELETE FROM owner_content_index_node WHERE node_digest = ?",
+                (descriptor["root_digest"],),
+            )
+            self.assertEqual(removed.rowcount, 1)
+            connection.commit()
+        with mock.patch.object(
+            workspace_store, "_validated_journal_index",
+            side_effect=AssertionError("Corruption must not invoke a whole-history fallback."),
+        ), mock.patch.object(
+            workspace_store, "_validated_transition_journal_chain",
+            side_effect=AssertionError("Corruption must not invoke a journal scan."),
+        ), self.assertRaisesRegex(WorkspaceIntegrityError, "absent node"):
+            self.store.get_revision(self._exact_context_reference(original["context_references"][0]))
+
+    def test_multi_context_historical_origin_rejects_swapped_posting_origin(self):
+        original, successor = self._superseded_multi_context_publication()
+        reference = next(item for item in original["context_references"] if item["identity"] == "science")
+        exact_key = ("context", reference["identity"], reference["revision"])
+        original_posting = owner_content_index.OwnerContentIndex.posting
+        substituted = []
+
+        def swapped_origin(index, directory_key, key):
+            posting = original_posting(index, directory_key, key)
+            if directory_key[:4] == ("owner_inventory", "project.rh", "mission.1", "retained_history") and key == exact_key:
+                self.assertIsNotNone(posting)
+                self.assertEqual(posting.origin_commit, original["project_commit"])
+                substituted.append(key)
+                # Preserve internally coherent source/selection metadata so the
+                # real Store must reject against the other commit's exact row
+                # binding, not merely inconsistent fields in this test double.
+                return replace(
+                    posting, origin_commit=successor["project_commit"],
+                    source_origin_commit=successor["project_commit"],
+                    metadata={**dict(posting.metadata), "selected_at_commit": successor["project_commit"]},
+                )
+            return posting
+
+        with mock.patch.object(
+            owner_content_index.OwnerContentIndex, "posting", autospec=True,
+            side_effect=swapped_origin,
+        ), mock.patch.object(
+            workspace_store, "_validated_journal_index",
+            side_effect=AssertionError("A forged origin must not trigger history reconstruction."),
+        ), mock.patch.object(
+            workspace_store, "_validated_transition_journal_chain",
+            side_effect=AssertionError("A forged origin must not trigger a journal scan."),
+        ), self.assertRaisesRegex(
+            WorkspaceIntegrityError,
+            "indexed historical typed origin differs from its exact journal",
+        ):
+            self.store.get_revision(self._exact_context_reference(reference))
+        self.assertTrue(substituted)
+
+    def test_multi_context_full_audit_derives_origins_without_index_under_audit(self):
+        self._superseded_multi_context_publication()
+        with mock.patch.object(
+            workspace_store, "_schema11_indexed_typed_origin_journal",
+            side_effect=AssertionError("The full audit must derive typed origins from its authenticated journal."),
+        ) as indexed_origin:
+            report = self.store.verify_integrity()
+        self.assertIsNotNone(report)
+        indexed_origin.assert_not_called()
+
     def test_valid_older_reference_cannot_be_substituted_before_command_issuance(self):
         self._open()
         old_reference = self._reference("science")
@@ -205,6 +411,91 @@ class ScientificPublicationTests(unittest.TestCase):
                 executive_epoch_id=self.epoch)
         self.assertEqual(response["status"], "rejected", response)
         self.assertEqual(self._reference("science"), old_reference)
+
+    def test_changed_request_digest_conflicts_on_committed_publication_read_and_replay_without_writes(self):
+        self._open()
+        previous = read_context_revision(self.store, context_id="science")
+        update = self._patch("science", insert={"a": self._treatment()})
+        authority = self.interface._direct_epoch_authority(self.epoch)
+        self.assertIsNotNone(authority)
+        prepared = prepare_scientific_context_update(
+            authority=authority, update=update, previous=previous,
+        )
+        result = self._context([update])
+        reference = self._reference("science")
+        metadata = deep_thaw(self.store.read_metadata())
+        with self.store._connection(read_only=True) as connection:
+            row = connection.execute(
+                "SELECT actor, result_json FROM command_result WHERE command_id = ?",
+                (result["command_id"],),
+            ).fetchone()
+            actor = str(row["actor"])
+            original_digest = json.loads(str(row["result_json"]))["result"]["scientific_publication"]["request_sha256"]
+            counts_before = tuple(connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                                  for table in ("project_commit", "transition_journal", "command_result",
+                                                "context_revision", "evidence_item_revision"))
+        changed_digest = ("0" if original_digest[0] != "0" else "1") + original_digest[1:]
+        with self.assertRaisesRegex(CommandConflictError, "request differs"):
+            self.store.read_scientific_publication_result(
+                mission_id="mission.1", command_id=result["command_id"], request_sha256=changed_digest,
+            )
+        # Reconstruct from the original immutable preimage, not today's head,
+        # so the altered envelope must conflict before a stale-target check.
+        with self.assertRaisesRegex(CommandConflictError, "different complete command envelope"):
+            self.store.commit_scientific_context_publication(
+                executive_epoch_id=self.epoch, mission_id="mission.1", updates=(prepared,),
+                exposure_required=(), request_sha256=changed_digest,
+                lease=self.interface._writer_lease(), command_id=result["command_id"], actor=actor,
+                expected_canonical_authority_digest=authority.canonical_authority_digest,
+            )
+        self.assertEqual(deep_thaw(self.store.read_metadata()), metadata)
+        self.assertEqual(self._reference("science"), reference)
+        with self.store._connection(read_only=True) as connection:
+            counts_after = tuple(connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                                 for table in ("project_commit", "transition_journal", "command_result",
+                                               "context_revision", "evidence_item_revision"))
+        self.assertEqual(counts_after, counts_before)
+        exact = self.store.read_scientific_publication_result(
+            mission_id="mission.1", command_id=result["command_id"], request_sha256=original_digest,
+        )
+        self.assertEqual(exact["project_commit"], result["project_commit"])
+        self.assertEqual(deep_thaw(exact["context_references"]), result["context_references"])
+
+    def test_publication_result_fails_closed_when_original_historical_context_is_corrupt(self):
+        self._open()
+        result = self._context([self._patch("science", insert={"a": self._treatment()})])
+        original = result["context_references"][0]
+        self._context([self._patch("science", insert={"b": self._treatment("Independent B remains open.")})])
+        self.assertGreater(self._reference("science")["revision"], original["revision"])
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            result_before = connection.execute(
+                "SELECT result_digest, result_json, project_commit_no FROM command_result WHERE command_id = ?",
+                (result["command_id"],),
+            ).fetchone()
+            self.assertIsNotNone(result_before)
+            # Deliberate corruption of this test's disposable historical row.
+            # Keep the current head and the existing result/journal untouched.
+            changed = connection.execute(
+                "UPDATE context_revision SET payload_json = ? WHERE object_id = ? AND revision = ?",
+                ("{}", original["identity"], original["revision"]),
+            )
+            self.assertEqual(changed.rowcount, 1)
+            connection.commit()
+        with self.assertRaises(WorkspaceIntegrityError):
+            self.store.read_scientific_publication_result(
+                mission_id="mission.1", command_id=result["command_id"],
+            )
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            result_after = connection.execute(
+                "SELECT result_digest, result_json, project_commit_no FROM command_result WHERE command_id = ?",
+                (result["command_id"],),
+            ).fetchone()
+            corrupted = connection.execute(
+                "SELECT payload_json FROM context_revision WHERE object_id = ? AND revision = ?",
+                (original["identity"], original["revision"]),
+            ).fetchone()
+        self.assertEqual(result_after, result_before)
+        self.assertEqual(corrupted, ("{}",))
 
     def test_receipt_cannot_omit_membership_only_journal_effect(self):
         self._open(bound=True)
@@ -245,6 +536,7 @@ class ScientificPublicationTests(unittest.TestCase):
         with mock.patch.object(self.store, "_after_commit", side_effect=fail_publication_ack):
             failed = self._execute(INTERPRET_MATERIAL, request, executive_epoch_id=self.epoch)
         self.assertNotEqual(failed["status"], "completed", failed)
+        self.assertIn("Injected loss of publication acknowledgement", failed["error"]["message"])
         exact = self._reference("science")
         evidence = read_evidence_meaning(self.store, evidence_id="ingredient")
         replay = self._execute(INTERPRET_MATERIAL, request, executive_epoch_id=self.epoch)
