@@ -652,7 +652,19 @@ function scientificSnapshotForTest(snapshot: JsonObject): JsonObject {
     restricted_uses: ['ROOT_RESTRICTION: do not treat a surviving contour as its discarded saddle normalization.'],
     restrictions: ['Preserve each consumer domain and quantifier.'],
     independence_treatment: { meaning: 'Independent proof review remains separate.' },
-    treatments: [{ context_reference: rootReference, treatment_id: 'endpoint-to-consumer', content: treatment }],
+    treatments: [{ context_reference: rootReference, treatment_id: 'endpoint-to-consumer', content: treatment }, {
+      context_reference: { kind: 'context', identity: 'deeper-consumer', revision: 2, payload_sha256: '7'.repeat(64) },
+      treatment_id: 'unfinished-consumer',
+      content: { question: 'Which fixed-order consumer question remains open?',
+        account: 'The parent program survives a correction to this consumer.',
+        qualifications: ['No uniform-order conclusion follows.'], sources: [] },
+      context_qualifications: {
+        known_omissions: ['The missing upper estimate remains an open question.'],
+        restricted_uses: ['DEEPER_RESTRICTION: fixed-order only, with no uniform-order inference.'],
+        restrictions: ['Keep the exact consumer normalization and domain.'],
+        independence_treatment: { meaning: 'Exposure is not independent proof review.' },
+      },
+    }],
     source_changes: [{ cited_reference: citedReference, selection, current_reference: currentReference,
       state: 'advanced_same_identity',
       affected: [{ context_reference: rootReference, treatment_id: 'endpoint-to-consumer', roles: ['reliance'] }],
@@ -5935,11 +5947,62 @@ test('the initial request preserves independent science, Strategy, scoped correc
     assert.match(requestJson, /NORMALIZATION_CORRECTION/)
     assert.match(requestJson, /ROOT_RESTRICTION/)
     assert.match(requestJson, /SOURCE_RESTRICTION/)
+    assert.match(requestJson, /DEEPER_RESTRICTION: fixed-order only, with no uniform-order inference/)
     assert.match(requestJson, /every real x >= 1, not every complex x/)
     assert.match(requestJson, /Lower physical-gap bounds do not establish an upper mismatch estimate/)
     assert.equal(inspected.compatibility.measurement.components.request_json.utf8_bytes,
       Buffer.byteLength(requestJson, 'utf8'))
     t.diagnostic(`CUMULATIVE_HOST_REQUEST_ORDINARY_UTF8_BYTES=${Buffer.byteLength(requestJson, 'utf8')}`)
+    for (const bodyMode of ['content', 'content_ref']) {
+      const valid = structuredClone(raw)
+      const validOrientation = valid.executive_orientation as JsonObject
+      const entries = (validOrientation.scientific_context as JsonObject).treatments as JsonObject[]
+      const deeper = entries[1]!
+      if (bodyMode === 'content_ref') {
+        validOrientation.strategy_ground = [{ kind: 'context', handle: 'context:deeper-consumer@2',
+          selected_revision_state: 'current_head', current_head_handle: 'context:deeper-consumer@2',
+          strategy_connections: [{ json_pointer: '/owner_refs/0', role: 'strategy_owner_ref' }],
+          summary: { treatments: { 'unfinished-consumer': deeper.content } } }]
+        delete deeper.content
+        deeper.content_ref = { orientation_path: '/strategy_ground/0/summary/treatments/unfinished-consumer' }
+      }
+      const launch = inspectMissionGoalLaunch(harness.config, valid, workspace)
+      const projected = instructionJson(String(launch.request.developerInstructions), 'executive_orientation')
+      assert.deepEqual(projected.scientific_context, validOrientation.scientific_context)
+      for (const field of [null, 'known_omissions', 'restricted_uses', 'restrictions', 'independence_treatment']) {
+        const malformed = structuredClone(valid)
+        const entry = (((malformed.executive_orientation as JsonObject).scientific_context as JsonObject)
+          .treatments as JsonObject[])[1]!
+        if (field === null) delete entry.context_qualifications
+        else delete (entry.context_qualifications as JsonObject)[field]
+        assert.throws(() => requireMissionHostSnapshot(malformed, harness.config), Error, `${bodyMode}: omitted ${field}`)
+      }
+      for (const invalidMetadata of [
+        { ...deeper.context_qualifications as JsonObject, unrelated_treatments: {} },
+        { ...deeper.context_qualifications as JsonObject, restrictions: 'not an array' },
+        { ...deeper.context_qualifications as JsonObject, independence_treatment: {} },
+      ]) {
+        const malformed = structuredClone(valid)
+        const entry = (((malformed.executive_orientation as JsonObject).scientific_context as JsonObject)
+          .treatments as JsonObject[])[1]!
+        entry.context_qualifications = invalidMetadata
+        assert.throws(() => requireMissionHostSnapshot(malformed, harness.config))
+      }
+      for (const mutation of ['root qualification', 'root digest drift', 'both bodies']) {
+        const malformed = structuredClone(valid)
+        const treatments = (((malformed.executive_orientation as JsonObject).scientific_context as JsonObject)
+          .treatments as JsonObject[])
+        if (mutation === 'root qualification') treatments[0]!.context_qualifications = deeper.context_qualifications
+        else if (mutation === 'root digest drift') treatments[0]!.context_reference = {
+          ...treatments[0]!.context_reference as JsonObject, payload_sha256: '9'.repeat(64),
+        }
+        else {
+          treatments[1]!.content = (expectedScience.treatments as JsonObject[])[1]!.content
+          treatments[1]!.content_ref = { orientation_path: '/strategy_ground/0/summary/treatments/unfinished-consumer' }
+        }
+        assert.throws(() => requireMissionHostSnapshot(malformed, harness.config), Error, `${bodyMode}: ${mutation}`)
+      }
+    }
     assert.deepEqual(harness.bridge.authorizations, [])
     assert.deepEqual(harness.boundaryFactory.requests, [])
     assert.deepEqual(harness.allocatedWorkspaces, [])

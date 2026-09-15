@@ -388,6 +388,64 @@ class MissionOperationContractTests(unittest.TestCase):
         with self.assertRaises(MissionOperationContractError):
             validate_executive_orientation(omitted)
 
+        # Direct deeper membership needs its enclosing qualifications even
+        # without Strategy ground or a changed-source exposure for that owner.
+        deeper = {"context_reference": {**root, "identity": "consumer", "revision": 2,
+                                        "payload_sha256": "d" * 64},
+                  "treatment_id": "unfinished-consumer",
+                  "content": {**deep_thaw(treatment), "sources": []},
+                  "context_qualifications": {**deep_thaw(root_qualifications),
+                                             "restrictions": ["DEEPER_RESTRICTION: fixed-order only."]}}
+        orientation["scientific_context"]["treatments"].append(deeper)
+        self.assertEqual(deep_thaw(validate_executive_orientation(orientation)), orientation)
+        self.assertEqual(orientation["strategy_ground"], [])
+        for body_mode in ("content", "content_ref"):
+            valid = deep_thaw(orientation)
+            if body_mode == "content_ref":
+                entry = valid["scientific_context"]["treatments"][1]
+                ground = _orientation_with_ground("context", {
+                    "treatments": {entry["treatment_id"]: entry.pop("content")},
+                })["strategy_ground"][0]
+                ground["handle"] = ground["current_head_handle"] = "context:consumer@2"
+                valid["strategy_ground"] = [ground]
+                entry["content_ref"] = {
+                    "orientation_path": "/strategy_ground/0/summary/treatments/unfinished-consumer",
+                }
+            self.assertEqual(deep_thaw(validate_executive_orientation(valid)), valid)
+            for field in (None, *root_qualifications):
+                omitted = deep_thaw(valid)
+                entry = omitted["scientific_context"]["treatments"][1]
+                if field is None:
+                    del entry["context_qualifications"]
+                else:
+                    del entry["context_qualifications"][field]
+                with self.subTest(body_mode=body_mode, omitted=field), self.assertRaises(MissionOperationContractError):
+                    validate_executive_orientation(omitted)
+            for invalid_metadata in (
+                {**deeper["context_qualifications"], "unrelated_treatments": {}},
+                {**deeper["context_qualifications"], "restrictions": "not an array"},
+                {**deeper["context_qualifications"], "independence_treatment": {}},
+            ):
+                malformed = deep_thaw(valid)
+                malformed["scientific_context"]["treatments"][1]["context_qualifications"] = invalid_metadata
+                with self.subTest(body_mode=body_mode, invalid_metadata=invalid_metadata), self.assertRaises(MissionOperationContractError):
+                    validate_executive_orientation(malformed)
+            duplicate = deep_thaw(valid)
+            duplicate["scientific_context"]["treatments"][0]["context_qualifications"] = root_qualifications
+            with self.assertRaises(MissionOperationContractError):
+                validate_executive_orientation(duplicate)
+            drifted = deep_thaw(valid)
+            drifted["scientific_context"]["treatments"][0]["context_reference"]["payload_sha256"] = "e" * 64
+            with self.assertRaises(MissionOperationContractError):
+                validate_executive_orientation(drifted)
+            both = deep_thaw(valid)
+            both["scientific_context"]["treatments"][1].update(
+                content=deeper["content"],
+                content_ref={"orientation_path": "/strategy_ground/0/summary/treatments/unfinished-consumer"},
+            )
+            with self.assertRaises(MissionOperationContractError):
+                validate_executive_orientation(both)
+
     def test_continuity_change_summary_is_closed_to_mission_and_strategy_roots(self) -> None:
         orientation = _orientation_with_ground(
             "branch",

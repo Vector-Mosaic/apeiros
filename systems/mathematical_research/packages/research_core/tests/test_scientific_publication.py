@@ -398,6 +398,7 @@ class ScientificPublicationTests(unittest.TestCase):
     def test_valid_older_reference_cannot_be_substituted_before_command_issuance(self):
         self._open()
         old_reference = self._reference("science")
+        before = deep_thaw(self.store.read_metadata())
         original = self.store._apply_successor_storage_command
         def substitute_receipt(**kwargs):
             receipt = deep_thaw(kwargs["scientific_publication_receipt"])
@@ -409,8 +410,11 @@ class ScientificPublicationTests(unittest.TestCase):
             response = self._execute(RECORD_CONTEXT, {"mode": "scientific",
                 "updates": [self._patch("science", insert={"a": self._treatment()})], "exposure_required": []},
                 executive_epoch_id=self.epoch)
-        self.assertEqual(response["status"], "rejected", response)
+        self.assertEqual(response["status"], "unavailable", response)
+        self.assertEqual(response["error"]["code"], "mission_operation_unavailable")
+        self.assertEqual(response["error"]["correction"], "repair_owner_interface")
         self.assertEqual(self._reference("science"), old_reference)
+        self.assertEqual(deep_thaw(self.store.read_metadata()), before)
 
     def test_changed_request_digest_conflicts_on_committed_publication_read_and_replay_without_writes(self):
         self._open()
@@ -535,8 +539,10 @@ class ScientificPublicationTests(unittest.TestCase):
                 raise ValueError("Injected loss of publication acknowledgement.")
         with mock.patch.object(self.store, "_after_commit", side_effect=fail_publication_ack):
             failed = self._execute(INTERPRET_MATERIAL, request, executive_epoch_id=self.epoch)
-        self.assertNotEqual(failed["status"], "completed", failed)
-        self.assertIn("Injected loss of publication acknowledgement", failed["error"]["message"])
+        self.assertEqual(failed["status"], "unavailable", failed)
+        self.assertEqual(failed["error"]["code"], "mission_operation_unavailable")
+        self.assertEqual(failed["error"]["correction"], "repair_owner_interface")
+        self.assertIn("committed, but its post-COMMIT acknowledgement failed", failed["error"]["message"])
         exact = self._reference("science")
         evidence = read_evidence_meaning(self.store, evidence_id="ingredient")
         replay = self._execute(INTERPRET_MATERIAL, request, executive_epoch_id=self.epoch)
@@ -549,8 +555,15 @@ class ScientificPublicationTests(unittest.TestCase):
         self._open(bound=True)
         request = self._interpretation(continuation=self._continuation())
         before = self._reference("science")
+        validate = workspace_store._validate_scientific_publication_transaction
+
+        def fail_publication_only(store, connection, source):
+            if source.command_kind == "commit_scientific_context_publication":
+                raise ValueError("Injected transaction validation failure.")
+            return validate(store, connection, source)
+
         with mock.patch("research_core.workspace_store._validate_scientific_publication_transaction",
-                        side_effect=ValueError("Injected transaction validation failure.")):
+                        side_effect=fail_publication_only):
             failed = self._execute(INTERPRET_MATERIAL, request, executive_epoch_id=self.epoch)
         self.assertEqual(failed["status"], "rejected", failed)
         self.assertEqual(self._reference("science"), before)
@@ -615,8 +628,7 @@ class ScientificPublicationTests(unittest.TestCase):
         treatment = read_context_revision(self.store, context_id="science").record.document["treatments"]["a"]
         self.assertEqual(deep_thaw(treatment["sources"][0]["reference"]), paired["expected_head"])
 
-    def test_malformed_paired_sibling_does_not_block_candidate_a1_or_later_evidence(self):
-        self._open(bound=True)
+    def _synthesis_sibling_request(self, continuation):
         inputs = []
         for identity in ("left", "right"):
             response = self._execute(RECORD_CANDIDATE, {
@@ -631,8 +643,8 @@ class ScientificPublicationTests(unittest.TestCase):
                        "statement": "The two proposals do not establish their composition.",
                        "scope": "The exact two fixture Candidates.", "strength": "heuristic",
                        "semantic_role": "non_exclusion", "non_inferences": ["No complete proof."]}
-        malformed = {**independent, "evidence_id": "evidence:broken-pair", "expected_head": None,
-                     "scientific_continuation": {"updates": "not-a-valid-list", "exposure_required": []}}
+        paired = {**independent, "evidence_id": "evidence:paired-sibling", "expected_head": None,
+                  "scientific_continuation": continuation}
         complete = {"kind": "candidate", "candidate": {
             "candidate_id": "candidate:purported-complete", "proposal_kind": "proof_architecture",
             "exact_statement": "Every nontrivial zero of the Riemann zeta function has real part one half.",
@@ -642,20 +654,64 @@ class ScientificPublicationTests(unittest.TestCase):
             "standing": {"status": "open", "basis": "Not independently reviewed."},
             "non_inferences": ["Preservation does not establish validity."],
         }}
-        request = {"inputs": inputs, "relation_question": "What remains to establish composition?",
-                   "compatibility_analysis": "Neither local proposal supplies the missing bridge.",
-                   "derivation_or_incompatibility": "The combined claim remains unproved.",
-                   "scope": "These two local Candidates.", "strength": "heuristic",
-                   "edge_survival": "The original local questions survive.",
-                   "consequences": [independent, malformed, complete,
-                                    {**independent, "evidence_id": "evidence:independent-after"}]}
+        return {"inputs": inputs, "relation_question": "What remains to establish composition?",
+                "compatibility_analysis": "Neither local proposal supplies the missing bridge.",
+                "derivation_or_incompatibility": "The combined claim remains unproved.",
+                "scope": "These two local Candidates.", "strength": "heuristic",
+                "edge_survival": "The original local questions survive.",
+                "consequences": [independent, paired, complete,
+                                 {**independent, "evidence_id": "evidence:independent-after"}]}
+
+    def test_malformed_paired_sibling_does_not_block_candidate_a1_or_later_evidence(self):
+        self._open(bound=True)
+        request = self._synthesis_sibling_request({"updates": "not-a-valid-list", "exposure_required": []})
         response = self._execute(SYNTHESIZE, request, executive_epoch_id=self.epoch)
         self.assertEqual(response["status"], "completed", response)
         self.assertEqual([item["consequence_index"] for item in response["result"]["rejections"]], [1])
         self.assertEqual(len(response["result"]["records"]), 3)
         self.assertTrue(any(item["candidate_ref"]["identity"] == "purported-complete"
-                            for item in self.interface._current_open_candidate_a1()))
+                            for item in self.interface.host_snapshot()["current_state"]["open_candidate_a1"]))
         self.assertEqual(read_evidence_meaning(self.store, evidence_id="independent-after").revision, 1)
+
+    def test_committed_paired_acknowledgement_loss_preserves_siblings_and_exact_replay(self):
+        self._open(bound=True)
+        request = self._synthesis_sibling_request(self._continuation())
+
+        def fail_publication_ack(command_id):
+            if command_id.startswith("scientific-publication:"):
+                raise ValueError("Injected loss of publication acknowledgement.")
+
+        with mock.patch.object(self.store, "_after_commit", side_effect=fail_publication_ack):
+            response = self._execute(SYNTHESIZE, request, executive_epoch_id=self.epoch)
+        self.assertEqual(response["status"], "completed", response)
+        self.assertEqual([item["consequence_index"] for item in response["result"]["rejections"]], [1])
+        self.assertIn("committed, but its post-COMMIT acknowledgement failed",
+                      response["result"]["rejections"][0]["message"])
+        self.assertEqual(len(response["result"]["records"]), 3)
+        self.assertTrue(any(item["candidate_ref"]["identity"] == "purported-complete"
+                            for item in self.interface.host_snapshot()["current_state"]["open_candidate_a1"]))
+        evidence_ids = ("independent-before", "paired-sibling", "independent-after")
+        retained = {identity: read_evidence_meaning(self.store, evidence_id=identity)
+                    for identity in evidence_ids}
+        self.assertEqual([item.revision for item in retained.values()], [1, 1, 1])
+        exact = self._reference("science")
+        replay = self._execute(SYNTHESIZE, request, executive_epoch_id=self.epoch)
+        self.assertEqual(replay["status"], "completed", replay)
+        self.assertEqual(replay["result"]["rejections"], [])
+        self.assertEqual(len(replay["result"]["records"]), 4)
+        publication = replay["result"]["records"][1]["publication"]
+        self.assertTrue(publication["replayed"])
+        self.assertEqual(publication["context_references"], [exact])
+        self.assertEqual(publication["evidence_reference"], {
+            "kind": "evidence", "identity": "paired-sibling",
+            "revision": retained["paired-sibling"].revision,
+            "payload_sha256": retained["paired-sibling"].payload_digest,
+        })
+        self.assertEqual(self._reference("science"), exact)
+        for identity, original in retained.items():
+            current = read_evidence_meaning(self.store, evidence_id=identity)
+            self.assertEqual((current.revision, current.payload_digest),
+                             (original.revision, original.payload_digest))
 
 
 if __name__ == "__main__":

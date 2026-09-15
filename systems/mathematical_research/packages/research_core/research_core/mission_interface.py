@@ -5928,13 +5928,20 @@ class MissionInterface:
                 authority=authority, update=update, previous=previous,
                 this_evidence_reference=this_evidence,
             ))
-        outcome = self._store.commit_scientific_context_publication(
-            executive_epoch_id=authority.executive_epoch_id, mission_id=self._mission_id,
-            updates=tuple(updates), exposure_required=continuation["exposure_required"],
-            evidence=evidence, request_sha256=digest,
-            lease=self._writer_lease(), command_id=command_id, actor=_ACTOR,
-            expected_canonical_authority_digest=authority.canonical_authority_digest,
-        )
+        try:
+            outcome = self._store.commit_scientific_context_publication(
+                executive_epoch_id=authority.executive_epoch_id, mission_id=self._mission_id,
+                updates=tuple(updates), exposure_required=continuation["exposure_required"],
+                evidence=evidence, request_sha256=digest,
+                lease=self._writer_lease(), command_id=command_id, actor=_ACTOR,
+                expected_canonical_authority_digest=authority.canonical_authority_digest,
+            )
+        except CommittedCommandAcknowledgementError as exc:
+            raise MissionInterfaceError(
+                "mission_operation_unavailable",
+                "Scientific publication committed, but its post-COMMIT acknowledgement failed. "
+                "Exact request replay can retrieve the original publication; do not re-author it.",
+            ) from exc
         result = self._store.read_scientific_publication_result(
             mission_id=self._mission_id, command_id=command_id, request_sha256=digest,
             replayed=outcome.replayed,

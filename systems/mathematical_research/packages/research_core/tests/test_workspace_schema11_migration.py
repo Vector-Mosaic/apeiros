@@ -7,7 +7,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -207,7 +207,72 @@ class Schema11MigrationTests(unittest.TestCase):
                     dependency_root = tuple(connection.execute(
                         "SELECT root_digest,entry_count FROM current_dependency_projection"
                     ))
-                migrated = self._migrate(source, target=11, label="indexed-root6")
+                observed_scopes = []
+                original_scope = store_module._schema_root_transition_source_scope
+
+                @contextmanager
+                def observed_source_scope(connection, *, transition):
+                    index = transition.source_journal_index
+                    self.assertIsNotNone(index)
+                    self.assertIsNone(index.migration_source_transition)
+                    self.assertEqual(
+                        index.schema_v10_root_transition is not None, retained_root5,
+                    )
+                    prior_audit = store_module._ACTIVE_AUDIT_JOURNAL_INDEX.get()
+                    prior_schema = index.verified_schema
+                    # The existing scope must restore its private authority on
+                    # an exception as well as after the real bootstrap reads.
+                    with self.assertRaisesRegex(RuntimeError, "source scope exit"):
+                        with original_scope(connection, transition=transition):
+                            self.assertIs(index.migration_source_transition, transition)
+                            raise RuntimeError("source scope exit")
+                    self.assertIsNone(index.migration_source_transition)
+                    self.assertIs(index.verified_schema, prior_schema)
+                    self.assertIs(store_module._ACTIVE_AUDIT_JOURNAL_INDEX.get(), prior_audit)
+                    with original_scope(connection, transition=transition):
+                        facts = store_module._direct_recovery_facts_from_connection(
+                            connection, project_id=fixture.project_id,
+                            cut_project_commit=None, journal_index=index,
+                        )
+                        self.assertIs(facts, index.complete_recovery_facts)
+                        # A cached complete derivation alone cannot authorize
+                        # reads while physical schema11 still has schema10
+                        # metadata. Ordinary generation checks remain strict.
+                        with patch.object(index, "migration_source_transition", None):
+                            with self.assertRaisesRegex(
+                                store_module.WorkspaceIntegrityError,
+                                "supported direct Mission store",
+                            ):
+                                store_module._direct_recovery_facts_from_connection(
+                                    connection, project_id=fixture.project_id,
+                                    cut_project_commit=None, journal_index=index,
+                                )
+                        for project, cut in (("project.wrong", None), (fixture.project_id, 0)):
+                            with self.assertRaisesRegex(
+                                store_module.WorkspaceIntegrityError, "exact issued scope",
+                            ):
+                                store_module._direct_recovery_facts_from_connection(
+                                    connection, project_id=project,
+                                    cut_project_commit=cut, journal_index=index,
+                                )
+                        yield
+                    self.assertIsNone(index.migration_source_transition)
+                    self.assertIs(index.verified_schema, prior_schema)
+                    self.assertIs(store_module._ACTIVE_AUDIT_JOURNAL_INDEX.get(), prior_audit)
+                    with self.assertRaisesRegex(
+                        store_module.WorkspaceIntegrityError, "supported direct Mission store",
+                    ):
+                        store_module._direct_recovery_facts_from_connection(
+                            connection, project_id=fixture.project_id,
+                            cut_project_commit=None, journal_index=index,
+                        )
+                    observed_scopes.append(True)
+
+                with patch.object(
+                    store_module, "_schema_root_transition_source_scope", observed_source_scope,
+                ):
+                    migrated = self._migrate(source, target=11, label="indexed-root6")
+                self.assertEqual(len(observed_scopes), 2)
                 self.assertEqual(migrated.manifest.store.schema_version, 11)
                 self.assertEqual(migrated.manifest.store.root_digest_version, 6)
                 self.assertEqual(migrated.manifest.canonical, source.manifest.canonical)

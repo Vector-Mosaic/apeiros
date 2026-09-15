@@ -2348,11 +2348,15 @@ function requireScientificContext(orientation: JsonObject, mission: JsonObject):
   }
   const treatmentKeys = new Set<string>()
   for (const value of science.treatments) {
-    const item = isRecord(value) && Object.hasOwn(value, 'content')
-      ? closedRecord(value, ['context_reference', 'treatment_id', 'content'], 'Exposed scientific treatment')
-      : closedRecord(value, ['context_reference', 'treatment_id', 'content_ref'], 'Referenced scientific treatment')
-    const reference = requireOwnerReference(item.context_reference, 'Exposed treatment Context reference')
+    if (!isRecord(value)) throw new Error('Exposed scientific treatment is invalid')
+    const reference = requireOwnerReference(value.context_reference, 'Exposed treatment Context reference')
     if (reference.kind !== 'context') throw new Error('Exposed treatment must belong to Context')
+    const qualificationKeys = stableIdentityJson(reference) === stableIdentityJson(root)
+      ? [] : ['context_qualifications']
+    const item = Object.hasOwn(value, 'content')
+      ? closedRecord(value, ['context_reference', 'treatment_id', 'content', ...qualificationKeys], 'Exposed scientific treatment')
+      : closedRecord(value, ['context_reference', 'treatment_id', 'content_ref', ...qualificationKeys], 'Referenced scientific treatment')
+    if (qualificationKeys.length) requireContextQualificationMetadata(item.context_qualifications)
     const id = requiredText(item.treatment_id, 'Exposed treatment identity')
     const key = stableIdentityJson([reference, id])
     if (treatmentKeys.has(key)) throw new Error('Scientific exposure repeats an exact treatment')

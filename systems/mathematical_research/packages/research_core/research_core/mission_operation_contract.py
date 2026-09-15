@@ -1522,9 +1522,13 @@ _SCIENTIFIC_CONTEXT = _closed({
     "independence_treatment": _nullable(_SCIENTIFIC_METADATA["independence_treatment"]),
     "treatments": _array({"oneOf": [
         _closed({"context_reference": _EXACT_CONTEXT_REFERENCE, "treatment_id": _TEXT,
-                 "content": _SCIENTIFIC_TREATMENT}),
+                 "content": _SCIENTIFIC_TREATMENT,
+                 "context_qualifications": _SCIENTIFIC_QUALIFICATION_METADATA},
+                required=("context_reference", "treatment_id", "content")),
         _closed({"context_reference": _EXACT_CONTEXT_REFERENCE, "treatment_id": _TEXT,
-                 "content_ref": _ORIENTATION_CONTENT_REF}),
+                 "content_ref": _ORIENTATION_CONTENT_REF,
+                 "context_qualifications": _SCIENTIFIC_QUALIFICATION_METADATA},
+                required=("context_reference", "treatment_id", "content_ref")),
     ]}),
     "source_changes": _array(_closed({
         "cited_reference": _EXACT_OWNER_REFERENCE,
@@ -1759,6 +1763,9 @@ def _validate_scientific_orientation_relationships(value: Mapping[str, Any]) -> 
 
     treatments: dict[tuple[Any, ...], Mapping[str, Any]] = {}
     for entry in science["treatments"]:
+        is_deeper = context_reference_key(entry["context_reference"]) != context_reference_key(root)
+        if ("context_qualifications" in entry) != is_deeper:
+            raise ValueError("only deeper exposed treatments require enclosing Context qualifications")
         key = (*context_reference_key(entry["context_reference"]), entry["treatment_id"])
         if key in treatments:
             raise ValueError("scientific exposure repeats an exact treatment")

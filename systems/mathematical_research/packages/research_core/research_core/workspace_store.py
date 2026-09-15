@@ -17997,6 +17997,14 @@ def _issue_schema_root_transition(
         commit_cache_token = _ACTIVE_COMMIT_ENVELOPE_CACHE.set((connection, {}))
         audit_index_token = _ACTIVE_AUDIT_JOURNAL_INDEX.set(source_index)
         try:
+            if source_root == 6:
+                # Freeze the existing native/migrated route while metadata and
+                # physical DDL still name the same source generation. Migrated
+                # source reads reuse this index's exact schema10 witness after
+                # DDL rather than reissuing it against a mixed-generation cut.
+                _root_retrieval_route_from_connection(
+                    connection, metadata, schema=source_index.verified_schema,
+                )
             _direct_recovery_facts_from_connection(
                 connection,
                 project_id=project_id,
@@ -18683,6 +18691,7 @@ def _schema_root_transition_source_scope(
         raise WorkspaceIntegrityError("schema11 source reads lack their exclusive migration capture")
     index = transition.source_journal_index
     previous_schema = index.verified_schema
+    previous_source = index.migration_source_transition
     index.verified_schema = SchemaContractVerification(
         schema_version=transition.execution.source_schema_version,
         migration_digest=transition.source_migration_set_digest,
@@ -18693,12 +18702,14 @@ def _schema_root_transition_source_scope(
     history_token = _ACTIVE_EXPLICIT_HISTORY_READ_CACHE.set((connection, {}))
     commit_token = _ACTIVE_COMMIT_ENVELOPE_CACHE.set((connection, {}))
     try:
+        index.migration_source_transition = transition
         yield
     finally:
         _ACTIVE_COMMIT_ENVELOPE_CACHE.reset(commit_token)
         _ACTIVE_EXPLICIT_HISTORY_READ_CACHE.reset(history_token)
         _ACTIVE_AUDIT_JOURNAL_INDEX.reset(audit_token)
         index.verified_schema = previous_schema
+        index.migration_source_transition = previous_source
 
 
 def _schema11_index_sources(
@@ -19286,17 +19297,6 @@ def _validated_schema_root_transition(
                 if _verified_schema is not None
                 else None
             )
-            if audit_schema_contract is not None:
-                # Authenticate the exact current transition once before owner
-                # reads. The scoped contract is either exact precommit migration
-                # authority or the full schema proof already earned by committed
-                # reconciliation; it never weakens an ordinary Store open.
-                _root6_transition_bindings_at_cut(
-                    connection,
-                    project_id=str(metadata["project_id"]),
-                    project_commit_no=transition_commit_no,
-                    schema_contract=audit_schema_contract,
-                )
             index = migration_audit_index or _validated_journal_index(
                 connection,
                 project_id=str(metadata["project_id"]),
@@ -19316,6 +19316,16 @@ def _validated_schema_root_transition(
             if target_schema == 10:
                 index.schema_v10_root_transition = validated_transition
             audit_index_token = _ACTIVE_AUDIT_JOURNAL_INDEX.set(index)
+            if audit_schema_contract is not None:
+                # Native-generation classification inside this binding read
+                # also needs the exact precommit/committed audit proof. Activate
+                # it before that read; ordinary FK-enabled opens stay strict.
+                _root6_transition_bindings_at_cut(
+                    connection,
+                    project_id=str(metadata["project_id"]),
+                    project_commit_no=transition_commit_no,
+                    schema_contract=audit_schema_contract,
+                )
             root6_start = (
                 transition_commit_no if source_root == 5
                 else _root6_start_project_commit_for_exact_envelope(
@@ -22495,6 +22505,7 @@ class _ValidatedJournalIndex:
     annotation_head_projections: dict[tuple[int, str], Mapping[str, Any]] = field(default_factory=dict)
     legacy_prefix_digests: Mapping[tuple[IdentityKind, str, int], str] | None = None
     complete_recovery_facts: Mapping[str, Any] | None = None
+    migration_source_transition: _SchemaV7RootTransition | None = None
 
 
 def _validated_journal_index(
@@ -22634,6 +22645,44 @@ def _direct_recovery_facts_from_connection(
     journal_index: _ValidatedJournalIndex | None = None,
 ) -> Mapping[str, Any]:
     """Derive lossless recovery facts from one already-held SQLite snapshot."""
+
+    if journal_index is not None and journal_index.migration_source_transition is not None:
+        transition = journal_index.migration_source_transition
+        source_metadata = connection.execute(
+            "SELECT * FROM workspace_metadata WHERE singleton = 1"
+        ).fetchone()
+        if (
+            type(transition) is not _SchemaV7RootTransition
+            or type(transition.capability) is not _MigrationCapability
+            or type(transition.execution) is not _OfflineMigrationExecution
+            or transition.source_journal_index is not journal_index
+            or _ACTIVE_AUDIT_JOURNAL_INDEX.get() is not journal_index
+            or journal_index.connection is not connection
+            or journal_index.project_id != project_id
+            or transition.connection_identity != id(connection)
+            or transition.project_id != project_id
+            or (transition.execution.source_schema_version,
+                transition.execution.target_schema_version) != (10, 11)
+            or transition.capability.purpose != "offline_upgrade"
+            or not transition.capability.offline_proof
+            or transition.capability.root_identity != transition.root_identity
+            or _connection_database_path(connection) != transition.database
+            or transition.capability.database.resolve(strict=True) != transition.database
+            or cut_project_commit is not None
+            or not connection.in_transaction
+            or int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) != 0
+            or int(connection.execute("PRAGMA user_version").fetchone()[0]) != 11
+            or source_metadata is None
+            or tuple((key, source_metadata[key]) for key in source_metadata.keys())
+            != transition.source_metadata
+            or journal_index.complete_recovery_facts is None
+        ):
+            raise WorkspaceIntegrityError(
+                "migration source recovery facts lack their exact issued scope"
+            )
+        # These facts were authenticated before DDL in this same exclusive
+        # migration. No ordinary cache may bypass the generation guard below.
+        return journal_index.complete_recovery_facts
 
     metadata = connection.execute(
         "SELECT schema_version, root_digest_version, operating_mode, "

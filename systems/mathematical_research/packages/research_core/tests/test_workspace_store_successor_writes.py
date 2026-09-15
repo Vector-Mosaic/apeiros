@@ -396,7 +396,7 @@ class SuccessorWorkspaceWriterTests(unittest.TestCase):
             )
 
         report = self.store.verify_integrity()
-        self.assertEqual(report.schema_version, 10)
+        self.assertEqual(report.schema_version, 11)
         self.assertEqual(self.store.read_metadata()["root_digest_version"], 6)
 
     def test_direct_epoch_has_one_active_chain_and_exact_replay(self) -> None:
