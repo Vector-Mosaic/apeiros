@@ -176,8 +176,73 @@ class IssuedCaptureCustodyTests(unittest.TestCase):
 
 
 class CaptureOccurrenceReplayTests(unittest.TestCase):
+    def test_replay_uses_write_time_evidence_columns_and_rejects_wrong_digests(self) -> None:
+        table = store.AuxiliaryTable.EVIDENCE_ITEM_REVISION
+        current_spec = store._ROOT6_AUXILIARY_SPECS[table]
+        legacy_spec = store._ROOT5_AUXILIARY_SPECS[table]
+        self.assertEqual(set(current_spec.columns) - set(legacy_spec.columns), {"project_commit_no"})
+        for retained_root5 in (False, True):
+            with self.subTest(retained_root5=retained_root5), sqlite3.connect(":memory:") as connection:
+                connection.row_factory = sqlite3.Row
+                self.addCleanup(connection.close)
+                connection.execute("CREATE TABLE workspace_metadata(singleton INTEGER, project_id TEXT, root_digest_version INTEGER)")
+                connection.execute("INSERT INTO workspace_metadata VALUES(1,'p',6)")
+                connection.execute("CREATE TABLE evidence_item_revision (" + ",".join(current_spec.columns) + ")")
+                values = {
+                    "evidence_id": "evidence.fixture", "revision": 1, "subtype": "candidate_a1_closure",
+                    "subject_json": '{"mission_id":"m"}', "exact_scope_json": '{}',
+                    "rigor": "fixture", "limitations_json": '[]', "non_inferences_json": '[]',
+                    "security_json": '{}', "retention_json": '{}', "availability_state": "verified_available",
+                    "canonical_effect": "none", "payload_digest": "a" * 64, "created_at": "fixture",
+                    "project_commit_no": None if retained_root5 else 1,
+                }
+                connection.execute("INSERT INTO evidence_item_revision VALUES(" + ",".join("?" for _ in current_spec.columns) + ")",
+                                   tuple(values[column] for column in current_spec.columns))
+                authored_spec = legacy_spec if retained_root5 else current_spec
+                authored = {column: values[column] for column in authored_spec.columns}
+                reference = {"table": table.value, "primary_key": {"evidence_id": values["evidence_id"], "revision": 1},
+                             "row_digest": store._row_digest(table.value, authored)}
+                journal = SimpleNamespace(row={"project_commit_no": 1, "command_kind": "commit_candidate_revision"},
+                    auxiliary_writes=(reference,), evidence_head_advances=())
+                token = store._ACTIVE_AUDIT_JOURNAL_INDEX.set(SimpleNamespace(connection=connection, journals=(journal,)))
+                prepared = []
+                original_changes = store._capture_coverage_transaction_changes
+
+                def observe_changes(*args, **kwargs):
+                    prepared.extend(kwargs["prepared_auxiliary"])
+                    return original_changes(*args, **kwargs)
+
+                try:
+                    # The fixture supplies only the already-authenticated root6
+                    # boundary; real selection, SQLite rows, digests and replay
+                    # remain exercised. Migration-owner tests prove that boundary.
+                    with patch.object(store, "_root6_start_project_commit_for_exact_envelope",
+                                      return_value=3 if retained_root5 else 0) as boundary, \
+                         patch.object(store, "_validated_transition_journal_chain", side_effect=AssertionError("reloaded audit history")), \
+                         patch.object(store, "_capture_coverage_transaction_changes", observe_changes):
+                        self.assertEqual(tuple(projection.iter_capture_projection_occurrences(
+                            connection, project_id="p", source_project_commit=3)), ())
+                        boundary.assert_called_once_with(connection, project_id="p")
+                        self.assertEqual(len(prepared), 1)
+                        self.assertEqual(prepared[0].values, authored)
+                        # Neither the other generation's column interpretation
+                        # nor an arbitrary digest is accepted as a fallback.
+                        other = ({**authored, "project_commit_no": None} if retained_root5 else
+                                 {key: value for key, value in authored.items() if key != "project_commit_no"})
+                        for wrong_digest in (store._row_digest(table.value, other), "f" * 64):
+                            reference["row_digest"] = wrong_digest
+                            with self.assertRaisesRegex(store.WorkspaceIntegrityError, "source differs from exact journal"):
+                                tuple(projection.iter_capture_projection_occurrences(
+                                    connection, project_id="p", source_project_commit=3))
+                finally:
+                    store._ACTIVE_AUDIT_JOURNAL_INDEX.reset(token)
+
     def test_replay_emits_only_distinct_projections_and_covers_late_terminal_crossing(self) -> None:
-        connection = object()
+        connection = sqlite3.connect(":memory:")
+        connection.row_factory = sqlite3.Row
+        self.addCleanup(connection.close)
+        connection.execute("CREATE TABLE workspace_metadata(singleton INTEGER, project_id TEXT, root_digest_version INTEGER)")
+        connection.execute("INSERT INTO workspace_metadata VALUES(1,'p',6)")
         scope = {"mission_id": "m", "capture_id": "c", "artifact_ordinal": 0}
         row = lambda table, values: SimpleNamespace(table=table, values=values)
         event_rows = {
@@ -190,14 +255,22 @@ class CaptureOccurrenceReplayTests(unittest.TestCase):
         }
         deltas = {1: ((scope, 0, True),), 5: ((scope, 1, False),), 6: ((scope, 1, False),),
                   7: ((scope, -1, False),), 8: ((scope, -1, False),)}
-        journals = tuple(SimpleNamespace(row={"project_commit_no": i}, evidence_head_advances=(i,)) for i in range(1, 10))
+        journals = tuple(SimpleNamespace(row={"project_commit_no": i, "command_kind": "fixture"}, evidence_head_advances=(i,)) for i in range(1, 10))
+        selected_specs = []
+
+        def event_rows_at(_connection, journal, *, auxiliary_specs):
+            selected_specs.append(auxiliary_specs)
+            return event_rows[journal.row["project_commit_no"]]
+
         token = store._ACTIVE_AUDIT_JOURNAL_INDEX.set(SimpleNamespace(connection=connection, journals=journals))
         try:
-            with patch.object(projection, "_journal_rows", side_effect=lambda _c, j: event_rows[j.row["project_commit_no"]]), \
+            with patch.object(projection, "_journal_rows", side_effect=event_rows_at), \
+                 patch.object(store, "_root6_start_project_commit_for_exact_envelope", return_value=0) as boundary, \
                  patch.object(projection, "_capture", return_value=(capture(), 1)), \
                  patch.object(store, "_capture_coverage_transaction_changes", side_effect=lambda _c, **kw: deltas.get(kw["prepared_head_advances"][0], ())):
                 history = tuple(projection.iter_capture_projection_occurrences(connection, project_id="p", source_project_commit=9))
                 current = tuple(projection.iter_capture_projection_occurrences(connection, project_id="p", source_project_commit=9, revision_scope="current_at_cut"))
+                self.assertEqual(boundary.call_count, 2)
         finally:
             store._ACTIVE_AUDIT_JOURNAL_INDEX.reset(token)
         self.assertEqual([s.origin_commit for s in history], [1, 2, 3, 4, 5, 8])
@@ -206,6 +279,8 @@ class CaptureOccurrenceReplayTests(unittest.TestCase):
         self.assertFalse(history[3].inventory_metadata["capture_descriptor"]["failed_interval_or_late_output"])
         self.assertTrue(all(s.source_origin_commit == 1 for s in history))
         self.assertTrue(all(s.reference["revision"] == 0 for s in history))
+        self.assertEqual(len(selected_specs), 18)
+        self.assertTrue(all(spec is store._ROOT6_AUXILIARY_SPECS for spec in selected_specs))
 
 
 if __name__ == "__main__":

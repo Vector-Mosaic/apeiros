@@ -1445,31 +1445,11 @@ def _open_sealed_quiesced_store_root6_source(
 ) -> WorkspaceStore:
     """Authenticate one already-sealed replay source without enabling writes."""
 
-    _require_standalone_sqlite(paths.database, location="Store root6 live source")
-    store = WorkspaceStore(paths, DOT6_PROJECT_ID)
-    connection = open_immutable_snapshot_connection(paths.database)
-    try:
-        store.verify_integrity(
-            _connection_override=connection,
-            _allow_sealed_delete=True,
-        )
-    finally:
-        connection.close()
-    metadata = dict(store.read_metadata())
-    if (
-        str(metadata["lifecycle"]) != RecoveryLifecycle.QUIESCED.value
-        or metadata["current_writer_epoch"] is not None
-    ):
-        raise ValueError(
-            "sealed Store root6 replay requires the exact quiesced source"
-        )
-    MissionInterface(
-        store=store,
-        cas=EvidenceCAS(store.paths),
-        expected_mission_id=mission_id,
+    _store_root6_sealed_runtime_facts(
+        paths=paths,
+        mission_id=mission_id,
     )
-    _require_standalone_sqlite(paths.database, location="Store root6 live source")
-    return store
+    return WorkspaceStore(paths, DOT6_PROJECT_ID)
 
 
 def _quiesce_and_seal_store_root6_source(
@@ -1489,14 +1469,15 @@ def _quiesce_and_seal_store_root6_source(
             cas=EvidenceCAS(store.paths),
             expected_mission_id=mission_id,
         )
+        metadata = dict(store.read_metadata())
     elif initial_journal_mode == "delete":
-        store = _open_sealed_quiesced_store_root6_source(
+        metadata, sealed_logical_sha256 = _store_root6_sealed_runtime_facts(
             paths=paths,
             mission_id=mission_id,
         )
+        store = WorkspaceStore(paths, DOT6_PROJECT_ID)
     else:
         raise ValueError("Store root6 source has an unsupported journal mode")
-    metadata = dict(store.read_metadata())
     if (
         int(metadata["schema_version"]) != source_schema
         or int(metadata["root_digest_version"]) != source_root
@@ -1505,6 +1486,10 @@ def _quiesce_and_seal_store_root6_source(
         raise ValueError(
             f"Store root6 prerequisites require the exact schema{source_schema}/root{source_root} Mission source"
         )
+    if initial_journal_mode == "delete":
+        # The sealed owner has already checked this exact quiesced snapshot,
+        # including Mission identity. Ordinary Store reads remain WAL-only.
+        return store, metadata, sealed_logical_sha256
     lifecycle = str(metadata["lifecycle"])
     current_writer_epoch = metadata["current_writer_epoch"]
     if (lifecycle == RecoveryLifecycle.ACTIVE.value) != (
@@ -1531,8 +1516,6 @@ def _quiesce_and_seal_store_root6_source(
             "Store root6 prerequisites require the current writer or its exact quiesced replay"
         )
 
-    if initial_journal_mode == "wal":
-        store.verify_integrity()
     sealed_metadata = dict(store.read_metadata())
     if (
         str(sealed_metadata["lifecycle"]) != RecoveryLifecycle.QUIESCED.value
@@ -1570,8 +1553,12 @@ def _quiesce_and_seal_store_root6_source(
         os.fsync(stream.fileno())
     _fsync_directory(paths.root)
 
-    final_metadata = dict(store.read_metadata())
-    sealed_logical_sha256 = _read_only_logical_digest(paths.database)
+    # Perform the existing full audit once, on the resulting sealed image.
+    # Its metadata and Mission proof remain on that same immutable connection.
+    final_metadata, sealed_logical_sha256 = _store_root6_sealed_runtime_facts(
+        paths=paths,
+        mission_id=mission_id,
+    )
     if (
         final_metadata != sealed_metadata
         or sealed_logical_sha256 != logical_sha256
@@ -1741,7 +1728,8 @@ def _run_owner_prepare_store_root6_prerequisites(
                 target.path / target.manifest.sqlite_relative_path
             )
             != migration.post_logical_sha256
-            or dict(store.read_metadata()) != live_metadata
+            # The logical digest includes every workspace_metadata field;
+            # do not reopen this sealed source through an ordinary WAL read.
             or _read_only_logical_digest(paths.database) != live_logical_sha256
             or _sqlite_journal_mode(paths.database) != "delete"
             or _sqlite_journal_mode(

@@ -1103,6 +1103,11 @@ class RhMissionCliTests(unittest.TestCase):
                     return_value=target_release_sha,
                 ),
                 patch.object(TOOL, "REPO_ROOT", target_release_root),
+                patch.object(
+                    TOOL,
+                    "_store_root6_sealed_runtime_facts",
+                    wraps=TOOL._store_root6_sealed_runtime_facts,
+                ) as source_sealed_facts,
             ):
                 first = TOOL._run_owner_prepare_store_root6_prerequisites(
                     SimpleNamespace(request=str(request_path)), options
@@ -1116,6 +1121,12 @@ class RhMissionCliTests(unittest.TestCase):
                     SimpleNamespace(request=str(request_path)), options
                 )
 
+            self.assertEqual(source_sealed_facts.call_count, 2)
+            for call in source_sealed_facts.call_args_list:
+                self.assertEqual(call.args, ())
+                self.assertEqual(call.kwargs, {
+                    "paths": fixture.paths, "mission_id": TOOL.DOT6_MISSION_ID,
+                })
             self.assertEqual(replay, first)
             self.assertEqual(first["status"], "prepared")
             self.assertEqual(first["source_schema_version"], source_schema)
@@ -1173,7 +1184,13 @@ class RhMissionCliTests(unittest.TestCase):
                     source_portable.checkpoint_project_commit,
                 ),
             )
-            live = fixture.store.read_metadata()
+            if source_root == 6:
+                with self.assertRaises(TOOL.WorkspaceIntegrityError):
+                    fixture.store.read_metadata()
+            # Inspect the sealed source's exact metadata without pretending an
+            # ordinary root6 Store read acquired continuing sealed-read authority.
+            with fixture.store.snapshot_connection() as connection:
+                live = dict(fixture.store._metadata(connection))
             self.assertEqual(live["schema_version"], source_schema)
             self.assertEqual(live["root_digest_version"], source_root)
             self.assertEqual(live["lifecycle"], "quiesced")

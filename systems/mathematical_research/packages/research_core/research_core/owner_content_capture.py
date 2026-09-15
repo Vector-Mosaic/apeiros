@@ -353,7 +353,8 @@ class _ReplayCoverage:
         return affected
 
 
-def _journal_rows(connection: sqlite3.Connection, journal: Any) -> tuple[Any, ...]:
+def _journal_rows(connection: sqlite3.Connection, journal: Any, *,
+                  auxiliary_specs: Mapping[Any, Any]) -> tuple[Any, ...]:
     """Read exact relevant rows issued by one already authenticated journal."""
     from . import workspace_store as store
     relevant = {store.AuxiliaryTable.RAW_CAPTURE, store.AuxiliaryTable.RAW_CAPTURE_ARTIFACT,
@@ -365,7 +366,9 @@ def _journal_rows(connection: sqlite3.Connection, journal: Any) -> tuple[Any, ..
         table = store.AuxiliaryTable(ref["table"])
         if table not in relevant:
             continue
-        spec = store._AUXILIARY_SPECS[table]
+        if table not in auxiliary_specs:
+            _integrity("Capture occurrence replay source has no write-time row contract")
+        spec = auxiliary_specs[table]
         primary = ref["primary_key"]
         row = connection.execute(f"SELECT * FROM {table.value} WHERE " +
             " AND ".join(f"{column}=?" for column in primary), tuple(primary.values())).fetchone()
@@ -395,6 +398,21 @@ def iter_capture_projection_occurrences(
     audit = store._ACTIVE_AUDIT_JOURNAL_INDEX.get()
     journals = (audit.journals if audit is not None and audit.connection is connection
                 else store._validated_transition_journal_chain(connection, project_id=project_id))
+    metadata = connection.execute(
+        "SELECT project_id,root_digest_version FROM workspace_metadata WHERE singleton=1"
+    ).fetchone()
+    if metadata is None or str(metadata["project_id"]) != project_id:
+        _integrity("Capture occurrence replay lost its exact Store project")
+    root_version = int(metadata["root_digest_version"])
+    current_specs = (store._ROOT6_AUXILIARY_SPECS if root_version == 6 else
+                     store._ROOT5_AUXILIARY_SPECS if root_version == 5 else
+                     store._ROOT4_AUXILIARY_SPECS)
+    # Resolve the authenticated generation boundaries once for this whole-history
+    # operation, not once per journal. A schema10-added NULL Evidence pointer is
+    # not part of an older root5 row's authenticated bytes.
+    root5_cutover = store._root5_auxiliary_cutover_project_commit(journals)
+    root6_start = (store._root6_start_project_commit_for_exact_envelope(
+        connection, project_id=project_id) if root_version == 6 else None)
     captures: dict[str, tuple[Mapping[str, Any], int]] = {}
     epoch_captures: dict[tuple[str, str], set[str]] = {}
     mission_origins: dict[str, list[tuple[int, str]]] = {}
@@ -408,7 +426,11 @@ def iter_capture_projection_occurrences(
         commit = int(journal.row["project_commit_no"])
         if commit > source_project_commit:
             break
-        rows = _journal_rows(connection, journal)
+        auxiliary_specs = store._auxiliary_specs_for_journal(
+            journal, current_root_digest_version=root_version, current_specs=current_specs,
+            root5_cutover_project_commit=root5_cutover, root6_start_project_commit=root6_start,
+        )
+        rows = _journal_rows(connection, journal, auxiliary_specs=auxiliary_specs)
         changes = store._capture_coverage_transaction_changes(connection,
             project_id=project_id, prepared_auxiliary=rows,
             prepared_head_advances=journal.evidence_head_advances)
