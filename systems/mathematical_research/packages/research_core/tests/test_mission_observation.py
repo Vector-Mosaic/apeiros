@@ -28,6 +28,144 @@ REPO_ROOT = PACKAGE_ROOT.parents[3]
 SCHEMA_PATH = REPO_ROOT / "systems/mathematical_research/contracts/schemas/mission_observation.v1.schema.json"
 
 
+def _retained_seed_paths(scratch_root, expected):
+    """Fixed staging-only probe layout; admission remains with the root controller."""
+    from research_core.workspace_recovery import derive_staging_portable_migration_operation_id
+
+    if not isinstance(expected, dict) or set(expected) != {
+        "source_generation_id", "source_backup_id", "source_manifest_sha256",
+        "source_release_sha", "candidate_release_sha",
+    }:
+        raise ValueError("retained seed probe requires exact authenticated source metadata")
+    root = Path(scratch_root)
+    if not root.is_absolute() or root != root.resolve(strict=True):
+        raise ValueError("retained seed probe requires its exact absolute scratch root")
+    operation = derive_staging_portable_migration_operation_id(
+        source_generation_id=expected["source_generation_id"],
+        mission_id="mission.example.rh.fixture6",
+        source_backup_id=expected["source_backup_id"],
+        source_manifest_sha256=expected["source_manifest_sha256"],
+        source_release_sha=expected["source_release_sha"],
+        migration_executor_release_sha=expected["candidate_release_sha"],
+        source_schema_version=10,
+    )
+    return (
+        root / "research-staging" / "imports" / operation / "backups" / expected["source_backup_id"],
+        root / "authority" / expected["source_release_sha"],
+        root / "research-staging" / "workspaces" / "mission.example.rh.fixture6",
+        operation,
+    )
+
+
+def _retained_source_selection(source_path):
+    """Navigate one already authenticated immutable seed; no all-owner fallback.
+
+    This SQL is fixture selection, not permission or integrity authority. Both
+    ordinary exact retrieval and the cut-aware observer subsequently authenticate
+    the selected revision and its complete recorded relation at their owners.
+    """
+    from research_core.json_support import canonical_json_bytes
+    from research_core.workspace_schema import open_immutable_snapshot_connection
+
+    connection = open_immutable_snapshot_connection(source_path / "workspace.sqlite3")
+    try:
+        row = connection.execute(
+            "SELECT evidence_id, evidence_revision, source_ordinal, capture_id, "
+            "artifact_ordinal, exact_scope_json FROM evidence_capture_source "
+            "ORDER BY evidence_id, evidence_revision, source_ordinal LIMIT 1"
+        ).fetchone()
+        if row is None:
+            raise AssertionError("retained seed has no supporting source relation")
+        evidence = connection.execute(
+            "SELECT subtype, subject_json, payload_digest FROM evidence_item_revision "
+            "WHERE evidence_id = ? AND revision = ?",
+            (row["evidence_id"], row["evidence_revision"]),
+        ).fetchone()
+        if (evidence is None or evidence["subtype"] != "evidence_meaning"
+                or json.loads(evidence["subject_json"]).get("mission_id") != "mission.example.rh.fixture6"):
+            raise AssertionError("first retained source does not select ordinary Mission Evidence")
+        artifact = connection.execute(
+            "SELECT artifact.blob_sha256, blob.byte_length FROM raw_capture_artifact AS artifact "
+            "JOIN blob ON blob.sha256 = artifact.blob_sha256 "
+            "WHERE artifact.capture_id = ? AND artifact.ordinal = ?",
+            (row["capture_id"], row["artifact_ordinal"]),
+        ).fetchone()
+        if artifact is None:
+            raise AssertionError("selected retained source has no exact artifact identity")
+        sources = tuple({
+            "source_ordinal": int(item["source_ordinal"]),
+            "capture_id": str(item["capture_id"]),
+            "artifact_ordinal": int(item["artifact_ordinal"]),
+            "exact_scope": json.loads(item["exact_scope_json"]),
+        } for item in connection.execute(
+            "SELECT source_ordinal, capture_id, artifact_ordinal, exact_scope_json "
+            "FROM evidence_capture_source WHERE evidence_id = ? AND evidence_revision = ? "
+            "ORDER BY source_ordinal", (row["evidence_id"], row["evidence_revision"]),
+        ))
+        selected = {
+            "evidence_id": str(row["evidence_id"]),
+            "evidence_revision": int(row["evidence_revision"]),
+            "payload_sha256": str(evidence["payload_digest"]),
+            "source_ordinal": int(row["source_ordinal"]),
+            "capture_id": str(row["capture_id"]),
+            "artifact_ordinal": int(row["artifact_ordinal"]),
+            "scope_sha256": hashlib.sha256(canonical_json_bytes(json.loads(row["exact_scope_json"]))).hexdigest(),
+        }
+        return selected, sources, {
+            "sha256": str(artifact["blob_sha256"]),
+            "byte_length": int(artifact["byte_length"]),
+        }
+    finally:
+        connection.close()
+
+
+def prepare_retained_seed_evidence_source(*, scratch_root, expected):
+    """Migrate the admitted real seed, then import once into a disposable root.
+
+    Only the fixed staging verifier calls this helper. It does not fabricate
+    scientific records or reinterpret a synthetic fixture as retained history.
+    Setup and observation are separate sandbox invocations, so the latter does
+    not retain permission to write migration/import parents or source material.
+    """
+    from research_core.workspace_recovery import (
+        import_portable_backup_to_staging, migrate_portable_backup_to_staging,
+    )
+
+    source, authority, target, operation = _retained_seed_paths(scratch_root, expected)
+    if target.exists() or target.is_symlink():
+        raise AssertionError("retained seed probe requires one fresh staging target")
+    migrated = migrate_portable_backup_to_staging(
+        backup_directory=source,
+        source_generation_id=expected["source_generation_id"],
+        migration_operation_id=operation,
+        migration_executor_release_sha=expected["candidate_release_sha"],
+        mission_id="mission.example.rh.fixture6",
+        expected_backup_id=expected["source_backup_id"],
+        expected_manifest_sha256=expected["source_manifest_sha256"],
+        installed_release_root=authority,
+        installed_release_sha=expected["source_release_sha"],
+    )
+    # The migration owner has fully authenticated this exact frozen input.
+    selected, _, _ = _retained_source_selection(source)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    imported = import_portable_backup_to_staging(
+        backup_directory=migrated.backup.path, target_root=target,
+        installed_release_root=authority,
+        installed_release_sha=expected["source_release_sha"],
+        mission_id="mission.example.rh.fixture6",
+        expected_backup_id=migrated.backup.manifest.backup_id,
+        expected_manifest_sha256=migrated.backup.manifest.manifest_sha256,
+    )
+    if (imported.status != "staging_imported_quiesced" or imported.mission_mutations != 0
+            or imported.provider_effect or imported.canonical_effect != "none"):
+        raise AssertionError("retained seed preparation did not preserve its staging boundary")
+    return {
+        "schema_version": "mathematical_research.retained_seed_evidence_source_setup.v1",
+        "status": "prepared", "migration": migrated.to_payload(),
+        "import": imported.to_payload(), "selected": selected,
+    }
+
+
 class MissionObservationTests(unittest.TestCase):
     setUpClass = classmethod(fixtures.DirectMissionInterfaceTests.setUpClass.__func__)
     setUp = fixtures.DirectMissionInterfaceTests.setUp
@@ -484,6 +622,229 @@ def producer_observation_fixture():
         }
     finally:
         fixture.doCleanups()
+
+
+def verify_retained_seed_evidence_source(*, scratch_root, expected, prepared):
+    """Prove one real retained relation through ordinary reads and private CLI.
+
+    This observes the controller-admitted, already migrated/imported disposable
+    root. The ordinary comparison invokes the exact-read owner, not public root
+    authorization. The CLI proof is a real separate process with file transport;
+    neither path starts an executive, claims a writer, or widens source access.
+    Only closed identities, counts, hashes, and outcome facts leave this helper.
+    """
+    import re
+    import secrets
+    import subprocess
+
+    from research_core.evidence_store import EvidenceCAS
+    from research_core.executive_orientation import semantic_owner_document
+    from research_core.json_support import canonical_json_bytes, loads_strict_json_bytes
+    from research_core.mission_interface import MissionInterface
+    from research_core.mission_retrieval import _exact_read
+
+    def require(condition, code):
+        if not condition:
+            raise AssertionError(f"retained_seed_probe_{code}")
+
+    def safe_code(value):
+        return value if isinstance(value, str) and re.fullmatch(r"[a-z0-9_]{1,96}", value) else "unclassified"
+
+    source, authority, target, operation = _retained_seed_paths(scratch_root, expected)
+    require(isinstance(prepared, dict) and set(prepared) == {
+        "schema_version", "status", "migration", "import", "selected",
+    }, "setup_shape")
+    require(prepared["schema_version"] == "mathematical_research.retained_seed_evidence_source_setup.v1"
+        and prepared["status"] == "prepared", "setup_status")
+    migration, imported = prepared["migration"], prepared["import"]
+    require(isinstance(migration, dict) and isinstance(imported, dict), "setup_reports")
+    source_report, migrated_report = migration["source"], migration["migrated"]
+    require(migration["schema_version"] == "mathematical_research.staging_portable_migration_report.v3"
+        and migration["status"] == "staging_migrated_side_by_side"
+        and migration["source_generation_id"] == expected["source_generation_id"]
+        and migration["source_release_sha"] == expected["source_release_sha"]
+        and migration["migration_executor_release_sha"] == expected["candidate_release_sha"]
+        and migration["migration_operation_id"] == operation
+        and source_report["backup_id"] == expected["source_backup_id"]
+        and source_report["manifest_sha256"] == expected["source_manifest_sha256"]
+        and (source_report["schema_version"], source_report["root_digest_version"],
+             migrated_report["schema_version"], migrated_report["root_digest_version"]) == (10, 6, 11, 6),
+        "setup_source_binding")
+    require(imported["status"] == "staging_imported_quiesced"
+        and imported["project_id"] == "project.riemann_hypothesis"
+        and imported["mission_id"] == "mission.example.rh.fixture6"
+        and imported["backup_id"] == migrated_report["backup_id"]
+        and imported["source_manifest_sha256"] == migrated_report["manifest_sha256"]
+        and imported["source_database_sha256"] == migrated_report["database_sha256"]
+        and imported["writer_lifecycle"] == "quiesced", "setup_import_binding")
+    for report in (migration, imported):
+        require(report["mission_mutations"] == 0 and report["provider_effect"] is False
+            and report["canonical_effect"] == "none", "setup_effect_boundary")
+
+    # The setup owner already performed complete source authentication. Rebind
+    # this second process to those frozen database bytes before exact SQL
+    # selection; do not repeat a whole-source semantic audit or inventory.
+    source_digest = hashlib.sha256()
+    with (source / "workspace.sqlite3").open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            source_digest.update(block)
+    require(source_digest.hexdigest() == source_report["database_sha256"], "source_database_changed")
+    selected, sources, original_artifact = _retained_source_selection(source)
+    require(selected == prepared["selected"] and len(sources) > 0, "source_selection_changed")
+    navigation = {
+        "schema_version": "mathematical_research.evidence_source_navigation.v1",
+        "relation": "recorded_capture_scopes",
+        "items": [{"ordinal": item["source_ordinal"],
+            "handle": f"capture-artifact:{item['capture_id']}#{item['artifact_ordinal']}",
+            "exact_scope": item["exact_scope"]} for item in sources],
+    }
+    chosen = next((item for item in sources if item["source_ordinal"] == selected["source_ordinal"]), None)
+    require(chosen is not None and chosen["capture_id"] == selected["capture_id"]
+        and chosen["artifact_ordinal"] == selected["artifact_ordinal"]
+        and hashlib.sha256(canonical_json_bytes(chosen["exact_scope"])).hexdigest() == selected["scope_sha256"],
+        "source_scope_binding")
+    evidence_handle = f"evidence:{selected['evidence_id']}@{selected['evidence_revision']}"
+    artifact_handle = f"capture-artifact:{selected['capture_id']}#{selected['artifact_ordinal']}"
+    reference = {"kind": "evidence", "identity": selected["evidence_id"],
+        "revision": selected["evidence_revision"], "payload_sha256": selected["payload_sha256"]}
+    interface = MissionInterface.open(target, "project.riemann_hypothesis", "mission.example.rh.fixture6",
+        canonical_repo_root=authority)
+    store, cas = interface._store, EvidenceCAS(interface._store.paths)
+    before = deep_thaw(store.read_metadata())
+    require((before["schema_version"], before["root_digest_version"]) == (11, 6)
+        and before["lifecycle"] == "quiesced" and before["current_writer_epoch"] is None
+        and before["root_identity"] == imported["target_root_identity"]
+        and before["current_project_commit"] == imported["project_commit"]
+        and before["current_root_digest"] == imported["project_root_digest"], "workspace_setup_changed")
+    with store.direct_recovery_read_scope():
+        exact = _exact_read(interface, evidence_handle)
+        require(exact["status"] == "readable" and exact["id"] == evidence_handle, "ordinary_exact_unavailable")
+        ordinary_document = loads_strict_json_bytes(exact["readable_content"].encode("utf-8"))
+        meaning = deep_thaw(store.read_evidence_meaning_revision(selected["evidence_id"], selected["evidence_revision"]))
+        require(meaning["payload_digest"] == selected["payload_sha256"]
+            and tuple(meaning["sources"]) == sources, "ordinary_source_changed")
+        owner_document = semantic_owner_document("evidence", meaning["record"])
+        owner_document["source_navigation"] = navigation
+        require(ordinary_document == owner_document, "ordinary_owner_document_differs")
+    evidence_bytes = canonical_json_bytes(owner_document)
+    artifact_arguments = {"cas": cas, "mission_id": "mission.example.rh.fixture6",
+        "capture_id": selected["capture_id"], "artifact_ordinal": selected["artifact_ordinal"]}
+    descriptor, artifact_bytes = store.read_raw_capture_artifact_bytes(**artifact_arguments)
+    artifact_sha256 = hashlib.sha256(artifact_bytes).hexdigest()
+    # The oracle comes from the authenticated original SQLite image, not the
+    # same derivative reader used by the observed path. A shared wrong-artifact
+    # selection must not make both sides of the roundtrip falsely agree.
+    require(descriptor["blob_sha256"] == artifact_sha256 == original_artifact["sha256"]
+        and len(artifact_bytes) == original_artifact["byte_length"], "artifact_original_identity")
+    key = secrets.token_hex(32)
+    validator = Draft7Validator(json.loads(SCHEMA_PATH.read_text(encoding="utf-8")))
+
+    def observe(request):
+        with tempfile.TemporaryDirectory(prefix="retained-seed-observe-") as temporary:
+            request_path, response_path = Path(temporary) / "request.json", Path(temporary) / "response.json"
+            request_path.write_bytes(canonical_json_bytes({
+                "schema_version": "mathematical_research.mission_host_bridge_request.v1",
+                "action": "observe_mission",
+                "binding": {"project_id": "project.riemann_hypothesis", "mission_id": "mission.example.rh.fixture6"},
+                "payload": {"request": request, "cursor_mac_key": key,
+                    "canonical_source": {"repo_root": str(authority), "release_sha": expected["source_release_sha"]}},
+            }))
+            executed = subprocess.run([sys.executable, str(REPO_ROOT / "scripts/tools/rh_mission.py"),
+                "host-bridge", "--workspace-root", str(target), "--project-id", "project.riemann_hypothesis",
+                "--mission-id", "mission.example.rh.fixture6", "--request", str(request_path),
+                "--response", str(response_path), "--format", "json"],
+                cwd=REPO_ROOT, capture_output=True, check=False)
+            if executed.returncode != 0:
+                code = "no_response"
+                if response_path.is_file():
+                    try:
+                        failure = loads_strict_json_bytes(response_path.read_bytes())
+                        errors = failure.get("errors") if isinstance(failure, dict) else None
+                        if isinstance(errors, list) and errors and isinstance(errors[0], dict):
+                            code = safe_code(errors[0].get("code"))
+                    except (TypeError, ValueError, UnicodeError):
+                        code = "invalid_response"
+                raise AssertionError(f"retained_seed_probe_cli_exit_{executed.returncode}"
+                    f"_{code}_stdout_bytes_{len(executed.stdout)}_stderr_bytes_{len(executed.stderr)}")
+            require(executed.stdout == b"" and executed.stderr == b"", "cli_unexpected_output")
+            response_bytes = response_path.read_bytes()
+            require(key.encode("ascii") not in response_bytes, "cli_key_echo")
+            try:
+                envelope = loads_strict_json_bytes(response_bytes)
+            except (TypeError, ValueError, UnicodeError):
+                raise AssertionError("retained_seed_probe_cli_invalid_json") from None
+            require(isinstance(envelope, dict) and envelope.get("status") == "ok"
+                and envelope.get("errors") == [], "cli_error_envelope")
+            result = envelope["data"]
+            require(validator.is_valid(result), "cli_observation_schema")
+            require(result["operation"] == request["operation"]
+                and result["state"] == "present" and len(result["items"]) == 1,
+                f"cli_observation_{safe_code(result['state'])}_{safe_code(result['reason'])}")
+            return result
+
+    current = observe({"operation": "current_decision"})
+    binding = current["source_binding"]
+    require(binding["root_identity"] == before["root_identity"]
+        and binding["project_commit"] == before["current_project_commit"]
+        and binding["root_digest"] == before["current_root_digest"], "cli_source_cut")
+
+    def verify_pages(handle, expected_bytes, *, source_relation=None):
+        offset, pages = 0, 0
+        total_digest = hashlib.sha256()
+        expected_digest = hashlib.sha256(expected_bytes).hexdigest()
+        while True:
+            request = {"operation": "exact_record", "handle": handle, "source_binding": binding,
+                "offset_bytes": offset, "max_bytes": 65536}
+            if source_relation is not None:
+                request.update(source_evidence=evidence_handle, source_ordinal=selected["source_ordinal"])
+            result = observe(request)
+            require(result["source_binding"] == binding, "cli_page_cut_changed")
+            page = result["items"][0]
+            try:
+                raw = base64.b64decode(page["content_base64"], validate=True)
+            except (TypeError, ValueError):
+                raise AssertionError("retained_seed_probe_cli_invalid_page_encoding") from None
+            require(page["handle"] == handle and page["offset_bytes"] == offset
+                and page["total_bytes"] == len(expected_bytes) and page["returned_bytes"] == len(raw)
+                and page["sha256"] == expected_digest and page["page_sha256"] == hashlib.sha256(raw).hexdigest()
+                and raw == expected_bytes[offset:offset + 65536], "cli_page_bytes_differ")
+            require(page["source_relation"] == source_relation, "cli_page_source_relation")
+            if source_relation is None:
+                require(page["reference"] == reference and page["trust_class"] == "semantic_owner_projection",
+                    "cli_evidence_reference")
+            else:
+                require(page["reference"] == {"capture_id": selected["capture_id"],
+                    "artifact_ordinal": selected["artifact_ordinal"], "blob_sha256": artifact_sha256}
+                    and page["trust_class"] == "untrusted_raw_material", "cli_artifact_reference")
+            pages += 1
+            offset += len(raw)
+            total_digest.update(raw)
+            expected_next = offset if offset < len(expected_bytes) else None
+            require(page["next_offset_bytes"] == expected_next, "cli_page_extent")
+            if expected_next is None:
+                break
+        require(offset == len(expected_bytes) and total_digest.hexdigest() == expected_digest, "cli_complete_extent")
+        return pages
+
+    verify_pages(evidence_handle, evidence_bytes)
+    artifact_pages = verify_pages(artifact_handle, artifact_bytes, source_relation={
+        "evidence_reference": reference, "source_ordinal": selected["source_ordinal"],
+        "exact_scope": chosen["exact_scope"],
+    })
+    after_descriptor, after_bytes = store.read_raw_capture_artifact_bytes(**artifact_arguments)
+    require(len(after_bytes) == len(artifact_bytes) and hashlib.sha256(after_bytes).hexdigest() == artifact_sha256
+        and after_descriptor["blob_sha256"] == artifact_sha256, "artifact_changed")
+    require(deep_thaw(store.read_metadata()) == before, "workspace_metadata_changed")
+    return {
+        "schema_version": "mathematical_research.retained_seed_evidence_source_probe.v1",
+        "status": "verified", "selected": selected, "source_count": len(sources),
+        "source_navigation_sha256": hashlib.sha256(canonical_json_bytes(navigation)).hexdigest(),
+        "artifact_sha256": artifact_sha256, "artifact_bytes": len(artifact_bytes),
+        "artifact_pages": artifact_pages, "ordinary_exact_owner_equal": True,
+        "host_exact_evidence_equal": True, "host_source_bytes_equal": True,
+        "workspace_metadata_unchanged": True, "mission_mutations": 0,
+        "provider_effect": False, "canonical_effect": "none",
+    }
 
 
 if __name__ == "__main__":
