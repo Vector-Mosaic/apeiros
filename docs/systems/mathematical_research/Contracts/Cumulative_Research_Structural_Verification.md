@@ -16,6 +16,8 @@ operations and the final workstream disposition. Workers share the checkout and 
 preserve all source and unrelated changes. A review finding is not authority
 to repair it or expand the workstream.
 
+[Private operational or separate-project material omitted.]
+
 ## Required assignment
 
 Each item supplies `unit`, `source_commit`, and `source_paths`; a staging item

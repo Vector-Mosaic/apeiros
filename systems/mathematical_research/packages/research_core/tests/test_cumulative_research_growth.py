@@ -112,7 +112,7 @@ def _measure(operation, *, routine=True):
     connect = sqlite3.connect
     source_read = access_module.read_authenticated_source
     typed_validation = store_module._validate_typed_revision_row
-    posting_decode = index_module._posting_from_value
+    posting_validation = index_module._validate_posting_value
     context_hash = context_module._sha256
 
     def metered_connect(*args, **kwargs):
@@ -134,7 +134,7 @@ def _measure(operation, *, routine=True):
 
     def metered_posting(*args, **kwargs):
         work.counts["posting_decode_or_validation_calls"] += 1
-        return posting_decode(*args, **kwargs)
+        return posting_validation(*args, **kwargs)
 
     def metered_hash(value):
         work.observe_context("context_owner_hash", value)
@@ -145,7 +145,9 @@ def _measure(operation, *, routine=True):
         stack.enter_context(mock.patch.object(sqlite3, "connect", metered_connect))
         stack.enter_context(mock.patch.object(access_module, "read_authenticated_source", metered_source))
         stack.enter_context(mock.patch.object(store_module, "_validate_typed_revision_row", metered_validation))
-        stack.enter_context(mock.patch.object(index_module, "_posting_from_value", metered_posting))
+        # Returned decoding and internal checks share one validation boundary;
+        # count each once even when no outward Posting copy is needed.
+        stack.enter_context(mock.patch.object(index_module, "_validate_posting_value", metered_posting))
         stack.enter_context(mock.patch.object(context_module, "_sha256", metered_hash))
         # Counts are deliberately separated by real call site. They must not be
         # summed and reported as distinct documents or physical allocated bytes.

@@ -300,6 +300,18 @@ class OwnerContentIndexTests(unittest.TestCase):
         descriptor = self._publish(self._entries("evidence.first", "a"))
         directory = self._body(descriptor["root_digest"])
         posting_digest = directory["value"]["root_digest"]
+        posting = self._body(posting_digest)
+        # Validation-only maintenance and returned decoding keep the same
+        # closed-shape, identity, then lexical-bound rejection order.
+        for changes, message in (
+            ({"extra": True, "positions": [-1]}, "owner content posting value has an unknown shape"),
+            ({"origin_commit": True, "positions": [1]}, "owner content posting identity, origin or positions are invalid"),
+            ({"positions": [1]}, "owner content positions exceed the casefolded field"),
+        ):
+            for validate in (index_module._validate_posting_value, index_module._posting_from_value):
+                with self.subTest(changes=changes, validate=validate.__name__):
+                    with self.assertRaisesRegex(ValueError, "^" + message + "$"):
+                        validate(tuple(posting["key"]), {**posting["value"], **changes}, tuple(posting["scope"]))
         corruptions = (
             ("negative position", lambda body: body["value"].update(positions=[-1])),
             ("duplicate position", lambda body: body["value"].update(positions=[0, 0])),
@@ -375,13 +387,14 @@ class OwnerContentIndexTests(unittest.TestCase):
     def test_descriptor_inventory_retains_owners_with_no_lexical_membership(self):
         entries = []
         for revision in (10, 1, 2):
-            entries.extend(index_module.entries_for_inventory(
-                project_id=PROJECT, mission_id=MISSION, revision_scope="retained_history",
-                variant="root", kind="evidence", owner_id="evidence.empty",
-                revision=revision, reference=f"evidence:evidence.empty@{revision}",
-                payload_digest=hashlib.sha256(str(revision).encode()).hexdigest(),
-                origin_commit=revision,
-            ))
+            with mock.patch.object(index_module, "_posting_from_value", side_effect=AssertionError("inventory validation constructed an outward Posting")):
+                entries.extend(index_module.entries_for_inventory(
+                    project_id=PROJECT, mission_id=MISSION, revision_scope="retained_history",
+                    variant="root", kind="evidence", owner_id="evidence.empty",
+                    revision=revision, reference=f"evidence:evidence.empty@{revision}",
+                    payload_digest=hashlib.sha256(str(revision).encode()).hexdigest(),
+                    origin_commit=revision,
+                ))
             self.assertEqual(self._entries("evidence.empty", "", revision=revision), ())
         descriptor = self._publish(entries)
         directory = index_module.inventory_directory_key(
@@ -393,6 +406,8 @@ class OwnerContentIndexTests(unittest.TestCase):
         self.assertEqual(self._keys(descriptor, "empty"), ())
         with self.assertRaisesRegex(ValueError, "inventory"):
             tuple(self._view(descriptor).search_field(self._prefix(), ""))
+        with self.assertRaisesRegex(ValueError, "^nonlexical postings cannot contain lexical positions$"):
+            self._view().apply_entries(additions=((directory, replace(entries[0][1], positions=(0,))),))
 
     def test_removals_require_exact_preimages_and_replacements_require_removal(self):
         entries = self._entries("evidence.first", "a")
@@ -425,11 +440,12 @@ class OwnerContentIndexTests(unittest.TestCase):
 
     def test_five_presence_predicates_preserve_bool_meaning_without_harvesting_prose(self):
         def presence(kind, document, revision=1):
-            return tuple(index_module.entries_for_presence(
-                project_id=PROJECT, mission_id=MISSION, kind=kind, owner_id=f"{kind}.first",
-                reference=f"{kind}:{kind}.first@{revision}", payload_digest=str(revision) * 64,
-                origin_commit=revision, document=document,
-            ))
+            with mock.patch.object(index_module, "_posting_from_value", side_effect=AssertionError("presence validation constructed an outward Posting")):
+                return tuple(index_module.entries_for_presence(
+                    project_id=PROJECT, mission_id=MISSION, kind=kind, owner_id=f"{kind}.first",
+                    reference=f"{kind}:{kind}.first@{revision}", payload_digest=str(revision) * 64,
+                    origin_commit=revision, document=document,
+                ))
 
         candidate = presence("candidate", {
             "obligations": ["one"], "gaps": "legacy truthy field",
@@ -462,23 +478,31 @@ class OwnerContentIndexTests(unittest.TestCase):
         self.assertEqual(len(tuple(self._view(descriptor).iter_entries())), 5)
 
     def test_input_and_returned_metadata_cannot_mutate_authenticated_cached_values(self):
-        directory, basic = self._entries("evidence.first", "a")[0]
+        with mock.patch.object(index_module, "_posting_from_value", side_effect=AssertionError("field validation constructed an outward Posting")):
+            directory, basic = self._entries("evidence.first", "a")[0]
         metadata = {"qualifications": ({"scope": ["fixed order", "π", -0.0, 1e-7]},)}
         supplied = replace(basic, metadata=metadata)
         mutation = self._view()
         serialized_nodes = []
+        serialized_metadata = []
 
         def encode(value):
             if (isinstance(value, dict) and value.get("domain") == index_module._DOMAIN
                     and value.get("kind") in {"posting", "directory"}):
                 serialized_nodes.append(value["kind"])
+            if isinstance(value, dict) and set(value) == {"qualifications"}:
+                serialized_metadata.append(value)
             return canonical_json_bytes(value)
 
-        with mock.patch.object(index_module, "canonical_json_bytes", side_effect=encode):
+        with mock.patch.object(index_module, "canonical_json_bytes", side_effect=encode), mock.patch.object(
+            index_module, "_posting_from_value", side_effect=AssertionError("maintenance constructed an outward Posting"),
+        ):
             mutation.apply_entries(additions=((directory, supplied),))
         self.assertEqual(serialized_nodes, ["posting", "directory"])
+        self.assertEqual(serialized_metadata, [])
         metadata["qualifications"][0]["scope"].append("caller-side mutation")
-        descriptor = mutation.persist()
+        with mock.patch.object(index_module, "_posting_from_value", side_effect=AssertionError("persistence validation constructed an outward Posting")):
+            descriptor = mutation.persist()
         for digest, (_kind, encoded) in self._rows().items():
             body = json.loads(encoded)
             self.assertEqual(encoded.encode("utf-8"), canonical_json_bytes(body))
@@ -489,6 +513,7 @@ class OwnerContentIndexTests(unittest.TestCase):
             view = self._view(descriptor)
             returned = view.posting(directory, basic.key)
         self.assertEqual(serialized_nodes, ["directory", "posting"])
+        self.assertEqual(len(serialized_metadata), 1)  # Only the returned defensive copy.
         expected = {"qualifications": [{"scope": ["fixed order", "π", -0.0, 1e-7]}]}
         self.assertEqual(returned.metadata, expected)
         returned.metadata["qualifications"][0]["scope"].append("result-side mutation")

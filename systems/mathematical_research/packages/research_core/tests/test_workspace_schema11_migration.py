@@ -38,6 +38,7 @@ from research_core.workspace_schema import (  # noqa: E402
     is_current_store_generation,
     is_direct_mission_generation,
     load_migrations,
+    open_snapshot_connection,
     registered_schema_contract,
     verify_schema,
     verify_schema_contract,
@@ -321,6 +322,7 @@ class Schema11MigrationTests(unittest.TestCase):
         plan = prepare_offline_migration(
             backup=source, target_schema_version=11, lifecycle=RecoveryLifecycle.QUIESCED,
         )
+        prior_audit = store_module._ACTIVE_AUDIT_JOURNAL_INDEX.get()
         for point in (
             "after_migration_statement", "after_schema_v11_owner_content_index",
             "before_migration_commit",
@@ -341,6 +343,7 @@ class Schema11MigrationTests(unittest.TestCase):
             outcome = json.loads((captured.exception.artifact / "attempt-0001.outcome.json").read_text())
             self.assertTrue(outcome["rollback_exact"])
             self.assertEqual(outcome["schema_version"], 10)
+            self.assertIs(store_module._ACTIVE_AUDIT_JOURNAL_INDEX.get(), prior_audit)
 
         def postcommit_fail(actual, details):
             if actual == "after_migration_commit_before_return":
@@ -351,13 +354,22 @@ class Schema11MigrationTests(unittest.TestCase):
                 plan=plan, backup=source, migration_id="schema11-postcommit",
                 actor="test.schema11", fault_hook=postcommit_fail,
             )
+        self.assertIs(store_module._ACTIVE_AUDIT_JOURNAL_INDEX.get(), prior_audit)
         result = execute_offline_migration(
             plan=plan, backup=source, migration_id="schema11-postcommit", actor="test.schema11",
         )
+        self.assertIs(store_module._ACTIVE_AUDIT_JOURNAL_INDEX.get(), prior_audit)
+        with closing(open_snapshot_connection(result.database)) as connection:
+            self.assertEqual(connection.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+            self.assertEqual(connection.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+            # Successful sealed reissue must not relax ordinary WAL admission.
+            with self.assertRaisesRegex(WorkspaceSchemaError, "not in WAL mode"):
+                verify_schema_contract(connection)
         migrated = rebackup_verified_offline_migration(
             source_backup=source, migration_result=result, backup_id="schema11-postcommit-backup",
             authority_repo_root=recovery_fixture.REPO_ROOT,
         )
+        self.assertIs(store_module._ACTIVE_AUDIT_JOURNAL_INDEX.get(), prior_audit)
         self.assertEqual(migrated.manifest.store.project_commit_id,
                          source.manifest.store.project_commit_id + 1)
         self.assertEqual(hashlib.sha256((source.path / "workspace.sqlite3").read_bytes()).hexdigest(),

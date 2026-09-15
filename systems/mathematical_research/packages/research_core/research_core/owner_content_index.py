@@ -136,7 +136,8 @@ class Posting:
         return dict(loads_strict_json_object(canonical_json_bytes(value)))
 
 
-def _posting_from_value(key: tuple[Any, ...], value: Mapping[str, Any], scope: DirectoryKey) -> Posting:
+def _validate_posting_value(key: tuple[Any, ...], value: Mapping[str, Any], scope: DirectoryKey) -> None:
+    """Validate a posting without allocating a discarded outward copy."""
     if set(value) != {
         "reference", "payload_digest", "origin_commit", "source_origin_commit",
         "positions", "field_length", "metadata",
@@ -167,9 +168,13 @@ def _posting_from_value(key: tuple[Any, ...], value: Mapping[str, Any], scope: D
             raise ValueError("owner content positions exceed the casefolded field")
     elif positions or value["field_length"] is not None:
         raise ValueError("nonlexical postings cannot contain lexical positions")
+
+
+def _posting_from_value(key: tuple[Any, ...], value: Mapping[str, Any], scope: DirectoryKey) -> Posting:
+    _validate_posting_value(key, value, scope)
     return Posting(
         key=key, reference=value["reference"], payload_digest=value["payload_digest"],
-        origin_commit=value["origin_commit"], positions=tuple(positions),
+        origin_commit=value["origin_commit"], positions=tuple(value["positions"]),
         field_length=value["field_length"], source_origin_commit=value["source_origin_commit"],
         metadata=loads_strict_json_object(canonical_json_bytes(value["metadata"])),
     )
@@ -187,7 +192,7 @@ def entries_for_inventory(
         (kind, owner_id, revision), reference, payload_digest, origin_commit,
         source_origin_commit=source_origin_commit, metadata=metadata or {},
     )
-    _posting_from_value(posting.key, posting.to_mapping(), directory)
+    _validate_posting_value(posting.key, posting.to_mapping(), directory)
     yield directory, posting
 
 
@@ -214,7 +219,7 @@ def entries_for_fields(
                 (kind, owner_id, revision), reference, payload_digest, origin_commit,
                 tuple(grams[gram]), len(content), source_origin_commit, metadata or {},
             )
-            _posting_from_value(posting.key, posting.to_mapping(), directory)
+            _validate_posting_value(posting.key, posting.to_mapping(), directory)
             yield directory, posting
 
 
@@ -232,7 +237,7 @@ def entries_for_presence(
                 (kind, owner_id), reference, payload_digest, origin_commit,
                 source_origin_commit=source_origin_commit, metadata=metadata or {},
             )
-            _posting_from_value(posting.key, posting.to_mapping(), directory)
+            _validate_posting_value(posting.key, posting.to_mapping(), directory)
             yield directory, posting
 
 
@@ -368,7 +373,7 @@ class OwnerContentIndex:
                     raise ValueError("directory value has invalid posting commitment")
             elif node.kind == "posting":
                 _validate_directory_key(node.scope)
-                _posting_from_value(node.key, node.value, node.scope)
+                _validate_posting_value(node.key, node.value, node.scope)
             else:
                 raise ValueError("unknown node kind")
             for child in (node.left, node.right):
@@ -580,7 +585,7 @@ class OwnerContentIndex:
             for directory, posting in entries:
                 _validate_directory_key(directory)
                 value = posting.to_mapping()
-                _posting_from_value(posting.key, value, directory)
+                _validate_posting_value(posting.key, value, directory)
                 entry = self._lookup(self.root_digest, "directory", (), directory)
                 root = None if entry is None else entry.value["root_digest"]
                 if entry is not None:

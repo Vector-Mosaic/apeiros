@@ -19118,15 +19118,21 @@ def _validated_schema_root_transition(
             raise WorkspaceIntegrityError("schema11 migration lacks its owner-content descriptor")
         expected_journal_body["owner_content_index"] = dict(validated_journal.owner_content_index)
         migration_source_token = None
-        if _precommit_schema_contract is not None:
+        if _precommit_schema_contract is not None or _verified_schema is not None:
+            # Source-cut classification needs the same exact target proof as
+            # the later audit, including committed DELETE-mode sealed images.
             migration_audit_index = _validated_journal_index(
                 connection, project_id=str(metadata["project_id"]),
                 validated_journals=validated_journals,
-                verified_schema=SchemaContractVerification(
-                    schema_version=target_schema,
-                    migration_digest=str(row["target_migration_set_digest"]),
-                    schema_object_digest=str(row["target_schema_object_digest"]),
-                    connection_profile=connection_profile(connection),
+                verified_schema=(
+                    _verified_schema
+                    if _verified_schema is not None
+                    else SchemaContractVerification(
+                        schema_version=target_schema,
+                        migration_digest=str(row["target_migration_set_digest"]),
+                        schema_object_digest=str(row["target_schema_object_digest"]),
+                        connection_profile=connection_profile(connection),
+                    )
                 ),
             )
             migration_source_token = _ACTIVE_AUDIT_JOURNAL_INDEX.set(migration_audit_index)
