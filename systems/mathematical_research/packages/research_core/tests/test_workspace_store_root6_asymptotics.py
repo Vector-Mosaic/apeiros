@@ -365,6 +365,13 @@ class _SqlWork:
     statements: list[str] = field(default_factory=list)
     vm_steps: int = 0
     elapsed_seconds: float = 0
+    retain_statements: bool = True
+    statement_count: int = 0
+
+    def trace(self, statement: str):
+        self.statement_count += 1
+        if self.retain_statements:
+            self.statements.append(statement)
 
     def progress(self):
         self.vm_steps += 100
@@ -372,19 +379,21 @@ class _SqlWork:
 
     def summary(self):
         return {
-            "statements": len(self.statements),
+            "statements": self.statement_count,
             "vm_steps_100_quantum": self.vm_steps,
             "elapsed_seconds": round(self.elapsed_seconds, 6),
         }
 
 
-def _measure(operation: Callable[[], _T], *, routine: bool) -> tuple[_T, _SqlWork]:
-    work = _SqlWork()
+def _measure(
+    operation: Callable[[], _T], *, routine: bool, retain_statements: bool = True,
+) -> tuple[_T, _SqlWork]:
+    work = _SqlWork(retain_statements=retain_statements)
     connect = sqlite3.connect
 
     def instrumented_connect(*args, **kwargs):
         connection = connect(*args, **kwargs)
-        connection.set_trace_callback(work.statements.append)
+        connection.set_trace_callback(work.trace)
         connection.set_progress_handler(work.progress, 100)
         return connection
 
@@ -400,6 +409,32 @@ def _measure(operation: Callable[[], _T], *, routine: bool) -> tuple[_T, _SqlWor
         result = operation()
     work.elapsed_seconds = time.perf_counter() - started
     return result, work
+
+
+class Root6SqlMeasurementTests(unittest.TestCase):
+    def test_count_only_measurement_preserves_work_and_results(self):
+        def operation():
+            with closing(sqlite3.connect(":memory:")) as connection:
+                connection.execute("CREATE TABLE measurement (value INTEGER PRIMARY KEY)")
+                connection.execute(
+                    "WITH RECURSIVE sequence(value) AS ("
+                    "VALUES (1) UNION ALL SELECT value + 1 FROM sequence WHERE value < 128"
+                    ") INSERT INTO measurement SELECT value FROM sequence"
+                )
+                result = connection.execute("SELECT COUNT(*), SUM(value) FROM measurement").fetchone()
+                connection.commit()
+                return result
+
+        retained_result, retained = _measure(operation, routine=False)
+        counted_result, counted = _measure(operation, routine=False, retain_statements=False)
+        self.assertEqual(retained_result, (128, 8256))
+        self.assertEqual(counted_result, retained_result)
+        self.assertGreater(len(retained.statements), 0)
+        self.assertEqual(retained.summary()["statements"], len(retained.statements))
+        self.assertEqual(counted.statements, [])
+        self.assertGreater(retained.vm_steps, 0)
+        for metric in ("statements", "vm_steps_100_quantum"):
+            self.assertEqual(counted.summary()[metric], retained.summary()[metric], metric)
 
 
 class Root6AsymptoticTests(unittest.TestCase):
@@ -1633,7 +1668,11 @@ class Root6AsymptoticTests(unittest.TestCase):
                     ),
                     ("candidate.root6.current-a1",),
                 )
-                audited, audit = _measure(fixture.store.verify_integrity, routine=False)
+                # This complete audit consumes only aggregate counts below;
+                # retain SQL text for the routine query-plan checks, not here.
+                audited, audit = _measure(
+                    fixture.store.verify_integrity, routine=False, retain_statements=False,
+                )
                 self.assertEqual(audited.current_project_commit, size + 2)
                 for work in (
                     opened,
