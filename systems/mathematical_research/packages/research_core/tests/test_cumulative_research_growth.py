@@ -263,12 +263,16 @@ class CumulativeResearchGrowthTests(unittest.TestCase):
     def _all_search_pages(self, epoch, **selection):
         cursor = None
         handles = []
-        page_sizes = []
+        pages = 0
+        min_page_size = max_page_size = 0
         seen_cursors = set()
         while True:
             page = self._query(epoch, "search", **selection, **({"cursor": cursor} if cursor else {}))
             handles.extend(item["id"] for item in page["items"])
-            page_sizes.append(len(page["items"]))
+            page_size = len(page["items"])
+            min_page_size = page_size if pages == 0 else min(min_page_size, page_size)
+            max_page_size = max(max_page_size, page_size)
+            pages += 1
             cursor = page["next_cursor"]
             if cursor is None:
                 self.assertEqual(page["completeness"], "exhausted")
@@ -276,7 +280,10 @@ class CumulativeResearchGrowthTests(unittest.TestCase):
             self.assertNotIn(cursor, seen_cursors, "continuation did not advance")
             seen_cursors.add(cursor)
         self.assertEqual(len(handles), len(set(handles)), "fixed-cut pages repeated owners")
-        return {"handles": handles, "pages": len(page_sizes), "page_sizes": page_sizes}
+        return {
+            "handles": handles, "pages": pages,
+            "min_page_size": min_page_size, "max_page_size": max_page_size,
+        }
 
     def _checkpoint_successor(self, epoch, size):
         strategy = self._execute("record_strategy", {

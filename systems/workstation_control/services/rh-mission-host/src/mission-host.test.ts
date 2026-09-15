@@ -5900,7 +5900,7 @@ test('private canonical authority facts validate without changing any model laun
   } finally { await cleanup(harness) }
 })
 
-test('the initial request preserves independent science, Strategy, scoped corrections and OPEN A1 together', async () => {
+test('the initial request preserves independent science, Strategy, scoped corrections and OPEN A1 together', async (t) => {
   const harness = await createHarness([])
   try {
     harness.bridge.openCandidateA1 = [{
@@ -5939,6 +5939,7 @@ test('the initial request preserves independent science, Strategy, scoped correc
     assert.match(requestJson, /Lower physical-gap bounds do not establish an upper mismatch estimate/)
     assert.equal(inspected.compatibility.measurement.components.request_json.utf8_bytes,
       Buffer.byteLength(requestJson, 'utf8'))
+    t.diagnostic(`CUMULATIVE_HOST_REQUEST_ORDINARY_UTF8_BYTES=${Buffer.byteLength(requestJson, 'utf8')}`)
     assert.deepEqual(harness.bridge.authorizations, [])
     assert.deepEqual(harness.boundaryFactory.requests, [])
     assert.deepEqual(harness.allocatedWorkspaces, [])
@@ -6069,7 +6070,7 @@ test('the narrow constructor cannot accept private current state and ignores unr
   } finally { await cleanup(harness) }
 })
 
-test('explicit whole-Context source use preserves the complete legacy qualification projection and its cost', async () => {
+test('explicit whole-Context source use preserves the complete legacy qualification projection and its cost', async (t) => {
   const harness = await createHarness([])
   try {
     const raw = scientificSnapshotForTest(await harness.bridge.hostSnapshot())
@@ -6096,6 +6097,7 @@ test('explicit whole-Context source use preserves the complete legacy qualificat
     assert.ok(inspected.construction.request_json.includes(legacy.restrictions[0]!))
     assert.equal(inspected.compatibility.measurement.components.request_json.utf8_bytes,
       Buffer.byteLength(inspected.construction.request_json, 'utf8'))
+    t.diagnostic(`CUMULATIVE_HOST_REQUEST_WHOLE_CONTEXT_UTF8_BYTES=${Buffer.byteLength(inspected.construction.request_json, 'utf8')}`)
   } finally { await cleanup(harness) }
 })
 
