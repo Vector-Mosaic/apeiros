@@ -1503,6 +1503,15 @@ launches it; recovery itself never dispatches.
 
 ### Executive orientation and deliberate retrieval
 
+Ordinary exact Evidence reads use the private `include_evidence_sources`
+recovery-read sidecar only for deliberate retrieval. It carries the already
+verified selected revision's ordered sources into
+`mission_retrieval._exact_read`; that reader adds literal scopes and existing
+Capture-artifact handles as `source_navigation`. It does not modify
+`semantic_owner_document` or `_EVIDENCE_FIELDS`, enlarge orientation, load raw
+artifact bodies, or duplicate synthesis premises. [Contracts](../../Contracts.md#exact-evidence-source-navigation)
+owns the additive navigation meaning and existing integrity-cost qualification.
+
 The [orientation decision](../../../../adr/20260902_mathematical_research_executive_orientation.md),
 with the scoped [scientific Context extension](../../../../adr/20260914_mathematical_research_cumulative_scientific_context.md),
 preserves every existing owner and the complete explicit

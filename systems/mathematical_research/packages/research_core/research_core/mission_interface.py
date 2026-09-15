@@ -6894,6 +6894,7 @@ class MissionInterface:
             tuple[str, int, str], CandidateA1StoreBinding
         ]
         | None = None,
+        include_evidence_sources: bool = False,
     ) -> Mapping[str, Any]:
         """Read one exact owner revision without projecting its whole document."""
 
@@ -7013,6 +7014,15 @@ class MissionInterface:
             },
             "document": document,
         }
+        if (
+            include_evidence_sources
+            and kind == "evidence"
+            and document.get("subtype") == "evidence_meaning"
+            and mission_id == self._mission_id
+        ):
+            # Only deliberate exact reads request this already-verified sidecar;
+            # recovery and startup retain their existing compact projections.
+            result["evidence_sources"] = deep_thaw(stored["sources"])
         if recovery_internal is not None:
             result["recovery_internal"] = recovery_internal
         return result
@@ -8295,6 +8305,17 @@ class MissionInterface:
                 )
             )
         return reconstruction
+
+    def observe_mission(
+        self,
+        request: Mapping[str, Any],
+        *,
+        cursor_mac_key: str,
+    ) -> Mapping[str, Any]:
+        """Private fixed-transport operator reads; not an Executive operation."""
+        from .mission_observation import observe_mission
+
+        return observe_mission(self, request, cursor_mac_key=cursor_mac_key)
 
     def executive_orientation(self) -> Mapping[str, Any]:
         """Read the closed Executive projection without assembling a panorama."""

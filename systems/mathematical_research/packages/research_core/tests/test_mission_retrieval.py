@@ -40,11 +40,13 @@ from research_core.evidence_store import EvidenceCAS
 from research_core.json_support import canonical_json_bytes
 from research_core.mission_evidence import (
     CaptureScope,
+    InterpretedOwnerReference,
     commit_capture_scope_annotation,
     commit_evidence_meaning,
     prepare_capture_scope_annotation,
     prepare_evidence_meaning,
     read_capture_scope_annotation,
+    read_evidence_meaning,
 )
 from research_core.mission_interface import MissionInterface
 from research_core.mission_operation_contract import (
@@ -849,6 +851,9 @@ class RootRetrievalTests(unittest.TestCase):
 
     def test_exact_read_outcomes_preserve_order_and_local_unavailability(self):
         epoch, _, _, capture = self._prepare_exact_retrieval_fixture()
+        evidence = self._source_evidence(epoch, "evidence.followup-unavailable", sources=(
+            CaptureScope(capture.capture_id, 0, "The selected follow-up artifact."),
+        ))
         artifact = f"capture-artifact:{capture.capture_id}#0"
         original = self.store.read_raw_capture_artifact_bytes
         def selected_unavailable(**kwargs):
@@ -856,11 +861,205 @@ class RootRetrievalTests(unittest.TestCase):
                 raise RawCaptureArtifactUnavailableError(capture_id=capture.capture_id, artifact_ordinal=0, disposition="quarantined")
             return original(**kwargs)
         with mock.patch.object(self.store, "read_raw_capture_artifact_bytes", side_effect=selected_unavailable):
-            result = self._query(epoch, "read", ids=["mission:mission.1", artifact, "branch:absent", f"capture-artifact:{capture.capture_id}#1"])
-        self.assertEqual([item["status"] for item in result["items"]], ["readable", "unavailable", "not_found", "readable"])
+            result = self._query(epoch, "read", ids=["mission:mission.1", artifact, "branch:absent", f"capture-artifact:{capture.capture_id}#1", f"evidence:{evidence.evidence_id}@1"])
+        self.assertEqual([item["status"] for item in result["items"]], ["readable", "unavailable", "not_found", "readable", "readable"])
         self.assertEqual(result["items"][1]["requested_id"], artifact)
         self.assertNotIn("readable_content", result["items"][1])
         self.assertEqual(json.loads(result["items"][0]["readable_content"])["purpose"], self.genesis_seed["mission"]["purpose"])
+        self.assertEqual(json.loads(result["items"][4]["readable_content"])["source_navigation"]["items"][0]["handle"], artifact)
+
+    def _source_evidence(self, epoch, identity, *, sources=(), inputs=(), previous=None):
+        record = prepare_evidence_meaning(
+            authority=self.interface._direct_epoch_authority(epoch),
+            evidence_id=identity,
+            statement=f"Exact source-navigation fixture {identity}.",
+            exact_scope="Synthetic fixture only; qualifications remain literal.",
+            strength="conditional",
+            semantic_role="result",
+            authority_basis="Executive interpretation of the exact fixture.",
+            sources=sources,
+            interpreted_inputs=inputs,
+            expected_dependency_heads={
+                f"{item.kind}:{item.identity}": (item.revision, item.payload_sha256)
+                for item in inputs
+            },
+            non_inferences=("No RH conclusion follows.",),
+            expected_head_revision=None if previous is None else previous.revision,
+            expected_head_payload_digest=None if previous is None else previous.payload_digest,
+        )
+        commit_evidence_meaning(
+            self.store, record=record, lease=self.interface._writer_lease(),
+            actor="source-navigation-fixture",
+        )
+        return record
+
+    def test_exact_evidence_sources_preserve_revision_order_scopes_and_artifact_bytes(self):
+        epoch, exact_text, exact_binary, capture = self._prepare_exact_retrieval_fixture()
+        scopes = (
+            CaptureScope(capture.capture_id, 1, "  The binary finite case only.\n"),
+            CaptureScope(capture.capture_id, 0, {"lines": [1, 1], "qualification": "δ😀 only"}),
+            CaptureScope(capture.capture_id, 0, {"description": "Same artifact, another scope.", "excluded": ["uniform claim"]}),
+        )
+        first = self._source_evidence(epoch, "evidence.source-navigation", sources=scopes)
+        second = self._source_evidence(
+            epoch, first.evidence_id, sources=(scopes[2],), previous=first,
+        )
+        before = deep_thaw(self.store.read_metadata())
+        with mock.patch.object(
+            self.store, "read_raw_capture_artifact_bytes",
+            side_effect=AssertionError("Evidence navigation loaded a raw artifact body"),
+        ), mock.patch.object(
+            self.store, "read_evidence_meaning_revision",
+            wraps=self.store.read_evidence_meaning_revision,
+        ) as reads:
+            result = self._query(epoch, "read", ids=[
+                f"evidence:{first.evidence_id}@1", f"evidence:{first.evidence_id}",
+            ])
+        self.assertEqual(reads.call_args_list, [
+            mock.call(first.evidence_id, revision=1),
+            mock.call(first.evidence_id),
+            mock.call(first.evidence_id, revision=2),
+        ])
+        self.assertEqual([item["id"] for item in result["items"]], [
+            f"evidence:{first.evidence_id}@1", f"evidence:{first.evidence_id}@2",
+        ])
+        old, current = [json.loads(item["readable_content"]) for item in result["items"]]
+        expected = [
+            {"ordinal": index, "handle": f"capture-artifact:{scope.capture_id}#{scope.artifact_ordinal}",
+             "exact_scope": deep_thaw(scope.exact_scope)}
+            for index, scope in enumerate(scopes)
+        ]
+        self.assertEqual(old["source_navigation"], {
+            "schema_version": "mathematical_research.evidence_source_navigation.v1",
+            "relation": "recorded_capture_scopes", "items": expected,
+        })
+        self.assertEqual(current["source_navigation"]["items"], [{**expected[2], "ordinal": 0}])
+        exact_owner = read_evidence_meaning(self.store, evidence_id=first.evidence_id, revision=1)
+        self.assertEqual(exact_owner.sources, scopes)
+        self.assertEqual(exact_owner.payload_digest, first.payload_digest)
+        self.assertEqual(second.revision, 2)
+        # A head chosen before an advance must not mix that revision's meaning
+        # with a second unsuffixed source read. Return the genuine prior payload
+        # for head resolution while the Store's current head is already r2.
+        old_stored = self.store.read_evidence_meaning_revision(first.evidence_id, revision=1)
+        original_read = self.store.read_evidence_meaning_revision
+        def head_advanced(identity, revision=None):
+            return old_stored if revision is None else original_read(identity, revision=revision)
+        with mock.patch.object(self.store, "read_evidence_meaning_revision", side_effect=head_advanced) as raced_reads:
+            raced = self._query(epoch, "read", ids=[f"evidence:{first.evidence_id}"])
+        self.assertEqual(raced_reads.call_args_list, [
+            mock.call(first.evidence_id), mock.call(first.evidence_id, revision=1),
+        ])
+        self.assertEqual(raced["items"][0]["id"], f"evidence:{first.evidence_id}@1")
+        self.assertEqual(json.loads(raced["items"][0]["readable_content"]), old)
+        for item in result["items"]:
+            self.assertEqual(item["trust_class"], "semantic_owner_projection")
+            self.assertEqual(item["completeness"], "complete_declared_semantic_projection")
+        followed = self._query(epoch, "read", ids=list(dict.fromkeys(item["handle"] for item in expected)))
+        by_id = {item["id"]: item for item in followed["items"]}
+        for scope in scopes:
+            item = by_id[f"capture-artifact:{scope.capture_id}#{scope.artifact_ordinal}"]
+            self.assertEqual(item["status"], "readable")
+            self.assertEqual(item["trust_class"], "untrusted_raw_material")
+            transfer = json.loads(item["readable_content"])
+            raw = (transfer["content"].encode(transfer["text_encoding"])
+                   if transfer["representation"] == "text"
+                   else base64.b64decode(transfer["content"]))
+            self.assertEqual(raw, exact_text if scope.artifact_ordinal == 0 else exact_binary)
+            self.assertEqual(raw, self.store.read_raw_capture_artifact_bytes(
+                cas=self.cas, mission_id="mission.1",
+                capture_id=capture.capture_id, artifact_ordinal=scope.artifact_ordinal,
+            )[1])
+        with mock.patch.object(
+            self.store, "read_raw_capture_artifact_bytes",
+            side_effect=AssertionError("Compact search loaded an artifact body"),
+        ):
+            searched = self._query(epoch, "search", query="source-navigation", kinds=["evidence"])
+        self.assertTrue(searched["items"])
+        self.assertNotIn("source_navigation", json.dumps(searched))
+        self.assertNotIn("evidence_sources", self.interface._read_recovery_owner_revision(
+            kind="evidence", identity=first.evidence_id, revision=1,
+        ))
+        self.assertEqual(before, deep_thaw(self.store.read_metadata()))
+
+    def test_exact_evidence_synthesis_keeps_exact_inputs_and_expands_only_on_followup(self):
+        epoch, _, _, capture = self._prepare_exact_retrieval_fixture()
+        first = self._source_evidence(epoch, "evidence.source-premise-a", sources=(
+            CaptureScope(capture.capture_id, 0, "First finite premise only."),
+        ))
+        other = self._source_evidence(epoch, "evidence.source-premise-b", sources=(
+            CaptureScope(capture.capture_id, 1, "Second finite premise only."),
+        ))
+        derived = self._source_evidence(epoch, "evidence.source-synthesis", inputs=tuple(
+            InterpretedOwnerReference("evidence", record.evidence_id, record.revision, record.payload_digest)
+            for record in (first, other)
+        ))
+        self._source_evidence(epoch, first.evidence_id, sources=(
+            CaptureScope(capture.capture_id, 1, "Later scope must not replace premise 1."),
+        ), previous=first)
+        before = deep_thaw(self.store.read_metadata())
+        with mock.patch.object(
+            self.store, "read_raw_capture_artifact_bytes",
+            side_effect=AssertionError("Synthesis read expanded a raw source"),
+        ), mock.patch.object(
+            self.store, "read_evidence_meaning_revision",
+            wraps=self.store.read_evidence_meaning_revision,
+        ) as reads:
+            result = self._query(epoch, "read", ids=[f"evidence:{derived.evidence_id}@1"])
+        reads.assert_called_once_with(derived.evidence_id, revision=1)
+        document = json.loads(result["items"][0]["readable_content"])
+        self.assertEqual(document["subject"]["interpreted_owner_inputs"], [
+            {"id": f"evidence:{record.evidence_id}", "revision": 1}
+            for record in (first, other)
+        ])
+        self.assertEqual(document["source_navigation"]["items"], [])
+        followed = self._query(epoch, "read", ids=[f"evidence:{first.evidence_id}@1"])
+        self.assertEqual(json.loads(followed["items"][0]["readable_content"])["source_navigation"]["items"], [
+            {"ordinal": 0, "handle": f"capture-artifact:{capture.capture_id}#0",
+             "exact_scope": {"description": "First finite premise only."}},
+        ])
+        self.assertEqual(before, deep_thaw(self.store.read_metadata()))
+
+    def test_exact_evidence_source_navigation_preserves_denial_and_integrity_boundaries(self):
+        epoch, _, _, capture = self._prepare_exact_retrieval_fixture()
+        record = self._source_evidence(epoch, "evidence.source-denial", sources=(
+            CaptureScope(capture.capture_id, 0, "One scoped fixture source."),
+        ))
+        selected = f"evidence:{record.evidence_id}@1"
+        with mock.patch.object(self.store, "read_evidence_meaning_revision", side_effect=StaleCommandError("disposed")):
+            result = self._query(epoch, "read", ids=[selected, "mission:mission.1"])
+        self.assertEqual([item["status"] for item in result["items"]], ["not_found", "readable"])
+        self.assertNotIn("readable_content", result["items"][0])
+        with mock.patch.object(self.store, "read_evidence_meaning_revision", side_effect=WorkspaceIntegrityError("shared integrity defect")):
+            rejected = self.interface.execute_semantic_operation(
+                self._request(RETRIEVE, {"mode": "read", "purpose": "Exact integrity boundary.", "ids": [selected]}),
+                executive_epoch_id=epoch, root_query_context=self.key,
+            )
+        self.assertEqual(rejected["status"], "unavailable", rejected)
+        self.assertEqual(rejected["error"]["code"], "mission_operation_unavailable")
+        with mock.patch.object(self.interface, "_direct_epoch_authority", return_value=None), mock.patch.object(
+            self.store, "read_evidence_meaning_revision", side_effect=AssertionError("read before authorization"),
+        ):
+            denied = self.interface.execute_semantic_operation(
+                self._request(RETRIEVE, {"mode": "read", "purpose": "Unauthorized exact read.", "ids": [selected]}),
+                executive_epoch_id=epoch, root_query_context=self.key,
+            )
+        self.assertNotEqual(denied["status"], "completed", denied)
+        # A real authored-relation mutation is a shared integrity failure, not
+        # a harmless missing source that could leave its Evidence readable.
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            connection.execute(
+                "UPDATE evidence_capture_source SET exact_scope_json = ? "
+                "WHERE evidence_id = ? AND evidence_revision = 1",
+                ('{"description":"tampered qualification"}', record.evidence_id),
+            )
+            connection.commit()
+        corrupted = self.interface.execute_semantic_operation(
+            self._request(RETRIEVE, {"mode": "read", "purpose": "Read corrupted source relation.", "ids": [selected]}),
+            executive_epoch_id=epoch, root_query_context=self.key,
+        )
+        self.assertEqual(corrupted["status"], "unavailable", corrupted)
+        self.assertEqual(corrupted["error"]["code"], "mission_operation_unavailable")
 
     def test_native_inventory_avoids_recovery_materialization_and_reports_native_failure(self):
         epoch = self._start()

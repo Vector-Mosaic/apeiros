@@ -79,6 +79,7 @@ from research_core.mission_interface import (  # noqa: E402
     MissionInterface,
     MissionInterfaceError,
 )
+from research_core.mission_observation import validate_observation_request  # noqa: E402
 from research_core.observability import (  # noqa: E402
     CaptureWorkspaceObserver,
     EventKind,
@@ -388,6 +389,11 @@ _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
     "host_snapshot": {
         "owner_method": "host_snapshot",
         "payload_keys": set(),
+        "optional_payload_keys": {"canonical_source"},
+    },
+    "observe_mission": {
+        "owner_method": "observe_mission",
+        "payload_keys": {"request", "cursor_mac_key"},
         "optional_payload_keys": {"canonical_source"},
     },
     "capture_native_material_observation": {
@@ -3656,24 +3662,22 @@ def _parse_host_bridge_request(
             )
         payload["grant"] = deep_thaw(payload["grant"])
         payload["binding"] = deep_thaw(causal)
-    elif action == "host_snapshot" and "canonical_source" in payload:
-        source = payload["canonical_source"]
+    elif action == "observe_mission":
         if (
-            not isinstance(source, Mapping)
-            or set(source) != {"repo_root", "release_sha"}
-            or not isinstance(source["repo_root"], str)
-            or not source["repo_root"]
-            or not Path(source["repo_root"]).is_absolute()
-            or not isinstance(source["release_sha"], str)
-            or _FULL_GIT_COMMIT.fullmatch(source["release_sha"]) is None
-            or Path(source["repo_root"]).name != source["release_sha"]
-            or Path(source["repo_root"]) != Path(source["repo_root"]).resolve()
+            not isinstance(payload["cursor_mac_key"], str)
+            or _SHA256.fullmatch(payload["cursor_mac_key"]) is None
         ):
             raise MissionInterfaceError(
                 "mission_host_bridge_request_invalid",
-                "Private canonical byte source requires one exact selected release root and identity.",
+                "Private observation cursor context is invalid.",
             )
-        payload["canonical_source"] = deep_thaw(source)
+        try:
+            payload["request"] = validate_observation_request(payload["request"])
+        except (ValueError, TypeError) as exc:
+            raise MissionInterfaceError(
+                "mission_host_bridge_request_invalid",
+                "Private observation request is invalid.",
+            ) from exc
     elif action == "reconstruct" and "selected_readback_handles" in payload:
         handles = payload["selected_readback_handles"]
         if (
@@ -3714,6 +3718,24 @@ def _parse_host_bridge_request(
                 f"payload.{action}.context must be an object.",
             )
         payload["binding"] = deep_thaw(causal)
+    if action in {"host_snapshot", "observe_mission"} and "canonical_source" in payload:
+        source = payload["canonical_source"]
+        if (
+            not isinstance(source, Mapping)
+            or set(source) != {"repo_root", "release_sha"}
+            or not isinstance(source["repo_root"], str)
+            or not source["repo_root"]
+            or not Path(source["repo_root"]).is_absolute()
+            or not isinstance(source["release_sha"], str)
+            or _FULL_GIT_COMMIT.fullmatch(source["release_sha"]) is None
+            or Path(source["repo_root"]).name != source["release_sha"]
+            or Path(source["repo_root"]) != Path(source["repo_root"]).resolve()
+        ):
+            raise MissionInterfaceError(
+                "mission_host_bridge_request_invalid",
+                "Private canonical byte source requires one exact selected release root and identity.",
+            )
+        payload["canonical_source"] = deep_thaw(source)
     return action, payload
 
 
@@ -3729,7 +3751,7 @@ def _dispatch_host_bridge_attempt(
     """Run one complete owner operation against a freshly opened facade."""
 
     attempt_payload = deep_thaw(payload)
-    if action == "host_snapshot" and "canonical_source" in attempt_payload:
+    if action in {"host_snapshot", "observe_mission"} and "canonical_source" in attempt_payload:
         source = attempt_payload["canonical_source"]
         interface = MissionInterface.open(
             workspace_root, project_id, mission_id,
@@ -3966,6 +3988,11 @@ def _dispatch_host_bridge_attempt(
                 attempt_payload["context"],
                 executive_epoch_id=binding["executiveEpochId"],
             )
+    elif action == "observe_mission":
+        result = method(
+            attempt_payload["request"],
+            cursor_mac_key=attempt_payload["cursor_mac_key"],
+        )
     elif action in {"reconstruct", "host_snapshot"}:
         if "selected_readback_handles" in attempt_payload:
             result = method(

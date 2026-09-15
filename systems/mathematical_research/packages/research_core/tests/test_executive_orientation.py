@@ -726,6 +726,15 @@ class ExecutiveOrientationTests(unittest.TestCase):
             text = exact["result"]["items"][0]["readable_content"]
             readable = json.loads(text)
             self.assertTrue(readable["subject"]["dependencies"] == selected)
+            self.assertEqual(readable.pop("source_navigation"), {
+                "schema_version": "mathematical_research.evidence_source_navigation.v1",
+                "relation": "recorded_capture_scopes",
+                "items": [{
+                    "ordinal": 0,
+                    "handle": f"capture-artifact:{capture_id}#0",
+                    "exact_scope": {"description": "Complete synthetic capture."},
+                }],
+            })
             self.assertTrue(readable == semantic_owner_document("evidence", document))
             self.assertEqual(self._stored_state(), before_read)
             if first_read is None:
@@ -810,8 +819,13 @@ class ExecutiveOrientationTests(unittest.TestCase):
             owner_refs=references,
         )
         before = self._stored_state()
-        snapshot = self.interface.host_snapshot()
+        with mock.patch.object(
+            self.store, "read_raw_capture_artifact_bytes",
+            side_effect=AssertionError("Startup loaded a raw artifact body"),
+        ):
+            snapshot = self.interface.host_snapshot()
         orientation = snapshot["executive_orientation"]
+        self.assertNotIn("source_navigation", json.dumps(deep_thaw(orientation)))
         cards = orientation["strategy_ground"]
         self.assertCountEqual(
             [card["kind"] for card in cards], ["evidence"] * 4 + ["context"]
@@ -1912,6 +1926,19 @@ class ExecutiveOrientationTests(unittest.TestCase):
         )
         self.assertNotIn("private-grant", json.dumps(projected))
         self.assertNotIn("reviewer", projected["subject"])
+        # The private exact-read sidecar must not reinterpret reserved source
+        # machinery as ordinary Evidence capture scopes.
+        with mock.patch.object(self.store, "read_evidence_meaning_revision", return_value={
+            "record": document,
+            "payload_digest": hashlib.sha256(canonical_json_bytes(document)).hexdigest(),
+            "sources": _ExcludedBody(),
+        }):
+            owner = self.interface._read_recovery_owner_revision(
+                kind="evidence", identity="evidence.reserved-review", revision=1,
+                include_evidence_sources=True,
+            )
+        self.assertNotIn("evidence_sources", owner)
+        self.assertEqual(semantic_owner_document("evidence", owner["document"]), projected)
 
     def test_historical_mission_keeps_selected_purpose_after_fence(self):
         epoch = self._epoch()

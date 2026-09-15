@@ -19,6 +19,62 @@ and schemas establish what is implemented. Tests and runtime establish what
 works. Historical Campaign, Card 11, qualification, receipt, and aggregate
 Mission artifacts remain provenance; they are not current contract owners.
 
+## Exact Evidence source navigation
+
+Deliberate ordinary Evidence reads add `source_navigation` inside the existing
+semantic `readable_content` JSON. Its schema is
+`mathematical_research.evidence_source_navigation.v1`, relation
+`recorded_capture_scopes`; ordered items contain the recorded source ordinal,
+an existing `capture-artifact:<capture-id>#<artifact-ordinal>` handle, and the
+literal `exact_scope` object. The selected Evidence revision supplies every
+item. An unsuffixed read resolves once before this projection; historical reads
+never substitute the current sources. Exact synthesis premises remain in
+`subject.interpreted_owner_inputs` and expand only on deliberate follow-up.
+
+This is a navigation relation, not proof authority or a new access grant.
+Reserved A1/Admission Evidence keeps its existing dedicated behavior. Root and
+delegated authorization, outer statuses, completeness, trust classes, integrity
+and local unavailable-artifact handling retain their existing meanings.
+Startup and search use the unchanged compact shared projection. The private
+exact-read sidecar adds no raw-body materialization; existing Store/CAS
+integrity verification may still hash selected bytes. Existing Host private
+JSON paging owns oversized results. No writer or data migration is introduced.
+
+## Private decision observation
+
+`MissionInterface.observe_mission(request, cursor_mac_key=...)` supplies the
+closed `mathematical_research.mission_observation.v1` contract in
+`contracts/schemas/mission_observation.v1.schema.json`. It is a fixed private
+operator read, not another model-visible semantic operation, delegated grant,
+executive console or Store writer. The existing Workspace snapshot and indexed
+read owners supply the cut; no transaction persists across client calls.
+
+`current_decision` returns authored Mission/Strategy content and checkpoint
+anchors. `decision_history` pages retained Strategy revisions or checkpoint
+predecessors with exact before/after references and labels relative to the
+selected cut. `exact_record` requires that source binding and an exact allowed
+record; selected captured bytes additionally require the exact ordinary
+Evidence/source-ordinal relation. Bounded base64 pages preserve decoded bytes,
+full and page digests, exact extent, media type and trust classification.
+
+The envelope binds project, Mission, root incarnation, project commit, root,
+transition-head and canonical-authority digests. History cursors reuse existing
+authenticated Store cursors and a private transport key, with no cursor ledger.
+Unrelated current writes do not change the selected historical cut. Changed
+incarnation or unavailable cut is explicit; current-only catalog material
+expires when it cannot preserve its cut. Unsupported non-indexed roots are
+unavailable, never a whole-history fallback. Catalog coverage distinguishes
+selected scientific records, live open-A1 references and bounded captured-output
+scans; a scan can yield an empty nonterminal page.
+
+The facade has no global inventory, synthesis, coverage-maintenance or proof
+authority. Exact artifact integrity still reads the whole selected artifact;
+selected semantic JSON is serialized before byte paging. Small responses alone
+do not prove bounded upstream cost. [Security](Security.md) and the
+[repair decision](../../adr/20260915_rh_exact_sources_and_decision_observation.md)
+own access boundaries; [Testing](Testing.md) owns earned verification separately
+from installation and model behavior.
+
 ## Canonical RH state
 
 The tracked project state is one JSON object with:

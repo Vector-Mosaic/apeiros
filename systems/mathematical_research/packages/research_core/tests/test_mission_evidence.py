@@ -879,6 +879,12 @@ class MissionNativeEvidenceTests(unittest.TestCase):
                 revision=1,
             )
         self.assertEqual(historical_first.revision, 1)
+        self.assertEqual(historical_first.sources, scopes)
+        self.assertEqual(historical_first.payload_digest, first.payload_digest)
+        self.assertEqual(
+            read_evidence_meaning(self.store, evidence_id=first.evidence_id).sources,
+            (scopes[0],),
+        )
         with self.store.snapshot_connection() as connection:
             origins = tuple(
                 tuple(row)

@@ -9613,7 +9613,20 @@ test('late delegated projection after grant suspension removes its newly written
 
 test('ordinary owner reads larger than four MiB remain fully available through Host-private pages', async () => {
   const harness = await createHarness([{ kind: 'large_read' }])
-  const large = 'large mathematical read:' + 'x'.repeat(5 * 1024 * 1024)
+  // Transport fixture only: exact source ownership/scopes are established by
+  // Core retrieval tests. Here many literal relations must survive paging,
+  // including repeated artifact handles with distinct qualified scopes.
+  const navigation = {
+    schema_version: 'mathematical_research.evidence_source_navigation.v1',
+    relation: 'recorded_capture_scopes',
+    items: Array.from({ length: 6000 }, (_, ordinal) => ({
+      ordinal,
+      handle: `capture-artifact:raw-capture:${'a'.repeat(48)}#${ordinal % 3}`,
+      exact_scope: { description: `Scoped source ${ordinal}: é🙂 ${'qualification; '.repeat(70)}` },
+    })),
+  }
+  const large = JSON.stringify({ subtype: 'evidence_meaning', source_navigation: navigation })
+  assert.ok(Buffer.byteLength(large, 'utf8') > 5 * 1024 * 1024)
   harness.bridge.largeReadContent = large
   try {
     const result = await createHost(harness).run()
@@ -9625,6 +9638,8 @@ test('ordinary owner reads larger than four MiB remain fully available through H
       ((projected?.result as Record<string, unknown>)?.readable_content),
       large,
     )
+    assert.deepEqual(JSON.parse(String((projected?.result as Record<string, unknown>)?.readable_content)).source_navigation,
+      navigation)
     assert.equal(
       fs.existsSync(path.join(harness.config.runtimeDir, '.rh-mission-owner-results')),
       false,

@@ -86,7 +86,14 @@ def _head_selectors(facts: Mapping[str, Any], cut: int) -> list[tuple[str, str, 
     return [(kind, identity, revision) for (kind, identity), revision in sorted(selected.items())]
 
 
-def _owner(service: Any, kind: str, identity: str, revision: int | None) -> Mapping[str, Any] | None:
+def _owner(
+    service: Any,
+    kind: str,
+    identity: str,
+    revision: int | None,
+    *,
+    include_evidence_sources: bool = False,
+) -> Mapping[str, Any] | None:
     if kind == "capture-annotation":
         row = service._store.read_capture_scope_annotation(identity, revision=revision)
         capture = service._store.read_raw_capture(str(row["capture_id"]))
@@ -106,7 +113,12 @@ def _owner(service: Any, kind: str, identity: str, revision: int | None) -> Mapp
             return None
         revision = int(stored.reference.revision)
     assert revision is not None
-    owner = service._read_recovery_owner_revision(kind=kind, identity=identity, revision=revision)
+    owner = service._read_recovery_owner_revision(
+        kind=kind,
+        identity=identity,
+        revision=revision,
+        **({"include_evidence_sources": True} if include_evidence_sources else {}),
+    )
     return owner if owner["mission_id"] == service._mission_id else None
 
 
@@ -137,12 +149,35 @@ def _exact_read(service: Any, requested: str) -> dict[str, Any]:
                     exact_strategy
                 )
             else:
-                owner = _owner(service, kind, identity, revision)
+                owner = _owner(
+                    service,
+                    kind,
+                    identity,
+                    revision,
+                    include_evidence_sources=kind == "evidence",
+                )
                 document = (
                     None
                     if owner is None
                     else _semantic_document(kind, owner["document"])
                 )
+                if owner is not None and "evidence_sources" in owner:
+                    assert document is not None
+                    document["source_navigation"] = {
+                        "schema_version": "mathematical_research.evidence_source_navigation.v1",
+                        "relation": "recorded_capture_scopes",
+                        "items": [
+                            {
+                                "ordinal": int(source["source_ordinal"]),
+                                "handle": (
+                                    f"capture-artifact:{source['capture_id']}"
+                                    f"#{source['artifact_ordinal']}"
+                                ),
+                                "exact_scope": deep_thaw(source["exact_scope"]),
+                            }
+                            for source in owner["evidence_sources"]
+                        ],
+                    }
             item = None if owner is None else {
                 "id": _ref_handle(owner["reference"]), "kind": kind, "title": identity,
                 "readable_content": canonical_json_bytes(document).decode("utf-8"),

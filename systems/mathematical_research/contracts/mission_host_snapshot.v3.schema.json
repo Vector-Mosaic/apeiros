@@ -1,0 +1,3891 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "mathematical_research.mission_host_snapshot.v3"
+    },
+    "authorization_cut": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "project_commit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "current_root_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        },
+        "transition_head_digest": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "canonical_authority_digest": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+        }
+      },
+      "required": [
+        "project_commit",
+        "current_root_digest",
+        "transition_head_digest",
+        "canonical_authority_digest"
+      ]
+    },
+    "current_state": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "const": "mathematical_research.mission_host_current_state.v1"
+        },
+        "project_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mission_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "observed_project_commit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mission": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "reference": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "mission",
+                    "strategy",
+                    "branch",
+                    "candidate",
+                    "context",
+                    "evidence",
+                    "session",
+                    "capture-annotation"
+                  ]
+                },
+                "identity": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "revision": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "payload_sha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+                }
+              },
+              "required": [
+                "kind",
+                "identity",
+                "revision",
+                "payload_sha256"
+              ]
+            },
+            "summary": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "lifecycle": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "effective": {
+                  "type": "boolean"
+                },
+                "autonomous": {
+                  "type": "boolean"
+                },
+                "fence_reason": {},
+                "fenced_at": {},
+                "strategy_ids": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "minItems": 0,
+                  "uniqueItems": true
+                },
+                "purpose": {
+                  "type": "object"
+                },
+                "execution_policy": {
+                  "type": "object"
+                }
+              },
+              "required": [
+                "lifecycle",
+                "effective",
+                "autonomous",
+                "fence_reason",
+                "fenced_at",
+                "strategy_ids",
+                "purpose",
+                "execution_policy"
+              ]
+            }
+          },
+          "required": [
+            "reference",
+            "summary"
+          ]
+        },
+        "strategy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "reference": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "enum": [
+                    "mission",
+                    "strategy",
+                    "branch",
+                    "candidate",
+                    "context",
+                    "evidence",
+                    "session",
+                    "capture-annotation"
+                  ]
+                },
+                "identity": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "revision": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "payload_sha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+                }
+              },
+              "required": [
+                "kind",
+                "identity",
+                "revision",
+                "payload_sha256"
+              ]
+            },
+            "summary": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "mission_continuation": {
+                  "type": "string",
+                  "enum": [
+                    "continue",
+                    "pause",
+                    "closeout"
+                  ]
+                },
+                "integrated_comparison": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "formal_requests": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "selected_bet_sha256": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+                      },
+                      "bet": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "discriminator": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "purpose": {
+                        "type": "string",
+                        "enum": [
+                          "targeted_falsification",
+                          "targeted_verification"
+                        ]
+                      },
+                      "context_retrieval_handle": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    },
+                    "required": [
+                      "selected_bet_sha256",
+                      "bet",
+                      "discriminator",
+                      "purpose",
+                      "context_retrieval_handle"
+                    ]
+                  },
+                  "minItems": 0,
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "mission_continuation",
+                "integrated_comparison",
+                "formal_requests"
+              ]
+            }
+          },
+          "required": [
+            "reference",
+            "summary"
+          ]
+        },
+        "checkpoint": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "reference": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "checkpoint_id": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "payload_sha256": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+                    }
+                  },
+                  "required": [
+                    "checkpoint_id",
+                    "payload_sha256"
+                  ]
+                },
+                "project_commit": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "authoring_epoch_id": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "reference",
+                "project_commit",
+                "authoring_epoch_id"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "latest_executive_epoch": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "executive_epoch_id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "authorized",
+                    "bound",
+                    "checkpointed",
+                    "failed_before_checkpoint"
+                  ]
+                },
+                "goal_thread_id": {
+                  "oneOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "last_event_project_commit": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "checkpoint_ref": {},
+                "reconciliation": {}
+              },
+              "required": [
+                "executive_epoch_id",
+                "state",
+                "goal_thread_id",
+                "last_event_project_commit",
+                "checkpoint_ref",
+                "reconciliation"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "open_candidate_a1": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "candidate_ref": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "mission",
+                      "strategy",
+                      "branch",
+                      "candidate",
+                      "context",
+                      "evidence",
+                      "session",
+                      "capture-annotation"
+                    ]
+                  },
+                  "identity": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "revision": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "payload_sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "identity",
+                  "revision",
+                  "payload_sha256"
+                ]
+              },
+              "retrieval_handle": {
+                "type": "string",
+                "minLength": 1
+              },
+              "classification": {
+                "const": "purported_complete_rh_proof_or_disproof"
+              },
+              "disposition": {
+                "type": "string",
+                "enum": [
+                  "proof",
+                  "disproof",
+                  "legacy_unspecified"
+                ]
+              },
+              "hold_lifecycle": {
+                "const": "open"
+              },
+              "canonical_effect": {
+                "const": "none"
+              },
+              "mathematical_effect": {
+                "const": "none"
+              },
+              "triage": {},
+              "admission_rejection": {}
+            },
+            "required": [
+              "candidate_ref",
+              "retrieval_handle",
+              "classification",
+              "disposition",
+              "hold_lifecycle",
+              "canonical_effect",
+              "mathematical_effect"
+            ]
+          },
+          "minItems": 0,
+          "uniqueItems": true
+        },
+        "admitted_result": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "target": {
+                  "const": "riemann_hypothesis"
+                },
+                "disposition": {
+                  "type": "string",
+                  "enum": [
+                    "proved",
+                    "disproved"
+                  ]
+                },
+                "theorem_or_counterexample_claim": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "candidate_ref": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "mission_id": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "candidate_id": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "revision": {
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "digest_sha256": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+                    }
+                  },
+                  "required": [
+                    "mission_id",
+                    "candidate_id",
+                    "revision",
+                    "digest_sha256"
+                  ]
+                },
+                "admission_decision_ref": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "decision_id": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "digest_sha256": {
+                      "type": "string",
+                      "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+                    }
+                  },
+                  "required": [
+                    "decision_id",
+                    "digest_sha256"
+                  ]
+                }
+              },
+              "required": [
+                "target",
+                "disposition",
+                "theorem_or_counterexample_claim",
+                "candidate_ref",
+                "admission_decision_ref"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "canonical_authority": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "source_commit": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}(?![\\s\\S])"
+            },
+            "canonical_state_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+            },
+            "canonical_authority_digest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+            }
+          },
+          "required": [
+            "source_commit",
+            "canonical_state_sha256",
+            "canonical_authority_digest"
+          ]
+        }
+      },
+      "required": [
+        "schema_version",
+        "project_id",
+        "mission_id",
+        "observed_project_commit",
+        "mission",
+        "strategy",
+        "checkpoint",
+        "latest_executive_epoch",
+        "open_candidate_a1",
+        "admitted_result",
+        "canonical_authority"
+      ]
+    },
+    "executive_orientation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "const": "mathematical_research.executive_orientation.v1"
+        },
+        "target": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "target": {
+              "const": "riemann_hypothesis"
+            },
+            "statement": {
+              "const": "Every nontrivial zero of the Riemann zeta function has real part one half."
+            },
+            "canonical_status": {
+              "type": "string",
+              "enum": [
+                "open",
+                "proved",
+                "disproved"
+              ]
+            }
+          },
+          "required": [
+            "target",
+            "statement",
+            "canonical_status"
+          ]
+        },
+        "mission": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "handle": {
+              "type": "string",
+              "minLength": 1
+            },
+            "lifecycle": {
+              "type": "string",
+              "minLength": 1
+            },
+            "effective": {
+              "type": "boolean"
+            },
+            "autonomous": {
+              "type": "boolean"
+            },
+            "purpose": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "objective": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "proof_standard": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "non_goals": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "minItems": 0,
+                  "uniqueItems": true
+                },
+                "closeout_conditions": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "strategy_mission_continuation": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "semantic_effect": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  "required": [
+                    "strategy_mission_continuation",
+                    "semantic_effect"
+                  ]
+                }
+              },
+              "required": [
+                "objective",
+                "proof_standard",
+                "non_goals",
+                "closeout_conditions"
+              ]
+            }
+          },
+          "required": [
+            "handle",
+            "lifecycle",
+            "effective",
+            "autonomous",
+            "purpose"
+          ]
+        },
+        "current_strategy": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "handle": {
+              "type": "string",
+              "minLength": 1
+            },
+            "mission_continuation": {},
+            "integrated_comparison": {},
+            "causal_inputs": {},
+            "serious_opportunities": {},
+            "selected_bets": {},
+            "attention_actions": {},
+            "context_treatment": {},
+            "creativity_treatment": {},
+            "reconsideration_conditions": {},
+            "reversal_conditions": {},
+            "revival_conditions": {},
+            "owner_refs": {},
+            "formal_requests": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "selected_bet_sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+                  },
+                  "bet": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "discriminator": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "purpose": {
+                    "type": "string",
+                    "enum": [
+                      "targeted_falsification",
+                      "targeted_verification"
+                    ]
+                  },
+                  "context_retrieval_handle": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "selected_bet_sha256",
+                  "bet",
+                  "discriminator",
+                  "purpose",
+                  "context_retrieval_handle"
+                ]
+              },
+              "minItems": 0,
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "handle",
+            "mission_continuation",
+            "integrated_comparison",
+            "causal_inputs",
+            "serious_opportunities",
+            "selected_bets",
+            "attention_actions",
+            "context_treatment",
+            "creativity_treatment",
+            "reconsideration_conditions",
+            "reversal_conditions",
+            "revival_conditions",
+            "owner_refs",
+            "formal_requests"
+          ]
+        },
+        "strategy_ground": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "mission"
+                  },
+                  "handle": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "selected_revision_state": {
+                    "type": "string",
+                    "enum": [
+                      "current_head",
+                      "historical_revision",
+                      "retired_revision"
+                    ]
+                  },
+                  "current_head_handle": {
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "strategy_connections": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "json_pointer": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "role": {
+                          "type": "string",
+                          "enum": [
+                            "causal_input",
+                            "serious_opportunity",
+                            "selected_bet_ground",
+                            "branch_attention",
+                            "context_treatment",
+                            "creativity_ground",
+                            "reconsideration_ground",
+                            "reversal_ground",
+                            "revival_ground",
+                            "strategy_owner_ref",
+                            "formal_context"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "json_pointer",
+                        "role"
+                      ]
+                    },
+                    "minItems": 0,
+                    "uniqueItems": true
+                  },
+                  "summary": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "lifecycle": {},
+                      "effective": {},
+                      "autonomous": {},
+                      "purpose": {}
+                    },
+                    "required": []
+                  }
+                },
+                "required": [
+                  "kind",
+                  "handle",
+                  "selected_revision_state",
+                  "current_head_handle",
+                  "strategy_connections",
+                  "summary"
+                ]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "strategy"
+                  },
+                  "handle": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "selected_revision_state": {
+                    "type": "string",
+                    "enum": [
+                      "current_head",
+                      "historical_revision",
+                      "retired_revision"
+                    ]
+                  },
+                  "current_head_handle": {
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "strategy_connections": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "json_pointer": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "role": {
+                          "type": "string",
+                          "enum": [
+                            "causal_input",
+                            "serious_opportunity",
+                            "selected_bet_ground",
+                            "branch_attention",
+                            "context_treatment",
+                            "creativity_ground",
+                            "reconsideration_ground",
+                            "reversal_ground",
+                            "revival_ground",
+                            "strategy_owner_ref",
+                            "formal_context"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "json_pointer",
+                        "role"
+                      ]
+                    },
+                    "minItems": 0,
+                    "uniqueItems": true
+                  },
+                  "summary": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "mission_continuation": {},
+                      "integrated_comparison": {},
+                      "causal_inputs": {},
+                      "serious_opportunities": {},
+                      "selected_bets": {},
+                      "attention_actions": {},
+                      "context_treatment": {},
+                      "creativity_treatment": {},
+                      "reconsideration_conditions": {},
+                      "reversal_conditions": {},
+                      "revival_conditions": {},
+                      "owner_refs": {},
+                      "formal_requests": {
+                        "type": "array",
+                        "items": {
+                          "type": "object",
+                          "additionalProperties": false,
+                          "properties": {
+                            "selected_bet_sha256": {
+                              "type": "string",
+                              "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+                            },
+                            "bet": {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            "discriminator": {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            "purpose": {
+                              "type": "string",
+                              "enum": [
+                                "targeted_falsification",
+                                "targeted_verification"
+                              ]
+                            },
+                            "context_retrieval_handle": {
+                              "type": "string",
+                              "minLength": 1
+                            }
+                          },
+                          "required": [
+                            "selected_bet_sha256",
+                            "bet",
+                            "discriminator",
+                            "purpose",
+                            "context_retrieval_handle"
+                          ]
+                        },
+                        "minItems": 0,
+                        "uniqueItems": true
+                      }
+                    },
+                    "required": []
+                  }
+                },
+                "required": [
+                  "kind",
+                  "handle",
+                  "selected_revision_state",
+                  "current_head_handle",
+                  "strategy_connections",
+                  "summary"
+                ]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "branch"
+                  },
+                  "handle": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "selected_revision_state": {
+                    "type": "string",
+                    "enum": [
+                      "current_head",
+                      "historical_revision",
+                      "retired_revision"
+                    ]
+                  },
+                  "current_head_handle": {
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "strategy_connections": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "json_pointer": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "role": {
+                          "type": "string",
+                          "enum": [
+                            "causal_input",
+                            "serious_opportunity",
+                            "selected_bet_ground",
+                            "branch_attention",
+                            "context_treatment",
+                            "creativity_ground",
+                            "reconsideration_ground",
+                            "reversal_ground",
+                            "revival_ground",
+                            "strategy_owner_ref",
+                            "formal_context"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "json_pointer",
+                        "role"
+                      ]
+                    },
+                    "minItems": 0,
+                    "uniqueItems": true
+                  },
+                  "summary": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "question": {},
+                      "leverage_fingerprint": {},
+                      "target_hook": {},
+                      "genealogy": {},
+                      "scoped_failures": {},
+                      "non_exclusions": {},
+                      "retained_residue": {},
+                      "composition_interfaces": {},
+                      "recombination_interfaces": {},
+                      "revival_conditions": {},
+                      "nonclaims": {},
+                      "owner_refs": {}
+                    },
+                    "required": []
+                  }
+                },
+                "required": [
+                  "kind",
+                  "handle",
+                  "selected_revision_state",
+                  "current_head_handle",
+                  "strategy_connections",
+                  "summary"
+                ]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "context"
+                  },
+                  "handle": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "selected_revision_state": {
+                    "type": "string",
+                    "enum": [
+                      "current_head",
+                      "historical_revision",
+                      "retired_revision"
+                    ]
+                  },
+                  "current_head_handle": {
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "strategy_connections": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "json_pointer": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "role": {
+                          "type": "string",
+                          "enum": [
+                            "causal_input",
+                            "serious_opportunity",
+                            "selected_bet_ground",
+                            "branch_attention",
+                            "context_treatment",
+                            "creativity_ground",
+                            "reconsideration_ground",
+                            "reversal_ground",
+                            "revival_ground",
+                            "strategy_owner_ref",
+                            "formal_context"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "json_pointer",
+                        "role"
+                      ]
+                    },
+                    "minItems": 0,
+                    "uniqueItems": true
+                  },
+                  "summary": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "purpose": {},
+                      "question": {},
+                      "indispensable_ground": {},
+                      "known_omissions": {},
+                      "restricted_uses": {},
+                      "restrictions": {},
+                      "independence_treatment": {},
+                      "invalidation_conditions": {},
+                      "historical_advisory_scope": {}
+                    },
+                    "required": []
+                  }
+                },
+                "required": [
+                  "kind",
+                  "handle",
+                  "selected_revision_state",
+                  "current_head_handle",
+                  "strategy_connections",
+                  "summary"
+                ]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "candidate"
+                  },
+                  "handle": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "selected_revision_state": {
+                    "type": "string",
+                    "enum": [
+                      "current_head",
+                      "historical_revision",
+                      "retired_revision"
+                    ]
+                  },
+                  "current_head_handle": {
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "strategy_connections": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "json_pointer": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "role": {
+                          "type": "string",
+                          "enum": [
+                            "causal_input",
+                            "serious_opportunity",
+                            "selected_bet_ground",
+                            "branch_attention",
+                            "context_treatment",
+                            "creativity_ground",
+                            "reconsideration_ground",
+                            "reversal_ground",
+                            "revival_ground",
+                            "strategy_owner_ref",
+                            "formal_context"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "json_pointer",
+                        "role"
+                      ]
+                    },
+                    "minItems": 0,
+                    "uniqueItems": true
+                  },
+                  "summary": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "proposal_kind": {},
+                          "exact_statement": {},
+                          "standing": {},
+                          "mechanism": {},
+                          "scope_and_reach": {},
+                          "complete_target_claim": {},
+                          "objects": {},
+                          "hypotheses": {},
+                          "domain": {},
+                          "quantifiers": {},
+                          "normalization": {},
+                          "supporting_refs": {},
+                          "obligations": {},
+                          "gaps": {},
+                          "objections": {},
+                          "circularity_risks": {},
+                          "falsifiers": {},
+                          "discriminators": {},
+                          "limitations": {},
+                          "non_inferences": {},
+                          "genealogy": {},
+                          "lifecycle": {},
+                          "claimed_scope": {},
+                          "normalizations": {},
+                          "dependencies": {},
+                          "component_evidence_refs": {},
+                          "smallest_falsifier": {},
+                          "full_rh_case": {}
+                        },
+                        "required": []
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "treatment": {
+                            "const": "see_proof_attention"
+                          },
+                          "claim_disposition": {
+                            "type": "string",
+                            "enum": [
+                              "proof",
+                              "disproof",
+                              "legacy_unspecified"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "treatment",
+                          "claim_disposition"
+                        ]
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "handle",
+                  "selected_revision_state",
+                  "current_head_handle",
+                  "strategy_connections",
+                  "summary"
+                ]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "evidence"
+                  },
+                  "handle": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "selected_revision_state": {
+                    "type": "string",
+                    "enum": [
+                      "current_head",
+                      "historical_revision",
+                      "retired_revision"
+                    ]
+                  },
+                  "current_head_handle": {
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "strategy_connections": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "json_pointer": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "role": {
+                          "type": "string",
+                          "enum": [
+                            "causal_input",
+                            "serious_opportunity",
+                            "selected_bet_ground",
+                            "branch_attention",
+                            "context_treatment",
+                            "creativity_ground",
+                            "reconsideration_ground",
+                            "reversal_ground",
+                            "revival_ground",
+                            "strategy_owner_ref",
+                            "formal_context"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "json_pointer",
+                        "role"
+                      ]
+                    },
+                    "minItems": 0,
+                    "uniqueItems": true
+                  },
+                  "summary": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "subtype": {
+                            "const": "evidence_meaning"
+                          },
+                          "subject": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                              "statement": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "semantic_role": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "decision_consequence": {
+                                "type": "string",
+                                "minLength": 1
+                              }
+                            },
+                            "required": [
+                              "statement",
+                              "semantic_role"
+                            ]
+                          },
+                          "exact_scope": {},
+                          "rigor": {},
+                          "limitations": {},
+                          "non_inferences": {}
+                        },
+                        "required": [
+                          "subtype",
+                          "subject",
+                          "exact_scope",
+                          "rigor",
+                          "limitations",
+                          "non_inferences"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "subtype": {
+                            "const": "candidate_a1_triage"
+                          },
+                          "subject": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                              "candidate_ref": {},
+                              "disposition": {},
+                              "review_finding": {},
+                              "cited_basis": {},
+                              "concrete_defects": {},
+                              "no_remaining_material_objection": {},
+                              "limitations": {},
+                              "non_inferences": {}
+                            },
+                            "required": []
+                          },
+                          "exact_scope": {},
+                          "rigor": {},
+                          "limitations": {},
+                          "non_inferences": {}
+                        },
+                        "required": [
+                          "subtype",
+                          "subject",
+                          "exact_scope",
+                          "rigor",
+                          "limitations",
+                          "non_inferences"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "subtype": {
+                            "const": "complete_claim_admission_case"
+                          },
+                          "subject": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                              "candidate_ref": {},
+                              "triage_ref": {},
+                              "candidate_disposition": {},
+                              "exact_claim": {},
+                              "source_closure": {}
+                            },
+                            "required": []
+                          },
+                          "exact_scope": {},
+                          "rigor": {},
+                          "limitations": {},
+                          "non_inferences": {}
+                        },
+                        "required": [
+                          "subtype",
+                          "subject",
+                          "exact_scope",
+                          "rigor",
+                          "limitations",
+                          "non_inferences"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "subtype": {
+                            "const": "complete_claim_admission_review"
+                          },
+                          "subject": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                              "candidate_ref": {},
+                              "case_ref": {},
+                              "disposition": {},
+                              "review_finding": {},
+                              "objections": {},
+                              "cited_basis": {}
+                            },
+                            "required": []
+                          },
+                          "exact_scope": {},
+                          "rigor": {},
+                          "limitations": {},
+                          "non_inferences": {}
+                        },
+                        "required": [
+                          "subtype",
+                          "subject",
+                          "exact_scope",
+                          "rigor",
+                          "limitations",
+                          "non_inferences"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "subtype": {
+                            "const": "complete_claim_admission_decision"
+                          },
+                          "subject": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                              "candidate_ref": {},
+                              "case_ref": {},
+                              "review_ref": {},
+                              "disposition": {},
+                              "decision_basis": {},
+                              "objections": {},
+                              "cited_basis": {}
+                            },
+                            "required": []
+                          },
+                          "exact_scope": {},
+                          "rigor": {},
+                          "limitations": {},
+                          "non_inferences": {}
+                        },
+                        "required": [
+                          "subtype",
+                          "subject",
+                          "exact_scope",
+                          "rigor",
+                          "limitations",
+                          "non_inferences"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "subtype": {
+                            "const": "purported_complete_route"
+                          },
+                          "subject": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                              "kind": {},
+                              "candidate_id": {},
+                              "claimed_scope": {}
+                            },
+                            "required": []
+                          },
+                          "exact_scope": {},
+                          "rigor": {},
+                          "limitations": {},
+                          "non_inferences": {}
+                        },
+                        "required": [
+                          "subtype",
+                          "subject",
+                          "exact_scope",
+                          "rigor",
+                          "limitations",
+                          "non_inferences"
+                        ]
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "kind",
+                  "handle",
+                  "selected_revision_state",
+                  "current_head_handle",
+                  "strategy_connections",
+                  "summary"
+                ]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "session"
+                  },
+                  "handle": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "selected_revision_state": {
+                    "type": "string",
+                    "enum": [
+                      "current_head",
+                      "historical_revision",
+                      "retired_revision"
+                    ]
+                  },
+                  "current_head_handle": {
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "strategy_connections": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "json_pointer": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "role": {
+                          "type": "string",
+                          "enum": [
+                            "causal_input",
+                            "serious_opportunity",
+                            "selected_bet_ground",
+                            "branch_attention",
+                            "context_treatment",
+                            "creativity_ground",
+                            "reconsideration_ground",
+                            "reversal_ground",
+                            "revival_ground",
+                            "strategy_owner_ref",
+                            "formal_context"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "json_pointer",
+                        "role"
+                      ]
+                    },
+                    "minItems": 0,
+                    "uniqueItems": true
+                  },
+                  "summary": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "lifecycle": {},
+                      "mission_ref": {},
+                      "strategy_ref": {},
+                      "selected_bet_sha256": {},
+                      "selected_bet": {},
+                      "context_ref": {},
+                      "terminal_binding": {}
+                    },
+                    "required": []
+                  }
+                },
+                "required": [
+                  "kind",
+                  "handle",
+                  "selected_revision_state",
+                  "current_head_handle",
+                  "strategy_connections",
+                  "summary"
+                ]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "const": "capture-annotation"
+                  },
+                  "handle": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "selected_revision_state": {
+                    "type": "string",
+                    "enum": [
+                      "current_head",
+                      "historical_revision",
+                      "retired_revision"
+                    ]
+                  },
+                  "current_head_handle": {
+                    "oneOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "strategy_connections": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "json_pointer": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "role": {
+                          "type": "string",
+                          "enum": [
+                            "causal_input",
+                            "serious_opportunity",
+                            "selected_bet_ground",
+                            "branch_attention",
+                            "context_treatment",
+                            "creativity_ground",
+                            "reconsideration_ground",
+                            "reversal_ground",
+                            "revival_ground",
+                            "strategy_owner_ref",
+                            "formal_context"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "json_pointer",
+                        "role"
+                      ]
+                    },
+                    "minItems": 0,
+                    "uniqueItems": true
+                  },
+                  "summary": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "annotation_id": {},
+                      "capture_id": {},
+                      "exact_scope": {},
+                      "lifecycle": {},
+                      "annotation_kind": {}
+                    },
+                    "required": []
+                  }
+                },
+                "required": [
+                  "kind",
+                  "handle",
+                  "selected_revision_state",
+                  "current_head_handle",
+                  "strategy_connections",
+                  "summary"
+                ]
+              }
+            ]
+          },
+          "minItems": 0,
+          "uniqueItems": true
+        },
+        "continuity": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "checkpoint": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "checkpoint_id": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "mission_root_handle": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "strategy_root_handle": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "predecessor_checkpoint_id": {
+                      "oneOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    }
+                  },
+                  "required": [
+                    "checkpoint_id",
+                    "mission_root_handle",
+                    "strategy_root_handle",
+                    "predecessor_checkpoint_id"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "mission_relation_to_checkpoint": {
+              "type": "string",
+              "enum": [
+                "no_checkpoint",
+                "same_revision",
+                "advanced_same_identity",
+                "different_lineage"
+              ]
+            },
+            "strategy_relation_to_checkpoint": {
+              "type": "string",
+              "enum": [
+                "no_checkpoint",
+                "same_revision",
+                "advanced_same_identity",
+                "different_lineage"
+              ]
+            },
+            "mission_strategy_changes_since_checkpoint": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "no_checkpoint",
+                    "none",
+                    "present"
+                  ]
+                },
+                "counts_by_kind": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "mission": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "new": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "advanced": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "retired": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      },
+                      "required": [
+                        "new",
+                        "advanced",
+                        "retired"
+                      ]
+                    },
+                    "strategy": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "new": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "advanced": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "retired": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      },
+                      "required": [
+                        "new",
+                        "advanced",
+                        "retired"
+                      ]
+                    }
+                  },
+                  "required": []
+                },
+                "retrieve_call": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "operation": {
+                          "const": "retrieve"
+                        },
+                        "input": {
+                          "oneOf": [
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "mode": {
+                                  "const": "read"
+                                },
+                                "purpose": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "ids": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "pattern": "^(?:(?:mission|session|candidate|branch|strategy|context|evidence|capture-annotation):[A-Za-z0-9][A-Za-z0-9._:-]{0,191}(?:@[1-9][0-9]*)?|capture:raw-capture:[0-9a-f]{48}|capture-artifact:raw-capture:[0-9a-f]{48}#(?:0|[1-9][0-9]*))(?![\\s\\S])",
+                                    "description": "Use one exact readable handle selected from the current Executive orientation, a successful owner-write result, or authorized bounded retrieve discovery. Versioned semantic-owner handles may end in @revision; immutable Raw Capture artifacts use capture-artifact:<capture_id>#<ordinal>.",
+                                    "examples": [
+                                      "evidence:current-obstruction@1",
+                                      "capture-artifact:raw-capture:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0"
+                                    ]
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                }
+                              },
+                              "required": [
+                                "mode",
+                                "purpose",
+                                "ids"
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "mode": {
+                                  "const": "search"
+                                },
+                                "purpose": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "query": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "description": "Free nonempty substring search text. To resolve a returned delegated result, copy its exact child-thread id without adding a prefix. Read handles belong in retrieve.read.ids instead.",
+                                  "examples": [
+                                    "feedface-e926-74fb-810c-7383ab69412c",
+                                    "saddle normalization"
+                                  ]
+                                },
+                                "kinds": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "enum": [
+                                      "mission",
+                                      "strategy",
+                                      "branch",
+                                      "candidate",
+                                      "context",
+                                      "evidence",
+                                      "session",
+                                      "capture",
+                                      "capture-annotation"
+                                    ]
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                },
+                                "fields": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "enum": [
+                                      "id",
+                                      "title",
+                                      "content",
+                                      "relationships"
+                                    ]
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                },
+                                "page_size": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "maximum": 100
+                                },
+                                "cursor": {
+                                  "type": "string",
+                                  "minLength": 1
+                                }
+                              },
+                              "required": [
+                                "mode",
+                                "purpose",
+                                "query"
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "mode": {
+                                  "const": "inventory"
+                                },
+                                "purpose": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "kinds": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "enum": [
+                                      "mission",
+                                      "strategy",
+                                      "branch",
+                                      "candidate",
+                                      "context",
+                                      "evidence",
+                                      "session",
+                                      "capture",
+                                      "capture-annotation"
+                                    ]
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                },
+                                "page_size": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "maximum": 100
+                                },
+                                "cursor": {
+                                  "type": "string",
+                                  "minLength": 1
+                                }
+                              },
+                              "required": [
+                                "mode",
+                                "purpose"
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "mode": {
+                                  "const": "checkpoint"
+                                },
+                                "purpose": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "checkpoint_id": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "section": {
+                                  "type": "string",
+                                  "enum": [
+                                    "summary",
+                                    "transitive_owner_refs",
+                                    "causal_pointers",
+                                    "unresolved_pointers",
+                                    "pending_capture_locators"
+                                  ]
+                                },
+                                "page_size": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "maximum": 100
+                                },
+                                "cursor": {
+                                  "type": "string",
+                                  "minLength": 1
+                                }
+                              },
+                              "required": [
+                                "mode",
+                                "purpose",
+                                "section"
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "mode": {
+                                  "const": "changes_since_checkpoint"
+                                },
+                                "purpose": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "checkpoint_id": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "kinds": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "enum": [
+                                      "mission",
+                                      "strategy",
+                                      "branch",
+                                      "candidate",
+                                      "context",
+                                      "evidence",
+                                      "session",
+                                      "capture",
+                                      "capture-annotation"
+                                    ]
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                },
+                                "relations": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "enum": [
+                                      "new",
+                                      "advanced",
+                                      "retired"
+                                    ]
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                },
+                                "page_size": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "maximum": 100
+                                },
+                                "cursor": {
+                                  "type": "string",
+                                  "minLength": 1
+                                }
+                              },
+                              "required": [
+                                "mode",
+                                "purpose"
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "mode": {
+                                  "const": "hooks"
+                                },
+                                "purpose": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "hook_classes": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "enum": [
+                                      "unresolved",
+                                      "revival",
+                                      "recombination",
+                                      "reconsideration",
+                                      "reversal"
+                                    ]
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                },
+                                "query": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "description": "Free nonempty substring search text. To resolve a returned delegated result, copy its exact child-thread id without adding a prefix. Read handles belong in retrieve.read.ids instead.",
+                                  "examples": [
+                                    "feedface-e926-74fb-810c-7383ab69412c",
+                                    "saddle normalization"
+                                  ]
+                                },
+                                "owner_kinds": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "enum": [
+                                      "mission",
+                                      "strategy",
+                                      "branch",
+                                      "candidate",
+                                      "context",
+                                      "evidence",
+                                      "session",
+                                      "capture",
+                                      "capture-annotation"
+                                    ]
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                },
+                                "strategy_relation": {
+                                  "type": "string",
+                                  "enum": [
+                                    "any",
+                                    "directly_referenced",
+                                    "not_directly_referenced"
+                                  ]
+                                },
+                                "page_size": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "maximum": 100
+                                },
+                                "cursor": {
+                                  "type": "string",
+                                  "minLength": 1
+                                }
+                              },
+                              "required": [
+                                "mode",
+                                "purpose"
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "mode": {
+                                  "const": "captures"
+                                },
+                                "purpose": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "query": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "description": "Free nonempty substring search text. To resolve a returned delegated result, copy its exact child-thread id without adding a prefix. Read handles belong in retrieve.read.ids instead.",
+                                  "examples": [
+                                    "feedface-e926-74fb-810c-7383ab69412c",
+                                    "saddle normalization"
+                                  ]
+                                },
+                                "view": {
+                                  "type": "string",
+                                  "enum": [
+                                    "all",
+                                    "failed_interval_or_late_output"
+                                  ]
+                                },
+                                "epoch_ids": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "minLength": 1
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                },
+                                "thread_ids": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "minLength": 1
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                },
+                                "capture_kinds": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "enum": [
+                                      "assignment",
+                                      "output"
+                                    ]
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                },
+                                "cut_relation": {
+                                  "type": "string",
+                                  "enum": [
+                                    "any",
+                                    "at_or_before_latest_checkpoint",
+                                    "after_latest_checkpoint"
+                                  ]
+                                },
+                                "origin_epoch_states": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "enum": [
+                                      "unbound_to_epoch",
+                                      "epoch_not_terminal",
+                                      "checkpointed",
+                                      "failed_before_checkpoint"
+                                    ]
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                },
+                                "pending_state": {
+                                  "type": "string",
+                                  "enum": [
+                                    "any",
+                                    "current_pending",
+                                    "fully_covered"
+                                  ]
+                                },
+                                "late_classifications": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "enum": [
+                                      "unbound_to_epoch",
+                                      "epoch_not_terminal",
+                                      "at_or_before_terminal",
+                                      "after_checkpoint_terminal",
+                                      "after_failed_terminal"
+                                    ]
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                },
+                                "page_size": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "maximum": 100
+                                },
+                                "cursor": {
+                                  "type": "string",
+                                  "minLength": 1
+                                }
+                              },
+                              "required": [
+                                "mode",
+                                "purpose"
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "mode": {
+                                  "const": "proof_attention"
+                                },
+                                "purpose": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "page_size": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "maximum": 100
+                                },
+                                "cursor": {
+                                  "type": "string",
+                                  "minLength": 1
+                                }
+                              },
+                              "required": [
+                                "mode",
+                                "purpose"
+                              ]
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "operation",
+                        "input"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "state",
+                "counts_by_kind",
+                "retrieve_call"
+              ]
+            },
+            "checkpoint_attention": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "unresolved_pointer_count": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "retrieve_call": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "operation": {
+                          "const": "retrieve"
+                        },
+                        "input": {
+                          "oneOf": [
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "mode": {
+                                  "const": "read"
+                                },
+                                "purpose": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "ids": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "pattern": "^(?:(?:mission|session|candidate|branch|strategy|context|evidence|capture-annotation):[A-Za-z0-9][A-Za-z0-9._:-]{0,191}(?:@[1-9][0-9]*)?|capture:raw-capture:[0-9a-f]{48}|capture-artifact:raw-capture:[0-9a-f]{48}#(?:0|[1-9][0-9]*))(?![\\s\\S])",
+                                    "description": "Use one exact readable handle selected from the current Executive orientation, a successful owner-write result, or authorized bounded retrieve discovery. Versioned semantic-owner handles may end in @revision; immutable Raw Capture artifacts use capture-artifact:<capture_id>#<ordinal>.",
+                                    "examples": [
+                                      "evidence:current-obstruction@1",
+                                      "capture-artifact:raw-capture:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0"
+                                    ]
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                }
+                              },
+                              "required": [
+                                "mode",
+                                "purpose",
+                                "ids"
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "mode": {
+                                  "const": "search"
+                                },
+                                "purpose": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "query": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "description": "Free nonempty substring search text. To resolve a returned delegated result, copy its exact child-thread id without adding a prefix. Read handles belong in retrieve.read.ids instead.",
+                                  "examples": [
+                                    "feedface-e926-74fb-810c-7383ab69412c",
+                                    "saddle normalization"
+                                  ]
+                                },
+                                "kinds": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "enum": [
+                                      "mission",
+                                      "strategy",
+                                      "branch",
+                                      "candidate",
+                                      "context",
+                                      "evidence",
+                                      "session",
+                                      "capture",
+                                      "capture-annotation"
+                                    ]
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                },
+                                "fields": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "enum": [
+                                      "id",
+                                      "title",
+                                      "content",
+                                      "relationships"
+                                    ]
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                },
+                                "page_size": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "maximum": 100
+                                },
+                                "cursor": {
+                                  "type": "string",
+                                  "minLength": 1
+                                }
+                              },
+                              "required": [
+                                "mode",
+                                "purpose",
+                                "query"
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "mode": {
+                                  "const": "inventory"
+                                },
+                                "purpose": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "kinds": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "enum": [
+                                      "mission",
+                                      "strategy",
+                                      "branch",
+                                      "candidate",
+                                      "context",
+                                      "evidence",
+                                      "session",
+                                      "capture",
+                                      "capture-annotation"
+                                    ]
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                },
+                                "page_size": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "maximum": 100
+                                },
+                                "cursor": {
+                                  "type": "string",
+                                  "minLength": 1
+                                }
+                              },
+                              "required": [
+                                "mode",
+                                "purpose"
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "mode": {
+                                  "const": "checkpoint"
+                                },
+                                "purpose": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "checkpoint_id": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "section": {
+                                  "type": "string",
+                                  "enum": [
+                                    "summary",
+                                    "transitive_owner_refs",
+                                    "causal_pointers",
+                                    "unresolved_pointers",
+                                    "pending_capture_locators"
+                                  ]
+                                },
+                                "page_size": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "maximum": 100
+                                },
+                                "cursor": {
+                                  "type": "string",
+                                  "minLength": 1
+                                }
+                              },
+                              "required": [
+                                "mode",
+                                "purpose",
+                                "section"
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "mode": {
+                                  "const": "changes_since_checkpoint"
+                                },
+                                "purpose": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "checkpoint_id": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "kinds": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "enum": [
+                                      "mission",
+                                      "strategy",
+                                      "branch",
+                                      "candidate",
+                                      "context",
+                                      "evidence",
+                                      "session",
+                                      "capture",
+                                      "capture-annotation"
+                                    ]
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                },
+                                "relations": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "enum": [
+                                      "new",
+                                      "advanced",
+                                      "retired"
+                                    ]
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                },
+                                "page_size": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "maximum": 100
+                                },
+                                "cursor": {
+                                  "type": "string",
+                                  "minLength": 1
+                                }
+                              },
+                              "required": [
+                                "mode",
+                                "purpose"
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "mode": {
+                                  "const": "hooks"
+                                },
+                                "purpose": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "hook_classes": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "enum": [
+                                      "unresolved",
+                                      "revival",
+                                      "recombination",
+                                      "reconsideration",
+                                      "reversal"
+                                    ]
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                },
+                                "query": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "description": "Free nonempty substring search text. To resolve a returned delegated result, copy its exact child-thread id without adding a prefix. Read handles belong in retrieve.read.ids instead.",
+                                  "examples": [
+                                    "feedface-e926-74fb-810c-7383ab69412c",
+                                    "saddle normalization"
+                                  ]
+                                },
+                                "owner_kinds": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "enum": [
+                                      "mission",
+                                      "strategy",
+                                      "branch",
+                                      "candidate",
+                                      "context",
+                                      "evidence",
+                                      "session",
+                                      "capture",
+                                      "capture-annotation"
+                                    ]
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                },
+                                "strategy_relation": {
+                                  "type": "string",
+                                  "enum": [
+                                    "any",
+                                    "directly_referenced",
+                                    "not_directly_referenced"
+                                  ]
+                                },
+                                "page_size": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "maximum": 100
+                                },
+                                "cursor": {
+                                  "type": "string",
+                                  "minLength": 1
+                                }
+                              },
+                              "required": [
+                                "mode",
+                                "purpose"
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "mode": {
+                                  "const": "captures"
+                                },
+                                "purpose": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "query": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "description": "Free nonempty substring search text. To resolve a returned delegated result, copy its exact child-thread id without adding a prefix. Read handles belong in retrieve.read.ids instead.",
+                                  "examples": [
+                                    "feedface-e926-74fb-810c-7383ab69412c",
+                                    "saddle normalization"
+                                  ]
+                                },
+                                "view": {
+                                  "type": "string",
+                                  "enum": [
+                                    "all",
+                                    "failed_interval_or_late_output"
+                                  ]
+                                },
+                                "epoch_ids": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "minLength": 1
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                },
+                                "thread_ids": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "minLength": 1
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                },
+                                "capture_kinds": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "enum": [
+                                      "assignment",
+                                      "output"
+                                    ]
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                },
+                                "cut_relation": {
+                                  "type": "string",
+                                  "enum": [
+                                    "any",
+                                    "at_or_before_latest_checkpoint",
+                                    "after_latest_checkpoint"
+                                  ]
+                                },
+                                "origin_epoch_states": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "enum": [
+                                      "unbound_to_epoch",
+                                      "epoch_not_terminal",
+                                      "checkpointed",
+                                      "failed_before_checkpoint"
+                                    ]
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                },
+                                "pending_state": {
+                                  "type": "string",
+                                  "enum": [
+                                    "any",
+                                    "current_pending",
+                                    "fully_covered"
+                                  ]
+                                },
+                                "late_classifications": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string",
+                                    "enum": [
+                                      "unbound_to_epoch",
+                                      "epoch_not_terminal",
+                                      "at_or_before_terminal",
+                                      "after_checkpoint_terminal",
+                                      "after_failed_terminal"
+                                    ]
+                                  },
+                                  "minItems": 1,
+                                  "uniqueItems": true
+                                },
+                                "page_size": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "maximum": 100
+                                },
+                                "cursor": {
+                                  "type": "string",
+                                  "minLength": 1
+                                }
+                              },
+                              "required": [
+                                "mode",
+                                "purpose"
+                              ]
+                            },
+                            {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "properties": {
+                                "mode": {
+                                  "const": "proof_attention"
+                                },
+                                "purpose": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "page_size": {
+                                  "type": "integer",
+                                  "minimum": 1,
+                                  "maximum": 100
+                                },
+                                "cursor": {
+                                  "type": "string",
+                                  "minLength": 1
+                                }
+                              },
+                              "required": [
+                                "mode",
+                                "purpose"
+                              ]
+                            }
+                          ]
+                        }
+                      },
+                      "required": [
+                        "operation",
+                        "input"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "unresolved_pointer_count",
+                "retrieve_call"
+              ]
+            }
+          },
+          "required": [
+            "checkpoint",
+            "mission_relation_to_checkpoint",
+            "strategy_relation_to_checkpoint",
+            "mission_strategy_changes_since_checkpoint",
+            "checkpoint_attention"
+          ]
+        },
+        "proof_attention": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "open_candidate_a1": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "candidate_ref": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "id": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "revision": {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "payload_sha256": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+                      }
+                    },
+                    "required": [
+                      "id",
+                      "revision",
+                      "payload_sha256"
+                    ]
+                  },
+                  "retrieval_handle": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "claim_disposition": {
+                    "type": "string",
+                    "enum": [
+                      "proof",
+                      "disproof",
+                      "legacy_unspecified"
+                    ]
+                  },
+                  "stage": {
+                    "type": "string",
+                    "enum": [
+                      "awaiting_a1_review",
+                      "awaiting_admission_case",
+                      "awaiting_admission_review",
+                      "awaiting_admission_decision",
+                      "awaiting_external_canonical_rebind"
+                    ]
+                  },
+                  "triage": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "disposition": {
+                            "type": "string",
+                            "enum": [
+                              "admission_ready"
+                            ]
+                          },
+                          "evidence_ref": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                              "id": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "revision": {
+                                "type": "integer",
+                                "minimum": 1
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "revision"
+                            ]
+                          },
+                          "retrieval_handle": {
+                            "type": "string",
+                            "minLength": 1
+                          }
+                        },
+                        "required": [
+                          "disposition",
+                          "evidence_ref",
+                          "retrieval_handle"
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
+                  "admission": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "case": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                              "id": {
+                                "type": "string",
+                                "minLength": 1
+                              },
+                              "revision": {
+                                "type": "integer",
+                                "minimum": 1
+                              },
+                              "retrieval_handle": {
+                                "type": "string",
+                                "minLength": 1
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "revision",
+                              "retrieval_handle"
+                            ]
+                          },
+                          "review": {
+                            "oneOf": [
+                              {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "properties": {
+                                  "id": {
+                                    "type": "string",
+                                    "minLength": 1
+                                  },
+                                  "revision": {
+                                    "type": "integer",
+                                    "minimum": 1
+                                  },
+                                  "retrieval_handle": {
+                                    "type": "string",
+                                    "minLength": 1
+                                  },
+                                  "disposition": {
+                                    "type": "string",
+                                    "enum": [
+                                      "no_material_objection",
+                                      "material_objection"
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "id",
+                                  "revision",
+                                  "retrieval_handle",
+                                  "disposition"
+                                ]
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "decision": {
+                            "oneOf": [
+                              {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "properties": {
+                                  "id": {
+                                    "type": "string",
+                                    "minLength": 1
+                                  },
+                                  "revision": {
+                                    "type": "integer",
+                                    "minimum": 1
+                                  },
+                                  "retrieval_handle": {
+                                    "type": "string",
+                                    "minLength": 1
+                                  },
+                                  "disposition": {
+                                    "type": "string",
+                                    "enum": [
+                                      "authorize_exact_delta"
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "id",
+                                  "revision",
+                                  "retrieval_handle",
+                                  "disposition"
+                                ]
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          }
+                        },
+                        "required": [
+                          "case",
+                          "review",
+                          "decision"
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "candidate_ref",
+                  "retrieval_handle",
+                  "claim_disposition",
+                  "stage",
+                  "triage",
+                  "admission"
+                ]
+              },
+              "minItems": 0,
+              "uniqueItems": true
+            },
+            "admitted_result": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "target": {
+                      "const": "riemann_hypothesis"
+                    },
+                    "disposition": {
+                      "type": "string",
+                      "enum": [
+                        "proved",
+                        "disproved"
+                      ]
+                    },
+                    "theorem_or_counterexample_claim": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "candidate_ref": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "mission_id": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "candidate_id": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "revision": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "digest_sha256": {
+                          "type": "string",
+                          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+                        }
+                      },
+                      "required": [
+                        "mission_id",
+                        "candidate_id",
+                        "revision",
+                        "digest_sha256"
+                      ]
+                    },
+                    "admission_decision_ref": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "properties": {
+                        "decision_id": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "digest_sha256": {
+                          "type": "string",
+                          "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+                        }
+                      },
+                      "required": [
+                        "decision_id",
+                        "digest_sha256"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "target",
+                    "disposition",
+                    "theorem_or_counterexample_claim",
+                    "candidate_ref",
+                    "admission_decision_ref"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "open_candidate_a1",
+            "admitted_result"
+          ]
+        },
+        "formal_attention": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "selected_bet_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}(?![\\s\\S])"
+              },
+              "bet": {
+                "type": "string",
+                "minLength": 1
+              },
+              "discriminator": {
+                "type": "string",
+                "minLength": 1
+              },
+              "purpose": {
+                "type": "string",
+                "enum": [
+                  "targeted_falsification",
+                  "targeted_verification"
+                ]
+              },
+              "context_retrieval_handle": {
+                "type": "string",
+                "minLength": 1
+              },
+              "session_state": {
+                "type": "string",
+                "enum": [
+                  "not_started",
+                  "open",
+                  "terminal"
+                ]
+              },
+              "session_handle": {
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "terminal": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "attempt_id": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "attempt_state": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "raw_capture_handle": {
+                        "oneOf": [
+                          {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "attempt_id",
+                      "attempt_state",
+                      "raw_capture_handle"
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "selected_bet_sha256",
+              "bet",
+              "discriminator",
+              "purpose",
+              "context_retrieval_handle",
+              "session_state",
+              "session_handle",
+              "terminal"
+            ]
+          },
+          "minItems": 0,
+          "uniqueItems": true
+        },
+        "retrieval": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "usage_call": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "operation": {
+                  "const": "usage"
+                },
+                "input": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "for_operation": {
+                      "type": "string",
+                      "enum": [
+                        "retrieve",
+                        "checkpoint"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "for_operation"
+                  ]
+                }
+              },
+              "required": [
+                "operation",
+                "input"
+              ]
+            },
+            "available_modes": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "read",
+                  "search",
+                  "inventory",
+                  "checkpoint",
+                  "changes_since_checkpoint",
+                  "hooks",
+                  "captures",
+                  "proof_attention"
+                ]
+              },
+              "minItems": 0,
+              "uniqueItems": true
+            },
+            "recommended_calls": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "operation": {
+                    "const": "retrieve"
+                  },
+                  "input": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "mode": {
+                            "const": "read"
+                          },
+                          "purpose": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "ids": {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "pattern": "^(?:(?:mission|session|candidate|branch|strategy|context|evidence|capture-annotation):[A-Za-z0-9][A-Za-z0-9._:-]{0,191}(?:@[1-9][0-9]*)?|capture:raw-capture:[0-9a-f]{48}|capture-artifact:raw-capture:[0-9a-f]{48}#(?:0|[1-9][0-9]*))(?![\\s\\S])",
+                              "description": "Use one exact readable handle selected from the current Executive orientation, a successful owner-write result, or authorized bounded retrieve discovery. Versioned semantic-owner handles may end in @revision; immutable Raw Capture artifacts use capture-artifact:<capture_id>#<ordinal>.",
+                              "examples": [
+                                "evidence:current-obstruction@1",
+                                "capture-artifact:raw-capture:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#0"
+                              ]
+                            },
+                            "minItems": 1,
+                            "uniqueItems": true
+                          }
+                        },
+                        "required": [
+                          "mode",
+                          "purpose",
+                          "ids"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "mode": {
+                            "const": "search"
+                          },
+                          "purpose": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "query": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "Free nonempty substring search text. To resolve a returned delegated result, copy its exact child-thread id without adding a prefix. Read handles belong in retrieve.read.ids instead.",
+                            "examples": [
+                              "feedface-e926-74fb-810c-7383ab69412c",
+                              "saddle normalization"
+                            ]
+                          },
+                          "kinds": {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "enum": [
+                                "mission",
+                                "strategy",
+                                "branch",
+                                "candidate",
+                                "context",
+                                "evidence",
+                                "session",
+                                "capture",
+                                "capture-annotation"
+                              ]
+                            },
+                            "minItems": 1,
+                            "uniqueItems": true
+                          },
+                          "fields": {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "enum": [
+                                "id",
+                                "title",
+                                "content",
+                                "relationships"
+                              ]
+                            },
+                            "minItems": 1,
+                            "uniqueItems": true
+                          },
+                          "page_size": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 100
+                          },
+                          "cursor": {
+                            "type": "string",
+                            "minLength": 1
+                          }
+                        },
+                        "required": [
+                          "mode",
+                          "purpose",
+                          "query"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "mode": {
+                            "const": "inventory"
+                          },
+                          "purpose": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "kinds": {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "enum": [
+                                "mission",
+                                "strategy",
+                                "branch",
+                                "candidate",
+                                "context",
+                                "evidence",
+                                "session",
+                                "capture",
+                                "capture-annotation"
+                              ]
+                            },
+                            "minItems": 1,
+                            "uniqueItems": true
+                          },
+                          "page_size": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 100
+                          },
+                          "cursor": {
+                            "type": "string",
+                            "minLength": 1
+                          }
+                        },
+                        "required": [
+                          "mode",
+                          "purpose"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "mode": {
+                            "const": "checkpoint"
+                          },
+                          "purpose": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "checkpoint_id": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "section": {
+                            "type": "string",
+                            "enum": [
+                              "summary",
+                              "transitive_owner_refs",
+                              "causal_pointers",
+                              "unresolved_pointers",
+                              "pending_capture_locators"
+                            ]
+                          },
+                          "page_size": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 100
+                          },
+                          "cursor": {
+                            "type": "string",
+                            "minLength": 1
+                          }
+                        },
+                        "required": [
+                          "mode",
+                          "purpose",
+                          "section"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "mode": {
+                            "const": "changes_since_checkpoint"
+                          },
+                          "purpose": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "checkpoint_id": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "kinds": {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "enum": [
+                                "mission",
+                                "strategy",
+                                "branch",
+                                "candidate",
+                                "context",
+                                "evidence",
+                                "session",
+                                "capture",
+                                "capture-annotation"
+                              ]
+                            },
+                            "minItems": 1,
+                            "uniqueItems": true
+                          },
+                          "relations": {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "enum": [
+                                "new",
+                                "advanced",
+                                "retired"
+                              ]
+                            },
+                            "minItems": 1,
+                            "uniqueItems": true
+                          },
+                          "page_size": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 100
+                          },
+                          "cursor": {
+                            "type": "string",
+                            "minLength": 1
+                          }
+                        },
+                        "required": [
+                          "mode",
+                          "purpose"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "mode": {
+                            "const": "hooks"
+                          },
+                          "purpose": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "hook_classes": {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "enum": [
+                                "unresolved",
+                                "revival",
+                                "recombination",
+                                "reconsideration",
+                                "reversal"
+                              ]
+                            },
+                            "minItems": 1,
+                            "uniqueItems": true
+                          },
+                          "query": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "Free nonempty substring search text. To resolve a returned delegated result, copy its exact child-thread id without adding a prefix. Read handles belong in retrieve.read.ids instead.",
+                            "examples": [
+                              "feedface-e926-74fb-810c-7383ab69412c",
+                              "saddle normalization"
+                            ]
+                          },
+                          "owner_kinds": {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "enum": [
+                                "mission",
+                                "strategy",
+                                "branch",
+                                "candidate",
+                                "context",
+                                "evidence",
+                                "session",
+                                "capture",
+                                "capture-annotation"
+                              ]
+                            },
+                            "minItems": 1,
+                            "uniqueItems": true
+                          },
+                          "strategy_relation": {
+                            "type": "string",
+                            "enum": [
+                              "any",
+                              "directly_referenced",
+                              "not_directly_referenced"
+                            ]
+                          },
+                          "page_size": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 100
+                          },
+                          "cursor": {
+                            "type": "string",
+                            "minLength": 1
+                          }
+                        },
+                        "required": [
+                          "mode",
+                          "purpose"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "mode": {
+                            "const": "captures"
+                          },
+                          "purpose": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "query": {
+                            "type": "string",
+                            "minLength": 1,
+                            "description": "Free nonempty substring search text. To resolve a returned delegated result, copy its exact child-thread id without adding a prefix. Read handles belong in retrieve.read.ids instead.",
+                            "examples": [
+                              "feedface-e926-74fb-810c-7383ab69412c",
+                              "saddle normalization"
+                            ]
+                          },
+                          "view": {
+                            "type": "string",
+                            "enum": [
+                              "all",
+                              "failed_interval_or_late_output"
+                            ]
+                          },
+                          "epoch_ids": {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            "minItems": 1,
+                            "uniqueItems": true
+                          },
+                          "thread_ids": {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            "minItems": 1,
+                            "uniqueItems": true
+                          },
+                          "capture_kinds": {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "enum": [
+                                "assignment",
+                                "output"
+                              ]
+                            },
+                            "minItems": 1,
+                            "uniqueItems": true
+                          },
+                          "cut_relation": {
+                            "type": "string",
+                            "enum": [
+                              "any",
+                              "at_or_before_latest_checkpoint",
+                              "after_latest_checkpoint"
+                            ]
+                          },
+                          "origin_epoch_states": {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "enum": [
+                                "unbound_to_epoch",
+                                "epoch_not_terminal",
+                                "checkpointed",
+                                "failed_before_checkpoint"
+                              ]
+                            },
+                            "minItems": 1,
+                            "uniqueItems": true
+                          },
+                          "pending_state": {
+                            "type": "string",
+                            "enum": [
+                              "any",
+                              "current_pending",
+                              "fully_covered"
+                            ]
+                          },
+                          "late_classifications": {
+                            "type": "array",
+                            "items": {
+                              "type": "string",
+                              "enum": [
+                                "unbound_to_epoch",
+                                "epoch_not_terminal",
+                                "at_or_before_terminal",
+                                "after_checkpoint_terminal",
+                                "after_failed_terminal"
+                              ]
+                            },
+                            "minItems": 1,
+                            "uniqueItems": true
+                          },
+                          "page_size": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 100
+                          },
+                          "cursor": {
+                            "type": "string",
+                            "minLength": 1
+                          }
+                        },
+                        "required": [
+                          "mode",
+                          "purpose"
+                        ]
+                      },
+                      {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                          "mode": {
+                            "const": "proof_attention"
+                          },
+                          "purpose": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "page_size": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 100
+                          },
+                          "cursor": {
+                            "type": "string",
+                            "minLength": 1
+                          }
+                        },
+                        "required": [
+                          "mode",
+                          "purpose"
+                        ]
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "operation",
+                  "input"
+                ]
+              },
+              "minItems": 0,
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "usage_call",
+            "available_modes",
+            "recommended_calls"
+          ]
+        }
+      },
+      "required": [
+        "schema_version",
+        "target",
+        "mission",
+        "current_strategy",
+        "strategy_ground",
+        "continuity",
+        "proof_attention",
+        "formal_attention",
+        "retrieval"
+      ]
+    }
+  },
+  "required": [
+    "schema_version",
+    "authorization_cut",
+    "current_state",
+    "executive_orientation"
+  ]
+}

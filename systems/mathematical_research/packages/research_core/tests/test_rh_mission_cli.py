@@ -265,6 +265,7 @@ class RhMissionCliTests(unittest.TestCase):
                 },
                 "reconstruct": {"owner_method": "reconstruct"},
                 "host_snapshot": {"owner_method": "host_snapshot"},
+                "observe_mission": {"owner_method": "observe_mission"},
                 "capture_native_material_observation": {
                     "owner_method": "capture_native_material_observation"
                 },
@@ -5223,6 +5224,133 @@ class RhMissionCliTests(unittest.TestCase):
         exit_code, rejected = self._run_bridge(_bridge_request("reconstruct", {"canonical_source": source}), facade)
         self.assertEqual(exit_code, 1)
         self.assertEqual(calls, ["snapshot"])
+
+    def test_private_mission_observation_dispatches_without_executive_or_writer_authority(self) -> None:
+        key = "d7" * 32
+        source = {
+            "repo_root": str((REPO_ROOT.parent / ("b" * 40)).resolve()),
+            "release_sha": "b" * 40,
+        }
+        binding = {
+            "project_id": "project.rh", "mission_id": "mission.1",
+            "root_identity": "synthetic-observation-root", "project_commit": 7,
+            "root_digest": "a" * 64, "transition_head_digest": "b" * 64,
+            "canonical_authority_digest": "c" * 64,
+        }
+        requests = (
+            ({"operation": "current_decision"}, {"operation": "current_decision"}),
+            ({"operation": "decision_history", "collection": "strategies"},
+             {"operation": "decision_history", "collection": "strategies", "page_size": 25}),
+            ({"operation": "exact_record", "handle": "evidence:fixture@1", "source_binding": binding},
+             {"operation": "exact_record", "handle": "evidence:fixture@1", "source_binding": binding,
+              "offset_bytes": 0, "max_bytes": 65536}),
+        )
+        forbidden = Mock(side_effect=AssertionError("observation acquired executive/writer authority"))
+        for request, normalized in requests:
+            with self.subTest(operation=request["operation"]):
+                # This adapter fixture proves transport only. Core tests own the
+                # semantic content and same-cut source/revision assertions.
+                owner_result = {
+                    "schema_version": "mathematical_research.mission_observation.v1",
+                    "operation": request["operation"], "source_binding": binding,
+                    "state": "empty", "reason": None, "completeness": "exhausted",
+                    "items": [], "next_cursor": None, "coverage": None,
+                }
+                observed = Mock(return_value=owner_result)
+                facade = SimpleNamespace(
+                    observe_mission=observed, current_epoch=forbidden,
+                    _direct_epoch_authority=forbidden, _writer_lease=forbidden,
+                    execute_semantic_operation=forbidden,
+                )
+                payload = {"request": request, "cursor_mac_key": key, "canonical_source": source}
+                action, parsed = TOOL._parse_host_bridge_request(
+                    _bridge_request("observe_mission", payload),
+                    project_id="project.rh", mission_id="mission.1",
+                )
+                with patch.object(TOOL, "load_canonical_snapshot") as loaded, patch.object(
+                    TOOL.MissionInterface, "open", return_value=facade,
+                ) as opened, patch.object(
+                    TOOL, "_validate_current_epoch_causality", side_effect=forbidden,
+                ):
+                    result = TOOL._dispatch_host_bridge_attempt(
+                        workspace_root="C:\\rh-mission\\workspace", project_id="project.rh",
+                        mission_id="mission.1", action=action, payload=parsed,
+                    )
+                opened.assert_called_once_with(
+                    "C:\\rh-mission\\workspace", "project.rh", "mission.1",
+                    canonical_repo_root=source["repo_root"],
+                )
+                loaded.assert_not_called()
+                observed.assert_called_once_with(normalized, cursor_mac_key=key)
+                self.assertEqual(result, owner_result)
+                self.assertNotIn(key, json.dumps(result))
+                self.assertNotIn("canonical_source", result)
+                self.assertNotIn("cursor_mac_key", parsed["request"])
+
+        # Preserve the private response-file route, including a present empty
+        # observation result; no JSON/key is written to ordinary stdout.
+        observed = Mock(return_value=owner_result)
+        exit_code, transported = self._run_bridge(
+            _bridge_request("observe_mission", {"request": request, "cursor_mac_key": key}),
+            SimpleNamespace(observe_mission=observed, current_epoch=forbidden, _writer_lease=forbidden),
+        )
+        self.assertEqual(exit_code, 0, transported)
+        self.assertEqual(transported["data"], owner_result)
+        observed.assert_called_once_with(normalized, cursor_mac_key=key)
+        self.assertNotIn(key, json.dumps(transported))
+        forbidden.assert_not_called()
+
+    def test_private_mission_observation_rejects_invalid_input_before_workspace_open(self) -> None:
+        key = "d7" * 32
+        source = {
+            "repo_root": str((REPO_ROOT.parent / ("b" * 40)).resolve()),
+            "release_sha": "b" * 40,
+        }
+        payload = {"request": {"operation": "current_decision"}, "cursor_mac_key": key}
+        invalid_payloads = (
+            {"request": payload["request"]},
+            {**payload, "cursor_mac_key": "invalid-private-key"},
+            {**payload, "cursor_mac_key": "D7" * 32},
+            {**payload, "cursor_mac_key": None},
+            {**payload, "binding": {"executiveEpochId": "epoch.1", "rootThreadId": "thread.root"}},
+            {**payload, "request": {"operation": "record_strategy", "private_input": key}},
+            {**payload, "request": {"operation": "current_decision", "cursor_mac_key": key}},
+            {**payload, "request": {"operation": "decision_history", "collection": "strategies", "page_size": 51}},
+            {**payload, "request": {"operation": "decision_history", "collection": "strategies", "cursor": "unbound"}},
+            {**payload, "request": {"operation": "exact_record", "handle": "evidence:fixture@1"}},
+            {**payload, "request": {"operation": "current_decision", "source_binding": {"root_identity": key}}},
+            {**payload, "canonical_source": {**source, "repo_root": "relative"}},
+            {**payload, "canonical_source": {**source, "release_sha": "main"}},
+            {**payload, "canonical_source": {**source, "release_sha": "c" * 40}},
+            {**payload, "canonical_source": {**source, "source_commit": "a" * 40}},
+            {**payload, "canonical_source": {**source, "state_path": "research_state.json"}},
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            request_path = Path(temporary) / "request.json"
+            for index, invalid in enumerate(invalid_payloads):
+                with self.subTest(case=index):
+                    response_path = Path(temporary) / f"response-{index}.json"
+                    request_path.write_text(
+                        json.dumps(_bridge_request("observe_mission", invalid)), encoding="utf-8",
+                    )
+                    stream = io.StringIO()
+                    with patch.object(TOOL.MissionInterface, "open") as opened, patch.object(
+                        TOOL, "load_canonical_snapshot",
+                    ) as loaded, redirect_stdout(stream):
+                        exit_code = TOOL.main([
+                            "host-bridge", "--workspace-root", "C:\\rh-mission\\workspace",
+                            "--project-id", "project.rh", "--mission-id", "mission.1",
+                            "--request", str(request_path.resolve()), "--response", str(response_path.resolve()),
+                            "--format", "json",
+                        ])
+                    self.assertEqual(exit_code, 1)
+                    opened.assert_not_called()
+                    loaded.assert_not_called()
+                    self.assertEqual(stream.getvalue(), "")
+                    rejected = json.loads(response_path.read_text(encoding="utf-8"))
+                    self.assertEqual(rejected["errors"][0]["code"], "mission_host_bridge_request_invalid")
+                    self.assertNotIn(key, json.dumps(rejected))
+                    self.assertNotIn("invalid-private-key", json.dumps(rejected))
 
     def test_root_cursor_survives_two_real_bridge_subprocesses_and_capture_write(self) -> None:
         import test_mission_interface_direct as fixtures
