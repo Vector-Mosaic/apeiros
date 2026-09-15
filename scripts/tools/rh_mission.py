@@ -239,7 +239,6 @@ _CLI_PROJECTION = deep_thaw(project_cli_operations())
 _CLI_ITEMS_BY_VERB = {
     item["verb"]: item for item in _CLI_PROJECTION["verbs"]
 }
-_DOMAIN_COMMANDS = tuple(_CLI_ITEMS_BY_VERB)
 _MUTATING_COMMANDS = frozenset(
     item["verb"] for item in _CLI_PROJECTION["verbs"] if not item["read_only"]
 )

@@ -84,7 +84,6 @@ const INLINE_TOOL_RESULT_BYTES = 512 * 1024
 const TOOL_RESULT_PAGE_BYTES = 512 * 1024
 const TOOL_RESULT_DIRECTORY = '.rh-mission-owner-results'
 const ROOT_TOOL_RESULT_FILE = /^result\.[0-9a-f]{8}-[0-9a-f]{4}-[4-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.json$/
-const DELEGATED_TOOL_RESULT_FILE = /^delegated-result\.[0-9a-f]{8}-[0-9a-f]{4}-[4-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.json$/
 const TOOL_RESULT_FILE = /^(?:result|delegated-result)\.[0-9a-f]{8}-[0-9a-f]{4}-[4-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.json$/
 const HISTORICAL_READ_GRANT_SCHEMA_VERSION = 'mathematical_research.historical_read_grant.v1'
 const CANDIDATE_A1_REVIEW_GRANT_SCHEMA_VERSION =

@@ -16,7 +16,7 @@ from typing import Any
 
 from .json_support import canonical_json_bytes
 from .research_model import deep_thaw
-from .workspace_schema import IdentityKind, RevisionRef, TypedWorkspaceId
+from .workspace_schema import IdentityKind, TypedWorkspaceId
 from .workspace_store import (
     RawCaptureArtifactUnavailableError,
     StaleCommandError,
@@ -457,32 +457,13 @@ def _indexed_search_page(
 
 
 def _discovery(service: Any, selection: Mapping[str, Any], facts: Mapping[str, Any], cut: int, checkpoint: Mapping[str, Any] | None) -> Iterator[dict[str, Any]]:
-    mode = selection["mode"]
     kinds = set(selection["kinds"])
-    query = str(selection.get("query", "")).casefold()
-    fields = list(selection.get("fields", ()))
     for owner in _owners(service, facts, cut, kinds):
         ref = owner["reference"]
         item = {"id": _ref_handle(ref), "kind": str(ref["kind"]), "title": str(ref["identity"]), "completeness": "descriptor", "trust_class": "semantic_owner_descriptor"}
-        if mode == "search":
-            values = _search_fields(service, owner, fields)
-            matched = [field for field in fields if query in values.get(field, "").casefold()]
-            if not matched:
-                continue
-            field = matched[0]
-            value = values[field]
-            offset = value.casefold().find(query)
-            item.update({"preview": value[max(0, offset - 100):offset + len(query) + 200], "completeness": "preview", "match_provenance": [{"field": key, "query": selection["query"]} for key in matched]})
         yield item
     if "capture" in kinds:
         for item in _captures(service, facts, cut, checkpoint):
-            if mode == "search":
-                # Metadata and explicit lineage only: never fetch a raw body.
-                values = {"id": item["id"], "title": item["title"], "content": canonical_json_bytes(item).decode("utf-8"), "relationships": canonical_json_bytes(item["native_lineage"]).decode("utf-8")}
-                matched = [field for field in fields if query in values[field].casefold()]
-                if not matched:
-                    continue
-                item["match_provenance"] = [{"field": field, "query": selection["query"]} for field in matched]
             yield item
 
 
@@ -786,7 +767,6 @@ def _native_discovery(
             "The root discovery cursor has an invalid seek continuation.",
         )
     kinds = set(selection["kinds"])
-    mode = str(selection["mode"])
     phase = "owners" if position is None else str(position["phase"])
     if phase == "owners":
         after = None if position is None else position["after"]
@@ -822,32 +802,6 @@ def _native_discovery(
                 "completeness": "descriptor",
                 "trust_class": "semantic_owner_descriptor",
             }
-            if mode == "search":
-                values = _search_fields(service, owner, list(selection["fields"]))
-                query = str(selection["query"]).casefold()
-                matched = [
-                    field
-                    for field in selection["fields"]
-                    if query in values.get(field, "").casefold()
-                ]
-                if not matched:
-                    yield None, {"phase": "owners", "after": key}
-                    continue
-                first = matched[0]
-                value = values[first]
-                offset = value.casefold().find(query)
-                item.update(
-                    {
-                        "preview": value[
-                            max(0, offset - 100) : offset + len(query) + 200
-                        ],
-                        "completeness": "preview",
-                        "match_provenance": [
-                            {"field": field, "query": selection["query"]}
-                            for field in matched
-                        ],
-                    }
-                )
             yield item, {"phase": "owners", "after": key}
     if "capture" not in kinds:
         return
@@ -879,28 +833,6 @@ def _native_discovery(
         if item is None:
             yield None, {"phase": "captures", "after": capture_id}
             continue
-        if mode == "search":
-            values = {
-                "id": item["id"],
-                "title": item["title"],
-                "content": canonical_json_bytes(item).decode("utf-8"),
-                "relationships": canonical_json_bytes(
-                    item["native_lineage"]
-                ).decode("utf-8"),
-            }
-            query = str(selection["query"]).casefold()
-            matched = [
-                field
-                for field in selection["fields"]
-                if query in values.get(field, "").casefold()
-            ]
-            if not matched:
-                yield None, {"phase": "captures", "after": capture_id}
-                continue
-            item["match_provenance"] = [
-                {"field": field, "query": selection["query"]}
-                for field in matched
-            ]
         yield item, {"phase": "captures", "after": capture_id}
 
 
@@ -1407,7 +1339,6 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
                 _error("mission_retrieval_cursor_invalid", "The root query cursor no longer matches this exact query, authority or signing generation.")
         native = store_route == "native_root6_indexed"
         native_modes = {
-            "search",
             "inventory",
             "changes_since_checkpoint",
             "hooks",
@@ -1428,7 +1359,7 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
                         cut_project_commit=cut
                     )
                 )
-            if mode in {"search", "inventory"}:
+            if mode == "inventory":
                 native_rows = _native_discovery(
                     service,
                     query,
@@ -1528,7 +1459,7 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
                     "mission_retrieval_cursor_invalid",
                     "The exhaustive root query cursor has an invalid position.",
                 )
-            if mode in {"search", "inventory"}:
+            if mode == "inventory":
                 facts = service._store.read_direct_recovery_facts(
                     cut_project_commit=None
                 )

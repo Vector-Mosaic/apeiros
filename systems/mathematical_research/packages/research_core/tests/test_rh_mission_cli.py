@@ -330,7 +330,9 @@ class RhMissionCliTests(unittest.TestCase):
         self.assertEqual(result["data"]["canonical_effect"], "none")
 
     def test_asr0a_owner_derives_fixed_paths_release_and_backup_identity(self) -> None:
-        self.assertNotIn("owner-create-asr0a-backup", TOOL._DOMAIN_COMMANDS)
+        self.assertNotIn(
+            "owner-create-asr0a-backup", [item["verb"] for item in TOOL._CLI_PROJECTION["verbs"]]
+        )
         with tempfile.TemporaryDirectory() as temporary:
             state_root = Path(temporary) / "state"
             workspace = state_root / "projects" / TOOL.DOT6_MISSION_ID
@@ -3294,7 +3296,6 @@ class RhMissionCliTests(unittest.TestCase):
                 expected_context_payload_sha256="d" * 64,
             )
             self.assertNotIn("owner-bind-scientific-context", TOOL._HOST_BRIDGE_ACTIONS)
-            self.assertNotIn("owner-bind-scientific-context", TOOL._DOMAIN_COMMANDS)
             self.assertNotIn(
                 "owner-bind-scientific-context", [item["verb"] for item in TOOL._CLI_PROJECTION["verbs"]]
             )
