@@ -159,6 +159,7 @@ from .workspace_store import (
     CommandConflictError,
     MissionHostStoreCutStaleError,
     MissionFenceStaleCommandError,
+    OwnerContentIndexUnavailableError,
     RawCaptureArtifactUnavailableError,
     StaleCommandError,
     StaleWriterError,
@@ -566,7 +567,7 @@ def _semantic_owner_failure_code(operation: str, exc: BaseException) -> str:
         exc, RawCaptureArtifactUnavailableError
     ):
         return "mission_material_unavailable"
-    if isinstance(exc, WorkspaceIntegrityError):
+    if isinstance(exc, (WorkspaceIntegrityError, OwnerContentIndexUnavailableError)):
         return "mission_operation_unavailable"
     if (
         isinstance(exc, MissionInterfaceError)
@@ -5504,6 +5505,7 @@ class MissionInterface:
         except (
             MissionOperationContractError,
             MissionInterfaceError,
+            OwnerContentIndexUnavailableError,
             RawCaptureArtifactUnavailableError,
             StaleCommandError,
             WorkspaceIntegrityError,

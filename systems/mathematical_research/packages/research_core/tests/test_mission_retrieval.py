@@ -801,6 +801,9 @@ class RootRetrievalTests(unittest.TestCase):
                 executive_epoch_id=epoch, root_query_context=self.key,
             )
         self.assertEqual(response["status"], "unavailable", response)
+        self.assertEqual(response["error"]["code"], "mission_operation_unavailable")
+        self.assertIsNone(response["result"])
+        validate_semantic_result(RETRIEVE, response)
         self.assertEqual(set(indexed.call_args.kwargs["kinds"]), {
             "mission", "strategy", "branch", "candidate", "context", "evidence",
             "session", "capture", "capture-annotation",
