@@ -262,6 +262,32 @@ class OwnerContentIndexTests(unittest.TestCase):
                 self._view({**descriptor, **changes})
 
         body = self._body(descriptor["root_digest"])
+        canonical = canonical_json_bytes(body).decode("utf-8")
+        self.assertEqual(index_module._hash(body), descriptor["root_digest"])
+        # The same decoded meaning and digest cannot authorize noncanonical
+        # bytes; strict decoding also still rejects duplicate/nonfinite JSON.
+        for encoded in (
+            json.dumps(body, indent=2, ensure_ascii=True),
+            canonical[:-1] + ',"count":1}',
+            canonical.replace('"count":1', '"count":NaN'),
+        ):
+            with self.subTest(encoded=encoded):
+                self.connection.execute(
+                    "UPDATE owner_content_index_node SET node_json = ? WHERE node_digest = ?",
+                    (encoded, descriptor["root_digest"]),
+                )
+                with self.assertRaises(IndexIntegrityError):
+                    self._view(descriptor)
+        for changed in ({**body, "domain": "wrong"}, {**body, "scope": "wrong"}):
+            self.connection.execute(
+                "UPDATE owner_content_index_node SET node_json = ? WHERE node_digest = ?",
+                (canonical_json_bytes(changed).decode("utf-8"), descriptor["root_digest"]),
+            )
+            # Its empty descriptor has a separate hash job, outside this load.
+            empty_view = self._view()
+            with mock.patch.object(index_module, "canonical_json_bytes", side_effect=AssertionError("encoded before cheap rejection")):
+                with self.assertRaises(IndexIntegrityError):
+                    empty_view._load(descriptor["root_digest"], "directory", ())
         body["value"]["entry_count"] += 1
         self.connection.execute(
             "UPDATE owner_content_index_node SET node_json = ? WHERE node_digest = ?",
@@ -437,20 +463,48 @@ class OwnerContentIndexTests(unittest.TestCase):
 
     def test_input_and_returned_metadata_cannot_mutate_authenticated_cached_values(self):
         directory, basic = self._entries("evidence.first", "a")[0]
-        metadata = {"qualifications": ({"scope": ["fixed order"]},)}
+        metadata = {"qualifications": ({"scope": ["fixed order", "π", -0.0, 1e-7]},)}
         supplied = replace(basic, metadata=metadata)
         mutation = self._view()
-        mutation.apply_entries(additions=((directory, supplied),))
+        serialized_nodes = []
+
+        def encode(value):
+            if (isinstance(value, dict) and value.get("domain") == index_module._DOMAIN
+                    and value.get("kind") in {"posting", "directory"}):
+                serialized_nodes.append(value["kind"])
+            return canonical_json_bytes(value)
+
+        with mock.patch.object(index_module, "canonical_json_bytes", side_effect=encode):
+            mutation.apply_entries(additions=((directory, supplied),))
+        self.assertEqual(serialized_nodes, ["posting", "directory"])
         metadata["qualifications"][0]["scope"].append("caller-side mutation")
         descriptor = mutation.persist()
+        for digest, (_kind, encoded) in self._rows().items():
+            body = json.loads(encoded)
+            self.assertEqual(encoded.encode("utf-8"), canonical_json_bytes(body))
+            self.assertEqual(digest, index_module._hash(body))
 
-        view = self._view(descriptor)
-        returned = view.posting(directory, basic.key)
-        expected = {"qualifications": [{"scope": ["fixed order"]}]}
+        serialized_nodes.clear()
+        with mock.patch.object(index_module, "canonical_json_bytes", side_effect=encode):
+            view = self._view(descriptor)
+            returned = view.posting(directory, basic.key)
+        self.assertEqual(serialized_nodes, ["directory", "posting"])
+        expected = {"qualifications": [{"scope": ["fixed order", "π", -0.0, 1e-7]}]}
         self.assertEqual(returned.metadata, expected)
         returned.metadata["qualifications"][0]["scope"].append("result-side mutation")
         self.assertEqual(view.posting(directory, basic.key).metadata, expected)
         self.assertEqual(self._view(descriptor).posting(directory, basic.key).metadata, expected)
+
+        # Exercise _make itself: upstream Posting.to_mapping isolation must not
+        # mask removal of this constructor's strict encode/decode boundary.
+        direct_value = basic.to_mapping()
+        direct_value["metadata"] = {"scope": ["direct constructor"]}
+        direct = self._view()._make("posting", directory, basic.key, direct_value, None, None)
+        direct_bytes = canonical_json_bytes(direct.body(PROFILE))
+        direct_value["metadata"]["scope"].append("caller mutation")
+        direct_value["positions"].append(1)
+        self.assertEqual(canonical_json_bytes(direct.body(PROFILE)), direct_bytes)
+        self.assertEqual(direct.digest, hashlib.sha256(direct_bytes).hexdigest())
 
         # A fresh detached read remains an exact removal preimage despite the
         # caller's original tuple/list representation and later alias edits.

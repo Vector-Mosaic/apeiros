@@ -336,8 +336,11 @@ class OwnerContentIndex:
                 if (value["domain"] != _DOMAIN or value["profile"] != self.profile_digest
                         or value["kind"] != row[0] or value["kind"] not in ("directory", "posting")
                         or not isinstance(value["scope"], list) or not isinstance(value["key"], list)
-                        or not isinstance(value["value"], Mapping) or _hash(value) != digest
-                        or canonical_json_bytes(value).decode("utf-8") != row[1]):
+                        or not isinstance(value["value"], Mapping)):
+                    raise ValueError("node domain, encoding or digest is invalid")
+                encoded = canonical_json_bytes(value)
+                if (hashlib.sha256(encoded).hexdigest() != digest
+                        or encoded.decode("utf-8") != row[1]):
                     raise ValueError("node domain, encoding or digest is invalid")
                 node = _Node(digest, value["kind"], tuple(value["scope"]), tuple(value["key"]),
                              value["value"], value["left"], value["right"], value["height"], value["count"])
@@ -462,8 +465,9 @@ class OwnerContentIndex:
             "count": 1 + (0 if ls is None else ls["count"]) + (0 if rs is None else rs["count"]),
         }
         # Round-trip isolates caller-owned mutable values from content addressing.
-        body = loads_strict_json_object(canonical_json_bytes(body))
-        node = _Node(_hash(body), kind, scope, key, body["value"], ls, rs, body["height"], body["count"])
+        encoded = canonical_json_bytes(body)
+        body = loads_strict_json_object(encoded)
+        node = _Node(hashlib.sha256(encoded).hexdigest(), kind, scope, key, body["value"], ls, rs, body["height"], body["count"])
         self._validate_node(node, balanced=False)
         previous = self._new.get(node.digest)
         if previous is not None:
