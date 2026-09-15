@@ -40,7 +40,6 @@ from research_core.workspace_store import (  # noqa: E402
 class MissionScientificBindingTests(unittest.TestCase):
     setUpClass = classmethod(migration.MissionModelMigrationTests.setUpClass.__func__)
     _authorize = fixtures.DirectMissionInterfaceTests._authorize
-    _bind = fixtures.DirectMissionInterfaceTests._bind
     _tables = migration.MissionModelMigrationTests._tables
     _fail = migration.MissionModelMigrationTests._fail
 
@@ -68,6 +67,11 @@ class MissionScientificBindingTests(unittest.TestCase):
             "command_id": "owner-scientific-context-binding:test",
             "actor": "owner-scientific-context-binding-test",
         }
+
+    def _bind(self, epoch_id: str) -> None:
+        # Successor Epochs must not reuse a prior Epoch's Goal identity.
+        self.goal_thread_id = f"goal-thread:scientific-binding:{epoch_id}"
+        fixtures.DirectMissionInterfaceTests._bind(self, epoch_id)
 
     def _publish_context(self, epoch_id, *, replace_existing=False):
         authority = self.interface._direct_epoch_authority(epoch_id)

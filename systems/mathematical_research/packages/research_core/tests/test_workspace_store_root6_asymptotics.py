@@ -1596,7 +1596,9 @@ class Root6AsymptoticTests(unittest.TestCase):
             )
             self.assertEqual(
                 (fixture.store.read_metadata()["schema_version"], fixture.store.read_metadata()["root_digest_version"]),
-                (10, 6),
+                # This native fixture exercises current schema11/root6;
+                # retained schema10 compatibility belongs to migration tests.
+                (11, 6),
             )
             for size in (16, 128, 1000):
                 fixture.grow_to(size)
