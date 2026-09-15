@@ -127,6 +127,20 @@ def _semantic_document(kind: str, document: Mapping[str, Any]) -> dict[str, Any]
     return semantic_owner_document(kind, document)
 
 
+def evidence_source_navigation(sources: Any) -> dict[str, Any]:
+    """Project already authenticated revision-owned source relations, not bytes."""
+    return {
+        "schema_version": "mathematical_research.evidence_source_navigation.v1",
+        "relation": "recorded_capture_scopes",
+        "items": [
+            {"ordinal": int(source["source_ordinal"]),
+             "handle": f"capture-artifact:{source['capture_id']}#{source['artifact_ordinal']}",
+             "exact_scope": deep_thaw(source["exact_scope"])}
+            for source in sources
+        ],
+    }
+
+
 def _exact_read(service: Any, requested: str) -> dict[str, Any]:
     kind, identity, revision = service._parse_retrieval_id(requested)
     try:
@@ -163,21 +177,7 @@ def _exact_read(service: Any, requested: str) -> dict[str, Any]:
                 )
                 if owner is not None and "evidence_sources" in owner:
                     assert document is not None
-                    document["source_navigation"] = {
-                        "schema_version": "mathematical_research.evidence_source_navigation.v1",
-                        "relation": "recorded_capture_scopes",
-                        "items": [
-                            {
-                                "ordinal": int(source["source_ordinal"]),
-                                "handle": (
-                                    f"capture-artifact:{source['capture_id']}"
-                                    f"#{source['artifact_ordinal']}"
-                                ),
-                                "exact_scope": deep_thaw(source["exact_scope"]),
-                            }
-                            for source in owner["evidence_sources"]
-                        ],
-                    }
+                    document["source_navigation"] = evidence_source_navigation(owner["evidence_sources"])
             item = None if owner is None else {
                 "id": _ref_handle(owner["reference"]), "kind": kind, "title": identity,
                 "readable_content": canonical_json_bytes(document).decode("utf-8"),

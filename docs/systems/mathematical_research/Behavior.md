@@ -16,6 +16,17 @@
 
 ## Current application surfaces
 
+Ordinary exact Evidence reads now expose their selected revision's ordered
+recorded source handles and literal scopes. Following a source remains a
+deliberate authorized read; startup/search do not gain raw material or an
+expanded Evidence inventory. Exact synthesis inputs remain revision-bound.
+The private `MissionInterface.observe_mission` candidate separately projects
+current decisions, bounded historical transitions and exact records/source
+pages through the existing operator transport, without gaining executive or
+writer authority. [Contracts](Contracts.md#private-decision-observation) defines
+the source/cut and trust boundaries; [Testing](Testing.md) distinguishes native
+evidence, remaining migrated/retained gates and deployment status.
+
 The current source has five different jobs and keeps them separate:
 
 1. `validate_mathematical_research.py` validates tracked canonical RH state.

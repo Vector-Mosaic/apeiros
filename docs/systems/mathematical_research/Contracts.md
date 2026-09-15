@@ -62,8 +62,14 @@ transition-head and canonical-authority digests. History cursors reuse existing
 authenticated Store cursors and a private transport key, with no cursor ledger.
 Unrelated current writes do not change the selected historical cut. Changed
 incarnation or unavailable cut is explicit; current-only catalog material
-expires when it cannot preserve its cut. Unsupported non-indexed roots are
-unavailable, never a whole-history fallback. Catalog coverage distinguishes
+expires when it cannot preserve its cut. Native and migrated schema11/root6
+cuts reuse authenticated owner-content postings for selected semantic owners,
+Evidence creating origins and bounded Capture descriptors. This does not change
+ordinary legacy retrieval classification or claim full legacy row provenance.
+Schema10/root6 and pre-index schema11 cuts return authenticated `unavailable`;
+an actual current root5 cannot supply this bounded authenticated cut and fails
+at the private transport boundary. Neither case invokes a whole-history fallback.
+Catalog coverage distinguishes
 selected scientific records, live open-A1 references and bounded captured-output
 scans; a scan can yield an empty nonterminal page.
 

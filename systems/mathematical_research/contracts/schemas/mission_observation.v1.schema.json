@@ -106,7 +106,7 @@
     },
     "coverage": {
       "type": "object", "additionalProperties": false, "required": ["collection", "scope", "ordering", "source_inventory_count", "record_bodies"],
-      "properties": {"collection": {"enum": ["strategies", "checkpoints", "frontier", "owner_records", "open_candidates", "latest_outputs", "relationship_hooks"]}, "scope": {"enum": ["selected_mission_science", "selected_epoch_captured_outputs", "live_open_a1_references", "retained_owner_transitions", "mission_binding_and_strategy_references"]}, "ordering": {"enum": ["authored_order", "ascending_capture_inventory", "owner_order", "owner_identity_revision", "reverse_checkpoint_chain"]}, "source_inventory_count": {"type": ["integer", "null"], "minimum": 0}, "record_bodies": {"const": "not_exposed_by_catalog"}}
+      "properties": {"collection": {"enum": ["strategies", "checkpoints", "frontier", "owner_records", "open_candidates", "latest_outputs", "relationship_hooks"]}, "scope": {"enum": ["selected_mission_science", "selected_epoch_captured_outputs", "live_open_a1_references", "retained_owner_transitions", "mission_binding_and_strategy_references"]}, "ordering": {"enum": ["authored_order", "ascending_capture_identity", "owner_order", "owner_identity_revision", "reverse_checkpoint_chain"]}, "source_inventory_count": {"type": ["integer", "null"], "minimum": 0}, "record_bodies": {"const": "not_exposed_by_catalog"}}
     }
   }
 }

@@ -6699,6 +6699,7 @@ def _require_historical_evidence_revision_origin(
     row: sqlite3.Row,
     journal_index: "_ValidatedJournalIndex | None" = None,
     allow_legacy_fallback: bool = True,
+    indexed_origin_commit: int | None = None,
 ) -> int:
     """Authenticate one Evidence revision at its exact creating transition.
 
@@ -6782,7 +6783,17 @@ def _require_historical_evidence_revision_origin(
 
     journal: _ValidatedTransitionJournalRow | None = None
     origin_commit: int | None = None
-    if journal_index is not None:
+    if indexed_origin_commit is not None:
+        # Only the Store's authenticated owner-content selection supplies this
+        # origin. Source links are outside the Evidence payload hash, so still
+        # authenticate the exact creating journal and every source below.
+        origin_commit = indexed_origin_commit
+        journal = _validated_commit_envelope(
+            connection, project_id=project_id, commit_no=origin_commit,
+        )
+        if journal is None or identity not in journal.auxiliary_writes_by_identity:
+            raise WorkspaceIntegrityError("indexed Evidence lacks its exact source-origin journal")
+    elif journal_index is not None:
         indexed_origins = journal_index.auxiliary_origins.get(identity, ())
         if len(indexed_origins) != 1:
             raise WorkspaceIntegrityError(
@@ -27495,6 +27506,137 @@ class WorkspaceStore:
             revision_scope=revision_scope, after=after, page_size=page_size,
         )
 
+    def read_observation_cut(
+        self, *, cut_project_commit: int | None = None,
+    ) -> Mapping[str, Any]:
+        """Authenticate a schema11 observation cut for native or migrated root6.
+
+        This reuses the current root6 projection-envelope verifier. The ordinary
+        root-retrieval route and its legacy compatibility claims do not change.
+        Observation starts at/after index introduction; exact older revisions
+        remain selectable through that authenticated retained inventory.
+        """
+        bound = self._direct_recovery_read_connection.get()
+        if bound is None or not bound.in_transaction:
+            raise WorkspaceIntegrityError("observation cuts require a held read snapshot")
+        if cut_project_commit is not None and (type(cut_project_commit) is not int or cut_project_commit < 0):
+            raise ValueError("observation cut must be nonnegative")
+        metadata = self._metadata(bound)
+        schema_version = int(metadata["schema_version"])
+        if schema_version not in {10, 11} or int(metadata["root_digest_version"]) != 6:
+            raise OwnerContentIndexUnavailableError("bounded observation authentication requires root6")
+        self._verify_native_root6_retrieval_boundary(bound, metadata)
+        observed = int(metadata["current_project_commit"])
+        selected = observed if cut_project_commit is None else cut_project_commit
+        if selected > observed:
+            raise ValueError("observation cut lies beyond the held Store state")
+        route = "schema11_owner_content"
+        if schema_version == 11:
+            binding = _owner_content_binding_at_cut(bound, project_id=self.project_id, source_project_commit=selected)
+            if binding["prebootstrap_source"]:
+                route = "owner_content_index_not_introduced_at_cut"
+        else:
+            _validated_commit_envelope(bound, project_id=self.project_id, commit_no=selected)
+            route = "owner_content_index_not_introduced_at_cut"
+        commit = bound.execute("SELECT * FROM project_commit WHERE commit_no = ?", (selected,)).fetchone()
+        if commit is None:
+            raise WorkspaceIntegrityError("observation cut lost its authenticated project commit")
+        return deep_freeze({"route": route, "observed_project_commit": observed,
+            "project_commit": selected, "root_identity": str(metadata["root_identity"]),
+            "root_digest": str(commit["root_digest"]), "transition_head_digest": commit["transition_head_digest"],
+            "canonical_authority_digest": str(commit["canonical_authority_digest"])})
+
+    def read_indexed_observation_owner(
+        self, *, mission_id: str, kind: str, identity: str,
+        source_project_commit: int, revision: int | None = None,
+    ) -> Mapping[str, Any] | None:
+        """Authenticate a single semantic owner through the existing index.
+
+        The authenticated inventory supplies origin, identity and digest; the
+        existing source reader validates exact physical bytes. This is not the
+        old root5 origin-discovery fallback, nor authority for raw source links.
+        Evidence's separately journaled source relations retain their owner read.
+        """
+        from .owner_content_access import _index, read_authenticated_source
+        from .owner_content_index import inventory_directory_key
+
+        if kind not in {"mission", "strategy", "branch", "candidate", "context", "evidence"}:
+            raise ValueError("observation owner kind is not allowed")
+        if revision is not None and (type(revision) is not int or revision < 1):
+            raise ValueError("observation owner revision must be positive")
+        mission_id = _require_text(mission_id, "observation Mission")
+        identity = _require_text(identity, "observation owner identity")
+        connection = self._direct_recovery_read_connection.get()
+        if connection is None or not connection.in_transaction:
+            raise WorkspaceIntegrityError("indexed observation owners require a held read snapshot")
+        binding = _owner_content_binding_at_cut(connection, project_id=self.project_id, source_project_commit=source_project_commit)
+        if binding["prebootstrap_source"]:
+            raise OwnerContentIndexUnavailableError("observation selection predates index introduction")
+        index = _index(connection, binding["owner_content_index"])
+        scope = "current_at_cut" if revision is None else "retained_history"
+        directory = inventory_directory_key(self.project_id, mission_id, scope, "root", kind)
+        posting = (next(index.postings(directory, after=(kind, identity, 0)), None) if revision is None
+                   else index.posting(directory, (kind, identity, revision)))
+        if posting is None or tuple(posting.key[:2]) != (kind, identity):
+            return None
+        reference = posting.metadata.get("reference")
+        selected_revision = int(posting.key[2])
+        expected_reference = {"kind": kind, "identity": identity, "revision": selected_revision, "payload_sha256": posting.payload_digest}
+        origin = posting.source_origin_commit if posting.source_origin_commit is not None else posting.origin_commit
+        if (not isinstance(reference, Mapping) or dict(reference) != expected_reference
+            or posting.reference != f"{kind}:{identity}@{selected_revision}" or origin > source_project_commit):
+            raise WorkspaceIntegrityError("observation index source binding is inconsistent")
+        source = read_authenticated_source(connection, project_id=self.project_id,
+            reference=reference, indexed_origin_commit=origin)
+        if source.project_id != self.project_id or source.mission_id != mission_id or source.reference != expected_reference or source.origin_commit != origin:
+            raise WorkspaceIntegrityError("observation index differs from exact source custody")
+        provenance = None
+        if kind != "evidence":
+            table, _head_table = _REVISION_TABLES[IdentityKind(kind)]
+            row = connection.execute(f"SELECT predecessor_revision,created_actor,created_at FROM {table} WHERE object_id=? AND revision=?",
+                                     (identity, selected_revision)).fetchone()
+            if row is None:
+                raise WorkspaceIntegrityError("indexed observation source provenance disappeared")
+            provenance = {"predecessor_revision": row["predecessor_revision"], "created_actor": str(row["created_actor"]), "created_at": str(row["created_at"])}
+        return deep_freeze({"kind": kind, "identity": identity, "revision": selected_revision,
+            "project_commit": origin, "payload_digest": posting.payload_digest,
+            "owner": {"mission_id": mission_id, "reference": expected_reference,
+                      "document": deep_thaw(source.document), "revision_provenance": provenance}})
+
+    def read_observation_capture_page(
+        self, *, mission_id: str, source_project_commit: int,
+        after: Sequence[Any] | None = None, page_size: int = 25,
+    ) -> Mapping[str, Any]:
+        """Read one page of already committed root Capture descriptors only."""
+        from .owner_content_access import _index
+        from .owner_content_index import inventory_directory_key
+        from .owner_content_projection import project_root_capture_fields
+
+        batch = self.read_owner_content_inventory_page(mission_id=mission_id, projection_variant="root",
+            kinds=("capture",), source_project_commit=source_project_commit,
+            revision_scope="current_at_cut", after=after, page_size=page_size)
+        if batch["prebootstrap_source"]:
+            raise OwnerContentIndexUnavailableError("observation Capture page predates index introduction")
+        connection = self._direct_recovery_read_connection.get()
+        if connection is None or not connection.in_transaction:
+            raise WorkspaceIntegrityError("observation Capture page lost its read snapshot")
+        index = _index(connection, batch["owner_content_index"])
+        directory = inventory_directory_key(self.project_id, mission_id, "current_at_cut", "root", "capture")
+        rows = []
+        for item in batch["items"]:
+            reference = item["reference"]
+            posting = index.posting(directory, ("capture", str(reference["identity"]), int(item["projection_commit"])))
+            if posting is None or dict(posting.metadata.get("reference", {})) != dict(reference) or posting.payload_digest != reference["payload_sha256"]:
+                raise WorkspaceIntegrityError("observation Capture inventory lost its exact posting")
+            descriptor = posting.metadata.get("capture_descriptor")
+            if not isinstance(descriptor, Mapping):
+                raise WorkspaceIntegrityError("observation Capture posting has no committed descriptor")
+            project_root_capture_fields(descriptor)
+            if descriptor["id"] != item["handle"]:
+                raise WorkspaceIntegrityError("observation Capture descriptor changed identity")
+            rows.append({"descriptor": deep_thaw(descriptor), "origin_project_commit": item["source_origin_project_commit"]})
+        return deep_freeze({"records": rows, "next_after": batch["next_after"]})
+
     def read_root_owner_at_cut(
         self,
         *,
@@ -32524,8 +32666,17 @@ class WorkspaceStore:
         self,
         evidence_id: str,
         revision: int | None = None,
+        *,
+        source_project_commit: int | None = None,
     ) -> Mapping[str, Any]:
-        """Read one Evidence meaning directly from its owner revision and capture sources."""
+        """Read one Evidence meaning and its exact separately journaled sources.
+
+        An optional indexed source cut requires a held direct-read snapshot and
+        authenticates the origin internally through the existing schema11
+        inventory. Ordinary callers retain their original origin-resolution
+        route; neither route skips source, physical-availability or security
+        validation, and neither materializes supporting artifact bodies.
+        """
 
         evidence_id = _require_text(evidence_id, "evidence_id")
         if revision is not None and (
@@ -32565,11 +32716,26 @@ class WorkspaceStore:
                 raise WorkspaceIntegrityError(
                     "Evidence meaning revision disappeared from its read snapshot"
                 )
+            indexed_origin = None
+            if source_project_commit is not None:
+                subject = payload["record"].get("subject")
+                mission_id = subject.get("mission_id") if isinstance(subject, Mapping) else None
+                if not isinstance(mission_id, str) or not mission_id:
+                    raise WorkspaceIntegrityError("indexed Evidence has no exact subject Mission")
+                indexed = self.read_indexed_observation_owner(
+                    mission_id=mission_id, kind="evidence", identity=evidence_id,
+                    revision=selected_revision, source_project_commit=source_project_commit,
+                )
+                if indexed is None:
+                    raise StaleCommandError("Evidence revision is not retained at the indexed source cut")
+                indexed_origin = int(indexed["project_commit"])
             if root_digest_version == 6:
                 _require_historical_evidence_revision_origin(
                     connection,
                     project_id=self.project_id,
                     row=row,
+                    indexed_origin_commit=indexed_origin,
+                    allow_legacy_fallback=source_project_commit is None,
                 )
             elif head is None or selected_revision != int(head["revision"]):
                 journal_index = _validated_journal_index(

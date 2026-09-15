@@ -18,16 +18,14 @@ from .candidate_revision import candidate_a1_requirement
 from .evidence_store import EvidenceCAS
 from .executive_orientation import semantic_owner_document, strategy_connections
 from .json_support import canonical_json_bytes
-from .mission_retrieval import _exact_read, _ref_handle
+from .mission_retrieval import _ref_handle, evidence_source_navigation
 from .research_model import deep_thaw
-from .workspace_schema import IdentityKind, RevisionRef, TypedWorkspaceId
 from .workspace_store import RawCaptureArtifactUnavailableError, StaleCommandError, WorkspaceIntegrityError
 
 SCHEMA = "mathematical_research.mission_observation.v1"
 OPERATIONS = {"current_decision", "decision_history", "exact_record", "catalog"}
 COLLECTIONS = {"frontier", "owner_records", "open_candidates", "latest_outputs", "relationship_hooks"}
 OWNER_KINDS = {"mission", "strategy", "branch", "context", "evidence", "candidate"}
-FAMILIES = {"strategy": "strategies", "branch": "branches", "context": "contexts", "evidence": "evidence", "candidate": "candidates"}
 _BINDING_KEYS = {"project_id", "mission_id", "root_identity", "project_commit", "root_digest", "transition_head_digest", "canonical_authority_digest"}
 
 
@@ -124,26 +122,15 @@ def _owner(service: Any, handle: str, cut: int) -> Mapping[str, Any]:
     kind, identity, revision = service._parse_retrieval_id(handle)
     if kind not in OWNER_KINDS or revision is None:
         raise _Denied("exact_allowed_owner_revision_required")
-    if kind == "mission":
-        if identity != service._mission_id:
-            raise _Denied("wrong_mission")
-        selected = service._store.read_root_owner_at_cut(kind=kind, identity=identity, cut_project_commit=cut)
-        if selected is None or revision > int(selected["revision"]):
-            raise _Unavailable("owner_not_retained_at_cut")
-    else:
-        origin = service._store.read_retained_history_record(
-            source_family=FAMILIES[kind], identity=identity, revision=revision, cut_project_commit=cut)
-        if origin is None:
-            raise _Unavailable("owner_not_retained_at_cut")
-    # Check reserved Evidence before the broader recovery owner can enter its
-    # dedicated preservation binding path. No A1 inventory is loaded here.
-    if kind == "evidence":
-        evidence = service._store.read_evidence_meaning_revision(identity, revision=revision)
-        if evidence["record"].get("subtype") != "evidence_meaning":
-            raise _Denied("reserved_evidence")
-    owner = service._read_recovery_owner_revision(kind=kind, identity=identity, revision=revision)
+    selected = service._store.read_indexed_observation_owner(mission_id=service._mission_id,
+        kind=kind, identity=identity, revision=revision, source_project_commit=cut)
+    if selected is None:
+        raise _Unavailable("owner_not_retained_at_cut")
+    owner = selected["owner"]
     if owner["mission_id"] != service._mission_id:
         raise _Denied("wrong_mission")
+    if kind == "evidence" and owner["document"].get("subtype") != "evidence_meaning":
+        raise _Denied("reserved_evidence")
     if kind == "candidate" and (candidate_a1_requirement(owner["document"]) is not None
                                 or owner["document"].get("full_rh_case")):
         raise _Denied("reserved_candidate")
@@ -151,14 +138,16 @@ def _owner(service: Any, handle: str, cut: int) -> Mapping[str, Any]:
 
 
 def _selected(service: Any, cut: int) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
-    mission = service._store.read_root_owner_at_cut(kind="mission", identity=service._mission_id, cut_project_commit=cut)
+    mission = service._store.read_indexed_observation_owner(mission_id=service._mission_id,
+        kind="mission", identity=service._mission_id, source_project_commit=cut)
     if mission is None or mission["owner"]["mission_id"] != service._mission_id:
         raise _Unavailable("mission_not_retained_at_cut")
     mission_owner = mission["owner"]
     strategy_ids = mission_owner["document"].get("strategy_ids")
     if not isinstance(strategy_ids, (list, tuple)) or len(strategy_ids) != 1:
         raise WorkspaceIntegrityError("observation Mission does not select one Strategy")
-    strategy = service._store.read_root_owner_at_cut(kind="strategy", identity=str(strategy_ids[0]), cut_project_commit=cut)
+    strategy = service._store.read_indexed_observation_owner(mission_id=service._mission_id,
+        kind="strategy", identity=str(strategy_ids[0]), source_project_commit=cut)
     if strategy is None or strategy["owner"]["mission_id"] != service._mission_id:
         raise WorkspaceIntegrityError("observation selected Strategy is absent from its cut")
     return mission_owner, strategy["owner"]
@@ -166,10 +155,15 @@ def _selected(service: Any, cut: int) -> tuple[Mapping[str, Any], Mapping[str, A
 
 def _semantic(service: Any, owner: Mapping[str, Any]) -> dict[str, Any]:
     reference = deep_thaw(owner["reference"])
-    item = _exact_read(service, _ref_handle(reference))
-    if item["status"] != "readable":
-        raise _Unavailable("selected_semantic_owner_unavailable")
-    return {"reference": reference, "handle": item["id"], "semantic": json.loads(item["readable_content"])}
+    document = semantic_owner_document(reference["kind"], owner["document"])
+    if reference["kind"] == "strategy":
+        from .mission_frontier import PersistedStrategyRevision, StrategyRevision
+        from .mission_interface import _formal_request_projection
+        provenance = owner["revision_provenance"]
+        strategy = PersistedStrategyRevision(StrategyRevision(owner["document"], reference["payload_sha256"]),
+            reference["revision"], provenance["predecessor_revision"], provenance["created_actor"], provenance["created_at"])
+        document["formal_requests"] = _formal_request_projection(strategy)
+    return {"reference": reference, "handle": _ref_handle(reference), "semantic": document}
 
 
 def _checkpoint(service: Any, identity: str) -> Mapping[str, Any]:
@@ -213,12 +207,11 @@ def _history(service: Any, request: Mapping[str, Any], cut: int, position: Any) 
             if deep_thaw(owner["reference"]) != deep_thaw(descriptor["reference"]):
                 raise WorkspaceIntegrityError("observation Strategy differs from indexed exact source")
             reference = owner["reference"]
-            stored = service._store.get_revision(RevisionRef(TypedWorkspaceId(IdentityKind.STRATEGY, reference["identity"]), reference["revision"]))
-            if stored is None:
-                raise WorkspaceIntegrityError("observation Strategy provenance disappeared")
-            before = None if stored.predecessor_revision is None else deep_thaw(_owner(
-                service, f"strategy:{reference['identity']}@{stored.predecessor_revision}", cut)["reference"])
-            current = service._store.read_root_owner_at_cut(kind="strategy", identity=reference["identity"], cut_project_commit=cut)
+            predecessor = owner["revision_provenance"]["predecessor_revision"]
+            before = None if predecessor is None else deep_thaw(_owner(
+                service, f"strategy:{reference['identity']}@{predecessor}", cut)["reference"])
+            current = service._store.read_indexed_observation_owner(mission_id=service._mission_id,
+                kind="strategy", identity=reference["identity"], source_project_commit=cut)
             rows.append({"kind": "strategy_transition", "project_commit": int(descriptor["source_origin_project_commit"]),
                          "temporal_status": "current_at_cut" if current is not None and current["revision"] == reference["revision"] else "historical_at_cut",
                          "before": before, "after": deep_thaw(reference), "handle": _ref_handle(reference)})
@@ -272,10 +265,7 @@ def _exact(service: Any, request: Mapping[str, Any], cut: int) -> dict[str, Any]
         if not isinstance(evidence_handle, str) or not evidence_handle.startswith("evidence:"):
             raise _Denied("recorded_evidence_source_required")
         evidence = _owner(service, evidence_handle, cut)
-        evidence_item = _exact_read(service, evidence_handle)
-        if evidence_item["status"] != "readable":
-            raise _Unavailable("source_evidence_unavailable")
-        navigation = json.loads(evidence_item["readable_content"])["source_navigation"]["items"]
+        navigation = _evidence_document(service, evidence, cut)["source_navigation"]["items"]
         selected = next((item for item in navigation if item["ordinal"] == request["source_ordinal"]), None)
         if selected is None or selected["handle"] != handle:
             raise _Denied("artifact_not_in_selected_evidence_relation")
@@ -292,10 +282,10 @@ def _exact(service: Any, request: Mapping[str, Any], cut: int) -> dict[str, Any]
         media_type = descriptor["media_type"]
     else:
         owner = _owner(service, handle, cut)
-        item = _exact_read(service, handle)
-        if item["status"] != "readable":
-            raise _Unavailable("semantic_owner_unavailable")
-        raw = item["readable_content"].encode("utf-8")
+        if owner["reference"]["kind"] == "evidence":
+            raw = canonical_json_bytes(_evidence_document(service, owner, cut))
+        else:
+            raw = canonical_json_bytes(_semantic(service, owner)["semantic"])
         reference = deep_thaw(owner["reference"])
         trust, media_type = "semantic_owner_projection", "application/json"
     offset = request["offset_bytes"]
@@ -310,6 +300,17 @@ def _exact(service: Any, request: Mapping[str, Any], cut: int) -> dict[str, Any]
             "next_offset_bytes": next_offset if next_offset < len(raw) else None}
 
 
+def _evidence_document(service: Any, owner: Mapping[str, Any], cut: int) -> dict[str, Any]:
+    reference = owner["reference"]
+    evidence = service._store.read_evidence_meaning_revision(reference["identity"], reference["revision"],
+        source_project_commit=cut)
+    if evidence["payload_digest"] != reference["payload_sha256"]:
+        raise WorkspaceIntegrityError("observation Evidence changed its authenticated payload")
+    document = semantic_owner_document("evidence", evidence["record"])
+    document["source_navigation"] = evidence_source_navigation(evidence["sources"])
+    return document
+
+
 def _catalog(service: Any, request: Mapping[str, Any], cut: int, observed: int, position: Any) -> tuple[list[Any], Any, dict[str, Any]]:
     collection, size = request["collection"], request["page_size"]
     coverage = {"collection": collection, "scope": "selected_mission_science", "ordering": "authored_order",
@@ -317,23 +318,21 @@ def _catalog(service: Any, request: Mapping[str, Any], cut: int, observed: int, 
     def row(field: str, index: int, value: Mapping[str, Any], relationship: str | None = None) -> dict[str, Any]:
         return {"source_field": field, "source_index": index, "relationship_class": relationship, "value": deep_thaw(value)}
     if collection == "latest_outputs":
-        coverage.update(scope="selected_epoch_captured_outputs", ordering="ascending_capture_inventory")
+        coverage.update(scope="selected_epoch_captured_outputs", ordering="ascending_capture_identity")
         if position is None:
             if cut != observed:
                 raise _Unavailable("output_catalog_first_page_requires_current_cut")
             epoch = service._store.read_latest_executive_epoch_events(service._mission_id)
             epoch_id = None if not epoch else str(epoch[0]["executive_epoch_id"])
-            position = {"after": None, "epoch_id": epoch_id,
-                        "horizon": deep_thaw(service._store.read_root_retrieval_horizon(cut_project_commit=cut))}
-        batch = service._store.read_root_capture_page(mission_id=service._mission_id, cut_project_commit=cut,
-                    horizon=position["horizon"], after=position["after"], limit=size)
+            position = {"after": None, "epoch_id": epoch_id}
+        batch = service._store.read_observation_capture_page(mission_id=service._mission_id, source_project_commit=cut,
+                    after=position["after"], page_size=size)
         rows = []
         for index, descriptor in enumerate(batch["records"]):
-            capture = descriptor
-            record = capture["record"]
-            if record["capture_kind"] == "output" and record["executive_epoch_id"] == position["epoch_id"]:
-                rows.append(row("raw_captures", index, {"handle": f"capture:{record['capture_id']}",
-                    "capture_kind": "output", "executive_epoch_id": record["executive_epoch_id"],
+            capture = descriptor["descriptor"]
+            if capture["capture_kind"] == "output" and capture["origin_epoch_id"] == position["epoch_id"]:
+                rows.append(row("raw_captures", index, {"handle": capture["id"],
+                    "capture_kind": "output", "executive_epoch_id": capture["origin_epoch_id"],
                     "project_commit": descriptor["origin_project_commit"], "artifact_count": len(capture["artifacts"])}))
         return rows, None if batch["next_after"] is None else {**position, "after": deep_thaw(batch["next_after"])}, coverage
     if collection == "open_candidates":
@@ -356,7 +355,8 @@ def _catalog(service: Any, request: Mapping[str, Any], cut: int, observed: int, 
                               for field, owner in (("mission", mission), ("current_strategy", strategy)))
             scientific_context_id = mission["document"].get("scientific_context_id")
             if isinstance(scientific_context_id, str):
-                context = service._store.read_root_owner_at_cut(kind="context", identity=scientific_context_id, cut_project_commit=cut)
+                context = service._store.read_indexed_observation_owner(mission_id=service._mission_id,
+                    kind="context", identity=scientific_context_id, source_project_commit=cut)
                 if context is None or context["owner"]["mission_id"] != service._mission_id:
                     raise WorkspaceIntegrityError("observation Mission scientific Context is absent from its cut")
                 reference = context["owner"]["reference"]
@@ -393,18 +393,18 @@ def observe_mission(service: Any, request: Mapping[str, Any], *, cursor_mac_key:
     if not isinstance(cursor_mac_key, str) or re.fullmatch(r"[0-9a-f]{64}", cursor_mac_key) is None:
         raise ValueError("observation requires private transport signing context")
     with service._store.direct_recovery_read_scope():
-        current = service._store.read_root_retrieval_cut()
+        current = service._store.read_observation_cut()
         requested_binding = query.get("source_binding")
         cut = current
         if requested_binding is not None:
             if requested_binding["project_id"] != service._store.project_id or requested_binding["mission_id"] != service._mission_id or requested_binding["root_identity"] != current["root_identity"] or requested_binding["project_commit"] > current["project_commit"]:
                 return _result(query, requested_binding, state="expired", reason="source_incarnation_or_cut_changed")
-            cut = service._store.read_root_retrieval_cut(cut_project_commit=requested_binding["project_commit"])
+            cut = service._store.read_observation_cut(cut_project_commit=requested_binding["project_commit"])
             if _binding(service, cut) != requested_binding:
                 return _result(query, requested_binding, state="expired", reason="source_binding_changed")
         binding = _binding(service, cut)
-        if cut["route"] != "native_root6_indexed":
-            return _result(query, binding, state="unavailable", reason="bounded_native_read_route_unavailable")
+        if cut["route"] != "schema11_owner_content":
+            return _result(query, binding, state="unavailable", reason="owner_content_index_not_introduced_at_cut")
         scope = {"schema_version": SCHEMA, "source_binding": binding,
                  "operation": query["operation"], "collection": query.get("collection"), "page_size": query.get("page_size")}
         position = None
