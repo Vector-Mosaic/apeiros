@@ -82,9 +82,14 @@ class OwnerContentRouteCoverageTests(unittest.TestCase):
         self.handles = {"mission": "mission:mission.1@1"}
         branch = self._write(RECORD_BRANCH, {
             "branch_id": "branch:branch.route",
-            "question": "independently branchneedle: does the wider construction survive?",
+            "question": "branchneedle: does the wider construction survive?",
             "leverage_fingerprint": "independent-wide-construction",
             "target_hook": "Preserve the qualified construction, not a proof claim.",
+            # A later revision may refine residue, not replace Branch identity.
+            "retained_residue": [{
+                "residue": "independently qualified construction within the exact Mission scope.",
+                "owner_refs": [{"id": "mission:mission.1"}],
+            }],
         })
         self.handles["branch"] = self._handle(branch)
         candidate = self._write(RECORD_CANDIDATE, {
@@ -285,10 +290,17 @@ class OwnerContentRouteCoverageTests(unittest.TestCase):
         delegated = self._delegated("independently", page_size=1)
         root_ids = [item["id"] for item in root["items"]]
         delegated_ids = [item["id"] for item in delegated["items"]]
-        self._write(RECORD_BRANCH, {
-            "branch_id": "branch:branch.route", "question": "A later replacement outside the original query.",
-            "leverage_fingerprint": "independent-wide-construction", "target_hook": "Preserve exact old history.",
+        revised = self._write(RECORD_BRANCH, {
+            "branch_id": "branch:branch.route",
+            "question": "branchneedle: does the wider construction survive?",
+            "leverage_fingerprint": "independent-wide-construction",
+            "target_hook": "Preserve the qualified construction, not a proof claim.",
+            "retained_residue": [{
+                "residue": "A later qualified description outside the original query.",
+                "owner_refs": [{"id": "mission:mission.1"}],
+            }],
         })
+        self.assertEqual(self._handle(revised), "branch:branch.route@2")
         later = self._write(RECORD_BRANCH, {
             "branch_id": "branch:branch.after-cut", "question": "independently later construction outside both cuts.",
             "leverage_fingerprint": "later-construction", "target_hook": "Do not leak across a fixed cut.",
