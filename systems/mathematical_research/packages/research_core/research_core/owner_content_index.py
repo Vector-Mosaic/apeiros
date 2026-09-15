@@ -271,7 +271,8 @@ class OwnerContentIndex:
 
     Call ``persist`` only inside the sole Store writer's transaction. It neither
     opens nor commits a transaction. Cached read nodes are bounded; mutations
-    retain their new paths until persistence, proportional to actual index work.
+    retain reachable new paths and the current entry's construction scratch,
+    not superseded paths from earlier entries in the same transaction.
     ``node_reads`` and ``nodes_written`` count physical node access, not results.
     """
 
@@ -296,6 +297,12 @@ class OwnerContentIndex:
         self.entry_count = selected["entry_count"]
         self._cache: OrderedDict[str, _Node] = OrderedDict()
         self._new: dict[str, _Node] = {}
+        # Incoming edges from staged nodes and the protected current root.
+        # Persisted targets also participate: a later _make may recreate their
+        # digest while an existing staged parent still points to it.
+        self._new_references: dict[str, int] = {}
+        self._unreferenced_new: set[str] = set()
+        self._retain(self.root_digest)
         self.node_reads = 0
         self.nodes_written = 0
         if self.root_digest is None:
@@ -401,6 +408,47 @@ class OwnerContentIndex:
         node = self._load(digest, kind, scope)
         return {"digest": digest, "height": node.height, "count": node.count}
 
+    @staticmethod
+    def _node_references(node: _Node) -> Iterator[str]:
+        for child in (node.left, node.right):
+            if child is not None:
+                yield child["digest"]
+        if node.kind == "directory":
+            yield node.value["root_digest"]
+
+    def _retain(self, digest: str | None) -> None:
+        if digest is not None:
+            self._new_references[digest] = self._new_references.get(digest, 0) + 1
+            self._unreferenced_new.discard(digest)
+
+    def _release(self, digest: str | None) -> None:
+        if digest is None:
+            return
+        count = self._new_references.get(digest, 0)
+        if count < 1:
+            self._fail("staged node lost its incoming reference")
+        if count > 1:
+            self._new_references[digest] = count - 1
+        else:
+            del self._new_references[digest]
+            if digest in self._new:
+                self._unreferenced_new.add(digest)
+
+    def _reclaim_unreferenced(self) -> None:
+        # Called only after both tree replacements finish. Recursive _set and
+        # AVL rotations may still need their unadopted intermediate nodes.
+        while self._unreferenced_new:
+            digest = self._unreferenced_new.pop()
+            node = self._new.pop(digest)
+            for child in self._node_references(node):
+                self._release(child)
+
+    def _replace_root(self, digest: str | None) -> None:
+        self._retain(digest)
+        self._release(self.root_digest)
+        self.root_digest = digest
+        self._reclaim_unreferenced()
+
     def _make(
         self, kind: str, scope: DirectoryKey, key: tuple[Any, ...], value: Mapping[str, Any],
         left: str | None, right: str | None,
@@ -418,9 +466,15 @@ class OwnerContentIndex:
         node = _Node(_hash(body), kind, scope, key, body["value"], ls, rs, body["height"], body["count"])
         self._validate_node(node, balanced=False)
         previous = self._new.get(node.digest)
-        if previous is not None and previous != node:
-            self._fail("content-address collision changed a node")
+        if previous is not None:
+            if previous != node:
+                self._fail("content-address collision changed a node")
+            return previous
         self._new[node.digest] = node
+        if node.digest not in self._new_references:
+            self._unreferenced_new.add(node.digest)
+        for child in self._node_references(node):
+            self._retain(child)
         return node
 
     @staticmethod
@@ -541,7 +595,7 @@ class OwnerContentIndex:
                 next_value = None if updated is None else {
                     "root_digest": updated, "entry_count": self._load(updated, "posting", directory).count,
                 }
-                self.root_digest = self._set(self.root_digest, "directory", (), directory, next_value)
+                self._replace_root(self._set(self.root_digest, "directory", (), directory, next_value))
                 self.entry_count = 0 if self.root_digest is None else self._load(self.root_digest, "directory", ()).count
 
     def descriptor(self) -> dict[str, Any]:

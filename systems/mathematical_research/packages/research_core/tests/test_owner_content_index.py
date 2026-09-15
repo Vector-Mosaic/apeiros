@@ -7,6 +7,7 @@ import sys
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
@@ -90,6 +91,39 @@ class OwnerContentIndexTests(unittest.TestCase):
             (digest, body["kind"], canonical_json_bytes(body).decode("utf-8")),
         )
         return digest
+
+    def _assert_staged_arena_reachable(self, mutation):
+        """Independent small-fixture walk; never the production reclaim route."""
+        reachable = set()
+        seen = set()
+        pending = [] if mutation.root_digest is None else [mutation.root_digest]
+        while pending:
+            digest = pending.pop()
+            if digest in seen:
+                continue
+            seen.add(digest)
+            node = mutation._new.get(digest)
+            if node is None:
+                body = self._body(digest)
+            else:
+                reachable.add(digest)
+                body = node.body(PROFILE)
+            pending.extend(child["digest"] for child in (body["left"], body["right"])
+                           if child is not None)
+            if body["kind"] == "directory":
+                pending.append(body["value"]["root_digest"])
+        self.assertEqual(set(mutation._new), reachable)
+        self.assertEqual(mutation._unreferenced_new, set())
+        references = {}
+        if mutation.root_digest is not None:
+            references[mutation.root_digest] = 1
+        for node in mutation._new.values():
+            targets = [child["digest"] for child in (node.left, node.right) if child is not None]
+            if node.kind == "directory":
+                targets.append(node.value["root_digest"])
+            for digest in targets:
+                references[digest] = references.get(digest, 0) + 1
+        self.assertEqual(mutation._new_references, references)
 
     def _replace_single_directory_posting_root(self, descriptor, posting_body):
         directory = self._body(descriptor["root_digest"])
@@ -473,6 +507,113 @@ class OwnerContentIndexTests(unittest.TestCase):
         self.assertEqual(self._keys(descriptor, "a"), (("evidence", "evidence.first", 1),))
         with self.assertRaisesRegex(IndexIntegrityError, "absent node"):
             self._view(uncommitted)
+
+    def test_staged_arena_reclaims_paths_after_each_stable_entry(self):
+        mutation = self._view()
+        entries = [entry for ordinal in range(24)
+                   for entry in self._entries(f"evidence.staged.{ordinal:02}", "aba")]
+        for entry in entries:
+            mutation.apply_entries(additions=(entry,))
+            self._assert_staged_arena_reachable(mutation)
+        for entry in entries[::2]:
+            mutation.apply_entries(removals=(entry,))
+            self._assert_staged_arena_reachable(mutation)
+        self.assertEqual(self._rows(), {})
+        descriptor = mutation.persist()
+        self._assert_staged_arena_reachable(mutation)
+        self.assertEqual(self._view(descriptor).verify_full()["posting_entries"], len(entries) // 2)
+
+    def test_staged_arena_duplicate_digest_and_remove_readd_preserve_edges(self):
+        mutation = self._view()
+        entries = [entry for ordinal in range(12)
+                   for entry in self._entries(f"evidence.staged.{ordinal:02}", "aba")]
+        mutation.apply_entries(additions=entries)
+        original = mutation.descriptor()
+        root = mutation._new[mutation.root_digest]
+        before = dict(mutation._new_references)
+        self.assertIs(mutation._make(
+            root.kind, root.scope, root.key, root.value,
+            None if root.left is None else root.left["digest"],
+            None if root.right is None else root.right["digest"],
+        ), root)
+        self.assertEqual(mutation._new_references, before)
+        self._assert_staged_arena_reachable(mutation)
+
+        mutation.apply_entries(removals=entries)
+        self.assertEqual(mutation.descriptor(), index_module.empty_descriptor(PROFILE))
+        self.assertEqual(mutation._new, {})
+        self._assert_staged_arena_reachable(mutation)
+        mutation.apply_entries(additions=entries)
+        self.assertEqual(mutation.descriptor(), original)
+        self._assert_staged_arena_reachable(mutation)
+        self.assertEqual(self._rows(), {})
+        mutation.persist()
+        persisted = self._rows()
+        mutation.apply_entries(removals=entries, additions=entries)
+        self.assertEqual(mutation.descriptor(), original)
+        self._assert_staged_arena_reachable(mutation)
+        self.assertEqual(mutation.persist(), original)
+        self.assertEqual(self._rows(), persisted)
+        self._view(original).verify_full()
+
+        # A staged directory can point to a persisted posting node before that
+        # identical posting digest is itself recreated in the staging arena.
+        alias = self._view(original)
+        root = alias._load(alias.root_digest, "directory", ())
+        alias._make(root.kind, root.scope, root.key, root.value,
+                    None if root.left is None else root.left["digest"],
+                    None if root.right is None else root.right["digest"])
+        posting = alias._load(root.value["root_digest"], "posting", root.key)
+        self.assertNotIn(posting.digest, alias._new)
+        self.assertEqual(alias._new_references[posting.digest], 1)
+        alias._make(posting.kind, posting.scope, posting.key, posting.value,
+                    None if posting.left is None else posting.left["digest"],
+                    None if posting.right is None else posting.right["digest"])
+        self.assertEqual(alias._new_references[posting.digest], 1)
+        self._assert_staged_arena_reachable(alias)
+        alias.apply_entries(removals=entries)
+        self._assert_staged_arena_reachable(alias)
+        self.assertEqual(alias._new, {})
+        self.assertEqual(self._rows(), persisted)
+
+    def test_staged_reclamation_preserves_unreclaimed_descriptor_and_node_bytes(self):
+        old_history = self._entries("evidence.old", "old")
+        old_current = self._entries("evidence.old", "old", scope="current_at_cut")
+        old_descriptor = self._publish(old_history + old_current)
+        old_rows = self._rows()
+        reference_connection = sqlite3.connect(":memory:")
+        self.addCleanup(reference_connection.close)
+        self.connection.backup(reference_connection)
+        reference = index_module.OwnerContentIndex(
+            reference_connection, PROFILE, old_descriptor, integrity_error=IndexIntegrityError,
+        )
+        mutation = self._view(old_descriptor)
+        additions = [entry for ordinal in range(24)
+                     for scope in ("retained_history", "current_at_cut")
+                     for entry in self._entries(f"evidence.staged.{ordinal:02}", "aba", scope=scope)]
+        # Same AVL/hash implementation, with precisely the old arena retention
+        # behavior; no second implementation or alternative persistence path.
+        with mock.patch.object(reference, "_reclaim_unreferenced", return_value=None):
+            reference.apply_entries(removals=old_current, additions=additions)
+        mutation.apply_entries(removals=old_current, additions=additions)
+        self._assert_staged_arena_reachable(mutation)
+        self.assertGreater(len(reference._new), len(mutation._new))
+        self.assertEqual(mutation.descriptor(), reference.descriptor())
+        self.assertEqual(self._rows(), old_rows)
+        self.assertEqual(dict((row[0], tuple(row[1:])) for row in reference_connection.execute(
+            "SELECT node_digest, node_kind, node_json FROM owner_content_index_node"
+        )), old_rows)
+        self.assertEqual(mutation.persist(), reference.persist())
+        self.assertEqual(self._rows(), dict((row[0], tuple(row[1:])) for row in reference_connection.execute(
+            "SELECT node_digest, node_kind, node_json FROM owner_content_index_node"
+        )))
+        self.assertTrue(all(self._rows()[digest] == row for digest, row in old_rows.items()))
+        self.assertEqual(self._keys(old_descriptor, "old", scope="current_at_cut"), (
+            ("evidence", "evidence.old", 1),
+        ))
+        self.assertEqual(self._keys(mutation.descriptor(), "old", scope="current_at_cut"), ())
+        self._view(old_descriptor).verify_full()
+        self._view(mutation.descriptor()).verify_full()
 
 
 if __name__ == "__main__":

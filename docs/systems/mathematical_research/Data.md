@@ -348,6 +348,15 @@ session authority. The field-presence route optimizes only Candidate
 `obligations`, `gaps`, `objections`, `circularity_risks` and Context
 `known_omissions`; it does not index unfinished science as a completion gate.
 
+Within a mutation, the index retains reachable new nodes plus the current
+entry's construction scratch. Private incoming-edge accounting reclaims
+unreachable staged paths only after a complete posting/directory root update,
+including discarded rotation nodes. It does not traverse the whole graph per
+entry, delete persisted rows, change node hashes or persist intermediate roots.
+Read caching remains bounded separately. Final reachable graph size, source
+projection and actual delta fanout still incur their full costs; this is not a
+constant-memory claim for arbitrarily large updates.
+
 The registered lexical contract preserves 1/2/3-character grams and ordered
 Unicode-codepoint positions after casefold, with exact query/field/cut
 validation. Its postings bind exact source identity/revision, digest and
