@@ -446,9 +446,135 @@ class RhMissionCliTests(unittest.TestCase):
                 json.loads(stream.getvalue())["errors"][0]["message"],
             )
 
+    def test_store_schema11_owner_requests_reject_ambiguous_targets_before_path_access(self) -> None:
+        options = {"workspace_root": None, "project_id": None, "mission_id": None}
+        common = {
+            "mission_id": TOOL.DOT6_MISSION_ID,
+            "workspace_root": "unused-workspace",
+            "target_release_sha": "2" * 40,
+        }
+        prerequisites = {
+            **common,
+            "source_release_sha": "1" * 40,
+            "source_backup_id": "source",
+            "migration_id": "migration",
+            "target_backup_id": "target",
+        }
+        preparation = {
+            **prerequisites, "operation": "prepare",
+            "exchange_database": "unused-exchange",
+            "source_backup_manifest_sha256": "3" * 64,
+            "target_backup_manifest_sha256": "4" * 64,
+        }
+        runtime = {
+            **common, "operation": "runtime",
+            "exchange_database": "unused-exchange",
+            "target_backup_manifest_sha256": "4" * 64,
+            "target_logical_sha256": "5" * 64,
+            "target_project_commit": 11,
+            "target_root_digest": "6" * 64,
+            "target_transition_head": "7" * 64,
+            "canonical_authority_digest": "8" * 64,
+        }
+        routes = (
+            (TOOL._run_owner_prepare_store_root6_prerequisites, prerequisites,
+             TOOL.STORE_ROOT6_PREREQUISITES_OWNER_REQUEST_SCHEMA_VERSION,
+             TOOL.STORE_ROOT6_PREREQUISITES_OWNER_REQUEST_SCHEMA_VERSION_V2),
+            (TOOL._run_owner_prepare_store_root6_transition, preparation,
+             TOOL.STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION,
+             TOOL.STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION_V2),
+            (TOOL._run_owner_open_store_root6_runtime, runtime,
+             TOOL.STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION,
+             TOOL.STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION_V2),
+        )
+        for owner, fields, schema_v1, schema_v2 in routes:
+            valid = {**fields, "schema_version": schema_v2, "target_schema_version": 11}
+            invalid_requests = [
+                {**valid, "target_schema_version": target}
+                for target in (None, False, True, 9, 10, 12, 11.0, "11")
+            ] + [
+                {key: value for key, value in valid.items() if key != "target_schema_version"},
+                {key: value for key, value in valid.items() if key != "mission_id"},
+                {**valid, "unexpected": True},
+                {**valid, "schema_version": schema_v1},
+                {**fields, "schema_version": schema_v2.replace(".v2", ".v3")},
+            ]
+            for request in invalid_requests:
+                with self.subTest(owner=owner.__name__, request=request):
+                    with (
+                        patch.object(TOOL, "_read_request", return_value=request),
+                        patch.object(TOOL, "_store_root6_prerequisite_paths") as prerequisite_paths,
+                        patch.object(TOOL, "_store_root6_paths") as transition_paths,
+                        patch.object(TOOL, "_read_owner_release_commit") as release,
+                    ):
+                        with self.assertRaises(ValueError):
+                            owner(SimpleNamespace(request="unused"), options)
+                    prerequisite_paths.assert_not_called()
+                    transition_paths.assert_not_called()
+                    release.assert_not_called()
+
+    def test_store_schema11_generation_pair_does_not_admit_schema9_or_other_targets(self) -> None:
+        def backup(schema_version: int, root_digest_version: int, commit: int):
+            return SimpleNamespace(manifest=SimpleNamespace(store=SimpleNamespace(
+                schema_version=schema_version, root_digest_version=root_digest_version,
+                operating_mode="mission_runtime", current_writer_epoch=None,
+                writer_lifecycle="quiesced", project_commit_id=commit,
+                transition_head="a" * 64,
+            )))
+
+        TOOL._validate_store_root6_generations(backup(9, 5, 1), backup(10, 6, 2))
+        TOOL._validate_store_root6_generations(
+            backup(10, 6, 1), backup(11, 6, 2), target_schema_version=11,
+        )
+        for source_generation, target_generation in (
+            ((9, 5), (11, 6)), ((10, 5), (11, 6)), ((11, 6), (11, 6)),
+            ((10, 6), (10, 6)), ((10, 6), (11, 5)), ((10, 6), (12, 6)),
+        ):
+            with self.subTest(source=source_generation, target=target_generation):
+                with self.assertRaises(ValueError):
+                    TOOL._validate_store_root6_generations(
+                        backup(*source_generation, 1), backup(*target_generation, 2),
+                        target_schema_version=11,
+                    )
+        with self.assertRaises(ValueError):
+            TOOL._validate_store_root6_generations(backup(10, 6, 1), backup(11, 6, 2))
+        for invalid_target in (True, 11.0, "11", 9, 12):
+            with self.subTest(invalid_target=invalid_target), self.assertRaises(ValueError):
+                TOOL._validate_store_root6_generations(
+                    backup(10, 6, 1), backup(11, 6, 2), target_schema_version=invalid_target,
+                )
+
+    def test_store_schema11_quiesce_rejects_stale_source_before_writer_release(self) -> None:
+        paths = SimpleNamespace(database=Path("unused-workspace.sqlite3"))
+        store = Mock()
+        store.read_metadata.return_value = {
+            "schema_version": 9, "root_digest_version": 5, "operating_mode": "mission_runtime",
+            "lifecycle": "active", "current_writer_epoch": 1,
+        }
+        with (
+            patch.object(TOOL, "_sqlite_journal_mode", return_value="wal"),
+            patch.object(TOOL.WorkspaceStore, "open", return_value=store),
+            patch.object(TOOL, "MissionInterface"),
+            patch.object(TOOL, "EvidenceCAS"),
+        ):
+            with self.assertRaisesRegex(ValueError, "schema10/root6"):
+                TOOL._quiesce_and_seal_store_root6_source(
+                    paths=paths, mission_id=TOOL.DOT6_MISSION_ID, target_schema_version=11,
+                )
+        store.reissue_writer_lease.assert_not_called()
+        store.release_writer.assert_not_called()
+        store.checkpoint_wal.assert_not_called()
+
     def test_store_root6_owner_verifies_existing_artifacts_and_replays_fixed_exchange(
         self,
     ) -> None:
+        self._assert_store_root6_owner_exchange(target_schema_version=10)
+
+    def test_store_schema11_owner_verifies_existing_artifacts_and_replays_fixed_exchange(self) -> None:
+        self._assert_store_root6_owner_exchange(target_schema_version=11)
+
+    def _assert_store_root6_owner_exchange(self, *, target_schema_version: int) -> None:
+        source_schema, source_root = (9, 5) if target_schema_version == 10 else (10, 6)
         source_release = "1" * 40
         target_release = "2" * 40
         source_manifest_sha256 = "3" * 64
@@ -461,8 +587,8 @@ class RhMissionCliTests(unittest.TestCase):
             checkpoint_project_commit=9,
         )
         source_store = SimpleNamespace(
-            schema_version=9,
-            root_digest_version=5,
+            schema_version=source_schema,
+            root_digest_version=source_root,
             operating_mode="mission_runtime",
             current_writer_epoch=None,
             writer_lifecycle=TOOL.RecoveryLifecycle.QUIESCED.value,
@@ -472,7 +598,7 @@ class RhMissionCliTests(unittest.TestCase):
             canonical_authority_digest="a" * 64,
         )
         target_store = SimpleNamespace(
-            schema_version=10,
+            schema_version=target_schema_version,
             root_digest_version=6,
             operating_mode="mission_runtime",
             current_writer_epoch=None,
@@ -557,6 +683,11 @@ class RhMissionCliTests(unittest.TestCase):
                 "target_backup_manifest_sha256": target_manifest_sha256,
             }
             request_path = root / "root6-prepare.json"
+            if target_schema_version == 11:
+                request.update(
+                    schema_version=TOOL.STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION_V2,
+                    target_schema_version=11,
+                )
             request_path.write_text(json.dumps(request), encoding="utf-8")
 
             def backup_for(path: Path) -> object:
@@ -587,7 +718,7 @@ class RhMissionCliTests(unittest.TestCase):
                     "verify_portable_backup_set",
                     return_value=checkpoint,
                 ),
-                patch.object(TOOL, "prepare_offline_migration", return_value=object()),
+                patch.object(TOOL, "prepare_offline_migration", return_value=object()) as planned,
                 patch.object(
                     TOOL,
                     "_reissue_validated_offline_migration_result",
@@ -618,8 +749,14 @@ class RhMissionCliTests(unittest.TestCase):
                     self.assertEqual(code, 0, result)
                     self.assertEqual(
                         result["data"]["schema_version"],
-                        TOOL.STORE_ROOT6_TRANSITION_PREPARATION_SCHEMA_VERSION,
+                        TOOL.STORE_ROOT6_TRANSITION_PREPARATION_SCHEMA_VERSION
+                        if target_schema_version == 10
+                        else TOOL.STORE_ROOT6_TRANSITION_PREPARATION_SCHEMA_VERSION_V2,
                     )
+                    if target_schema_version == 11:
+                        self.assertEqual(result["data"]["target_schema_version"], 11)
+                    else:
+                        self.assertNotIn("target_schema_version", result["data"])
                     self.assertEqual(
                         result["data"]["target_logical_sha256"],
                         target_logical_sha256,
@@ -632,6 +769,9 @@ class RhMissionCliTests(unittest.TestCase):
                         (exchange_database.parent / ".workspace.sqlite3.pending").exists()
                     )
             self.assertEqual(matched.call_count, 2)
+            self.assertEqual(planned.call_count, 2)
+            for call in planned.call_args_list:
+                self.assertEqual(call.kwargs["target_schema_version"], target_schema_version)
             self.assertEqual(opened.call_count, 2)
             for call in opened.call_args_list:
                 self.assertEqual(call.kwargs["paths"].root, workspace.resolve())
@@ -641,6 +781,13 @@ class RhMissionCliTests(unittest.TestCase):
     def test_store_root6_prerequisite_owner_publishes_exact_replayable_inputs(
         self,
     ) -> None:
+        self._assert_store_root6_prerequisite_inputs(target_schema_version=10)
+
+    def test_store_schema11_prerequisite_owner_publishes_exact_replayable_inputs(self) -> None:
+        self._assert_store_root6_prerequisite_inputs(target_schema_version=11)
+
+    def _assert_store_root6_prerequisite_inputs(self, *, target_schema_version: int) -> None:
+        source_schema, source_root = (9, 5) if target_schema_version == 10 else (10, 6)
         source_release = "1" * 40
         target_release = "2" * 40
         source_manifest_sha256 = "3" * 64
@@ -659,8 +806,8 @@ class RhMissionCliTests(unittest.TestCase):
             checkpoint_project_commit=9,
         )
         source_store = SimpleNamespace(
-            schema_version=9,
-            root_digest_version=5,
+            schema_version=source_schema,
+            root_digest_version=source_root,
             operating_mode="mission_runtime",
             current_writer_epoch=None,
             writer_lifecycle=TOOL.RecoveryLifecycle.QUIESCED.value,
@@ -671,7 +818,7 @@ class RhMissionCliTests(unittest.TestCase):
             canonical_authority_digest=authority_digest,
         )
         target_store = SimpleNamespace(
-            schema_version=10,
+            schema_version=target_schema_version,
             root_digest_version=6,
             operating_mode="mission_runtime",
             current_writer_epoch=None,
@@ -683,8 +830,8 @@ class RhMissionCliTests(unittest.TestCase):
             canonical_authority_digest=authority_digest,
         )
         live_metadata = {
-            "schema_version": 9,
-            "root_digest_version": 5,
+            "schema_version": source_schema,
+            "root_digest_version": source_root,
             "operating_mode": "mission_runtime",
             "lifecycle": TOOL.RecoveryLifecycle.QUIESCED.value,
             "current_writer_epoch": None,
@@ -748,6 +895,11 @@ class RhMissionCliTests(unittest.TestCase):
                 "target_backup_id": "target-root6",
             }
             request_path = root / "root6-prerequisites.json"
+            if target_schema_version == 11:
+                request.update(
+                    schema_version=TOOL.STORE_ROOT6_PREREQUISITES_OWNER_REQUEST_SCHEMA_VERSION_V2,
+                    target_schema_version=11,
+                )
             request_path.write_text(json.dumps(request), encoding="utf-8")
             options = {
                 "workspace_root": None,
@@ -788,7 +940,7 @@ class RhMissionCliTests(unittest.TestCase):
                     TOOL,
                     "_quiesce_and_seal_store_root6_source",
                     return_value=(store, live_metadata, source_logical_sha256),
-                ),
+                ) as quiesced,
                 patch.object(
                     TOOL, "_read_owner_release_commit", return_value=target_release
                 ),
@@ -807,7 +959,7 @@ class RhMissionCliTests(unittest.TestCase):
                 patch.object(
                     TOOL, "verify_portable_backup_set", side_effect=portable
                 ),
-                patch.object(TOOL, "prepare_offline_migration", return_value=object()),
+                patch.object(TOOL, "prepare_offline_migration", return_value=object()) as planned,
                 patch.object(
                     TOOL, "execute_offline_migration", return_value=migration
                 ),
@@ -830,6 +982,25 @@ class RhMissionCliTests(unittest.TestCase):
                 ]
 
             self.assertEqual(results[0], results[1])
+            self.assertEqual(
+                results[0]["schema_version"],
+                TOOL.STORE_ROOT6_PREREQUISITES_RESULT_SCHEMA_VERSION
+                if target_schema_version == 10
+                else TOOL.STORE_ROOT6_PREREQUISITES_RESULT_SCHEMA_VERSION_V2,
+            )
+            self.assertEqual(results[0]["source_schema_version"], source_schema)
+            self.assertEqual(results[0]["source_root_digest_version"], source_root)
+            self.assertEqual(results[0]["target_schema_version"], target_schema_version)
+            self.assertEqual(results[0]["target_root_digest_version"], 6)
+            for call in quiesced.call_args_list:
+                self.assertEqual(
+                    call.kwargs,
+                    {"paths": paths, "mission_id": TOOL.DOT6_MISSION_ID,
+                     **({"target_schema_version": 11} if target_schema_version == 11 else {})},
+                )
+            self.assertEqual(planned.call_count, 2)
+            for call in planned.call_args_list:
+                self.assertEqual(call.kwargs["target_schema_version"], target_schema_version)
             self.assertEqual(results[0]["source_backup_manifest_sha256"], source_manifest_sha256)
             self.assertEqual(results[0]["target_backup_manifest_sha256"], target_manifest_sha256)
             self.assertEqual(results[0]["mission_start_effect"], "none")
@@ -852,17 +1023,28 @@ class RhMissionCliTests(unittest.TestCase):
     def test_store_root6_prerequisite_owner_runs_real_quiesce_migration_and_replay(
         self,
     ) -> None:
+        self._assert_store_root6_real_migration_and_runtime(target_schema_version=10)
+
+    def test_store_schema11_prerequisite_owner_runs_real_quiesce_migration_and_replay(self) -> None:
+        self._assert_store_root6_real_migration_and_runtime(target_schema_version=11)
+
+    def _assert_store_root6_real_migration_and_runtime(self, *, target_schema_version: int) -> None:
         import test_workspace_recovery as recovery_fixture
         import test_workspace_schema10_migration as schema10_fixture
+        import test_workspace_schema11_migration as schema11_fixture
         from research_core.workspace_paths import stable_principal_owner_binding
 
+        source_schema, source_root = (9, 5) if target_schema_version == 10 else (10, 6)
         fixture = recovery_fixture.WorkspaceRecoveryTests(methodName="runTest")
         fixture.fixture_project_id = TOOL.DOT6_PROJECT_ID
         fixture.fixture_mission_id = TOOL.DOT6_MISSION_ID
         with patch.object(
             schema10_fixture.WorkspaceStore,
             "initialize_direct_mission_workspace",
-            side_effect=schema10_fixture.initialize_schema9_fixture,
+            side_effect=(
+                schema10_fixture.initialize_schema9_fixture
+                if target_schema_version == 10 else schema11_fixture.initialize_schema10_fixture
+            ),
         ):
             fixture.setUp()
         try:
@@ -890,6 +1072,11 @@ class RhMissionCliTests(unittest.TestCase):
                 "target_backup_id": "root6-prerequisite-target",
             }
             request_path = fixture.root / "root6-prerequisites-real.json"
+            if target_schema_version == 11:
+                request.update(
+                    schema_version=TOOL.STORE_ROOT6_PREREQUISITES_OWNER_REQUEST_SCHEMA_VERSION_V2,
+                    target_schema_version=11,
+                )
             request_path.write_text(json.dumps(request), encoding="utf-8")
             options = {
                 "workspace_root": None,
@@ -924,9 +1111,9 @@ class RhMissionCliTests(unittest.TestCase):
 
             self.assertEqual(replay, first)
             self.assertEqual(first["status"], "prepared")
-            self.assertEqual(first["source_schema_version"], 9)
-            self.assertEqual(first["source_root_digest_version"], 5)
-            self.assertEqual(first["target_schema_version"], 10)
+            self.assertEqual(first["source_schema_version"], source_schema)
+            self.assertEqual(first["source_root_digest_version"], source_root)
+            self.assertEqual(first["target_schema_version"], target_schema_version)
             self.assertEqual(first["target_root_digest_version"], 6)
             self.assertEqual(first["writer_lifecycle"], "quiesced")
             self.assertEqual(first["normalized_journal_mode"], "delete")
@@ -980,8 +1167,8 @@ class RhMissionCliTests(unittest.TestCase):
                 ),
             )
             live = fixture.store.read_metadata()
-            self.assertEqual(live["schema_version"], 9)
-            self.assertEqual(live["root_digest_version"], 5)
+            self.assertEqual(live["schema_version"], source_schema)
+            self.assertEqual(live["root_digest_version"], source_root)
             self.assertEqual(live["lifecycle"], "quiesced")
             self.assertIsNone(live["current_writer_epoch"])
             for database in (
@@ -1035,6 +1222,11 @@ class RhMissionCliTests(unittest.TestCase):
                 ),
             }
             runtime_request_path = fixture.root / "root6-runtime-real.json"
+            if target_schema_version == 11:
+                runtime_request.update(
+                    schema_version=TOOL.STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION_V2,
+                    target_schema_version=11,
+                )
             runtime_request_path.write_text(
                 json.dumps(runtime_request), encoding="utf-8"
             )
@@ -1088,6 +1280,16 @@ class RhMissionCliTests(unittest.TestCase):
             self.assertTrue(
                 all(result["provider_effect"] == "none" for result in runtime_results)
             )
+            for result in runtime_results:
+                self.assertEqual(
+                    result["schema_version"],
+                    TOOL.STORE_ROOT6_TRANSITION_RUNTIME_READY_SCHEMA_VERSION
+                    if target_schema_version == 10 else TOOL.STORE_ROOT6_TRANSITION_RUNTIME_READY_SCHEMA_VERSION_V2,
+                )
+                if target_schema_version == 11:
+                    self.assertEqual(result["target_schema_version"], 11)
+                else:
+                    self.assertNotIn("target_schema_version", result)
             sealed_facts.assert_called_once_with(
                 paths=fixture.paths,
                 mission_id=TOOL.DOT6_MISSION_ID,
@@ -1101,6 +1303,19 @@ class RhMissionCliTests(unittest.TestCase):
             fixture.doCleanups()
 
     def test_store_root6_runtime_owner_converges_wal_without_provider_effect(self) -> None:
+        self._assert_store_root6_runtime(target_schema_version=10)
+
+    def test_store_schema11_runtime_owner_converges_wal_without_provider_effect(self) -> None:
+        self._assert_store_root6_runtime(target_schema_version=11)
+
+    def test_store_schema11_runtime_rejects_wrong_generation_before_wal_change(self) -> None:
+        for observed in ((10, 6), (11, 5), (12, 6)):
+            with self.subTest(observed_generation=observed):
+                self._assert_store_root6_runtime(target_schema_version=11, observed_generation=observed)
+
+    def _assert_store_root6_runtime(
+        self, *, target_schema_version: int, observed_generation: tuple[int, int] | None = None,
+    ) -> None:
         target_release = "2" * 40
         target_logical_sha256 = "6" * 64
         target_root_digest = "b" * 64
@@ -1120,8 +1335,8 @@ class RhMissionCliTests(unittest.TestCase):
                 connection.close()
             paths = SimpleNamespace(root=workspace, database=live_database)
             metadata = {
-                "schema_version": 10,
-                "root_digest_version": 6,
+                "schema_version": target_schema_version if observed_generation is None else observed_generation[0],
+                "root_digest_version": 6 if observed_generation is None else observed_generation[1],
                 "operating_mode": "mission_runtime",
                 "current_writer_epoch": None,
                 "current_project_commit": 10,
@@ -1144,6 +1359,11 @@ class RhMissionCliTests(unittest.TestCase):
                 "canonical_authority_digest": authority_digest,
             }
             request_path = root / "root6-runtime.json"
+            if target_schema_version == 11:
+                request.update(
+                    schema_version=TOOL.STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION_V2,
+                    target_schema_version=11,
+                )
             request_path.write_text(json.dumps(request), encoding="utf-8")
             argv = [
                 "owner-open-store-root6-runtime",
@@ -1173,6 +1393,16 @@ class RhMissionCliTests(unittest.TestCase):
                 ) as sealed,
                 patch.object(TOOL, "_fsync_directory"),
             ):
+                if observed_generation is not None:
+                    with self.assertRaisesRegex(ValueError, "differs from its exact target"):
+                        TOOL._run_owner_open_store_root6_runtime(
+                            SimpleNamespace(request=str(request_path)),
+                            {"workspace_root": None, "project_id": None, "mission_id": None},
+                        )
+                    self.assertEqual(TOOL._sqlite_journal_mode(live_database), "delete")
+                    facts.assert_not_called()
+                    sealed.assert_called_once_with(paths=paths, mission_id=TOOL.DOT6_MISSION_ID)
+                    return
                 for _replay in range(2):
                     output = io.StringIO()
                     with redirect_stdout(output):
@@ -1181,6 +1411,15 @@ class RhMissionCliTests(unittest.TestCase):
                     self.assertEqual(code, 0, result)
                     self.assertEqual(result["data"]["journal_mode"], "wal")
                     self.assertEqual(result["data"]["provider_effect"], "none")
+                    self.assertEqual(
+                        result["data"]["schema_version"],
+                        TOOL.STORE_ROOT6_TRANSITION_RUNTIME_READY_SCHEMA_VERSION
+                        if target_schema_version == 10 else TOOL.STORE_ROOT6_TRANSITION_RUNTIME_READY_SCHEMA_VERSION_V2,
+                    )
+                    if target_schema_version == 11:
+                        self.assertEqual(result["data"]["target_schema_version"], 11)
+                    else:
+                        self.assertNotIn("target_schema_version", result["data"])
             self.assertEqual(facts.call_count, 3)
             sealed.assert_called_once_with(
                 paths=paths,
