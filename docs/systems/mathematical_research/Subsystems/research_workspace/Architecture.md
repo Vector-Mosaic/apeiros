@@ -438,6 +438,19 @@ advances while making repeated selected-row checks proportional to the one
 transition delta rather than multiplying its work. They are discarded on
 commit or rollback and create no persisted or cross-snapshot trust state.
 
+Further integrity-work optimization must distinguish repeated establishment
+of the same fact from checks protecting different boundaries. Reuse a result
+within a protected operation only while the exact bytes, custody and fact it
+establishes remain valid; two checks reading the same database is not evidence
+of redundancy. The accepted direction is to avoid genuinely duplicated work,
+not to scatter skip-verification switches or weaken complete audit. The exact
+additional reuse scope and invalidation rules remain unresolved. Existing
+connection/transaction-local reuse above and audit-local reuse below are the
+established boundaries; broader reuse is not implemented by this direction.
+The [migration procedure](../../Operations/Migrations.md) retains its source
+revalidation, restore-copy test and publication verification obligations until
+a separately justified owner change preserves their guarantees.
+
 [Private operational or separate-project material omitted.]
 
 Exact OPEN Candidate-A1 reads use the same projection without turning retained
@@ -625,8 +638,25 @@ closure; actual source and structural measurements must establish this route.
 
 #### Index commitment and cost
 
-Use one private content-addressed directory/posting-node table under the
-existing Store and its persistent AVL/path-copy approach. Lexical directory
+Physical search/storage design is evaluated by total construction, storage,
+maintenance, query and audit work at the actual retained-history scale, not
+only by the speed of the current builder. Reconsider representation where
+character-position postings across projections and individually authenticated
+nodes amplify work; changing implementation language alone does not remove
+that amplification. The conservation boundary is the complete authorized
+discovery contract above, exact historical retrieval, source verification and
+recognition-critical qualifications, not the incumbent programming language or
+physical layout. No Rust port, replacement database or packed-block format is
+selected. A replacement requires its own justified design and preservation
+evidence; this direction neither changes the current format below nor proves
+scale performance. It serves the existing cumulative-research outcome, not a
+new mandatory redesign before release. The cross-owner preparation and
+capability-preservation boundary is in
+[RH development and release promotion](../../../workstation_control/Architecture.md#rh-development-verification-and-release-promotion).
+
+The current schema11 design uses one private content-addressed
+directory/posting-node table under the existing Store and its persistent
+AVL/path-copy approach. Lexical directory
 keys bind project, Mission, revision scope, projection variant, source family,
 declared field and casefolded character gram. Gram lengths one/two preserve
 short-query semantics; longer queries use positional trigrams at required

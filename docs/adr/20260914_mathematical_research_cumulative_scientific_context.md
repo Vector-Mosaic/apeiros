@@ -96,6 +96,19 @@ bootstrap must reconstruct distinct historical descriptor occurrences.
 Source-fit feasibility is not measured implementation proof. Actual preparation,
 maintenance and all-page traversal remain structural acceptance obligations.
 
+The September 16 efficiency refinement preserves these scientific and access
+semantics while reopening physical implementation choices to evidence. The
+canceled retained-data preparation exposed costly positional/index-node work
+without establishing completed migration or useful scale performance. Optimize
+the whole construction/maintenance/query/audit cost, not merely the current
+builder or its language. Reuse genuinely repeated integrity work only while
+the same protected bytes, custody and established fact remain valid; retain
+checks protecting distinct boundaries. The workspace architecture owns both
+directions. No replacement representation, language/database, broader reuse
+scope or invalidation mechanism is selected, and existing migration checks
+remain controlling. The [release-efficiency decision](20260915_rh_focused_verification_and_artifact_promotion.md)
+preserves staged capabilities and bounds cross-environment preparation reuse.
+
 ## Alternatives Considered
 
 - Roll back the system: loses useful later capabilities and confuses a
