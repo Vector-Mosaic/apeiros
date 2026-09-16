@@ -406,7 +406,12 @@ epoch-terminal membership and exact covered-artifact dependencies define
 affected sets; a first checkpoint can genuinely affect earlier
 `no_checkpoint` descriptors. Explicit bootstrap must reconstruct those
 historical occurrences, while ordinary updates must not silently reindex all
-retained captures. This unchanged-contract mechanism is accepted at source-fit
+retained captures. Retained-history replay yields each occurrence without
+keeping an unused latest full projection per Capture. Only the current-at-cut
+pass retains those latest projections; both passes preserve the same custody,
+descriptor, coverage and event inventories and exact occurrence derivation.
+This removes redundant retention, not the cost of those necessary inventories
+or a proven whole-corpus bottleneck. This unchanged-contract mechanism is accepted at source-fit
 level; integration, exact defaults/fields/cuts, actual fanout and all-page costs
 remain to be verified. Delegated Capture/artifact fields stay their existing
 metadata-only readable projections. [Contracts](Contracts.md#authenticated-content-search)

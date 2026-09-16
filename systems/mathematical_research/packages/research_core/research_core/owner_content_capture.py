@@ -479,8 +479,9 @@ def iter_capture_projection_occurrences(
                 continue
             descriptors[identity] = descriptor
             source = _root_source(project_id, capture, origin, descriptor, commit)
-            latest[identity] = source
             if revision_scope == "retained_history":
                 yield source
+            else:
+                latest[identity] = source
     if revision_scope == "current_at_cut":
         yield from (latest[identity] for identity in sorted(latest))

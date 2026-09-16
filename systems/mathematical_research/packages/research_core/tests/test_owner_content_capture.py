@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import json
 import hashlib
+from dataclasses import fields
 from pathlib import Path
 import sqlite3
 import sys
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import weakref
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 if str(PACKAGE_ROOT) not in sys.path:
@@ -251,10 +253,12 @@ class CaptureOccurrenceReplayTests(unittest.TestCase):
             3: (row(store.AuxiliaryTable.EXECUTIVE_EPOCH_EVENT, {"mission_id": "m", "executive_epoch_id": "epoch", "event_kind": "failed_before_checkpoint", "project_commit_no": 3}),),
             4: (row(store.AuxiliaryTable.CONTINUATION_CHECKPOINT, {"mission_id": "m", "project_commit_no": 4}),),
             5: (), 6: (), 7: (), 8: (),
-            9: (row(store.AuxiliaryTable.CONTINUATION_CHECKPOINT, {"mission_id": "m", "project_commit_no": 9}),),
+            9: (row(store.AuxiliaryTable.CONTINUATION_CHECKPOINT, {"mission_id": "m", "project_commit_no": 9}),
+                row(store.AuxiliaryTable.RAW_CAPTURE, {"capture_id": "d"})),
         }
         deltas = {1: ((scope, 0, True),), 5: ((scope, 1, False),), 6: ((scope, 1, False),),
-                  7: ((scope, -1, False),), 8: ((scope, -1, False),)}
+                  7: ((scope, -1, False),), 8: ((scope, -1, False),),
+                  9: (({**scope, "capture_id": "d"}, 0, True),)}
         journals = tuple(SimpleNamespace(row={"project_commit_no": i, "command_kind": "fixture"}, evidence_head_advances=(i,)) for i in range(1, 10))
         selected_specs = []
 
@@ -263,23 +267,47 @@ class CaptureOccurrenceReplayTests(unittest.TestCase):
             return event_rows[journal.row["project_commit_no"]]
 
         token = store._ACTIVE_AUDIT_JOURNAL_INDEX.set(SimpleNamespace(connection=connection, journals=journals))
+        captures = {"c": (capture(), 1), "d": (capture("d"), 9)}
         try:
             with patch.object(projection, "_journal_rows", side_effect=event_rows_at), \
                  patch.object(store, "_root6_start_project_commit_for_exact_envelope", return_value=0) as boundary, \
-                 patch.object(projection, "_capture", return_value=(capture(), 1)), \
+                 patch.object(projection, "_capture", side_effect=lambda _c, _p, identity: captures[identity]), \
                  patch.object(store, "_capture_coverage_transaction_changes", side_effect=lambda _c, **kw: deltas.get(kw["prepared_head_advances"][0], ())):
                 history = tuple(projection.iter_capture_projection_occurrences(connection, project_id="p", source_project_commit=9))
                 current = tuple(projection.iter_capture_projection_occurrences(connection, project_id="p", source_project_commit=9, revision_scope="current_at_cut"))
-                self.assertEqual(boundary.call_count, 2)
+                # Replay streams real SourceProjection instances. Once another
+                # Capture is yielded, a consumed owner's final occurrence must
+                # not remain retained by the current-at-cut-only latest map.
+                streamed = projection.iter_capture_projection_occurrences(connection, project_id="p", source_project_commit=9)
+                retained = None
+                try:
+                    for expected in history:
+                        actual = next(streamed)
+                        self.assertEqual(
+                            canonical_json_bytes({field.name: getattr(actual, field.name) for field in fields(actual)}),
+                            canonical_json_bytes({field.name: getattr(expected, field.name) for field in fields(expected)}),
+                        )
+                        if actual.identity == "c" and actual.origin_commit == 8:
+                            retained = weakref.ref(actual)
+                        del actual
+                    self.assertIsNotNone(retained)
+                    self.assertIsNone(retained())
+                    with self.assertRaises(StopIteration):
+                        next(streamed)
+                finally:
+                    streamed.close()
+                self.assertEqual(boundary.call_count, 3)
         finally:
             store._ACTIVE_AUDIT_JOURNAL_INDEX.reset(token)
-        self.assertEqual([s.origin_commit for s in history], [1, 2, 3, 4, 5, 8])
-        self.assertEqual([s.origin_commit for s in current], [8])
+        self.assertEqual([(s.identity, s.origin_commit) for s in history],
+                         [("c", 1), ("c", 2), ("c", 3), ("c", 4), ("c", 5), ("c", 8), ("d", 9)])
+        self.assertEqual([(s.identity, s.origin_commit) for s in current], [("c", 8), ("d", 9)])
+        self.assertEqual(current, history[-2:])
         self.assertTrue(history[2].inventory_metadata["capture_descriptor"]["failed_interval_or_late_output"])
         self.assertFalse(history[3].inventory_metadata["capture_descriptor"]["failed_interval_or_late_output"])
-        self.assertTrue(all(s.source_origin_commit == 1 for s in history))
+        self.assertEqual([s.source_origin_commit for s in history], [1, 1, 1, 1, 1, 1, 9])
         self.assertTrue(all(s.reference["revision"] == 0 for s in history))
-        self.assertEqual(len(selected_specs), 18)
+        self.assertEqual(len(selected_specs), 27)
         self.assertTrue(all(spec is store._ROOT6_AUXILIARY_SPECS for spec in selected_specs))
 
 
