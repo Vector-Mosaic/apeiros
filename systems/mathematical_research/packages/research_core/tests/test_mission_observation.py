@@ -3,11 +3,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
-import signal
 import sys
 import tempfile
-import threading
-import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -206,151 +203,6 @@ def _retained_setup_error_code(stage, error):
     return f"retained_seed_probe_{stage}_{kind}_{token}_{line}{suffix}"
 
 
-class _RetainedProbeWindowComplete(Exception):
-    """Private temporary sampling stop; normal owner cleanup must still run."""
-
-
-class _RetainedPreparationSampler:
-    """TEMPORARY 600 s / 5 s diagnostic; remove after the next evidence harvest.
-
-    Counters are delivered wall-clock samples, not CPU timing. The existing
-    closed failure envelope carries only decimal counts and source coordinates.
-    """
-
-    def __init__(self):
-        self.files = {
-            str(PACKAGE_ROOT / f"research_core/{name}.py").replace("\\", "/").casefold(): token
-            for name, token in (
-                ("workspace_recovery", "r"), ("migration_executor", "m"),
-                ("workspace_store", "s"), ("workspace_schema", "w"),
-                ("owner_content_access", "a"), ("owner_content_index", "i"),
-                ("owner_content_capture", "c"), ("mission_executive", "e"),
-                ("json_support", "j"),
-            )
-        }
-        self.phases = {}
-        self.sites = {}
-        self.samples = 0
-        self.started = None
-        self.elapsed = 0
-        self.expired = None
-        self.installed = False
-
-    def start(self):
-        if threading.current_thread() is not threading.main_thread():
-            raise RuntimeError("retained diagnostic requires the main thread")
-        self.previous_timer = signal.getitimer(signal.ITIMER_REAL)
-        if self.previous_timer != (0.0, 0.0):
-            raise RuntimeError("retained diagnostic will not replace an active timer")
-        self.previous_handler = signal.getsignal(signal.SIGALRM)
-        self.started = time.monotonic()
-        signal.signal(signal.SIGALRM, self.sample)
-        self.installed = True
-        signal.setitimer(signal.ITIMER_REAL, 5.0, 5.0)
-
-    def close(self):
-        if self.installed:
-            signal.setitimer(signal.ITIMER_REAL, 0.0)
-            try:
-                signal.signal(signal.SIGALRM, self.previous_handler)
-            finally:
-                self.installed = False
-                signal.setitimer(signal.ITIMER_REAL, *self.previous_timer)
-
-    def sample(self, _signum, frame):
-        if self.expired is not None:
-            return
-        phase = "ot"
-        hot = None
-        fallback = None
-        meaningful = {
-            ("e", "_normalize_direct_continuation_checkpoint"),
-            ("s", "_read_continuation_checkpoint_from_connection"),
-            ("s", "_validated_transition_journal_chain"),
-            ("s", "_validated_journal_index"),
-            ("s", "_direct_recovery_facts_from_connection"),
-            ("s", "require_migrated_source_origin"),
-            ("s", "_verify_capture_coverage_projection_full"),
-            ("s", "_validate_root6_retained_auxiliary_rows"),
-            ("s", "_issue_schema_root_transition"),
-            ("s", "_validate_successor_lifecycle_storage"),
-            ("a", "iter_authenticated_sources"),
-            ("a", "verify_owner_content_relation"),
-            ("c", "iter_capture_projection_occurrences"),
-            ("i", "__enter__"), ("i", "bootstrap"),
-            ("m", "_logical_database_digest"),
-            ("m", "_sha256_file"), ("r", "_sha256_file"),
-            ("r", "_snapshot_tree_digest"), ("r", "_verify_backup_tree_contents"),
-        }
-        for _ in range(128):
-            if frame is None:
-                break
-            code = frame.f_code
-            token = self.files.get(code.co_filename.replace("\\", "/").casefold())
-            if token is not None and 1 <= code.co_firstlineno <= 999999:
-                location = (token, code.co_firstlineno)
-                if fallback is None:
-                    fallback = location
-                if hot is None and (token, code.co_name) in meaningful:
-                    hot = location
-                if token == "r" and code.co_name == "import_portable_backup_to_staging":
-                    phase = "im"
-                if token == "r" and code.co_name == "migrate_portable_backup_to_staging":
-                    # Exact caller lines, not inferred source/target schema locals.
-                    phase = "mg"
-                    for first, last, label in (
-                        (11870, 11870, "pre"), (11969, 11974, "lck"),
-                        (11999, 12003, "pln"), (12006, 12012, "exe"),
-                        (12013, 12019, "rbk"), (12023, 12028, "src"),
-                        (12029, 12034, "tgt"), (12035, 12035, "srp"),
-                        (12036, 12036, "trp"),
-                    ):
-                        if first <= frame.f_lineno <= last:
-                            phase = label
-                            break
-            frame = frame.f_back
-        location = hot or fallback or ("u", 0)
-        self.samples += 1
-        self.phases[phase] = self.phases.get(phase, 0) + 1
-        key = (phase, *location)
-        self.sites[key] = self.sites.get(key, 0) + 1
-        self.elapsed = max(0, int(time.monotonic() - self.started))
-        if self.elapsed >= 600 or self.samples >= 120:
-            signal.setitimer(signal.ITIMER_REAL, 0.0)
-            # Do not inject an artificial stop into an existing exception's
-            # handler/finally cleanup or replace that exception with counters.
-            if sys.exception() is not None:
-                return
-            self.expired = _RetainedProbeWindowComplete()
-            raise self.expired
-
-    def diagnostic(self, error):
-        if self.expired is None:
-            return None
-        for _ in range(8):
-            if error is self.expired:
-                break
-            # This exact wrapper follows successful source rollback. Other
-            # cleanup/reconciliation failures keep their real error disposition.
-            if (type(error).__module__, type(error).__name__) != (
-                "research_core.migration_executor", "MigrationExecutionError"
-            ) or getattr(error, "code", None) != "migration_execution_failed":
-                return None
-            error = error.__cause__
-        else:
-            return None
-        ranked = sorted(self.phases.items(), key=lambda item: (-item[1], item[0]))
-        first, count = ranked[0]
-        second, second_count = ranked[1] if len(ranked) > 1 else ("zz", 0)
-        sites = [(token, line, value) for (phase, token, line), value in self.sites.items()
-                 if phase == first]
-        token, line, hot_count = min(sites, key=lambda item: (-item[2], item[0], item[1]))
-        # q explicitly indicates saturation; ordinary p reports integer elapsed.
-        prefix = "q" if self.elapsed > 9999 else "p"
-        return (f"retained_seed_probe_{prefix}{min(self.elapsed, 9999)}_{self.samples}_"
-                f"{first}{count}_{second}{second_count}_{token}{line}_{hot_count}")
-
-
 def prepare_retained_seed_evidence_source(*, scratch_root, expected):
     """Migrate the admitted real seed, then import once into a disposable root.
 
@@ -360,9 +212,7 @@ def prepare_retained_seed_evidence_source(*, scratch_root, expected):
     not retain permission to write migration/import parents or source material.
     """
     stage = "migrate"
-    sampler = _RetainedPreparationSampler()
     try:
-        sampler.start()
         from research_core.workspace_recovery import (
             import_portable_backup_to_staging, migrate_portable_backup_to_staging,
         )
@@ -403,10 +253,7 @@ def prepare_retained_seed_evidence_source(*, scratch_root, expected):
             "import": imported.to_payload(), "selected": selected,
         }
     except Exception as error:
-        code = sampler.diagnostic(error) or _retained_setup_error_code(stage, error)
-        raise AssertionError(code) from error
-    finally:
-        sampler.close()
+        raise AssertionError(_retained_setup_error_code(stage, error)) from error
 
 
 class MissionObservationTests(unittest.TestCase):
