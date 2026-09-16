@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 import sys
 import unittest
@@ -14,6 +15,7 @@ if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
 from research_core import owner_content_access as access  # noqa: E402
+from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.owner_content_index import OwnerContentIndex  # noqa: E402
 from research_core.owner_content_projection import (  # noqa: E402
     DELEGATED_FAMILY_KINDS, PROFILE_DIGEST, PROJECTION_FIELDS, ROOT_KINDS,
@@ -168,6 +170,118 @@ class OwnerContentAccessTests(unittest.TestCase):
             self._source(kind="mission", variants=("delegated",))
         with self.assertRaisesRegex(ValueError, "source origin"):
             replace(source, source_origin_commit=source.origin_commit + 1)
+
+    def test_strategy_projection_preserves_predecessor_sources_and_modern_selectors(self):
+        from research_core.mission_frontier import _strategy_record
+        from research_core.mission_interface import _readable_research_value
+        from test_mission_frontier import _neutral_strategy_payload
+
+        # Exact strategies[0] from systems/mathematical_research/contracts/
+        # rh_autonomous_mission_seed.v1.json at
+        # 0000000000000000000000000000000000000000, whose workspace_store
+        # _mission_source_records and planned-write check preserve this payload.
+        capsule = {
+            "strategy_id": "strategy.rh.primary.6", "revision": 1,
+            "mission_id": "mission.example.rh.fixture6", "branch_id": "branch.rh.primary.6",
+            "is_current": True, "lifecycle": "active", "branch_revision": 1,
+            "attention_state": "active",
+            "decision_capsule": {
+                "decision_class": "ordinary_continuation", "attention_transition": "continue",
+                "selected_action": "Run a productive autonomous executive epoch against the current RH frontier.",
+                "selected_ready_unit": {
+                    "unit_kind": "source_work",
+                    "exact_reference": "systems/mathematical_research/projects/riemann_hypothesis/research_state.json#project.active_target",
+                    "question": "What is the highest-leverage unresolved mathematical question on the current RH frontier, and which investigation would most change the next decision?",
+                    "decisive_discriminator": "The work produces a candidate lemma or derivation, resolves an open obligation, weakens or closes a route, or identifies a precise blocker and next experiment.",
+                    "expected_decision_consequence": "Advance, redirect, or retire the route according to the mathematical result and its limitations.",
+                    "stop_or_reconsideration_condition": "Change method or stop when the work only repackages known material or cannot identify a credible next mathematical experiment.",
+                    "output_contract_sha256": "ef9147fa94a9bb8c3c4cc77ae8752301407059c1c67b99a5743b283acc3a0b0a",
+                    "resolution_requirement_ref": None,
+                },
+                "exact_no_unit_reason": None,
+                "concise_rationale": "Prioritize mathematical frontier change and use independent workers only when their distinct work can answer the current question.",
+                "evidence_basis": [], "eligibility_frontier": [], "successor_mapping": None,
+            },
+            "decision_capsule_sha256": "72909255e00ced971c061510e789820edbf4868ab9faf5ad1e5a93dd33107db3",
+        }
+        # Same retained placeholder shape as test_dot6_successor_upgrade; using
+        # its headless-revision form also tests exact revision preservation.
+        placeholder = {"strategy_id": "strategy.rh.primary.6", "revision": 2,
+                       "mission_id": "mission.example.rh.fixture6", "placeholder": True}
+
+        def project(document, *, revision, origin, retired=None):
+            return access.owner_source_projection(
+                project_id=PROJECT, kind="strategy", identity=document["strategy_id"],
+                revision=revision, payload_digest=hashlib.sha256(canonical_json_bytes(document)).hexdigest(),
+                origin_commit=origin, document=document, retired_at_commit=retired,
+                row={"predecessor_revision": None if revision == 1 else revision - 1,
+                     "created_actor": "fixture", "created_at": "2026-08-20T13:12:56Z"},
+            )
+
+        sources = []
+        for document, origin in ((capsule, 2), (placeholder, 4)):
+            with self.subTest(revision=document["revision"]):
+                with self.assertRaisesRegex(ValueError, "wrong closed shape"):
+                    _strategy_record(document)
+                frozen_bytes = canonical_json_bytes(document)
+                source = project(document, revision=document["revision"], origin=origin, retired=8)
+                self.assertEqual(canonical_json_bytes(source.document), frozen_bytes)
+                self.assertEqual(source.reference, {
+                    "kind": "strategy", "identity": document["strategy_id"],
+                    "revision": document["revision"],
+                    "payload_sha256": hashlib.sha256(frozen_bytes).hexdigest(),
+                })
+                self.assertEqual(source.origin_commit, origin)
+                self.assertEqual(source.selected_at_commit, origin)
+                self.assertEqual(source.retired_at_commit, 8)
+                self.assertEqual(json.loads(source.fields["delegated"]["content"]), {
+                    **_readable_research_value(document), "formal_requests": [],
+                })
+                sources.append(source)
+
+        # Exercise the actual migration index owner, not just a preprojected
+        # SourceProjection fixture. These sources are retired, not current.
+        descriptor = self._bootstrap(sources, current=())
+        for source, query in zip(sources, ("productive autonomous executive epoch", "placeholder")):
+            result = self._query(
+                descriptor, sources, projection_variant="delegated",
+                mission_id=capsule["mission_id"], kinds=("strategy",),
+                query=query, revision_scope="retained_history",
+            )
+            self.assertEqual([item["reference"] for item in result["items"]], [source.reference])
+            self.assertEqual(result["items"][0]["source_origin_project_commit"], source.origin_commit)
+        self.assertEqual(self._query(
+            descriptor, sources, mission_id=capsule["mission_id"],
+            kinds=("strategy",), fields=(), query="",
+        )["items"], [])
+
+        modern = dict(_neutral_strategy_payload(mission_id=MISSION))
+        bet = {"bet": "retained formal bet", "discriminator": "exact discriminator", "owner_refs": [],
+               "formal_request": {"purpose": "targeted_verification", "context_ref": {
+                   "kind": "context", "identity": "context.formal", "revision": 2,
+                   "payload_sha256": "a" * 64,
+               }}}
+        modern["selected_bets"] = [bet]
+        # A non-current modern revision must retain the same real owner-derived
+        # selector, never be treated as predecessor provenance because of age.
+        modern_source = project(modern, revision=3, origin=9, retired=12)
+        self.assertEqual(json.loads(modern_source.fields["delegated"]["content"])["formal_requests"], [{
+            "selected_bet_sha256": hashlib.sha256(canonical_json_bytes(bet)).hexdigest(),
+            "bet": bet["bet"], "discriminator": bet["discriminator"],
+            "purpose": "targeted_verification", "context_retrieval_handle": "context:context.formal@2",
+        }])
+        for malformed in (
+            {key: value for key, value in modern.items() if key != "kind"},
+            {**modern, "kind": "wrong_strategy"},
+            {**capsule, "selected_bets": []},
+            {**capsule, "schema_version": 1},
+            {**placeholder, "placeholder": False},
+            {**placeholder, "unrecognized": True},
+        ):
+            with self.subTest(malformed=malformed), self.assertRaises(ValueError):
+                project(malformed, revision=malformed.get("revision", 3), origin=9)
+        with self.assertRaises(ValueError):
+            project(capsule, revision=2, origin=9)
 
     def test_inventory_and_lexical_entries_cover_root_nine_and_delegated_eight(self):
         self.assertEqual(set(ROOT_KINDS), {

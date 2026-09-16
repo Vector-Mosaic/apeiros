@@ -18,7 +18,7 @@ import sqlite3
 from .json_support import canonical_json_bytes
 from .research_model import deep_freeze
 from .owner_content_projection import (
-    DELEGATED_FAMILY_KINDS, PROFILE_DIGEST, PROJECTION_FIELDS,
+    PROFILE_DIGEST, PROJECTION_FIELDS,
     current_checkpoint_fields, project_delegated_artifact_fields,
     project_delegated_capture_fields, project_delegated_owner_fields,
     project_root_capture_fields, project_root_owner_fields,
@@ -411,7 +411,28 @@ def owner_source_projection(
             from .mission_interface import _formal_request_projection
             if row is None:
                 raise ValueError("Strategy projection requires its exact revision metadata")
-            formal = _formal_request_projection(PersistedStrategyRevision(
+            # The predecessor's branch-local capsule and conversion placeholder
+            # remain exact historical sources, not Mission-wide Strategies. This
+            # recognizes only those retained shapes; it does not revive their
+            # writer or interpret their decisions as modern formal requests.
+            legacy_keys = {"strategy_id", "mission_id", "revision"}
+            legacy_shape = (
+                set(document) == legacy_keys | {"placeholder"}
+                and document.get("placeholder") is True
+            ) or (
+                set(document) == legacy_keys | {
+                    "branch_id", "is_current", "lifecycle", "branch_revision",
+                    "attention_state", "decision_capsule", "decision_capsule_sha256",
+                }
+                and isinstance(document.get("decision_capsule"), Mapping)
+            )
+            legacy = (
+                legacy_shape and document.get("strategy_id") == identity
+                and document.get("mission_id") == mission
+                and type(document.get("revision")) is int
+                and document["revision"] == revision
+            )
+            formal = [] if legacy else _formal_request_projection(PersistedStrategyRevision(
                 record=_strategy_record(document), revision=revision,
                 predecessor_revision=row["predecessor_revision"],
                 created_actor=str(row["created_actor"]), created_at=str(row["created_at"]),

@@ -366,6 +366,15 @@ retirement facts: Evidence creation origin need not be head-selection time.
 membership from retained history without rewalking every old journal on an
 ordinary page. They are derived access facts, not new semantic events.
 
+Bootstrap also encounters predecessor Strategy provenance preserved by the
+inactive successor upgrade. Recognized authenticated predecessor data shapes
+keep their existing readable projections and exact identity/revision/digest;
+they gain no modern formal-request selector or writer meaning. Current-format
+`mission_strategy` revisions, including historical revisions, still pass their
+strict owner parser and retain the same derived formal selectors. Unknown or
+malformed current forms are not silently reclassified as historical data.
+This is retained-data projection, not an old execution engine or payload rewrite.
+
 Root Capture projections are occurrences of the full native dynamic descriptor
 at relevant cuts, not just one immutable creation row. Checkpoint intervals,
 epoch-terminal membership and exact covered-artifact dependencies define
