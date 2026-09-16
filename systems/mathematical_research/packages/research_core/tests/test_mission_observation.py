@@ -4,9 +4,12 @@ import base64
 import contextlib
 import functools
 import hashlib
+import inspect
 import json
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -224,16 +227,198 @@ class _RetainedSetupSpans:
         self.progress = progress if callable(progress) else None
         self.path = []
         self.attempts = 0
-
-    def _observe(self):
-        if self.progress is None or not self.path or self.attempts >= 512:
-            return
-        self.attempts += 1
+        self._lock = threading.Lock()
+        self._started = time.monotonic()
+        self._counts = dict.fromkeys(("source", "posting", "codec", "scratch_sql", "unknown"), 0)
+        self._first_sample = None
+        self._last_sample = None
+        self._emitted_samples = 0
+        self._emitted_at = self._started
+        self._sampler = None
+        self._sampling_active = False
+        self._sample_codes = None
+        self._sampling_supported = False
         try:
-            self.progress(list(self.path))
+            parameters = inspect.signature(self.progress).parameters.values()
+            self._sampling_supported = any(
+                parameter.kind is inspect.Parameter.VAR_KEYWORD
+                or (parameter.name == "sampling" and parameter.kind in {
+                    inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD})
+                for parameter in parameters)
+        except Exception:
+            pass
+
+    def _observe(self, *, sampling_only=False):
+        with self._lock:
+            if self.progress is None or not self.path or self.attempts >= 512:
+                return
+            if sampling_only and (not self._sampling_active or "index_ingest" not in self.path):
+                return
+            self.attempts += 1
+            path = list(self.path)
+            sampling = None
+            observations = sum(self._counts.values())
+            if self._sampling_supported and observations:
+                sampling = {
+                    "schema": "wc.rh_staging_retained_sampling.v1",
+                    "observations": observations,
+                    "first_elapsed_seconds": self._first_sample,
+                    "last_elapsed_seconds": self._last_sample,
+                    "counts": dict(self._counts),
+                }
+                self._emitted_samples = observations
+                self._emitted_at = time.monotonic()
+        try:
+            if sampling is None:
+                self.progress(path)
+            else:
+                self.progress(path, sampling=sampling)
         except Exception:
             # Observation cannot change the original call's result or failure.
             pass
+
+    @staticmethod
+    def _scratch_callsites(original):
+        """Exact current source calls, not an inference from the outer span."""
+        import ast
+        import textwrap
+
+        lines, first = inspect.getsourcelines(original)
+        syntax = ast.parse(textwrap.dedent("".join(lines)))
+        sql, codec = set(), set()
+        for node in ast.walk(syntax):
+            if not isinstance(node, ast.Call):
+                continue
+            function = node.func
+            if (isinstance(function, ast.Attribute) and isinstance(function.value, ast.Name)
+                    and function.value.id == "connection" and function.attr in {"execute", "commit"}):
+                sql.add(first + node.lineno - 1)
+            elif isinstance(function, ast.Name) and function.id in {"canonical_json_bytes", "loads_strict_json_object"}:
+                codec.update(range(first + node.lineno - 1, first + node.end_lineno))
+        return original.__code__, frozenset(sql), frozenset(codec)
+
+    @staticmethod
+    def _sampling_bindings():
+        from research_core import owner_content_access as access, owner_content_capture as capture
+        from research_core import owner_content_index as index
+
+        return {
+            "source": (access.iter_authenticated_sources, access.read_authenticated_source,
+                       access.owner_source_projection, access.capture_source_projections,
+                       capture.iter_capture_projection_occurrences, capture._root_source),
+            "posting": (index.entries_for_fields, index.entries_for_inventory, index.entries_for_presence),
+            "codec": (index.Posting._canonical_bytes, index.Posting.to_mapping,
+                      index._validate_posting_value, index._tuple_sort_key),
+        }
+
+    def _classify_sample(self, frame):
+        # Copy only code identities and line numbers. Never inspect locals or
+        # retain frame chains, research values, filenames, or formatted stacks.
+        coordinates = []
+        try:
+            for _ in range(64):
+                if frame is None:
+                    break
+                coordinates.append((frame.f_code, frame.f_lineno))
+                frame = frame.f_back
+            truncated = frame is not None
+        finally:
+            frame = None
+        if truncated:
+            return "unknown"
+        codes, scratch, sql, scratch_codec = self._sample_codes
+        if any(code in codes["source"] for code, _line in coordinates):
+            return "source"
+        if any(code in codes["codec"] or (code is scratch and line in scratch_codec)
+               for code, line in coordinates):
+            return "codec"
+        if any(code in codes["posting"] for code, _line in coordinates):
+            return "posting"
+        if coordinates and coordinates[0][0] is scratch and coordinates[0][1] in sql:
+            return "scratch_sql"
+        return "unknown"
+
+    def _sample_once(self):
+        frames = frame = None
+        try:
+            frames = sys._current_frames()
+            frame = frames.get(threading.main_thread().ident)
+            category = self._classify_sample(frame)
+        finally:
+            frame = frames = None
+        elapsed = time.monotonic() - self._started
+        # This bounds diagnostic values only; it never limits original work.
+        if not 0 <= elapsed <= 3630:
+            return False
+        with self._lock:
+            if not self._sampling_active or sum(self._counts.values()) >= 120:
+                return False
+            self._counts[category] += 1
+            if self._first_sample is None:
+                self._first_sample = elapsed
+            self._last_sample = elapsed
+            emit = time.monotonic() - self._emitted_at >= 30
+            more = sum(self._counts.values()) < 120
+        if emit:
+            self._observe(sampling_only=True)
+        return more
+
+    def _sample_loop(self, stopped):
+        try:
+            while not stopped.wait(5):
+                if not self._sample_once():
+                    break
+        except Exception:
+            # Sampling is optional diagnostic evidence, not a workload gate.
+            pass
+
+    @contextlib.contextmanager
+    def _sample_ingestion(self, original):
+        stopped = worker = None
+        if (self._sampling_supported and self._sampler is None
+                and threading.current_thread() is threading.main_thread()
+                and sum(self._counts.values()) < 120):
+            try:
+                if self._sample_codes is None:
+                    codes = {name: frozenset(function.__code__ for function in functions)
+                             for name, functions in self._sampling_bindings().items()}
+                    self._sample_codes = (codes, *self._scratch_callsites(original))
+                stopped = threading.Event()
+                worker = threading.Thread(target=self._sample_loop, args=(stopped,), daemon=True)
+                self._sampler = worker
+                with self._lock:
+                    self._sampling_active = True
+                worker.start()
+            except Exception:
+                # No sampler start/setup error replaces the real operation.
+                with self._lock:
+                    self._sampling_active = False
+        try:
+            yield
+        finally:
+            if worker is not None:
+                with self._lock:
+                    self._sampling_active = False
+                try:
+                    stopped.set()
+                except Exception:
+                    pass
+                try:
+                    worker.join(timeout=1)
+                except Exception:
+                    pass
+                try:
+                    if not worker.is_alive():
+                        self._sampler = None
+                except Exception:
+                    pass
+                # An unproved/stuck daemon stays registered, preventing a new
+                # sampler. No new count or sampling callback is admitted after
+                # deactivation; an already admitted callback cannot be cancelled.
+                with self._lock:
+                    changed = sum(self._counts.values()) > self._emitted_samples
+                if changed:
+                    self._observe()
 
     @contextlib.contextmanager
     def span(self, stage):
@@ -241,14 +426,16 @@ class _RetainedSetupSpans:
                 or stage in self.path or len(self.path) >= 8):
             yield
             return
-        self.path.append(stage)
+        with self._lock:
+            self.path.append(stage)
         self._observe()
         returned = False
         try:
             yield
             returned = True
         finally:
-            self.path.pop()
+            with self._lock:
+                self.path.pop()
             # Preserve the deepest observed path during exception propagation.
             # A recovered exception does not freeze later entry/return events.
             if returned:
@@ -258,7 +445,11 @@ class _RetainedSetupSpans:
         @functools.wraps(original)
         def observed(*args, **kwargs):
             with self.span(stage):
-                return original(*args, **kwargs)
+                if stage == "index_ingest":
+                    with self._sample_ingestion(original):
+                        return original(*args, **kwargs)
+                else:
+                    return original(*args, **kwargs)
         return observed
 
     @staticmethod
