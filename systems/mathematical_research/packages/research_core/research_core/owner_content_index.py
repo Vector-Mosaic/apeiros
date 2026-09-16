@@ -1,7 +1,9 @@
 """Store-private, authenticated positional access to authorized owner projections.
 
-This module owns no connection, schema, transaction, authorization or source
-projection.  The Store supplies a sealed descriptor and its existing transaction.
+The Store supplies the durable connection, schema, sealed descriptor and writer
+transaction. This module owns no authorization or source projection. Explicit
+bootstrap/audit may use a separately connected, auto-deleted sort scratch file;
+that scratch never attaches to or changes the protected Store schema.
 Reads follow authenticated AVL paths; SQL absence alone never proves a miss.
 Keys use Python tuple order with numeric revision ordinals (not JSON text order).
 The directory and each posting tree have distinct hash domains/scopes.  Complete
@@ -14,11 +16,13 @@ import hashlib
 import math
 import re
 import sqlite3
+import tempfile
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
-from .json_support import canonical_json_bytes, loads_strict_json_object
+from .json_support import canonical_json_bytes, loads_strict_json, loads_strict_json_object
 from .owner_content_projection import (
     CHECKPOINT_PRESENCE_FIELDS,
     PROJECTION_FIELDS,
@@ -178,6 +182,126 @@ def _posting_from_value(key: tuple[Any, ...], value: Mapping[str, Any], scope: D
         field_length=value["field_length"], source_origin_commit=value["source_origin_commit"],
         metadata=loads_strict_json_object(canonical_json_bytes(value["metadata"])),
     )
+
+
+def _tuple_sort_key(key: tuple[Any, ...]) -> bytes:
+    """Injective byte order for the existing string/nonnegative-integer tuples."""
+    components = []
+    for part in key:
+        if isinstance(part, str):
+            # UTF-8 preserves scalar codepoint order. Escaped NUL and a smaller
+            # terminator retain Python's string-prefix and tuple-prefix order.
+            components.append(b"s" + part.encode("utf-8").replace(b"\0", b"\0\xff") + b"\0\0")
+        elif _integer(part):
+            digits = str(part).encode("ascii")
+            # Do not narrow the posting codec's integers to SQLite int64.
+            components.append(b"i" + b"\1" * len(digits) + b"\0" + digits)
+        else:
+            raise ValueError("owner content sort key has an unsupported component")
+    return b"".join(components)
+
+
+class _SortedEntries:
+    """One explicit bootstrap/audit's private disk-backed, bounded-cache sort.
+
+    Values are validated before insertion. Exact-key duplicates retain the
+    first value under the existing mapping-equality rule; conflicting values
+    fail. Directory and posting keys are distinct BLOB columns, never JSON
+    textual ordering or a narrowed SQLite numeric ordinal. The context owns a
+    private temporary directory and fixed ordinary disk database, closing the
+    connection before removing the directory on success or failure.
+    """
+
+    def __init__(
+        self, entries: Iterable[tuple[DirectoryKey, Posting]],
+        *, integrity_error: Callable[[str], Exception] = ValueError,
+    ) -> None:
+        self._entries = entries
+        self._integrity_error = integrity_error
+        self._connection: sqlite3.Connection | None = None
+        self._directory: tempfile.TemporaryDirectory | None = None
+
+    def __enter__(self) -> _SortedEntries:
+        if self._connection is not None or self._directory is not None:
+            raise ValueError("owner content scratch is already open")
+        self._directory = tempfile.TemporaryDirectory(prefix="rh-owner-content-")
+        try:
+            # An anonymous main DB can become memory-backed at open time under
+            # SQLite compile defaults, before a later temp_store pragma applies.
+            connection = sqlite3.connect(str(Path(self._directory.name) / "main.sqlite3"))
+            self._connection = connection
+            # Requested page-cache budget, not a whole-process memory ceiling.
+            connection.execute("PRAGMA cache_size = -2048")
+            connection.execute("PRAGMA temp_store = FILE")
+            connection.execute("CREATE TABLE entries ("
+                "directory_sort BLOB NOT NULL, posting_sort BLOB NOT NULL, "
+                "directory_json TEXT NOT NULL, key_json TEXT NOT NULL, value_json TEXT NOT NULL, "
+                "PRIMARY KEY (directory_sort, posting_sort)) WITHOUT ROWID")
+            for directory, posting in self._entries:
+                _validate_directory_key(directory)
+                value = posting.to_mapping()
+                _validate_posting_value(posting.key, value, directory)
+                directory_sort, posting_sort = _tuple_sort_key(directory), _tuple_sort_key(posting.key)
+                inserted = connection.execute(
+                    "INSERT INTO entries VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING",
+                    (directory_sort, posting_sort, canonical_json_bytes(directory).decode("utf-8"),
+                     canonical_json_bytes(posting.key).decode("utf-8"), canonical_json_bytes(value).decode("utf-8")),
+                ).rowcount
+                if not inserted:
+                    previous = connection.execute(
+                        "SELECT value_json FROM entries WHERE directory_sort=? AND posting_sort=?",
+                        (directory_sort, posting_sort),
+                    ).fetchone()
+                    if previous is None or loads_strict_json_object(previous[0]) != value:
+                        raise self._integrity_error("owner content index: source rederivation has conflicting membership")
+            connection.commit()
+            self._entries = ()
+            return self
+        except BaseException:
+            self.__exit__()
+            raise
+
+    def __exit__(self, *_exception: Any) -> None:
+        try:
+            if self._connection is not None:
+                self._connection.close()
+        finally:
+            self._connection = None
+            if self._directory is not None:
+                self._directory.cleanup()
+                self._directory = None
+
+    def _database(self) -> sqlite3.Connection:
+        if self._connection is None:
+            raise ValueError("owner content scratch is not open")
+        return self._connection
+
+    @property
+    def directory_count(self) -> int:
+        return int(self._database().execute(
+            "SELECT COUNT(*) FROM (SELECT directory_sort FROM entries GROUP BY directory_sort)"
+        ).fetchone()[0])
+
+    def groups(self) -> Iterator[tuple[DirectoryKey, int]]:
+        for directory, count in self._database().execute(
+            "SELECT directory_json, COUNT(*) FROM entries "
+            "GROUP BY directory_sort ORDER BY directory_sort"
+        ):
+            yield tuple(loads_strict_json(directory)), int(count)
+
+    def _values(self, directory: DirectoryKey) -> Iterator[tuple[PostingKey, Mapping[str, Any]]]:
+        for key, value in self._database().execute(
+            "SELECT key_json, value_json FROM entries WHERE directory_sort=? ORDER BY posting_sort",
+            (_tuple_sort_key(directory),),
+        ):
+            yield tuple(loads_strict_json(key)), loads_strict_json_object(value)
+
+    def iter_entries(self) -> Iterator[tuple[DirectoryKey, Posting]]:
+        for directory, key, value in self._database().execute(
+            "SELECT directory_json, key_json, value_json FROM entries ORDER BY directory_sort, posting_sort"
+        ):
+            scope = tuple(loads_strict_json(directory))
+            yield scope, _posting_from_value(tuple(loads_strict_json(key)), loads_strict_json_object(value), scope)
 
 
 def entries_for_inventory(
@@ -614,6 +738,79 @@ class OwnerContentIndex:
             "entry_count": self.entry_count,
         }
 
+    def _write_node(self, node: _Node) -> None:
+        """Append one validated final node with the unchanged collision rule."""
+        encoded = canonical_json_bytes(node.body(self.profile_digest)).decode("utf-8")
+        existing = self.connection.execute(
+            "SELECT node_kind, node_json FROM owner_content_index_node WHERE node_digest = ?", (node.digest,),
+        ).fetchone()
+        self.node_reads += 1
+        if existing is not None:
+            if tuple(existing) != (node.kind, encoded):
+                self._fail("existing content-addressed row differs from new node")
+            return
+        self.connection.execute(
+            "INSERT INTO owner_content_index_node (node_digest,node_kind,node_json) VALUES (?,?,?)",
+            (node.digest, node.kind, encoded),
+        )
+        self.nodes_written += 1
+
+    def bootstrap(self, entries: _SortedEntries) -> dict[str, Any]:
+        """Build only final balanced nodes from the explicit offline sort.
+
+        New bootstrap roots need not reproduce incremental insertion shape.
+        Stored codecs, hashes and ordinary mutation/read behavior are unchanged.
+        Construction holds logarithmic recursion summaries and one streamed
+        value per active level, not the final graph in the mutation arena. On
+        failure the Store owner must roll back its existing transaction.
+        """
+        if not self.connection.in_transaction:
+            self._fail("bootstrap requires the Store caller transaction")
+        if self.root_digest is not None or self._new or self.entry_count:
+            self._fail("bootstrap requires an empty index view")
+
+        def build(
+            count: int, values: Iterator[tuple[tuple[Any, ...], Mapping[str, Any]]],
+            kind: str, scope: DirectoryKey,
+        ) -> Mapping[str, Any] | None:
+            if not count:
+                return None
+            left_count = count // 2
+            left = build(left_count, values, kind, scope)
+            try:
+                key, value = next(values)
+            except StopIteration:
+                self._fail("bootstrap sorted stream ended before its count")
+            right = build(count - left_count - 1, values, kind, scope)
+            height = 1 + max(0 if left is None else left["height"], 0 if right is None else right["height"])
+            body = {
+                "domain": _DOMAIN, "profile": self.profile_digest, "kind": kind,
+                "scope": list(scope), "key": list(key), "value": dict(value),
+                "left": left, "right": right, "height": height, "count": count,
+            }
+            node = _Node(_hash(body), kind, scope, key, value, left, right, height, count)
+            self._validate_node(node)
+            self._write_node(node)
+            return {"digest": node.digest, "height": height, "count": count}
+
+        def directories() -> Iterator[tuple[DirectoryKey, Mapping[str, Any]]]:
+            for directory, count in entries.groups():
+                values = entries._values(directory)
+                root = build(count, values, "posting", directory)
+                if root is None or next(values, None) is not None:
+                    self._fail("bootstrap posting stream differs from its count")
+                yield directory, {"root_digest": root["digest"], "entry_count": count}
+
+        values = directories()
+        count = entries.directory_count
+        root = build(count, values, "directory", ())
+        if next(values, None) is not None:
+            self._fail("bootstrap directory stream differs from its count")
+        self.root_digest = None if root is None else str(root["digest"])
+        self.entry_count = count
+        self._retain(self.root_digest)
+        return self.descriptor()
+
     def persist(self) -> dict[str, Any]:
         """Append reachable new nodes within the caller's existing transaction."""
         seen: set[str] = set()
@@ -628,20 +825,7 @@ class OwnerContentIndex:
             write(self._child(node, "right"))
             if node.kind == "directory":
                 write(node.value["root_digest"])
-            encoded = canonical_json_bytes(node.body(self.profile_digest)).decode("utf-8")
-            existing = self.connection.execute(
-                "SELECT node_kind, node_json FROM owner_content_index_node WHERE node_digest = ?", (digest,),
-            ).fetchone()
-            self.node_reads += 1
-            if existing is not None:
-                if tuple(existing) != (node.kind, encoded):
-                    self._fail("existing content-addressed row differs from new node")
-                return
-            self.connection.execute(
-                "INSERT INTO owner_content_index_node (node_digest,node_kind,node_json) VALUES (?,?,?)",
-                (digest, node.kind, encoded),
-            )
-            self.nodes_written += 1
+            self._write_node(node)
 
         write(self.root_digest)
         return self.descriptor()

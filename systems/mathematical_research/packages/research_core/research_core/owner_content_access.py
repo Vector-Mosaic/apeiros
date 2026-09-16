@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from heapq import heappop, heappush
+from itertools import zip_longest
 from typing import Any
 import hashlib
 import json
@@ -181,13 +182,18 @@ def bootstrap_owner_content_index(
     """Explicit migration-only full derivation; ordinary queries never call it."""
     if not connection.in_transaction:
         _integrity("owner-content bootstrap requires the migration transaction")
+    from .owner_content_index import _SortedEntries
     index = _index(connection)
-    for scope, sources in (("retained_history", retained_sources), ("current_at_cut", current_sources)):
-        for source in sources:
-            if source.project_id != project_id or source.origin_commit > source_project_commit:
-                _integrity("owner-content bootstrap source escaped its authenticated cut")
-            index.apply_entries(additions=source_entries(source, scope))
-    return index.persist()
+
+    def entries():
+        for scope, sources in (("retained_history", retained_sources), ("current_at_cut", current_sources)):
+            for source in sources:
+                if source.project_id != project_id or source.origin_commit > source_project_commit:
+                    _integrity("owner-content bootstrap source escaped its authenticated cut")
+                yield from source_entries(source, scope)
+
+    with _SortedEntries(entries(), integrity_error=index.integrity_error) as ordered:
+        return index.bootstrap(ordered)
 
 
 def verify_owner_content_relation(
@@ -201,22 +207,22 @@ def verify_owner_content_relation(
     """
     if not isinstance(descriptor, Mapping):
         _integrity("owner-content audit has no authenticated descriptor")
+    from .owner_content_index import _SortedEntries
     actual = _index(connection, descriptor)
     actual.verify_full()
-    expected: dict[tuple[Any, ...], Any] = {}
-    for scope, sources in (("retained_history", retained_sources), ("current_at_cut", current_sources)):
-        for source in sources:
-            for directory, posting in source_entries(source, scope):
-                key = (tuple(directory), tuple(posting.key))
-                value = posting.to_mapping()
-                previous = expected.setdefault(key, value)
-                if previous != value:
-                    _integrity("owner-content source rederivation has conflicting membership")
-    for directory, posting in actual.iter_entries():
-        if expected.pop((tuple(directory), tuple(posting.key)), None) != posting.to_mapping():
-            _integrity("owner-content index differs from independently derived source projections")
-    if expected:
-        _integrity("owner-content index omitted an eligible source projection")
+    entries = (entry
+               for scope, sources in (("retained_history", retained_sources), ("current_at_cut", current_sources))
+               for source in sources for entry in source_entries(source, scope))
+    # Only the independently authenticated sources populate this disposable
+    # sort. The actual graph supplies neither expected members nor values.
+    with _SortedEntries(entries, integrity_error=actual.integrity_error) as expected:
+        for wanted, observed in zip_longest(expected.iter_entries(), actual.iter_entries()):
+            if wanted is not None and (observed is None or (wanted[0], wanted[1].key) < (observed[0], observed[1].key)):
+                _integrity("owner-content index omitted an eligible source projection")
+            if (wanted is None or observed is None
+                    or (wanted[0], wanted[1].key) != (observed[0], observed[1].key)
+                    or wanted[1].to_mapping() != observed[1].to_mapping()):
+                _integrity("owner-content index differs from independently derived source projections")
 
 
 def query_index_candidates(

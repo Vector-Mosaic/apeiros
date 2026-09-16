@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
@@ -838,15 +839,25 @@ class WorkspaceStoreV9Tests(unittest.TestCase):
             )
             self.assertEqual(events[0]["project_commit_no"], 7)
             self.assertEqual(events[2]["predecessor_event_digest"], events[1]["event_digest"])
-            by_id = _read_continuation_checkpoint_from_connection(
-                schema9,
-                checkpoint_id=checkpoint_id,
-                mission_id=mission_id,
-            )
-            by_epoch = _read_continuation_checkpoint_from_connection(
-                schema9,
-                executive_epoch_id=checkpoint_epoch_id,
-            )
+            from research_core import mission_executive
+
+            with mock.patch.object(
+                mission_executive,
+                "_normalize_direct_continuation_checkpoint",
+                wraps=mission_executive._normalize_direct_continuation_checkpoint,
+            ) as normalize:
+                by_id = _read_continuation_checkpoint_from_connection(
+                    schema9,
+                    checkpoint_id=checkpoint_id,
+                    mission_id=mission_id,
+                )
+                self.assertEqual(normalize.call_count, 1)
+                normalize.reset_mock()
+                by_epoch = _read_continuation_checkpoint_from_connection(
+                    schema9,
+                    executive_epoch_id=checkpoint_epoch_id,
+                )
+                self.assertEqual(normalize.call_count, 1)
             self.assertEqual(by_id, by_epoch)
             assert by_id is not None
             self.assertEqual(
@@ -954,6 +965,43 @@ class WorkspaceStoreV9Tests(unittest.TestCase):
                     schema9,
                     checkpoint_id=checkpoint_id,
                 )
+
+            # Correct physical hashes must not make an unsupported document valid.
+            malformed_document = {**checkpoint_document, "schema_version": 0}
+            malformed_bytes = canonical_json_bytes(malformed_document)
+            malformed_values = {
+                **checkpoint.values,
+                "document_json": malformed_bytes.decode("utf-8"),
+                "payload_digest": _digest(malformed_bytes),
+            }
+            schema9.execute(
+                "UPDATE continuation_checkpoint "
+                "SET document_json = ?, payload_digest = ?, row_digest = ? "
+                "WHERE checkpoint_id = ?",
+                (
+                    malformed_values["document_json"],
+                    malformed_values["payload_digest"],
+                    _row_digest(
+                        AuxiliaryTable.CONTINUATION_CHECKPOINT.value,
+                        malformed_values,
+                    ),
+                    checkpoint_id,
+                ),
+            )
+            with mock.patch.object(
+                mission_executive,
+                "_normalize_direct_continuation_checkpoint",
+                wraps=mission_executive._normalize_direct_continuation_checkpoint,
+            ) as normalize:
+                with self.assertRaisesRegex(
+                    WorkspaceIntegrityError,
+                    "checkpoint document is not a supported exact schema",
+                ):
+                    _read_continuation_checkpoint_from_connection(
+                        schema9,
+                        checkpoint_id=checkpoint_id,
+                    )
+                self.assertEqual(normalize.call_count, 1)
 
 
     def test_historical_schema8_snapshot_schema_remains_validated(self) -> None:

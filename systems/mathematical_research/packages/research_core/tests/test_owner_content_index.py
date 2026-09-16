@@ -695,5 +695,258 @@ class OwnerContentIndexTests(unittest.TestCase):
         self._view(mutation.descriptor()).verify_full()
 
 
+    def test_bulk_bootstrap_matches_incremental_contents_queries_pages_and_old_roots(self):
+        old = self._publish(self._entries("evidence.old", "old retained root"))
+        entries = []
+        bodies = {
+            "evidence.a": "abcde", "evidence.b": "abc--bcd--cde",
+            "evidence.ß": "Straße", "evidence.empty": "",
+        }
+        for identity, body in bodies.items():
+            for revision in (2, 10):
+                for variant in ("root", "delegated"):
+                    entries.extend(self._entries(identity, body, revision=revision, variant=variant))
+                    entries.extend(index_module.entries_for_inventory(
+                        project_id=PROJECT, mission_id=MISSION, revision_scope="retained_history",
+                        variant=variant, kind="evidence", owner_id=identity, revision=revision,
+                        reference=f"evidence:{identity}@{revision}",
+                        payload_digest=hashlib.sha256(f"evidence:{identity}@{revision}".encode()).hexdigest(),
+                        origin_commit=revision,
+                    ))
+        entries.extend(index_module.entries_for_presence(
+            project_id=PROJECT, mission_id=MISSION, kind="candidate", owner_id="candidate.first",
+            reference="candidate:candidate.first@1", payload_digest="a" * 64,
+            origin_commit=1, document={"gaps": ["unresolved qualification"]},
+        ))
+        incremental = self._publish(entries)
+        committed_rows = self._rows()
+        self.connection.execute("BEGIN")
+        bulk = self._view()
+        with index_module._SortedEntries(reversed(entries), integrity_error=IndexIntegrityError) as ordered:
+            descriptor = bulk.bootstrap(ordered)
+        self.assertTrue(self.connection.in_transaction)
+        self.connection.commit()
+        actual = self._view(descriptor)
+        reference = self._view(incremental)
+        self.assertEqual(
+            [(directory, posting.to_mapping()) for directory, posting in actual.iter_entries()],
+            [(directory, posting.to_mapping()) for directory, posting in reference.iter_entries()],
+        )
+        self.assertEqual(actual.verify_full(), reference.verify_full())
+
+        def pages(view, query):
+            result = []
+            after = None
+            while True:
+                page, more = view.page(view.search_field(self._prefix(), query, after=after), 2)
+                result.extend(posting.to_mapping() for posting in page)
+                if not more:
+                    return result
+                self.assertEqual(len(page), 2)
+                self.assertNotEqual(after, page[-1].key)
+                after = page[-1].key
+
+        for query in ("abcde", "abc", "SS", "Straße", "absent"):
+            with self.subTest(query=query):
+                self.assertEqual(pages(actual, query), pages(reference, query))
+                self.assertEqual(
+                    tuple(item.key for item in actual.search_field(self._prefix(), query, origin_commit_at_most=2)),
+                    tuple(item.key for item in reference.search_field(self._prefix(), query, origin_commit_at_most=2)),
+                )
+        current_rows = self._rows()
+        self.assertTrue(all(current_rows[digest] == value for digest, value in committed_rows.items()))
+        self.assertEqual(self._keys(old, "retained"), (("evidence", "evidence.old", 1),))
+        self._view(old).verify_full()
+        additions = self._entries("evidence.after-bulk", "new qualification", revision=11)
+        self.connection.execute("BEGIN")
+        # Keep the very same bulk-building instance: its protected root must
+        # participate in ordinary staged-edge accounting after bootstrap.
+        bulk.apply_entries(additions=additions)
+        self._assert_staged_arena_reachable(bulk)
+        updated = bulk.persist()
+        reference.apply_entries(additions=additions)
+        updated_reference = reference.persist()
+        self.connection.commit()
+        self.assertEqual(
+            [(directory, posting.to_mapping()) for directory, posting in self._view(updated).iter_entries()],
+            [(directory, posting.to_mapping()) for directory, posting in self._view(updated_reference).iter_entries()],
+        )
+        self.assertEqual(self._keys(updated, "qualification"), (("evidence", "evidence.after-bulk", 11),))
+        self.assertEqual(self._keys(descriptor, "qualification"), ())
+        self._view(descriptor).verify_full()
+        after_mutation = self._rows()
+        self.assertTrue(all(after_mutation[digest] == value for digest, value in current_rows.items()))
+
+    def test_sorted_entries_keep_python_tuple_order_first_equal_values_and_close_scratch(self):
+        entries = []
+        for mission in ('mission."quoted"', "mission.\\path", "mission.\x00", "mission.é", "mission.😀"):
+            for identity in ('evidence."quoted"', "evidence.\\path", "evidence.\x00", "evidence.z", "evidence.é", "evidence.😀"):
+                for revision in (10, 2 ** 63 + 17, 2):
+                    entries.extend(index_module.entries_for_inventory(
+                        project_id=PROJECT, mission_id=mission, revision_scope="retained_history",
+                        variant="root", kind="evidence", owner_id=identity, revision=revision,
+                        reference=f"evidence:{identity}@{revision}", payload_digest="a" * 64,
+                        origin_commit=1,
+                    ))
+        directory, posting = entries[0]
+        first = (directory, replace(posting, metadata={"integer": 1, "zero": -0.0}))
+        equal = (directory, replace(posting, metadata={"integer": True, "zero": 0}))
+        entries[0] = first
+        expected = sorted(entries, key=lambda entry: (entry[0], entry[1].key))
+        expected_groups = {}
+        for key, _posting in expected:
+            expected_groups[key] = expected_groups.get(key, 0) + 1
+        opened = []
+        paths = []
+        connect = sqlite3.connect
+
+        def scratch(*args, **kwargs):
+            self.assertEqual(len(args), 1)
+            path = Path(args[0])
+            self.assertEqual(path.name, "main.sqlite3")
+            self.assertTrue(path.parent.name.startswith("rh-owner-content-"))
+            self.assertTrue(path.parent.is_dir())
+            paths.append(path)
+            connection = connect(*args, **kwargs)
+            opened.append(connection)
+            self.assertTrue(path.is_file())
+            return connection
+
+        before_databases = tuple(self.connection.execute("PRAGMA database_list"))
+        with mock.patch.object(index_module.sqlite3, "connect", side_effect=scratch):
+            # Keep first ahead of its numerically equal duplicate, while the
+            # remaining input deliberately differs from Python key order.
+            with index_module._SortedEntries(
+                (first, *reversed(entries[1:]), equal, first), integrity_error=IndexIntegrityError,
+            ) as ordered:
+                self.assertEqual(opened[-1].execute("PRAGMA cache_size").fetchone()[0], -2048)
+                self.assertTrue(paths[-1].is_file())
+                self.assertGreater(paths[-1].stat().st_size, 0)
+                actual = list(ordered.iter_entries())
+                self.assertEqual(
+                    [(key, item.key) for key, item in actual],
+                    [(key, item.key) for key, item in expected],
+                )
+                self.assertEqual(ordered.directory_count, len(expected_groups))
+                self.assertEqual(list(ordered.groups()), list(expected_groups.items()))
+                selected = next(item for key, item in actual if (key, item.key) == (directory, posting.key))
+                self.assertEqual(canonical_json_bytes(selected.to_mapping()), canonical_json_bytes(first[1].to_mapping()))
+            with self.assertRaises(IndexIntegrityError):
+                with index_module._SortedEntries(
+                    (first, (directory, replace(posting, payload_digest="b" * 64))),
+                    integrity_error=IndexIntegrityError,
+                ):
+                    self.fail("unequal duplicate posting was accepted")
+        failed_paths = []
+
+        def fail_to_connect(path):
+            failed_paths.append(Path(path))
+            self.assertTrue(Path(path).parent.is_dir())
+            raise sqlite3.OperationalError("fixture connection failure")
+
+        with mock.patch.object(index_module.sqlite3, "connect", side_effect=fail_to_connect):
+            with self.assertRaisesRegex(sqlite3.OperationalError, "fixture connection failure"):
+                with index_module._SortedEntries((first,), integrity_error=IndexIntegrityError):
+                    self.fail("failed scratch connection was accepted")
+        self.assertEqual(len(opened), 2)
+        for connection in opened:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                connection.execute("SELECT 1")
+        self.assertEqual(len(failed_paths), 1)
+        for path in paths + failed_paths:
+            self.assertFalse(path.exists())
+            self.assertFalse(path.parent.exists())
+        self.assertEqual(tuple(self.connection.execute("PRAGMA database_list")), before_databases)
+        self.assertEqual(self._rows(), {})
+
+    def test_bulk_bootstrap_bypasses_incremental_arena_and_writes_only_final_balanced_nodes(self):
+        entries = [entry for ordinal in range(257)
+                   for entry in self._entries(f"evidence.bulk.{ordinal:03}", "aba")]
+        expected_directories = len({directory for directory, _posting in entries})
+        view = self._view()
+        write_node = view._write_node
+        observed = {"writes": 0, "module_depth": 0}
+
+        def inspect_write(node):
+            self.assertEqual(view._new, {})
+            self.assertLessEqual(len(view._new_references), 1)
+            self.assertEqual(view._unreferenced_new, set())
+            frame = sys._getframe()
+            depth = 0
+            while frame is not None:
+                depth += frame.f_code.co_filename == index_module.__file__
+                frame = frame.f_back
+            observed["module_depth"] = max(observed["module_depth"], depth)
+            observed["writes"] += 1
+            write_node(node)
+
+        self.connection.execute("BEGIN")
+        with (
+            mock.patch.object(view, "apply_entries", side_effect=AssertionError("incremental bootstrap")),
+            mock.patch.object(view, "_make", side_effect=AssertionError("staged bootstrap node")),
+            mock.patch.object(view, "_write_node", side_effect=inspect_write),
+            index_module._SortedEntries(reversed(entries), integrity_error=IndexIntegrityError) as ordered,
+        ):
+            descriptor = view.bootstrap(ordered)
+        self.assertEqual(view._new, {})
+        self.assertLessEqual(len(view._new_references), 1)
+        self.assertLessEqual(len(view._cache), 512)
+        self.assertGreater(observed["module_depth"], 0)
+        self.assertLessEqual(observed["module_depth"], 2 * len(entries).bit_length() + 8)
+        self.assertEqual(observed["writes"], len(entries) + expected_directories)
+        self.assertEqual(len(self._rows()), observed["writes"])
+        self.assertEqual(self._view(descriptor).verify_full(), {
+            "directory_entries": expected_directories, "posting_entries": len(entries),
+        })
+        self.connection.rollback()
+        self.assertEqual(self._rows(), {})
+
+    def test_bulk_bootstrap_requires_empty_transaction_and_preserves_rollback_and_collisions(self):
+        self.connection.execute("BEGIN")
+        with index_module._SortedEntries((), integrity_error=IndexIntegrityError) as ordered:
+            self.assertEqual(self._view().bootstrap(ordered), index_module.empty_descriptor(PROFILE))
+        self.assertTrue(self.connection.in_transaction)
+        self.assertEqual(self._rows(), {})
+        self.connection.rollback()
+        old = self._publish(self._entries("evidence.old", "retained"))
+        committed = self._rows()
+        entries = self._entries("evidence.new", "different bootstrap graph", revision=2)
+        with index_module._SortedEntries(entries, integrity_error=IndexIntegrityError) as ordered:
+            with self.assertRaises(IndexIntegrityError):
+                self._view().bootstrap(ordered)
+            self.assertFalse(self.connection.in_transaction)
+            self.assertEqual(self._rows(), committed)
+            self.connection.execute("BEGIN")
+            with self.assertRaises(IndexIntegrityError):
+                self._view(old).bootstrap(ordered)
+            self.assertEqual(self._rows(), committed)
+            self.connection.rollback()
+            self.connection.execute("BEGIN")
+            uncommitted = self._view().bootstrap(ordered)
+            self.assertTrue(self.connection.in_transaction)
+            self.assertNotEqual(self._rows(), committed)
+            self.assertEqual(self._keys(uncommitted, "bootstrap"), (("evidence", "evidence.new", 2),))
+            self.connection.rollback()
+            self.assertEqual(self._rows(), committed)
+            with self.assertRaisesRegex(IndexIntegrityError, "absent node"):
+                self._view(uncommitted)
+
+            # Rebuild against an exact digest occupied by different bytes. The
+            # caller's rollback must discard partial child writes as well.
+            self.connection.execute(
+                "INSERT INTO owner_content_index_node VALUES (?, 'posting', '{}')",
+                (uncommitted["root_digest"],),
+            )
+            self.connection.commit()
+            before_collision = self._rows()
+            self.connection.execute("BEGIN")
+            with self.assertRaisesRegex(IndexIntegrityError, "existing content-addressed row differs"):
+                self._view().bootstrap(ordered)
+            self.assertTrue(self.connection.in_transaction)
+            self.connection.rollback()
+            self.assertEqual(self._rows(), before_collision)
+        self.assertEqual(self._keys(old, "retained"), (("evidence", "evidence.old", 1),))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -357,6 +357,25 @@ Read caching remains bounded separately. Final reachable graph size, source
 projection and actual delta fanout still incur their full costs; this is not a
 constant-memory claim for arbitrarily large updates.
 
+Offline bootstrap does not use the incremental mutation arena. It sorts exact
+derived postings in one private temporary SQLite file and connection, separate
+from the protected Store connection, coalescing identical duplicates and
+rejecting conflicting ones. A private temporary directory owns the fixed
+scratch filename; no caller supplies a scratch path. Scratch requests a 2-MiB
+SQLite page cache, not a total-process memory limit. The ordinary file-backed
+database does not depend on anonymous-database temporary-storage defaults.
+The sort preserves directory tuple order and
+numeric revision order. It streams balanced final posting and directory trees
+into the Store's existing migration transaction using the same node codec,
+hash domains, collision checks and descriptor contract. It neither attaches
+scratch to the Store nor retains a second query database. The scratch
+connection is closed before its private temporary directory is cleaned on
+success or failure. Only final reachable nodes are persisted, not intermediate roots.
+New bootstrap roots need not reproduce insertion-order AVL shapes; previously
+sealed roots, ordinary mutation and committed-migration replay are unchanged.
+
+[Private operational or separate-project material omitted.]
+
 The registered lexical contract preserves 1/2/3-character grams and ordered
 Unicode-codepoint positions after casefold, with exact query/field/cut
 validation. Its postings bind exact source identity/revision, digest and

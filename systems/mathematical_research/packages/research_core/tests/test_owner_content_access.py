@@ -724,6 +724,35 @@ class OwnerContentAccessTests(unittest.TestCase):
                 retained_sources=(), current_sources=(first,),
             )
 
+    def test_bootstrap_uses_bulk_owner_and_audit_rederives_exact_membership(self):
+        first = self._source(revision=2, origin=2, content="Straße qualified lemma")
+        second = self._source(revision=10, origin=10, content="changed qualification")
+        with patch.object(OwnerContentIndex, "apply_entries", side_effect=AssertionError("incremental bootstrap")):
+            descriptor = self._bootstrap((second, first, first), current=(second,), cut=10)
+        access.verify_owner_content_relation(
+            self.connection, descriptor=descriptor,
+            retained_sources=iter((first, second, first)), current_sources=iter((second,)),
+        )
+        self.assertEqual(
+            [item["reference"] for item in self._all_pages(
+                descriptor, (first, second), page_size=1, query="qualification",
+                revision_scope="retained_history",
+            )],
+            [second.reference],
+        )
+        conflicting = self._source(revision=2, origin=2, content="incompatible same revision")
+        with self.assertRaises(WorkspaceIntegrityError):
+            access.verify_owner_content_relation(
+                self.connection, descriptor=descriptor,
+                retained_sources=(first, conflicting, second), current_sources=(second,),
+            )
+        changed = self._source(revision=10, origin=10, content="changed qualification with another scope")
+        with self.assertRaises(WorkspaceIntegrityError):
+            access.verify_owner_content_relation(
+                self.connection, descriptor=descriptor,
+                retained_sources=(first, changed), current_sources=(changed,),
+            )
+
 
 class LegacyBranchMissionScopeTests(unittest.TestCase):
     """Real linked-row selection with controlled origin proofs, not custody proof.

@@ -3626,7 +3626,8 @@ def _read_continuation_checkpoint_from_connection(
     try:
         from .mission_executive import DirectContinuationCheckpoint
 
-        DirectContinuationCheckpoint(document, payload.sha256).verify_integrity()
+        # Construction already normalizes and verifies this exact fresh value.
+        DirectContinuationCheckpoint(document, payload.sha256)
     except (TypeError, ValueError) as exc:
         raise WorkspaceIntegrityError(
             "continuation checkpoint document is not a supported exact schema"
