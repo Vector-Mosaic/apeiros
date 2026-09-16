@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import functools
 import hashlib
 import json
 import sys
@@ -203,7 +205,95 @@ def _retained_setup_error_code(stage, error):
     return f"retained_seed_probe_{stage}_{kind}_{token}_{line}{suffix}"
 
 
-def prepare_retained_seed_evidence_source(*, scratch_root, expected):
+class _RetainedSetupSpans:
+    """Best-effort last-observed eager boundaries in this isolated probe only.
+
+    These wrappers never observe row/node callbacks or lazy generator creation.
+    Eight nested names and 512 callback attempts bound diagnostic work, not the
+    underlying operation. Exhaustion leaves a historical observation, not a
+    claim that its last span remains active.
+    """
+
+    stages = frozenset({
+        "migration", "select", "import", "backup_validation", "execution",
+        "artifact", "database_check", "index_build", "index_ingest",
+        "index_nodes", "index_audit", "logical_digest", "rebackup",
+    })
+
+    def __init__(self, progress):
+        self.progress = progress if callable(progress) else None
+        self.path = []
+        self.attempts = 0
+
+    def _observe(self):
+        if self.progress is None or not self.path or self.attempts >= 512:
+            return
+        self.attempts += 1
+        try:
+            self.progress(list(self.path))
+        except Exception:
+            # Observation cannot change the original call's result or failure.
+            pass
+
+    @contextlib.contextmanager
+    def span(self, stage):
+        if (self.progress is None or stage not in self.stages
+                or stage in self.path or len(self.path) >= 8):
+            yield
+            return
+        self.path.append(stage)
+        self._observe()
+        returned = False
+        try:
+            yield
+            returned = True
+        finally:
+            self.path.pop()
+            # Preserve the deepest observed path during exception propagation.
+            # A recovered exception does not freeze later entry/return events.
+            if returned:
+                self._observe()
+
+    def _wrap(self, stage, original):
+        @functools.wraps(original)
+        def observed(*args, **kwargs):
+            with self.span(stage):
+                return original(*args, **kwargs)
+        return observed
+
+    @staticmethod
+    def _bindings():
+        from research_core import (
+            migration_executor, owner_content_access, owner_content_index,
+            workspace_recovery,
+        )
+
+        return (
+            (workspace_recovery, "_verify_recovery_snapshot_semantics", "backup_validation"),
+            (migration_executor, "execute_offline_migration", "execution"),
+            (migration_executor, "_prepare_artifact", "artifact"),
+            (migration_executor, "_inspect_database", "database_check"),
+            (migration_executor, "_logical_database_digest", "logical_digest"),
+            (owner_content_access, "bootstrap_owner_content_index", "index_build"),
+            (owner_content_access, "verify_owner_content_relation", "index_audit"),
+            (owner_content_index._SortedEntries, "__enter__", "index_ingest"),
+            (owner_content_index.OwnerContentIndex, "bootstrap", "index_nodes"),
+            (workspace_recovery, "rebackup_verified_offline_migration", "rebackup"),
+        )
+
+    @contextlib.contextmanager
+    def installed(self):
+        if self.progress is None:
+            yield self
+            return
+        with contextlib.ExitStack() as patches:
+            for owner, name, stage in self._bindings():
+                original = getattr(owner, name)
+                patches.enter_context(mock.patch.object(owner, name, self._wrap(stage, original)))
+            yield self
+
+
+def prepare_retained_seed_evidence_source(*, scratch_root, expected, progress=None):
     """Migrate the admitted real seed, then import once into a disposable root.
 
     Only the fixed staging verifier calls this helper. It does not fabricate
@@ -220,30 +310,34 @@ def prepare_retained_seed_evidence_source(*, scratch_root, expected):
         source, authority, target, operation = _retained_seed_paths(scratch_root, expected)
         if target.exists() or target.is_symlink():
             raise AssertionError("retained seed probe requires one fresh staging target")
-        migrated = migrate_portable_backup_to_staging(
-            backup_directory=source,
-            source_generation_id=expected["source_generation_id"],
-            migration_operation_id=operation,
-            migration_executor_release_sha=expected["candidate_release_sha"],
-            mission_id="mission.example.rh.fixture6",
-            expected_backup_id=expected["source_backup_id"],
-            expected_manifest_sha256=expected["source_manifest_sha256"],
-            installed_release_root=authority,
-            installed_release_sha=expected["source_release_sha"],
-        )
-        # The migration owner has fully authenticated this exact frozen input.
-        stage = "select"
-        selected, _, _ = _retained_source_selection(source)
-        stage = "import"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        imported = import_portable_backup_to_staging(
-            backup_directory=migrated.backup.path, target_root=target,
-            installed_release_root=authority,
-            installed_release_sha=expected["source_release_sha"],
-            mission_id="mission.example.rh.fixture6",
-            expected_backup_id=migrated.backup.manifest.backup_id,
-            expected_manifest_sha256=migrated.backup.manifest.manifest_sha256,
-        )
+        with _RetainedSetupSpans(progress).installed() as spans:
+            with spans.span("migration"):
+                migrated = migrate_portable_backup_to_staging(
+                    backup_directory=source,
+                    source_generation_id=expected["source_generation_id"],
+                    migration_operation_id=operation,
+                    migration_executor_release_sha=expected["candidate_release_sha"],
+                    mission_id="mission.example.rh.fixture6",
+                    expected_backup_id=expected["source_backup_id"],
+                    expected_manifest_sha256=expected["source_manifest_sha256"],
+                    installed_release_root=authority,
+                    installed_release_sha=expected["source_release_sha"],
+                )
+            # The migration owner has fully authenticated this exact frozen input.
+            stage = "select"
+            with spans.span("select"):
+                selected, _, _ = _retained_source_selection(source)
+            stage = "import"
+            with spans.span("import"):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                imported = import_portable_backup_to_staging(
+                    backup_directory=migrated.backup.path, target_root=target,
+                    installed_release_root=authority,
+                    installed_release_sha=expected["source_release_sha"],
+                    mission_id="mission.example.rh.fixture6",
+                    expected_backup_id=migrated.backup.manifest.backup_id,
+                    expected_manifest_sha256=migrated.backup.manifest.manifest_sha256,
+                )
         if (imported.status != "staging_imported_quiesced" or imported.mission_mutations != 0
                 or imported.provider_effect or imported.canonical_effect != "none"):
             raise AssertionError("retained seed preparation did not preserve its staging boundary")
