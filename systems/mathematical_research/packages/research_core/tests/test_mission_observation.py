@@ -173,6 +173,9 @@ def _retained_setup_error_code(stage, error):
     selected = None
     classification = "unknown"
     owner_family = None
+    # Temporary fixed-seed phase sample; remove after source localization.
+    sampled = False
+    sampled_phase = "other"
     owner_families = {"mission": "mi", "strategy": "st", "branch": "br",
                      "candidate": "ca", "context": "cx", "evidence": "ev",
                      "session": "se", "capture-annotation": "an"}
@@ -189,6 +192,14 @@ def _retained_setup_error_code(stage, error):
                 break
             code = trace.tb_frame.f_code
             token = files.get(code.co_filename.replace("\\", "/").casefold())
+            if token == "probe" and code.co_name == "_retained_prepare_alarm":
+                sampled = True
+                trace = trace.tb_next
+                continue
+            if token == "access" and code.co_name == "bootstrap_owner_content_index":
+                sampled_phase = "build"
+            elif token == "access" and code.co_name == "verify_owner_content_relation":
+                sampled_phase = "audit"
             if token == "access" and code.co_name == "owner_source_projection":
                 family = trace.tb_frame.f_locals.get("kind")
                 if type(family) is str and family in owner_families:
@@ -200,6 +211,8 @@ def _retained_setup_error_code(stage, error):
                  else None if error.__suppress_context__ else error.__context__)
     kind, token, line = selected or (classification, "unknown", 0)
     suffix = "" if owner_family is None else f"_{owner_family}"
+    if sampled:
+        suffix = f"_{sampled_phase}"
     return f"retained_seed_probe_{stage}_{kind}_{token}_{line}{suffix}"
 
 
@@ -211,6 +224,14 @@ def prepare_retained_seed_evidence_source(*, scratch_root, expected):
     Setup and observation are separate sandbox invocations, so the latter does
     not retain permission to write migration/import parents or source material.
     """
+    # Temporary metadata-only location sample, not a retained-data verdict.
+    import signal
+
+    def _retained_prepare_alarm(_signum, _frame):
+        raise AssertionError("fixed retained preparation location sample")
+
+    previous_alarm = signal.signal(signal.SIGALRM, _retained_prepare_alarm)
+    signal.alarm(180)
     stage = "migrate"
     try:
         from research_core.workspace_recovery import (
@@ -254,6 +275,9 @@ def prepare_retained_seed_evidence_source(*, scratch_root, expected):
         }
     except Exception as error:
         raise AssertionError(_retained_setup_error_code(stage, error)) from error
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous_alarm)
 
 
 class MissionObservationTests(unittest.TestCase):
