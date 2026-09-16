@@ -172,6 +172,10 @@ def _retained_setup_error_code(stage, error):
     seen = set()
     selected = None
     classification = "unknown"
+    owner_family = None
+    owner_families = {"mission": "mi", "strategy": "st", "branch": "br",
+                     "candidate": "ca", "context": "cx", "evidence": "ev",
+                     "session": "se", "capture-annotation": "an"}
     for _ in range(8):
         if not isinstance(error, BaseException) or id(error) in seen:
             break
@@ -185,13 +189,18 @@ def _retained_setup_error_code(stage, error):
                 break
             code = trace.tb_frame.f_code
             token = files.get(code.co_filename.replace("\\", "/").casefold())
+            if token == "access" and code.co_name == "owner_source_projection":
+                family = trace.tb_frame.f_locals.get("kind")
+                if type(family) is str and family in owner_families:
+                    owner_family = owner_families[family]
             if token is not None and code.co_name not in {"_fail", "_integrity"} and 1 <= trace.tb_lineno <= 999999:
                 selected = (kind, token, trace.tb_lineno)
             trace = trace.tb_next
         error = (error.__cause__ if error.__cause__ is not None
                  else None if error.__suppress_context__ else error.__context__)
     kind, token, line = selected or (classification, "unknown", 0)
-    return f"retained_seed_probe_{stage}_{kind}_{token}_{line}"
+    suffix = "" if owner_family is None else f"_{owner_family}"
+    return f"retained_seed_probe_{stage}_{kind}_{token}_{line}{suffix}"
 
 
 def prepare_retained_seed_evidence_source(*, scratch_root, expected):
