@@ -119,6 +119,81 @@ def _retained_source_selection(source_path):
         connection.close()
 
 
+def _retained_setup_error_code(stage, error):
+    """Expose bounded source coordinates, never exception text or research data.
+
+    The deepest mapped caller in at most eight causes/contexts and 64 frames per
+    exception is useful when migration wraps Store errors. Generic assertion
+    helpers are skipped. Unknown classes and files stay literal closed tokens;
+    neither arbitrary ``.code`` values nor paths enter the loader's result.
+    """
+    stage = stage if isinstance(stage, str) and stage in {"migrate", "select", "import"} else "setup"
+    classes = {
+        ("research_core.workspace_recovery", "RecoveryError"): "recovery",
+        ("research_core.migration_executor", "MigrationExecutionError"): "migration",
+        ("research_core.workspace_store", "WorkspaceIntegrityError"): "integrity",
+        ("research_core.workspace_schema", "WorkspaceSchemaError"): "schema",
+        ("research_core.workspace_paths", "WorkspacePathError"): "path",
+        ("research_core.evidence_store", "EvidenceStoreError"): "evidence",
+        ("research_core.evidence_store", "IntegrityFreeze"): "freeze",
+        ("sqlite3", "OperationalError"): "sqlite",
+        ("sqlite3", "DatabaseError"): "sqlite",
+        ("sqlite3", "IntegrityError"): "sqlite",
+        ("builtins", "MemoryError"): "memory",
+        ("builtins", "RecursionError"): "recursion",
+        ("builtins", "OSError"): "os",
+        ("builtins", "FileNotFoundError"): "missing",
+        ("builtins", "PermissionError"): "permission",
+        ("builtins", "AssertionError"): "assert",
+        ("builtins", "ValueError"): "value",
+        ("builtins", "TypeError"): "type",
+        ("builtins", "KeyError"): "key",
+        ("builtins", "AttributeError"): "attribute",
+        ("builtins", "IndexError"): "index",
+        ("builtins", "RuntimeError"): "runtime",
+    }
+    files = {
+        str(PACKAGE_ROOT / relative).replace("\\", "/").casefold(): token
+        for relative, token in (
+            ("research_core/workspace_recovery.py", "recovery"),
+            ("research_core/migration_executor.py", "executor"),
+            ("research_core/workspace_store.py", "store"),
+            ("research_core/workspace_schema.py", "schema"),
+            ("research_core/workspace_paths.py", "paths"),
+            ("research_core/owner_content_access.py", "access"),
+            ("research_core/owner_content_index.py", "index"),
+            ("research_core/owner_content_capture.py", "capture"),
+            ("research_core/evidence_store.py", "cas"),
+            ("research_core/canonical_snapshot.py", "canon"),
+            ("research_core/json_support.py", "json"),
+            ("tests/test_mission_observation.py", "probe"),
+        )
+    }
+    seen = set()
+    selected = None
+    classification = "unknown"
+    for _ in range(8):
+        if not isinstance(error, BaseException) or id(error) in seen:
+            break
+        seen.add(id(error))
+        kind = classes.get((type(error).__module__, type(error).__name__), "unknown")
+        if selected is None:
+            classification = kind
+        trace = error.__traceback__
+        for _ in range(64):
+            if trace is None:
+                break
+            code = trace.tb_frame.f_code
+            token = files.get(code.co_filename.replace("\\", "/").casefold())
+            if token is not None and code.co_name not in {"_fail", "_integrity"} and 1 <= trace.tb_lineno <= 999999:
+                selected = (kind, token, trace.tb_lineno)
+            trace = trace.tb_next
+        error = (error.__cause__ if error.__cause__ is not None
+                 else None if error.__suppress_context__ else error.__context__)
+    kind, token, line = selected or (classification, "unknown", 0)
+    return f"retained_seed_probe_{stage}_{kind}_{token}_{line}"
+
+
 def prepare_retained_seed_evidence_source(*, scratch_root, expected):
     """Migrate the admitted real seed, then import once into a disposable root.
 
@@ -127,43 +202,49 @@ def prepare_retained_seed_evidence_source(*, scratch_root, expected):
     Setup and observation are separate sandbox invocations, so the latter does
     not retain permission to write migration/import parents or source material.
     """
-    from research_core.workspace_recovery import (
-        import_portable_backup_to_staging, migrate_portable_backup_to_staging,
-    )
+    stage = "migrate"
+    try:
+        from research_core.workspace_recovery import (
+            import_portable_backup_to_staging, migrate_portable_backup_to_staging,
+        )
 
-    source, authority, target, operation = _retained_seed_paths(scratch_root, expected)
-    if target.exists() or target.is_symlink():
-        raise AssertionError("retained seed probe requires one fresh staging target")
-    migrated = migrate_portable_backup_to_staging(
-        backup_directory=source,
-        source_generation_id=expected["source_generation_id"],
-        migration_operation_id=operation,
-        migration_executor_release_sha=expected["candidate_release_sha"],
-        mission_id="mission.example.rh.fixture6",
-        expected_backup_id=expected["source_backup_id"],
-        expected_manifest_sha256=expected["source_manifest_sha256"],
-        installed_release_root=authority,
-        installed_release_sha=expected["source_release_sha"],
-    )
-    # The migration owner has fully authenticated this exact frozen input.
-    selected, _, _ = _retained_source_selection(source)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    imported = import_portable_backup_to_staging(
-        backup_directory=migrated.backup.path, target_root=target,
-        installed_release_root=authority,
-        installed_release_sha=expected["source_release_sha"],
-        mission_id="mission.example.rh.fixture6",
-        expected_backup_id=migrated.backup.manifest.backup_id,
-        expected_manifest_sha256=migrated.backup.manifest.manifest_sha256,
-    )
-    if (imported.status != "staging_imported_quiesced" or imported.mission_mutations != 0
-            or imported.provider_effect or imported.canonical_effect != "none"):
-        raise AssertionError("retained seed preparation did not preserve its staging boundary")
-    return {
-        "schema_version": "mathematical_research.retained_seed_evidence_source_setup.v1",
-        "status": "prepared", "migration": migrated.to_payload(),
-        "import": imported.to_payload(), "selected": selected,
-    }
+        source, authority, target, operation = _retained_seed_paths(scratch_root, expected)
+        if target.exists() or target.is_symlink():
+            raise AssertionError("retained seed probe requires one fresh staging target")
+        migrated = migrate_portable_backup_to_staging(
+            backup_directory=source,
+            source_generation_id=expected["source_generation_id"],
+            migration_operation_id=operation,
+            migration_executor_release_sha=expected["candidate_release_sha"],
+            mission_id="mission.example.rh.fixture6",
+            expected_backup_id=expected["source_backup_id"],
+            expected_manifest_sha256=expected["source_manifest_sha256"],
+            installed_release_root=authority,
+            installed_release_sha=expected["source_release_sha"],
+        )
+        # The migration owner has fully authenticated this exact frozen input.
+        stage = "select"
+        selected, _, _ = _retained_source_selection(source)
+        stage = "import"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        imported = import_portable_backup_to_staging(
+            backup_directory=migrated.backup.path, target_root=target,
+            installed_release_root=authority,
+            installed_release_sha=expected["source_release_sha"],
+            mission_id="mission.example.rh.fixture6",
+            expected_backup_id=migrated.backup.manifest.backup_id,
+            expected_manifest_sha256=migrated.backup.manifest.manifest_sha256,
+        )
+        if (imported.status != "staging_imported_quiesced" or imported.mission_mutations != 0
+                or imported.provider_effect or imported.canonical_effect != "none"):
+            raise AssertionError("retained seed preparation did not preserve its staging boundary")
+        return {
+            "schema_version": "mathematical_research.retained_seed_evidence_source_setup.v1",
+            "status": "prepared", "migration": migrated.to_payload(),
+            "import": imported.to_payload(), "selected": selected,
+        }
+    except Exception as error:
+        raise AssertionError(_retained_setup_error_code(stage, error)) from error
 
 
 class MissionObservationTests(unittest.TestCase):
