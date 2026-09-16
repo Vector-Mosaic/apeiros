@@ -211,6 +211,27 @@ def prepare_retained_seed_evidence_source(*, scratch_root, expected):
     Setup and observation are separate sandbox invocations, so the latter does
     not retain permission to write migration/import parents or source material.
     """
+    # Temporary source-fit diagnostic; remove after the fixed seed readback.
+    from research_core.owner_content_access import _mission_id
+    from research_core.workspace_schema import open_immutable_snapshot_connection
+    source, _, _, _ = _retained_seed_paths(scratch_root, expected)
+    diagnostic = open_immutable_snapshot_connection(source / "workspace.sqlite3")
+    typed_mask = evidence_mask = 0
+    try:
+        for bit, family in enumerate(("mission", "strategy", "branch", "candidate", "context", "session")):
+            for item in diagnostic.execute(f"SELECT payload_json FROM {family}_revision"):
+                if _mission_id(json.loads(item["payload_json"]), family) is None:
+                    typed_mask |= 1 << bit
+        subtypes = ("native_material", "authored_context_selection", "executive_continuity",
+                    "research_attempt_result", "administrative_import", "purported_complete_route",
+                    "resolution_requirement", "evidence_meaning")
+        for item in diagnostic.execute("SELECT subtype, subject_json FROM evidence_item_revision"):
+            if _mission_id({"subject": json.loads(item["subject_json"])}, "evidence") is None:
+                subtype = str(item["subtype"])
+                evidence_mask |= 1 << (subtypes.index(subtype) if subtype in subtypes else len(subtypes))
+    finally:
+        diagnostic.close()
+    raise AssertionError(f"retained_seed_probe_inventory_t{typed_mask:x}_e{evidence_mask:x}")
     stage = "migrate"
     try:
         from research_core.workspace_recovery import (
