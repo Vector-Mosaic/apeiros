@@ -211,37 +211,6 @@ def prepare_retained_seed_evidence_source(*, scratch_root, expected):
     Setup and observation are separate sandbox invocations, so the latter does
     not retain permission to write migration/import parents or source material.
     """
-    # Temporary source-fit diagnostic; remove after the fixed seed readback.
-    from research_core.owner_content_access import _mission_id
-    from research_core.workspace_schema import open_immutable_snapshot_connection
-    source, _, _, _ = _retained_seed_paths(scratch_root, expected)
-    diagnostic = open_immutable_snapshot_connection(source / "workspace.sqlite3")
-    typed_mask = evidence_mask = branch_mask = evidence_types = session_modes = 0
-    try:
-        for bit, family in enumerate(("mission", "strategy", "branch", "candidate", "context", "session")):
-            for item in diagnostic.execute(f"SELECT object_id, revision, payload_json FROM {family}_revision"):
-                document = json.loads(item["payload_json"])
-                if family == "session":
-                    session_modes |= 1 if document.get("kind") == "formal_session" else 2 if "kind" not in document else 4
-                if _mission_id(document, family) is None:
-                    typed_mask |= 1 << bit
-                    if family == "branch":
-                        branch_mask |= int(set(document) != {"branch_id", "revision", "project_id", "coordination_epoch", "current_strategy_id", "current_disposition", "disposition_actor_kind", "lifecycle"})
-                        branch_mask |= 2 * int(document.get("branch_id") != item["object_id"])
-                        branch_mask |= 4 * int(type(document.get("revision")) is not int or document["revision"] < 1)
-                        branch_mask |= 8 * int(document.get("revision") != item["revision"])
-        subtypes = ("native_material", "authored_context_selection", "executive_continuity",
-                    "research_attempt_result", "administrative_import", "purported_complete_route",
-                    "resolution_requirement", "evidence_meaning")
-        for item in diagnostic.execute("SELECT subtype, subject_json FROM evidence_item_revision"):
-            subtype = str(item["subtype"])
-            subtype_bit = 1 << (subtypes.index(subtype) if subtype in subtypes else len(subtypes))
-            evidence_types |= subtype_bit
-            if _mission_id({"subject": json.loads(item["subject_json"])}, "evidence") is None:
-                evidence_mask |= subtype_bit
-    finally:
-        diagnostic.close()
-    raise AssertionError(f"retained_seed_probe_inventory_t{typed_mask:x}_e{evidence_mask:x}_b{branch_mask:x}_a{evidence_types:x}_s{session_modes:x}")
     stage = "migrate"
     try:
         from research_core.workspace_recovery import (

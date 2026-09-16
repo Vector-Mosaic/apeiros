@@ -430,7 +430,9 @@ def owner_source_projection(
                 legacy_shape and document.get("strategy_id") == identity
                 and document.get("mission_id") == mission
                 and type(document.get("revision")) is int
-                and document["revision"] == revision
+                # Predecessor complete-poststate copies advance the physical
+                # typed row without reauthoring the semantic payload revision.
+                and document["revision"] > 0
             )
             formal = [] if legacy else _formal_request_projection(PersistedStrategyRevision(
                 record=_strategy_record(document), revision=revision,
@@ -524,7 +526,10 @@ def read_authenticated_source(
         else:
             origin = store._require_historical_typed_revision_origin(connection, project_id=project_id, object_id=object_id, row=row, allow_legacy_fallback=allow_legacy_fallback)
         document = json.loads(str(row["payload_json"]))
-        mission = _mission_id(document, kind)
+        mission = store._typed_owner_mission_scope(
+            connection, project_id=project_id, object_id=object_id,
+            row=row, origin_commit=origin,
+        )
     if str(row["payload_digest"]) != reference["payload_sha256"]:
         _integrity("indexed owner exact source digest changed")
     selection = None

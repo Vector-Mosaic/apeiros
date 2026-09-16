@@ -8527,32 +8527,65 @@ def _require_retained_genesis_revision(
         raise WorkspaceIntegrityError("typed revision is not an authenticated retained genesis prefix")
 
 
-def _schema11_indexed_typed_origin_journal(
+def _legacy_branch_mission_hint(
     connection: sqlite3.Connection,
     *,
     project_id: str,
     object_id: TypedWorkspaceId,
-    row: sqlite3.Row,
+    document: Mapping[str, Any],
+) -> str:
+    """Route a known predecessor Branch; the returned hint is not authority."""
+
+    if (
+        object_id.kind is not IdentityKind.BRANCH
+        or set(document) != {
+            "branch_id", "revision", "project_id", "coordination_epoch",
+            "current_strategy_id", "current_disposition",
+            "disposition_actor_kind", "lifecycle",
+        }
+        or document.get("branch_id") != object_id.value
+        or document.get("project_id") != project_id
+        or type(document.get("revision")) is not int
+        or document["revision"] < 1
+        or not isinstance(document.get("current_strategy_id"), str)
+        or not document["current_strategy_id"]
+        or not isinstance(document.get("coordination_epoch"), str)
+        or not document["coordination_epoch"]
+    ):
+        raise WorkspaceIntegrityError("typed owner has no supported Mission scope")
+    # This is one fixed Strategy lineage, not a current-head or all-owner
+    # search. A complete-poststate copy can advance physical revisions without
+    # changing either owner's semantic revision. The hint is checked against
+    # authenticated as-of-cut records by _typed_owner_mission_scope below.
+    candidate = connection.execute(
+        "SELECT payload_json FROM strategy_revision WHERE object_id = ? "
+        "AND json_extract(payload_json, '$.branch_id') = ? "
+        "AND json_extract(payload_json, '$.branch_revision') = ? "
+        "ORDER BY revision LIMIT 1",
+        (document["current_strategy_id"], object_id.value, document["revision"]),
+    ).fetchone()
+    hint = (
+        None if candidate is None else
+        loads_strict_json_object(str(candidate["payload_json"])).get("mission_id")
+    )
+    if not isinstance(hint, str) or not hint:
+        raise WorkspaceIntegrityError("predecessor Branch has no linked Mission route")
+    return hint
+
+
+def _schema11_typed_source_inventory(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    object_id: TypedWorkspaceId,
     metadata: sqlite3.Row,
-) -> tuple[_ValidatedTransitionJournalRow | None, int]:
-    """Resolve one multi-head origin through the existing sealed inventory.
+    mission_id: str,
+) -> tuple[Any, tuple[str, ...]]:
+    """Open the existing sealed inventory in one explicitly routed scope."""
 
-    The posting is a routing witness, not a substitute for the exact journal's
-    typed-row commitment. Full audit does not call this route: it independently
-    derives origins from its already-authenticated transition chain.
-    """
-
-    from .owner_content_access import _mission_id
     from .owner_content_index import OwnerContentIndex, inventory_directory_key
     from .owner_content_projection import PROFILE_SHA256
 
-    reference = RevisionRef(object_id, int(row["revision"]))
-    document = loads_strict_json_object(str(row["payload_json"]))
-    mission_id = _mission_id(document, object_id.kind.value)
-    if mission_id is None:
-        raise WorkspaceIntegrityError(
-            "indexed historical typed revision lacks its Mission scope"
-        )
     current_commit = int(metadata["current_project_commit"])
     bindings = _root6_transition_bindings_at_cut(
         connection, project_id=project_id, project_commit_no=current_commit,
@@ -8565,11 +8598,30 @@ def _schema11_indexed_typed_origin_journal(
         connection, PROFILE_SHA256, bindings.owner_content_index,
         integrity_error=WorkspaceIntegrityError,
     )
+    return index, inventory_directory_key(
+        project_id, mission_id, "retained_history", "root", object_id.kind.value,
+    )
+
+
+def _schema11_indexed_typed_source_origin(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    object_id: TypedWorkspaceId,
+    row: sqlite3.Row,
+    metadata: sqlite3.Row,
+    mission_id: str,
+) -> int:
+    """Authenticate exact payload/reference/origin, not row provenance metadata."""
+
+    reference = RevisionRef(object_id, int(row["revision"]))
+    current_commit = int(metadata["current_project_commit"])
+    index, directory = _schema11_typed_source_inventory(
+        connection, project_id=project_id, object_id=object_id,
+        metadata=metadata, mission_id=mission_id,
+    )
     posting = index.posting(
-        inventory_directory_key(
-            project_id, mission_id, "retained_history", "root",
-            object_id.kind.value,
-        ),
+        directory,
         (object_id.kind.value, object_id.value, reference.revision),
     )
     exact_reference = {
@@ -8589,7 +8641,33 @@ def _schema11_indexed_typed_origin_journal(
         raise WorkspaceIntegrityError(
             "historical typed revision lacks its exact sealed inventory origin"
         )
-    origin_commit = posting.origin_commit
+    return posting.origin_commit
+
+
+def _schema11_indexed_typed_origin_journal(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    object_id: TypedWorkspaceId,
+    row: sqlite3.Row,
+    metadata: sqlite3.Row,
+) -> tuple[_ValidatedTransitionJournalRow | None, int]:
+    """Route one origin without replacing the caller's whole-row proof."""
+
+    from .owner_content_access import _mission_id
+
+    reference = RevisionRef(object_id, int(row["revision"]))
+    document = loads_strict_json_object(str(row["payload_json"]))
+    mission_id = _mission_id(document, object_id.kind.value)
+    if mission_id is None:
+        mission_id = _legacy_branch_mission_hint(
+            connection, project_id=project_id, object_id=object_id,
+            document=document,
+        )
+    origin_commit = _schema11_indexed_typed_source_origin(
+        connection, project_id=project_id, object_id=object_id, row=row,
+        metadata=metadata, mission_id=mission_id,
+    )
     if origin_commit == 0:
         # Retained pre-root6 genesis has no typed-row journal commitment. The
         # caller must still use its existing migrated-source authentication;
@@ -8605,6 +8683,150 @@ def _schema11_indexed_typed_origin_journal(
     if journal.changed_head_rows_by_reference is not None:
         _require_typed_revision_binding(journal, object_id, row)
     return journal, origin_commit
+
+
+def _typed_scope_source_at_cut(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    object_id: TypedWorkspaceId,
+    cut_project_commit: int,
+    mission_id: str,
+) -> tuple[sqlite3.Row, Mapping[str, Any], int] | None:
+    """Select one linked lineage at a cut using existing source authority.
+
+    This is a semantic-scope read, not StoredRevision metadata custody. Full
+    audit/bootstrap must independently earn origins and never consult the index
+    being built or audited. Ordinary schema11 uses the same sealed exact-source
+    contract as indexed owner reads. Older schemas retain their existing proof.
+    """
+
+    from .owner_content_access import _mission_id
+
+    table, _ = _REVISION_TABLES[object_id.kind]
+    latest = connection.execute(
+        f"SELECT MAX(revision) FROM {table} WHERE object_id = ?",
+        (object_id.value,),
+    ).fetchone()[0]
+    if latest is None:
+        return None
+    metadata = connection.execute(
+        "SELECT * FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()
+    if metadata is None or str(metadata["project_id"]) != project_id:
+        raise WorkspaceIntegrityError("linked source lacks matching Store metadata")
+    audit = _ACTIVE_AUDIT_JOURNAL_INDEX.get()
+    independently_audited = (
+        audit is not None and audit.connection is connection
+        and audit.project_id == project_id
+    )
+    sealed_sources = (
+        int(metadata["schema_version"]) == 11
+        and int(metadata["root_digest_version"]) == 6
+        and not independently_audited
+    )
+    if sealed_sources:
+        index, directory = _schema11_typed_source_inventory(
+            connection, project_id=project_id, object_id=object_id,
+            metadata=metadata, mission_id=mission_id,
+        )
+        following = next(index.postings(
+            directory, after=(object_id.kind.value, object_id.value, int(latest)),
+        ), None)
+        if following is not None and following.key[:2] == (
+            object_id.kind.value, object_id.value,
+        ):
+            raise WorkspaceIntegrityError("linked owner lineage lost an authenticated successor")
+    elif independently_audited and audit.typed_origins.get(
+        RevisionRef(object_id, int(latest) + 1).key,
+    ):
+        raise WorkspaceIntegrityError("linked owner lineage lost an audited successor")
+    selected = None
+    low, high = 1, int(latest)
+    while low <= high:
+        middle = (low + high) // 2
+        row = connection.execute(
+            f"SELECT * FROM {table} WHERE object_id = ? AND revision = ?",
+            (object_id.value, middle),
+        ).fetchone()
+        if row is None:
+            raise WorkspaceIntegrityError("linked owner lineage has a revision gap")
+        _validate_typed_revision_row(object_id, row)
+        document = loads_strict_json_object(str(row["payload_json"]))
+        if _mission_id(document, object_id.kind.value) != mission_id:
+            raise WorkspaceIntegrityError("linked source differs from its routed Mission scope")
+        if sealed_sources:
+            origin = _schema11_indexed_typed_source_origin(
+                connection, project_id=project_id, object_id=object_id,
+                row=row, metadata=metadata, mission_id=mission_id,
+            )
+        else:
+            origin = _require_historical_typed_revision_origin(
+                connection, project_id=project_id, object_id=object_id, row=row,
+            )
+        if origin <= cut_project_commit:
+            selected = (row, document, origin)
+            low = middle + 1
+        else:
+            high = middle - 1
+    return selected
+
+
+def _typed_owner_mission_scope(
+    connection: sqlite3.Connection,
+    *,
+    project_id: str,
+    object_id: TypedWorkspaceId,
+    row: sqlite3.Row,
+    origin_commit: int,
+) -> str:
+    """Resolve scope from an authenticated exact source without rewriting it."""
+
+    from .owner_content_access import _mission_id
+
+    document = loads_strict_json_object(str(row["payload_json"]))
+    mission_id = _mission_id(document, object_id.kind.value)
+    if mission_id is not None:
+        return mission_id
+    hint = _legacy_branch_mission_hint(
+        connection, project_id=project_id, object_id=object_id, document=document,
+    )
+    strategy_id = TypedWorkspaceId(
+        IdentityKind.STRATEGY, str(document["current_strategy_id"]),
+    )
+    strategy_source = _typed_scope_source_at_cut(
+        connection, project_id=project_id, object_id=strategy_id,
+        cut_project_commit=origin_commit, mission_id=hint,
+    )
+    if strategy_source is None:
+        raise WorkspaceIntegrityError("predecessor Branch linked Strategy is after its cut")
+    strategy = strategy_source[1]
+    if (
+        strategy.get("strategy_id") != strategy_id.value
+        or strategy.get("mission_id") != hint
+        or strategy.get("branch_id") != object_id.value
+        or type(strategy.get("branch_revision")) is not int
+        or strategy["branch_revision"] != document["revision"]
+        or strategy.get("is_current") is not True
+    ):
+        raise WorkspaceIntegrityError("predecessor Branch differs from its exact linked Strategy")
+    mission_source = _typed_scope_source_at_cut(
+        connection, project_id=project_id,
+        object_id=TypedWorkspaceId(IdentityKind.MISSION, hint),
+        cut_project_commit=origin_commit, mission_id=hint,
+    )
+    if mission_source is None:
+        raise WorkspaceIntegrityError("predecessor Branch linked Mission is after its cut")
+    mission = mission_source[1]
+    if (
+        mission.get("mission_id") != hint
+        or mission.get("project_id") != project_id
+        or mission.get("coordination_epoch") != document["coordination_epoch"]
+        or not isinstance(mission.get("strategy_ids"), list)
+        or strategy_id.value not in mission["strategy_ids"]
+    ):
+        raise WorkspaceIntegrityError("predecessor Branch differs from its exact Mission topology")
+    return hint
 
 
 def _require_historical_typed_revision_origin(
@@ -38756,6 +38978,59 @@ class WorkspaceStore:
                     owner_origin_commit=origin_commit,
                 )
             return stored
+
+    def _read_typed_owner_mission_scope(
+        self, reference: RevisionRef, *, payload_sha256: str,
+    ) -> str:
+        """Resolve semantic scope after the caller's ordinary exact owner read.
+
+        This does not replace get_revision's complete row/provenance proof.
+        The extra read binds the same immutable payload and authenticates only
+        the historical relationship needed to interpret its Mission scope.
+        """
+
+        table, _ = _REVISION_TABLES[reference.object_id.kind]
+        with self._connection(read_only=True) as connection:
+            self._reject_retired_observer_workspace(connection, operation="revision reads")
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
+            row = connection.execute(
+                f"SELECT * FROM {table} WHERE object_id = ? AND revision = ?",
+                (reference.object_id.value, reference.revision),
+            ).fetchone()
+            if row is None or str(row["payload_digest"]) != payload_sha256:
+                raise WorkspaceIntegrityError("exact owner Mission scope lost its source payload")
+            _validate_typed_revision_row(reference.object_id, row)
+            metadata = self._metadata(connection)
+            document = loads_strict_json_object(str(row["payload_json"]))
+            hint = _legacy_branch_mission_hint(
+                connection, project_id=self.project_id,
+                object_id=reference.object_id, document=document,
+            )
+            audit = _ACTIVE_AUDIT_JOURNAL_INDEX.get()
+            active_audit = (
+                audit is not None and audit.connection is connection
+                and audit.project_id == self.project_id
+            )
+            if (
+                int(metadata["schema_version"]) == 11
+                and int(metadata["root_digest_version"]) == 6
+                and not active_audit
+            ):
+                origin = _schema11_indexed_typed_source_origin(
+                    connection, project_id=self.project_id,
+                    object_id=reference.object_id, row=row, metadata=metadata,
+                    mission_id=hint,
+                )
+            else:
+                origin = _require_historical_typed_revision_origin(
+                    connection, project_id=self.project_id,
+                    object_id=reference.object_id, row=row,
+                )
+            return _typed_owner_mission_scope(
+                connection, project_id=self.project_id,
+                object_id=reference.object_id, row=row, origin_commit=origin,
+            )
 
     def _read_current_bound_owner_revision(
         self,

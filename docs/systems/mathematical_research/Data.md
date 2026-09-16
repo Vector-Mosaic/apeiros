@@ -375,6 +375,8 @@ strict owner parser and retain the same derived formal selectors. Unknown or
 malformed current forms are not silently reclassified as historical data.
 This is retained-data projection, not an old execution engine or payload rewrite.
 
+[Private operational or separate-project material omitted.]
+
 Root Capture projections are occurrences of the full native dynamic descriptor
 at relevant cuts, not just one immutable creation row. Checkpoint intervals,
 epoch-terminal membership and exact covered-artifact dependencies define

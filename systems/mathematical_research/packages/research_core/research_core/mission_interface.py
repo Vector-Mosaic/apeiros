@@ -6971,6 +6971,10 @@ class MissionInterface:
                     if isinstance(author, Mapping)
                     else None
                 )
+            if kind == "branch" and mission_id is None:
+                mission_id = self._store._read_typed_owner_mission_scope(
+                    stored_revision.reference, payload_sha256=payload_sha256,
+                )
             if kind == "session" and isinstance(mission_id, str) and mission_id:
                 try:
                     session = read_formal_session_revision(
