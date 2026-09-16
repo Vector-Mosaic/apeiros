@@ -211,10 +211,10 @@ def _retained_setup_error_code(stage, error):
 class _RetainedSetupSpans:
     """Best-effort last-observed eager boundaries in this isolated probe only.
 
-    These wrappers never observe row/node callbacks or lazy generator creation.
-    Eight nested names and 512 callback attempts bound diagnostic work, not the
-    underlying operation. Exhaustion leaves a historical observation, not a
-    claim that its last span remains active.
+    Eager spans, completed work counters and one periodic observer belong only
+    to this probe. Eight names and fixed-size cumulative totals bound retained
+    diagnostic state, not the operation's duration. Heartbeats with unchanged
+    work totals do not establish progress or eventual completion.
     """
 
     stages = frozenset({
@@ -222,12 +222,14 @@ class _RetainedSetupSpans:
         "artifact", "database_check", "index_build", "index_ingest",
         "index_nodes", "index_audit", "logical_digest", "rebackup",
     })
+    maximum = (1 << 53) - 1
 
     def __init__(self, progress):
         self.progress = progress if callable(progress) else None
         self.path = []
         self.attempts = 0
         self._lock = threading.Lock()
+        self._delivery_lock = threading.Lock()
         self._started = time.monotonic()
         self._counts = dict.fromkeys(("source", "posting", "codec", "scratch_sql", "unknown"), 0)
         self._first_sample = None
@@ -235,31 +237,45 @@ class _RetainedSetupSpans:
         self._emitted_samples = 0
         self._emitted_at = self._started
         self._sampler = None
+        self._monitor_active = False
         self._sampling_active = False
         self._sample_codes = None
         self._sampling_supported = False
+        self._work_supported = False
+        self._work = dict.fromkeys(("sources_processed", "postings_processed", "nodes_written", "postings_verified"), 0)
         try:
-            parameters = inspect.signature(self.progress).parameters.values()
-            self._sampling_supported = any(
-                parameter.kind is inspect.Parameter.VAR_KEYWORD
-                or (parameter.name == "sampling" and parameter.kind in {
-                    inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD})
-                for parameter in parameters)
+            parameters = tuple(inspect.signature(self.progress).parameters.values())
+            for name in ("sampling", "work"):
+                supported = any(parameter.kind is inspect.Parameter.VAR_KEYWORD
+                    or (parameter.name == name and parameter.kind in {
+                        inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD})
+                    for parameter in parameters)
+                setattr(self, f"_{name}_supported", supported)
         except Exception:
             pass
 
-    def _observe(self, *, sampling_only=False):
+    def _observe(self, *, periodic_only=False):
+        # Skip an overlapping optional observation rather than reorder older
+        # snapshots after newer totals, or wait behind a blocked sink callback.
+        if not self._delivery_lock.acquire(blocking=False):
+            return
+        try:
+            self._observe_serialized(periodic_only=periodic_only)
+        finally:
+            self._delivery_lock.release()
+
+    def _observe_serialized(self, *, periodic_only=False):
         with self._lock:
-            if self.progress is None or not self.path or self.attempts >= 512:
+            if self.progress is None or not self.path:
                 return
-            if sampling_only and (not self._sampling_active or "index_ingest" not in self.path):
+            if periodic_only and not self._monitor_active:
                 return
-            self.attempts += 1
+            self.attempts = min(self.maximum, self.attempts + 1)
             path = list(self.path)
-            sampling = None
+            extra = {}
             observations = sum(self._counts.values())
             if self._sampling_supported and observations:
-                sampling = {
+                extra["sampling"] = {
                     "schema": "wc.rh_staging_retained_sampling.v1",
                     "observations": observations,
                     "first_elapsed_seconds": self._first_sample,
@@ -267,15 +283,97 @@ class _RetainedSetupSpans:
                     "counts": dict(self._counts),
                 }
                 self._emitted_samples = observations
-                self._emitted_at = time.monotonic()
+            if self._work_supported:
+                extra["work"] = {"schema": "wc.rh_staging_retained_work.v1", **self._work}
+            self._emitted_at = time.monotonic()
         try:
-            if sampling is None:
-                self.progress(path)
-            else:
-                self.progress(path, sampling=sampling)
+            self.progress(path, **extra)
         except Exception:
             # Observation cannot change the original call's result or failure.
             pass
+
+    def _completed(self, name, amount=1):
+        # Sole-main-thread increments; snapshots copy fixed integer fields.
+        # No per-item clock, lock, frame capture, output, or retained values.
+        self._work[name] = min(self.maximum, self._work[name] + amount)
+
+    class _CountedIterator:
+        """Delegate generator protocol; count only the specified completion."""
+
+        def __init__(self, iterator, completed, *, after_resume):
+            self.iterator, self.completed = iterator, completed
+            self.after_resume = after_resume
+            self.pending = False
+
+        def __iter__(self):
+            return self
+
+        def _count(self):
+            try:
+                self.completed()
+            except Exception:
+                pass
+
+        def _received(self, value):
+            self.pending = True
+            if not self.after_resume:
+                self._count()
+            return value
+
+        def _resume(self):
+            if self.pending and self.after_resume:
+                self._count()
+            self.pending = False
+
+        def __next__(self):
+            self._resume()
+            return self._received(next(self.iterator))
+
+        def send(self, value):
+            self._resume()
+            return self._received(self.iterator.send(value))
+
+        def throw(self, *args):
+            self.pending = False
+            return self._received(self.iterator.throw(*args))
+
+        def close(self):
+            self.pending = False
+            close = getattr(self.iterator, "close", None)
+            if close is not None:
+                return close()
+
+    def _count_iterator(self, iterator, counter, *, after_resume):
+        return self._CountedIterator(iterator, lambda: self._completed(counter), after_resume=after_resume)
+
+    def _wrap_work(self, counter, original):
+        @functools.wraps(original)
+        def observed(*args, **kwargs):
+            if counter == "nodes_written":
+                index = args[0]
+                before = index.nodes_written
+                result = original(*args, **kwargs)
+                try:
+                    self._completed(counter, max(0, index.nodes_written - before))
+                except Exception:
+                    pass
+                return result
+            iterator = original(*args, **kwargs)
+            return self._count_iterator(iterator, counter, after_resume=counter == "sources_processed")
+        return observed
+
+    @staticmethod
+    def _work_bindings():
+        from research_core import owner_content_access, owner_content_index
+
+        # Repeated passes count again. Source/scratch completion is consumption,
+        # written nodes are transaction writes (not commit proof), and verified
+        # postings are authenticated yields, not completed relation comparisons.
+        return (
+            (owner_content_access, "iter_authenticated_sources", "sources_processed"),
+            (owner_content_index.OwnerContentIndex, "_write_node", "nodes_written"),
+            (owner_content_index.OwnerContentIndex, "postings", "postings_verified"),
+        )
 
     @staticmethod
     def _scratch_callsites(original):
@@ -347,58 +445,82 @@ class _RetainedSetupSpans:
         finally:
             frame = frames = None
         elapsed = time.monotonic() - self._started
-        # This bounds diagnostic values only; it never limits original work.
-        if not 0 <= elapsed <= 3630:
-            return False
+        # Representation safety only: no wall-time or sample-count deadline.
+        if not 0 <= elapsed <= self.maximum:
+            return True
         with self._lock:
-            if not self._sampling_active or sum(self._counts.values()) >= 120:
+            if not self._sampling_active:
                 return False
+            if sum(self._counts.values()) >= self.maximum:
+                return True
             self._counts[category] += 1
             if self._first_sample is None:
                 self._first_sample = elapsed
             self._last_sample = elapsed
-            emit = time.monotonic() - self._emitted_at >= 30
-            more = sum(self._counts.values()) < 120
-        if emit:
-            self._observe(sampling_only=True)
-        return more
+        return True
 
     def _sample_loop(self, stopped):
         try:
             while not stopped.wait(5):
-                if not self._sample_once():
+                with self._lock:
+                    active = self._monitor_active
+                    sample = self._sampling_active
+                if not active:
                     break
+                if sample:
+                    try:
+                        self._sample_once()
+                    except Exception:
+                        pass
+                if time.monotonic() - self._emitted_at >= 30:
+                    self._observe(periodic_only=True)
         except Exception:
             # Sampling is optional diagnostic evidence, not a workload gate.
             pass
 
     @contextlib.contextmanager
     def _sample_ingestion(self, original):
-        stopped = worker = None
-        if (self._sampling_supported and self._sampler is None
-                and threading.current_thread() is threading.main_thread()
-                and sum(self._counts.values()) < 120):
-            try:
+        enabled = False
+        try:
+            if self._sampling_supported and not self._sampling_active:
                 if self._sample_codes is None:
-                    codes = {name: frozenset(function.__code__ for function in functions)
+                    codes = {name: frozenset(inspect.unwrap(function).__code__ for function in functions)
                              for name, functions in self._sampling_bindings().items()}
                     self._sample_codes = (codes, *self._scratch_callsites(original))
+                with self._lock:
+                    self._sampling_active = enabled = True
+        except Exception:
+            pass
+        try:
+            yield
+        finally:
+            if enabled:
+                with self._lock:
+                    self._sampling_active = False
+                self._observe()
+
+    @contextlib.contextmanager
+    def _monitor_preparation(self):
+        stopped = worker = None
+        if ((self._sampling_supported or self._work_supported) and self._sampler is None
+                and threading.current_thread() is threading.main_thread()):
+            try:
                 stopped = threading.Event()
                 worker = threading.Thread(target=self._sample_loop, args=(stopped,), daemon=True)
                 self._sampler = worker
                 with self._lock:
-                    self._sampling_active = True
+                    self._monitor_active = True
                 worker.start()
             except Exception:
                 # No sampler start/setup error replaces the real operation.
                 with self._lock:
-                    self._sampling_active = False
+                    self._monitor_active = False
         try:
             yield
         finally:
             if worker is not None:
                 with self._lock:
-                    self._sampling_active = False
+                    self._monitor_active = self._sampling_active = False
                 try:
                     stopped.set()
                 except Exception:
@@ -446,8 +568,23 @@ class _RetainedSetupSpans:
         def observed(*args, **kwargs):
             with self.span(stage):
                 if stage == "index_ingest":
-                    with self._sample_ingestion(original):
-                        return original(*args, **kwargs)
+                    entry_owner = args[0] if args else None
+                    entries = measured = None
+                    if self._work_supported and entry_owner is not None:
+                        try:
+                            entries = entry_owner._entries
+                            measured = self._count_iterator(iter(entries), "postings_processed", after_resume=True)
+                            entry_owner._entries = measured
+                        except Exception:
+                            measured = None
+                    try:
+                        with self._sample_ingestion(original):
+                            return original(*args, **kwargs)
+                    finally:
+                        # Preserve the original success assignment to (), and
+                        # restore only our temporary wrapper on failure.
+                        if measured is not None and entry_owner._entries is measured:
+                            entry_owner._entries = entries
                 else:
                     return original(*args, **kwargs)
         return observed
@@ -481,7 +618,11 @@ class _RetainedSetupSpans:
             for owner, name, stage in self._bindings():
                 original = getattr(owner, name)
                 patches.enter_context(mock.patch.object(owner, name, self._wrap(stage, original)))
-            yield self
+            if self._work_supported:
+                for owner, name, counter in self._work_bindings():
+                    patches.enter_context(mock.patch.object(owner, name, self._wrap_work(counter, getattr(owner, name))))
+            with self._monitor_preparation():
+                yield self
 
 
 def prepare_retained_seed_evidence_source(*, scratch_root, expected, progress=None):
