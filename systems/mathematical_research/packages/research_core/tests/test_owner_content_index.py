@@ -501,6 +501,17 @@ class OwnerContentIndexTests(unittest.TestCase):
                 )}),),
             }),
         )
+        expected_normalized = {
+            "reference": "evidence:evidence.first@1",
+            "payload_digest": hashlib.sha256(b"evidence:evidence.first@1").hexdigest(),
+            "origin_commit": 1, "source_origin_commit": 1,
+            "positions": [0], "field_length": 1,
+            "metadata": {"nested": [{"text": "π😀\x00\\\"", "values": [
+                -0.0, 1.0, 1e-7, 2 ** 80, 10 ** 100, True, None,
+            ]}]},
+        }
+        self.assertEqual(normalized.to_mapping(), expected_normalized)
+        self.assertEqual(normalized._canonical_bytes(), canonical_json_bytes(expected_normalized))
         # Scratch may reuse the first canonical encoding only if it is byte
         # identical to the former normalized-value re-encoding. Non-metadata
         # Enums must still normalize before posting validation.

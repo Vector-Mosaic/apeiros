@@ -7726,6 +7726,28 @@ def _latest_checkpoint_identity_from_snapshot(
         connection.close()
 
 
+def _portable_backup_verification_error(error: RecoveryError) -> RecoveryError | None:
+    """Keep the portable verifier's closed public error translations."""
+
+    if error.code in {
+        "backup_evidence_mutable", "recovery_tree_mutable",
+        "restore_not_physically_read_only",
+    }:
+        return RecoveryError(
+            "backup_tree_protection_invalid",
+            "portable BackupSet is not a complete read-only tree",
+        )
+    if error.code in {
+        "backup_closure_invalid", "backup_evidence_metadata_invalid",
+        "checkpoint_invalid", "persisted_deletion_invalid",
+    }:
+        return RecoveryError(
+            "backup_semantic_integrity_failed",
+            "portable BackupSet semantic state is invalid",
+        )
+    return None
+
+
 def verify_portable_backup_set(
     backup_directory: Path | str,
 ) -> PortableBackupVerificationReport:
@@ -7746,33 +7768,25 @@ def verify_portable_backup_set(
             enforce_source_location=False,
         )
     except RecoveryError as exc:
-        if exc.code in {
-            "backup_evidence_mutable",
-            "recovery_tree_mutable",
-            "restore_not_physically_read_only",
-        }:
-            raise RecoveryError(
-                "backup_tree_protection_invalid",
-                "portable BackupSet is not a complete read-only tree",
-            ) from exc
-        if exc.code in {
-            "backup_closure_invalid",
-            "backup_evidence_metadata_invalid",
-            "checkpoint_invalid",
-            "persisted_deletion_invalid",
-        }:
-            raise RecoveryError(
-                "backup_semantic_integrity_failed",
-                "portable BackupSet semantic state is invalid",
-            ) from exc
+        translated = _portable_backup_verification_error(exc)
+        if translated is not None:
+            raise translated from exc
         raise
     if binding != reread.manifest.store:
         raise RecoveryError(
             "backup_store_binding_invalid",
             "full Store integrity report differs from the portable BackupSet binding",
         )
-    checkpoint = _latest_checkpoint_identity_from_snapshot(authority.database)
-    manifest = reread.manifest
+    return _portable_backup_report_from_verified(reread)
+
+
+def _portable_backup_report_from_verified(backup: BackupSet) -> PortableBackupVerificationReport:
+    """Describe an immediately verified BackupSet; this grants no authority."""
+
+    checkpoint = _latest_checkpoint_identity_from_snapshot(
+        backup.path / backup.manifest.sqlite_relative_path,
+    )
+    manifest = backup.manifest
     return PortableBackupVerificationReport(
         schema_version="mathematical_research.portable_backup_verification.v1",
         backup_schema_version=manifest.store.schema_version,
@@ -7800,6 +7814,23 @@ def verify_portable_backup_set(
         read_only_tree_verified=True,
         capability_bearing_values_returned=False,
     )
+
+
+def _portable_backup_report_from_unchanged_verified(
+    backup: BackupSet,
+) -> PortableBackupVerificationReport:
+    """Recheck closeout bytes/protection without repeating earned semantics."""
+
+    try:
+        reread = _verify_backup_tree_contents(backup.path, enforce_source_location=False)
+    except RecoveryError as exc:
+        translated = _portable_backup_verification_error(exc)
+        if translated is not None:
+            raise translated from exc
+        raise
+    if reread != backup:
+        raise RecoveryError("stale_backup", "portable BackupSet changed after semantic verification")
+    return _portable_backup_report_from_verified(reread)
 
 
 def _verify_backup_for_trust_transition(backup: BackupSet) -> BackupSet:
@@ -12032,8 +12063,8 @@ def migrate_portable_backup_to_staging(
                     enforce_source_location=False,
                 )
             )
-            source_report = verify_portable_backup_set(source_after.path)
-            migrated_report = verify_portable_backup_set(migrated.path)
+            source_report = _portable_backup_report_from_unchanged_verified(source_after)
+            migrated_report = _portable_backup_report_from_unchanged_verified(migrated)
             target_mission = _staging_mission_binding_from_database(
                 migrated.path / "workspace.sqlite3",
                 mission_id=mission_id,

@@ -4214,6 +4214,8 @@ recovery.activate_portable_checkpoint_source_takeover_from_owner(
         )
 
     def test_portable_verifier_moves_only_location_and_returns_closed_facts(self) -> None:
+        from research_core import workspace_recovery as recovery_module
+
         backup = self.create_backup("portable-moved")
         moved = self.portable_copy(backup, "operator-root/portable-moved")
 
@@ -4238,7 +4240,23 @@ recovery.activate_portable_checkpoint_source_takeover_from_owner(
             {"backup_path_invalid", "backup_store_binding_invalid"},
         )
 
-        report = verify_portable_backup_set(moved)
+        with patch.object(
+            recovery_module, "_verify_recovery_snapshot_semantics",
+            wraps=recovery_module._verify_recovery_snapshot_semantics,
+        ) as semantics, patch.object(
+            recovery_module, "_portable_backup_report_from_verified",
+            wraps=recovery_module._portable_backup_report_from_verified,
+        ) as materialize:
+            report = verify_portable_backup_set(moved)
+        semantics.assert_called_once()
+        materialize.assert_called_once()
+        verified = materialize.call_args.args[0]
+        with patch.object(
+            recovery_module, "_verify_recovery_snapshot_semantics",
+            side_effect=AssertionError("descriptive closeout repeated Store semantics"),
+        ):
+            closeout_report = recovery_module._portable_backup_report_from_unchanged_verified(verified)
+        self.assertEqual(closeout_report, report)
 
         self.assertIs(type(report), PortableBackupVerificationReport)
         self.assertEqual(identities(moved), before)
@@ -4467,7 +4485,67 @@ recovery.activate_portable_checkpoint_source_takeover_from_owner(
                 )
 
     def test_portable_verifier_rejects_manifest_database_and_cas_corruption(self) -> None:
+        from research_core import workspace_recovery as recovery_module
+
         backup = self.create_backup("portable-corruption-source")
+
+        late = self.portable_copy(backup, "portable-late-closeout-corruption")
+        verified = recovery_module._verify_portable_backup_for_trust_transition(
+            _verify_backup_tree_contents(late, enforce_source_location=False),
+        )
+        original_files = {
+            name: (late / name).read_bytes()
+            for name in ("workspace.sqlite3", "manifest.json")
+        }
+        for tamper, expected_code in (
+            ("database", "backup_sqlite_corrupt"),
+            ("protection", "backup_tree_protection_invalid"),
+            ("rebound_manifest", "stale_backup"),
+        ):
+            with self.subTest(late_closeout=tamper):
+                try:
+                    self.unlock_fixture_tree(late)
+                    database = late / "workspace.sqlite3"
+                    os.chmod(database, stat.S_IMODE(database.stat().st_mode) | stat.S_IWUSR)
+                    if tamper == "database":
+                        database.write_bytes(original_files["workspace.sqlite3"] + b"changed")
+                    elif tamper == "rebound_manifest":
+                        self.rewrite_manifest(
+                            late, lambda payload: payload.update(created_at="2026-01-01T00:00:00Z"),
+                        )
+                    if tamper != "protection":
+                        _protect_closed_tree(late, deny_delete=False)
+                    if tamper == "rebound_manifest":
+                        # It is a valid, protected tree, but not the identity
+                        # whose semantics were earned before the other audit.
+                        self.assertNotEqual(
+                            _verify_backup_tree_contents(late, enforce_source_location=False), verified,
+                        )
+                    with patch.object(
+                        recovery_module, "_verify_recovery_snapshot_semantics",
+                        side_effect=AssertionError("late guard repeated semantic audit"),
+                    ), patch.object(
+                        recovery_module, "_portable_backup_report_from_verified",
+                        side_effect=AssertionError("changed backup produced a success report"),
+                    ), self.assertRaises(RecoveryError) as rejected:
+                        recovery_module._portable_backup_report_from_unchanged_verified(verified)
+                    self.assertEqual(rejected.exception.code, expected_code)
+                    if tamper == "protection":
+                        self.assertIsInstance(rejected.exception.__cause__, RecoveryError)
+                        self.assertIn(rejected.exception.__cause__.code, {
+                            "backup_evidence_mutable", "recovery_tree_mutable",
+                            "restore_not_physically_read_only",
+                        })
+                finally:
+                    self.unlock_fixture_tree(late)
+                    for name, raw in original_files.items():
+                        path = late / name
+                        os.chmod(path, stat.S_IMODE(path.stat().st_mode) | stat.S_IWUSR)
+                        path.write_bytes(raw)
+                    _protect_closed_tree(late, deny_delete=False)
+                self.assertEqual(
+                    _verify_backup_tree_contents(late, enforce_source_location=False), verified,
+                )
 
         wrong_hash = self.portable_copy(backup, "portable-wrong-database-hash")
         self.unlock_fixture_tree(wrong_hash)
@@ -5982,6 +6060,8 @@ class StagingSchema10MigrationTests(unittest.TestCase):
     def test_schema10_portable_migration_replays_and_imports_once_without_source_changes(
         self,
     ) -> None:
+        from research_core import workspace_recovery as recovery_module
+
         fixture = self.fixture
         arguments = self._arguments()
         portable = arguments["backup_directory"]
@@ -5994,7 +6074,55 @@ class StagingSchema10MigrationTests(unittest.TestCase):
         )
         assert source_mission is not None
 
-        result = migrate_portable_backup_to_staging(**arguments)
+        semantic_verify = recovery_module._verify_recovery_snapshot_semantics
+        rebackup = recovery_module.rebackup_verified_offline_migration
+        report_from_unchanged = recovery_module._portable_backup_report_from_unchanged_verified
+        migrated_path = (portable.parent / f"{self.backup.manifest.backup_id}.schema11").resolve()
+
+        def migrate_with_closeout_trace():
+            in_closeout = False
+            events = []
+            exact_backups = {portable: replace(self.backup, path=portable)}
+
+            def finish_rebackup(*args, **kwargs):
+                nonlocal in_closeout
+                backup = rebackup(*args, **kwargs)
+                exact_backups[backup.path] = backup
+                in_closeout = True
+                return backup
+
+            def verify_semantics(authority, *args, **kwargs):
+                binding = semantic_verify(authority, *args, **kwargs)
+                if in_closeout:
+                    self.assertEqual(binding, exact_backups[authority.backup_path].manifest.store)
+                    events.append(("semantics", authority.backup_path, binding))
+                return binding
+
+            def report_unchanged(backup):
+                self.assertTrue(in_closeout)
+                self.assertEqual(backup, exact_backups[backup.path])
+                events.append(("guarded_report", backup.path, backup.manifest.store))
+                return report_from_unchanged(backup)
+
+            with patch.object(
+                recovery_module, "rebackup_verified_offline_migration", side_effect=finish_rebackup,
+            ), patch.object(
+                recovery_module, "_verify_recovery_snapshot_semantics", side_effect=verify_semantics,
+            ), patch.object(
+                recovery_module, "_portable_backup_report_from_unchanged_verified", side_effect=report_unchanged,
+            ):
+                outcome = migrate_portable_backup_to_staging(**arguments)
+            # Count actual full semantic entrypoints only after real rebackup;
+            # neither its audits nor executor checks are removed or counted.
+            self.assertEqual(events, [
+                ("semantics", portable, self.backup.manifest.store),
+                ("semantics", migrated_path, outcome.backup.manifest.store),
+                ("guarded_report", portable, self.backup.manifest.store),
+                ("guarded_report", migrated_path, outcome.backup.manifest.store),
+            ])
+            return outcome
+
+        result = migrate_with_closeout_trace()
         self.assertEqual(
             (
                 result.source.backup_schema_version,
@@ -6028,7 +6156,7 @@ class StagingSchema10MigrationTests(unittest.TestCase):
         self.assertFalse(payload["provider_effect"])
         self.assertEqual(payload["canonical_effect"], "none")
         migrated_before = self._files(result.backup.path)
-        replay = migrate_portable_backup_to_staging(**arguments)
+        replay = migrate_with_closeout_trace()
         self.assertEqual(replay.to_payload(), payload)
         self.assertEqual(replay.backup, result.backup)
 

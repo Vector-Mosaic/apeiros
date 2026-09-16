@@ -785,6 +785,14 @@ general portable-migration exception. The process-issued verification scope
 binds the source pair, exact operation root, source BackupSet and migrated
 successor; ordinary source-location checks remain unchanged outside that scope.
 
+Portable migration closeout fully verifies both immutable trees once for their
+semantic reports. Before describing either result, it freshly rechecks the
+physical tree, bytes and protection and requires equality with the verified
+BackupSet, including changes that might occur during the other tree's audit.
+Report construction does not repeat complete Store semantics. The standalone
+public portable verifier still performs full verification; neither report
+grants authority or caches verification across operations.
+
 The schema11 output is a separate protected BackupSet. A single ordinary
 staging import materializes its independent runtime copy through the existing
 physical-root and principal checks; no test replaces a database or bypasses
