@@ -364,6 +364,10 @@ rejecting conflicting ones. A private temporary directory owns the fixed
 scratch filename; no caller supplies a scratch path. Scratch requests a 2-MiB
 SQLite page cache, not a total-process memory limit. The ordinary file-backed
 database does not depend on anonymous-database temporary-storage defaults.
+Each input Posting is canonical-encoded once at scratch ingestion, strictly
+decoded and validated, then inserted using those same bytes rather than a
+second encoding. Public mapping normalization and generator validation remain
+unchanged. Equal duplicate mappings retain the first value's representation.
 The sort preserves directory tuple order and
 numeric revision order. It streams balanced final posting and directory trees
 into the Store's existing migration transaction using the same node codec,

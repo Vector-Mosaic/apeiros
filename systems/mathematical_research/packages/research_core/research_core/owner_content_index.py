@@ -124,7 +124,8 @@ class Posting:
     source_origin_commit: int | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
-    def to_mapping(self) -> dict[str, Any]:
+    def _canonical_bytes(self) -> bytes:
+        """Encode the exact posting value without retaining caller-owned data."""
         if not isinstance(self.metadata, Mapping) or not _json_metadata(self.metadata):
             raise ValueError("owner content posting metadata must be finite string-keyed JSON")
         value = {
@@ -137,7 +138,10 @@ class Posting:
             "positions": list(self.positions), "field_length": self.field_length,
             "metadata": dict(self.metadata),
         }
-        return dict(loads_strict_json_object(canonical_json_bytes(value)))
+        return canonical_json_bytes(value)
+
+    def to_mapping(self) -> dict[str, Any]:
+        return dict(loads_strict_json_object(self._canonical_bytes()))
 
 
 def _validate_posting_value(key: tuple[Any, ...], value: Mapping[str, Any], scope: DirectoryKey) -> None:
@@ -239,13 +243,14 @@ class _SortedEntries:
                 "PRIMARY KEY (directory_sort, posting_sort)) WITHOUT ROWID")
             for directory, posting in self._entries:
                 _validate_directory_key(directory)
-                value = posting.to_mapping()
+                encoded_value = posting._canonical_bytes()
+                value = loads_strict_json_object(encoded_value)
                 _validate_posting_value(posting.key, value, directory)
                 directory_sort, posting_sort = _tuple_sort_key(directory), _tuple_sort_key(posting.key)
                 inserted = connection.execute(
                     "INSERT INTO entries VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING",
                     (directory_sort, posting_sort, canonical_json_bytes(directory).decode("utf-8"),
-                     canonical_json_bytes(posting.key).decode("utf-8"), canonical_json_bytes(value).decode("utf-8")),
+                     canonical_json_bytes(posting.key).decode("utf-8"), encoded_value.decode("utf-8")),
                 ).rowcount
                 if not inserted:
                     previous = connection.execute(

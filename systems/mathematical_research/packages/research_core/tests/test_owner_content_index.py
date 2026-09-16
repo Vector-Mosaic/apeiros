@@ -6,7 +6,9 @@ import sqlite3
 import sys
 import unittest
 from dataclasses import replace
+from enum import Enum
 from pathlib import Path
+from types import MappingProxyType
 from unittest import mock
 
 
@@ -482,6 +484,52 @@ class OwnerContentIndexTests(unittest.TestCase):
             directory, basic = self._entries("evidence.first", "a")[0]
         metadata = {"qualifications": ({"scope": ["fixed order", "π", -0.0, 1e-7]},)}
         supplied = replace(basic, metadata=metadata)
+
+        class Scalar(Enum):
+            REFERENCE = basic.reference
+            DIGEST = basic.payload_digest
+            ONE = 1
+            ZERO = 0
+
+        normalized = replace(
+            basic, reference=Scalar.REFERENCE, payload_digest=Scalar.DIGEST,
+            origin_commit=Scalar.ONE, source_origin_commit=Scalar.ONE,
+            positions=(Scalar.ZERO,), field_length=Scalar.ONE,
+            metadata=MappingProxyType({
+                "nested": (MappingProxyType({"text": "π😀\x00\\\"", "values": (
+                    -0.0, 1.0, 1e-7, 2 ** 80, 10 ** 100, True, None,
+                )}),),
+            }),
+        )
+        # Scratch may reuse the first canonical encoding only if it is byte
+        # identical to the former normalized-value re-encoding. Non-metadata
+        # Enums must still normalize before posting validation.
+        for candidate in (basic, supplied, normalized):
+            with self.subTest(posting=candidate):
+                expected_bytes = canonical_json_bytes(candidate.to_mapping())
+                self.assertEqual(candidate._canonical_bytes(), expected_bytes)
+                with index_module._SortedEntries(((directory, candidate),)) as ordered:
+                    stored = ordered._database().execute("SELECT value_json FROM entries").fetchone()[0]
+                    self.assertEqual(stored.encode("utf-8"), expected_bytes)
+                    self.assertEqual(next(ordered.iter_entries())[1].to_mapping(), candidate.to_mapping())
+        detached = normalized.to_mapping()
+        detached["metadata"]["nested"][0]["values"].append("caller mutation")
+        self.assertNotEqual(detached, normalized.to_mapping())
+        for candidate, error in (
+            (replace(basic, metadata={"value": Scalar.ONE}), ValueError),
+            (replace(basic, metadata={"value": float("nan")}), ValueError),
+            (replace(basic, metadata={"value": float("inf")}), ValueError),
+            (replace(basic, metadata={"value": b"unsupported"}), ValueError),
+            (replace(basic, metadata={"value": "\ud800"}), UnicodeEncodeError),
+            (replace(basic, reference=b"unsupported"), TypeError),
+            (replace(basic, reference="\ud800"), UnicodeEncodeError),
+        ):
+            with self.subTest(invalid=candidate):
+                with self.assertRaises(error):
+                    candidate.to_mapping()
+                with self.assertRaises(error):
+                    with index_module._SortedEntries(((directory, candidate),)):
+                        self.fail("invalid posting was accepted")
         mutation = self._view()
         serialized_nodes = []
         serialized_metadata = []
@@ -813,12 +861,28 @@ class OwnerContentIndexTests(unittest.TestCase):
             return connection
 
         before_databases = tuple(self.connection.execute("PRAGMA database_list"))
-        with mock.patch.object(index_module.sqlite3, "connect", side_effect=scratch):
+        encoded_values = 0
+
+        def encode(value):
+            nonlocal encoded_values
+            if isinstance(value, dict) and set(value) == {
+                "reference", "payload_digest", "origin_commit", "source_origin_commit",
+                "positions", "field_length", "metadata",
+            }:
+                encoded_values += 1
+            return canonical_json_bytes(value)
+
+        with mock.patch.object(index_module.sqlite3, "connect", side_effect=scratch), mock.patch.object(
+            index_module, "canonical_json_bytes", side_effect=encode,
+        ):
             # Keep first ahead of its numerically equal duplicate, while the
             # remaining input deliberately differs from Python key order.
             with index_module._SortedEntries(
                 (first, *reversed(entries[1:]), equal, first), integrity_error=IndexIntegrityError,
             ) as ordered:
+                # Includes equal duplicate attempts: scratch encodes each
+                # supplied value once, not again after strict normalization.
+                self.assertEqual(encoded_values, len(entries) + 2)
                 self.assertEqual(opened[-1].execute("PRAGMA cache_size").fetchone()[0], -2048)
                 self.assertTrue(paths[-1].is_file())
                 self.assertGreater(paths[-1].stat().st_size, 0)
@@ -858,6 +922,21 @@ class OwnerContentIndexTests(unittest.TestCase):
             self.assertFalse(path.parent.exists())
         self.assertEqual(tuple(self.connection.execute("PRAGMA database_list")), before_databases)
         self.assertEqual(self._rows(), {})
+
+        encoded_values = 0
+        generated = index_module.entries_for_fields(
+            project_id=PROJECT, mission_id=MISSION, revision_scope="retained_history",
+            variant="root", kind="evidence", owner_id="evidence.generated",
+            revision=1, reference="evidence:evidence.generated@1", payload_digest="b" * 64,
+            origin_commit=1, fields={"content": "aba"},
+        )
+        with mock.patch.object(index_module, "canonical_json_bytes", side_effect=encode):
+            with index_module._SortedEntries(generated) as ordered:
+                count = ordered._database().execute("SELECT COUNT(*) FROM entries").fetchone()[0]
+                self.assertEqual(count, 5)
+                # Existing generator validation remains: one encoding there
+                # and one in scratch, rather than the former three per value.
+                self.assertEqual(encoded_values, 2 * count)
 
     def test_bulk_bootstrap_bypasses_incremental_arena_and_writes_only_final_balanced_nodes(self):
         entries = [entry for ordinal in range(257)
