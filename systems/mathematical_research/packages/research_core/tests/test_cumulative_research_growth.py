@@ -588,7 +588,8 @@ class IndexDevelopmentControlTests(unittest.TestCase):
     def _compare_retained_source_layouts(self, before_inventory, after_inventory, before_cut, after_cut,
                                         *, continuations=(), multiway_only=False, progress=None,
                                         position_mode=None, selected_queries=None, position_census=False,
-                                        inline_posting_leaves=False, occurrence_factoring=False, query_page_size=3):
+                                        inline_posting_leaves=False, occurrence_factoring=False, query_page_size=3,
+                                        capture_cache_diagnostic=False):
         """Existing physical experiments over explicitly supplied source cuts.
 
         Immutable source inventories are shared inputs, never index-derived
@@ -629,10 +630,17 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 delta = tuple(entries(removed_sources)), tuple(entries(added_sources))
             return delta, len(removed_sources), len(added_sources)
 
-        report(6, 0, 1)
-        (initial_delta, removed_sources, added_sources), preparation = self._phase(prepare_delta)
-        self.assertGreater(removed_sources, 0)
-        report(6, 1, 1)
+        if capture_cache_diagnostic:
+            self.assertTrue(occurrence_factoring)
+            self.assertFalse(continuations)
+            self.assertEqual(before_inventory, after_inventory)
+            self.assertEqual(before_cut, after_cut)
+            initial_delta = preparation = None
+        else:
+            report(6, 0, 1)
+            (initial_delta, removed_sources, added_sources), preparation = self._phase(prepare_delta)
+            self.assertGreater(removed_sources, 0)
+            report(6, 1, 1)
 
         def delta_census(removed, added):
             # Compare current-cut memberships ignoring only the revision key.
@@ -824,6 +832,57 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 costs["audit_components"] = components
                 return count, costs
 
+            def measure_query(layout, root, inventory, case):
+                self.assertIn(len(case), (5, 8))
+                name, text, selected_scope, projection, selected_cut = case[:5]
+                kind, field, after = ("context", "content", None) if len(case) == 5 else case[5:]
+                sources = query_sources(inventory, selected_scope, projection, kind)
+                expected = sorted(key for key, source in sources.items()
+                                  if text.casefold() in source.fields[projection][field].casefold()
+                                  and source.origin_commit <= selected_cut
+                                  and (after is None or key > after))
+                result, work = measure(lambda: query(layout, root, sources, selected_cut,
+                    text, scope=selected_scope, variant=projection, kind=kind, field=field, after=after))
+                self.assertEqual(result.pop("keys"), expected)
+                self.assertEqual(work["physical"]["new_objects"], 0)
+                self.assertEqual(work["physical"]["new_encoded_bytes"], 0)
+                return {"source_cut": selected_cut, **result, **work}
+
+            def occurrence_role_census():
+                # Actual stored bytes, not the old broad 'posting' category.
+                # This read-only scan is measured separately from build/audit.
+                roles = {name: {"objects": 0, "encoded_bytes": 0,
+                    "leaf_objects": 0, "leaf_encoded_bytes": 0,
+                    "branch_objects": 0, "branch_encoded_bytes": 0}
+                    for name in ("field_map", "current", "events", "heads", "occurrences",
+                                 "ordinary_inventory", "ordinary_presence", "ordinary_directory",
+                                 "manifest", "source", "vector", "overflow")}
+                for role, kind, count, size in target.execute(
+                    "SELECT CASE WHEN kind IN ('source','range-source') THEN 'source' "
+                    "WHEN kind='range-position-vector' THEN 'vector' "
+                    "WHEN json_extract(body,'$.scope[0]')='overflow' THEN 'overflow' "
+                    "WHEN json_extract(body,'$.scope[0]')='occurrence-field-map' THEN 'field_map' "
+                    "WHEN json_extract(body,'$.scope[0]')='occurrence-experiment' "
+                    "THEN COALESCE(json_extract(body,'$.scope[1]'),'manifest') "
+                    "WHEN json_extract(body,'$.scope[0]')='owner_inventory' THEN 'ordinary_inventory' "
+                    "WHEN json_extract(body,'$.scope[0]')='current_field_presence' THEN 'ordinary_presence' "
+                    "WHEN json_extract(body,'$.scope')='[]' THEN 'ordinary_directory' ELSE 'unexpected' END, "
+                    "kind,COUNT(*),SUM(length(CAST(body AS BLOB))) "
+                    "FROM packed_posting_experiment GROUP BY 1,2"
+                ):
+                    self.assertIn(role, roles)
+                    values = roles[role]
+                    values["objects"] += count
+                    values["encoded_bytes"] += size
+                    if kind in ("range-cell", "range-branch"):
+                        prefix = "leaf" if kind == "range-cell" else "branch"
+                        values[prefix + "_objects"] += count
+                        values[prefix + "_encoded_bytes"] += size
+                self.assertEqual((sum(item["objects"] for item in roles.values()),
+                                  sum(item["encoded_bytes"] for item in roles.values())),
+                                 layout_fixture._layout_totals(target))
+                return roles
+
             def extent():
                 count, size = layout_fixture._layout_totals(target)
                 return {"objects": count, "encoded_bytes": size,
@@ -912,6 +971,47 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                     report(7, 0, 1)
                     root, costs["build"] = measure(build, classify=True)
                     initial_extent = extent()
+                    if capture_cache_diagnostic:
+                        report(7, 1, 1)
+                        report(11, 0, 1)
+                        roles, census_cost = self._phase(occurrence_role_census)
+                        report(11, 1, 1)
+                        report(9, 0, 1)
+                        count, costs["initial_source_audit"] = measure_audit(layout, root, before_inventory)
+                        self.assertEqual(count, source_build_count)
+                        report(9, 1, 1)
+                        self.assertEqual(len(selected_queries), 3)
+                        self.assertTrue(all(case[4] == before_cut for case in selected_queries))
+                        original_limits = layout.cache_items_limit, layout.cache_bytes_limit
+                        self.assertEqual(original_limits, (128, 2 * 1024 * 1024))
+                        report(10, 0, 6)
+                        try:
+                            for configuration, (items, byte_limit) in enumerate((original_limits, (1024, 8 * 1024 * 1024))):
+                                layout.cache_items_limit, layout.cache_bytes_limit = items, byte_limit
+                                for ordinal, case in enumerate(selected_queries, 1):
+                                    self.assertEqual((layout._cache, layout._pending, layout._depth), ({}, {}, 0))
+                                    layout.peak_cache_items = layout.peak_cache_bytes = 0
+                                    result = measure_query(layout, root, before_inventory, case)
+                                    result.update(cache_configuration=configuration, cache_items_limit=items,
+                                        cache_encoded_bytes_limit=byte_limit, cache_peak_items=layout.peak_cache_items,
+                                        cache_peak_encoded_bytes=layout.peak_cache_bytes)
+                                    query_costs[f"configuration_{configuration}_{case[0]}"] = result
+                                    report(10, configuration * 3 + ordinal, 6)
+                        finally:
+                            layout.cache_items_limit, layout.cache_bytes_limit = original_limits
+                        final_extent = extent()
+                        # Reads may cause SQLite to spill earlier uncommitted
+                        # dirty pages. Physical file/journal extent is observed,
+                        # not mistaken for a mutation of the logical index.
+                        for key in ("objects", "encoded_bytes", "sqlite_logical_bytes"):
+                            self.assertEqual(final_extent[key], initial_extent[key])
+                        rows.append({"variant": variant, "diagnostic_only": 1, "source_cut": before_cut,
+                            "source_visits": len(before_inventory), "memberships": count,
+                            "independent_relation_equal": 1, "phases": costs, "role_census": roles,
+                            "role_census_work": census_cost, "queries": query_costs,
+                            "page_payload_bytes": layout.page_bytes,
+                            "extents": {"after_build": initial_extent, "after_reads": final_extent}})
+                        continue
                     if continuations:
                         before_count = source_build_count
                     else:
@@ -1016,21 +1116,9 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                     self.assertEqual(len({case[0] for case in query_cases}), len(query_cases))
                     report(10, 0, query_total)
                     for query_number, case in enumerate(query_cases, 1):
-                        self.assertIn(len(case), (5, 8))
-                        name, text, selected_scope, projection, selected_cut = case[:5]
-                        kind, field, after = ("context", "content", None) if len(case) == 5 else case[5:]
+                        name, selected_cut = case[0], case[4]
                         selected_root, selected_inventory = roots_by_cut[selected_cut]
-                        sources = query_sources(selected_inventory, selected_scope, projection, kind)
-                        expected = sorted(key for key, source in sources.items()
-                                          if text.casefold() in source.fields[projection][field].casefold()
-                                          and source.origin_commit <= selected_cut
-                                          and (after is None or key > after))
-                        result, work = measure(lambda: query(layout, selected_root, sources, selected_cut,
-                            text, scope=selected_scope, variant=projection, kind=kind, field=field, after=after))
-                        self.assertEqual(result.pop("keys"), expected)
-                        self.assertEqual(work["physical"]["new_objects"], 0)
-                        self.assertEqual(work["physical"]["new_encoded_bytes"], 0)
-                        query_costs[name] = {"source_cut": selected_cut, **result, **work}
+                        query_costs[name] = measure_query(layout, selected_root, selected_inventory, case)
                         report(10, query_number, query_total)
                     row = {"variant": variant, "before_cut": before_cut, "after_cut": after_cut,
                            "before_sources": len(before_inventory), "after_sources": len(after_inventory),
@@ -1059,7 +1147,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 finally:
                     target.execute("ROLLBACK TO layout_control")
                     target.execute("RELEASE layout_control")
-                self.assertEqual(layout_fixture._layout_totals(target), (0, 0))
+                    self.assertEqual(layout_fixture._layout_totals(target), (0, 0))
         return rows, preparation
 
     def _index_context_treatments(self, owner, *, account_codepoints=2048):
@@ -2180,7 +2268,7 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
         """One occurrence-only history-density rung; eight owners and four cuts."""
         self._projected_population_comparison(occurrence_control=True)
 
-    def _capture_population_comparison(self, owners):
+    def _capture_population_comparison(self, owners, *, cache_diagnostic=False):
         """One small-metadata population recipe, selected at either fixed size."""
         self.assertIn(owners, (128, 1024))
         started = time.perf_counter()
@@ -2331,6 +2419,47 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
             ("retained_covered", "fully_covered", "retained_history", "root", cuts[3], "capture", "content", None),
         )
         self.assertEqual(len(query_cases), 18)
+        if cache_diagnostic:
+            self.assertEqual(owners, 128)
+            # Reuse the exact source recipe but retain only its initial cut.
+            # Delegated custody is unchanged in all cuts; still bind this
+            # diagnostic query truthfully to the one root actually built.
+            diagnostic_queries = tuple(case[:4] + (cuts[0],) + case[5:]
+                for case in query_cases if case[0] in ("current_common", "retained_common", "delegated_current"))
+            inventories, summaries = inventories[:1], summaries[:1]
+            phases = {7: 1, 11: 2, 9: 3, 10: 4}
+            layouts, preparation = self._compare_retained_source_layouts(
+                inventories[0], inventories[0], cuts[0], cuts[0], position_mode="oversized_compact",
+                selected_queries=diagnostic_queries, occurrence_factoring=True, query_page_size=25,
+                capture_cache_diagnostic=True,
+                progress=lambda phase, completed, total: self._report_fixture_progress(phases[phase], completed, total))
+            self.assertIsNone(preparation)
+            self.assertEqual(len(layouts), 1)
+            row = layouts[0]
+            self.assertEqual(len(row["queries"]), 6)
+            for configuration in (0, 1):
+                for name, count in (("current_common", 128), ("retained_common", 320), ("delegated_current", 128)):
+                    result = row["queries"][f"configuration_{configuration}_{name}"]
+                    self.assertEqual((result["returned_items"], result["pages"]), (count, (count + 24) // 25))
+            print("CUMULATIVE_CAPTURE_128_DIAGNOSTIC=" + json.dumps({"measurements": [{
+                "capture_owners": 128, "artifact_owners": 128, "source_cuts": summaries,
+                "updates": 0, "independent_audits": 1, "query_cases": 3, "cache_configurations": 2,
+                "query_measurements": 6, "query_page_size": 25, "fixture_phase_events": 1,
+                "temporary_directory_setup": self.setup_work, "source_projection_preparation": source_work,
+                "experimental_layouts": layouts, "total_elapsed_seconds": time.perf_counter() - started,
+            }], "limits": [
+                "Focused128-Capture diagnostic reuses the full fixture's exact synthetic source recipe, then releases the other three prepared cuts before building only the initial root; source preparation includes that shared recipe's assertions.",
+                "Actual Capture projectors and complete qualified source audit are reused. Synthetic custody/coverage is not authenticated Store history; artifact metadata is not artifact bytes; no live publication, migration or production format selection.",
+                "One build, one read-only scope-role/leaf-branch census and one independently derived initial-source audit. The full128/1024 four-cut selectors remain unchanged; this diagnostic makes no update or old-root preservation claim.",
+                "Physical role counts classify every stored authenticated object exactly once by its envelope scope/kind, not logical Posting cardinality or exclusive semantic attribution of shared source/overflow objects. Census cost is separately measured.",
+                "The same root serves current root common, retained root common and delegated current common queries under128items/2MiB then1024items/8MiB. Constructor defaults are unchanged and restored; neither resource policy is selected for production.",
+                "All pages start with empty operation-local authentication state and close it afterward; full source references, custody origins, qualifications, exact keys and25-item continuations are checked. OS/process caches are not reset between configurations.",
+                "The three queries are lexical descriptor text with explicit kind/field/variant/initial cut, not the proposed typed Mission/Epoch/kind namespace. Broad-case cache effects do not prove rare, absent or every production query.",
+                "Read-only queries/audit leave encoded object extent unchanged. Encoded cache limits/peaks are not Python RSS; process memory is lifetime high water. Reused-target SQL/VM counters omit its connection, while physical object loads count it.",
+                "Timings include instrumentation and run order; role census/audit warm OS state before both configurations. A single result cannot attribute every latency change to cache size or establish a scaling law/SLO.",
+                "Five truthful phases count source preparation, build, census, one source audit and six query measurements; these are not nodes remaining or ETA. No delta expansion or repeated updates/four-root audits occur in this diagnostic.",
+            ]}, sort_keys=True), flush=True)
+            return
         comparison_started = time.perf_counter()
         layouts, preparation = self._compare_retained_source_layouts(inventories[0], inventories[1], *cuts[:2],
             continuations=tuple(zip(cuts[2:], inventories[2:])), position_mode="oversized_compact",
@@ -2388,6 +2517,9 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
 
     def test_1024_capture_occurrence_population(self):
         self._capture_population_comparison(1024)
+
+    def test_128_capture_occurrence_build_and_page_cache_diagnostic(self):
+        self._capture_population_comparison(128, cache_diagnostic=True)
 
     def test_single_1mib_context_occurrence_comparison(self):
         """One explicit development rung; raw unittest discovery includes it."""
