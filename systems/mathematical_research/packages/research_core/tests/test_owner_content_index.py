@@ -1087,8 +1087,8 @@ class _MultiwayRangeDiscriminator:
 class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
     """Small test-only occurrence/presence comparison, using the ONE page writer.
 
-    Inputs are complete source_entries groups, including owner_inventory even
-    for empty fields. Explicit deltas/largest maps materialize; bootstrap and
+    Inputs are qualified sources, including inventory even for empty fields.
+    Explicit source deltas/largest maps materialize; bootstrap and
     complete audit spill whole-history ordering into private scratch. Test
     source oracles still materialize fixtures. No production custody claim.
     """
@@ -1145,39 +1145,29 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
                                   if name != "capture_descriptor"}
         return source
 
-    def _groups(self, entries):
-        groups = {}
-        for directory, posting in entries:
-            index_module._validate_directory_key(directory)
-            if directory[0] == "current_field_presence":
-                index_module._validate_posting_value(posting.key, posting.to_mapping(), directory)
-                continue
-            identity = self._owner(directory, posting.key) + (posting.key[2],)
-            group = groups.setdefault((identity, directory[3]), {})
-            if directory in group:
-                raise IndexIntegrityError("experimental repeated source membership")
-            group[directory] = posting
-        for (identity, selected), group in groups.items():
-            inventory = ("owner_inventory", identity[0], identity[1], selected, identity[2], identity[3])
-            if inventory not in group:
-                raise IndexIntegrityError("experimental source group needs its inventory")
-            inventory_value = group[inventory].to_mapping()
-            index_module._validate_posting_value(group[inventory].key, inventory_value, inventory)
-            source = self._source_value(inventory_value, inventory=True)
-            lengths = {}
-            for directory, posting in group.items():
-                if directory[0] != "lexical":
-                    continue
-                # One detached mapping serves BOTH checks. Canonical preimage
-                # comparisons below still compare the complete Posting bytes.
-                value = posting.to_mapping()
-                index_module._validate_posting_value(posting.key, value, directory)
-                if not _SourceFactoredSortedDiscriminator._same_json(self._source_value(value), source):
-                    raise IndexIntegrityError("experimental source group mixes qualifications")
-                previous = lengths.setdefault(directory[6], posting.field_length)
-                if previous != posting.field_length:
-                    raise IndexIntegrityError("experimental source group mixes field lengths")
-        return groups
+    def _source_groups(self, collections):
+        from research_core.owner_content_access import SourceProjection, source_descriptor_entries
+
+        groups, ordinary, seen = {}, [], set()
+        for selected, sources in collections:
+            for source in sources:
+                if not isinstance(source, SourceProjection):
+                    raise IndexIntegrityError("experimental update requires source projections")
+                # Presence is derived once per SOURCE, never once per variant.
+                for directory, posting in source_descriptor_entries(source, selected):
+                    key = (directory, posting.key)
+                    if key in seen:
+                        raise IndexIntegrityError("experimental duplicate source membership")
+                    seen.add(key)
+                    ordinary.append((directory, posting))
+                    if directory[0] != "owner_inventory":
+                        continue
+                    identity = self._owner(directory, posting.key) + (posting.key[2],)
+                    value = posting.to_mapping()
+                    groups[(identity, selected)] = SimpleNamespace(
+                        inventory=posting, source=self._source_value(value, inventory=True),
+                        fields={name: text.casefold() for name, text in source.fields[directory[4]].items()})
+        return groups, ordinary
 
     def _binding(self, value, identity, *, authenticate=True):
         if (len(identity) != 6 or any(not isinstance(part, str) or not part for part in identity[:-1])
@@ -1254,23 +1244,37 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
             raise IndexIntegrityError("experimental source group mixes qualifications")
         return inventory, posting
 
-    def _group_at(self, roots, identity, selected):
-        value = self._get(roots["occurrences"], self._scope("occurrences"), identity)
-        flag = "current" if selected == "current_at_cut" else "retained"
-        if value is not None:
-            self._binding(value, identity, authenticate=False)
-        if value is None or not value[flag]:
-            return None
-        prepared = self._prepared_occurrence(identity, value)
-        inventory, posting = self._inventory_at(roots, prepared, selected)
-        group = dict(self._logical_scopes(prepared, (selected,)))
-        group[inventory] = posting
-        return group
+    def _assert_source_fields(self, prepared, fields, selected, *, reason="source audit"):
+        """Fresh source derivation shared by preimages and independent audit.
 
-    @staticmethod
-    def _same_group(left, right):
-        return (left is not None and left.keys() == right.keys()
-                and all(left[key]._canonical_bytes() == right[key]._canonical_bytes() for key in left))
+        Callers supply their own source fields. This checks logical equality,
+        not writer-optimal encoding: authenticated absolute and compact vectors
+        may represent the same positions. No outward lexical Posting is needed.
+        """
+        identity, binding = prepared.identity, prepared.value
+        expected_lengths, lexical_count = {}, 0
+        for field, length, grams in index_module._field_gram_positions(fields):
+            if grams:
+                expected_lengths[field] = length
+            for gram, wanted in grams.items():
+                directory = ("lexical", identity[0], identity[1], selected, identity[2], identity[3], field, gram)
+                index_module._validate_directory_key(directory)
+                payload = prepared.facts.get((field, gram))
+                if payload is None:
+                    raise IndexIntegrityError(f"experimental {reason} omitted a source gram")
+                positions = self._vector_positions(payload, directory, length)
+                # Equality to independently derived valid offsets also checks
+                # the absolute codec's types, strict order and field bounds.
+                if (not isinstance(positions, list) or len(positions) != len(wanted)
+                        or any(type(found) is not int or found != required for found, required in zip(positions, wanted))):
+                    raise IndexIntegrityError(f"experimental {reason} positions differ")
+                lexical_count += 1
+            positions = wanted = payload = None
+            del grams
+        if (lexical_count != len(prepared.facts)
+                or canonical_json_bytes(binding["lengths"]) != canonical_json_bytes(expected_lengths)):
+            raise IndexIntegrityError(f"experimental {reason} field coverage differs")
+        return lexical_count
 
     def _edit(self, root, scope, changes):
         return self._finish(scope, self._update(root, scope, changes)) if changes else root
@@ -1442,49 +1446,92 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
                                reverse=reverse, strict=True)
         return None
 
-    def replace_source(self, root, removals, additions):
-        removals, additions = tuple(removals), tuple(additions)
-        removed, added = self._groups(removals), self._groups(additions)
+    def replace_source(self, root, delta):
+        from research_core.owner_content_access import OwnerContentDelta
+
+        if not isinstance(delta, OwnerContentDelta):
+            raise IndexIntegrityError("experimental update requires OwnerContentDelta")
+        if delta.pending_capture_projection:
+            raise IndexIntegrityError("experimental update has pending Capture projection")
+        removed, removals = self._source_groups((("current_at_cut", delta.removed_current),
+                                                ("retained_history", delta.removed_retained)))
+        added, additions = self._source_groups((("retained_history", delta.added_retained),
+                                               ("current_at_cut", delta.added_current)))
         with self._operation():
             roots = self._roots(root)
             changes, affected = {}, {}
             for identity, selected in removed.keys() | added.keys():
-                previous = self._group_at(roots, identity, selected)
-                if (identity, selected) in removed:
-                    if not self._same_group(previous, removed[(identity, selected)]):
-                        raise IndexIntegrityError("experimental occurrence removal preimage differs")
-                elif previous is not None and not self._same_group(previous, added[(identity, selected)]):
-                    raise IndexIntegrityError("experimental occurrence addition collision")
                 affected.setdefault(identity, {})[selected] = added.get((identity, selected))
-            # Preimages are checked before staging an alternative binding. Only
-            # changed source occurrences, not all retained history, are decoded.
-            old_bindings, new_bindings = {}, {}
+            old_bindings, targets = {}, {}
             for identity, replacement in sorted(affected.items()):
                 old = self._get(roots["occurrences"], self._scope("occurrences"), identity)
                 old_bindings[identity] = old
-                groups = {selected: (replacement[selected] if selected in replacement
-                                     else self._group_at(roots, identity, selected))
-                          for selected in ("current_at_cut", "retained_history")}
-                live = [group for group in groups.values() if group is not None]
-                if not live:
-                    new = None
-                else:
-                    projected = [{(directory[0],) + directory[4:]: posting._canonical_bytes()
-                                  for directory, posting in group.items()} for group in live]
-                    if any(item != projected[0] for item in projected[1:]):
+                prepared = None if old is None else self._prepared_occurrence(identity, old)
+                checked_fields = None
+
+                def assert_group(group, selected, reason):
+                    nonlocal checked_fields
+                    flag = "current" if selected == "current_at_cut" else "retained"
+                    if prepared is None or not old[flag]:
+                        raise IndexIntegrityError(f"experimental {reason} is absent")
+                    _directory, inventory = self._inventory_at(roots, prepared, selected)
+                    if inventory._canonical_bytes() != group.inventory._canonical_bytes():
+                        raise IndexIntegrityError(f"experimental {reason} qualifications differ")
+                    # Same exact map/source may serve both selections. Each
+                    # inventory is still authenticated, including Capture's
+                    # full descriptor; only equal source-field work is reused.
+                    if checked_fields is None or checked_fields != group.fields:
+                        self._assert_source_fields(prepared, group.fields, selected, reason=reason)
+                        checked_fields = group.fields
+
+                flags = {}
+                for selected, flag in (("current_at_cut", "current"), ("retained_history", "retained")):
+                    key = identity, selected
+                    if key in removed:
+                        assert_group(removed[key], selected, "occurrence removal preimage")
+                    elif key in added and old is not None and old[flag]:
+                        assert_group(added[key], selected, "occurrence addition collision")
+                    flags[flag] = (replacement[selected] is not None if selected in replacement
+                                   else bool(old is not None and old[flag]))
+                incoming = [group for selected, group in replacement.items() if group is not None]
+                chosen = incoming[0] if incoming else None
+                if chosen is not None:
+                    if any(group.fields != chosen.fields or group.inventory._canonical_bytes() != chosen.inventory._canonical_bytes()
+                           for group in incoming[1:]):
                         raise IndexIntegrityError("experimental current/retained occurrence qualifications differ")
-                    group = live[0]
-                    inventory = next(posting for directory, posting in group.items() if directory[0] == "owner_inventory")
-                    source = self._source_value(inventory.to_mapping(), inventory=True)
-                    source_digest = self._factor({**source, "positions": [], "field_length": None})["source"]
+                    for selected, flag in (("current_at_cut", "current"), ("retained_history", "retained")):
+                        if selected not in replacement and flags[flag]:
+                            assert_group(chosen, selected, "current/retained occurrence qualifications")
+                else:
+                    for selected, flag in (("current_at_cut", "current"), ("retained_history", "retained")):
+                        if flags[flag]:
+                            self._inventory_at(roots, prepared, selected)
+                targets[identity] = chosen, flags
+                del prepared, checked_fields
+            # Every supplied preimage and surviving scope agreement is checked
+            # before staging replacement bindings. No lexical Posting roundtrip
+            # or retained-history scan stands between source and its field map.
+            new_bindings = {}
+            for identity, (chosen, flags) in sorted(targets.items()):
+                old = old_bindings[identity]
+                if not any(flags.values()):
+                    new = None
+                elif chosen is None:
+                    new = {**old, **flags}
+                else:
+                    source_digest = self._factor({**chosen.source, "positions": [], "field_length": None})["source"]
                     facts, lengths = {}, {}
-                    for directory, posting in group.items():
-                        if directory[0] == "lexical":
-                            absolute = list(posting.positions)
-                            payload = self._position_payload(absolute)
-                            facts[directory[6:]] = {"positions": absolute} if payload is None else payload[0]
-                            lengths[directory[6]] = posting.field_length
                     owner = identity[:-1]
+                    for field, length, grams in index_module._field_gram_positions(chosen.fields):
+                        if grams:
+                            lengths[field] = length
+                        for gram, absolute in grams.items():
+                            index_module._validate_directory_key(("lexical", owner[0], owner[1],
+                                "current_at_cut" if flags["current"] else "retained_history", owner[2], owner[3], field, gram))
+                            payload = self._position_payload(absolute)
+                            facts[(field, gram)] = {"positions": absolute} if payload is None else payload[0]
+                        absolute = payload = None
+                        del grams
                     previous = self._map_values(old, owner)
                     # Reuse an adjacent actual occurrence's owner-local map for
                     # a new revision. No revision-number arithmetic or free map.
@@ -1502,9 +1549,8 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
                     delta = {key: (previous.get(key), facts.get(key)) for key in previous.keys() | facts.keys()
                              if previous.get(key) != facts.get(key)}
                     map_root = self._edit(map_root, self._map_scope(owner), delta)
-                    new = {"source": source_digest, "map": map_root, "lengths": lengths,
-                           "current": groups["current_at_cut"] is not None,
-                           "retained": groups["retained_history"] is not None}
+                    new = {"source": source_digest, "map": map_root, "lengths": lengths, **flags}
+                    del facts, previous
                 new_bindings[identity] = new
                 if old != new:
                     changes[identity] = (old, new)
@@ -1574,13 +1620,11 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
                     if before != after:
                         event_changes[key] = (before, after)
             updated["events"] = self._edit(roots["events"], self._scope("events"), event_changes)
-            updated["ordinary"] = super().replace_source(roots["ordinary"],
-                (item for item in removals if item[0][0] != "lexical"),
-                (item for item in additions if item[0][0] != "lexical"))
+            updated["ordinary"] = super().replace_source(roots["ordinary"], removals, additions)
             delta = {(name,): (roots[name], updated[name]) for name in self._NAMES if roots[name] != updated[name]}
             result = self._edit(root, self._ROOT, delta)
-            # build() owns one outer operation; its only nested call must still
-            # seal the final graph. Other nested ordinary commits stay deferred.
+            # Seal the combined graph, including an explicit caller's nested
+            # update. The ordinary writer's intermediate commit stays deferred.
             return super()._commit(result)
 
     @staticmethod
@@ -1895,30 +1939,8 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
                     if (canonical_json_bytes(prepared.source).decode("utf-8") != source_json
                             or (int(binding["current"]), int(binding["retained"])) != (current, retained)):
                         raise IndexIntegrityError("experimental source audit occurrence qualifications differ")
-                    expected_lengths, lexical_count = {}, 0
                     fields = index_module.loads_strict_json_object(fields_json)
-                    for field, length, grams in index_module._field_gram_positions(fields):
-                        if grams:
-                            expected_lengths[field] = length
-                        for gram, wanted in grams.items():
-                            directory = ("lexical", identity[0], identity[1], selections[0], identity[2], identity[3], field, gram)
-                            index_module._validate_directory_key(directory)
-                            payload = prepared.facts.get((field, gram))
-                            if payload is None:
-                                raise IndexIntegrityError("experimental source audit omitted a source gram")
-                            positions = self._vector_positions(payload, directory, length)
-                            # Exact SOURCE equality also proves the absolute
-                            # codec's order/bounds; its decoder alone does not.
-                            if (not isinstance(positions, list) or len(positions) != len(wanted)
-                                    or any(type(found) is not int or found != required
-                                           for found, required in zip(positions, wanted))):
-                                raise IndexIntegrityError("experimental source audit positions differ")
-                            lexical_count += 1
-                        positions = wanted = payload = None
-                        del grams
-                    if (lexical_count != len(prepared.facts)
-                            or canonical_json_bytes(binding["lengths"]) != canonical_json_bytes(expected_lengths)):
-                        raise IndexIntegrityError("experimental source audit field coverage differs")
+                    lexical_count = self._assert_source_fields(prepared, fields, selections[0])
                     count += lexical_count * len(selections)
                     scratch.execute("UPDATE source_audit_expected SET seen=1 WHERE identity_sort=?", (identity_sort,))
                     del prepared, fields
@@ -2372,7 +2394,8 @@ class OwnerContentIndexTests(unittest.TestCase):
                 "source_audit_avoids_lexical_posting_expansion": 1, "source_derivations_per_occurrence": len(derivations)}
 
     def _occurrence_comparison(self):
-        from research_core.owner_content_access import SourceProjection, capture_source_projections, source_entries
+        from research_core import owner_content_access as access_module
+        from research_core.owner_content_access import OwnerContentDelta, SourceProjection, capture_source_projections, source_entries
 
         def source(ordinal, revision, content):
             owner = f"context.occurrence.{ordinal:02}"
@@ -2405,7 +2428,8 @@ class OwnerContentIndexTests(unittest.TestCase):
             old, new = current[3], source(3, revision, content)
             removed = tuple(source_entries(old, "current_at_cut"))
             added = tuple(chain(source_entries(new, "retained_history"), source_entries(new, "current_at_cut")))
-            deltas.append((removed, added))
+            deltas.append((removed, added, OwnerContentDelta(
+                removed_current=(old,), added_retained=(new,), added_current=(new,))))
             current[3] = new
             retained.append(new)
             cuts.append((tuple(current), tuple(retained)))
@@ -2463,7 +2487,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                 root, build_cost = measure(build)
                 bootstrap_buffers = dict(experiment.bootstrap_buffers)
                 roots, updates = [root], []
-                for removals, additions in deltas:
+                for removals, additions, source_delta in deltas:
                     if mode == 6:
                         # Observe the existing measured updates, not another
                         # replay. Recursive _get calls are not new probes.
@@ -2493,8 +2517,11 @@ class OwnerContentIndexTests(unittest.TestCase):
                             if directory[0] == "lexical"
                             and (directory[1], directory[2], directory[4], directory[5], posting.key[1]) == identity[:-1]})
                             for identity in identities}
-                        with mock.patch.object(experiment, "_get", new=ordered_event_get):
-                            root, cost = measure(lambda: experiment.replace_source(root, removals, additions))
+                        with (mock.patch.object(experiment, "_get", new=ordered_event_get),
+                              mock.patch.object(access_module, "source_entries", side_effect=AssertionError("expanded source update")),
+                              mock.patch.object(index_module, "entries_for_fields", side_effect=AssertionError("lexical Posting update")),
+                              mock.patch.object(experiment, "_logical_scopes", side_effect=AssertionError("Posting reconstruction update"))):
+                            root, cost = measure(lambda: experiment.replace_source(root, source_delta))
                         self.assertTrue(wanted_probes)
                         self.assertTrue(all(wanted_probes.values()))
                         self.assertEqual(probes, wanted_probes)
@@ -2551,7 +2578,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                         with (mock.patch.object(index_module._SortedEntries, "__enter__", new=record_open),
                               mock.patch.object(access_module, "source_entries", side_effect=AssertionError("expanded source bootstrap")),
                               mock.patch.object(index_module, "entries_for_fields", side_effect=AssertionError("lexical Posting bootstrap")),
-                              mock.patch.object(experiment, "_groups", side_effect=AssertionError("Posting regroup bootstrap"))):
+                              mock.patch.object(experiment, "_logical_scopes", side_effect=AssertionError("Posting reconstruction bootstrap"))):
                             if error is None:
                                 built = experiment.build(inventory)
                             else:
@@ -2589,7 +2616,8 @@ class OwnerContentIndexTests(unittest.TestCase):
                         with experiment._operation():
                             empty_roots = {name: experiment._tree(experiment._scope(name), []) for name in experiment._NAMES}
                             empty_root = experiment._tree(experiment._ROOT, [((name,), empty_roots[name]) for name in experiment._NAMES])
-                            delta_root = experiment.replace_source(empty_root, (), small_entries)
+                            delta_root = experiment.replace_source(empty_root, OwnerContentDelta(
+                                added_retained=(small_old, small_empty, small_new), added_current=(small_new,)))
                             experiment._commit(delta_root)
                         assert_relation(experiment, bulk_root, small_entries, small_inventory)
                         assert_relation(experiment, delta_root, small_entries, small_inventory)
@@ -2688,18 +2716,8 @@ class OwnerContentIndexTests(unittest.TestCase):
                     self.assertEqual([posting.key for posting in bounded], sorted(
                         (item.kind, item.identity, item.revision) for item in retained
                         if item.origin_commit <= 11 and "a" in item.fields["root"]["content"].casefold()))
-                    reuse = {"input_mappings": 0, "map_walks": 0, "vector_expansions": 0,
-                             "aligned_bindings": 0, "gram_joins": 0}
-                    mapping = index_module.Posting.to_mapping
-
-                    def count_mapping(posting):
-                        reuse["input_mappings"] += 1
-                        return mapping(posting)
-
-                    incoming = tuple(source_entries(initial[0], "current_at_cut"))
-                    with mock.patch.object(index_module.Posting, "to_mapping", new=count_mapping):
-                        experiment._groups(incoming)
-                    self.assertEqual(reuse["input_mappings"], len(incoming))
+                    reuse = {"map_walks": 0, "vector_expansions": 0,
+                             "aligned_bindings": 0, "gram_joins": 0, "direct_source_updates_verified": 1}
                     with experiment._operation():
                         local_roots = experiment._roots(root)
                         identity = (PROJECT, MISSION, "root", "context", current[3].identity, 20)
@@ -2778,27 +2796,119 @@ class OwnerContentIndexTests(unittest.TestCase):
                         overbudget_refusal_verified=1, per_scope_inventory_and_metadata_verified=1)
                     # No-op and rejected preimages preserve exact published
                     # roots and the complete existing object table.
-                    same_entries = tuple(chain(source_entries(current[3], "current_at_cut"),
-                                               source_entries(current[3], "retained_history")))
-                    same_root, noop_cost = measure(lambda: experiment.replace_source(root, same_entries, same_entries))
+                    same_delta = OwnerContentDelta(removed_current=(current[3],), removed_retained=(current[3],),
+                                                  added_current=(current[3],), added_retained=(current[3],))
+                    with mock.patch.object(experiment, "_roots", side_effect=AssertionError("invalid input read graph")):
+                        for invalid_delta, reason in (((), "OwnerContentDelta"),
+                                (replace(same_delta, pending_capture_projection=True), "pending Capture"),
+                                (OwnerContentDelta(added_current=(object(),)), "source projections"),
+                                (OwnerContentDelta(removed_current=(current[3], current[3])), "duplicate"),
+                                (OwnerContentDelta(added_current=(current[3], current[3])), "duplicate")):
+                            with self.assertRaisesRegex(IndexIntegrityError, reason):
+                                experiment.replace_source(root, invalid_delta)
+                    same_root, noop_cost = measure(lambda: experiment.replace_source(root, same_delta))
                     self.assertEqual(same_root, root)
                     self.assertEqual((noop_cost["new_objects"], noop_cost["new_encoded_bytes"]), (0, 0))
-                    incomplete = tuple(item for item in same_entries if item[0][0] != "lexical")
+                    incomplete = replace(current[3], fields={variant: {**fields, "content": ""}
+                        for variant, fields in current[3].fields.items()})
                     with self.assertRaisesRegex(IndexIntegrityError, "preimage"):
-                        experiment.replace_source(root, incomplete, same_entries)
+                        experiment.replace_source(root, replace(same_delta, removed_current=(incomplete,)))
                     bad = replace(current[3], payload_digest="f" * 64)
                     with self.assertRaisesRegex(IndexIntegrityError, "collision"):
-                        experiment.replace_source(root, (), tuple(source_entries(bad, "current_at_cut")))
+                        experiment.replace_source(root, OwnerContentDelta(added_current=(bad,)))
+                    mismatched = replace(current[3], selected_at_commit=99)
+                    with self.assertRaisesRegex(IndexIntegrityError, "current/retained.*qualifications"):
+                        experiment.replace_source(root, OwnerContentDelta(removed_current=(current[3],), added_current=(mismatched,)))
+                    # Once the first update has happened, replaying its exact
+                    # old-current removal cannot silently select it again.
+                    with self.assertRaisesRegex(IndexIntegrityError, "preimage"):
+                        experiment.replace_source(root, deltas[-1][2])
                     self.assertEqual(_layout_totals(connection), (retained_objects, retained_bytes))
+
+                    # Authenticated equivalent vector encodings are valid old
+                    # preimages. A stored bool masquerading as integer offset
+                    # is NOT equivalent, even where Python equality says so.
+                    for fault in ("absolute", "compact", "bool"):
+                        connection.execute("SAVEPOINT source_update_encoding")
+                        try:
+                            with experiment._operation():
+                                original_roots = experiment._roots(root)
+                                owner = (PROJECT, MISSION, "root", "context", current[3].identity)
+                                identity = owner + (current[3].revision,)
+                                binding = experiment._get(original_roots["occurrences"], experiment._scope("occurrences"), identity)
+                                facts = experiment._map_values(binding, owner)
+                                key = ("id", "c") if fault == "bool" else ("content", "a")
+                                scope = ("lexical", *owner[:2], "current_at_cut", *owner[2:4], *key)
+                                positions = experiment._vector_positions(facts[key], scope, binding["lengths"][key[0]])
+                                if fault == "compact":
+                                    runs = []
+                                    for before, after in pairwise(positions):
+                                        gap = after - before
+                                        if runs and runs[-1][0] == gap:
+                                            runs[-1][1] += 1
+                                        else:
+                                            runs.append([gap, 1])
+                                    alternate = {"first": positions[0], "count": len(positions), "gaps": runs}
+                                else:
+                                    alternate = {"positions": list(positions)}
+                                    if fault == "bool":
+                                        self.assertEqual(positions[0], 0)
+                                        alternate["positions"][0] = False
+                                changed_map = experiment._tree(experiment._map_scope(owner),
+                                    ((found, alternate if found == key else value) for found, value in facts.items()))
+                                changed_binding = {**binding, "map": changed_map}
+                                changed_occurrences = experiment._edit(original_roots["occurrences"], experiment._scope("occurrences"),
+                                    {identity: (binding, changed_binding)})
+                                altered_root = experiment._commit(experiment._edit(root, experiment._ROOT,
+                                    {("occurrences",): (original_roots["occurrences"], changed_occurrences)}))
+                            changes_before = connection.total_changes
+                            if fault == "bool":
+                                with self.assertRaisesRegex(IndexIntegrityError, "preimage.*positions"):
+                                    experiment.replace_source(altered_root, same_delta)
+                                self.assertEqual(connection.total_changes, changes_before)
+                            else:
+                                canonical_root = experiment.replace_source(altered_root, same_delta)
+                                assert_relation(experiment, canonical_root, expected[-1], qualified_sources(*cuts[-1]))
+                                assert_relation(experiment, altered_root, expected[-1], qualified_sources(*cuts[-1]))
+                            self.assertEqual((experiment._cache, experiment._pending, experiment._depth), ({}, {}, 0))
+                        finally:
+                            connection.execute("ROLLBACK TO source_update_encoding")
+                            connection.execute("RELEASE source_update_encoding")
+                    self.assertEqual(_layout_totals(connection), (retained_objects, retained_bytes))
+                    connection.execute("SAVEPOINT source_update_failure")
+                    try:
+                        stored_before = connection.total_changes
+                        original_store = packed._store
+
+                        def interrupted_update_store(kind, **payload):
+                            digest = original_store(kind, **payload)
+                            if connection.total_changes > stored_before:
+                                raise RuntimeError("injected source-update persistence failure")
+                            return digest
+
+                        failed_source = source(3, 41, current[3].fields["root"]["content"] + " failure sentinel")
+                        with mock.patch.object(packed, "_store", new=interrupted_update_store):
+                            with self.assertRaisesRegex(RuntimeError, "source-update persistence"):
+                                experiment.replace_source(root, OwnerContentDelta(removed_current=(current[3],),
+                                    added_current=(failed_source,), added_retained=(failed_source,)))
+                        self.assertGreater(connection.total_changes, stored_before)
+                        self.assertTrue(connection.in_transaction)
+                        self.assertEqual((experiment._cache, experiment._pending, experiment._depth), ({}, {}, 0))
+                    finally:
+                        connection.execute("ROLLBACK TO source_update_failure")
+                        connection.execute("RELEASE source_update_failure")
+                    self.assertEqual(_layout_totals(connection), (retained_objects, retained_bytes))
+                    reuse.update(direct_source_preimages_verified=1, alternate_vector_preimages_verified=1,
+                                 duplicate_and_replay_refusal_verified=1, pending_capture_before_graph_verified=1,
+                                 source_update_caller_rollback_verified=1)
 
                     # Metadata-only replacement at an existing retained key:
                     # the exact qualifications change, but field maps and
                     # presence events are byte-identical. Then insert revision
                     # 9 out of order, proving actual gapped inventory handling.
                     selected = replace(initial[3], selected_at_commit=23, retired_at_commit=24)
-                    selected_entries = tuple(source_entries(selected, "retained_history"))
                     metadata_root, metadata_cost = measure(lambda: experiment.replace_source(root,
-                        tuple(source_entries(initial[3], "retained_history")), selected_entries))
+                        OwnerContentDelta(removed_retained=(initial[3],), added_retained=(selected,))))
                     with experiment._operation():
                         before_roots, after_roots = experiment._roots(root), experiment._roots(metadata_root)
                         self.assertEqual(before_roots["events"], after_roots["events"])
@@ -2811,7 +2921,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                     adjusted = tuple(selected if item == initial[3] else item for item in retained)
                     assert_relation(experiment, metadata_root, all_entries(current, adjusted), qualified_sources(current, adjusted))
                     middle = source(3, 9, "abcde qzx wrong positional abc--bcd--cde")
-                    middle_root = experiment.replace_source(metadata_root, (), tuple(source_entries(middle, "retained_history")))
+                    middle_root = experiment.replace_source(metadata_root, OwnerContentDelta(added_retained=(middle,)))
                     with experiment._operation():
                         old_events = experiment._roots(metadata_root)["events"]
                         new_events = experiment._roots(middle_root)["events"]
@@ -2834,7 +2944,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                     # A pure positional decoy contains every trigram but not
                     # the substring. This uses source-owned expected strings.
                     decoy = source(4, 3, "abc--bcd--cde")
-                    decoy_root = experiment.replace_source(middle_root, (), tuple(source_entries(decoy, "retained_history")))
+                    decoy_root = experiment.replace_source(middle_root, OwnerContentDelta(added_retained=(decoy,)))
                     decoy_cut = (tuple(current), middle_cut[1] + (decoy,))
                     query(experiment, decoy_root, decoy_cut, "retained_history", "root", "abcde")
                     assert_relation(experiment, decoy_root, all_entries(*decoy_cut), qualified_sources(*decoy_cut))
@@ -2848,25 +2958,23 @@ class OwnerContentIndexTests(unittest.TestCase):
                         hashlib.sha256(canonical_json_bytes(empty_document)).hexdigest(), 25, empty_document,
                         {variant: {field: "" for field in index_module.SEARCH_FIELDS}
                          for variant in ("root", "delegated")}, selected_at_commit=25)
-                    empty_root = experiment.replace_source(root, tuple(source_entries(current[3], "current_at_cut")),
-                        tuple(chain(source_entries(empty, "current_at_cut"), source_entries(empty, "retained_history"))))
+                    empty_root = experiment.replace_source(root, OwnerContentDelta(removed_current=(current[3],),
+                        added_current=(empty,), added_retained=(empty,)))
                     empty_current = tuple(empty if item == current[3] else item for item in current)
                     assert_relation(experiment, empty_root, all_entries(empty_current, (*retained, empty)),
                                     qualified_sources(empty_current, (*retained, empty)))
                     restored = source(3, 31, "abcde qzx")
-                    restored_root = experiment.replace_source(empty_root, tuple(source_entries(empty, "current_at_cut")),
-                        tuple(chain(source_entries(restored, "current_at_cut"), source_entries(restored, "retained_history"))))
+                    restored_root = experiment.replace_source(empty_root, OwnerContentDelta(removed_current=(empty,),
+                        added_current=(restored,), added_retained=(restored,)))
                     restored_current = tuple(restored if item == empty else item for item in empty_current)
                     restored_cut = (restored_current, (*retained, empty, restored))
                     assert_relation(experiment, restored_root, all_entries(*restored_cut), qualified_sources(*restored_cut))
                     query(experiment, restored_root, restored_cut, "retained_history", "root", "abcde")
-                    removed_middle_root = experiment.replace_source(middle_root,
-                        tuple(source_entries(middle, "retained_history")), ())
+                    removed_middle_root = experiment.replace_source(middle_root, OwnerContentDelta(removed_retained=(middle,)))
                     assert_relation(experiment, removed_middle_root, all_entries(current, adjusted), qualified_sources(current, adjusted))
                     retired = replace(restored, retired_at_commit=35)
-                    retired_root = experiment.replace_source(restored_root,
-                        tuple(chain(source_entries(restored, "current_at_cut"), source_entries(restored, "retained_history"))),
-                        tuple(source_entries(retired, "retained_history")))
+                    retired_root = experiment.replace_source(restored_root, OwnerContentDelta(
+                        removed_current=(restored,), removed_retained=(restored,), added_retained=(retired,)))
                     retired_cut = (tuple(item for item in restored_current if item != restored), (*retained, empty, retired))
                     assert_relation(experiment, retired_root, all_entries(*retired_cut), qualified_sources(*retired_cut))
                     query(experiment, retired_root, retired_cut, "current_at_cut", "root", "qzx")
@@ -2912,12 +3020,11 @@ class OwnerContentIndexTests(unittest.TestCase):
                         "trust_class": "custody_descriptor", "completeness": "descriptor"}
                     captures = capture_source_projections(project_id=PROJECT, capture=capture, origin_commit=2,
                         root_descriptor=descriptor, projection_commit=3)
-                    capture_root = experiment.replace_source(root, (), all_entries(captures, captures))
+                    capture_root = experiment.replace_source(root, OwnerContentDelta(added_current=captures, added_retained=captures))
                     newer = capture_source_projections(project_id=PROJECT, capture=capture, origin_commit=2,
                         root_descriptor={**descriptor, "pending_state": "fully_covered"}, projection_commit=9)[1]
-                    capture_changed = experiment.replace_source(capture_root,
-                        tuple(source_entries(captures[1], "current_at_cut")),
-                        tuple(chain(source_entries(newer, "current_at_cut"), source_entries(newer, "retained_history"))))
+                    capture_changed = experiment.replace_source(capture_root, OwnerContentDelta(
+                        removed_current=(captures[1],), added_current=(newer,), added_retained=(newer,)))
                     for variant, revision in (("delegated", 0), ("root", 9)):
                         directory = ("lexical", PROJECT, MISSION, "current_at_cut", variant, "capture", "id")
                         page, _more = _LayoutSearchDiscriminator(experiment, capture_changed).page(directory, "capture", 1)
@@ -2931,6 +3038,12 @@ class OwnerContentIndexTests(unittest.TestCase):
                                     qualified_sources(*cuts[-1]) + qualified_sources((captures[0], newer), (*captures, newer)))
                     capture_inventory = qualified_sources((captures[0], newer), (*captures, newer))
                     capture_entries = all_entries((captures[0], newer), (*captures, newer))
+                    bad_capture = replace(newer, inventory_metadata={"capture_descriptor": {
+                        **newer.inventory_metadata["capture_descriptor"], "pending_state": "current_pending"}})
+                    capture_extent = _layout_totals(connection)
+                    with self.assertRaisesRegex(IndexIntegrityError, "preimage.*qualifications"):
+                        experiment.replace_source(capture_changed, OwnerContentDelta(removed_current=(bad_capture,)))
+                    self.assertEqual(_layout_totals(connection), capture_extent)
                     capture_bulk = source_build(reversed(capture_inventory))
                     self.assertEqual(experiment.bootstrap_buffers["logical_memberships"], len(capture_entries))
                     assert_relation(experiment, capture_bulk, capture_entries, capture_inventory)
@@ -5620,10 +5733,10 @@ class OwnerContentIndexTests(unittest.TestCase):
             "Page bounds are payload JSON, not envelopes/RSS. Mode6 derived maps share the128-entry/2MiB LRU with summary/scope rechecks and over-budget refusal. Bootstrap spills rows/level frontiers and writes final pages transactionally; tail peaks are PER active frame, overflow can nest frames. One source group/largest value still materializes. Other builders/deltas remain materialized; audit disk sorting adds IO. Default envelopes are checked independently.",
             "Oversized values have authenticated chunk trees; arbitrary oversized routing keys, a streaming production builder and crash/restart behavior are not qualified.",
             "Mutations persist only reachable staged objects; occurrence bootstrap writes final pages under caller rollback, with no full pending graph. Its packed bulk shape may differ from prior incremental bootstrap. Direct-inline zero-staging and tree-path byte oracles remain; transient encodings are charged. Categories classify whole objects; compare totals. Vector chunks remain overflow. Transition costs use the existing object union.",
-            "Revision/source fanout is unchanged in modes0-5; occurrence6 factors revision qualifications/length and owner-local lexical maps. Current/retained inverse reads and root/delegated heads remain separate. Audit strictly inserts actual rows without dedup, rejects ordinary lexical storage and separately checks inventories/inverses; independent source comparison stays external. Explicit deltas/largest maps/vectors still materialize. Query seeks never walk from revision1. Compact cutoff remains experimental.",
+            "Modes0-5 retain Posting deltas;6 accepts OwnerContentDelta sources, checks old qualified fields against authenticated maps and shares no prepared oracle with audit. No expanded update fallback remains. Current/retained inventories and Capture descriptors stay exact; presence is once/source. Largest maps/vectors and explicit source deltas still materialize. Audit rejects ordinary lexical storage and checks inventories/inverses separately. Query seeks never walk from revision1.",
             "Length-only refers to the lexical positions/length payload; revision/source bindings may also change in those memberships. Census work is outside timed phases.",
             "Point, negative and successor reads authenticate routed cells and direct child summaries; complete source relation and old roots are separately compared.",
-            "Qualifications/full Posting validation remain exact. Compact bounds precede expansion. Writers keep complete small posting leaves inline; readers accept equivalent authenticated outer overflow only within the same decoded scope/count/order/byte bound, and equivalent absolute vectors without optimality proof. Positions still materialize. Custody, public queries, migration and production atomicity remain unqualified.",
+            "Outward Posting validation and source-qualified meaning remain exact. Compact bounds precede expansion. Writers keep small leaves inline; readers accept equivalent authenticated overflow within the same decoded scope/count/order/byte bound, and equivalent absolute vectors without optimality proof. Source preimages check typed offsets, not encoded equality. Positions still materialize. Custody, public queries, migration and production atomicity remain unqualified.",
             "New encoded bytes count retained object JSON, not SQLite pages/WAL, scratch, physical IO or RSS; single-run instrumentation affects elapsed time.",
             "Object loads count authenticated persisted decodes; SELECTs also include collision probes, not scratch SQL. Page/source/vector authentication has unique/repeated digest and hash counters. Vector overflow reads remain page loads; full per-membership validation is preserved on cache hits.",
             "Object-encoding hashes include transient candidate pages and already-existing content, not just newly persisted objects. Other hashes include overflow payload digests. Attribution sets/wrappers add instrumentation cost; compare within this run, not timing against earlier controls.",

@@ -607,6 +607,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
         def keyed_sources(inventory):
             result = {}
             for scope, source in inventory:
+                self.assertIn(scope, ("current_at_cut", "retained_history"))
                 key = (scope, source.project_id, source.mission_id, source.kind, source.identity,
                        source.revision, source.origin_commit, tuple(sorted(source.fields)))
                 self.assertNotIn(key, result)
@@ -617,13 +618,20 @@ class IndexDevelopmentControlTests(unittest.TestCase):
             old, new = keyed_sources(left), keyed_sources(right)
             removed_sources = [value for key, value in old.items() if key not in new or new[key] != value]
             added_sources = [value for key, value in new.items() if key not in old or old[key] != value]
-            return tuple(entries(removed_sources)), tuple(entries(added_sources)), len(removed_sources), len(added_sources)
+            if occurrence_factoring:
+                delta = access_module.OwnerContentDelta(
+                    removed_current=tuple(source for scope, source in removed_sources if scope == "current_at_cut"),
+                    removed_retained=tuple(source for scope, source in removed_sources if scope == "retained_history"),
+                    added_current=tuple(source for scope, source in added_sources if scope == "current_at_cut"),
+                    added_retained=tuple(source for scope, source in added_sources if scope == "retained_history"),
+                )
+            else:
+                delta = tuple(entries(removed_sources)), tuple(entries(added_sources))
+            return delta, len(removed_sources), len(added_sources)
 
         report(6, 0, 1)
-        (removals, additions, removed_sources, added_sources), preparation = self._phase(prepare_delta)
-        self.assertGreater(len(removals), 0)
-        self.assertGreater(len(additions), len(removals))
-        removed_memberships, added_memberships = len(removals), len(additions)
+        (initial_delta, removed_sources, added_sources), preparation = self._phase(prepare_delta)
+        self.assertGreater(removed_sources, 0)
         report(6, 1, 1)
 
         def delta_census(removed, added):
@@ -680,6 +688,33 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                     counts["equal_vector_changed_field_length"] += int(equal and prior.field_length != following.field_length)
                 result["position_vectors"] = dict(counts)
             return result
+
+        def diagnose_delta(delta):
+            # Expanded lexical tuples serve the retained diagnostic census,
+            # never the occurrence candidate's mutation input. Report their
+            # entire cost separately and release them before later phases.
+            expansion_cost = None
+            if isinstance(delta, access_module.OwnerContentDelta):
+                def expand():
+                    removed = ((scope, source) for scope, sources in (
+                        ("current_at_cut", delta.removed_current),
+                        ("retained_history", delta.removed_retained)) for source in sources)
+                    added = ((scope, source) for scope, sources in (
+                        ("retained_history", delta.added_retained),
+                        ("current_at_cut", delta.added_current)) for source in sources)
+                    return tuple(entries(removed)), tuple(entries(added))
+                (removed, added), expansion_cost = self._phase(expand)
+            else:
+                removed, added = delta
+            counts = len(removed), len(added)
+            if continuations:
+                if position_census:
+                    census, census_cost = self._phase(lambda: delta_census(removed, added))
+                else:
+                    census, census_cost = delta_census(removed, added), None
+            else:
+                census = census_cost = None
+            return (*counts, census, census_cost, expansion_cost)
 
         def audit(layout, root, inventory, components):
             if isinstance(layout, layout_fixture._OccurrenceRangeDiscriminator):
@@ -810,9 +845,14 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 counts[category + "_objects"] += 1
                 counts[category + "_encoded_bytes"] += len(canonical_json_bytes(body))
 
-            def measure_update(layout, root, removed, added):
+            def measure_update(layout, root, delta):
+                def apply_delta():
+                    if isinstance(layout, layout_fixture._OccurrenceRangeDiscriminator):
+                        self.assertIsInstance(delta, access_module.OwnerContentDelta)
+                        return layout.replace_source(root, delta)
+                    return layout.replace_source(root, *delta)
                 if not multiway_only:
-                    return measure(lambda: layout.replace_source(root, removed, added), classify=True)
+                    return measure(apply_delta, classify=True)
                 boundary = target.execute("SELECT COALESCE(MAX(rowid),0) FROM packed_posting_experiment").fetchone()[0]
                 loaded, persisted = Counter(), Counter()
 
@@ -823,7 +863,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                         affected_page_counts(body, loaded)
                         return body
                     with mock.patch.object(packed, "_load", new=observed_load):
-                        return layout.replace_source(root, removed, added)
+                        return apply_delta()
 
                 changed, costs = measure(update, classify=True)
                 # Classification scans only newly inserted immutable objects,
@@ -874,14 +914,14 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                         before_count, costs["before_source_audit"] = measure_audit(layout, root, before_inventory)
                     report(7, 1, 1)
                     report(8, 0, 3)
-                    changed_root, costs["update"] = measure_update(layout, root, removals, additions)
+                    changed_root, costs["update"] = measure_update(layout, root, initial_delta)
                     changed_extent = extent()
+                    (removed_memberships, added_memberships, initial_census,
+                     initial_census_cost, initial_expansion_cost) = diagnose_delta(initial_delta)
+                    self.assertGreater(removed_memberships, 0)
+                    self.assertGreater(added_memberships, removed_memberships)
                     if continuations:
                         after_count = before_count - removed_memberships + added_memberships
-                        if position_census:
-                            initial_census, initial_census_cost = self._phase(lambda: delta_census(removals, additions))
-                        else:
-                            initial_census, initial_census_cost = delta_census(removals, additions), None
                     else:
                         after_count, costs["after_source_audit"] = measure_audit(layout, changed_root, after_inventory)
                         old_count, costs["old_root_source_audit"] = measure_audit(layout, root, before_inventory)
@@ -891,31 +931,29 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                         # No later layout needs this exact shared input. Keep
                         # only its numeric census/counts, not completed dense
                         # position tuples through later updates and audits.
-                        del removals, additions
+                        del initial_delta
                     report(8, 1, 3)
                     successive_updates, old_roots = [], [(root, before_inventory, before_cut, before_count)]
                     latest_root, latest_inventory, latest_cut, latest_count = changed_root, after_inventory, after_cut, after_count
                     for update_number, (next_cut, next_inventory) in enumerate(continuations, 2):
                         old_roots.append((latest_root, latest_inventory, latest_cut, latest_count))
-                        (removed, added, removed_count, added_count), delta_cost = self._phase(
+                        (next_delta, removed_count, added_count), delta_cost = self._phase(
                             lambda: prepare_delta(latest_inventory, next_inventory))
-                        next_root, update_cost = measure_update(layout, latest_root, removed, added)
-                        next_count = latest_count - len(removed) + len(added)
-                        if position_census:
-                            census, census_cost = self._phase(lambda: delta_census(removed, added))
-                        else:
-                            census, census_cost = delta_census(removed, added), None
+                        next_root, update_cost = measure_update(layout, latest_root, next_delta)
+                        (removed_size, added_size, census, census_cost, expansion_cost) = diagnose_delta(next_delta)
+                        next_count = latest_count - removed_size + added_size
                         successive_updates.append({
                             "before_cut": latest_cut, "after_cut": next_cut,
                             "before_sources": len(latest_inventory), "after_sources": len(next_inventory),
                             "before_memberships": latest_count, "after_memberships": next_count,
                             "removed_sources": removed_count, "added_sources": added_count,
-                            "removed_memberships": len(removed), "added_memberships": len(added),
+                            "removed_memberships": removed_size, "added_memberships": added_size,
                             "source_delta_preparation": delta_cost, "update": update_cost,
                             "extent": extent(), "current_delta_census": census,
+                            **({"diagnostic_delta_expansion": expansion_cost} if expansion_cost is not None else {}),
                             **({"position_census_work": census_cost} if position_census else {}),
                         })
-                        del removed, added
+                        del next_delta
                         latest_root, latest_inventory, latest_cut, latest_count = next_root, next_inventory, next_cut, next_count
                         report(8, update_number, 3)
                     post_update_cut_audits = []
@@ -993,6 +1031,8 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                            "independent_relation_equal": 1, "old_root_equal": 1,
                            "phases": costs, "query_measurements_available": int(bool(variant)),
                            "extents": {"after_build": initial_extent, "after_update": changed_extent}}
+                    if initial_expansion_cost is not None:
+                        row["initial_diagnostic_delta_expansion"] = initial_expansion_cost
                     if variant:
                         self.assertEqual((ranges._cache, ranges._pending, ranges._depth), ({}, {}, 0))
                         row.update(queries=query_costs, query_page_local_reuse=1,
@@ -2110,7 +2150,9 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
              if occurrence_control else "Only compact external4 and compact inline-leaf5 run, sequentially over identical inputs in separate scratch databases. No rejected control or legacy Store history is constructed."),
             f"Four exact roots are independently source-audited after later writes. Both projections/scopes preserve full Posting meaning, and{len(query_cases)} source-derived query cases traverse all advancing pages without writes.",
             "Audit components separate source derivation/sort, ordered source-plus-graph comparison and cleanup. Comparison includes source decoding and equality, not isolated graph IO.",
-            "Source validation/projection and delta preparation are separately measured. Candidate build/audit includes source-to-posting work; update cost includes only application of its explicit qualified delta.",
+            ("Occurrence build/audit/update use qualified sources directly. Diagnostic Posting expansion follows each measured update and is reported separately; census and total fixture costs still include it."
+             if occurrence_control else
+             "Source projection and delta preparation are separate. Candidate build/audit includes source-to-Posting work; update cost includes only application of the explicit Posting delta."),
             "No Store checkpoint/copy occurs. Retained encoded JSON, SQLite/database/journal extents and process counters have distinct meanings; savepoint extents are not durable Store growth.",
             ("Encode hashes include transient work. Existing legacy category labels do not identify new occurrence/map roles; total encoded objects/bytes and actual query/audit costs are the comparison."
              if occurrence_control else "Encode hash counters include transient staged work, not just persisted objects. Inline payloads count as directory bytes; compare total objects/bytes as well as categories."),
@@ -2283,7 +2325,7 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
             "comparison_observations": [comparison], "total_elapsed_seconds": time.perf_counter() - started,
         }], "limits": [
             "One explicit 1MiB individual-account synthetic Context control; raw unittest discovery includes it. Account, document and projected current/retained extents differ. Not the earlier Store result or full-growth qualification.",
-            "The Context owner validates semantic records; real projectors and source_entries derive all memberships. Synthetic origin/cut/selection numbers are not authenticated Store history or grants.",
+            "The Context owner validates semantic records; real projectors derive qualified source fields. Separate source_entries diagnostics count the same logical relation. Synthetic origins/cuts/selections are not authenticated Store history or grants.",
             "No Store is constructed, published, checkpointed or copied. Temporary-directory setup, source projection and candidate phases are separate; zero copy counters describe absent operations.",
             "Only occurrence variant6 runs: owner-local field maps, current heads and retained presence events. Prior comparison arms are not rerun; no cross-shape timing ratio or production-format selection is claimed.",
             "Unrelated sorts before used in both canonical projections. Equal-length correction, later append and deliberate pre-run insertion separate source rekey, field-length change and absolute-position translation.",
@@ -2291,11 +2333,11 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
             "Qualifications and unchanged treatment/context fields are exact source assertions; index membership never replaces source authority or mathematical validity.",
             "Position census counts current lexical memberships, offsets and canonical absolute-vector bytes, not unique vectors or physical allocations. Equality and nonzero constant translation are distinct.",
             "The compact codec changes only lossless representation and still reconstructs complete positions. Sparse/tiny/grammar/corruption checks belong to the existing codec test owner, not this cost fixture.",
-            "Writer externalizes positions above page/3 and uses compact only when smaller. Source-shaped bootstrap and independent audit derive their own qualified source maps; actual incremental updates still consume complete Posting deltas.",
+            "Writer externalizes positions above page/3 and uses compact only when smaller. Bootstrap, updates and independent audit derive qualified source maps. Update preimages retain exact source and typed-position checks, not digest-only trust.",
             "Encoded extents are retained experimental JSON inside uncommitted savepoints, not durable SQLite/WAL/checkpoint growth. Database/journal extents and phase resource counters remain separate.",
             "Hash calls/bytes include authentication and transient encodings, not just persisted writes. Overflow categories include every overflow use, not position vectors alone.",
             "Instrumented elapsed and process CPU observations are diagnostic, not an accepted SLO. Smaller retained bytes with material CPU regression does not authorize candidate promotion.",
-            "Process peak RSS is lifetime high water, not phase allocation or bounded decode memory. Source text/maps/vectors/deltas remain materialized; completed deltas are released after their numeric census, but the first delta exists during bootstrap.",
+            "Process peak RSS is lifetime high water, not phase allocation or bounded decode memory. Source maps/vectors still materialize. Expanded diagnostic deltas run after measured updates, are timed separately and released after their census; their cost remains in total fixture time.",
             "Page/cache bounds are unchanged. Source extent sums exact projected fields, not physical deduplication or allocation. Reused-target SQL/VM counters omit that connection; physical object counters cover it. OS warming is not isolated.",
             "One build, three updates, four independent exact-cut audits and thirteen qualified queries use six truthful progress phases. Semantic divergence fails; costs require explicit interpretation, not an automatic savings gate.",
         ]}, sort_keys=True), flush=True)
