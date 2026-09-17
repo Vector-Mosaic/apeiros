@@ -623,6 +623,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
         (removals, additions, removed_sources, added_sources), preparation = self._phase(prepare_delta)
         self.assertGreater(len(removals), 0)
         self.assertGreater(len(additions), len(removals))
+        removed_memberships, added_memberships = len(removals), len(additions)
         report(6, 1, 1)
 
         def delta_census(removed, added):
@@ -841,8 +842,8 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                            {"inline": 1, "oversized_exact": 3, "oversized_compact": 4}[position_mode])
                 selected_layouts = ((variant, ranges),)
             else:
-                selected_layouts = ((1, ranges),) if multiway_only else enumerate((packed, ranges))
-            for variant, layout in selected_layouts:
+                selected_layouts = ((1, ranges),) if multiway_only else tuple(enumerate((packed, ranges)))
+            for layout_number, (variant, layout) in enumerate(selected_layouts):
                 target.execute("SAVEPOINT layout_control")
                 try:
                     costs, query_costs = {}, {}
@@ -876,12 +877,21 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                     changed_root, costs["update"] = measure_update(layout, root, removals, additions)
                     changed_extent = extent()
                     if continuations:
-                        after_count = before_count - len(removals) + len(additions)
+                        after_count = before_count - removed_memberships + added_memberships
+                        if position_census:
+                            initial_census, initial_census_cost = self._phase(lambda: delta_census(removals, additions))
+                        else:
+                            initial_census, initial_census_cost = delta_census(removals, additions), None
                     else:
                         after_count, costs["after_source_audit"] = measure_audit(layout, changed_root, after_inventory)
                         old_count, costs["old_root_source_audit"] = measure_audit(layout, root, before_inventory)
                         self.assertEqual(old_count, before_count)
-                    self.assertEqual(after_count, before_count - len(removals) + len(additions))
+                    self.assertEqual(after_count, before_count - removed_memberships + added_memberships)
+                    if layout_number == len(selected_layouts) - 1:
+                        # No later layout needs this exact shared input. Keep
+                        # only its numeric census/counts, not completed dense
+                        # position tuples through later updates and audits.
+                        del removals, additions
                     report(8, 1, 3)
                     successive_updates, old_roots = [], [(root, before_inventory, before_cut, before_count)]
                     latest_root, latest_inventory, latest_cut, latest_count = changed_root, after_inventory, after_cut, after_count
@@ -905,6 +915,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                             "extent": extent(), "current_delta_census": census,
                             **({"position_census_work": census_cost} if position_census else {}),
                         })
+                        del removed, added
                         latest_root, latest_inventory, latest_cut, latest_count = next_root, next_inventory, next_cut, next_count
                         report(8, update_number, 3)
                     post_update_cut_audits = []
@@ -978,7 +989,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                            "before_sources": len(before_inventory), "after_sources": len(after_inventory),
                            "before_memberships": before_count, "after_memberships": after_count,
                            "removed_sources": removed_sources, "added_sources": added_sources,
-                           "removed_memberships": len(removals), "added_memberships": len(additions),
+                           "removed_memberships": removed_memberships, "added_memberships": added_memberships,
                            "independent_relation_equal": 1, "old_root_equal": 1,
                            "phases": costs, "query_measurements_available": int(bool(variant)),
                            "extents": {"after_build": initial_extent, "after_update": changed_extent}}
@@ -992,12 +1003,9 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                     if continuations:
                         row.update(successive_updates=successive_updates, post_update_cut_audits=post_update_cut_audits,
                                    final_cut=latest_cut, final_memberships=latest_count,
-                                   initial_current_delta_census={})
+                                   initial_current_delta_census=initial_census)
                         if position_census:
-                            census, census_cost = self._phase(lambda: delta_census(removals, additions))
-                            row.update(initial_current_delta_census=census, initial_position_census_work=census_cost)
-                        else:
-                            row["initial_current_delta_census"] = delta_census(removals, additions)
+                            row["initial_position_census_work"] = initial_census_cost
                     rows.append(row)
                 finally:
                     target.execute("ROLLBACK TO layout_control")
@@ -2121,10 +2129,10 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
         """One occurrence-only history-density rung; eight owners and four cuts."""
         self._projected_population_comparison(occurrence_control=True)
 
-    def test_single_64kib_context_position_codec_comparison(self):
+    def test_single_1mib_context_occurrence_comparison(self):
         """One explicit development rung; raw unittest discovery includes it."""
         started = time.perf_counter()
-        size, marker, shift = 64 * 1024, "POSITION-RUN:", "offset-marker "
+        size, marker, shift = 1024 * 1024, "POSITION-RUN:", "offset-marker "
         run = "x" * (size - len(marker))
         account = marker + run
         first_selected, second_selected = "selected-term-a", "selected-term-b"
@@ -2187,6 +2195,13 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
                     self.assertNotEqual(source.payload_digest, sources[-1].payload_digest)
                 sources.append(source)
                 summaries.append(summary)
+            retained_bytes = 0
+            for summary in summaries:
+                current_bytes = summary["root_projected_utf8_bytes"] + summary["delegated_projected_utf8_bytes"]
+                retained_bytes += current_bytes
+                summary.update(current_projected_utf8_bytes=current_bytes,
+                               retained_projected_utf8_bytes=retained_bytes,
+                               current_and_retained_projected_utf8_bytes=current_bytes + retained_bytes)
             for variant in ("root", "delegated"):
                 lengths = [summary[variant + "_casefolded_content_length"] for summary in summaries]
                 offsets = [summary[variant + "_dense_run_start"] for summary in summaries]
@@ -2220,90 +2235,69 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
             ("absent_final", "missing-position-marker-9071", "retained_history", "delegated", 4),
             ("unicode_casefold", "STRASSE", "current_at_cut", "root", 4),
         )
-        layouts, preparations, comparisons = [], [], []
-        for phase, (mode, inline_leaves) in enumerate((
-            ("inline", False), ("oversized_exact", False),
-            ("oversized_compact", False), ("oversized_compact", True),
-        ), 1):
-            self._report_fixture_progress(phase, 0, 1)
-            comparison_started = time.perf_counter()
-            rows, preparation = self._compare_retained_source_layouts(
-                inventories[0], inventories[1], 1, 2,
-                continuations=((3, inventories[2]), (4, inventories[3])),
-                position_mode=mode, selected_queries=query_cases, position_census=True,
-                inline_posting_leaves=inline_leaves,
-            )
-            comparison_elapsed = time.perf_counter() - comparison_started
-            self.assertEqual(len(rows), 1)
-            row = rows[0]
-            self.assertEqual(row["variant"], (1, 3, 4, 5)[phase - 1])
-            self.assertEqual([audit["source_cut"] for audit in row["post_update_cut_audits"]], [1, 2, 3, 4])
-            censuses = [row["initial_current_delta_census"]] + [item["current_delta_census"] for item in row["successive_updates"]]
-            self.assertGreaterEqual(censuses[0]["position_vectors"]["oversized_exact_vector_equal"], 2)
-            self.assertGreaterEqual(censuses[1]["position_vectors"]["oversized_exact_vector_equal"], 2)
-            self.assertGreater(censuses[1]["position_vectors"]["equal_vector_changed_field_length"], 0)
-            self.assertGreaterEqual(censuses[2]["position_vectors"]["oversized_constant_translation_nonzero"], 2)
-            self.assertEqual(row["queries"]["old_root_shift_absent"]["returned_items"], 0)
-            self.assertEqual(row["queries"]["dense_final_retained_root"]["returned_items"], 4)
-            self.assertEqual(row["queries"]["dense_final_retained_delegated"]["returned_items"], 4)
-            self.assertEqual(row["queries"]["dense_final_retained_root"]["pages"], 2)
-            updates = [row["phases"]["update"]] + [item["update"] for item in row["successive_updates"]]
-            comparison = {
-                "variant": row["variant"], "total_comparison_elapsed_seconds": comparison_elapsed,
-                "build_elapsed_seconds": row["phases"]["build"]["physical"]["elapsed_seconds"],
-                "all_updates_elapsed_seconds": sum(item["physical"]["elapsed_seconds"] for item in updates),
-                "all_queries_elapsed_seconds": sum(item["physical"]["elapsed_seconds"] for item in row["queries"].values()),
-                "all_audits_elapsed_seconds": sum(item["audit"]["physical"]["elapsed_seconds"] for item in row["post_update_cut_audits"]),
-                "all_updates_new_encoded_bytes": sum(item["physical"]["new_encoded_bytes"] for item in updates),
-                "final_retained_encoded_bytes": row["successive_updates"][-1]["extent"]["encoded_bytes"],
-            }
-            if all("user_cpu_seconds_delta" in item["work"]["process_resources"] for item in updates):
-                comparison["all_updates_user_cpu_seconds"] = sum(item["work"]["process_resources"]["user_cpu_seconds_delta"] for item in updates)
-            comparison["update_cpu_available"] = int("all_updates_user_cpu_seconds" in comparison)
-            layouts.append(row)
-            preparations.append({"variant": row["variant"], "initial_delta_preparation": preparation})
-            comparisons.append(comparison)
-            self._report_fixture_progress(phase, 1, 1)
-        self.assertEqual([row["initial_current_delta_census"] for row in layouts], [layouts[0]["initial_current_delta_census"]] * len(layouts))
-        successive_censuses = [[item["current_delta_census"] for item in row["successive_updates"]] for row in layouts]
-        self.assertEqual(successive_censuses, [successive_censuses[0]] * len(layouts))
-        for comparison in comparisons:
-            baseline = comparisons[0]
-            for metric in ("final_retained_encoded_bytes", "all_updates_new_encoded_bytes",
-                           "all_updates_elapsed_seconds", "all_queries_elapsed_seconds"):
-                comparison[metric + "_relative_to_inline"] = comparison[metric] / baseline[metric]
-                comparison[metric + "_below_inline"] = int(comparison[metric] < baseline[metric])
-                comparison[metric + "_relative_to_external_compact"] = comparison[metric] / comparisons[2][metric]
-            if (comparison["update_cpu_available"] and baseline["update_cpu_available"]
-                    and baseline["all_updates_user_cpu_seconds"] > 0):
-                comparison["update_cpu_relative_to_inline"] = comparison["all_updates_user_cpu_seconds"] / baseline["all_updates_user_cpu_seconds"]
-                comparison["update_cpu_below_inline"] = int(comparison["all_updates_user_cpu_seconds"] < baseline["all_updates_user_cpu_seconds"])
+        self.assertEqual(len(query_cases), 13)
+        comparison_started = time.perf_counter()
+        layouts, preparation = self._compare_retained_source_layouts(
+            inventories[0], inventories[1], 1, 2,
+            continuations=((3, inventories[2]), (4, inventories[3])),
+            position_mode="oversized_compact", selected_queries=query_cases, position_census=True,
+            occurrence_factoring=True,
+            progress=lambda phase, completed, total: self._report_fixture_progress(phase - 5, completed, total),
+        )
+        comparison_elapsed = time.perf_counter() - comparison_started
+        self.assertEqual(len(layouts), 1)
+        row = layouts[0]
+        self.assertEqual(row["variant"], 6)
+        self.assertEqual([audit["source_cut"] for audit in row["post_update_cut_audits"]], [1, 2, 3, 4])
+        censuses = [row["initial_current_delta_census"]] + [item["current_delta_census"] for item in row["successive_updates"]]
+        self.assertGreaterEqual(censuses[0]["position_vectors"]["oversized_exact_vector_equal"], 2)
+        self.assertGreaterEqual(censuses[1]["position_vectors"]["oversized_exact_vector_equal"], 2)
+        self.assertGreater(censuses[1]["position_vectors"]["equal_vector_changed_field_length"], 0)
+        self.assertGreaterEqual(censuses[2]["position_vectors"]["oversized_constant_translation_nonzero"], 2)
+        self.assertEqual(row["queries"]["old_root_shift_absent"]["returned_items"], 0)
+        self.assertEqual(row["queries"]["dense_final_retained_root"]["returned_items"], 4)
+        self.assertEqual(row["queries"]["dense_final_retained_delegated"]["returned_items"], 4)
+        self.assertEqual(row["queries"]["dense_final_retained_root"]["pages"], 2)
+        updates = [row["phases"]["update"]] + [item["update"] for item in row["successive_updates"]]
+        comparison = {
+            "variant": row["variant"], "total_comparison_elapsed_seconds": comparison_elapsed,
+            "build_elapsed_seconds": row["phases"]["build"]["physical"]["elapsed_seconds"],
+            "all_updates_elapsed_seconds": sum(item["physical"]["elapsed_seconds"] for item in updates),
+            "all_queries_elapsed_seconds": sum(item["physical"]["elapsed_seconds"] for item in row["queries"].values()),
+            "all_audits_elapsed_seconds": sum(item["audit"]["physical"]["elapsed_seconds"] for item in row["post_update_cut_audits"]),
+            "all_updates_new_encoded_bytes": sum(item["physical"]["new_encoded_bytes"] for item in updates),
+            "final_retained_encoded_bytes": row["successive_updates"][-1]["extent"]["encoded_bytes"],
+        }
+        if all("user_cpu_seconds_delta" in item["work"]["process_resources"] for item in updates):
+            comparison["all_updates_user_cpu_seconds"] = sum(item["work"]["process_resources"]["user_cpu_seconds_delta"] for item in updates)
+        comparison["update_cpu_available"] = int("all_updates_user_cpu_seconds" in comparison)
         print("CUMULATIVE_POSITION_CODEC_CONTROL=" + json.dumps({"measurements": [{
             "owners": 1, "base_unrelated_account_utf8_bytes": size, "dense_run_codepoints": len(run), "synthetic_revisions": 4,
-            "corrections": 3, "store_setup_performed": 0, "store_publications": 0,
+            "corrections": 3, "query_cases": 13, "fixture_phase_events": 1,
+            "comparison_baseline_available": 0, "store_setup_performed": 0, "store_publications": 0,
             "checkpoint_copy_calls": 0, "copied_database_bytes": 0,
             "page_payload_bytes": 4096, "externalization_threshold_bytes": 4096 // 3,
             "temporary_directory_setup": self.setup_work,
             "source_projection_preparation": source_work, "source_cuts": summaries,
-            "layout_delta_preparations": preparations, "experimental_layouts": layouts,
-            "comparison_observations": comparisons, "total_elapsed_seconds": time.perf_counter() - started,
+            "layout_delta_preparations": [{"variant": 6, "initial_delta_preparation": preparation}], "experimental_layouts": layouts,
+            "comparison_observations": [comparison], "total_elapsed_seconds": time.perf_counter() - started,
         }], "limits": [
-            "One explicit 64KiB synthetic Context control; raw unittest discovery includes it. Not the 1MiB Store result, an 8MiB rung, production workload or full-growth qualification.",
+            "One explicit 1MiB individual-account synthetic Context control; raw unittest discovery includes it. Account, document and projected current/retained extents differ. Not the earlier Store result or full-growth qualification.",
             "The Context owner validates semantic records; real projectors and source_entries derive all memberships. Synthetic origin/cut/selection numbers are not authenticated Store history or grants.",
             "No Store is constructed, published, checkpointed or copied. Temporary-directory setup, source projection and candidate phases are separate; zero copy counters describe absent operations.",
-            "Variants1/3/4/5 are inline, oversized-exact, oversized-compact and compact with bounded small posting leaves inside directory values. Fresh per-mode databases use identical source inventories; no unconditional-sharing arm.",
+            "Only occurrence variant6 runs: owner-local field maps, current heads and retained presence events. Prior comparison arms are not rerun; no cross-shape timing ratio or production-format selection is claimed.",
             "Unrelated sorts before used in both canonical projections. Equal-length correction, later append and deliberate pre-run insertion separate source rekey, field-length change and absolute-position translation.",
             "Every root is independently source-audited after all updates. Audit components separate source derivation/sort, ordered source-plus-graph comparison and cleanup, not pure graph IO. Both scopes/projections retain exact reference, digest, origin, selection metadata and substring results with advancing pages.",
             "Qualifications and unchanged treatment/context fields are exact source assertions; index membership never replaces source authority or mathematical validity.",
             "Position census counts current lexical memberships, offsets and canonical absolute-vector bytes, not unique vectors or physical allocations. Equality and nonzero constant translation are distinct.",
             "The compact codec changes only lossless representation and still reconstructs complete positions. Sparse/tiny/grammar/corruption checks belong to the existing codec test owner, not this cost fixture.",
-            "Writer externalizes positions above page/3 and uses compact only when smaller. Variant5 additionally inlines only complete small posting values within page/3; exact scope/count/ordering and external-tree transitions remain required.",
+            "Writer externalizes positions above page/3 and uses compact only when smaller. Source-shaped bootstrap and independent audit derive their own qualified source maps; actual incremental updates still consume complete Posting deltas.",
             "Encoded extents are retained experimental JSON inside uncommitted savepoints, not durable SQLite/WAL/checkpoint growth. Database/journal extents and phase resource counters remain separate.",
             "Hash calls/bytes include authentication and transient encodings, not just persisted writes. Overflow categories include every overflow use, not position vectors alone.",
             "Instrumented elapsed and process CPU observations are diagnostic, not an accepted SLO. Smaller retained bytes with material CPU regression does not authorize candidate promotion.",
-            "Process peak RSS is lifetime high water, not phase allocation or bounded decode memory. All source inventories, sort input and full decoded position lists remain materialized fixture inputs.",
-            "Same page and operation-local cache bounds apply to each candidate. Sequential execution and OS/filesystem warming are not randomized benchmarking or physical-I/O isolation.",
-            "Numeric savings/regression flags report observations, not automatic adoption. Semantic divergence fails; missing savings or CPU regression requires explicit disposition before a larger rung or production work.",
+            "Process peak RSS is lifetime high water, not phase allocation or bounded decode memory. Source text/maps/vectors/deltas remain materialized; completed deltas are released after their numeric census, but the first delta exists during bootstrap.",
+            "Page/cache bounds are unchanged. Source extent sums exact projected fields, not physical deduplication or allocation. Reused-target SQL/VM counters omit that connection; physical object counters cover it. OS warming is not isolated.",
+            "One build, three updates, four independent exact-cut audits and thirteen qualified queries use six truthful progress phases. Semantic divergence fails; costs require explicit interpretation, not an automatic savings gate.",
         ]}, sort_keys=True), flush=True)
 
 
