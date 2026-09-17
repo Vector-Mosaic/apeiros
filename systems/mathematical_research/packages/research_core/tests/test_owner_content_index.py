@@ -11,7 +11,7 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from bisect import bisect_left, bisect_right
-from itertools import chain, pairwise, zip_longest
+from itertools import chain, groupby, pairwise, zip_longest
 from dataclasses import replace
 from enum import Enum
 from pathlib import Path
@@ -382,9 +382,11 @@ class _MultiwayRangeDiscriminator:
     """Test-only byte-packed, growing COW pages; not a production codec.
 
     Operation-local reuse is bounded by count and encoded bytes. The fixture
-    builder and explicit delta still materialize small inputs/new objects.
+    ordinary builder and explicit delta materialize small inputs/new objects;
+    the occurrence bootstrap spills ordered rows and final-page frontiers.
     Large VALUES use authenticated chunk trees; oversized routing KEYS are not
-    qualified here. Only reachable staged objects are written to SQLite.
+    qualified here. Mutations write reachable staged objects; bulk construction
+    writes final pages in the caller's transaction.
     """
 
     _OVERFLOW = ("overflow",)
@@ -405,6 +407,10 @@ class _MultiwayRangeDiscriminator:
         self._cache_bytes = 0
         self.cache_items_limit, self.cache_bytes_limit = 128, 2 * 1024 * 1024
         self.peak_cache_items = self.peak_cache_bytes = 0
+        self._bootstrap_scratch = None
+        self._bootstrap_cursors = set()
+        self._bootstrap_job = 0
+        self.bootstrap_buffers = {}
 
     @contextmanager
     def _operation(self):
@@ -438,6 +444,12 @@ class _MultiwayRangeDiscriminator:
         return value
 
     def _write(self, kind, references=(), **payload):
+        if self._bootstrap_scratch is not None:
+            # Bulk pages are final when sealed. Reuse the existing collision
+            # owner, inside the caller's transaction; never commit here.
+            self.bootstrap_buffers["pending_objects_peak"] = max(
+                self.bootstrap_buffers["pending_objects_peak"], len(self._pending))
+            return self.packed._store(kind, **payload)
         body = {"domain": self.packed._DOMAIN, "profile": PROFILE, "kind": kind, **payload}
         raw = canonical_json_bytes(body)
         digest = hashlib.sha256(raw).hexdigest()
@@ -560,22 +572,30 @@ class _MultiwayRangeDiscriminator:
             return [value["source"]] + ([value["position_vector"]] if "position_vector" in value else [])
         return []
 
-    def _pack(self, scope, kind, items):
-        groups, current, size = [], [], 2
+    def _page_groups(self, items):
+        # The only uncertain pages are the last completed page and its tail.
+        # Earlier pages cannot participate in the existing final-pair balance.
+        previous, previous_size, current, size = None, 0, [], 2
         for item in items:
             cost = len(canonical_json_bytes(item))
             if cost + 2 > self.page_bytes:
                 raise ValueError("experimental routing key exceeds page capacity")
             if current and size + cost + 1 > self.page_bytes:
-                groups.append(current)
+                if previous is not None:
+                    yield previous
+                previous, previous_size = current, size
                 current, size = [], 2
             size += cost + bool(current)
             current.append(item)
-        if current:
-            groups.append(current)
+            if self._bootstrap_scratch is not None:
+                sizes = size + previous_size
+                self.bootstrap_buffers["tail_payload_bytes_peak"] = max(
+                    self.bootstrap_buffers["tail_payload_bytes_peak"], sizes)
+                self.bootstrap_buffers["tail_entries_peak"] = max(
+                    self.bootstrap_buffers["tail_entries_peak"], len(current) + (0 if previous is None else len(previous)))
         # Balance the tail instead of permanently retaining a tiny final page.
-        if len(groups) > 1:
-            tail = groups[-2] + groups[-1]
+        if previous is not None:
+            tail = previous + current
             costs = [len(canonical_json_bytes(item)) for item in tail]
             total, prefix, possible = sum(costs), 0, []
             for i in range(1, len(tail)):
@@ -585,8 +605,13 @@ class _MultiwayRangeDiscriminator:
                     possible.append((abs(left - right), i))
             if possible:
                 split = min(possible)[1]
-                groups[-2:] = [tail[:split], tail[split:]]
-        return [self._seal(scope, kind, group) for group in groups]
+                previous, current = tail[:split], tail[split:]
+            yield previous
+        if current:
+            yield current
+
+    def _pack(self, scope, kind, items):
+        return [self._seal(scope, kind, group) for group in self._page_groups(items)]
 
     def _finish(self, scope, pages):
         if not pages:
@@ -605,9 +630,46 @@ class _MultiwayRangeDiscriminator:
         return root
 
     def _tree(self, scope, items):
+        if self._bootstrap_scratch is not None:
+            return self._bootstrap_tree(scope, items)
         return self._finish(scope, self._pack(scope, "range-cell", [
             {"key": list(key), "value": self._encode(value)} for key, value in items
         ]))
+
+    def _bootstrap_tree(self, scope, items):
+        # Level summaries spill into the SAME private sorted-input lifetime.
+        # There is no full-level Python frontier or staged-object arena.
+        scratch = self._bootstrap_scratch
+        self._bootstrap_job += 1
+        job, level, previous_count = self._bootstrap_job, 0, None
+        values = ({"key": list(key), "value": self._encode(value)} for key, value in items)
+        try:
+            while True:
+                count = 0
+                kind = "range-cell" if level == 0 else "range-branch"
+                for group in self._page_groups(values):
+                    page = self._seal(scope, kind, group)
+                    scratch.execute("INSERT INTO occurrence_bootstrap_levels VALUES (?,?,?,?)",
+                                    (job, level, count, canonical_json_bytes(page).decode("utf-8")))
+                    count += 1
+                self.bootstrap_buffers["level_rows_peak"] = max(self.bootstrap_buffers["level_rows_peak"], count)
+                if level:
+                    scratch.execute("DELETE FROM occurrence_bootstrap_levels WHERE job=? AND level=?", (job, level - 1))
+                    if count >= previous_count:
+                        raise ValueError("experimental routing key prevents branching")
+                if not count:
+                    return self._seal(scope, "range-cell", [])
+                if count == 1:
+                    raw = scratch.execute("SELECT body FROM occurrence_bootstrap_levels WHERE job=? AND level=?",
+                                          (job, level)).fetchone()[0]
+                    return index_module.loads_strict_json_object(raw)
+                previous_count = count
+                cursor = self._bootstrap_select("SELECT body FROM occurrence_bootstrap_levels WHERE job=? AND level=? ORDER BY ordinal",
+                                                (job, level))
+                values = (index_module.loads_strict_json_object(raw) for (raw,) in cursor)
+                level += 1
+        finally:
+            scratch.execute("DELETE FROM occurrence_bootstrap_levels WHERE job=?", (job,))
 
     def _posting_references(self, encoded):
         value = self._decode(encoded)
@@ -1213,10 +1275,142 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
         return self._finish(scope, self._update(root, scope, changes)) if changes else root
 
     def build(self, ordered):
-        with self._operation():
-            empty = {name: self._tree(self._scope(name), []) for name in self._NAMES}
-            root = self._tree(self._ROOT, [((name,), empty[name]) for name in self._NAMES])
-            return self.replace_source(root, (), tuple(ordered.iter_entries()))
+        if not self.packed.connection.in_transaction:
+            raise IndexIntegrityError("experimental bootstrap requires the caller transaction")
+        if self._depth or self._pending or self._bootstrap_scratch is not None:
+            raise IndexIntegrityError("experimental bootstrap requires its own operation")
+        scratch, created = ordered._database(), []
+        self.bootstrap_buffers = {"source_groups": 0, "source_memberships_peak": 0,
+            "source_input_encoded_bytes_peak": 0, "tail_payload_bytes_peak": 0,
+            "tail_entries_peak": 0, "level_rows_peak": 0, "pending_objects_peak": 0}
+        try:
+            definitions = {
+                "occurrence_bootstrap_input": "identity_sort BLOB, selected TEXT, directory_sort BLOB, identity_json TEXT, directory_json TEXT, key_json TEXT, value_json TEXT, PRIMARY KEY(identity_sort,selected,directory_sort)",
+                "occurrence_bootstrap_rows": "role TEXT, scope_sort BLOB, key_sort BLOB, scope_json TEXT, key_json TEXT, value_json TEXT, PRIMARY KEY(role,scope_sort,key_sort)",
+                "occurrence_bootstrap_levels": "job INTEGER, level INTEGER, ordinal INTEGER, body TEXT, PRIMARY KEY(job,level,ordinal)",
+            }
+            for name, columns in definitions.items():
+                scratch.execute(f"CREATE TABLE {name} ({columns}) WITHOUT ROWID")
+                created.append(name)
+            with self._operation():
+                self._bootstrap_scratch = scratch
+                # Arbitrary incoming directory order becomes owner/variant/
+                # occurrence order on disk. Do not buffer retained history.
+                for directory, posting in ordered.iter_entries():
+                    index_module._validate_directory_key(directory)
+                    value = posting.to_mapping()
+                    index_module._validate_posting_value(posting.key, value, directory)
+                    if directory[0] != "lexical":
+                        self._bootstrap_row("ordinary", directory, posting.key, self._factor(value))
+                    if directory[0] == "current_field_presence":
+                        continue
+                    identity = self._owner(directory, posting.key) + (posting.key[2],)
+                    scratch.execute("INSERT INTO occurrence_bootstrap_input VALUES (?,?,?,?,?,?,?)",
+                        (index_module._tuple_sort_key(identity), directory[3], index_module._tuple_sort_key(directory),
+                         canonical_json_bytes(identity).decode("utf-8"), canonical_json_bytes(directory).decode("utf-8"),
+                         canonical_json_bytes(posting.key).decode("utf-8"), canonical_json_bytes(value).decode("utf-8")))
+                rows = self._bootstrap_select("SELECT identity_json,selected,directory_json,key_json,value_json "
+                    "FROM occurrence_bootstrap_input ORDER BY identity_sort,selected,directory_sort")
+                prior_owner, prior_presence, current_seen = None, set(), False
+                for identity_raw, records in groupby(rows, key=lambda row: row[0]):
+                    identity = tuple(index_module.loads_strict_json(identity_raw))
+                    owner = identity[:-1]
+                    if owner != prior_owner:
+                        prior_owner, prior_presence, current_seen = owner, set(), False
+                    entries, encoded_bytes = [], 0
+                    for _identity, _selected, directory_raw, key_raw, value_raw in records:
+                        directory = tuple(index_module.loads_strict_json(directory_raw))
+                        entries.append((directory, index_module._posting_from_value(
+                            tuple(index_module.loads_strict_json(key_raw)), index_module.loads_strict_json_object(value_raw), directory)))
+                        encoded_bytes += len(directory_raw.encode("utf-8")) + len(key_raw.encode("utf-8")) + len(value_raw.encode("utf-8"))
+                    self.bootstrap_buffers["source_groups"] += 1
+                    self.bootstrap_buffers["source_memberships_peak"] = max(self.bootstrap_buffers["source_memberships_peak"], len(entries))
+                    self.bootstrap_buffers["source_input_encoded_bytes_peak"] = max(
+                        self.bootstrap_buffers["source_input_encoded_bytes_peak"], encoded_bytes)
+                    groups = self._groups(entries)
+                    current = groups.get((identity, "current_at_cut"))
+                    retained = groups.get((identity, "retained_history"))
+                    live = [group for group in (current, retained) if group is not None]
+                    projected = [{(directory[0],) + directory[4:]: posting._canonical_bytes()
+                                  for directory, posting in group.items()} for group in live]
+                    if any(item != projected[0] for item in projected[1:]):
+                        raise IndexIntegrityError("experimental current/retained occurrence qualifications differ")
+                    group = live[0]
+                    inventory = next(posting for directory, posting in group.items() if directory[0] == "owner_inventory")
+                    source = self._source_value(inventory.to_mapping(), inventory=True)
+                    source_digest = self._factor({**source, "positions": [], "field_length": None})["source"]
+                    lengths, facts, absolute, payload = {}, {}, None, None
+                    for directory, posting in group.items():
+                        if directory[0] == "lexical":
+                            absolute = list(posting.positions)
+                            payload = self._position_payload(absolute)
+                            facts[directory[6:]] = {"positions": absolute} if payload is None else payload[0]
+                            lengths[directory[6]] = posting.field_length
+                    map_root = self._tree(self._map_scope(owner), sorted(facts.items()))
+                    binding = {"source": source_digest, "map": map_root, "lengths": lengths,
+                               "current": current is not None, "retained": retained is not None}
+                    self._bootstrap_row("occurrences", self._scope("occurrences"), identity, binding)
+                    if current is not None:
+                        if current_seen:
+                            raise IndexIntegrityError("experimental owner has multiple current heads")
+                        current_seen = True
+                        self._bootstrap_row("heads", self._scope("heads"), owner, {"revision": identity[-1]})
+                        for field, gram in facts:
+                            self._bootstrap_row("current", self._scope("current"),
+                                owner[:4] + (field, gram, owner[4]), {"present": True})
+                    if retained is not None:
+                        for field, gram in prior_presence ^ facts.keys():
+                            self._bootstrap_row("events", self._scope("events"),
+                                owner[:4] + (field, gram, owner[4], identity[-1]), {"present": (field, gram) in facts})
+                        prior_presence = set(facts)
+                    # Do not keep the previous source's Posting/position bodies
+                    # alive while assembling the next complete source group.
+                    del entries, groups, current, retained, live, projected, group, inventory
+                    del source, lengths, facts, absolute, payload, posting, binding
+                # Ordinary inventory/presence uses the same physical directory
+                # and posting codec, with source factoring and exact keys.
+                for (raw_scope,) in self._bootstrap_select("SELECT scope_json FROM occurrence_bootstrap_rows "
+                        "WHERE role='ordinary' GROUP BY scope_sort ORDER BY scope_sort"):
+                    directory = tuple(index_module.loads_strict_json(raw_scope))
+                    subtree = self._tree(directory, self._bootstrap_values("ordinary", directory))
+                    self._bootstrap_row("ordinary-directory", (), directory, subtree)
+                roots = {name: self._tree(self._scope(name), self._bootstrap_values(
+                    "ordinary-directory" if name == "ordinary" else name, self._scope(name))) for name in self._NAMES}
+                return self._tree(self._ROOT, (((name,), roots[name]) for name in self._NAMES))
+        finally:
+            # A rejected page/group can leave a SELECT generator suspended.
+            # Close its statement before dropping private staging tables.
+            for cursor in tuple(self._bootstrap_cursors):
+                cursor.close()
+            self._bootstrap_cursors.clear()
+            self._bootstrap_scratch = None
+            for name in reversed(created):
+                scratch.execute(f"DROP TABLE {name}")
+
+    def _bootstrap_row(self, role, scope, key, value):
+        encoded = canonical_json_bytes(value).decode("utf-8")
+        scratch = self._bootstrap_scratch
+        identity = (role, index_module._tuple_sort_key(scope), index_module._tuple_sort_key(key))
+        inserted = scratch.execute("INSERT INTO occurrence_bootstrap_rows VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING",
+            (*identity, canonical_json_bytes(scope).decode("utf-8"), canonical_json_bytes(key).decode("utf-8"), encoded)).rowcount
+        if not inserted:
+            previous = scratch.execute("SELECT value_json FROM occurrence_bootstrap_rows WHERE role=? AND scope_sort=? AND key_sort=?",
+                                       identity).fetchone()
+            if previous is None or previous[0] != encoded:
+                raise IndexIntegrityError("experimental bootstrap physical membership collision")
+
+    def _bootstrap_values(self, role, scope):
+        for key, value in self._bootstrap_select("SELECT key_json,value_json FROM occurrence_bootstrap_rows "
+                "WHERE role=? AND scope_sort=? ORDER BY key_sort", (role, index_module._tuple_sort_key(scope))):
+            yield tuple(index_module.loads_strict_json(key)), index_module.loads_strict_json_object(value)
+
+    def _bootstrap_select(self, sql, parameters=()):
+        with closing(self._bootstrap_scratch.execute(sql, parameters)) as cursor:
+            self._bootstrap_cursors.add(cursor)
+            try:
+                yield from cursor
+            finally:
+                self._bootstrap_cursors.discard(cursor)
 
     def _retained_neighbor(self, roots, identity, *, reverse=False, strict=False):
         found = self._seek(roots["occurrences"], self._scope("occurrences"), identity,
@@ -1839,7 +2033,10 @@ class OwnerContentIndexTests(unittest.TestCase):
                     with index_module._SortedEntries(expected[0], integrity_error=IndexIntegrityError) as ordered:
                         return experiment.build(ordered)
 
+                if mode == 6:
+                    connection.execute("BEGIN")  # The caller owns commit/rollback.
                 root, build_cost = measure(build)
+                bootstrap_buffers = dict(experiment.bootstrap_buffers)
                 roots, updates = [root], []
                 for removals, additions in deltas:
                     root, cost = measure(lambda: experiment.replace_source(root, removals, additions))
@@ -1852,6 +2049,101 @@ class OwnerContentIndexTests(unittest.TestCase):
                 retained_objects, retained_bytes = _layout_totals(connection)
                 extra = {}
                 if mode == 6:
+                    self.assertEqual(bootstrap_buffers["pending_objects_peak"], 0)
+                    self.assertLessEqual(bootstrap_buffers["tail_payload_bytes_peak"], 2 * experiment.page_bytes)
+                    self.assertLess(bootstrap_buffers["source_memberships_peak"], len(expected[0]))
+                    self.assertEqual(bootstrap_buffers["source_groups"], 2 * len(initial))
+                    self.assertIsNone(experiment._bootstrap_scratch)
+                    self.assertFalse(experiment._bootstrap_cursors)
+                    # Small source-derived equivalence oracle, not a second
+                    # builder: explicitly invoke the former empty+delta route.
+                    # Bulk shape MAY differ; complete logical meaning may not.
+                    def small_source(revision, text):
+                        item = source(90, revision, text)
+                        return replace(item, fields={variant: {"content": text} for variant in ("root", "delegated")})
+
+                    small_old, small_empty, small_new = small_source(2, "ab"), small_source(5, ""), small_source(10, "ab c")
+                    small_entries = all_entries((small_new,), (small_old, small_empty, small_new))
+                    connection.execute("SAVEPOINT bootstrap_equivalence")
+                    try:
+                        with index_module._SortedEntries(small_entries, integrity_error=IndexIntegrityError) as ordered:
+                            bulk_root = experiment.build(ordered)
+                            self.assertEqual(ordered._database().execute(
+                                "SELECT name FROM sqlite_master WHERE name LIKE 'occurrence_bootstrap_%'").fetchall(), [])
+                        with experiment._operation():
+                            empty_roots = {name: experiment._tree(experiment._scope(name), []) for name in experiment._NAMES}
+                            empty_root = experiment._tree(experiment._ROOT, [((name,), empty_roots[name]) for name in experiment._NAMES])
+                            delta_root = experiment.replace_source(empty_root, (), small_entries)
+                            experiment._commit(delta_root)
+                        assert_relation(experiment, bulk_root, small_entries)
+                        assert_relation(experiment, delta_root, small_entries)
+                        query(experiment, bulk_root, ((small_new,), (small_old, small_empty, small_new)),
+                              "retained_history", "root", "ab")
+                    finally:
+                        connection.execute("ROLLBACK TO bootstrap_equivalence")
+                        connection.execute("RELEASE bootstrap_equivalence")
+                    self.assertEqual(_layout_totals(connection), (retained_objects, retained_bytes))
+                    # Failure after final pages have actually been written:
+                    # scratch/operation cleanup is local, rollback is caller-
+                    # owned and preserves its preexisting retained graph.
+                    stores, original_store = [0], packed._store
+
+                    def interrupted_store(kind, **payload):
+                        digest = original_store(kind, **payload)
+                        if kind == "range-cell":
+                            stores[0] += 1
+                            if stores[0] == 3:
+                                raise RuntimeError("injected final-page bootstrap failure")
+                        return digest
+
+                    connection.execute("SAVEPOINT bootstrap_failure")
+                    try:
+                        with index_module._SortedEntries(small_entries, integrity_error=IndexIntegrityError) as ordered:
+                            with mock.patch.object(packed, "_store", new=interrupted_store):
+                                with self.assertRaisesRegex(RuntimeError, "final-page"):
+                                    experiment.build(ordered)
+                            self.assertEqual(ordered._database().execute(
+                                "SELECT name FROM sqlite_master WHERE name LIKE 'occurrence_bootstrap_%'").fetchall(), [])
+                        self.assertEqual(stores[0], 3)
+                        self.assertGreater(_layout_totals(connection)[0], retained_objects)
+                        self.assertTrue(connection.in_transaction)
+                        self.assertEqual((experiment._depth, experiment._cache, experiment._pending, experiment._bootstrap_cursors),
+                                         (0, {}, {}, set()))
+                    finally:
+                        connection.execute("ROLLBACK TO bootstrap_failure")
+                        connection.execute("RELEASE bootstrap_failure")
+                    self.assertEqual(_layout_totals(connection), (retained_objects, retained_bytes))
+                    # Invalid source grouping cannot acquire a permissive bulk
+                    # route around the incremental qualification/head checks.
+                    invalid_inputs = (
+                        (tuple(entry for entry in source_entries(small_old, "current_at_cut") if entry[0][0] == "lexical"), "inventory"),
+                        (tuple(chain(source_entries(small_old, "current_at_cut"), source_entries(small_new, "current_at_cut"))), "current heads"),
+                        (tuple(chain(source_entries(small_old, "current_at_cut"), source_entries(
+                            replace(small_old, selected_at_commit=99), "retained_history"))), "qualifications"),
+                    )
+                    for invalid, message in invalid_inputs:
+                        connection.execute("SAVEPOINT bootstrap_invalid")
+                        try:
+                            with index_module._SortedEntries(invalid, integrity_error=IndexIntegrityError) as ordered:
+                                with self.assertRaisesRegex(IndexIntegrityError, message):
+                                    experiment.build(ordered)
+                                self.assertEqual(ordered._database().execute(
+                                    "SELECT name FROM sqlite_master WHERE name LIKE 'occurrence_bootstrap_%'").fetchall(), [])
+                        finally:
+                            connection.execute("ROLLBACK TO bootstrap_invalid")
+                            connection.execute("RELEASE bootstrap_invalid")
+                    self.assertEqual(_layout_totals(connection), (retained_objects, retained_bytes))
+                    # A closed caller transaction is rejected before any
+                    # physical write, independently of the main retained DB.
+                    with closing(sqlite3.connect(":memory:")) as unowned:
+                        unowned_packed = _PackedPostingDiscriminator(unowned)
+                        unowned_view = _OccurrenceRangeDiscriminator(unowned_packed)
+                        with index_module._SortedEntries(small_entries, integrity_error=IndexIntegrityError) as ordered:
+                            with self.assertRaisesRegex(IndexIntegrityError, "caller transaction"):
+                                unowned_view.build(ordered)
+                        self.assertEqual(_layout_totals(unowned), (0, 0))
+                    bootstrap_buffers.update(source_equivalence_verified=1, caller_rollback_verified=1,
+                        group_qualification_guards_verified=1, transaction_guard_verified=1)
                     guarded_prefix = ("lexical", PROJECT, MISSION, "retained_history", "root", "context", "content")
                     with mock.patch.object(experiment, "_roots", side_effect=AssertionError("invalid cut read graph")):
                         for invalid_cut in (-1, True, "2", 1.5):
@@ -2163,6 +2455,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                     iterator.close()
                     self.assertEqual((experiment._cache, experiment._pending, experiment._depth), ({}, {}, 0))
                     extra = {"noop": noop_cost, "metadata_update": metadata_cost, "reconstruction_reuse": reuse,
+                        "bootstrap_buffers": bootstrap_buffers,
                         "seek_calls": seek_calls, "current_avoids_retained_events": 1,
                         "independent_inverse_map_audit_verified": 1, "complete_preimages_verified": 1,
                         "gaps_and_interval_cursor_verified": 1, "variant_partitioned_capture_verified": 1,
@@ -4760,10 +5053,10 @@ class OwnerContentIndexTests(unittest.TestCase):
             "Current production persist already writes only reachable final nodes; measurements do not attribute its node growth to writing intermediate ancestors.",
             "Selected-directory fixtures preserve growth/collapse/overflow and cleanup. One authenticated object record retains distinct basic/child proof states under the same limits. Per-page counters isolate within-page rereads; no cross-page cache or sibling-check relaxation.",
             "Only explicit fixture deltas are supported. Nested occurrence modes4/6 compare fresh tables and complete source_entries groups for eight256-codepoint accounts, not Store custody or real Context projectors.6 shares the page writer, joins qualified occurrences and seeks presence events; full audit materializes fixture relations. Physical counts are not logical counts. Rebalance cases remain retained additions, not current removal.",
-            "Page bounds are payload JSON, not envelopes/RSS. Mode6 derived owner maps share the existing128-entry/2MiB LRU with bodies/proof flags; supplied summary/scope is rechecked before reuse and over-budget maps are not admitted. The refusal oracle lowers its test ceiling. Builders/deltas/staging and largest decoded values remain materialized. Default envelopes are checked independently.",
+            "Page bounds are payload JSON, not envelopes/RSS. Mode6 derived maps share the128-entry/2MiB LRU with summary/scope rechecks and over-budget refusal. Its bootstrap spills rows/level frontiers and writes final pages transactionally; tail peaks are PER active frame, overflow can nest frames. One source group/largest value still materializes. Other builders, deltas and audit remain materialized. Default envelopes are checked independently.",
             "Oversized values have authenticated chunk trees; arbitrary oversized routing keys, a streaming production builder and crash/restart behavior are not qualified.",
-            "Only reachable staged objects persist. Direct-inline cases check zero posting-page staging; equivalent tree-path byte oracles run outside measured costs. Other transient encodings remain charged. Categories classify whole objects, so inline members count as directory bytes; compare totals. Vector chunks remain overflow. Transition costs use the existing object union.",
-            "Revision/source fanout is unchanged in modes0-5; occurrence6 separately factors revision qualifications/length and owner-local lexical maps. Current and retained inverse reads differ; root/delegated heads are separate. Source groups/deltas and audit are materialized; query seeks never walk from revision1. Compact cutoff remains experimental page_bytes/3, not a selected profile or overall-storage guarantee.",
+            "Mutations persist only reachable staged objects; occurrence bootstrap writes final pages under caller rollback, with no full pending graph. Its packed bulk shape may differ from prior incremental bootstrap. Direct-inline zero-staging and tree-path byte oracles remain; transient encodings are charged. Categories classify whole objects; compare totals. Vector chunks remain overflow. Transition costs use the existing object union.",
+            "Revision/source fanout is unchanged in modes0-5; occurrence6 factors revision qualifications/length and owner-local lexical maps. Current/retained inverse reads and root/delegated heads remain separate. Bootstrap processes one occurrence group, not whole history; explicit deltas and complete audit still materialize. Query seeks never walk from revision1. Compact cutoff remains experimental page_bytes/3, not a selected profile or overall-storage guarantee.",
             "Length-only refers to the lexical positions/length payload; revision/source bindings may also change in those memberships. Census work is outside timed phases.",
             "Point, negative and successor reads authenticate routed cells and direct child summaries; complete source relation and old roots are separately compared.",
             "Qualifications/full Posting validation remain exact. Compact bounds precede expansion. Writers keep complete small posting leaves inline; readers accept equivalent authenticated outer overflow only within the same decoded scope/count/order/byte bound, and equivalent absolute vectors without optimality proof. Positions still materialize. Custody, public queries, migration and production atomicity remain unqualified.",
