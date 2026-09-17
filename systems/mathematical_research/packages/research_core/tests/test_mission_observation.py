@@ -627,6 +627,160 @@ class _RetainedSetupSpans:
                 yield self
 
 
+class _RetainedSourceShape:
+    """Numeric projection extents, not a searchable or authenticated index.
+
+    The Store source iterator owns uniqueness of exact revision/occurrence rows.
+    We retain only per-group owner counters, not source bodies or revision sets.
+    Thus collector memory grows with distinct scoped owners plus the largest
+    supplied source/field; the enclosing audit's journal/Capture state is extra.
+    Capture root descriptors count projection occurrences, not owner revisions.
+    Delegated Capture/artifact identities count immutable custody, separately.
+    """
+
+    scopes = ("current_at_cut", "retained_history")
+    maximum = 2**53 - 1
+
+    def __init__(self, profile, *, progress=None):
+        self.profile = profile
+        self.progress = progress
+        self.sources_processed = 0
+        self.seen_scopes = set()
+        self.groups = {}
+        self.fields = {}
+        self.owners = {}
+        for scope in self.scopes:
+            for variant, kinds in profile.items():
+                for kind, fields in kinds.items():
+                    key = (scope, kind, variant)
+                    self.groups[key] = {"scope": scope, "kind": kind, "variant": variant,
+                        "projection_count": 0, "distinct_owner_count": 0,
+                        "distinct_revision_count": 0, "distinct_custody_count": 0,
+                        "distinct_occurrence_count": 0, "max_revisions_per_owner": 0,
+                        "max_occurrences_per_owner": 0}
+                    self.owners[key] = {}
+                    for name in fields:
+                        self.fields[(*key, name)] = {"scope": scope, "kind": kind,
+                            "variant": variant, "field": name, "projection_count": 0,
+                            "utf8_bytes_total": 0, "utf8_bytes_max": 0,
+                            "codepoints_total": 0, "codepoints_max": 0,
+                            "casefold_codepoints_total": 0, "casefold_codepoints_max": 0}
+
+    def _add(self, row, name, value):
+        result = row[name] + value
+        if type(value) is not int or value < 0 or result > self.maximum:
+            raise ValueError("source characterization exceeds its numeric envelope")
+        row[name] = result
+
+    def emit(self, stage):
+        if self.progress is not None:
+            # Optional progress cannot turn successful authentication into failure.
+            try:
+                self.progress([stage], work={
+                    "schema": "wc.rh_staging_retained_work.v1",
+                    "sources_processed": self.sources_processed,
+                    "postings_processed": 0, "nodes_written": 0, "postings_verified": 0,
+                })
+            except Exception:
+                pass
+
+    def accept(self, scope, source):
+        if scope not in self.scopes:
+            raise ValueError("source characterization scope is unsupported")
+        if scope not in self.seen_scopes:
+            self.seen_scopes.add(scope)
+            self.emit(scope)
+        for variant, values in source.fields.items():
+            key = (scope, source.kind, variant)
+            if key not in self.groups or set(values) != set(self.profile[variant][source.kind]):
+                raise ValueError("source characterization projection is unsupported")
+            group = self.groups[key]
+            owners = self.owners[key]
+            owner_count = owners.get(source.identity, 0) + 1
+            owners[source.identity] = owner_count
+            for name in ("projection_count", "distinct_occurrence_count"):
+                self._add(group, name, 1)
+            if owner_count == 1:
+                self._add(group, "distinct_owner_count", 1)
+            group["max_occurrences_per_owner"] = max(group["max_occurrences_per_owner"], owner_count)
+            if source.kind in {"capture", "capture-artifact"}:
+                if owner_count == 1:
+                    self._add(group, "distinct_custody_count", 1)
+            else:
+                self._add(group, "distinct_revision_count", 1)
+                group["max_revisions_per_owner"] = group["max_occurrences_per_owner"]
+            for name, value in values.items():
+                row = self.fields[(*key, name)]
+                self._add(row, "projection_count", 1)
+                # Bounded encoding slices avoid a second whole-field UTF-8 copy;
+                # casefold length still temporarily holds one folded field.
+                lengths = {"utf8_bytes": sum(len(value[start:start + 65536].encode("utf-8"))
+                    for start in range(0, len(value), 65536)),
+                    "codepoints": len(value), "casefold_codepoints": len(value.casefold())}
+                for metric, amount in lengths.items():
+                    self._add(row, metric + "_total", amount)
+                    row[metric + "_max"] = max(row[metric + "_max"], amount)
+        self.sources_processed += 1
+        if self.sources_processed > self.maximum:
+            raise ValueError("source characterization exceeds its numeric envelope")
+        if self.sources_processed % 128 == 0:
+            self.emit("source_shape")
+
+    def result(self):
+        return {"projection_groups": [dict(self.groups[key]) for key in sorted(self.groups)],
+                "fields": [dict(self.fields[key]) for key in sorted(self.fields)]}
+
+
+def characterize_retained_seed_sources(*, scratch_root, expected, progress=None):
+    """Characterize only the fixed controller-admitted frozen schema10 seed.
+
+    This neither migrates nor imports nor constructs/searches an index. All
+    observations are provisional until normal Store, Recovery and tree closeout
+    succeed; the controller separately withholds publication through cleanup.
+    The same-connection journal index is reused, but source derivation and Capture
+    replay still run twice (one complete current and one retained scope).
+    """
+    from research_core import workspace_recovery
+    from research_core.owner_content_projection import PROJECTION_FIELDS
+
+    stage = "admission"
+    try:
+        source, _, _, _ = _retained_seed_paths(scratch_root, expected)
+        shape = _RetainedSourceShape(PROJECTION_FIELDS, progress=progress)
+        shape.emit("source_validation")
+        stage = "verification"
+        report = workspace_recovery._verify_portable_backup_set(
+            source, _source_projection_sink=shape.accept,
+        )
+        stage = "binding"
+        if (report.backup_schema_version != 10
+                or report.backup_id != expected["source_backup_id"]
+                or report.manifest_sha256 != expected["source_manifest_sha256"]
+                or report.project_id != "project.riemann_hypothesis"
+                or expected["source_generation_id"] != f"checkpoint-{report.checkpoint_project_commit}-{report.checkpoint_sha256}"
+                or not report.structural_verification_passed
+                or not report.semantic_verification_passed
+                or not report.read_only_tree_verified
+                or report.capability_bearing_values_returned):
+            raise ValueError("source characterization lost its exact admitted binding")
+        shape.emit("source_closeout")
+        return {
+            "schema_version": "mathematical_research.retained_seed_source_shape.v1",
+            "status": "characterized",
+            "source": {"schema_version": 10, "root_digest_version": 6,
+                "backup_id": report.backup_id, "manifest_sha256": report.manifest_sha256,
+                "database_sha256": report.database_sha256, "project_commit": report.project_commit,
+                "project_root_digest": report.project_root_digest,
+                "transition_head": report.transition_head, "checkpoint_sha256": report.checkpoint_sha256},
+            **shape.result(), "source_scope_passes": 2, "capture_replay_passes": 2,
+            "structural_verification_passed": True, "semantic_verification_passed": True,
+            "read_only_tree_verified": True, "mission_mutations": 0,
+            "provider_effect": False, "canonical_effect": "none",
+        }
+    except Exception as error:
+        raise AssertionError(f"retained_seed_probe_source_shape_{stage}") from error
+
+
 def prepare_retained_seed_evidence_source(*, scratch_root, expected, progress=None):
     """Migrate the admitted real seed, then import once into a disposable root.
 
@@ -682,6 +836,216 @@ def prepare_retained_seed_evidence_source(*, scratch_root, expected, progress=No
         }
     except Exception as error:
         raise AssertionError(_retained_setup_error_code(stage, error)) from error
+
+
+class RetainedSourceShapeTests(unittest.TestCase):
+    def test_projection_extents_distinguish_capture_custody_and_occurrences(self):
+        from research_core.owner_content_access import SourceProjection
+        from research_core.owner_content_projection import PROJECTION_FIELDS
+
+        def source(kind, identity, revision, variant, text):
+            return SourceProjection(project_id="project.fixture", mission_id="mission.fixture",
+                kind=kind, identity=identity, revision=revision, payload_digest="a" * 64,
+                origin_commit=revision, document={},
+                fields={variant: {field: text if field == "content" else ""
+                    for field in PROJECTION_FIELDS[variant][kind]}})
+
+        shape = _RetainedSourceShape(PROJECTION_FIELDS)
+        rows = [source("context", "context.one", 1, "root", "Straße🙂"),
+                source("context", "context.one", 2, "root", "é"),
+                source("capture", "capture.one", 1, "root", ""),
+                source("capture", "capture.one", 3, "root", ""),
+                source("capture", "capture.one", 1, "delegated", ""),
+                source("capture-artifact", "capture.one:0", 1, "delegated", "")]
+        for item in rows:
+            shape.accept("retained_history", item)
+        payload = shape.result()
+        groups = {(row["scope"], row["kind"], row["variant"]): row for row in payload["projection_groups"]}
+        self.assertEqual(len(groups), 2 * sum(len(kinds) for kinds in PROJECTION_FIELDS.values()))
+        self.assertEqual(len(payload["fields"]), 2 * sum(len(fields)
+            for kinds in PROJECTION_FIELDS.values() for fields in kinds.values()))
+        context = groups[("retained_history", "context", "root")]
+        self.assertEqual([context[key] for key in ("projection_count", "distinct_owner_count",
+            "distinct_revision_count", "distinct_custody_count", "distinct_occurrence_count",
+            "max_revisions_per_owner", "max_occurrences_per_owner")], [2, 1, 2, 0, 2, 2, 2])
+        for variant, occurrences in (("root", 2), ("delegated", 1)):
+            capture = groups[("retained_history", "capture", variant)]
+            self.assertEqual([capture[key] for key in ("distinct_owner_count",
+                "distinct_revision_count", "distinct_custody_count", "distinct_occurrence_count",
+                "max_revisions_per_owner", "max_occurrences_per_owner")], [1, 0, 1, occurrences, 0, occurrences])
+        content = next(row for row in payload["fields"] if
+            (row["scope"], row["kind"], row["variant"], row["field"])
+            == ("retained_history", "context", "root", "content"))
+        self.assertEqual([content[key] for key in ("projection_count", "utf8_bytes_total",
+            "utf8_bytes_max", "codepoints_total", "codepoints_max",
+            "casefold_codepoints_total", "casefold_codepoints_max")], [2, 13, 11, 8, 7, 9, 8])
+        self.assertTrue(all(row["projection_count"] == 0 for row in payload["fields"]
+            if row["scope"] == "current_at_cut"))
+        rendered = json.dumps(payload, ensure_ascii=False)
+        self.assertNotIn("context.one", rendered)
+        self.assertNotIn("Straße", rendered)
+        self.assertNotIn("capture.one", rendered)
+        with self.assertRaises(ValueError):
+            shape.accept("unqualified", rows[0])
+        shape.groups[("retained_history", "context", "root")]["projection_count"] = shape.maximum
+        with self.assertRaises(ValueError):
+            shape.accept("retained_history", rows[0])
+
+    def test_portable_characterization_reuses_audit_scope_and_closes_failures(self):
+        import sqlite3
+        from dataclasses import replace
+        from test_workspace_recovery import WorkspaceRecoveryTests
+        from test_workspace_schema11_migration import initialize_schema10_fixture
+        from research_core import owner_content_access, owner_content_index, workspace_recovery
+        from research_core.owner_content_projection import PROJECTION_FIELDS
+
+        fixture = WorkspaceRecoveryTests(methodName="runTest")
+        self.addCleanup(fixture.doCleanups)
+        with mock.patch.object(workspace_store.WorkspaceStore, "initialize_direct_mission_workspace",
+                side_effect=initialize_schema10_fixture):
+            fixture.setUp()
+        backup = fixture.create_backup("schema10-source-shape")
+        copied = fixture.portable_copy(backup, "source-shape-copy")
+        with self.assertRaisesRegex(WorkspaceIntegrityError, "issued portable backup scope"):
+            fixture.store.verify_integrity(_source_projection_sink=lambda scope, source: None)
+
+        scopes = (workspace_store._ACTIVE_AUDIT_JOURNAL_INDEX,
+                  workspace_store._ACTIVE_COMMIT_ENVELOPE_CACHE,
+                  workspace_store._ACTIVE_EXPLICIT_HISTORY_READ_CACHE)
+        initial_scopes = tuple(scope.get() for scope in scopes)
+        connections = []
+        enumerated = []
+        state = {"enumerating": False, "seen": False}
+        real_open = workspace_recovery.open_snapshot_connection
+        real_sources = owner_content_access.iter_authenticated_sources
+        real_chain = workspace_store._validated_transition_journal_chain
+
+        def opened(*args, **kwargs):
+            connection = real_open(*args, **kwargs)
+            connections.append(connection)
+            return connection
+
+        def source_rows(connection, **kwargs):
+            audit = workspace_store._ACTIVE_AUDIT_JOURNAL_INDEX.get()
+            self.assertIsNotNone(audit)
+            self.assertIs(audit.connection, connection)
+            self.assertIn(connection, connections)
+            self.assertEqual(kwargs["source_project_commit"], backup.manifest.store.project_commit_id)
+            enumerated.append(kwargs["revision_scope"])
+            state["enumerating"] = True
+            try:
+                yield from real_sources(connection, **kwargs)
+            finally:
+                state["enumerating"] = False
+
+        def chain(*args, **kwargs):
+            self.assertFalse(state["enumerating"], "source traversal repeated whole-journal authentication")
+            return real_chain(*args, **kwargs)
+
+        def assert_closed():
+            self.assertEqual(tuple(scope.get() for scope in scopes), initial_scopes)
+            for connection in connections:
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    connection.execute("SELECT 1")
+
+        with contextlib.ExitStack() as patches:
+            patches.enter_context(mock.patch.object(workspace_recovery, "open_snapshot_connection", side_effect=opened))
+            patches.enter_context(mock.patch.object(owner_content_access, "iter_authenticated_sources", side_effect=source_rows))
+            patches.enter_context(mock.patch.object(workspace_store, "_validated_transition_journal_chain", side_effect=chain))
+            for owner, name in ((owner_content_access, "bootstrap_owner_content_index"),
+                    (owner_content_index, "_field_gram_positions"),
+                    (workspace_recovery, "migrate_portable_backup_to_staging"),
+                    (workspace_recovery, "import_portable_backup_to_staging")):
+                patches.enter_context(mock.patch.object(owner, name,
+                    side_effect=AssertionError("source shape invoked an excluded owner")))
+            shape = _RetainedSourceShape(PROJECTION_FIELDS)
+            sample = []
+
+            def collected(scope, source):
+                if not sample:
+                    sample.append(source)
+                shape.accept(scope, source)
+
+            report = workspace_recovery._verify_portable_backup_set(copied, _source_projection_sink=collected)
+            self.assertTrue(report.semantic_verification_passed and report.read_only_tree_verified)
+            self.assertFalse(report.capability_bearing_values_returned)
+            self.assertEqual(enumerated, ["retained_history", "current_at_cut"])
+            self.assertGreater(shape.sources_processed, 0)
+            assert_closed()
+
+            # This recovery fixture has no continuation checkpoint. Compose the
+            # real audit proof above with a STUBBED checkpoint/report contract
+            # check below, not another audit or a claimed fixed-seed native run.
+            contract_report = replace(report, checkpoint_id="checkpoint.fixture",
+                checkpoint_sha256="b" * 64, checkpoint_project_commit=report.project_commit)
+            expected = {"source_generation_id": f"checkpoint-{report.project_commit}-{'b' * 64}",
+                "source_backup_id": report.backup_id, "source_manifest_sha256": report.manifest_sha256,
+                "source_release_sha": "c" * 40, "candidate_release_sha": "d" * 40}
+
+            def verified_contract(path, *, _source_projection_sink):
+                self.assertEqual(path, copied)
+                for scope in ("retained_history", "current_at_cut"):
+                    self.assertIsNone(_source_projection_sink(scope, sample[0]))
+                return contract_report
+
+            with mock.patch.object(sys.modules[__name__], "_retained_seed_paths",
+                    return_value=(copied, copied, copied, "fixture.operation")), mock.patch.object(
+                    workspace_recovery, "_verify_portable_backup_set", side_effect=verified_contract):
+                result = characterize_retained_seed_sources(scratch_root=fixture.root, expected=expected)
+                self.assertEqual(set(result), {"schema_version", "status", "source", "projection_groups", "fields",
+                    "source_scope_passes", "capture_replay_passes", "structural_verification_passed",
+                    "semantic_verification_passed", "read_only_tree_verified", "mission_mutations",
+                    "provider_effect", "canonical_effect"})
+                self.assertEqual(result["source"], {"schema_version": 10, "root_digest_version": 6,
+                    "backup_id": report.backup_id, "manifest_sha256": report.manifest_sha256,
+                    "database_sha256": report.database_sha256, "project_commit": report.project_commit,
+                    "project_root_digest": report.project_root_digest, "transition_head": report.transition_head,
+                    "checkpoint_sha256": "b" * 64})
+                self.assertEqual(result["status"], "characterized")
+                self.assertEqual(result["source_scope_passes"], 2)
+                self.assertEqual(result["capture_replay_passes"], 2)
+                self.assertEqual(len(result["projection_groups"]), len(shape.groups))
+                self.assertEqual(len(result["fields"]), len(shape.fields))
+                for changed in ({"source_generation_id": "checkpoint-0-" + "b" * 64},
+                        {"source_manifest_sha256": "e" * 64}, {"source_backup_id": "other.backup"}):
+                    with self.subTest(binding=tuple(changed)), self.assertRaisesRegex(
+                            AssertionError, "retained_seed_probe_source_shape_binding"):
+                        characterize_retained_seed_sources(scratch_root=fixture.root, expected={**expected, **changed})
+                for flag in ("structural_verification_passed", "semantic_verification_passed", "read_only_tree_verified"):
+                    contract_report = replace(report, checkpoint_id="checkpoint.fixture",
+                        checkpoint_sha256="b" * 64, checkpoint_project_commit=report.project_commit, **{flag: False})
+                    with self.subTest(closeout=flag), self.assertRaisesRegex(
+                            AssertionError, "retained_seed_probe_source_shape_binding"):
+                        characterize_retained_seed_sources(scratch_root=fixture.root, expected=expected)
+
+            def failed_sink(scope, source):
+                state["seen"] = True
+                raise ValueError("fixture source sink failure")
+
+            with self.assertRaisesRegex(workspace_recovery.RecoveryError, "fixture source sink failure"):
+                workspace_recovery._verify_portable_backup_set(copied, _source_projection_sink=failed_sink)
+            self.assertTrue(state["seen"])
+            assert_closed()
+            with self.assertRaisesRegex(workspace_recovery.RecoveryError, "must complete synchronously"):
+                workspace_recovery._verify_portable_backup_set(copied, _source_projection_sink=lambda *_: iter(()))
+            assert_closed()
+
+            # Perturb the owning post-read identity observation, not source rows:
+            # successful provisional collection must not bypass physical closeout.
+            state["seen"] = False
+            real_identity = workspace_store._recovery_scope_file_identity
+
+            def identity(path):
+                digest, length = real_identity(path)
+                return (("0" if digest[0] != "0" else "1") + digest[1:], length) if state["seen"] else (digest, length)
+
+            def marked_sink(scope, source):
+                state["seen"] = True
+
+            with mock.patch.object(workspace_store, "_recovery_scope_file_identity", side_effect=identity):
+                with self.assertRaisesRegex(workspace_recovery.RecoveryError, "changed during integrity verification"):
+                    workspace_recovery._verify_portable_backup_set(copied, _source_projection_sink=marked_sink)
+            assert_closed()
 
 
 class MissionObservationTests(unittest.TestCase):

@@ -41455,6 +41455,7 @@ class WorkspaceStore:
         _historical_schema7_authority: object | None = None,
         _historical_schema8_authority: object | None = None,
         _allow_sealed_delete: bool = False,
+        _source_projection_sink: Callable[[str, Any], None] | None = None,
     ) -> WorkspaceIntegrityReport:
         """Verify the live store or one caller-owned immutable SQLite snapshot.
 
@@ -41548,6 +41549,14 @@ class WorkspaceStore:
         if scoped_backup and not _allow_sealed_delete:
             raise WorkspaceIntegrityError(
                 "immutable backup integrity requires a sealed read-only connection"
+            )
+        if _source_projection_sink is not None and (
+            not callable(_source_projection_sink)
+            or not scoped_backup
+            or not _backup_scope_override.portable_materialization
+        ):
+            raise WorkspaceIntegrityError(
+                "source characterization requires an issued portable backup scope"
             )
 
         scoped_database_identity: tuple[str, int] | None = None
@@ -42809,6 +42818,24 @@ class WorkspaceStore:
                     raise WorkspaceIntegrityError(
                         "journal/result cardinality does not equal non-genesis commits"
                     )
+                if _source_projection_sink is not None:
+                    # This is the end of the normal semantic audit, not an
+                    # already-verified bypass. Keep its exact connection/index
+                    # alive while the existing source owner derives both scopes.
+                    # No connection, lazy iterator or authority escapes to the
+                    # collector. Capture replay still runs once per scope.
+                    from .owner_content_access import iter_authenticated_sources
+
+                    for source_scope in ("retained_history", "current_at_cut"):
+                        for source in iter_authenticated_sources(
+                            connection, project_id=self.project_id,
+                            source_project_commit=current_commit_no,
+                            revision_scope=source_scope,
+                        ):
+                            if _source_projection_sink(source_scope, source) is not None:
+                                raise WorkspaceIntegrityError(
+                                    "source characterization sink must complete synchronously"
+                                )
                 if scoped_backup:
                     assert _backup_scope_override is not None
                     if (

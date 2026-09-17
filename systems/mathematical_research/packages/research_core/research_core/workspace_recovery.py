@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from .canonical_snapshot import CANONICAL_STATE_REPO_PATH
 from .evidence_store import (
@@ -7474,6 +7474,7 @@ def _verify_recovery_snapshot_semantics(
     *,
     migration_lease: HeldKernelLease | None = None,
     rebackup_lease: HeldKernelLease | None = None,
+    _source_projection_sink: Callable[[str, Any], None] | None = None,
 ) -> StoreBinding:
     """Run the one Store-owned semantic verifier over an immutable backup view."""
 
@@ -7483,6 +7484,17 @@ def _verify_recovery_snapshot_semantics(
             "semantic verification requires exact Recovery authority",
         )
     authority.verify_issued()
+    if _source_projection_sink is not None and (
+        not callable(_source_projection_sink)
+        or not authority.portable_materialization
+        or authority.migration_result_sha256 is not None
+        or migration_lease is not None
+        or rebackup_lease is not None
+    ):
+        raise RecoveryError(
+            "source_characterization_scope_invalid",
+            "source characterization requires an ordinary portable backup authority",
+        )
     database_identity_before = _sha256_file(authority.database)
     tree_identity_before = _snapshot_tree_digest(
         authority.cas_root,
@@ -7508,6 +7520,15 @@ def _verify_recovery_snapshot_semantics(
             authority.portable_materialization or scoped_portable
         ),
     )
+    if _source_projection_sink is not None and (
+        source.manifest.store.schema_version != 10
+        or source.manifest.store.root_digest_version != 6
+        or source.manifest.store.current_writer_epoch is not None
+    ):
+        raise RecoveryError(
+            "source_characterization_scope_invalid",
+            "source characterization requires a quiesced schema10/root6 backup",
+        )
     if scoped_portable:
         assert portable_scope is not None
         portable_scope.authorize(source)
@@ -7609,6 +7630,8 @@ def _verify_recovery_snapshot_semantics(
             _historical_schema7_authority=historical_schema7_authority,
             _historical_schema8_authority=historical_schema8_authority,
             _allow_sealed_delete=True,
+            **({"_source_projection_sink": _source_projection_sink}
+               if _source_projection_sink is not None else {}),
         )
         binding = _store_binding_from_verified_snapshot(store, connection, integrity)
         if migration_lease is not None:
@@ -7753,6 +7776,21 @@ def verify_portable_backup_set(
 ) -> PortableBackupVerificationReport:
     """Fully verify one read-only BackupSet independently of its materialized root."""
 
+    return _verify_portable_backup_set(backup_directory)
+
+
+def _verify_portable_backup_set(
+    backup_directory: Path | str,
+    *,
+    _source_projection_sink: Callable[[str, Any], None] | None = None,
+) -> PortableBackupVerificationReport:
+    """One verification implementation; the fixed probe may consume sources.
+
+    The synchronous sink runs inside the Store's normal authenticated audit.
+    Its observations remain provisional until this function's normal physical
+    closeout and manifest/Store comparison succeed. It grants no read authority.
+    """
+
     try:
         backup = _verify_backup_tree_contents(
             backup_directory,
@@ -7762,7 +7800,11 @@ def verify_portable_backup_set(
             backup,
             portable_materialization=True,
         )
-        binding = _verify_recovery_snapshot_semantics(authority)
+        binding = _verify_recovery_snapshot_semantics(
+            authority,
+            **({"_source_projection_sink": _source_projection_sink}
+               if _source_projection_sink is not None else {}),
+        )
         reread = _verify_backup_tree_contents(
             backup.path,
             enforce_source_location=False,
