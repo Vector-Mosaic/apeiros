@@ -396,9 +396,12 @@ class _MultiwayRangeDiscriminator:
 
     _OVERFLOW = ("overflow",)
     _SUMMARY = {"digest", "kind", "count", "first", "last", "height", "used_bytes"}
+    _COMPACT_CODEC = "tuple-prefix-v1"
+    _CHILD_FIELDS = ("digest", "kind", "count", "first", "last", "height", "used_bytes")
     _VALIDATION_FLAG_BYTES = len(canonical_json_bytes({"basic": False, "children": False}))
 
-    def __init__(self, packed, *, page_bytes=4096, position_mode="inline", inline_posting_leaves=False):
+    def __init__(self, packed, *, page_bytes=4096, position_mode="inline", inline_posting_leaves=False,
+                 compact_page_keys=False):
         self.packed, self.page_bytes = packed, page_bytes
         # Comparison-only representation switch, never a production profile.
         # The default continues to encode precisely the existing membership.
@@ -406,8 +409,11 @@ class _MultiwayRangeDiscriminator:
             raise ValueError("experimental position mode is unknown")
         if type(inline_posting_leaves) is not bool:
             raise ValueError("experimental inline posting policy must be boolean")
+        if type(compact_page_keys) is not bool:
+            raise ValueError("experimental compact page policy must be boolean")
         self.position_mode = position_mode
         self.inline_posting_leaves = inline_posting_leaves
+        self.compact_page_keys = compact_page_keys
         self._depth = 0
         self._cache, self._pending = OrderedDict(), {}
         self._cache_bytes = 0
@@ -438,9 +444,11 @@ class _MultiwayRangeDiscriminator:
         return None
 
     def _remember(self, key, value, size):
-        if self._depth and size <= self.cache_bytes_limit:
+        if self._depth:
             if key in self._cache:
                 self._cache_bytes -= self._cache.pop(key)[1]
+            if size > self.cache_bytes_limit:
+                return value
             self._cache[key] = (value, size)
             self._cache_bytes += size
             while len(self._cache) > self.cache_items_limit or self._cache_bytes > self.cache_bytes_limit:
@@ -479,7 +487,7 @@ class _MultiwayRangeDiscriminator:
             # One body/validation record, not separate object/node/False/True
             # entries. Charge both validation flags at their largest encoded
             # size; this is bounded encoded accounting, not a Python RSS claim.
-            record = SimpleNamespace(body=body, basic=False, children=False,
+            record = SimpleNamespace(body=body, basic=False, children=False, logical_body=None,
                 cache_size=size + self._VALIDATION_FLAG_BYTES)
             self._remember(key, record, record.cache_size)
         return record
@@ -544,7 +552,9 @@ class _MultiwayRangeDiscriminator:
 
     def _seal(self, scope, kind, items):
         leaf = kind == "range-cell"
-        used = len(canonical_json_bytes(items))
+        field = "entries" if leaf else "children"
+        payload = self._compact_payload(kind, items) if self.compact_page_keys else {field: items}
+        used = len(canonical_json_bytes(payload if self.compact_page_keys else items))
         if used > self.page_bytes:
             raise ValueError("experimental routing key exceeds page capacity")
         count = len(items) if leaf else sum(child["count"] for child in items)
@@ -562,7 +572,8 @@ class _MultiwayRangeDiscriminator:
         else:
             references.extend(child["digest"] for child in items)
         digest = self._write(kind, references, scope=list(scope), count=count, first=first, last=last,
-                             height=height, used_bytes=used, **{"entries" if leaf else "children": items})
+                             height=height, used_bytes=used, **payload,
+                             **({"page_codec": self._COMPACT_CODEC} if self.compact_page_keys else {}))
         return {"digest": digest, "kind": kind, "count": count, "first": first, "last": last,
                 "height": height, "used_bytes": used}
 
@@ -578,7 +589,124 @@ class _MultiwayRangeDiscriminator:
             return [value["source"]] + ([value["position_vector"]] if "position_vector" in value else [])
         return []
 
-    def _page_groups(self, items):
+    @staticmethod
+    def _page_key(value):
+        # Check types BEFORE equality/common-prefix work: True is not revision1.
+        if not isinstance(value, (list, tuple)) or any(
+                type(part) is not str and not (type(part) is int and part >= 0) for part in value):
+            raise IndexIntegrityError("experimental page key has invalid components")
+        return tuple(value)
+
+    @staticmethod
+    def _common_key_prefix(left, right):
+        width = 0
+        for a, b in zip(left, right):
+            if type(a) is not type(b) or a != b:
+                break
+            width += 1
+        return left[:width]
+
+    def _compact_profile(self, kind, item):
+        leaf = kind == "range-cell"
+        if not isinstance(item, dict) or set(item) != ({"key", "value"} if leaf else self._SUMMARY):
+            raise IndexIntegrityError("experimental compact input shape differs")
+        keys = [self._page_key(item["key"])] if leaf else [self._page_key(item[name]) for name in ("first", "last")]
+        suffix_sizes, prefix_sizes = [], None
+        for key in keys:
+            lengths = [len(canonical_json_bytes(part)) for part in key]
+            suffix, total = [0] * (len(key) + 1), sum(lengths)
+            for width in range(len(key) + 1):
+                suffix[width] = 2 + total + max(0, len(key) - width - 1)
+                if width < len(key):
+                    total -= lengths[width]
+            suffix_sizes.append(suffix)
+            if prefix_sizes is None:
+                prefix_sizes, total = [2], 0
+                for width, length in enumerate(lengths, 1):
+                    total += length
+                    prefix_sizes.append(2 + total + width - 1)
+        static = (3 + len(canonical_json_bytes(item["value"])) if leaf else
+                  8 + sum(len(canonical_json_bytes(item[name])) for name in self._CHILD_FIELDS if name not in {"first", "last"}))
+        costs = [static + sum(sizes[width] for sizes in suffix_sizes)
+                 for width in range(min(map(len, keys)) + 1)]
+        prefix = keys[0]
+        for key in keys[1:]:
+            prefix = self._common_key_prefix(prefix, key)
+        return SimpleNamespace(prefix=prefix, prefix_sizes=prefix_sizes, costs=costs)
+
+    def _compact_state(self, kind, state, profile):
+        if state is None:
+            count, prefix, sizes, costs = 1, profile.prefix, profile.prefix_sizes, profile.costs
+        else:
+            count = state.count + 1
+            prefix = self._common_key_prefix(state.prefix, profile.prefix)
+            sizes = state.prefix_sizes
+            costs = [a + b for a, b in zip(state.costs, profile.costs)]
+        field = "entries" if kind == "range-cell" else "children"
+        # Fixed JSON punctuation plus additive row/suffix lengths. No complete
+        # candidate page is re-serialized on append or on each possible split.
+        base = len('{"key_prefix":[],"' + field + '":[]}')
+        size = base + sizes[len(prefix)] - 2 + costs[len(prefix)] + count - 1
+        return SimpleNamespace(count=count, prefix=prefix, prefix_sizes=sizes, costs=costs, size=size)
+
+    def _compact_payload(self, kind, items):
+        state = None
+        for item in items:
+            state = self._compact_state(kind, state, self._compact_profile(kind, item))
+        prefix = () if state is None else state.prefix
+        width, leaf = len(prefix), kind == "range-cell"
+        rows = ([[item["key"][width:], item["value"]] for item in items] if leaf else
+                [[item[name][width:] if name in {"first", "last"} else item[name]
+                  for name in self._CHILD_FIELDS] for item in items])
+        payload = {"key_prefix": list(prefix), "entries" if leaf else "children": rows}
+        actual = len(canonical_json_bytes(payload))
+        if state is not None and actual != state.size:
+            raise IndexIntegrityError("experimental compact size accounting differs")
+        return payload
+
+    def _compact_groups(self, items, kind):
+        previous, previous_size, current, state = None, 0, [], None
+        for item in items:
+            profile = self._compact_profile(kind, item)
+            alone = self._compact_state(kind, None, profile)
+            if alone.size > self.page_bytes:
+                raise ValueError("experimental routing key exceeds page capacity")
+            proposed = self._compact_state(kind, state, profile)
+            if current and proposed.size > self.page_bytes:
+                if previous is not None:
+                    yield [value for value, _profile in previous]
+                previous, previous_size, current, state = current, state.size, [], None
+                proposed = alone
+            current.append((item, profile))
+            state = proposed
+            if self._bootstrap_scratch is not None:
+                peak = state.size + previous_size
+                self.bootstrap_buffers["tail_payload_bytes_peak"] = max(self.bootstrap_buffers["tail_payload_bytes_peak"], peak)
+                self.bootstrap_buffers["tail_entries_peak"] = max(self.bootstrap_buffers["tail_entries_peak"],
+                    len(current) + (0 if previous is None else len(previous)))
+        if previous is not None:
+            tail = previous + current
+            suffix_states, suffix = [None] * (len(tail) + 1), None
+            for ordinal in range(len(tail) - 1, -1, -1):
+                suffix = self._compact_state(kind, suffix, tail[ordinal][1])
+                suffix_states[ordinal] = suffix
+            prefix, possible = None, []
+            for ordinal in range(1, len(tail)):
+                prefix = self._compact_state(kind, prefix, tail[ordinal - 1][1])
+                right = suffix_states[ordinal]
+                if max(prefix.size, right.size) <= self.page_bytes:
+                    possible.append((abs(prefix.size - right.size), ordinal))
+            if possible:
+                split = min(possible)[1]
+                previous, current = tail[:split], tail[split:]
+            yield [value for value, _profile in previous]
+        if current:
+            yield [value for value, _profile in current]
+
+    def _page_groups(self, items, kind=None):
+        if self.compact_page_keys:
+            yield from self._compact_groups(items, kind)
+            return
         # The only uncertain pages are the last completed page and its tail.
         # Earlier pages cannot participate in the existing final-pair balance.
         previous, previous_size, current, size = None, 0, [], 2
@@ -617,7 +745,7 @@ class _MultiwayRangeDiscriminator:
             yield current
 
     def _pack(self, scope, kind, items):
-        return [self._seal(scope, kind, group) for group in self._page_groups(items)]
+        return [self._seal(scope, kind, group) for group in self._page_groups(items, kind)]
 
     def _finish(self, scope, pages):
         if not pages:
@@ -653,7 +781,7 @@ class _MultiwayRangeDiscriminator:
             while True:
                 count = 0
                 kind = "range-cell" if level == 0 else "range-branch"
-                for group in self._page_groups(values):
+                for group in self._page_groups(values, kind):
                     page = self._seal(scope, kind, group)
                     scratch.execute("INSERT INTO occurrence_bootstrap_levels VALUES (?,?,?,?)",
                                     (job, level, count, canonical_json_bytes(page).decode("utf-8")))
@@ -768,6 +896,61 @@ class _MultiwayRangeDiscriminator:
         body = record.body
         leaf = root["kind"] == "range-cell"
         field = "entries" if leaf else "children"
+        compact = "page_codec" in body or "key_prefix" in body
+        if compact:
+            if (not self.compact_page_keys or body.get("page_codec") != self._COMPACT_CODEC
+                    or set(body) != (self._SUMMARY - {"digest"}) | {"domain", "profile", "scope", field, "page_codec", "key_prefix"}
+                    or not isinstance(body["key_prefix"], list) or not isinstance(body[field], list)):
+                raise IndexIntegrityError("experimental compact page codec or shape differs")
+            if (body["scope"] != list(scope)
+                    or any(body[name] != root[name] or type(body[name]) is not type(root[name])
+                           for name in self._SUMMARY - {"digest"})):
+                raise IndexIntegrityError("experimental multiway scope/summary differs")
+            for name in ("first", "last"):
+                if root[name] is not None:
+                    self._page_key(root[name])
+                if body[name] is not None:
+                    self._page_key(body[name])
+            if not record.basic:
+                payload = {"key_prefix": body["key_prefix"], field: body[field]}
+                if len(canonical_json_bytes(payload)) != root["used_bytes"] or root["used_bytes"] > self.page_bytes:
+                    raise IndexIntegrityError("experimental multiway page bytes differ")
+            # Authenticate stored bytes first (_object), then reconstruct only
+            # strict typed keys. Source/position/value codecs are unchanged.
+            if record.logical_body is None:
+                prefix = self._page_key(body["key_prefix"])
+                items, common = [], None
+                for row in body[field]:
+                    if not isinstance(row, list) or len(row) != (2 if leaf else len(self._CHILD_FIELDS)):
+                        raise IndexIntegrityError("experimental compact row arity differs")
+                    if leaf:
+                        if not isinstance(row[0], list) or not isinstance(row[1], dict):
+                            raise IndexIntegrityError("experimental compact leaf row differs")
+                        key = prefix + self._page_key(row[0])
+                        item, keys = {"key": list(key), "value": row[1]}, (key,)
+                    else:
+                        item = dict(zip(self._CHILD_FIELDS, row))
+                        keys = []
+                        for name in ("first", "last"):
+                            if not isinstance(item[name], list):
+                                raise IndexIntegrityError("experimental compact child fence differs")
+                            key = prefix + self._page_key(item[name])
+                            item[name] = list(key)
+                            keys.append(key)
+                    for key in keys:
+                        common = key if common is None else self._common_key_prefix(common, key)
+                    items.append(item)
+                if prefix != (() if common is None else common):
+                    raise IndexIntegrityError("experimental compact prefix is not canonical")
+                logical = {name: value for name, value in body.items() if name not in {"key_prefix", "page_codec"}}
+                logical[field] = items
+                record.logical_body = logical
+                # Retain one record but charge BOTH physical and reconstructed
+                # canonical byte extents, conservatively counting shared values
+                # twice. An over-budget decoded view evicts the raw record too.
+                record.cache_size += len(canonical_json_bytes(logical))
+                self._remember(("object", root["digest"], root["kind"]), record, record.cache_size)
+            body = record.logical_body
         # A cached body never vouches for a newly supplied parent summary or
         # scope. Check this binding on EVERY call, including fully warm nodes.
         if (set(body) != (self._SUMMARY - {"digest"}) | {"domain", "profile", "scope", field}
@@ -776,7 +959,7 @@ class _MultiwayRangeDiscriminator:
             raise IndexIntegrityError("experimental multiway scope/summary differs")
         items = body[field]
         if not record.basic:
-            if len(canonical_json_bytes(items)) != root["used_bytes"] or root["used_bytes"] > self.page_bytes:
+            if not compact and (len(canonical_json_bytes(items)) != root["used_bytes"] or root["used_bytes"] > self.page_bytes):
                 raise IndexIntegrityError("experimental multiway page bytes differ")
             if leaf:
                 keys = [tuple(item["key"]) for item in items]
@@ -1102,8 +1285,9 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
     _ROOT = ("occurrence-experiment",)
     _NAMES = ("current", "events", "heads", "occurrences", "ordinary")
 
-    def __init__(self, packed, *, page_bytes=4096):
-        super().__init__(packed, page_bytes=page_bytes, position_mode="oversized_compact")
+    def __init__(self, packed, *, page_bytes=4096, compact_page_keys=False):
+        super().__init__(packed, page_bytes=page_bytes, position_mode="oversized_compact",
+                         compact_page_keys=compact_page_keys)
 
     def _scope(self, name):
         return () if name == "ordinary" else self._ROOT + (name,)
@@ -2434,6 +2618,245 @@ class OwnerContentIndexTests(unittest.TestCase):
                 "source_inventory_and_qualifications_verified": 1, "strict_source_positions_verified": 1,
                 "source_audit_avoids_lexical_posting_expansion": 1, "source_derivations_per_occurrence": len(derivations),
                 "audit_inventory_scratch_reuse_verified": 1}
+
+    def _compact_page_guards(self):
+        """Bounded codec equivalence/fault cases; no new query or tree engine."""
+        from research_core.owner_content_access import OwnerContentDelta, SourceProjection, source_entries
+
+        with closing(sqlite3.connect(":memory:")) as connection:
+            packed = _PackedPostingDiscriminator(connection)
+            plain = _MultiwayRangeDiscriminator(packed, page_bytes=1024)
+            compact = _MultiwayRangeDiscriminator(packed, page_bytes=1024, compact_page_keys=True)
+            scope = compact._OVERFLOW  # Generic value leaves need no source links.
+            keys = [(), ("a",), ("a", ""), ("a", "Straße", 2), ("a", "İ", 0),
+                    ("a", "İ", 2 ** 80 + 17), ("a\0", "Σ", 1)]
+            keys += [(PROJECT, MISSION, "root", "capture", "content", "abc",
+                      "raw-capture:" + f"{ordinal:048x}", ordinal * 7) for ordinal in range(96)]
+            values = [(key, {"chunk": "x" * 32, "ordinal": ordinal}) for ordinal, key in enumerate(sorted(keys))]
+
+            def make(engine, entries):
+                with engine._operation():
+                    return engine._commit(engine._tree(scope, entries))
+
+            def relation(engine, root):
+                with engine._operation():
+                    return list(engine._items(root, scope))
+
+            retained = []
+            for entries in ([], values[:1], values):
+                control, result = make(plain, entries), make(compact, entries)
+                self.assertEqual(relation(compact, result), relation(plain, control))
+                retained.append((result, entries))
+            root = retained[-1][0]
+            self.assertGreaterEqual(root["height"], 2)
+            with compact._operation():
+                unchanged = compact._commit(compact._finish(scope, compact._update(root, scope,
+                    {values[10][0]: (values[10][1], values[10][1])})))
+            self.assertEqual(unchanged, root)
+            before = _layout_totals(connection)
+            with compact._operation(), self.assertRaisesRegex(IndexIntegrityError, "preimage"):
+                compact._update(root, scope, {values[10][0]: ({"chunk": "wrong"}, None)})
+            self.assertEqual(_layout_totals(connection), before)
+            with compact._operation():
+                sparse = compact._commit(compact._finish(scope, compact._update(root, scope,
+                    {key: (value, None) for key, value in values[1:]})))
+            self.assertEqual(sparse["height"], 0)
+            self.assertEqual(relation(compact, sparse), values[:1])
+            with compact._operation():
+                empty = compact._commit(compact._finish(scope, compact._update(sparse, scope,
+                    {values[0][0]: (values[0][1], None)})))
+            self.assertEqual((empty["height"], empty["count"]), (0, 0))
+            for retained_root, entries in retained:
+                self.assertEqual(relation(compact, retained_root), entries)
+            with compact._operation():
+                for key, value in values:
+                    self.assertEqual(compact._get(root, scope, key), value)
+                    self.assertEqual(compact._seek(root, scope, key), (key, value))
+                self.assertIsNone(compact._seek(root, scope, values[-1][0], strict=True))
+                self.assertIsNone(compact._seek(root, scope, (), reverse=True, strict=True))
+                self.assertEqual(compact._seek(root, scope, values[2][0], strict=True), values[3])
+                self.assertEqual(compact._seek(root, scope, values[2][0], reverse=True, strict=True), values[1])
+            for invalid in ((True,), (False,), (1.0,), (None,), ("safe", True)):
+                with self.subTest(key=invalid), self.assertRaisesRegex(IndexIntegrityError, "components"):
+                    make(compact, [(invalid, {"chunk": "x"})])
+
+            # Exact packing arithmetic is checked against the canonical encoder,
+            # including every prefix/suffix split and both row types.
+            leaf_items = [{"key": list(key), "value": compact._encode(value)} for key, value in values]
+            original_canonical = canonical_json_bytes
+            def no_whole_page_encode(value):
+                if isinstance(value, list) or (isinstance(value, dict) and set(value) & {"entries", "children", "key_prefix"}):
+                    raise AssertionError("packing re-encoded a complete candidate page")
+                return original_canonical(value)
+            with mock.patch(__name__ + ".canonical_json_bytes", new=no_whole_page_encode):
+                groups = list(compact._page_groups(leaf_items, "range-cell"))
+            for group in groups:
+                payload = compact._compact_payload("range-cell", group)
+                self.assertLessEqual(len(canonical_json_bytes(payload)), compact.page_bytes)
+            with compact._operation():
+                logical = compact._node(root, scope, children=False)
+                self.assertEqual(compact._compact_payload(root["kind"], logical["children"]),
+                    {key: packed._load(root["digest"], root["kind"])[key] for key in ("key_prefix", "children")})
+                record = compact._object(root["digest"], root["kind"])
+                raw_bytes = len(canonical_json_bytes(record.body))
+                logical_bytes = len(canonical_json_bytes(logical))
+                self.assertEqual(record.cache_size, raw_bytes + logical_bytes + compact._VALIDATION_FLAG_BYTES)
+                self.assertEqual(compact._cache_bytes, record.cache_size)
+                with self.assertRaises(IndexIntegrityError):
+                    compact._node({**root, "count": root["count"] + 1}, scope, children=False)
+                with self.assertRaises(IndexIntegrityError):
+                    compact._node(root, ("different-scope",), children=False)
+            original_limit = compact.cache_bytes_limit
+            try:
+                compact.cache_bytes_limit = raw_bytes + compact._VALIDATION_FLAG_BYTES
+                with compact._operation():
+                    compact._node(root, scope, children=False)
+                    self.assertNotIn(("object", root["digest"], root["kind"]), compact._cache)
+                    self.assertLessEqual(compact._cache_bytes, compact.cache_bytes_limit)
+            finally:
+                compact.cache_bytes_limit = original_limit
+            original_items_limit = compact.cache_items_limit
+            try:
+                compact.cache_items_limit = 1
+                with compact._operation():
+                    compact._node(root, scope)
+                    record = compact._object(root["digest"], root["kind"])
+                    self.assertEqual(record.cache_size, raw_bytes + logical_bytes + compact._VALIDATION_FLAG_BYTES)
+                    self.assertEqual(compact._cache_bytes, record.cache_size)
+                    self.assertTrue(record.children)
+                    compact._node(root, scope)
+                    self.assertEqual(compact._cache_bytes, record.cache_size)
+            finally:
+                compact.cache_items_limit = original_items_limit
+
+            cell = make(compact, [(("shared", "Σ", 1), {"chunk": "a"}),
+                                  (("shared", "Σ", 2 ** 80 + 7), {"chunk": "b"})])
+
+            def forged(original, edit, *, resize=True):
+                body = json.loads(canonical_json_bytes(packed._load(original["digest"], original["kind"])))
+                edit(body)
+                field = "entries" if body["kind"] == "range-cell" else "children"
+                if resize:
+                    body["used_bytes"] = len(canonical_json_bytes({"key_prefix": body["key_prefix"], field: body[field]}))
+                digest = packed._store(body["kind"], **{name: value for name, value in body.items()
+                    if name not in {"domain", "profile", "kind"}})
+                return {name: body[name] for name in compact._SUMMARY - {"digest"}} | {"digest": digest}
+
+            corruptions = (
+                lambda body: body.update(page_codec="unknown-codec"),
+                lambda body: body.update(key_prefix="not-a-list"),
+                lambda body: body["key_prefix"].append(True),
+                lambda body: body["entries"][0].__setitem__(0, [True]),
+                lambda body: body["entries"][0].append(0),
+                lambda body: body["entries"].reverse(),
+                lambda body: body["entries"].__setitem__(1, body["entries"][0]),
+                lambda body: body.update(count=body["count"] + 1),
+                lambda body: body.update(used_bytes=0),
+            )
+            for ordinal, edit in enumerate(corruptions):
+                broken = forged(cell, edit, resize=ordinal != len(corruptions) - 1)
+                with self.subTest(corruption=ordinal), self.assertRaises(IndexIntegrityError):
+                    relation(compact, broken)
+                self.assertEqual((compact._cache, compact._pending, compact._depth), ({}, {}, 0))
+            # A nonmaximal prefix reconstructs the same keys but is not this
+            # codec's single canonical form. This is not a compression-ratio rule.
+            def noncanonical(body):
+                last = body["key_prefix"].pop()
+                for entry in body["entries"]:
+                    entry[0].insert(0, last)
+            with self.assertRaisesRegex(IndexIntegrityError, "canonical"):
+                relation(compact, forged(cell, noncanonical))
+            huge = forged(cell, lambda body: body["entries"].extend(body["entries"] * 1000))
+            with mock.patch.object(compact, "_common_key_prefix", side_effect=AssertionError("expanded oversized page")):
+                with self.assertRaisesRegex(IndexIntegrityError, "page bytes"):
+                    relation(compact, huge)
+            for edit in (lambda body: body["children"][0].__setitem__(2, True),
+                         lambda body: body["children"][0].__setitem__(3, [True]),
+                         lambda body: body.update(first=[True])):
+                with self.assertRaises(IndexIntegrityError):
+                    relation(compact, forged(root, edit))
+            with compact._operation(), mock.patch.object(compact, "_common_key_prefix",
+                    side_effect=AssertionError("expanded wrong-scope page")):
+                with self.assertRaisesRegex(IndexIntegrityError, "scope/summary"):
+                    compact._node(root, ("not-the-authenticated-scope",))
+            with self.assertRaises(IndexIntegrityError):
+                relation(plain, cell)
+            with compact._operation():
+                self.assertEqual(list(compact._items(make(plain, values[:1]), scope)), values[:1])
+
+            connection.execute("SAVEPOINT compact_fault")
+            try:
+                with compact._operation():
+                    body = compact._node(root, scope, children=False)
+                    unvisited = body["children"][-1]
+                    connection.execute("UPDATE packed_posting_experiment SET body='{}' WHERE digest=?", (unvisited["digest"],))
+                    with self.assertRaises(IndexIntegrityError):
+                        compact._node(root, scope, children=True)
+            finally:
+                connection.execute("ROLLBACK TO compact_fault")
+                connection.execute("RELEASE compact_fault")
+            relation(compact, cell)
+            connection.execute("SAVEPOINT compact_cold_fault")
+            try:
+                connection.execute("DELETE FROM packed_posting_experiment WHERE digest=?", (cell["digest"],))
+                with self.assertRaises(IndexIntegrityError):
+                    relation(compact, cell)
+            finally:
+                connection.execute("ROLLBACK TO compact_cold_fault")
+                connection.execute("RELEASE compact_cold_fault")
+
+            # Source-qualified candidate proof, not merely self-roundtripping
+            # encoded tuples. The ordinary logical relation is independently
+            # rederived from supplied fields for both current and retained cuts.
+            def source(revision, text):
+                fields = {"id": "context.compact", "title": "qualified Σ", "content": text,
+                          "relationships": "positive scale only; parent program preserved"}
+                document = {"account": text, "known_omissions": ["No production custody claim."]}
+                return SourceProjection(PROJECT, MISSION, "context", "context.compact", revision,
+                    hashlib.sha256(canonical_json_bytes(document)).hexdigest(), revision, document,
+                    {"root": fields, "delegated": {**fields, "content": "delegated: " + text}}, selected_at_commit=revision)
+
+            first, second = source(2, "abc Straße İ " + "x" * 400), source(9, "shift abc Straße İ " + "x" * 400)
+            initial = (("current_at_cut", first), ("retained_history", first))
+            final = (("current_at_cut", second), ("retained_history", first), ("retained_history", second))
+            expected = {"before": list(entry for selected, item in initial for entry in source_entries(item, selected)),
+                        "after": list(entry for selected, item in final for entry in source_entries(item, selected))}
+            candidate = _OccurrenceRangeDiscriminator(packed, compact_page_keys=True)
+            connection.commit()
+            connection.execute("BEGIN")
+            initial_root = candidate.build(initial)
+            final_root = candidate.replace_source(initial_root, OwnerContentDelta(
+                removed_current=(first,), added_current=(second,), added_retained=(second,)))
+            for candidate_root, inventory, label in ((initial_root, initial, "before"), (final_root, final, "after")):
+                self.assertEqual(candidate.audit_sources(candidate_root, inventory), len(expected[label]))
+                observed = [(directory, posting.key, posting._canonical_bytes()) for directory, posting in candidate.iter_entries(candidate_root)]
+                wanted = sorted((directory, posting.key, posting._canonical_bytes()) for directory, posting in expected[label])
+                self.assertEqual(observed, wanted)
+                for selected in ("current_at_cut", "retained_history"):
+                    prefix = ("lexical", PROJECT, MISSION, selected, "root", "context", "content")
+                    view = _LayoutSearchDiscriminator(candidate, candidate_root)
+                    keys, after = [], None
+                    while True:
+                        page, more = view.page(prefix, "STRASSE", 1, after=after)
+                        keys.extend(posting.key for posting in page)
+                        self.assertEqual((candidate._cache, candidate._pending, candidate._depth), ({}, {}, 0))
+                        if not more:
+                            break
+                        after = page[-1].key
+                    self.assertEqual(keys, sorted((item.kind, item.identity, item.revision)
+                        for scope_name, item in inventory if scope_name == selected))
+            for experiment in (compact, candidate):
+                self.assertEqual((experiment._cache, experiment._pending, experiment._depth), ({}, {}, 0))
+                self.assertLessEqual(experiment.peak_cache_items, experiment.cache_items_limit)
+                self.assertLessEqual(experiment.peak_cache_bytes, experiment.cache_bytes_limit)
+            return {"plain_relation_parity": 1, "source_relation_and_qualifications": 1,
+                "canonical_grammar_and_type_refusal": 1, "preexpansion_bound_verified": 1,
+                "split_merge_collapse_noop_old_roots": 1, "missing_cold_and_unrouted_child_refusal": 1,
+                "combined_cache_charge_and_overbudget_refusal": 1, "page_close_and_continuation": 1,
+                "growth_height": root["height"], "growth_memberships": len(values)}
+
+    def test_compact_page_key_codec_guards(self):
+        self._compact_page_guards()
 
     def _occurrence_comparison(self):
         from research_core import owner_content_access as access_module

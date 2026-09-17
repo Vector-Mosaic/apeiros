@@ -589,7 +589,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                                         *, continuations=(), multiway_only=False, progress=None,
                                         position_mode=None, selected_queries=None, position_census=False,
                                         inline_posting_leaves=False, occurrence_factoring=False, query_page_size=3,
-                                        capture_cache_diagnostic=False):
+                                        capture_cache_diagnostic=False, compact_page_keys=False):
         """Existing physical experiments over explicitly supplied source cuts.
 
         Immutable source inventories are shared inputs, never index-derived
@@ -793,6 +793,8 @@ class IndexDevelopmentControlTests(unittest.TestCase):
         if occurrence_factoring:
             self.assertEqual(position_mode, "oversized_compact")
             self.assertFalse(inline_posting_leaves)
+        if compact_page_keys:
+            self.assertTrue(occurrence_factoring)
         # Each explicit mode needs a fresh schema as well as empty data; the
         # comparison savepoint rolls back rows, not the committed table setup.
         target_name = ("small-layout-control.sqlite3" if position_mode is None
@@ -802,7 +804,8 @@ class IndexDevelopmentControlTests(unittest.TestCase):
         with closing(sqlite3.connect(target_path)) as target:
             packed = layout_fixture._PackedPostingDiscriminator(target, leaf_bytes=2048)
             if occurrence_factoring:
-                ranges = layout_fixture._OccurrenceRangeDiscriminator(packed, page_bytes=4096)
+                ranges = layout_fixture._OccurrenceRangeDiscriminator(
+                    packed, page_bytes=4096, compact_page_keys=compact_page_keys)
             elif position_mode is None:
                 ranges = layout_fixture._MultiwayRangeDiscriminator(packed)
             else:
@@ -941,7 +944,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 return changed, costs
 
             if position_mode is not None:
-                variant = (6 if occurrence_factoring else 5 if inline_posting_leaves else
+                variant = (7 if compact_page_keys else 6 if occurrence_factoring else 5 if inline_posting_leaves else
                            {"inline": 1, "oversized_exact": 3, "oversized_compact": 4}[position_mode])
                 selected_layouts = ((variant, ranges),)
             else:
@@ -2268,9 +2271,11 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
         """One occurrence-only history-density rung; eight owners and four cuts."""
         self._projected_population_comparison(occurrence_control=True)
 
-    def _capture_population_comparison(self, owners, *, cache_diagnostic=False):
+    def _capture_population_comparison(self, owners, *, cache_diagnostic=False, compact_page_keys=False):
         """One small-metadata population recipe, selected at either fixed size."""
         self.assertIn(owners, (128, 1024))
+        if compact_page_keys:
+            self.assertTrue(cache_diagnostic)
         started = time.perf_counter()
         cuts = tuple(32 * owners + offset for offset in (0, 7, 13, 29))
         batch = tuple(range(1, 17))
@@ -2431,18 +2436,21 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
             layouts, preparation = self._compare_retained_source_layouts(
                 inventories[0], inventories[0], cuts[0], cuts[0], position_mode="oversized_compact",
                 selected_queries=diagnostic_queries, occurrence_factoring=True, query_page_size=25,
-                capture_cache_diagnostic=True,
+                capture_cache_diagnostic=True, compact_page_keys=compact_page_keys,
                 progress=lambda phase, completed, total: self._report_fixture_progress(phases[phase], completed, total))
             self.assertIsNone(preparation)
             self.assertEqual(len(layouts), 1)
             row = layouts[0]
+            self.assertEqual(row["variant"], 7 if compact_page_keys else 6)
             self.assertEqual(len(row["queries"]), 6)
             for configuration in (0, 1):
                 for name, count in (("current_common", 128), ("retained_common", 320), ("delegated_current", 128)):
                     result = row["queries"][f"configuration_{configuration}_{name}"]
                     self.assertEqual((result["returned_items"], result["pages"]), (count, (count + 24) // 25))
-            print("CUMULATIVE_CAPTURE_128_DIAGNOSTIC=" + json.dumps({"measurements": [{
+            prefix = "CUMULATIVE_CAPTURE_128_COMPACT_DIAGNOSTIC" if compact_page_keys else "CUMULATIVE_CAPTURE_128_DIAGNOSTIC"
+            print(prefix + "=" + json.dumps({"measurements": [{
                 "capture_owners": 128, "artifact_owners": 128, "source_cuts": summaries,
+                "compact_page_keys": int(compact_page_keys),
                 "updates": 0, "independent_audits": 1, "query_cases": 3, "cache_configurations": 2,
                 "query_measurements": 6, "query_page_size": 25, "fixture_phase_events": 1,
                 "temporary_directory_setup": self.setup_work, "source_projection_preparation": source_work,
@@ -2457,6 +2465,7 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
                 "The three queries are lexical descriptor text with explicit kind/field/variant/initial cut, not the proposed typed Mission/Epoch/kind namespace. Broad-case cache effects do not prove rare, absent or every production query.",
                 "Read-only queries/audit leave encoded object extent unchanged. Encoded cache limits/peaks are not Python RSS; process memory is lifetime high water. Reused-target SQL/VM counters omit its connection, while physical object loads count it.",
                 "Timings include instrumentation and run order; role census/audit warm OS state before both configurations. A single result cannot attribute every latency change to cache size or establish a scaling law/SLO.",
+                "Variant6 uses unchanged page keys; variant7 opts into lossless page-local key packing in the same tree owner. Encoded and retained expanded cache views are charged; neither comparison is a production profile or aggregate-memory proof.",
                 "Five truthful phases count source preparation, build, census, one source audit and six query measurements; these are not nodes remaining or ETA. No delta expansion or repeated updates/four-root audits occur in this diagnostic.",
             ]}, sort_keys=True), flush=True)
             return
@@ -2520,6 +2529,9 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
 
     def test_128_capture_occurrence_build_and_page_cache_diagnostic(self):
         self._capture_population_comparison(128, cache_diagnostic=True)
+
+    def test_128_capture_compact_keys_build_and_page_cache_diagnostic(self):
+        self._capture_population_comparison(128, cache_diagnostic=True, compact_page_keys=True)
 
     def test_single_1mib_context_occurrence_comparison(self):
         """One explicit development rung; raw unittest discovery includes it."""
