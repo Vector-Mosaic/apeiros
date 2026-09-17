@@ -11,7 +11,7 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from bisect import bisect_right
-from itertools import chain, zip_longest
+from itertools import chain, pairwise, zip_longest
 from dataclasses import replace
 from enum import Enum
 from pathlib import Path
@@ -390,11 +390,13 @@ class _MultiwayRangeDiscriminator:
     _OVERFLOW = ("overflow",)
     _SUMMARY = {"digest", "kind", "count", "first", "last", "height", "used_bytes"}
 
-    def __init__(self, packed, *, page_bytes=4096, share_positions=False):
+    def __init__(self, packed, *, page_bytes=4096, position_mode="inline"):
         self.packed, self.page_bytes = packed, page_bytes
         # Comparison-only representation switch, never a production profile.
         # The default continues to encode precisely the existing membership.
-        self.share_positions = share_positions
+        if position_mode not in {"inline", "shared", "oversized_exact", "oversized_compact"}:
+            raise ValueError("experimental position mode is unknown")
+        self.position_mode = position_mode
         self._depth = 0
         self._cache, self._pending = OrderedDict(), {}
         self._cache_bytes = 0
@@ -539,7 +541,7 @@ class _MultiwayRangeDiscriminator:
                     references.append(value["digest"])
                 elif scope != self._OVERFLOW:
                     references.append(value["source"])
-                    if self.share_positions:
+                    if "position_vector" in value:
                         references.append(value["position_vector"])
         else:
             references.extend(child["digest"] for child in items)
@@ -705,6 +707,67 @@ class _MultiwayRangeDiscriminator:
         pages = [page for child, batch in zip(children, batches) for page in self._update(child, scope, batch)]
         return self._pack(scope, "range-branch", self._rebalance(scope, pages))
 
+    def _position_payload(self, positions):
+        exact = {"positions": positions}
+        raw = canonical_json_bytes(exact)
+        if self.position_mode == "shared":
+            return exact, raw
+        if self.position_mode == "inline" or len(raw) <= self.page_bytes // 3:
+            return None
+        if self.position_mode == "oversized_compact":
+            runs = []
+            for previous, position in pairwise(positions):
+                gap = position - previous
+                if runs and runs[-1][0] == gap:
+                    runs[-1][1] += 1
+                else:
+                    runs.append([gap, 1])
+            compact = {"first": positions[0], "count": len(positions), "gaps": runs}
+            encoded = canonical_json_bytes(compact)
+            # This compares complete vector payloads, not envelopes, graph
+            # shape or total storage. Equality deliberately retains exact.
+            if len(encoded) < len(raw):
+                return compact, encoded
+        return exact, raw
+
+    @staticmethod
+    def _expand_position_runs(first, runs):
+        positions = [first]
+        for gap, count in runs:
+            positions.extend(first + gap * ordinal for ordinal in range(1, count + 1))
+            first += gap * count
+        return positions
+
+    def _vector_positions(self, decoded, scope, field_length):
+        if not isinstance(decoded, dict):
+            raise IndexIntegrityError("experimental position vector payload differs")
+        if set(decoded) == {"positions"}:
+            return decoded["positions"]
+        if self.position_mode != "oversized_compact" or set(decoded) != {"first", "count", "gaps"}:
+            raise IndexIntegrityError("experimental position vector payload differs")
+        first, count, runs = decoded["first"], decoded["count"], decoded["gaps"]
+        # Every shape, count, run and field bound is checked before allocation
+        # proportional to the decoded count. No scientific field-size cap.
+        if (scope[0] != "lexical" or not index_module._integer(field_length, len(scope[-1]))
+                or not index_module._integer(first) or not index_module._integer(count, 1)
+                or count > field_length - len(scope[-1]) + 1 or not isinstance(runs, list)):
+            raise IndexIntegrityError("experimental compact positions exceed their field")
+        total, last, previous_gap = 1, first, None
+        for run in runs:
+            if (not isinstance(run, list) or len(run) != 2
+                    or any(not index_module._integer(item, 1) for item in run)
+                    or run[0] == previous_gap):
+                raise IndexIntegrityError("experimental compact position runs are noncanonical")
+            gap, repetitions = run
+            total += repetitions
+            last += gap * repetitions
+            if total > count or last + len(scope[-1]) > field_length:
+                raise IndexIntegrityError("experimental compact positions exceed their field")
+            previous_gap = gap
+        if total != count or last + len(scope[-1]) > field_length:
+            raise IndexIntegrityError("experimental compact position count or bound differs")
+        return self._expand_position_runs(first, runs)
+
     def _factor(self, value):
         source = {name: value[name] for name in _SourceFactoredSortedDiscriminator._SOURCE_FIELDS}
         raw = canonical_json_bytes(source)
@@ -715,10 +778,12 @@ class _MultiwayRangeDiscriminator:
             references = (encoded["overflow"]["digest"],) if "overflow" in encoded else ()
             digest = self._write("range-source", references, value=encoded)
             self._remember(key, digest, len(raw) + len(digest))
-        if not self.share_positions:
+        if self.position_mode == "inline":
             return {"source": digest, "positions": value["positions"], "field_length": value["field_length"]}
-        vector = {"positions": value["positions"]}
-        vector_raw = canonical_json_bytes(vector)
+        payload = self._position_payload(value["positions"])
+        if payload is None:
+            return {"source": digest, "positions": value["positions"], "field_length": value["field_length"]}
+        vector, vector_raw = payload
         vector_key = ("position-write", vector_raw)
         vector_digest = self._cached(vector_key)
         if vector_digest is None:
@@ -731,24 +796,28 @@ class _MultiwayRangeDiscriminator:
         return {"source": digest, "position_vector": vector_digest, "field_length": value["field_length"]}
 
     def _posting(self, scope, key, value):
-        position_field = "position_vector" if self.share_positions else "positions"
-        if set(value) != {"source", position_field, "field_length"}:
+        external = "position_vector" in value
+        position_field = "position_vector" if external else "positions"
+        if (set(value) != {"source", position_field, "field_length"}
+                or (self.position_mode == "inline" and external)
+                or (self.position_mode == "shared" and not external)):
             raise IndexIntegrityError("experimental range membership shape differs")
         source = self._load(value["source"], "range-source")
         if set(source) != {"domain", "profile", "kind", "value"}:
             raise IndexIntegrityError("experimental range source shape differs")
-        if self.share_positions:
+        if external:
             if not index_module._digest(value["position_vector"]):
                 raise IndexIntegrityError("experimental position vector reference differs")
             vector = self._load(value["position_vector"], "range-position-vector")
             if set(vector) != {"domain", "profile", "kind", "value"}:
                 raise IndexIntegrityError("experimental position vector shape differs")
             decoded = self._decode(vector["value"])
-            if not isinstance(decoded, dict) or set(decoded) != {"positions"}:
-                raise IndexIntegrityError("experimental position vector payload differs")
-            positions = decoded["positions"]
+            positions = self._vector_positions(decoded, scope, value["field_length"])
         else:
             positions = value["positions"]
+        # The reader validates representation grammar and scientific meaning,
+        # not whether this authenticated value was the writer's cheapest one.
+        # Re-running the size chooser would re-encode every absolute vector.
         return index_module._posting_from_value(key, {
             **self._decode(source["value"]), "positions": positions, "field_length": value["field_length"],
         }, scope)
@@ -2328,7 +2397,7 @@ class OwnerContentIndexTests(unittest.TestCase):
         after.update({(scope, posting.key): posting for scope, posting in additions})
         packed = _PackedPostingDiscriminator(self.connection, leaf_bytes=2048)
         ranges = _MultiwayRangeDiscriminator(packed)
-        shared_positions = _MultiwayRangeDiscriminator(packed, share_positions=True)
+        shared_positions = _MultiwayRangeDiscriminator(packed, position_mode="shared")
         with index_module._SortedEntries(entries, integrity_error=IndexIntegrityError) as ordered:
             control_root = packed.build(ordered)
             range_root = ranges.build(ordered)
@@ -2489,7 +2558,7 @@ class OwnerContentIndexTests(unittest.TestCase):
             self.connection.execute("ROLLBACK TO vector_revisions")
             self.connection.execute("RELEASE vector_revisions")
 
-        vector_pages = _MultiwayRangeDiscriminator(packed, share_positions=True)
+        vector_pages = _MultiwayRangeDiscriminator(packed, position_mode="shared")
         vector_entries = [(scope, posting) for (scope, _key), posting in sorted(before.items()) if scope == directory]
         with index_module._SortedEntries(vector_entries, integrity_error=IndexIntegrityError) as ordered:
             vector_page_root = vector_pages.build(ordered)
@@ -3073,7 +3142,7 @@ class OwnerContentIndexTests(unittest.TestCase):
 
         # The same existing oversized Posting also tests vector/chunk closure;
         # no larger synthetic corpus or alternative overflow implementation.
-        vector_overflow = _MultiwayRangeDiscriminator(packed, page_bytes=1024, share_positions=True)
+        vector_overflow = _MultiwayRangeDiscriminator(packed, page_bytes=1024, position_mode="shared")
         inventory_scope, inventory_posting = next(index_module.entries_for_inventory(
             project_id=PROJECT, mission_id=MISSION, revision_scope="retained_history", variant="root",
             kind="evidence", owner_id=large_posting.key[1], revision=large_posting.key[2],
@@ -3114,6 +3183,190 @@ class OwnerContentIndexTests(unittest.TestCase):
             cache_items_limit=shared_positions.cache_items_limit,
             cache_encoded_bytes_limit=shared_positions.cache_bytes_limit,
         )
+        # Reuse the existing 2048-position/qualified Posting, adding only one
+        # alternating-gap vector to falsify an always-compact policy. Fresh
+        # object tables avoid the already-built shared control subsidizing an
+        # exact arm. These are physical Posting fixtures, not issued sources.
+        oversized_modes = []
+        sparse_positions = tuple(ordinal + ordinal // 2 for ordinal in range(len(large_posting.positions)))
+        sparse_posting = replace(large_posting, key=("evidence", "evidence.position.sparse", 1),
+                                 positions=sparse_positions, field_length=sparse_positions[-1] + 1)
+        current_scope = (*growth_scope[:3], "current_at_cut", *growth_scope[4:])
+        mode_entries = [*vector_large_entries, (current_scope, large_posting),
+                        (growth_scope, sparse_posting), (growth_scope, first_posting)]
+        for mode_id, mode in ((3, "oversized_exact"), (4, "oversized_compact")):
+            with closing(sqlite3.connect(":memory:")) as mode_connection:
+                mode_packed = _PackedPostingDiscriminator(mode_connection, leaf_bytes=2048)
+                experiment = _MultiwayRangeDiscriminator(mode_packed, page_bytes=1024, position_mode=mode)
+                inline_oracle = _MultiwayRangeDiscriminator(mode_packed, page_bytes=1024)
+
+                def mode_measure(action, *, classify=False):
+                    return _measure_layout(self, mode_packed, experiment, action, classify=classify)
+
+                def mode_closed():
+                    self.assertEqual((experiment._depth, experiment._cache, experiment._pending,
+                                      experiment._cache_bytes), (0, {}, {}, 0))
+
+                with index_module._SortedEntries(mode_entries, integrity_error=IndexIntegrityError) as ordered:
+                    mode_root, build_cost = mode_measure(lambda: experiment.build(ordered), classify=True)
+                expected_mode = {(scope, posting.key): posting for scope, posting in mode_entries}
+                saved_modes = [(mode_root, dict(expected_mode))]
+                with experiment._operation():
+                    mode_tree = experiment._get(mode_root, (), growth_scope)
+                    dense_value = experiment._get(mode_tree, growth_scope, large_posting.key)
+                    sparse_value = experiment._get(mode_tree, growth_scope, sparse_posting.key)
+                    tiny_value = experiment._get(mode_tree, growth_scope, first_posting.key)
+                    dense_vector = experiment._load(dense_value["position_vector"], "range-position-vector")
+                    dense_payload = experiment._decode(dense_vector["value"])
+                    sparse_vector = experiment._load(sparse_value["position_vector"], "range-position-vector")
+                    sparse_payload = experiment._decode(sparse_vector["value"])
+                    inventory_value = experiment._get(experiment._get(mode_root, (), inventory_scope),
+                                                     inventory_scope, inventory_posting.key)
+                    with inline_oracle._operation():
+                        default_factor = inline_oracle._factor(first_posting.to_mapping())
+                    self.assertEqual(canonical_json_bytes(tiny_value), canonical_json_bytes(default_factor))
+                self.assertEqual(set(tiny_value), {"source", "positions", "field_length"})
+                self.assertEqual(inventory_value["positions"], [])
+                self.assertEqual(sparse_payload, {"positions": list(sparse_positions)})
+                self.assertIn("overflow", sparse_vector["value"])
+                if mode_id == 4:
+                    self.assertEqual(dense_payload, {"first": 0, "count": 2048, "gaps": [[1, 2047]]})
+                    self.assertLess(len(canonical_json_bytes(dense_payload)),
+                                    len(canonical_json_bytes({"positions": list(large_posting.positions)})))
+                else:
+                    self.assertEqual(dense_payload, {"positions": list(large_posting.positions)})
+                _, point_cost = mode_measure(lambda: self.assertEqual(
+                    experiment.posting(mode_root, growth_scope, large_posting.key)._canonical_bytes(),
+                    large_posting._canonical_bytes()))
+                mode_view = _LayoutSearchDiscriminator(experiment, mode_root)
+                (mode_page, mode_more), page_cost = mode_measure(
+                    lambda: mode_view.page(growth_scope[:-1], "a", 2))
+                self.assertEqual([posting.key for posting in mode_page],
+                                 sorted(posting.key for scope, posting in mode_entries if scope == growth_scope)[:2])
+                self.assertTrue(mode_more)
+                self.assertEqual(mode_view.page(growth_scope[:-1], "q", 2), ([], False))
+                iterator = mode_view.search_field(growth_scope[:-1], "a")
+                next(iterator)
+                iterator.close()
+                mode_closed()
+                updates, previous, evolving = [], large_posting, mode_root
+                for ordinal, (positions, length) in enumerate((
+                    (large_posting.positions, large_posting.field_length),
+                    (large_posting.positions, large_posting.field_length + 20),
+                    (tuple(position + 1 for position in large_posting.positions), large_posting.field_length + 21),
+                ), 1):
+                    revision = large_posting.key[2] + ordinal
+                    corrected = replace(large_posting, key=(*large_posting.key[:2], revision),
+                                        reference=f"evidence:{large_posting.key[1]}@{revision}",
+                                        payload_digest=hashlib.sha256(f"mode-correction-{ordinal}".encode()).hexdigest(),
+                                        positions=positions, field_length=length)
+                    remove, add = [(current_scope, previous)], [(growth_scope, corrected), (current_scope, corrected)]
+                    evolving, cost = mode_measure(
+                        lambda: experiment.replace_source(evolving, remove, add), classify=True)
+                    del expected_mode[(current_scope, previous.key)]
+                    expected_mode.update({(scope, posting.key): posting for scope, posting in add})
+                    saved_modes.append((evolving, dict(expected_mode)))
+                    with experiment._operation():
+                        corrected_value = experiment._get(experiment._get(evolving, (), growth_scope),
+                                                          growth_scope, corrected.key)
+                    reused = corrected_value["position_vector"] == dense_value["position_vector"]
+                    self.assertEqual(reused, ordinal < 3)
+                    updates.append({"correction": ordinal, "same_owner_vector_reused": int(reused), **cost})
+                    previous = corrected
+                _, audit_cost = mode_measure(lambda: [
+                    assert_relation(experiment.iter_entries(saved), wanted) for saved, wanted in saved_modes])
+                # Both vector envelopes and overflow pages reauthenticate in a
+                # fresh request; no borrowed validation state survives errors.
+                with experiment._operation():
+                    chunk = sparse_vector["value"]["overflow"]
+                    while chunk["kind"] != "range-cell":
+                        chunk = experiment._node(chunk, experiment._OVERFLOW)["children"][0]
+                for target, scope, posting in ((dense_value["position_vector"], growth_scope, large_posting),
+                                               (chunk["digest"], growth_scope, sparse_posting)):
+                    for fault in ("missing", "tamper"):
+                        experiment.posting(mode_root, scope, posting.key)
+                        mode_connection.execute("SAVEPOINT mode_fault")
+                        try:
+                            if fault == "missing":
+                                mode_connection.execute("DELETE FROM packed_posting_experiment WHERE digest=?", (target,))
+                            else:
+                                mode_connection.execute("UPDATE packed_posting_experiment SET body='{}' WHERE digest=?", (target,))
+                            with self.assertRaises(IndexIntegrityError):
+                                experiment.posting(mode_root, scope, posting.key)
+                            mode_closed()
+                        finally:
+                            mode_connection.execute("ROLLBACK TO mode_fault")
+                            mode_connection.execute("RELEASE mode_fault")
+                with self.assertRaises(ValueError), experiment._operation():
+                    experiment._posting(growth_scope, large_posting.key, {**dense_value, "field_length": 1})
+                mode_closed()
+                if mode_id == 4:
+                    malformed = [
+                        {"first": True, "count": 2, "gaps": [[1, 1]]},
+                        {"first": -1, "count": 2, "gaps": [[1, 1]]},
+                        {"first": 0, "count": True, "gaps": []},
+                        {"first": 0, "count": 0, "gaps": []},
+                        {"first": 0, "count": 10**30, "gaps": [[1, 10**30 - 1]]},
+                        {"first": 0, "count": 2, "gaps": [[1, 10**30]]},
+                        {"first": 0, "count": 2, "gaps": [[10**30, 1]]},
+                        {"first": 0, "count": 2, "gaps": [[0, 1]]},
+                        {"first": 0, "count": 2, "gaps": [[-1, 1]]},
+                        {"first": 0, "count": 2, "gaps": [[True, 1]]},
+                        {"first": 0, "count": 2, "gaps": [[1, True]]},
+                        {"first": 0, "count": 2, "gaps": [[1, 0]]},
+                        {"first": 0, "count": 2, "gaps": [[1]]},
+                        {"first": 0, "count": 2, "gaps": "invalid"},
+                        {"first": 0, "count": 3, "gaps": [[1, 1], [1, 1]]},
+                        {"first": 0, "count": 3, "gaps": [[1, 1]]},
+                        {"first": 2, "count": 1, "gaps": []},
+                        {"first": 0, "count": 1, "gaps": [], "unexpected": 1},
+                    ]
+                    for ordinal, payload in enumerate(malformed):
+                        with (mock.patch.object(experiment, "_expand_position_runs") as expand,
+                              self.assertRaises(IndexIntegrityError)):
+                            experiment._vector_positions(payload, (*growth_scope[:-1], "aaa"),
+                                                         4 if ordinal == 16 else 16)
+                        expand.assert_not_called()
+                    mixed = list(range(256)) + list(range(512, 768))
+                    mixed_payload, _raw = experiment._position_payload(mixed)
+                    self.assertEqual(mixed_payload, {"first": 0, "count": 512,
+                                                    "gaps": [[1, 255], [257, 1], [1, 255]]})
+                    self.assertEqual(experiment._vector_positions(mixed_payload, growth_scope, 768), mixed)
+                    for bad_scope, bad_length in ((inventory_scope, None), (growth_scope, True),
+                                                   (growth_scope, None), (growth_scope, 767)):
+                        with (mock.patch.object(experiment, "_expand_position_runs") as expand,
+                              self.assertRaises(IndexIntegrityError)):
+                            experiment._vector_positions(mixed_payload, bad_scope, bad_length)
+                        expand.assert_not_called()
+                    # Rehashed, closed outer envelope does not make malformed
+                    # run syntax valid; this traverses the ordinary read owner.
+                    bad_digest = mode_packed._store("range-position-vector", value={"inline": malformed[14]})
+                    with self.assertRaises(IndexIntegrityError), experiment._operation():
+                        experiment._posting(growth_scope, large_posting.key,
+                                            {**dense_value, "position_vector": bad_digest})
+                    # Equivalent absolute encoding remains scientifically valid;
+                    # readers do not rerun the writer's compression cost choice.
+                    with experiment._operation():
+                        exact = experiment._encode({"positions": list(large_posting.positions)})
+                        references = (exact["overflow"]["digest"],) if "overflow" in exact else ()
+                        absolute = experiment._write("range-position-vector", references, value=exact)
+                        self.assertEqual(experiment._posting(growth_scope, large_posting.key,
+                            {**dense_value, "position_vector": absolute})._canonical_bytes(), large_posting._canonical_bytes())
+                mode_closed()
+                self.assertLessEqual(experiment.peak_cache_items, experiment.cache_items_limit)
+                self.assertLessEqual(experiment.peak_cache_bytes, experiment.cache_bytes_limit)
+                oversized_modes.append({"variant": mode_id, "build": build_cost, "point": point_cost,
+                    "page": page_cost, "updates": updates, "all_roots_audit": audit_cost,
+                    "positions": len(large_posting.positions),
+                    "dense_payload_bytes": len(canonical_json_bytes(dense_payload)),
+                    "sparse_payload_bytes": len(canonical_json_bytes(sparse_payload)),
+                    "writer_threshold_bytes": experiment.page_bytes // 3,
+                    "tiny_inline_default_bytes_verified": 1, "sparse_exact_fallback_verified": 1,
+                    "complete_old_roots_verified": 1, "missing_tamper_bounds_cleanup_verified": 1,
+                    "compact_preexpansion_checks_verified": int(mode_id == 4),
+                    "cache_peak_items": experiment.peak_cache_items,
+                    "cache_peak_encoded_bytes": experiment.peak_cache_bytes})
+        rows[2]["oversized_position_modes"] = oversized_modes
         for experiment in (growth, ranges, page_ranges, shared_positions, vector_pages, vector_overflow):
             self.assertLessEqual(experiment.peak_cache_items, experiment.cache_items_limit)
             self.assertLessEqual(experiment.peak_cache_bytes, experiment.cache_bytes_limit)
@@ -3142,17 +3395,17 @@ class OwnerContentIndexTests(unittest.TestCase):
         print("CUMULATIVE_INDEX_RANGE_UPDATE_CONTROL=" + json.dumps({"measurements": rows, "limits": [
             "Variant 0 authenticates its old relation and rebuilds the whole-manifest control after exact delta validation. Variant 1 uses unchanged byte-packed multiway pages; variant 2 enables position-vector sharing in that same helper. Expected relations remain source-derived oracles.",
             "All three updates start from the same retained object union; savepoint rollback prevents one update subsidizing another. The added initial vector graph changes shared preparation/SQLite state, so old elapsed measurements are not a causal comparison.",
-            "This small synthetic source is not the 2726-byte Store update; it does not establish retained-scale or end-to-end Mission performance.",
+            "Nested variants 3/4 use separate fresh object tables with the existing 2048-position Posting plus one alternating-gap vector; sorting is outside measured build. They test oversized exact/compact sharing, not issued sources, the 2726-byte Store update or retained-scale Mission performance.",
             "Current production persist already writes only reachable final nodes; measurements do not attribute its node growth to writing intermediate ancestors.",
             "Selected-directory fixtures preserve growth/collapse/overflow and cleanup. One authenticated object record retains distinct basic/child proof states under the same limits. Per-page counters isolate within-page rereads; no cross-page cache or sibling-check relaxation.",
             "Only explicit fixture deltas are supported. Six savepoint-isolated rebalance cases compare identical replacement and retained revision addition at early/middle/late keys, not current-head removal. Physical identity/writes are observations; pair instrumentation changes timing. The whole-manifest control includes old-relation read/reconstruction/sort/build work.",
             "Page bounds apply to payload JSON, not envelopes/RSS; cache accounting charges each body once plus bounded proof flags, with unchanged 128-entry/2MiB limits. Builders/deltas/staging plus the largest decoded value remain materialized. Default envelope bytes are checked independently.",
             "Oversized values have authenticated chunk trees; arbitrary oversized routing keys, a streaming production builder and crash/restart behavior are not qualified.",
             "Only reachable staged objects persist. Source/directory/posting/overflow/vector byte categories are disjoint. Vector counts only its envelope; its chunks remain generic overflow, not falsely identified as all vector cost. Directory includes manifests and directory pages.",
-            "Revision/source fanout is unchanged. Sharing keeps field_length in the membership and authenticates positions separately under the same cache bound. Same-owner old-to-new digest reuse is distinct from query-cache hits or incidental cross-owner similarity in this tiny corpus.",
+            "Revision/source fanout is unchanged. Sharing retains field_length per membership and the same cache bound. Oversized writer cutoff is the experimental page_bytes/3 payload policy, not an accepted threshold. Compact wins only on complete vector payload bytes, not total storage. Same-owner stored reuse differs from query-cache or cross-owner reuse.",
             "Length-only refers to the lexical positions/length payload; revision/source bindings may also change in those memberships. Census work is outside timed phases.",
             "Point, negative and successor reads authenticate routed cells and direct child summaries; complete source relation and old roots are separately compared.",
-            "Source bodies and qualifications are preserved, but custody, public substring-query execution, migration and production atomicity are not established.",
+            "Qualifications/full Posting validation remain exact. Compact grammar and field bounds precede expansion; readers accept authenticated equivalent absolute vectors without reproving writer compression choice. Decoded positions still materialize. Custody, public queries, migration and production atomicity are not established.",
             "New encoded bytes count retained object JSON, not SQLite pages/WAL, scratch, physical IO or RSS; single-run instrumentation affects elapsed time.",
             "Object loads count authenticated persisted decodes; SELECTs also include collision probes, not scratch SQL. Page/source/vector authentication has unique/repeated digest and hash counters. Vector overflow reads remain page loads; full per-membership validation is preserved on cache hits.",
             "Object-encoding hashes include transient candidate pages and already-existing content, not just newly persisted objects. Other hashes include overflow payload digests. Attribution sets/wrappers add instrumentation cost; compare within this run, not timing against earlier controls.",
