@@ -390,8 +390,11 @@ class _MultiwayRangeDiscriminator:
     _OVERFLOW = ("overflow",)
     _SUMMARY = {"digest", "kind", "count", "first", "last", "height", "used_bytes"}
 
-    def __init__(self, packed, *, page_bytes=4096):
+    def __init__(self, packed, *, page_bytes=4096, share_positions=False):
         self.packed, self.page_bytes = packed, page_bytes
+        # Comparison-only representation switch, never a production profile.
+        # The default continues to encode precisely the existing membership.
+        self.share_positions = share_positions
         self._depth = 0
         self._cache, self._pending = OrderedDict(), {}
         self._cache_bytes = 0
@@ -527,6 +530,8 @@ class _MultiwayRangeDiscriminator:
                     references.append(value["digest"])
                 elif scope != self._OVERFLOW:
                     references.append(value["source"])
+                    if self.share_positions:
+                        references.append(value["position_vector"])
         else:
             references.extend(child["digest"] for child in items)
         digest = self._write(kind, references, scope=list(scope), count=count, first=first, last=last,
@@ -695,14 +700,42 @@ class _MultiwayRangeDiscriminator:
             references = (encoded["overflow"]["digest"],) if "overflow" in encoded else ()
             digest = self._write("range-source", references, value=encoded)
             self._remember(key, digest, len(raw) + len(digest))
-        return {"source": digest, "positions": value["positions"], "field_length": value["field_length"]}
+        if not self.share_positions:
+            return {"source": digest, "positions": value["positions"], "field_length": value["field_length"]}
+        vector = {"positions": value["positions"]}
+        vector_raw = canonical_json_bytes(vector)
+        vector_key = ("position-write", vector_raw)
+        vector_digest = self._cached(vector_key)
+        if vector_digest is None:
+            encoded = self._encode(vector)
+            references = (encoded["overflow"]["digest"],) if "overflow" in encoded else ()
+            vector_digest = self._write("range-position-vector", references, value=encoded)
+            self._remember(vector_key, vector_digest, len(vector_raw) + len(vector_digest))
+        # Length belongs to this qualified field occurrence, not the reusable
+        # vector: unchanged positions may survive an append in a new revision.
+        return {"source": digest, "position_vector": vector_digest, "field_length": value["field_length"]}
 
     def _posting(self, scope, key, value):
+        position_field = "position_vector" if self.share_positions else "positions"
+        if set(value) != {"source", position_field, "field_length"}:
+            raise IndexIntegrityError("experimental range membership shape differs")
         source = self._load(value["source"], "range-source")
-        if set(source) != {"domain", "profile", "kind", "value"} or set(value) != {"source", "positions", "field_length"}:
+        if set(source) != {"domain", "profile", "kind", "value"}:
             raise IndexIntegrityError("experimental range source shape differs")
+        if self.share_positions:
+            if not index_module._digest(value["position_vector"]):
+                raise IndexIntegrityError("experimental position vector reference differs")
+            vector = self._load(value["position_vector"], "range-position-vector")
+            if set(vector) != {"domain", "profile", "kind", "value"}:
+                raise IndexIntegrityError("experimental position vector shape differs")
+            decoded = self._decode(vector["value"])
+            if not isinstance(decoded, dict) or set(decoded) != {"positions"}:
+                raise IndexIntegrityError("experimental position vector payload differs")
+            positions = decoded["positions"]
+        else:
+            positions = value["positions"]
         return index_module._posting_from_value(key, {
-            **self._decode(source["value"]), "positions": value["positions"], "field_length": value["field_length"],
+            **self._decode(source["value"]), "positions": positions, "field_length": value["field_length"],
         }, scope)
 
     def build(self, ordered):
@@ -838,6 +871,7 @@ def _layout_categories(connection):
     result = {}
     for category, count, size in connection.execute(
         "SELECT CASE WHEN node.kind IN ('source','range-source') THEN 'source' "
+        "WHEN node.kind='range-position-vector' THEN 'vector' "
         "WHEN json_extract(node.body,'$.scope[0]')='overflow' THEN 'overflow' "
         "WHEN node.kind='manifest' OR json_extract(node.body,'$.scope')='[]' "
         "THEN 'directory' ELSE 'posting' END,"
@@ -855,15 +889,16 @@ def _measure_layout(testcase, packed, ranges, action, *, classify=False):
     metrics = {"hash_calls": 0, "hash_bytes": 0, "object_loads": 0, "object_selects": 0}
     original_hash, original_load = hashlib.sha256, packed._load
     original_store, original_write = packed._store, ranges._write
+    auth_categories = ("page_auth", "source_auth", "vector_auth")
     attribution = {
         name: {"loads": 0, "unique_objects": 0, "repeated_loads": 0, "hash_calls": 0, "hash_bytes": 0}
-        for name in ("page_auth", "source_auth")
+        for name in auth_categories
     }
     attribution.update(
         object_encode={"hash_calls": 0, "hash_bytes": 0, "unique_digests": 0, "repeated_hashes": 0},
         other={"hash_calls": 0, "hash_bytes": 0},
     )
-    seen = {name: set() for name in ("page_auth", "source_auth", "object_encode")}
+    seen = {name: set() for name in (*auth_categories, "object_encode")}
     hash_context = ["other"]
 
     def digest(raw=b"", **kwargs):
@@ -882,7 +917,8 @@ def _measure_layout(testcase, packed, ranges, action, *, classify=False):
 
     def load(identity, kind):
         metrics["object_loads"] += 1
-        category = "source_auth" if kind in {"source", "range-source"} else "page_auth"
+        category = ("source_auth" if kind in {"source", "range-source"}
+                    else "vector_auth" if kind == "range-position-vector" else "page_auth")
         counts = attribution[category]
         counts["loads"] += 1
         counts["repeated_loads" if identity in seen[category] else "unique_objects"] += 1
@@ -925,9 +961,9 @@ def _measure_layout(testcase, packed, ranges, action, *, classify=False):
     metrics.update(new_objects=new_count - old_count, new_encoded_bytes=new_bytes - old_bytes)
     testcase.assertEqual(sum(item["hash_calls"] for item in attribution.values()), metrics["hash_calls"])
     testcase.assertEqual(sum(item["hash_bytes"] for item in attribution.values()), metrics["hash_bytes"])
-    testcase.assertEqual(sum(attribution[name]["loads"] for name in ("page_auth", "source_auth")),
+    testcase.assertEqual(sum(attribution[name]["loads"] for name in auth_categories),
                      metrics["object_loads"])
-    for name in ("page_auth", "source_auth"):
+    for name in auth_categories:
         counts = attribution[name]
         testcase.assertEqual(counts["loads"], counts["unique_objects"] + counts["repeated_loads"])
     encoded = attribution["object_encode"]
@@ -935,12 +971,13 @@ def _measure_layout(testcase, packed, ranges, action, *, classify=False):
     metrics["attribution"] = attribution
     if classify:
         new_categories = _layout_categories(connection)
-        for category in ("source", "directory", "posting", "overflow"):
+        categories = ("source", "directory", "posting", "overflow", "vector")
+        for category in categories:
             old, new = old_categories.get(category, (0, 0)), new_categories.get(category, (0, 0))
             metrics[category + "_new_objects"] = new[0] - old[0]
             metrics[category + "_new_encoded_bytes"] = new[1] - old[1]
-        testcase.assertEqual(sum(metrics[name + "_new_objects"] for name in ("source", "directory", "posting", "overflow")), metrics["new_objects"])
-        testcase.assertEqual(sum(metrics[name + "_new_encoded_bytes"] for name in ("source", "directory", "posting", "overflow")), metrics["new_encoded_bytes"])
+        testcase.assertEqual(sum(metrics[name + "_new_objects"] for name in categories), metrics["new_objects"])
+        testcase.assertEqual(sum(metrics[name + "_new_encoded_bytes"] for name in categories), metrics["new_encoded_bytes"])
     return result, metrics
 
 
@@ -2276,9 +2313,11 @@ class OwnerContentIndexTests(unittest.TestCase):
         after.update({(scope, posting.key): posting for scope, posting in additions})
         packed = _PackedPostingDiscriminator(self.connection, leaf_bytes=2048)
         ranges = _MultiwayRangeDiscriminator(packed)
+        shared_positions = _MultiwayRangeDiscriminator(packed, share_positions=True)
         with index_module._SortedEntries(entries, integrity_error=IndexIntegrityError) as ordered:
             control_root = packed.build(ordered)
             range_root = ranges.build(ordered)
+            shared_root = shared_positions.build(ordered)
         self.connection.commit()
 
         def assert_relation(actual, expected):
@@ -2288,6 +2327,7 @@ class OwnerContentIndexTests(unittest.TestCase):
 
         assert_relation(packed.iter_entries(control_root), before)
         assert_relation(ranges.iter_entries(range_root), before)
+        assert_relation(shared_positions.iter_entries(shared_root), before)
         old_source = {scope: posting for scope, posting in source(3, 1, texts[3])}
         new_source = {scope: posting for scope, posting in additions}
         common = old_source.keys() & new_source.keys()
@@ -2321,8 +2361,8 @@ class OwnerContentIndexTests(unittest.TestCase):
         def totals():
             return _layout_totals(self.connection)
 
-        def measure(action, *, classify=False):
-            return _measure_layout(self, packed, ranges, action, classify=classify)
+        def measure(action, *, classify=False, selected=ranges):
+            return _measure_layout(self, packed, selected, action, classify=classify)
 
         directory = self._prefix(scope="current_at_cut") + ("abc",)
         absent_directory = index_module.lexical_directory_key(
@@ -2331,10 +2371,11 @@ class OwnerContentIndexTests(unittest.TestCase):
         key = ("evidence", "evidence.range.003", 1)
         unchanged_key = ("evidence", "evidence.range.005", 1)
         rows = []
-        for variant in (0, 1):
-            root = control_root if variant == 0 else range_root
-            point = control_posting if variant == 0 else ranges.posting
-            ordered_read = control_postings if variant == 0 else ranges.postings
+        for variant in (0, 1, 2):
+            experiment = shared_positions if variant == 2 else ranges
+            root = (control_root, range_root, shared_root)[variant]
+            point = control_posting if variant == 0 else experiment.posting
+            ordered_read = control_postings if variant == 0 else experiment.postings
             row = {"variant": variant, "initial_logical_postings": len(before),
                    "final_logical_postings": len(after), "removed_postings": len(removals),
                    "added_postings": len(additions), "source_before_utf8_bytes": len(texts[3].encode()),
@@ -2346,11 +2387,11 @@ class OwnerContentIndexTests(unittest.TestCase):
                 ("absent_before", directory, ("evidence", "evidence.range.000", 0)),
                 ("absent_after", directory, ("evidence", "zzzz", 2 ** 63 + 17)),
             ):
-                value, metrics = measure(lambda: point(root, selected_directory, selected_key))
+                value, metrics = measure(lambda: point(root, selected_directory, selected_key), selected=experiment)
                 self.assertEqual(None if value is None else value._canonical_bytes(),
                                  before[(directory, key)]._canonical_bytes() if phase == "point" else None)
                 row.update({phase + "_" + name: number for name, number in metrics.items()})
-            successors, metrics = measure(lambda: tuple(ordered_read(root, directory, key)))
+            successors, metrics = measure(lambda: tuple(ordered_read(root, directory, key)), selected=experiment)
             self.assertEqual([posting.key for posting in successors],
                              [found_key for found_scope, found_key in sorted(before) if found_scope == directory and found_key > key])
             row.update({"successor_" + name: number for name, number in metrics.items()})
@@ -2358,16 +2399,16 @@ class OwnerContentIndexTests(unittest.TestCase):
             try:
                 def update():
                     if variant:
-                        return ranges.replace_source(root, removals, additions)
+                        return experiment.replace_source(root, removals, additions)
                     return packed.replace_source(root, removals, additions)
 
-                changed_root, metrics = measure(update, classify=True)
+                changed_root, metrics = measure(update, classify=True, selected=experiment)
                 self.assertGreater(metrics["attribution"]["page_auth"]["loads"], 0)
                 if not variant:
                     self.assertGreater(metrics["attribution"]["source_auth"]["loads"], 0)
                 row.update({"update_" + name: number for name, number in metrics.items()})
-                iterate = packed.iter_entries if variant == 0 else ranges.iter_entries
-                _, metrics = measure(lambda: assert_relation(iterate(changed_root), after))
+                iterate = packed.iter_entries if variant == 0 else experiment.iter_entries
+                _, metrics = measure(lambda: assert_relation(iterate(changed_root), after), selected=experiment)
                 row.update({"audit_" + name: number for name, number in metrics.items()})
                 assert_relation(iterate(root), before)
                 self.assertEqual(point(changed_root, directory, unchanged_key)._canonical_bytes(),
@@ -2376,10 +2417,149 @@ class OwnerContentIndexTests(unittest.TestCase):
                 self.assertIsNotNone(point(changed_root, directory, (key[0], key[1], 2)))
                 retained = self._prefix(scope="retained_history") + ("abc",)
                 self.assertIsNotNone(point(changed_root, retained, key))
+                if variant == 2:
+                    # This is storage reuse, not a warm-query cache hit. The
+                    # same digest is bound by different qualified revisions.
+                    reused, changed, length_only = set(), set(), 0
+                    with experiment._operation():
+                        for selected_scope in common:
+                            old_posting, new_posting = old_source[selected_scope], new_source[selected_scope]
+                            old_value = experiment._get(experiment._get(root, (), selected_scope), selected_scope, old_posting.key)
+                            new_value = experiment._get(experiment._get(changed_root, (), selected_scope), selected_scope, new_posting.key)
+                            self.assertNotEqual(old_value["source"], new_value["source"])
+                            if old_posting.positions == new_posting.positions:
+                                self.assertEqual(old_value["position_vector"], new_value["position_vector"])
+                                reused.add(new_value["position_vector"])
+                                length_only += old_posting.field_length != new_posting.field_length
+                            else:
+                                self.assertNotEqual(old_value["position_vector"], new_value["position_vector"])
+                                changed.add(new_value["position_vector"])
+                    self.assertGreater(length_only, 0)
+                    self.assertTrue(reused)
+                    self.assertTrue(changed)
+                    row["position_sharing"] = {"reused_unique_vectors_in_common_memberships": len(reused),
+                        "changed_unique_vectors_in_common_memberships": len(changed),
+                        "length_only_memberships_reusing_vector": length_only,
+                        "stored_vector_reuse_verified": 1}
             finally:
                 self.connection.execute("ROLLBACK TO replacement")
                 self.connection.execute("RELEASE replacement")
             rows.append(row)
+
+        # Sharing-specific checks do not alter either baseline's timed delta.
+        # Reuse the same owners/qualifications for equal-length and offset edits.
+        self.connection.execute("SAVEPOINT vector_revisions")
+        try:
+            sequence, expected, previous_text, previous_revision = shared_root, dict(before), texts[3], 1
+            historical = [(shared_root, dict(before))]
+            for next_revision, next_text in ((2, texts[3].replace("abcde", "abcdf", 1)),
+                                             (3, "xx " + texts[3].replace("abcde", "abcdf", 1))):
+                if next_revision == 2:
+                    self.assertEqual(len(next_text), len(previous_text))
+                removed = source(3, previous_revision, previous_text, ("current_at_cut",))
+                added = source(3, next_revision, next_text)
+                sequence = shared_positions.replace_source(sequence, removed, added)
+                for scope, posting in removed:
+                    del expected[(scope, posting.key)]
+                expected.update({(scope, posting.key): posting for scope, posting in added})
+                historical.append((sequence, dict(expected)))
+                result, more = _LayoutSearchDiscriminator(shared_positions, sequence).page(
+                    directory[:-1], "abcdf", 3)
+                self.assertEqual([posting.key for posting in result], [(key[0], key[1], next_revision)])
+                self.assertFalse(more)
+                previous_text, previous_revision = next_text, next_revision
+            for saved, wanted in historical:
+                assert_relation(shared_positions.iter_entries(saved), wanted)
+        finally:
+            self.connection.execute("ROLLBACK TO vector_revisions")
+            self.connection.execute("RELEASE vector_revisions")
+
+        vector_pages = _MultiwayRangeDiscriminator(packed, share_positions=True)
+        vector_entries = [(scope, posting) for (scope, _key), posting in sorted(before.items()) if scope == directory]
+        with index_module._SortedEntries(vector_entries, integrity_error=IndexIntegrityError) as ordered:
+            vector_page_root = vector_pages.build(ordered)
+        vector_view = _LayoutSearchDiscriminator(vector_pages, vector_page_root)
+        vector_expected = [posting.key for _scope, posting in vector_entries]
+
+        def vector_closed():
+            self.assertEqual((vector_pages._depth, vector_pages._cache, vector_pages._pending, vector_pages._cache_bytes),
+                             (0, {}, {}, 0))
+
+        with vector_pages._operation():
+            vector_subtree = vector_pages._get(vector_page_root, (), directory)
+            vector_values = [vector_pages._get(vector_subtree, directory, found) for found in vector_expected]
+        vector_digests = {value["position_vector"] for value in vector_values}
+        self.assertEqual(len(vector_digests), 1)  # All eight "abc" offsets equal zero.
+        vector_digest = next(iter(vector_digests))
+        cursor, observed, vector_query_costs = None, [], []
+        for ordinal in range(3):
+            (page, more), metrics = measure(
+                lambda: vector_view.page(directory[:-1], "abc", 3, after=cursor), selected=vector_pages)
+            observed.extend(posting.key for posting in page)
+            vector_query_costs.append({"page_ordinal": ordinal, "returned_items": len(page), **metrics})
+            self.assertEqual(metrics["attribution"]["vector_auth"]["loads"], 1)
+            self.assertEqual(metrics["attribution"]["vector_auth"]["unique_objects"], 1)
+            self.assertEqual(metrics["attribution"]["vector_auth"]["repeated_loads"], 0)
+            self.assertEqual((metrics["new_objects"], metrics["new_encoded_bytes"]), (0, 0))
+            vector_closed()
+            self.assertEqual(more, ordinal < 2)
+            cursor = page[-1].key
+        self.assertEqual(observed, vector_expected)
+        iterator = vector_view.search_field(directory[:-1], "abc")
+        try:
+            returned = next(iterator)
+            self.assertGreater(vector_pages._depth, 0)
+            returned.metadata["qualification"]["requires"].append("caller mutation")
+        finally:
+            iterator.close()
+        vector_closed()
+        self.assertEqual(vector_pages.posting(vector_page_root, directory, vector_expected[0])._canonical_bytes(),
+                         before[(directory, vector_expected[0])]._canonical_bytes())
+        for defect in ("missing", "corrupt"):
+            vector_view.page(directory[:-1], "abc", 3)
+            vector_closed()
+            self.connection.execute("SAVEPOINT vector_request_fault")
+            try:
+                if defect == "missing":
+                    self.connection.execute("DELETE FROM packed_posting_experiment WHERE digest=?", (vector_digest,))
+                else:
+                    self.connection.execute("UPDATE packed_posting_experiment SET body='{}' WHERE digest=?", (vector_digest,))
+                with self.assertRaises(IndexIntegrityError):
+                    vector_view.page(directory[:-1], "abc", 3)
+                vector_closed()
+            finally:
+                self.connection.execute("ROLLBACK TO vector_request_fault")
+                self.connection.execute("RELEASE vector_request_fault")
+
+        for defect in ("outer_shape", "payload_shape", "field_bound"):
+            self.connection.execute("SAVEPOINT vector_shape_fault")
+            try:
+                bad_value = dict(vector_values[0])
+                if defect == "field_bound":
+                    bad_value["field_length"] = 2  # The authenticated gram has width three.
+                else:
+                    payload = {"positions": [0]}
+                    extra = {"unexpected": True} if defect == "outer_shape" else {}
+                    if defect == "payload_shape":
+                        payload["unexpected"] = True
+                    bad_value["position_vector"] = packed._store(
+                        "range-position-vector", value={"inline": payload}, **extra)
+                with vector_pages._operation():
+                    bad_subtree = vector_pages._tree(directory, [(vector_expected[0], bad_value)])
+                    bad_root = vector_pages._commit(vector_pages._tree((), [(directory, bad_subtree)]))
+                with self.assertRaises(ValueError):
+                    _LayoutSearchDiscriminator(vector_pages, bad_root).page(directory[:-1], "abc", 3)
+                vector_closed()
+            finally:
+                self.connection.execute("ROLLBACK TO vector_shape_fault")
+                self.connection.execute("RELEASE vector_shape_fault")
+        assert_relation(vector_pages.iter_entries(vector_page_root),
+                        {(scope, posting.key): posting for scope, posting in vector_entries})
+        rows[2]["position_sharing"].update(
+            equal_length_and_offset_relations_verified=1, vector_missing_tamper_rejected=1,
+            vector_shape_and_field_bound_rejected=1, next_page_vector_reauthentication_verified=1,
+            partial_close_failure_cleanup_verified=1, query_page_costs=vector_query_costs,
+        )
 
         # One-directory fixture makes within-page reuse independently visible
         # without relying on the larger graph's eviction pattern or timing.
@@ -2498,7 +2678,7 @@ class OwnerContentIndexTests(unittest.TestCase):
         bad_removals = [(scope, replace(posting, metadata={"qualification": "incorrect preimage"}))
                         for scope, posting in removals]
         unchanged_totals = totals()
-        for experiment, original in ((packed, control_root), (ranges, range_root)):
+        for experiment, original in ((packed, control_root), (ranges, range_root), (shared_positions, shared_root)):
             with self.assertRaisesRegex(IndexIntegrityError, "preimage"):
                 experiment.replace_source(original, bad_removals, additions)
             self.assertEqual(totals(), unchanged_totals)
@@ -2588,7 +2768,51 @@ class OwnerContentIndexTests(unittest.TestCase):
                 self.connection.execute("ROLLBACK TO overflow_fault")
                 self.connection.execute("RELEASE overflow_fault")
         self.assertEqual(growth_relation(expanded), [(key, posting._canonical_bytes()) for key, posting in sorted(expected_growth.items())])
-        for experiment in (growth, ranges, page_ranges):
+
+        # The same existing oversized Posting also tests vector/chunk closure;
+        # no larger synthetic corpus or alternative overflow implementation.
+        vector_overflow = _MultiwayRangeDiscriminator(packed, page_bytes=1024, share_positions=True)
+        inventory_scope, inventory_posting = next(index_module.entries_for_inventory(
+            project_id=PROJECT, mission_id=MISSION, revision_scope="retained_history", variant="root",
+            kind="evidence", owner_id=large_posting.key[1], revision=large_posting.key[2],
+            reference=large_posting.reference, payload_digest=large_posting.payload_digest,
+            origin_commit=large_posting.origin_commit, metadata=large_posting.metadata))
+        vector_large_entries = [(growth_scope, large_posting), (inventory_scope, inventory_posting)]
+        with index_module._SortedEntries(vector_large_entries, integrity_error=IndexIntegrityError) as ordered:
+            vector_large_root = vector_overflow.build(ordered)
+        large_expected = {(scope, posting.key): posting for scope, posting in vector_large_entries}
+        assert_relation(vector_overflow.iter_entries(vector_large_root), large_expected)
+        with vector_overflow._operation():
+            vector_large_value = vector_overflow._get(vector_overflow._get(vector_large_root, (), growth_scope),
+                                                      growth_scope, large_posting.key)
+            vector_body = vector_overflow._load(vector_large_value["position_vector"], "range-position-vector")
+            self.assertIn("overflow", vector_body["value"])
+            vector_chunk = vector_body["value"]["overflow"]
+            while vector_chunk["kind"] != "range-cell":
+                vector_chunk = vector_overflow._node(vector_chunk, vector_overflow._OVERFLOW)["children"][0]
+        for defect in ("missing", "corrupt"):
+            self.connection.execute("SAVEPOINT vector_chunk_fault")
+            try:
+                if defect == "missing":
+                    self.connection.execute("DELETE FROM packed_posting_experiment WHERE digest=?", (vector_chunk["digest"],))
+                else:
+                    self.connection.execute("UPDATE packed_posting_experiment SET body='{}' WHERE digest=?", (vector_chunk["digest"],))
+                with self.assertRaises(IndexIntegrityError):
+                    vector_overflow.posting(vector_large_root, growth_scope, large_posting.key)
+                self.assertEqual((vector_overflow._cache, vector_overflow._pending, vector_overflow._depth,
+                                  vector_overflow._cache_bytes), ({}, {}, 0, 0))
+            finally:
+                self.connection.execute("ROLLBACK TO vector_chunk_fault")
+                self.connection.execute("RELEASE vector_chunk_fault")
+        assert_relation(vector_overflow.iter_entries(vector_large_root), large_expected)
+        rows[2]["position_sharing"].update(
+            overflow_positions=len(large_posting.positions), overflow_vector_chunk_faults_rejected=1,
+            empty_inventory_vector_verified=1, cache_peak_items=shared_positions.peak_cache_items,
+            cache_peak_encoded_bytes=shared_positions.peak_cache_bytes,
+            cache_items_limit=shared_positions.cache_items_limit,
+            cache_encoded_bytes_limit=shared_positions.cache_bytes_limit,
+        )
+        for experiment in (growth, ranges, page_ranges, shared_positions, vector_pages, vector_overflow):
             self.assertLessEqual(experiment.peak_cache_items, experiment.cache_items_limit)
             self.assertLessEqual(experiment.peak_cache_bytes, experiment.cache_bytes_limit)
             self.assertEqual((experiment._cache, experiment._pending), ({}, {}))
@@ -2607,21 +2831,21 @@ class OwnerContentIndexTests(unittest.TestCase):
         self.assertTrue(all(len(row) <= 128 for row in rows))
 
         print("CUMULATIVE_INDEX_RANGE_UPDATE_CONTROL=" + json.dumps({"measurements": rows, "limits": [
-            "Variant 0 authenticates its old complete relation, applies exact removal preimages/addition absence and rebuilds the whole-manifest control; the expected relation is only an oracle. Variant 1 applies the same delta through byte-packed multiway pages and batched paths.",
-            "Both update measurements start from the same retained objects; savepoint rollback prevents one variant subsidizing the other's new source objects.",
+            "Variant 0 authenticates its old relation and rebuilds the whole-manifest control after exact delta validation. Variant 1 uses unchanged byte-packed multiway pages; variant 2 enables position-vector sharing in that same helper. Expected relations remain source-derived oracles.",
+            "All three updates start from the same retained object union; savepoint rollback prevents one update subsidizing another. The added initial vector graph changes shared preparation/SQLite state, so old elapsed measurements are not a causal comparison.",
             "This small synthetic source is not the 2726-byte Store update; it does not establish retained-scale or end-to-end Mission performance.",
             "Current production persist already writes only reachable final nodes; measurements do not attribute its node growth to writing intermediate ancestors.",
-            "Separate small selected-directory fixtures exercise growth/collapse/overflow plus page-local query reuse, explicit generator/page/failure cleanup and fresh page/source authentication on the next request. They are outside timed update phases; no stored graph or validation rule changes.",
+            "Untimed selected-directory fixtures preserve baseline growth/collapse/overflow and page-local cleanup checks. Sharing adds equal-length/offset revisions, empty inventory vectors, missing/corrupt vector and chunk, closed-shape/field-bound refusal and fresh-request reauthentication.",
             "Only this explicit replacement delta is supported; general public mutation/retry semantics are not qualified. The control materializes the authenticated old relation; its read/reconstruction/sort/build work is included in update timing.",
             "Page bounds apply to payload JSON, not envelopes/RSS; cache bounds use encoded-byte accounting, and fixture builders/deltas/staging plus the largest decoded value are materialized.",
             "Oversized values have authenticated chunk trees; arbitrary oversized routing keys, a streaming production builder and crash/restart behavior are not qualified.",
-            "Only reachable staged candidate objects persist. Source/directory/posting/overflow byte categories are disjoint: directory includes the control manifest and every candidate directory cell/branch; posting includes posting cells/branches. They exclude unrelated retained objects.",
-            "Revision-key and source-binding fanout is unchanged. The source-derived delta census separates new/lost grams, equal/changed positions and field-length-only versus source-only changes.",
+            "Only reachable staged objects persist. Source/directory/posting/overflow/vector byte categories are disjoint. Vector counts only its envelope; its chunks remain generic overflow, not falsely identified as all vector cost. Directory includes manifests and directory pages.",
+            "Revision/source fanout is unchanged. Sharing keeps field_length in the membership and authenticates positions separately under the same cache bound. Same-owner old-to-new digest reuse is distinct from query-cache hits or incidental cross-owner similarity in this tiny corpus.",
             "Length-only refers to the lexical positions/length payload; revision/source bindings may also change in those memberships. Census work is outside timed phases.",
             "Point, negative and successor reads authenticate routed cells and direct child summaries; complete source relation and old roots are separately compared.",
             "Source bodies and qualifications are preserved, but custody, public substring-query execution, migration and production atomicity are not established.",
             "New encoded bytes count retained object JSON, not SQLite pages/WAL, scratch, physical IO or RSS; single-run instrumentation affects elapsed time.",
-            "Object loads count persisted authenticated decodes; SELECTs also include collision probes but exclude scratch-sort SQL. Phase-local attribution separates page/source loads into unique/repeated digests and partitions raw SHA-256 calls/bytes; it does not count cached shape-validation work.",
+            "Object loads count authenticated persisted decodes; SELECTs also include collision probes, not scratch SQL. Page/source/vector authentication has unique/repeated digest and hash counters. Vector overflow reads remain page loads; full per-membership validation is preserved on cache hits.",
             "Object-encoding hashes include transient candidate pages and already-existing content, not just newly persisted objects. Other hashes include overflow payload digests. Attribution sets/wrappers add instrumentation cost; compare within this run, not timing against earlier controls.",
         ]}, sort_keys=True), flush=True)
 
