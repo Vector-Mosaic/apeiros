@@ -1303,10 +1303,16 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
             event_changes = {}
             for identity, hints in sorted(targets.items()):
                 previous = self._retained_neighbor(updated, identity, reverse=True, strict=True)
+                old_previous = self._retained_neighbor(roots, identity, reverse=True, strict=True)
                 current = self._get(updated["occurrences"], self._scope("occurrences"), identity)
                 previous_facts = self._map_values(None if previous is None else previous[1], identity[:-1])
+                old_previous_facts = self._map_values(None if old_previous is None else old_previous[1], identity[:-1])
                 current_facts = self._map_values(current, identity[:-1]) if current is not None and current["retained"] else {}
-                for field, gram in hints | previous_facts.keys() | current_facts.keys():
+                # An insertion can move an ABSENCE transition earlier: a gram
+                # in the old predecessor but neither the inserted occurrence
+                # nor its successor leaves a now-redundant false successor
+                # event. Include old boundary support, not only new presence.
+                for field, gram in hints | old_previous_facts.keys() | previous_facts.keys() | current_facts.keys():
                     key = identity[:4] + (field, gram, identity[4], identity[5])
                     before = self._get(roots["events"], self._scope("events"), key)
                     present = (field, gram) in current_facts
@@ -1491,9 +1497,12 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
                     previous[owner] = facts.keys()
             if inventories != expected_inventory:
                 raise IndexIntegrityError("experimental source inventory/occurrence relation differs")
-            for name, expected in (("heads", heads), ("current", current), ("events", events)):
-                if dict(self._items(roots[name], self._scope(name))) != expected:
-                    raise IndexIntegrityError("experimental inverse/field-map relation differs")
+            if dict(self._items(roots["heads"], self._scope("heads"))) != heads:
+                raise IndexIntegrityError("experimental heads inverse/field-map relation differs")
+            if dict(self._items(roots["current"], self._scope("current"))) != current:
+                raise IndexIntegrityError("experimental current inverse/field-map relation differs")
+            if dict(self._items(roots["events"], self._scope("events"))) != events:
+                raise IndexIntegrityError("experimental events inverse/field-map relation differs")
             for directory, posting in sorted(relation, key=lambda item: (item[0], item[1].key)):
                 yield directory, posting
 
@@ -1830,6 +1839,15 @@ class OwnerContentIndexTests(unittest.TestCase):
                     assert_relation(experiment, metadata_root, all_entries(current, adjusted))
                     middle = source(3, 9, "abcde qzx wrong positional abc--bcd--cde")
                     middle_root = experiment.replace_source(metadata_root, (), tuple(source_entries(middle, "retained_history")))
+                    with experiment._operation():
+                        old_events = experiment._roots(metadata_root)["events"]
+                        new_events = experiment._roots(middle_root)["events"]
+                        boundary = (PROJECT, MISSION, "root", "context", "content", "bx", middle.identity)
+                        self.assertEqual(experiment._get(old_events, experiment._scope("events"), boundary + (11,)),
+                                         {"present": False})
+                        self.assertEqual(experiment._get(new_events, experiment._scope("events"), boundary + (9,)),
+                                         {"present": False})
+                        self.assertIsNone(experiment._get(new_events, experiment._scope("events"), boundary + (11,)))
                     middle_cut = (tuple(current), adjusted + (middle,))
                     assert_relation(experiment, middle_root, all_entries(*middle_cut))
                     query(experiment, middle_root, middle_cut, "retained_history", "root", "abcde")
