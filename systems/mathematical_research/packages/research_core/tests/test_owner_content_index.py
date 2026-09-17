@@ -2290,7 +2290,15 @@ class OwnerContentIndexTests(unittest.TestCase):
                     field_key = ("content", "b")
                     before = experiment._get(binding["map"], experiment._map_scope(owner), field_key)
                     self.assertEqual(experiment._vector_positions(before, directory[:6] + field_key, 4), [1])
-                    altered_map = experiment._edit(binding["map"], experiment._map_scope(owner), {field_key: (before, malformed)})
+                    # The valid writer's Python-equality no-op shortcut treats
+                    # [True] as [1]. Forge/re-hash the malformed body directly,
+                    # as the present:1 oracle above does, then prove its bytes.
+                    altered_map = experiment._tree(experiment._map_scope(owner),
+                        ((found, malformed if found == field_key else value)
+                         for found, value in experiment._items(binding["map"], experiment._map_scope(owner))))
+                    self.assertNotEqual(altered_map["digest"], binding["map"]["digest"])
+                    self.assertEqual(canonical_json_bytes(experiment._get(altered_map, experiment._map_scope(owner), field_key)),
+                                     canonical_json_bytes(malformed))
                     altered = experiment._edit(roots["occurrences"], experiment._scope("occurrences"),
                                               {identity: (binding, {**binding, "map": altered_map})})
                     broken = experiment._commit(experiment._edit(root, experiment._ROOT,
@@ -2321,8 +2329,18 @@ class OwnerContentIndexTests(unittest.TestCase):
                             altered_binding = {**binding, "source": source_digest}
                         else:
                             altered_binding = {**binding, "current": 1}
-                        altered = experiment._edit(roots["occurrences"], experiment._scope("occurrences"),
-                                                  {identity: (binding, altered_binding)})
+                        if fault == "scope":
+                            # True == 1 must not turn this malformed read-side
+                            # fixture into an unchanged valid writer result.
+                            altered = experiment._tree(experiment._scope("occurrences"),
+                                ((found, altered_binding if found == identity else value)
+                                 for found, value in experiment._items(roots["occurrences"], experiment._scope("occurrences"))))
+                        else:
+                            altered = experiment._edit(roots["occurrences"], experiment._scope("occurrences"),
+                                                      {identity: (binding, altered_binding)})
+                        self.assertNotEqual(altered["digest"], roots["occurrences"]["digest"])
+                        self.assertEqual(canonical_json_bytes(experiment._get(altered, experiment._scope("occurrences"), identity)),
+                                         canonical_json_bytes(altered_binding))
                         change = {("occurrences",): (roots["occurrences"], altered)}
                     broken = experiment._commit(experiment._edit(root, experiment._ROOT, change))
                 audit_read_only(broken, error="inventory|qualifications|binding")
