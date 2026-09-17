@@ -1192,6 +1192,208 @@ class IndexDevelopmentControlTests(unittest.TestCase):
             "Process peak RSS is lifetime high water, not phase allocation. Inner SQL/VM counts omit the reused target; separate physical counters cover it. Hash attempts are not persisted writes.",
         ]}, sort_keys=True), flush=True)
 
+    def test_single_1mib_context_update_checkpoint_cost(self):
+        """Named development control; raw unittest discovery also includes it."""
+        size = 1024 * 1024
+        marker = "UNRELATED-LARGE-CONTEXT:"
+        account = marker + "x" * (size - len(marker))
+        selected = self._scientific_treatment(
+            "The selected finite treatment remains small.",
+            qualifications=["Normalization: pi; fixed degree only."],
+        )
+        epoch = self._start()
+        phases, extents = {}, {"initial": self._extent()}
+        source, phases["source_publication_and_owner_read"] = self._phase(
+            lambda: self._scientific_context(epoch, "context.large-control.source", {
+                "used": selected, "unrelated": self._scientific_treatment(account),
+            }),
+        )
+        self.assertEqual(len(account.encode("utf-8")), size)
+        original_bytes = len(canonical_json_bytes(source.record.document))
+        self.assertGreaterEqual(original_bytes, size)
+        pinned, _ = self.interface._resolve_owner_selector({"id": "context:context.large-control.source"})
+        root, phases["parent_publication_and_owner_read"] = self._phase(
+            lambda: self._scientific_context(epoch, "context.large-control.parent", {
+                "parent": self._scientific_treatment("Use only the selected finite treatment.", sources=[
+                    orientation_fixture.ExecutiveOrientationTests._scientific_source(
+                        pinned, selection={"mode": "treatments", "treatment_ids": ["used"]},
+                    ),
+                ]),
+            }),
+        )
+        epoch, phases["science_binding_and_setup_successor"] = self._phase(
+            lambda: CumulativeResearchGrowthTests._bind_science(self, epoch, root),
+        )
+        extents["after_publication_and_binding"] = self._extent()
+        before_read = deep_thaw(self.store.read_metadata())
+        initial, phases["ordinary_orientation_before_patch"] = self._phase(self.interface.executive_orientation)
+        self.assertNotIn(marker, json.dumps(initial["scientific_context"]))
+        self.assertEqual(initial["scientific_context"]["source_changes"], [])
+        self.assertEqual(phases["ordinary_orientation_before_patch"]["counts"].get("write_sql_statements", 0), 0)
+        self.assertEqual(deep_thaw(self.store.read_metadata()), before_read)
+
+        replacement = {**selected, "account": "The selected finite treatment has one local authored refinement."}
+        request = self._local_treatment_patch(source, "used", replacement)
+        request_bytes = len(canonical_json_bytes(request))
+        self.assertLess(request_bytes, 4096)
+        self.assertNotIn(marker, json.dumps(request))
+        updated, phases["small_patch_and_owner_read"] = self._phase(
+            lambda: self._publish_local_patch(epoch, request),
+        )
+        self.assertEqual(updated.revision, source.revision + 1)
+        self.assertTrue(updated.record.document["treatments"]["unrelated"] == source.record.document["treatments"]["unrelated"])
+        self.assertEqual(deep_thaw(updated.record.document["treatments"]["used"]), replacement)
+        updated_bytes = len(canonical_json_bytes(updated.record.document))
+        update_cost = phases["small_patch_and_owner_read"]
+        self.assertGreaterEqual(update_cost["context_work"]["context_owner_copy_canonical_document_bytes"], updated_bytes)
+        self.assertGreaterEqual(update_cost["context_work"]["context_owner_hash_canonical_document_bytes"], updated_bytes)
+        self.assertGreaterEqual(update_cost["counts"]["context_revision_insert_statements"], 1)
+        extents["after_small_patch"] = self._extent()
+        before_read = deep_thaw(self.store.read_metadata())
+        corrected, phases["ordinary_orientation_after_patch"] = self._phase(self.interface.executive_orientation)
+        science = corrected["scientific_context"]
+        self.assertNotIn(marker, json.dumps(science))
+        self.assertEqual(len(science["source_changes"]), 1)
+        change = science["source_changes"][0]
+        self.assertEqual(change["cited_reference"], pinned)
+        self.assertEqual(change["state"], "advanced_same_identity")
+        self.assertEqual(change["selection"], {"mode": "treatments", "treatment_ids": ["used"]})
+        self.assertEqual(change["current_reference"], {
+            "kind": "context", "identity": "context.large-control.source",
+            "revision": updated.revision, "payload_sha256": updated.payload_digest,
+        })
+        self.assertEqual(change["qualification"]["treatments"], {"used": replacement})
+        self.assertEqual(change["qualification"]["context_qualifications"], {
+            field: deep_thaw(updated.record.document[field])
+            for field in ("known_omissions", "restricted_uses", "restrictions", "independence_treatment")
+        })
+        self.assertGreaterEqual(
+            phases["ordinary_orientation_after_patch"]["context_work"]["typed_row_authenticated_payload_bytes"],
+            updated_bytes,
+        )
+        self.assertEqual(phases["ordinary_orientation_after_patch"]["counts"].get("write_sql_statements", 0), 0)
+        self.assertEqual(deep_thaw(self.store.read_metadata()), before_read)
+
+        # Observe real owner calls, never replace source publication with a
+        # fabricated image or infer that a completed checkpoint copied a DB.
+        original_copy = self.store._copy_quiesced_store_to_checkpoint_source_stage
+        original_digest = self.store._checkpoint_source_digest
+        original_handoff = self.store.publish_checkpoint_source_handoff
+        transfer = Counter()
+        handoffs = []
+
+        def observed_copy(**kwargs):
+            stage_descriptor = kwargs["stage_descriptor"]
+            source_descriptors = set()
+            original_open, original_read, original_write = os.open, os.read, os.write
+
+            def opened(path, *args, **options):
+                descriptor = original_open(path, *args, **options)
+                if Path(path) == self.store.paths.database:
+                    source_descriptors.add(descriptor)
+                return descriptor
+
+            def read(descriptor, count):
+                raw = original_read(descriptor, count)
+                if descriptor in source_descriptors:
+                    transfer["database_copy_read_bytes"] += len(raw)
+                elif descriptor == stage_descriptor:
+                    transfer["stage_readback_bytes"] += len(raw)
+                return raw
+
+            def write(descriptor, data):
+                written = original_write(descriptor, data)
+                if descriptor == stage_descriptor:
+                    transfer["stage_written_bytes"] += written
+                return written
+
+            started = time.perf_counter()
+            with mock.patch.object(os, "open", opened), mock.patch.object(os, "read", read), mock.patch.object(os, "write", write):
+                result = original_copy(**kwargs)
+            transfer["copy_calls"] += 1
+            transfer["copy_including_wal_checkpoint_seconds"] += time.perf_counter() - started
+            return result
+
+        def observed_digest(*args, **kwargs):
+            started = time.perf_counter()
+            result = original_digest(*args, **kwargs)
+            transfer["snapshot_digest_calls"] += 1
+            transfer["snapshot_digest_verified_bytes"] += result[1]
+            transfer["snapshot_digest_seconds"] += time.perf_counter() - started
+            return result
+
+        def observed_handoff(**kwargs):
+            result = original_handoff(**kwargs)
+            handoffs.append((result, kwargs))
+            return result
+
+        checkpoint_epoch = epoch
+        with (
+            mock.patch.object(self.store, "_copy_quiesced_store_to_checkpoint_source_stage", side_effect=observed_copy),
+            mock.patch.object(self.store, "_checkpoint_source_digest", side_effect=observed_digest),
+            mock.patch.object(self.store, "publish_checkpoint_source_handoff", side_effect=observed_handoff),
+        ):
+            (epoch, snapshot), phases["strategy_checkpoint_handoff_successor_snapshot"] = self._phase(
+                lambda: CumulativeResearchGrowthTests._checkpoint_successor(self, epoch, size),
+            )
+        self.assertEqual(len(handoffs), 1)
+        handoff, binding = handoffs[0]
+        self.assertEqual(handoff.status, "published")
+        self.assertTrue(handoff.checkpoint_completed)
+        self.assertIsNone(handoff.operation_failure_code)
+        self.assertIsNotNone(handoff.source)
+        self.assertIsNotNone(handoff.successor_lease)
+        self.assertEqual(handoff.source.checkpoint_id, binding["checkpoint_id"])
+        self.assertEqual(handoff.source.checkpoint_sha256, binding["checkpoint_sha256"])
+        self.assertEqual(handoff.source.checkpoint_project_commit, binding["expected_project_commit"])
+        self.assertEqual(handoff.source.byte_length, handoff.database_bytes)
+        self.assertEqual(transfer["copy_calls"], 1)
+        for key in ("database_copy_read_bytes", "stage_written_bytes", "stage_readback_bytes"):
+            self.assertEqual(transfer[key], handoff.database_bytes)
+        self.assertGreaterEqual(transfer["snapshot_digest_calls"], 1)
+        self.assertGreaterEqual(transfer["snapshot_digest_verified_bytes"], handoff.database_bytes)
+        checkpoint = self.store.read_continuation_checkpoint(executive_epoch_id=checkpoint_epoch)
+        self.assertEqual(checkpoint["checkpoint_id"], handoff.source.checkpoint_id)
+        self.assertEqual(checkpoint["payload_digest"], handoff.source.checkpoint_sha256)
+        self.assertNotEqual(epoch, checkpoint_epoch)
+        self.assertEqual(snapshot["executive_orientation"]["scientific_context"], science)
+        extents["after_checkpoint_and_successor"] = self._extent()
+        extents["published_checkpoint_source"] = self._extent(handoff.source.path)
+        self.assertEqual(extents["published_checkpoint_source"]["database_file_bytes"], handoff.database_bytes)
+
+        before_read = deep_thaw(self.store.read_metadata())
+        retained, phases["retained_source_revision_read_after_successor"] = self._phase(
+            lambda: context_module.read_context_revision(
+                self.store, context_id="context.large-control.source", revision=source.revision,
+            ),
+        )
+        self.assertEqual(retained.payload_digest, source.payload_digest)
+        self.assertTrue(retained.record.document == source.record.document)
+        self.assertEqual(phases["retained_source_revision_read_after_successor"]["counts"].get("write_sql_statements", 0), 0)
+        self.assertEqual(deep_thaw(self.store.read_metadata()), before_read)
+        print("CUMULATIVE_LARGE_CONTEXT_CONTROL=" + json.dumps({"measurements": [{
+            "unrelated_treatment_account_utf8_bytes": size,
+            "initial_context_canonical_bytes": original_bytes,
+            "updated_context_canonical_bytes": updated_bytes,
+            "local_patch_request_utf8_bytes": request_bytes,
+            "scoped_qualification_utf8_bytes": len(canonical_json_bytes(change["qualification"])),
+            "before_revision": source.revision, "after_revision": updated.revision,
+            "checkpoint_project_commit": handoff.source.checkpoint_project_commit,
+            "checkpoint_source_bytes": handoff.database_bytes,
+            "checkpoint_handoff_elapsed_ms": handoff.handoff_elapsed_ms,
+            "checkpoint_transfer": dict(transfer), "phases": phases, "extents": extents,
+            }], "limits": [
+                "One synthetic Context with a repetitive 1 MiB unrelated account, one small selected treatment and one citing parent; field-size/position-list cost, not lexical diversity, Capture history, corpus-scale, 8 MiB or production qualification.",
+                "Real public publication, orientation, patch, checkpoint source handoff and successor owners execute. Successful source publication is asserted separately from semantic checkpoint completion.",
+                "Context byte counters attribute repeated full-document copy/hash/validation arguments, not unique data or allocation. Instrumentation adds serialization and callback overhead.",
+                "Copy byte counters observe actual Python descriptor reads/writes inside the existing copy owner; later snapshot-digest bytes are returned verified extents from that real owner. Neither measures SQLite native IO or physical disk traffic.",
+                "Copy timing includes WAL checkpointing. Handoff and whole checkpoint/successor timings contain nested work; do not sum them or combine repeated byte counts as unique DB size.",
+                "Database/index extents are measured outside operation timing; WAL truncation and the checkpoint source image are distinct from semantic Context bytes.",
+                "Process peak RSS is lifetime high water, not phase allocation; unavailable resource counters remain explicit. Cache state and OS IO effects are uncontrolled.",
+                "Real positional index maintenance is included in Context publication and patch; a 1 MiB account does not imply a 1 MiB index or database image.",
+                "Raw unittest discovery includes this unskipped named development control. It does not replace the existing explicit full-growth qualification or its fixed sizes.",
+            ]}, sort_keys=True), flush=True)
+
     def test_small_latest_output_amplification(self):
         epoch = self._start()
         cas = EvidenceCAS(self.store.paths)
