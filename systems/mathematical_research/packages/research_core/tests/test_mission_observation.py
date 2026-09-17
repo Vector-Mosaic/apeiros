@@ -1061,21 +1061,75 @@ class MissionObservationTests(unittest.TestCase):
     def test_output_catalog_scans_one_bounded_page_and_response_extent_is_explicit(self):
         epoch = self._authorize()
         self._bind(epoch)
-        capture_id = retrieval_fixtures.RootRetrievalTests._capture(self, epoch, "observation-assignment", kind="assignment")
+        retrieval_fixtures.RootRetrievalTests._capture(self, epoch, "observation-assignment", kind="assignment")
         output_id = retrieval_fixtures.RootRetrievalTests._capture(self, epoch, "observation-output")
+        other_output_id = retrieval_fixtures.RootRetrievalTests._capture(self, epoch, "observation-other-output")
+        expected_outputs = sorted((output_id, other_output_id))
         with mock.patch.object(self.store, "read_observation_capture_page", wraps=self.store.read_observation_capture_page) as pages:
-            first = self._observe("catalog", collection="latest_outputs", page_size=1)
-            self.assertEqual(pages.call_count, 1)
-            self.assertEqual(first["completeness"], "page")
-            self.assertEqual(first["coverage"]["ordering"], "ascending_capture_identity")
-            self.assertEqual(first["state"], "empty" if capture_id < output_id else "present")
-            second = self._observe("catalog", collection="latest_outputs", page_size=1,
-                                   source_binding=first["source_binding"], cursor=first["next_cursor"])
-            rows = first["items"] + second["items"]
-            self.assertEqual(len(rows), 1)
-            self.assertEqual(rows[0]["value"]["handle"], output_id)
-            self.assertIsNone(second["next_cursor"])
-            self.assertEqual(pages.call_count, 2)
+            def bounded_page(**selection):
+                calls_before = pages.call_count
+                result = self._observe("catalog", collection="latest_outputs", page_size=1, **selection)
+                self.assertEqual(pages.call_count, calls_before + 1)
+                self.assertEqual(pages.call_args.kwargs["page_size"], 1)
+                self.assertEqual(pages.call_args.kwargs["source_project_commit"], result["source_binding"]["project_commit"])
+                self.assertEqual(result["completeness"], "page" if result["next_cursor"] is not None else "exhausted")
+                self.assertEqual(result["coverage"]["ordering"], "ascending_capture_identity")
+                self.assertEqual(result["coverage"]["scope"], "selected_epoch_captured_outputs")
+                self.assertLessEqual(len(result["items"]), 1)
+                return result
+
+            first = bounded_page()
+            self.assertEqual(first["state"], "present" if first["items"] else "empty")
+            self.assertIsNotNone(first["next_cursor"])
+            fixed = first["source_binding"]
+
+            # A genuine successor changes both the latest Epoch and the old
+            # Captures' current descriptors, but cannot splice into this cursor.
+            checkpoint = self._execute(CHECKPOINT, {}, executive_epoch_id=epoch)
+            self.assertEqual(checkpoint["status"], "completed", checkpoint)
+            self.goal_thread_id = "goal-thread:observation-output-successor"
+            successor = self._authorize()
+            self._bind(successor)
+            self.assertNotEqual(successor, epoch)
+            successor_output = retrieval_fixtures.RootRetrievalTests._capture(self, successor, "observation-successor-output")
+            before_reads = deep_thaw(self.store.read_metadata())
+
+            rows = list(first["items"])
+            page = first
+            for _ in range(2):  # At most the two remaining original Captures.
+                if page["next_cursor"] is None:
+                    break
+                page = bounded_page(source_binding=fixed, cursor=page["next_cursor"])
+                self.assertEqual(page["source_binding"], fixed)
+                rows.extend(page["items"])
+            self.assertIsNone(page["next_cursor"])
+            self.assertEqual([row["value"]["handle"] for row in rows], expected_outputs)
+            self.assertTrue(all(row["value"]["executive_epoch_id"] == epoch and
+                                row["value"]["capture_kind"] == "output" for row in rows))
+
+            calls_before = pages.call_count
+            stale_first = self._observe("catalog", collection="latest_outputs", page_size=1, source_binding=fixed)
+            self.assertEqual(stale_first["state"], "unavailable")
+            self.assertEqual(stale_first["reason"], "output_catalog_first_page_requires_current_cut")
+            self.assertEqual(stale_first["items"], [])
+            self.assertEqual(stale_first["source_binding"], fixed)
+            self.assertEqual(pages.call_count, calls_before)
+
+            fresh = bounded_page()
+            self.assertGreater(fresh["source_binding"]["project_commit"], fixed["project_commit"])
+            rows = list(fresh["items"])
+            page = fresh
+            for _ in range(3):  # Four Captures now exist; never refill a response.
+                if page["next_cursor"] is None:
+                    break
+                page = bounded_page(source_binding=fresh["source_binding"], cursor=page["next_cursor"])
+                self.assertEqual(page["source_binding"], fresh["source_binding"])
+                rows.extend(page["items"])
+            self.assertIsNone(page["next_cursor"])
+            self.assertEqual([row["value"]["handle"] for row in rows], [successor_output])
+            self.assertEqual(rows[0]["value"]["executive_epoch_id"], successor)
+            self.assertEqual(rows[0]["value"]["capture_kind"], "output")
+            self.assertEqual(deep_thaw(self.store.read_metadata()), before_reads)
         with mock.patch.object(mission_observation, "_current", return_value={"oversized": "x" * (1024 * 1024)}):
             result = self._observe("current_decision")
             self.assertEqual(result["reason"], "observation_response_extent_exceeded")

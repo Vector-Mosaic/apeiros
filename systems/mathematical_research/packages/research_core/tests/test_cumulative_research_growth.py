@@ -1772,6 +1772,8 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
         """One fixture and source oracle for the two fixed population controls."""
         started = time.perf_counter()
         account_codepoints = 2048
+        initial_revisions = tuple(range(1, 9)) if occurrence_control else (1,)
+        source_cuts = (8, 9, 10, 11) if occurrence_control else (1, 2, 3, 4)
         affected = "context.index-control.00"
 
         def treatments(owner):
@@ -1859,16 +1861,18 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
             return {"synthetic_cut": cut, "source_projections": len(inventory),
                     "unique_owners": len({source.identity for _, source in inventory}),
                     "unique_owner_revisions": len({(source.identity, source.revision) for _, source in inventory}),
+                    **({"unique_owner_payload_digests": len({source.payload_digest for _, source in inventory})}
+                       if occurrence_control else {}),
                     "current_plus_retained_field_utf8_bytes": counts["current_at_cut_field_utf8_bytes"] + counts["retained_history_field_utf8_bytes"],
                     **dict(counts)}
 
         def prepare_sources():
-            current = {}
+            current, retained = {}, []
             for owner in range(8):
                 identity = f"context.index-control.{owner:02d}"
                 # Match the existing Store fixture's document defaults, but
                 # validate synthetic records without issuing live authority.
-                current[identity] = project({
+                base_document = {
                     "schema_version": 3, "kind": "first_class_context",
                     "project_id": "project.rh", "mission_id": "mission.1", "context_id": identity,
                     "purpose": "Synthetic Mission-wide understanding, not Strategy selection.",
@@ -1877,31 +1881,61 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
                     "known_omissions": [], "restricted_uses": [],
                     "restrictions": ["Synthetic structural fixture; no mathematical proof."],
                     "independence_treatment": {"approach": "Synthetic fixture; no independence claim."},
-                }, 1)
-            retained = list(current.values())
+                }
+                owner_history = []
+                for revision in initial_revisions:
+                    document = deep_thaw(base_document)
+                    if occurrence_control:
+                        # Eight genuinely different qualified documents, not
+                        # repeated copies counted as extra history. Equal-size
+                        # alternating markers change lexical presence while
+                        # rank words also distinguish recurring states.
+                        rank_words = ("alpha", "bravo", "cider", "delta", "ember", "flint", "grain", "heath")
+                        state = "present" if revision % 2 == 0 else "missing"
+                        suffix = f" history-state-{state} {rank_words[revision - 1]}"
+                        original = document["treatments"]["part6"]["account"]
+                        document["treatments"]["part6"]["account"] = original[:-len(suffix)] + suffix
+                        self.assertEqual(len(document["treatments"]["part6"]["account"]), account_codepoints)
+                        self.assertEqual(
+                            {key: value for key, value in document.items() if key != "treatments"},
+                            {key: value for key, value in base_document.items() if key != "treatments"})
+                        self.assertEqual(
+                            {key: value for key, value in document["treatments"].items() if key != "part6"},
+                            {key: value for key, value in base_document["treatments"].items() if key != "part6"})
+                        self.assertEqual(
+                            {key: value for key, value in document["treatments"]["part6"].items() if key != "account"},
+                            {key: value for key, value in base_document["treatments"]["part6"].items() if key != "account"})
+                    owner_history.append(project(document, revision))
+                self.assertEqual(len({source.payload_digest for source in owner_history}), len(initial_revisions))
+                current[identity] = owner_history[-1]
+                retained.extend(owner_history)
             initial_unrelated = {identity: source for identity, source in current.items() if identity != affected}
             inventories, summaries, corrections = [], [], []
 
             def capture(cut):
                 inventory = (tuple(("retained_history", source) for source in retained)
                              + tuple(("current_at_cut", current[identity]) for identity in sorted(current)))
-                self.assertEqual(len(inventory), 15 + cut)
+                self.assertEqual(len(inventory), 8 + 8 * len(initial_revisions) + len(corrections))
                 self.assertEqual({identity: source for identity, source in current.items() if identity != affected}, initial_unrelated)
+                self.assertTrue(all(source.origin_commit <= cut and source.selected_at_commit <= cut
+                                    for _scope, source in inventory))
                 inventories.append(inventory)
                 summaries.append(source_summary(cut, inventory))
                 self.assertEqual(summaries[-1]["current_at_cut_source_projections"], 8)
-                self.assertEqual(summaries[-1]["retained_history_source_projections"], 7 + cut)
+                self.assertEqual(summaries[-1]["retained_history_source_projections"], 8 * len(initial_revisions) + len(corrections))
                 if occurrence_control:
                     self.assertEqual(summaries[-1]["current_at_cut_distinct_accounts"], 64)
+                    self.assertEqual(summaries[-1]["unique_owner_revisions"], 8 * len(initial_revisions) + len(corrections))
+                    self.assertEqual(summaries[-1]["unique_owner_payload_digests"], 8 * len(initial_revisions) + len(corrections))
 
-            capture(1)
-            for revision in (2, 3, 4):
+            capture(source_cuts[0])
+            for correction, revision in enumerate(source_cuts[1:], 1):
                 before = current[affected]
                 document = deep_thaw(before.document)
                 previous_account = document["treatments"]["part0"]["account"]
-                if revision == 2:
+                if correction == 1:
                     account = previous_account + " local-delta-control"
-                elif revision == 3:
+                elif correction == 2:
                     self.assertIn("term000", previous_account)
                     account = previous_account.replace("term000", "term999", 1)
                     self.assertEqual(len(account.encode("utf-8")), len(previous_account.encode("utf-8")))
@@ -1921,54 +1955,61 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
                     {key: value for key, value in before.document["treatments"]["part0"].items() if key != "account"})
                 current[affected] = after
                 retained.append(after)
-                corrections.append({"before_cut": revision - 1, "after_cut": revision,
+                corrections.append({"before_cut": source_cuts[correction - 1], "after_cut": source_cuts[correction],
                     "before_account_utf8_bytes": len(previous_account.encode("utf-8")),
                     "after_account_utf8_bytes": len(account.encode("utf-8")),
                     "unrelated_owners_equal": 1, "other_treatments_equal": 1,
                     "treatment_qualifications_equal": 1, "context_metadata_equal": 1})
-                capture(revision)
+                capture(source_cuts[correction])
             return tuple(inventories), summaries, corrections
 
-        # The admitted three-phase profile cannot skip its external-control
-        # phase. This candidate-only rung emits no fixture events; ordinary
-        # test-level progress and the final numeric result remain available.
-        if not occurrence_control:
-            self._report_fixture_progress(0, 0, 1)
+        self._report_fixture_progress(0, 0, 1)
         (inventories, summaries, corrections), source_work = self._phase(prepare_sources)
-        if not occurrence_control:
-            self._report_fixture_progress(0, 1, 1)
+        self._report_fixture_progress(0, 1, 1)
+        first_cut, second_cut, third_cut, final_cut = source_cuts
         query_cases = (
-            ("common_initial_root", "controlcase", "current_at_cut", "root", 1),
-            ("common_initial_delegated", "controlcase", "current_at_cut", "delegated", 1),
-            ("rare_initial", "only-owner-07", "current_at_cut", "root", 1),
-            ("old_root_append_absent", "local-delta-control", "current_at_cut", "root", 1),
-            ("append_current", "local-delta-control", "current_at_cut", "root", 2),
-            ("old_root_equal_absent", "term999", "current_at_cut", "root", 2),
-            ("equal_current", "term999", "current_at_cut", "root", 3),
-            ("shift_current_root", "offset-shift-control", "current_at_cut", "root", 4),
-            ("shift_current_delegated", "offset-shift-control", "current_at_cut", "delegated", 4),
-            ("rare_final", "only-owner-07", "current_at_cut", "delegated", 4),
-            ("common_retained_root", "controlcase", "retained_history", "root", 4),
-            ("common_retained_delegated", "controlcase", "retained_history", "delegated", 4),
-            ("append_retained", "local-delta-control", "retained_history", "delegated", 4),
-            ("equal_retained", "term999", "retained_history", "root", 4),
-            ("unicode_casefold", "STRASSE", "current_at_cut", "root", 4),
-            ("absent_final", "missing-population-marker-9071", "retained_history", "delegated", 4),
+            ("common_initial_root", "controlcase", "current_at_cut", "root", first_cut),
+            ("common_initial_delegated", "controlcase", "current_at_cut", "delegated", first_cut),
+            ("rare_initial", "only-owner-07", "current_at_cut", "root", first_cut),
+            ("old_root_append_absent", "local-delta-control", "current_at_cut", "root", first_cut),
+            ("append_current", "local-delta-control", "current_at_cut", "root", second_cut),
+            ("old_root_equal_absent", "term999", "current_at_cut", "root", second_cut),
+            ("equal_current", "term999", "current_at_cut", "root", third_cut),
+            ("shift_current_root", "offset-shift-control", "current_at_cut", "root", final_cut),
+            ("shift_current_delegated", "offset-shift-control", "current_at_cut", "delegated", final_cut),
+            ("rare_final", "only-owner-07", "current_at_cut", "delegated", final_cut),
+            ("common_retained_root", "controlcase", "retained_history", "root", final_cut),
+            ("common_retained_delegated", "controlcase", "retained_history", "delegated", final_cut),
+            ("append_retained", "local-delta-control", "retained_history", "delegated", final_cut),
+            ("equal_retained", "term999", "retained_history", "root", final_cut),
+            ("unicode_casefold", "STRASSE", "current_at_cut", "root", final_cut),
+            ("absent_final", "missing-population-marker-9071", "retained_history", "delegated", final_cut),
         )
+        if occurrence_control:
+            query_cases += (
+                ("history_reappearance_retained", "history-state-present", "retained_history", "root", final_cut),
+                ("history_absent_current", "history-state-missing", "current_at_cut", "delegated", final_cut),
+            )
+        inventories_by_cut = dict(zip(source_cuts, inventories))
         expected_counts = {
             name: sum(source_scope == scope and text.casefold() in source.fields[variant]["content"].casefold()
-                      for source_scope, source in inventories[cut - 1])
+                      for source_scope, source in inventories_by_cut[cut])
             for name, text, scope, variant, cut in query_cases
         }
-        self.assertEqual(list(expected_counts.values()), [8, 8, 1, 0, 1, 0, 1, 1, 1, 1, 11, 11, 3, 2, 8, 0])
+        retained_count = 8 * len(initial_revisions) + 3
+        self.assertEqual(list(expected_counts.values()),
+            [8, 8, 1, 0, 1, 0, 1, 1, 1, 1, retained_count, retained_count, 3, 2, 8, 0]
+            + ([35, 0] if occurrence_control else []))
         layouts, preparations, comparisons = [], [], []
         for phase, alternative in enumerate((True,) if occurrence_control else (False, True), 1):
             if not occurrence_control:
                 self._report_fixture_progress(phase, 0, 1)
             comparison_started = time.perf_counter()
             rows, preparation = self._compare_retained_source_layouts(
-                inventories[0], inventories[1], 1, 2,
-                continuations=((3, inventories[2]), (4, inventories[3])),
+                inventories[0], inventories[1], first_cut, second_cut,
+                continuations=((third_cut, inventories[2]), (final_cut, inventories[3])),
+                progress=(lambda phase, completed, total: self._report_fixture_progress(phase - 5, completed, total))
+                         if occurrence_control else None,
                 position_mode="oversized_compact", selected_queries=query_cases,
                 position_census=True, inline_posting_leaves=alternative and not occurrence_control,
                 occurrence_factoring=alternative and occurrence_control,
@@ -1976,7 +2017,7 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
             self.assertEqual(len(rows), 1)
             row = rows[0]
             self.assertEqual(row["variant"], 4 + int(alternative) * (2 if occurrence_control else 1))
-            self.assertEqual([item["source_cut"] for item in row["post_update_cut_audits"]], [1, 2, 3, 4])
+            self.assertEqual([item["source_cut"] for item in row["post_update_cut_audits"]], list(source_cuts))
             if occurrence_control:
                 for observed, source_shape in zip(row["post_update_cut_audits"], summaries):
                     self.assertEqual(observed["memberships"], source_shape["expected_lexical_memberships"]
@@ -2020,13 +2061,14 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
                   else "CUMULATIVE_PROJECTED_POPULATION_CONTROL")
         print(prefix + "=" + json.dumps({"measurements": [{
             "owners": 8, "treatments_per_owner": 8, "synthetic_cuts": 4, "corrections": 3,
-            "final_owner_revisions": 11, "query_cases": 16, "query_page_size": 3,
+            "final_owner_revisions": retained_count, "query_cases": len(query_cases), "query_page_size": 3,
             "store_setup_performed": 0, "store_publications": 0,
             "checkpoint_copy_calls": 0, "copied_database_bytes": 0,
             "initial_current_projected_field_utf8_bytes": current_bytes,
             "initial_current_projected_bytes_within_nominal_rung": int(256 * 1024 <= current_bytes <= 384 * 1024),
             **({"account_codepoints": account_codepoints, "occurrence_factoring_control": 1,
-                "external_compact_control_available": 0, "fixture_phase_events": 0} if occurrence_control else {}),
+                "initial_retained_revisions_per_owner": len(initial_revisions),
+                "external_compact_control_available": 0, "fixture_phase_events": 1} if occurrence_control else {}),
             "current_field_presence_expected_memberships": 0,
             "page_payload_bytes": 4096, "externalization_threshold_bytes": 4096 // 3,
             "temporary_directory_setup": self.setup_work, "source_projection_preparation": source_work,
@@ -2035,16 +2077,16 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
             "comparison_observations": comparisons, "total_elapsed_seconds": time.perf_counter() - started,
         }], "limits": [
             "Fixed eight-owner synthetic projection control; raw unittest discovery includes it. No larger corpus ladder, production workload, full-growth qualification or format-selection gate.",
-            ("Occurrence6 alone uses2048-codepoint accounts with32-64 distinct alphabetic vocabulary words per owner and deterministic sentence rotations. Query anchors and a rare marker remain; templates/vocabulary repeat and are not real Mission prose."
+            ("Occurrence6 alone uses eight distinct qualified revisions per owner,2048-codepoint accounts and forty-word alphabetic vocabularies. Fixed-size alternating part6 markers/rank words create real document and presence changes; templates repeat and are not Mission prose."
              if occurrence_control else "The unchanged Store fixture recipe supplies eight treatments per owner, shared prose and one rare marker. Numeric owner labels do not establish meaningful lexical diversity."),
             "The Context owner validates records and real projectors/source_entries derive memberships. Synthetic origins, selections and cuts are not authenticated Store history, grants or publication proof.",
-            ("Actual current/retained bytes, per-field distinct-gram sums, per-projection gram unions and positional offsets are measured. Gram unions are not physical counts; the nominal256-384KiB flag describes size, not an acceptance gate."
+            ("This is a retained-history density rung, not2MiB current text: current bytes remain near the prior256-384KiB shape, while retained bytes grow. Actual bytes, distinct-gram sums/unions and offsets are measured; unions are not physical counts and size flags are not gates."
              if occurrence_control else "Actual current root-plus-delegated field UTF8 bytes are measured against a nominal256-384KiB rung; the flag reports shape, not assumed size or a cost threshold. Retained extents are separate."),
-            "Only owner00/part0 changes: append, equal-length correction, prefix insertion. Seven other owners, other treatments and all non-account qualifications/metadata are asserted equal.",
+            "After bootstrap only owner00/part0 changes: append, equal-length correction, prefix insertion. Seven other owners, other treatments and all non-account qualifications/metadata are asserted equal.",
             "Preserved Context defaults have empty known_omissions and therefore no current-field-presence memberships. This control does not establish presence replacement/removal behavior.",
-            ("Only occurrence-factored6 runs; no external4 baseline or relative costs are emitted. No fixture-phase events are sent because the admitted sequence cannot skip its external phase; ordinary test progress and final numeric output remain."
+            ("Only occurrence6 runs; no external4 baseline or relative costs. Existing callbacks report source preparation, delta preparation, build, three updates, four audits and eighteen queries; completion units are phases/cuts/cases, not nodes remaining or ETA."
              if occurrence_control else "Only compact external4 and compact inline-leaf5 run, sequentially over identical inputs in separate scratch databases. No rejected control or legacy Store history is constructed."),
-            "Four exact roots are independently source-audited after later writes. Both projections/scopes preserve full Posting meaning, and16 source-derived query cases traverse all advancing pages without writes.",
+            f"Four exact roots are independently source-audited after later writes. Both projections/scopes preserve full Posting meaning, and{len(query_cases)} source-derived query cases traverse all advancing pages without writes.",
             "Audit components separate source derivation/sort, ordered source-plus-graph comparison and cleanup. Comparison includes source decoding and equality, not isolated graph IO.",
             "Source validation/projection and delta preparation are separately measured. Candidate build/audit includes source-to-posting work; update cost includes only application of its explicit qualified delta.",
             "No Store checkpoint/copy occurs. Retained encoded JSON, SQLite/database/journal extents and process counters have distinct meanings; savepoint extents are not durable Store growth.",
@@ -2053,7 +2095,7 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
             "Owner-affinity instrumentation is not active for these modes; absence is not zero unrelated-page work or locality proof. Position census measures current memberships, not unique vectors or allocations.",
             "Process peak RSS is lifetime high water; fixture source inventories and decoded positions remain materialized. Page/cache bounds do not establish whole-process bounded memory.",
             "Sequential instrumented elapsed/CPU and OS IO are diagnostic and cache-sensitive, not randomized performance proof or an accepted SLO. Unavailable resource counters remain explicit.",
-            ("This larger alphabetic source shape differs from prior256-codepoint/shared-prose controls; cross-checkpoint timings are not direct speedup ratios. No format/SLO selection, owner/history scaling or production claim follows from a semantic pass."
+            ("History now spans eight distinct source revisions per owner before three edits; current owner count and field sizes remain fixed. Numeric revision gaps and larger individual fields remain separate tiny/scale evidence. No format, SLO or production claim follows."
              if occurrence_control else "Both candidates and relative costs are emitted without a savings gate. A semantic pass does not select a format; missing savings or CPU regression needs explicit interpretation."),
         ]}, sort_keys=True), flush=True)
 
@@ -2062,7 +2104,7 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
         self._projected_population_comparison()
 
     def test_small_owner_occurrence_factoring_comparison(self):
-        """One occurrence-only field-growth rung; same eight owners and four cuts."""
+        """One occurrence-only history-density rung; eight owners and four cuts."""
         self._projected_population_comparison(occurrence_control=True)
 
     def test_single_64kib_context_position_codec_comparison(self):
