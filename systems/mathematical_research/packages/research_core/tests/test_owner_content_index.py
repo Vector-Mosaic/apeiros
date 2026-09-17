@@ -326,6 +326,36 @@ class _PackedPostingDiscriminator:
             for leaf in directory["leaves"]:
                 yield from self._leaf_entries(directory, leaf, sources)
 
+    def replace_source(self, root, removals, additions):
+        # Deliberately rebuild this small control, but charge authentication of
+        # its actual old relation and exact delta application. The independent
+        # expected relation must never be supplied as free update input.
+        relation = {}
+        for directory, posting in self.iter_entries(root):
+            identity = (directory, posting.key)
+            if identity in relation:
+                raise IndexIntegrityError("experimental repeated old membership")
+            relation[identity] = posting
+        for removing, entries in ((True, removals), (False, additions)):
+            for directory, posting in entries:
+                index_module._validate_directory_key(directory)
+                index_module._validate_posting_value(posting.key, posting.to_mapping(), directory)
+                identity = (directory, posting.key)
+                previous = relation.get(identity)
+                if removing:
+                    if previous is None or previous._canonical_bytes() != posting._canonical_bytes():
+                        raise IndexIntegrityError("experimental replacement preimage differs")
+                    del relation[identity]
+                else:
+                    if previous is not None:
+                        raise IndexIntegrityError("experimental addition already exists")
+                    relation[identity] = posting
+        with index_module._SortedEntries(
+            ((directory, posting) for (directory, _key), posting in relation.items()),
+            integrity_error=IndexIntegrityError,
+        ) as ordered:
+            return self.build(ordered)
+
     def read_leaf(self, root, directory_ordinal, leaf_ordinal):
         # The complete manifest authentication is deliberately charged here;
         # this is not claimed to be an efficient production point/range lookup.
@@ -2049,7 +2079,6 @@ class OwnerContentIndexTests(unittest.TestCase):
         for scope, posting in removals:
             del after[(scope, posting.key)]
         after.update({(scope, posting.key): posting for scope, posting in additions})
-        after_entries = [(scope, posting) for (scope, _key), posting in sorted(after.items())]
         packed = _PackedPostingDiscriminator(self.connection, leaf_bytes=2048)
         ranges = _MultiwayRangeDiscriminator(packed)
         with index_module._SortedEntries(entries, integrity_error=IndexIntegrityError) as ordered:
@@ -2112,7 +2141,8 @@ class OwnerContentIndexTests(unittest.TestCase):
             for category, count, size in self.connection.execute(
                 "SELECT CASE WHEN node.kind IN ('source','range-source') THEN 'source' "
                 "WHEN json_extract(node.body,'$.scope[0]')='overflow' THEN 'overflow' "
-                "WHEN node.kind IN ('manifest','range-branch') THEN 'branch' ELSE 'leaf' END,"
+                "WHEN node.kind='manifest' OR json_extract(node.body,'$.scope')='[]' "
+                "THEN 'directory' ELSE 'posting' END,"
                 "COUNT(*),SUM(length(CAST(node.body AS BLOB))) FROM packed_posting_experiment AS node GROUP BY 1"
             ):
                 result[category] = (count, size)
@@ -2123,15 +2153,57 @@ class OwnerContentIndexTests(unittest.TestCase):
             old_categories = categories() if classify else {}
             metrics = {"hash_calls": 0, "hash_bytes": 0, "object_loads": 0, "object_selects": 0}
             original_hash, original_load = hashlib.sha256, packed._load
+            original_store, original_write = packed._store, ranges._write
+            attribution = {
+                name: {"loads": 0, "unique_objects": 0, "repeated_loads": 0, "hash_calls": 0, "hash_bytes": 0}
+                for name in ("page_auth", "source_auth")
+            }
+            attribution.update(
+                object_encode={"hash_calls": 0, "hash_bytes": 0, "unique_digests": 0, "repeated_hashes": 0},
+                other={"hash_calls": 0, "hash_bytes": 0},
+            )
+            seen = {name: set() for name in ("page_auth", "source_auth", "object_encode")}
+            hash_context = ["other"]
 
             def digest(raw=b"", **kwargs):
                 metrics["hash_calls"] += 1
                 metrics["hash_bytes"] += len(raw)
-                return original_hash(raw, **kwargs)
+                category = hash_context[-1]
+                counts = attribution[category]
+                counts["hash_calls"] += 1
+                counts["hash_bytes"] += len(raw)
+                result = original_hash(raw, **kwargs)
+                if category == "object_encode":
+                    identity = result.hexdigest()
+                    counts["repeated_hashes" if identity in seen[category] else "unique_digests"] += 1
+                    seen[category].add(identity)
+                return result
 
-            def load(*args):
+            def load(identity, kind):
                 metrics["object_loads"] += 1
-                return original_load(*args)
+                category = "source_auth" if kind in {"source", "range-source"} else "page_auth"
+                counts = attribution[category]
+                counts["loads"] += 1
+                counts["repeated_loads" if identity in seen[category] else "unique_objects"] += 1
+                seen[category].add(identity)
+                hash_context.append(category)
+                try:
+                    return original_load(identity, kind)
+                finally:
+                    hash_context.pop()
+
+            def encode(method, *args, **kwargs):
+                hash_context.append("object_encode")
+                try:
+                    return method(*args, **kwargs)
+                finally:
+                    hash_context.pop()
+
+            def store(*args, **kwargs):
+                return encode(original_store, *args, **kwargs)
+
+            def write(*args, **kwargs):
+                return encode(original_write, *args, **kwargs)
 
             def statement(sql):
                 if sql.upper().startswith("SELECT") and "packed_posting_experiment" in sql:
@@ -2139,7 +2211,10 @@ class OwnerContentIndexTests(unittest.TestCase):
 
             self.connection.set_trace_callback(statement)
             try:
-                with mock.patch.object(hashlib, "sha256", new=digest), mock.patch.object(packed, "_load", new=load):
+                with (mock.patch.object(hashlib, "sha256", new=digest),
+                      mock.patch.object(packed, "_load", new=load),
+                      mock.patch.object(packed, "_store", new=store),
+                      mock.patch.object(ranges, "_write", new=write)):
                     started = time.perf_counter()
                     result = action()
                     metrics["elapsed_seconds"] = time.perf_counter() - started
@@ -2147,14 +2222,24 @@ class OwnerContentIndexTests(unittest.TestCase):
                 self.connection.set_trace_callback(None)
             new_count, new_bytes = totals()
             metrics.update(new_objects=new_count - old_count, new_encoded_bytes=new_bytes - old_bytes)
+            self.assertEqual(sum(item["hash_calls"] for item in attribution.values()), metrics["hash_calls"])
+            self.assertEqual(sum(item["hash_bytes"] for item in attribution.values()), metrics["hash_bytes"])
+            self.assertEqual(sum(attribution[name]["loads"] for name in ("page_auth", "source_auth")),
+                             metrics["object_loads"])
+            for name in ("page_auth", "source_auth"):
+                counts = attribution[name]
+                self.assertEqual(counts["loads"], counts["unique_objects"] + counts["repeated_loads"])
+            encoded = attribution["object_encode"]
+            self.assertEqual(encoded["hash_calls"], encoded["unique_digests"] + encoded["repeated_hashes"])
+            metrics["attribution"] = attribution
             if classify:
                 new_categories = categories()
-                for category in ("source", "leaf", "branch", "overflow"):
+                for category in ("source", "directory", "posting", "overflow"):
                     old, new = old_categories.get(category, (0, 0)), new_categories.get(category, (0, 0))
                     metrics[category + "_new_objects"] = new[0] - old[0]
                     metrics[category + "_new_encoded_bytes"] = new[1] - old[1]
-                self.assertEqual(sum(metrics[name + "_new_objects"] for name in ("source", "leaf", "branch", "overflow")), metrics["new_objects"])
-                self.assertEqual(sum(metrics[name + "_new_encoded_bytes"] for name in ("source", "leaf", "branch", "overflow")), metrics["new_encoded_bytes"])
+                self.assertEqual(sum(metrics[name + "_new_objects"] for name in ("source", "directory", "posting", "overflow")), metrics["new_objects"])
+                self.assertEqual(sum(metrics[name + "_new_encoded_bytes"] for name in ("source", "directory", "posting", "overflow")), metrics["new_encoded_bytes"])
             return result, metrics
 
         directory = self._prefix(scope="current_at_cut") + ("abc",)
@@ -2192,10 +2277,12 @@ class OwnerContentIndexTests(unittest.TestCase):
                 def update():
                     if variant:
                         return ranges.replace_source(root, removals, additions)
-                    with index_module._SortedEntries(after_entries, integrity_error=IndexIntegrityError) as ordered:
-                        return packed.build(ordered)
+                    return packed.replace_source(root, removals, additions)
 
                 changed_root, metrics = measure(update, classify=True)
+                self.assertGreater(metrics["attribution"]["page_auth"]["loads"], 0)
+                if not variant:
+                    self.assertGreater(metrics["attribution"]["source_auth"]["loads"], 0)
                 row.update({"update_" + name: number for name, number in metrics.items()})
                 iterate = packed.iter_entries if variant == 0 else ranges.iter_entries
                 _, metrics = measure(lambda: assert_relation(iterate(changed_root), after))
@@ -2230,6 +2317,21 @@ class OwnerContentIndexTests(unittest.TestCase):
             finally:
                 self.connection.execute("ROLLBACK TO broken_page")
                 self.connection.execute("RELEASE broken_page")
+        control_directory = next(item for item in packed._manifest(control_root)["directories"]
+                                 if tuple(item["key"]) == directory)
+        control_leaf = control_directory["leaves"][0]["digest"]
+        for defect in ("missing", "corrupt"):
+            self.connection.execute("SAVEPOINT broken_control_page")
+            try:
+                if defect == "missing":
+                    self.connection.execute("DELETE FROM packed_posting_experiment WHERE digest=?", (control_leaf,))
+                else:
+                    self.connection.execute("UPDATE packed_posting_experiment SET body='{}' WHERE digest=?", (control_leaf,))
+                with self.assertRaises(IndexIntegrityError):
+                    packed.replace_source(control_root, removals, additions)
+            finally:
+                self.connection.execute("ROLLBACK TO broken_control_page")
+                self.connection.execute("RELEASE broken_control_page")
         for defect in ("count", "fence"):
             body = dict(ranges._node(range_root, ()))
             if defect == "count":
@@ -2245,10 +2347,11 @@ class OwnerContentIndexTests(unittest.TestCase):
         bad_removals = [(scope, replace(posting, metadata={"qualification": "incorrect preimage"}))
                         for scope, posting in removals]
         unchanged_totals = totals()
-        with self.assertRaisesRegex(IndexIntegrityError, "preimage"):
-            ranges.replace_source(range_root, bad_removals, additions)
-        self.assertEqual(totals(), unchanged_totals)
-        assert_relation(ranges.iter_entries(range_root), before)
+        for experiment, original in ((packed, control_root), (ranges, range_root)):
+            with self.assertRaisesRegex(IndexIntegrityError, "preimage"):
+                experiment.replace_source(original, bad_removals, additions)
+            self.assertEqual(totals(), unchanged_totals)
+            assert_relation(experiment.iter_entries(original), before)
 
         # Small selected-directory growth fixture, outside timed source update:
         # force page/root splits, partial sibling repair, root collapse, and
@@ -2348,23 +2451,25 @@ class OwnerContentIndexTests(unittest.TestCase):
             overflow_position_count=len(large_posting.positions),
             overflow_metadata_utf8_bytes=len(large_posting.metadata["qualification"].encode("utf-8")),
         )
+        self.assertTrue(all(len(row) <= 128 for row in rows))
 
         print("CUMULATIVE_INDEX_RANGE_UPDATE_CONTROL=" + json.dumps({"measurements": rows, "limits": [
-            "Variant 0 rebuilds the whole-manifest packed control; variant 1 uses byte-packed multiway pages, batched paths and operation-local authentication reuse.",
+            "Variant 0 authenticates its old complete relation, applies exact removal preimages/addition absence and rebuilds the whole-manifest control; the expected relation is only an oracle. Variant 1 applies the same delta through byte-packed multiway pages and batched paths.",
             "Both update measurements start from the same retained objects; savepoint rollback prevents one variant subsidizing the other's new source objects.",
             "This small synthetic source is not the 2726-byte Store update; it does not establish retained-scale or end-to-end Mission performance.",
             "Current production persist already writes only reachable final nodes; measurements do not attribute its node growth to writing intermediate ancestors.",
             "A separate small selected-directory fixture exercises splits, multilevel root growth, partial sibling repair, root collapse and oversized source/position values; it is not included in timed update phases.",
-            "Only this explicit replacement delta is supported; duplicate operations and general public mutation/retry semantics are not implemented.",
+            "Only this explicit replacement delta is supported; general public mutation/retry semantics are not qualified. The control materializes the authenticated old relation; its read/reconstruction/sort/build work is included in update timing.",
             "Page bounds apply to payload JSON, not envelopes/RSS; cache bounds use encoded-byte accounting, and fixture builders/deltas/staging plus the largest decoded value are materialized.",
             "Oversized values have authenticated chunk trees; arbitrary oversized routing keys, a streaming production builder and crash/restart behavior are not qualified.",
-            "Only reachable staged objects are persisted. Source/leaf/branch/overflow byte categories are mutually exclusive and exclude unrelated retained objects.",
+            "Only reachable staged candidate objects persist. Source/directory/posting/overflow byte categories are disjoint: directory includes the control manifest and every candidate directory cell/branch; posting includes posting cells/branches. They exclude unrelated retained objects.",
             "Revision-key and source-binding fanout is unchanged. The source-derived delta census separates new/lost grams, equal/changed positions and field-length-only versus source-only changes.",
             "Length-only refers to the lexical positions/length payload; revision/source bindings may also change in those memberships. Census work is outside timed phases.",
             "Point, negative and successor reads authenticate routed cells and direct child summaries; complete source relation and old roots are separately compared.",
             "Source bodies and qualifications are preserved, but custody, public substring-query execution, migration and production atomicity are not established.",
             "New encoded bytes count retained object JSON, not SQLite pages/WAL, scratch, physical IO or RSS; single-run instrumentation affects elapsed time.",
-            "Object loads count authenticated decodes; object SELECTs additionally include existing-object collision probes, but exclude scratch-sort SQL.",
+            "Object loads count persisted authenticated decodes; SELECTs also include collision probes but exclude scratch-sort SQL. Phase-local attribution separates page/source loads into unique/repeated digests and partitions raw SHA-256 calls/bytes; it does not count cached shape-validation work.",
+            "Object-encoding hashes include transient candidate pages and already-existing content, not just newly persisted objects. Other hashes include overflow payload digests. Attribution sets/wrappers add instrumentation cost; compare within this run, not timing against earlier controls.",
         ]}, sort_keys=True), flush=True)
 
     def test_packed_factored_candidate_rejects_auth_range_count_and_order_corruption(self):
