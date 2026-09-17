@@ -1275,118 +1275,136 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
     def _edit(self, root, scope, changes):
         return self._finish(scope, self._update(root, scope, changes)) if changes else root
 
-    def build(self, ordered):
+    def build(self, inventory):
+        """Bootstrap directly from caller-qualified source projections.
+
+        Disk rows coalesce exact projected occurrences, not expanded lexical
+        Postings. The independent audit rederives its own source relation.
+        """
+        from research_core.owner_content_access import SourceProjection, source_descriptor_entries
+
         if not self.packed.connection.in_transaction:
             raise IndexIntegrityError("experimental bootstrap requires the caller transaction")
         if self._depth or self._pending or self._bootstrap_scratch is not None:
             raise IndexIntegrityError("experimental bootstrap requires its own operation")
-        scratch, created = ordered._database(), []
-        self.bootstrap_buffers = {"source_groups": 0, "source_memberships_peak": 0,
+        self.bootstrap_buffers = {"source_groups": 0, "source_group_logical_memberships_peak": 0,
             "source_input_encoded_bytes_peak": 0, "tail_payload_bytes_peak": 0,
-            "tail_entries_peak": 0, "level_rows_peak": 0, "pending_objects_peak": 0}
-        try:
-            definitions = {
-                "occurrence_bootstrap_input": "identity_sort BLOB, selected TEXT, directory_sort BLOB, identity_json TEXT, directory_json TEXT, key_json TEXT, value_json TEXT, PRIMARY KEY(identity_sort,selected,directory_sort)",
-                "occurrence_bootstrap_rows": "role TEXT, scope_sort BLOB, key_sort BLOB, scope_json TEXT, key_json TEXT, value_json TEXT, PRIMARY KEY(role,scope_sort,key_sort)",
-                "occurrence_bootstrap_levels": "job INTEGER, level INTEGER, ordinal INTEGER, body TEXT, PRIMARY KEY(job,level,ordinal)",
-            }
-            for name, columns in definitions.items():
-                scratch.execute(f"CREATE TABLE {name} ({columns}) WITHOUT ROWID")
-                created.append(name)
-            with self._operation():
-                self._bootstrap_scratch = scratch
-                # Arbitrary incoming directory order becomes owner/variant/
-                # occurrence order on disk. Do not buffer retained history.
-                for directory, posting in ordered.iter_entries():
-                    index_module._validate_directory_key(directory)
-                    value = posting.to_mapping()
-                    index_module._validate_posting_value(posting.key, value, directory)
-                    if directory[0] != "lexical":
-                        self._bootstrap_row("ordinary", directory, posting.key, self._factor(value))
-                    if directory[0] == "current_field_presence":
-                        continue
-                    identity = self._owner(directory, posting.key) + (posting.key[2],)
-                    scratch.execute("INSERT INTO occurrence_bootstrap_input VALUES (?,?,?,?,?,?,?)",
-                        (index_module._tuple_sort_key(identity), directory[3], index_module._tuple_sort_key(directory),
-                         canonical_json_bytes(identity).decode("utf-8"), canonical_json_bytes(directory).decode("utf-8"),
-                         canonical_json_bytes(posting.key).decode("utf-8"), canonical_json_bytes(value).decode("utf-8")))
-                rows = self._bootstrap_select("SELECT identity_json,selected,directory_json,key_json,value_json "
-                    "FROM occurrence_bootstrap_input ORDER BY identity_sort,selected,directory_sort")
-                prior_owner, prior_presence, current_seen = None, set(), False
-                for identity_raw, records in groupby(rows, key=lambda row: row[0]):
-                    identity = tuple(index_module.loads_strict_json(identity_raw))
-                    owner = identity[:-1]
-                    if owner != prior_owner:
-                        prior_owner, prior_presence, current_seen = owner, set(), False
-                    entries, encoded_bytes = [], 0
-                    for _identity, _selected, directory_raw, key_raw, value_raw in records:
-                        directory = tuple(index_module.loads_strict_json(directory_raw))
-                        entries.append((directory, index_module._posting_from_value(
-                            tuple(index_module.loads_strict_json(key_raw)), index_module.loads_strict_json_object(value_raw), directory)))
-                        encoded_bytes += len(directory_raw.encode("utf-8")) + len(key_raw.encode("utf-8")) + len(value_raw.encode("utf-8"))
-                    self.bootstrap_buffers["source_groups"] += 1
-                    self.bootstrap_buffers["source_memberships_peak"] = max(self.bootstrap_buffers["source_memberships_peak"], len(entries))
-                    self.bootstrap_buffers["source_input_encoded_bytes_peak"] = max(
-                        self.bootstrap_buffers["source_input_encoded_bytes_peak"], encoded_bytes)
-                    groups = self._groups(entries)
-                    current = groups.get((identity, "current_at_cut"))
-                    retained = groups.get((identity, "retained_history"))
-                    live = [group for group in (current, retained) if group is not None]
-                    projected = [{(directory[0],) + directory[4:]: posting._canonical_bytes()
-                                  for directory, posting in group.items()} for group in live]
-                    if any(item != projected[0] for item in projected[1:]):
-                        raise IndexIntegrityError("experimental current/retained occurrence qualifications differ")
-                    group = live[0]
-                    inventory = next(posting for directory, posting in group.items() if directory[0] == "owner_inventory")
-                    source = self._source_value(inventory.to_mapping(), inventory=True)
-                    source_digest = self._factor({**source, "positions": [], "field_length": None})["source"]
-                    lengths, facts, absolute, payload = {}, {}, None, None
-                    for directory, posting in group.items():
-                        if directory[0] == "lexical":
-                            absolute = list(posting.positions)
-                            payload = self._position_payload(absolute)
-                            facts[directory[6:]] = {"positions": absolute} if payload is None else payload[0]
-                            lengths[directory[6]] = posting.field_length
-                    map_root = self._tree(self._map_scope(owner), sorted(facts.items()))
-                    binding = {"source": source_digest, "map": map_root, "lengths": lengths,
-                               "current": current is not None, "retained": retained is not None}
-                    self._bootstrap_row("occurrences", self._scope("occurrences"), identity, binding)
-                    if current is not None:
-                        if current_seen:
-                            raise IndexIntegrityError("experimental owner has multiple current heads")
-                        current_seen = True
-                        self._bootstrap_row("heads", self._scope("heads"), owner, {"revision": identity[-1]})
-                        for field, gram in facts:
-                            self._bootstrap_row("current", self._scope("current"),
-                                owner[:4] + (field, gram, owner[4]), {"present": True})
-                    if retained is not None:
-                        for field, gram in prior_presence ^ facts.keys():
-                            self._bootstrap_row("events", self._scope("events"),
-                                owner[:4] + (field, gram, owner[4], identity[-1]), {"present": (field, gram) in facts})
-                        prior_presence = set(facts)
-                    # Do not keep the previous source's Posting/position bodies
-                    # alive while assembling the next complete source group.
-                    del entries, groups, current, retained, live, projected, group, inventory
-                    del source, lengths, facts, absolute, payload, posting, binding
-                # Ordinary inventory/presence uses the same physical directory
-                # and posting codec, with source factoring and exact keys.
-                for (raw_scope,) in self._bootstrap_select("SELECT scope_json FROM occurrence_bootstrap_rows "
-                        "WHERE role='ordinary' GROUP BY scope_sort ORDER BY scope_sort"):
-                    directory = tuple(index_module.loads_strict_json(raw_scope))
-                    subtree = self._tree(directory, self._bootstrap_values("ordinary", directory))
-                    self._bootstrap_row("ordinary-directory", (), directory, subtree)
-                roots = {name: self._tree(self._scope(name), self._bootstrap_values(
-                    "ordinary-directory" if name == "ordinary" else name, self._scope(name))) for name in self._NAMES}
-                return self._tree(self._ROOT, (((name,), roots[name]) for name in self._NAMES))
-        finally:
-            # A rejected page/group can leave a SELECT generator suspended.
-            # Close its statement before dropping private staging tables.
-            for cursor in tuple(self._bootstrap_cursors):
-                cursor.close()
-            self._bootstrap_cursors.clear()
-            self._bootstrap_scratch = None
-            for name in reversed(created):
-                scratch.execute(f"DROP TABLE {name}")
+            "tail_entries_peak": 0, "level_rows_peak": 0, "pending_objects_peak": 0,
+            "logical_memberships": 0}
+        with index_module._SortedEntries((), integrity_error=IndexIntegrityError) as ordered:
+            scratch, created = ordered._database(), []
+            try:
+                definitions = {
+                    "occurrence_bootstrap_input": "identity_sort BLOB PRIMARY KEY, identity_json TEXT, source_json TEXT, fields_json TEXT, inventory_json TEXT, is_current INTEGER, is_retained INTEGER",
+                    "occurrence_bootstrap_rows": "role TEXT, scope_sort BLOB, key_sort BLOB, scope_json TEXT, key_json TEXT, value_json TEXT, PRIMARY KEY(role,scope_sort,key_sort)",
+                    "occurrence_bootstrap_levels": "job INTEGER, level INTEGER, ordinal INTEGER, body TEXT, PRIMARY KEY(job,level,ordinal)",
+                }
+                for name, columns in definitions.items():
+                    scratch.execute(f"CREATE TABLE {name} ({columns}) WITHOUT ROWID")
+                    created.append(name)
+                with self._operation():
+                    self._bootstrap_scratch = scratch
+                    # Arbitrary source order becomes typed owner/variant/
+                    # occurrence order on disk. Presence is once per SOURCE.
+                    for selected, source in inventory:
+                        if not isinstance(source, SourceProjection):
+                            raise IndexIntegrityError("experimental bootstrap requires source projections")
+                        for directory, posting in source_descriptor_entries(source, selected):
+                            value = posting.to_mapping()
+                            self._bootstrap_row("ordinary", directory, posting.key, self._factor(value))
+                            if directory[0] != "owner_inventory":
+                                continue
+                            identity = self._owner(directory, posting.key) + (posting.key[2],)
+                            identity_sort = index_module._tuple_sort_key(identity)
+                            source_json = canonical_json_bytes(self._source_value(value, inventory=True)).decode("utf-8")
+                            fields_json = canonical_json_bytes({name: text.casefold()
+                                for name, text in source.fields[directory[4]].items()}).decode("utf-8")
+                            inventory_json = canonical_json_bytes(value).decode("utf-8")
+                            flags = (int(selected == "current_at_cut"), int(selected == "retained_history"))
+                            previous = scratch.execute("SELECT source_json,fields_json,inventory_json FROM occurrence_bootstrap_input "
+                                "WHERE identity_sort=?", (identity_sort,)).fetchone()
+                            if previous is None:
+                                scratch.execute("INSERT INTO occurrence_bootstrap_input VALUES (?,?,?,?,?,?,?)",
+                                    (identity_sort, canonical_json_bytes(identity).decode("utf-8"),
+                                     source_json, fields_json, inventory_json, *flags))
+                            elif previous != (source_json, fields_json, inventory_json):
+                                raise IndexIntegrityError("experimental source occurrence qualifications differ")
+                            else:
+                                # Same-scope equal inputs coalesce, just as the
+                                # old sorted logical relation did. Conflicting
+                                # duplicates never overwrite their preimage.
+                                scratch.execute("UPDATE occurrence_bootstrap_input SET is_current=MAX(is_current,?),"
+                                    "is_retained=MAX(is_retained,?) WHERE identity_sort=?", (*flags, identity_sort))
+                    self.bootstrap_buffers["logical_memberships"] = scratch.execute(
+                        "SELECT COUNT(*) FROM occurrence_bootstrap_rows WHERE role='ordinary'").fetchone()[0]
+                    source = posting = value = source_json = fields_json = inventory_json = previous = None
+                    rows = self._bootstrap_select("SELECT identity_json,source_json,fields_json,inventory_json,is_current,is_retained "
+                        "FROM occurrence_bootstrap_input ORDER BY identity_sort")
+                    prior_owner, prior_presence, current_seen = None, set(), False
+                    for identity_raw, source_raw, fields_raw, inventory_raw, current, retained in rows:
+                        identity = tuple(index_module.loads_strict_json(identity_raw))
+                        owner = identity[:-1]
+                        if owner != prior_owner:
+                            prior_owner, prior_presence, current_seen = owner, set(), False
+                        source_value = index_module.loads_strict_json_object(source_raw)
+                        source_digest = self._factor({**source_value, "positions": [], "field_length": None})["source"]
+                        fields = index_module.loads_strict_json_object(fields_raw)
+                        lengths, facts = {}, {}
+                        for field, length, grams in index_module._field_gram_positions(fields):
+                            if grams:
+                                lengths[field] = length
+                            for gram, absolute in grams.items():
+                                index_module._validate_directory_key(("lexical", owner[0], owner[1],
+                                    "current_at_cut" if current else "retained_history", owner[2], owner[3], field, gram))
+                                payload = self._position_payload(absolute)
+                                facts[(field, gram)] = {"positions": absolute} if payload is None else payload[0]
+                            absolute = payload = None
+                            del grams
+                        count = (len(facts) + 1) * (current + retained)
+                        self.bootstrap_buffers["source_groups"] += 1
+                        self.bootstrap_buffers["source_group_logical_memberships_peak"] = max(
+                            self.bootstrap_buffers["source_group_logical_memberships_peak"], count)
+                        self.bootstrap_buffers["source_input_encoded_bytes_peak"] = max(
+                            self.bootstrap_buffers["source_input_encoded_bytes_peak"],
+                            sum(len(raw.encode("utf-8")) for raw in (identity_raw, source_raw, fields_raw, inventory_raw)))
+                        self.bootstrap_buffers["logical_memberships"] += len(facts) * (current + retained)
+                        map_root = self._tree(self._map_scope(owner), sorted(facts.items()))
+                        binding = {"source": source_digest, "map": map_root, "lengths": lengths,
+                                   "current": bool(current), "retained": bool(retained)}
+                        self._bootstrap_row("occurrences", self._scope("occurrences"), identity, binding)
+                        if current:
+                            if current_seen:
+                                raise IndexIntegrityError("experimental owner has multiple current heads")
+                            current_seen = True
+                            self._bootstrap_row("heads", self._scope("heads"), owner, {"revision": identity[-1]})
+                            for field, gram in facts:
+                                self._bootstrap_row("current", self._scope("current"),
+                                    owner[:4] + (field, gram, owner[4]), {"present": True})
+                        if retained:
+                            for field, gram in prior_presence ^ facts.keys():
+                                self._bootstrap_row("events", self._scope("events"),
+                                    owner[:4] + (field, gram, owner[4], identity[-1]), {"present": (field, gram) in facts})
+                            prior_presence = set(facts)
+                        del source_value, fields, lengths, facts, absolute, payload, binding
+                    # Ordinary inventory/presence uses the same physical
+                    # directory/posting codec, exact keys and source factoring.
+                    for (raw_scope,) in self._bootstrap_select("SELECT scope_json FROM occurrence_bootstrap_rows "
+                            "WHERE role='ordinary' GROUP BY scope_sort ORDER BY scope_sort"):
+                        directory = tuple(index_module.loads_strict_json(raw_scope))
+                        subtree = self._tree(directory, self._bootstrap_values("ordinary", directory))
+                        self._bootstrap_row("ordinary-directory", (), directory, subtree)
+                    roots = {name: self._tree(self._scope(name), self._bootstrap_values(
+                        "ordinary-directory" if name == "ordinary" else name, self._scope(name))) for name in self._NAMES}
+                    return self._tree(self._ROOT, (((name,), roots[name]) for name in self._NAMES))
+            finally:
+                # A rejected page/group can leave a SELECT suspended. Close
+                # it before dropping tables; the outer owner removes scratch.
+                for cursor in tuple(self._bootstrap_cursors):
+                    cursor.close()
+                self._bootstrap_cursors.clear()
+                self._bootstrap_scratch = None
+                for name in reversed(created):
+                    scratch.execute(f"DROP TABLE {name}")
 
     def _bootstrap_row(self, role, scope, key, value):
         encoded = canonical_json_bytes(value).decode("utf-8")
@@ -2435,6 +2453,8 @@ class OwnerContentIndexTests(unittest.TestCase):
                 def build():
                     # Projection input exists independently; source sort and
                     # candidate ingestion BOTH belong to this measured build.
+                    if mode == 6:
+                        return experiment.build(qualified_sources(*cuts[0]))
                     with index_module._SortedEntries(expected[0], integrity_error=IndexIntegrityError) as ordered:
                         return experiment.build(ordered)
 
@@ -2498,8 +2518,9 @@ class OwnerContentIndexTests(unittest.TestCase):
                 if mode == 6:
                     self.assertEqual(bootstrap_buffers["pending_objects_peak"], 0)
                     self.assertLessEqual(bootstrap_buffers["tail_payload_bytes_peak"], 2 * experiment.page_bytes)
-                    self.assertLess(bootstrap_buffers["source_memberships_peak"], len(expected[0]))
+                    self.assertLess(bootstrap_buffers["source_group_logical_memberships_peak"], len(expected[0]))
                     self.assertEqual(bootstrap_buffers["source_groups"], 2 * len(initial))
+                    self.assertEqual(bootstrap_buffers["logical_memberships"], len(expected[0]))
                     self.assertIsNone(experiment._bootstrap_scratch)
                     self.assertFalse(experiment._bootstrap_cursors)
                     # Small source-derived equivalence oracle, not a second
@@ -2514,12 +2535,57 @@ class OwnerContentIndexTests(unittest.TestCase):
                     small_old, small_empty, small_new = small_source(2, "ab"), small_source(5, ""), small_source(10, "ab c")
                     small_entries = all_entries((small_new,), (small_old, small_empty, small_new))
                     small_inventory = qualified_sources((small_new,), (small_old, small_empty, small_new))
+
+                    def source_build(inventory, *, error=None):
+                        # Bootstrap owns scratch now; prove that ownership on
+                        # both success and exceptions, without passing it an
+                        # already-expanded Posting/sort oracle.
+                        from research_core import owner_content_access as access_module
+                        opened, original_enter = [], index_module._SortedEntries.__enter__
+
+                        def record_open(sorter):
+                            result = original_enter(sorter)
+                            opened.append((sorter, Path(sorter._directory.name)))
+                            return result
+
+                        with (mock.patch.object(index_module._SortedEntries, "__enter__", new=record_open),
+                              mock.patch.object(access_module, "source_entries", side_effect=AssertionError("expanded source bootstrap")),
+                              mock.patch.object(index_module, "entries_for_fields", side_effect=AssertionError("lexical Posting bootstrap")),
+                              mock.patch.object(experiment, "_groups", side_effect=AssertionError("Posting regroup bootstrap"))):
+                            if error is None:
+                                built = experiment.build(inventory)
+                            else:
+                                with self.assertRaisesRegex((ValueError, RuntimeError), error):
+                                    experiment.build(inventory)
+                                built = None
+                        self.assertEqual(len(opened), 1)
+                        for sorter, path in opened:
+                            self.assertIsNone(sorter._connection)
+                            self.assertIsNone(sorter._directory)
+                            self.assertFalse(path.exists())
+                        self.assertIsNone(experiment._bootstrap_scratch)
+                        self.assertEqual((experiment._depth, experiment._cache, experiment._pending, experiment._bootstrap_cursors),
+                                         (0, {}, {}, set()))
+                        return built
+
                     connection.execute("SAVEPOINT bootstrap_equivalence")
                     try:
-                        with index_module._SortedEntries(small_entries, integrity_error=IndexIntegrityError) as ordered:
-                            bulk_root = experiment.build(ordered)
-                            self.assertEqual(ordered._database().execute(
-                                "SELECT name FROM sqlite_master WHERE name LIKE 'occurrence_bootstrap_%'").fetchall(), [])
+                        empty_source_root = source_build(())
+                        self.assertEqual(experiment.bootstrap_buffers["logical_memberships"], 0)
+                        assert_relation(experiment, empty_source_root, (), ())
+                        bulk_root = source_build(reversed(small_inventory))
+                        self.assertEqual(experiment.bootstrap_buffers["logical_memberships"], len(small_entries))
+                        equal_root = source_build(small_inventory + small_inventory)
+                        self.assertEqual(equal_root, bulk_root)
+                        self.assertEqual(experiment.bootstrap_buffers["logical_memberships"], len(small_entries))
+                        retired_sources = (small_old, small_empty, replace(small_new, retired_at_commit=11))
+                        retired_inventory = qualified_sources((), retired_sources)
+                        retired_entries = all_entries((), retired_sources)
+                        retired_bulk = source_build(retired_inventory)
+                        self.assertEqual(experiment.bootstrap_buffers["logical_memberships"], len(retired_entries))
+                        assert_relation(experiment, retired_bulk, retired_entries, retired_inventory)
+                        self.assertEqual(query(experiment, retired_bulk, ((), retired_sources),
+                                               "current_at_cut", "root", "ab"), (1, 0))
                         with experiment._operation():
                             empty_roots = {name: experiment._tree(experiment._scope(name), []) for name in experiment._NAMES}
                             empty_root = experiment._tree(experiment._ROOT, [((name,), empty_roots[name]) for name in experiment._NAMES])
@@ -2529,6 +2595,21 @@ class OwnerContentIndexTests(unittest.TestCase):
                         assert_relation(experiment, delta_root, small_entries, small_inventory)
                         query(experiment, bulk_root, ((small_new,), (small_old, small_empty, small_new)),
                               "retained_history", "root", "ab")
+                        # A genuine source cannot omit its inventory. Test
+                        # missing inventory at the authenticated GRAPH owner,
+                        # rather than manufacturing a partial SourceProjection.
+                        missing_inventory = next(entry for entry in small_entries
+                            if entry[0][0] == "owner_inventory" and entry[0][3:5] == ("current_at_cut", "root"))
+                        with experiment._operation():
+                            source_roots = experiment._roots(bulk_root)
+                            ordinary = _MultiwayRangeDiscriminator.replace_source(experiment,
+                                source_roots["ordinary"], (missing_inventory,), ())
+                            broken = experiment._commit(experiment._edit(bulk_root, experiment._ROOT,
+                                {("ordinary",): (source_roots["ordinary"], ordinary)}))
+                        with self.assertRaisesRegex(IndexIntegrityError, "inventory is absent"):
+                            tuple(experiment.iter_entries(broken))
+                        with self.assertRaisesRegex(IndexIntegrityError, "inventory is absent"):
+                            experiment.audit_sources(broken, small_inventory)
                         audit_guards = self._occurrence_audit_oracles(experiment, bulk_root, small_entries, small_inventory)
                     finally:
                         connection.execute("ROLLBACK TO bootstrap_equivalence")
@@ -2549,12 +2630,8 @@ class OwnerContentIndexTests(unittest.TestCase):
 
                     connection.execute("SAVEPOINT bootstrap_failure")
                     try:
-                        with index_module._SortedEntries(small_entries, integrity_error=IndexIntegrityError) as ordered:
-                            with mock.patch.object(packed, "_store", new=interrupted_store):
-                                with self.assertRaisesRegex(RuntimeError, "final-page"):
-                                    experiment.build(ordered)
-                            self.assertEqual(ordered._database().execute(
-                                "SELECT name FROM sqlite_master WHERE name LIKE 'occurrence_bootstrap_%'").fetchall(), [])
+                        with mock.patch.object(packed, "_store", new=interrupted_store):
+                            source_build(small_inventory, error="final-page")
                         self.assertEqual(stores[0], 3)
                         self.assertGreater(_layout_totals(connection)[0], retained_objects)
                         self.assertTrue(connection.in_transaction)
@@ -2564,28 +2641,27 @@ class OwnerContentIndexTests(unittest.TestCase):
                         connection.execute("ROLLBACK TO bootstrap_failure")
                         connection.execute("RELEASE bootstrap_failure")
                     self.assertEqual(_layout_totals(connection), (retained_objects, retained_bytes))
-                    # Invalid source grouping cannot acquire a permissive bulk
-                    # route around the incremental qualification/head checks.
-                    # Presence uses an unrevisioned owner key: omit it ONLY
-                    # here so scratch collision does not preempt the intended
-                    # two-current-head guard on inventory/lexical occurrences.
-                    multiple_heads = tuple(entry for entry in chain(
-                        source_entries(small_old, "current_at_cut"), source_entries(small_new, "current_at_cut"))
-                        if entry[0][0] != "current_field_presence")
+                    # Valid empty presence predicates isolate the two-head
+                    # guard. With presence true the conflicting unrevisioned
+                    # membership must independently fail before that guard.
+                    multiple_heads = tuple(("current_at_cut", replace(item,
+                        document={**item.document, "known_omissions": []})) for item in (small_old, small_new))
+                    changed_fields = replace(small_old, fields={variant: {**fields, "content": "different"}
+                        for variant, fields in small_old.fields.items()})
                     invalid_inputs = (
-                        (tuple(entry for entry in source_entries(small_old, "current_at_cut") if entry[0][0] == "lexical"), "inventory"),
+                        ((("current_at_cut", object()),), "source projections"),
+                        ((("unsupported", small_old),), "revision scope"),
                         (multiple_heads, "current heads"),
-                        (tuple(chain(source_entries(small_old, "current_at_cut"), source_entries(
-                            replace(small_old, selected_at_commit=99), "retained_history"))), "qualifications"),
+                        (qualified_sources((small_old, small_new), ()), "membership collision"),
+                        ((("current_at_cut", small_old), ("retained_history", replace(small_old, selected_at_commit=99))), "qualifications"),
+                        ((("retained_history", small_old), ("retained_history", replace(small_old, selected_at_commit=99))), "membership collision"),
+                        ((("retained_history", small_old), ("retained_history", changed_fields)), "qualifications"),
                     )
                     for invalid, message in invalid_inputs:
                         connection.execute("SAVEPOINT bootstrap_invalid")
                         try:
-                            with index_module._SortedEntries(invalid, integrity_error=IndexIntegrityError) as ordered:
-                                with self.assertRaisesRegex(IndexIntegrityError, message):
-                                    experiment.build(ordered)
-                                self.assertEqual(ordered._database().execute(
-                                    "SELECT name FROM sqlite_master WHERE name LIKE 'occurrence_bootstrap_%'").fetchall(), [])
+                            source_build(invalid, error=message)
+                            self.assertTrue(connection.in_transaction)
                         finally:
                             connection.execute("ROLLBACK TO bootstrap_invalid")
                             connection.execute("RELEASE bootstrap_invalid")
@@ -2595,12 +2671,14 @@ class OwnerContentIndexTests(unittest.TestCase):
                     with closing(sqlite3.connect(":memory:")) as unowned:
                         unowned_packed = _PackedPostingDiscriminator(unowned)
                         unowned_view = _OccurrenceRangeDiscriminator(unowned_packed)
-                        with index_module._SortedEntries(small_entries, integrity_error=IndexIntegrityError) as ordered:
+                        with mock.patch.object(index_module._SortedEntries, "__enter__", side_effect=AssertionError("unowned scratch")):
                             with self.assertRaisesRegex(IndexIntegrityError, "caller transaction"):
-                                unowned_view.build(ordered)
+                                unowned_view.build(small_inventory)
                         self.assertEqual(_layout_totals(unowned), (0, 0))
                     bootstrap_buffers.update(source_equivalence_verified=1, caller_rollback_verified=1,
-                        group_qualification_guards_verified=1, transaction_guard_verified=1)
+                        group_qualification_guards_verified=1, transaction_guard_verified=1,
+                        equal_duplicates_coalesce_verified=1, direct_sources_without_posting_expansion_verified=1,
+                        missing_inventory_graph_guard_verified=1, retired_only_partition_verified=1)
                     guarded_prefix = ("lexical", PROJECT, MISSION, "retained_history", "root", "context", "content")
                     with mock.patch.object(experiment, "_roots", side_effect=AssertionError("invalid cut read graph")):
                         for invalid_cut in (-1, True, "2", 1.5):
@@ -2851,11 +2929,24 @@ class OwnerContentIndexTests(unittest.TestCase):
                                     qualified_sources(*cuts[-1]) + qualified_sources(captures, captures))
                     assert_relation(experiment, capture_changed, expected[-1] + all_entries((captures[0], newer), (*captures, newer)),
                                     qualified_sources(*cuts[-1]) + qualified_sources((captures[0], newer), (*captures, newer)))
+                    capture_inventory = qualified_sources((captures[0], newer), (*captures, newer))
+                    capture_entries = all_entries((captures[0], newer), (*captures, newer))
+                    capture_bulk = source_build(reversed(capture_inventory))
+                    self.assertEqual(experiment.bootstrap_buffers["logical_memberships"], len(capture_entries))
+                    assert_relation(experiment, capture_bulk, capture_entries, capture_inventory)
                     wrong_descriptor = replace(newer, inventory_metadata={"capture_descriptor":
                         {**newer.inventory_metadata["capture_descriptor"], "pending_state": "current_pending"}})
                     with self.assertRaisesRegex(IndexIntegrityError, "ordinary relation"):
                         experiment.audit_sources(capture_changed, qualified_sources(*cuts[-1]) +
                             qualified_sources((captures[0], wrong_descriptor), (*captures, wrong_descriptor)))
+                    connection.execute("SAVEPOINT bootstrap_capture_collision")
+                    try:
+                        source_build((("current_at_cut", newer), ("current_at_cut", wrong_descriptor)),
+                                     error="membership collision")
+                    finally:
+                        connection.execute("ROLLBACK TO bootstrap_capture_collision")
+                        connection.execute("RELEASE bootstrap_capture_collision")
+                    bootstrap_buffers["capture_source_qualifications_verified"] = 1
 
                     # Missing/corrupt routed descendants must fail on the NEXT
                     # request, after the previous operation cache was cleared.

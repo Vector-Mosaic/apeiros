@@ -849,6 +849,13 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                     source_build_count = None
                     def build():
                         nonlocal source_build_count
+                        if isinstance(layout, layout_fixture._OccurrenceRangeDiscriminator):
+                            built = layout.build(before_inventory)
+                            # Unique memberships freshly derived from supplied
+                            # sources, not candidate node/object cardinality.
+                            # Saved-root audit still independently proves them.
+                            source_build_count = layout.bootstrap_buffers["logical_memberships"]
+                            return built
                         with index_module._SortedEntries(entries(before_inventory),
                                                         integrity_error=layout_fixture.IndexIntegrityError) as ordered:
                             if continuations:
