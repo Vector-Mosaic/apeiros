@@ -52,11 +52,13 @@ revision, and Admission Decision. Validation reads but does not rewrite it.
 
 Each Mission workspace has one SQLite database and one Evidence CAS. The
 inherited asymptotic foundation introduces schema `10` / root-digest `6`.
-Cumulative-research source integration declares schema `11` while retaining
-root-digest `6`; its added access structures and verification limits are
-[described below](#schema11-cumulative-research-source-integration). Exact
+Cumulative-research integration now selects schema `12` while retaining
+root-digest `6`; its accepted storage contract and verification limits are
+[described below](#schema12-compact-content-index-integration). Exact
 schema9/root5 and schema10/root6 histories remain distinct supported contracts;
-source changes do not establish production migration. The Store contains:
+schema11 is not a supported source for this transition. This selected design
+does not establish completed integration or production migration; [Status](Status.md)
+owns deployed and verified state. The Store contains:
 
 - workspace identity, canonical authority binding, schema/migration history,
   project commits, and writer ownership;
@@ -119,9 +121,10 @@ Its exact formula is `SHA256(ASCII("mathematical_research.workspace_root.v6")
 `predecessor_transition_head_digest`, and `transition_head_digest`.
 `schema_contract` has exactly `schema_version`, `migration_set_digest`, and
 `schema_object_digest`, bound to the authenticated generation: schema10 cuts
-retain `schema_version=10`; schema11 uses `11` with its own registered digests.
+retain `schema_version=10`; the selected schema12 generation uses `12` with its
+own registered digests.
 The separator is one NUL byte and canonical JSON fixes member ordering and
-encoding. A schema11 transition does not alter old root formulas or journal
+encoding. A schema12 transition does not alter old root formulas or journal
 digest meanings.
 The current transition digest binds the request, changed-head references,
 auxiliary and Evidence-head deltas, the command's canonical semantic-result
@@ -326,59 +329,80 @@ ambiguous rather than silently ignored.
 
 [Private operational or separate-project material omitted.]
 
-## Schema11 cumulative-research source integration
+## Schema12 compact content-index integration
 
-Migration `0011_owner_content_index.sql` widens the existing closed offline
-transition owner for schema10/root6 to schema11/root6. It adds
-`owner_content_index_node` for immutable directory/posting nodes and nullable
-`transition_journal.owner_content_index_json`. Pre-schema11 journals retain
-null and their original meaning; schema11 journals must authenticate their
-closed index descriptor through the existing transition/root6 chain. The
-migration also adds a keyed raw-Capture commit-interval selector. These source
-changes are not a completed migration/restore/audit qualification.
+The [compact-index decision](../../adr/20260917_rh_compact_owner_content_index.md)
+selects the tested compact page design for the ordinary Store. This section
+specifies the accepted integration contract, not a deployed schema12 Store or
+completed retained-source migration/restore qualification. The prior schema11
+AVL target is displaced; no schema11 source compatibility engine is retained.
 
-`owner_content_projection.py` owns one digest-bound closed profile for the
-existing root and delegated field strings, exact matching and index codecs.
-`owner_content_index.py` owns persistent authenticated directory/posting
-mechanics; `owner_content_access.py` connects already-authenticated source
-revisions to the same Store. The namespaces are lexical access, unfiltered
-owner inventory and current authored-field presence. There is no second FTS
-database, relevance service, raw-body index, scientific status table or query
-session authority. The field-presence route optimizes only Candidate
-`obligations`, `gaps`, `objections`, `circularity_risks` and Context
-`known_omissions`; it does not index unfinished science as a completion gate.
+Direct schema10/root6-to-schema12/root6 migration applies the registered
+`0011_owner_content_index.sql` and `0012_owner_content_pages.sql` suffix in one
+existing offline transaction, but builds only the final index. `0011` and
+earlier migration bytes/digests remain unchanged. The resulting
+`owner_content_index_node` table carries immutable authenticated page/source/
+position-vector objects; `transition_journal.owner_content_index_json` binds
+their descriptor to the existing root6 chain. Pre-introduction journals retain
+null and their original meaning. Source schema11 is refused rather than opened
+with a fallback or relabeled as schema10.
 
-Within a mutation, the index retains reachable new nodes plus the current
-entry's construction scratch. Private incoming-edge accounting reclaims
-unreachable staged paths only after a complete posting/directory root update,
-including discarded rotation nodes. It does not traverse the whole graph per
-entry, delete persisted rows, change node hashes or persist intermediate roots.
-Read caching remains bounded separately. Final reachable graph size, source
-projection and actual delta fanout still incur their full costs; this is not a
-constant-memory claim for arbitrarily large updates.
+`owner_content_projection.py` owns the digest-bound profile v2 for unchanged
+root/delegated strings and exact matching, plus the selected index codec and
+typed Capture membership. `owner_content_index.py` and `owner_content_pages.py`
+own the single authenticated compact engine; `owner_content_access.py` connects
+already-authenticated source revisions to the Store. Runtime never imports the
+test candidate. The closed descriptor has exactly `contract_version:2`,
+`projection_profile_digest` and `root`; the root has exactly `digest`, `kind`,
+`count`, `first`, `last`, `height`, `used_bytes`. Its count is five manifest
+role entries (`current`, `events`, `heads`, `occurrences`, `ordinary`), not a
+posting or directory cardinality. No consumer may reinterpret that count as
+total source or lexical membership.
 
-Offline bootstrap does not use the incremental mutation arena. It sorts exact
-derived postings in one private temporary SQLite file and connection, separate
-from the protected Store connection, coalescing identical duplicates and
-rejecting conflicting ones. A private temporary directory owns the fixed
-scratch filename; no caller supplies a scratch path. Scratch requests a 2-MiB
-SQLite page cache, not a total-process memory limit. The ordinary file-backed
-database does not depend on anonymous-database temporary-storage defaults.
-Each input Posting is canonical-encoded once at scratch ingestion, strictly
-decoded and validated, then inserted using those same bytes rather than a
-second encoding. Public mapping normalization and generator validation remain
-unchanged. Equal duplicate mappings retain the first value's representation.
-The sort preserves directory tuple order and
-numeric revision order. It streams balanced final posting and directory trees
-into the Store's existing migration transaction using the same node codec,
-hash domains, collision checks and descriptor contract. It neither attaches
-scratch to the Store nor retains a second query database. The scratch
-connection is closed before its private temporary directory is cleaned on
-success or failure. Only final reachable nodes are persisted, not intermediate roots.
-New bootstrap roots need not reproduce insertion-order AVL shapes; previously
-sealed roots, ordinary mutation and committed-migration replay are unchanged.
+Copy-on-write multiway pages use byte-bounded physical payloads and authenticated
+tuple-prefix compact keys. Immutable source facts and field-position maps are
+factored from occurrence, current-head and historical-presence event trees;
+overflow and position-vector objects preserve large qualified values. Position
+vectors retain exact positions or JSON delta/run-length data
+`{first,count,gaps:[[gap,repetitions]]}`; this is not a binary varint codec. Digests,
+canonical bytes, profile/domain, scope, ordering, fences, counts, child summaries
+and exact positions remain checked. Missing or corrupt objects are integrity
+errors, not empty query results. Ordinary inventory and checkpoint field
+presence stay derived access, not a second FTS database, relevance service,
+raw-body index, scientific status table or query-session authority.
 
-[Private operational or separate-project material omitted.]
+Bootstrap consumes authenticated `SourceProjection` streams directly, with
+private file-backed SQLite ordering scratch and bounded page-construction tails;
+it does not first construct an expanded all-history Posting relation. Ordinary
+updates consume `OwnerContentDelta`, check exact old source/field preimages and
+maintain affected pages under the existing writer transaction and caller
+rollback. Independent complete audit freshly derives sources and field grams,
+then checks the full graph, ordinary inventories, occurrences, current heads and
+presence events. The actual index never supplies its own expected source oracle.
+Scratch is separately connected, not attached to the Store or kept as another
+query database, and closes on success/failure.
+
+The one operation-local cache admits at most 1,024 entries and 8 MiB of accounted
+raw/decoded canonical views and validation flags. Oversized views may be returned
+uncached; this is not an RSS, aggregate-cgroup or transient-allocation guarantee.
+Largest source fields/maps/vectors, explicit deltas, source-history inventories,
+disk scratch and genuine affected-owner fanout retain their real costs.
+
+The typed `capture_epoch_kind` directory is exactly
+`(namespace, project, mission, current_at_cut, root, capture, epoch_tag, epoch_value, capture_kind)`.
+The two Epoch forms are `("none", "")` and `("epoch", nonempty_id)`; Capture
+kind is `assignment` or `output`. It is current-only, independently source-audited
+and separate from lexical matching. It allows the existing observer to select
+one exact Mission/Epoch/kind page without scanning unrelated Capture history or
+refilling a bounded response. Checkpoint field presence still optimizes only
+Candidate `obligations`, `gaps`, `objections`, `circularity_risks` and Context
+`known_omissions`, with the exact existing truthiness predicate.
+
+If B is the verified source cut, the single introduction commit M=B+1 binds the
+final bootstrap. Older cuts C<=B may use that authenticated bootstrap with exact
+historical origin/head selection and dynamic Capture occurrences; they never
+claim that an index existed at C. Cuts C>=M use their own sealed descriptor.
+Existing root5/root6 and schema9/10 verification formulas remain unchanged.
 
 The registered lexical contract preserves 1/2/3-character grams and ordered
 Unicode-codepoint positions after casefold, with exact query/field/cut
@@ -755,7 +779,8 @@ readback, issue a source-incarnation fence, or authorize takeover.
 
 `import_portable_backup_to_staging` is the narrower disposable-staging trust
 transition. It accepts only a completely portably verified direct Mission
-generation at schema9/root5, schema10/root6 or schema11/root6, an independent physical target
+generation at schema9/root5, schema10/root6 or the selected schema12/root6 target,
+an independent physical target
 of the form `research-staging/workspaces/<Mission>`, and an installed source release
 whose immutable canonical archive authenticates the BackupSet. That source
 release identity is distinct from the importer release executing the function.
@@ -780,12 +805,14 @@ staging data-path evidence, not production migration, takeover, canonical
 change, or mathematical progress.
 
 The same `migrate_portable_backup_to_staging` owner admits exactly two
-side-by-side transitions: schema9/root5 to schema10/root6 and schema10/root6
-to schema11/root6. The latter supports retained-source observer verification
+side-by-side transitions: schema9/root5 to schema10/root6 and direct schema10/root6
+to schema12/root6. The latter supports retained-source observer verification
 without changing the protected source generation. The source/executor-bound
 operation identity explicitly distinguishes the pairs: the default schema9
 identity and report v2 remain byte-compatible, while explicit schema10 uses
-operation v2 and report v3. There is no caller-selected target schema or
+operation v3 and report v4 for the schema12 target. The old prepared-schema11
+operation/report is not reinterpreted or retained as a fallback. There is no
+caller-selected target schema or
 general portable-migration exception. The process-issued verification scope
 binds the source pair, exact operation root, source BackupSet and migrated
 successor; ordinary source-location checks remain unchanged outside that scope.
@@ -798,9 +825,11 @@ Report construction does not repeat complete Store semantics. The standalone
 public portable verifier still performs full verification; neither report
 grants authority or caches verification across operations.
 
-The schema11 output is a separate protected BackupSet. A single ordinary
-staging import materializes its independent runtime copy through the existing
-physical-root and principal checks; no test replaces a database or bypasses
+The schema12 output is a separate protected BackupSet. The coordinated
+prepared-target staging import materializes its independent runtime copy through
+the existing physical-root and principal checks; Workstation Control's ordinary
+`import-backup` lane retains its schema9/10 boundary, distinct from the Core
+primitive's schema12 capability. No test replaces a database or bypasses
 sealed-image admission to obtain observation access. Migration/setup effects
 on that disposable derivative are distinct from the subsequent read-only
 Evidence/source roundtrip. Original encrypted/frozen material and the selected

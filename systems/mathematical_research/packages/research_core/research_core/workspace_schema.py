@@ -23,7 +23,7 @@ LEGACY_MISSION_RUNTIME_APPLICATION_VERSION = (
     "research-workspace-mission-runtime-v1"
 )
 APPLICATION_VERSION = LEGACY_MISSION_RUNTIME_APPLICATION_VERSION
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 ROOT_DIGEST_VERSION = 6
 ACTIVE_BUSY_RETRY_POLICY = "surface_immediately_for_owner_operation_replay"
 LEGACY_BOUNDED_BUSY_RETRY_POLICY = "legacy_bounded_sqlite_busy_timeout"
@@ -482,7 +482,7 @@ def _apply_migrations(
 
     migrations = load_migrations()
     rebuilds_runtime_parents = any(
-        migration.version in {5, 7, 8, 9, 10, 11} for migration in migrations
+        migration.version in {5, 7, 8, 9, 10, 11, 12} for migration in migrations
     )
     if rebuilds_runtime_parents:
         # Migrations 0005, 0007, 0008, 0009, and 0010 rebuild parent tables while
@@ -570,10 +570,14 @@ def _apply_offline_migration_plan(
         raise WorkspaceSchemaError("offline migration target exceeds package schema authority")
     if execution.target_schema_version <= execution.source_schema_version:
         raise WorkspaceSchemaError("offline migration must advance the schema")
+    if execution.source_schema_version == 11:
+        raise WorkspaceSchemaError("schema 11 is not a retained runtime source")
     if execution.target_schema_version == 9:
         raise WorkspaceSchemaError(
             "schema 9 requires the specialized local dot6 successor upgrader"
         )
+    if execution.target_schema_version == 11:
+        raise WorkspaceSchemaError("schema 11 is not a runtime target")
 
     migrations = load_migrations()
     registered = {
@@ -614,15 +618,15 @@ def _apply_offline_migration_plan(
         raise WorkspaceSchemaError(
             "schema 10 offline migration requires the exact schema-9 suffix"
         )
-    if execution.target_schema_version == 11 and (
-        execution.source_schema_version != 10 or expected_versions != (11,)
+    if execution.target_schema_version == 12 and (
+        execution.source_schema_version != 10 or expected_versions != (11, 12)
     ):
         raise WorkspaceSchemaError(
-            "schema 11 offline migration requires the exact schema-10 suffix"
+            "schema 12 offline migration requires the exact schema-10 suffix"
         )
 
     rebuilds_runtime_parents = any(
-        version in {5, 7, 8, 10, 11}
+        version in {5, 7, 8, 10, 11, 12}
         for version, _name, _digest_sha256 in pending_migrations
     )
     root_transition = None
@@ -657,10 +661,10 @@ def _apply_offline_migration_plan(
             root_transition = _issue_schema_v10_root_transition(
                 connection, execution=execution, capability=capability,
             )
-        elif execution.target_schema_version == 11:
-            from .workspace_store import _issue_schema_v11_root_transition
+        elif execution.target_schema_version == 12:
+            from .workspace_store import _issue_schema_v12_root_transition
 
-            root_transition = _issue_schema_v11_root_transition(
+            root_transition = _issue_schema_v12_root_transition(
                 connection, execution=execution, capability=capability,
             )
         applied = _applied_migrations(connection)
@@ -696,7 +700,7 @@ def _apply_offline_migration_plan(
                 },
             )
 
-        if execution.target_schema_version not in {7, 8, 10, 11}:
+        if execution.target_schema_version not in {7, 8, 10, 12}:
             connection.execute(
                 "UPDATE workspace_metadata SET schema_version = ?, application_version = ? "
                 "WHERE singleton = 1",
@@ -770,12 +774,12 @@ def _apply_offline_migration_plan(
             _apply_schema_v10_root_transition(
                 connection, transition=root_transition, fault_hook=fault_hook,
             )
-        elif execution.target_schema_version == 11:
-            from .workspace_store import _apply_schema_v11_root_transition
+        elif execution.target_schema_version == 12:
+            from .workspace_store import _apply_schema_v12_root_transition
 
             if root_transition is None:
-                raise WorkspaceSchemaError("schema11 root transition capture is absent")
-            _apply_schema_v11_root_transition(
+                raise WorkspaceSchemaError("schema12 root transition capture is absent")
+            _apply_schema_v12_root_transition(
                 connection, transition=root_transition, fault_hook=fault_hook,
             )
         if fault_hook is not None:

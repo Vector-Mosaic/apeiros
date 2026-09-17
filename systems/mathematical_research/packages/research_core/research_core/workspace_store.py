@@ -4222,7 +4222,7 @@ def _current_mission_unresolved_owner_facts_from_connection(
     """Project explicit unresolved facts from exact current owner heads."""
 
     metadata = connection.execute("SELECT * FROM workspace_metadata WHERE singleton = 1").fetchone()
-    if metadata is not None and int(metadata["schema_version"]) == 11:
+    if metadata is not None and int(metadata["schema_version"]) == 12:
         from .owner_content_index import OwnerContentIndex, presence_directory_key
         from .owner_content_projection import PROFILE_SHA256
 
@@ -8855,7 +8855,7 @@ def _legacy_branch_mission_hint(
     return hint
 
 
-def _schema11_typed_source_inventory(
+def _schema12_typed_source_inventory(
     connection: sqlite3.Connection,
     *,
     project_id: str,
@@ -8874,7 +8874,7 @@ def _schema11_typed_source_inventory(
     )
     if bindings.owner_content_index is None:
         raise WorkspaceIntegrityError(
-            "schema11 historical typed origin lacks its sealed inventory"
+            "schema12 historical typed origin lacks its sealed inventory"
         )
     index = OwnerContentIndex(
         connection, PROFILE_SHA256, bindings.owner_content_index,
@@ -8885,7 +8885,7 @@ def _schema11_typed_source_inventory(
     )
 
 
-def _schema11_indexed_typed_source_origin(
+def _schema12_indexed_typed_source_origin(
     connection: sqlite3.Connection,
     *,
     project_id: str,
@@ -8898,7 +8898,7 @@ def _schema11_indexed_typed_source_origin(
 
     reference = RevisionRef(object_id, int(row["revision"]))
     current_commit = int(metadata["current_project_commit"])
-    index, directory = _schema11_typed_source_inventory(
+    index, directory = _schema12_typed_source_inventory(
         connection, project_id=project_id, object_id=object_id,
         metadata=metadata, mission_id=mission_id,
     )
@@ -8926,7 +8926,7 @@ def _schema11_indexed_typed_source_origin(
     return posting.origin_commit
 
 
-def _schema11_indexed_typed_origin_journal(
+def _schema12_indexed_typed_origin_journal(
     connection: sqlite3.Connection,
     *,
     project_id: str,
@@ -8946,7 +8946,7 @@ def _schema11_indexed_typed_origin_journal(
             connection, project_id=project_id, object_id=object_id,
             document=document,
         )
-    origin_commit = _schema11_indexed_typed_source_origin(
+    origin_commit = _schema12_indexed_typed_source_origin(
         connection, project_id=project_id, object_id=object_id, row=row,
         metadata=metadata, mission_id=mission_id,
     )
@@ -8979,7 +8979,7 @@ def _typed_scope_source_at_cut(
 
     This is a semantic-scope read, not StoredRevision metadata custody. Full
     audit/bootstrap must independently earn origins and never consult the index
-    being built or audited. Ordinary schema11 uses the same sealed exact-source
+    being built or audited. Ordinary schema12 uses the same sealed exact-source
     contract as indexed owner reads. Older schemas retain their existing proof.
     """
 
@@ -9003,12 +9003,12 @@ def _typed_scope_source_at_cut(
         and audit.project_id == project_id
     )
     sealed_sources = (
-        int(metadata["schema_version"]) == 11
+        int(metadata["schema_version"]) == 12
         and int(metadata["root_digest_version"]) == 6
         and not independently_audited
     )
     if sealed_sources:
-        index, directory = _schema11_typed_source_inventory(
+        index, directory = _schema12_typed_source_inventory(
             connection, project_id=project_id, object_id=object_id,
             metadata=metadata, mission_id=mission_id,
         )
@@ -9038,7 +9038,7 @@ def _typed_scope_source_at_cut(
         if _mission_id(document, object_id.kind.value) != mission_id:
             raise WorkspaceIntegrityError("linked source differs from its routed Mission scope")
         if sealed_sources:
-            origin = _schema11_indexed_typed_source_origin(
+            origin = _schema12_indexed_typed_source_origin(
                 connection, project_id=project_id, object_id=object_id,
                 row=row, metadata=metadata, mission_id=mission_id,
             )
@@ -9349,11 +9349,11 @@ def _require_historical_typed_revision_origin(
             return 1
     if (
         journal is None
-        and int(metadata["schema_version"]) == 11
+        and int(metadata["schema_version"]) == 12
         and root_digest_version == 6
         and not active_audit
     ):
-        journal, origin_commit = _schema11_indexed_typed_origin_journal(
+        journal, origin_commit = _schema12_indexed_typed_origin_journal(
             connection, project_id=project_id, object_id=object_id,
             row=row, metadata=metadata,
         )
@@ -16466,7 +16466,7 @@ def _current_admitted_result_from_connection(
     routine_root6 = journal_index is None and (
         int(metadata["schema_version"]), int(metadata["root_digest_version"]),
         str(metadata["operating_mode"]),
-    ) in {(10, 6, "mission_runtime"), (11, 6, "mission_runtime")}
+    ) in {(10, 6, "mission_runtime"), (12, 6, "mission_runtime")}
     if routine_root6:
         rows = tuple(connection.execute(
             "SELECT * FROM transition_journal WHERE command_kind = ? "
@@ -17469,7 +17469,7 @@ def _validated_commit_envelope(
             int(metadata["schema_version"]),
             int(metadata["root_digest_version"]),
             str(metadata["operating_mode"]),
-        ) in {(10, 6, "mission_runtime"), (11, 6, "mission_runtime")}:
+        ) in {(10, 6, "mission_runtime"), (12, 6, "mission_runtime")}:
             root6_start = _root6_start_project_commit_for_exact_envelope(
                 connection,
                 project_id=project_id,
@@ -17522,22 +17522,14 @@ def _owner_content_descriptor_from_journal(
 
     if "owner_content_index_json" not in row.keys() or row["owner_content_index_json"] is None:
         return None
+    from .owner_content_index import validate_descriptor
     from .owner_content_projection import PROFILE_SHA256
 
     try:
         raw = str(row["owner_content_index_json"])
         value = loads_strict_json_object(raw)
-        if (
-            set(value) != {"contract_version", "projection_profile_digest", "root_digest", "entry_count"}
-            or type(value["contract_version"]) is not int
-            or value["contract_version"] != 1
-            or value["projection_profile_digest"] != PROFILE_SHA256
-            or not isinstance(value["root_digest"], str)
-            or re.fullmatch(r"[0-9a-f]{64}", value["root_digest"]) is None
-            or type(value["entry_count"]) is not int
-            or value["entry_count"] < 0
-            or canonical_json_bytes(value).decode("utf-8") != raw
-        ):
+        value = validate_descriptor(value, PROFILE_SHA256)
+        if canonical_json_bytes(value).decode("utf-8") != raw:
             raise ValueError("descriptor fields or canonical encoding differ")
     except (KeyError, TypeError, ValueError, UnicodeDecodeError) as exc:
         raise WorkspaceIntegrityError("owner-content index descriptor is invalid") from exc
@@ -17558,12 +17550,12 @@ def _root6_schema_contract_at_cut(
     """
 
     version = physical_schema.schema_version
-    if version not in {10, 11}:
+    if version not in {10, 12}:
         raise WorkspaceIntegrityError("root6 schema proof names another generation")
-    if version == 11:
+    if version == 12:
         transitions = tuple(connection.execute(
             "SELECT source_project_commit FROM workspace_root_contract_transition "
-            "WHERE target_schema_version = 11 LIMIT 2"
+            "WHERE target_schema_version = 12 LIMIT 2"
         ))
         if len(transitions) > 1:
             raise WorkspaceIntegrityError("owner-content index has multiple introduction boundaries")
@@ -17595,27 +17587,27 @@ def _owner_content_binding_at_cut(
     metadata = connection.execute("SELECT * FROM workspace_metadata WHERE singleton = 1").fetchone()
     if metadata is None or str(metadata["project_id"]) != project_id:
         raise WorkspaceIntegrityError("owner-content source has no matching Store")
-    if (int(metadata["schema_version"]), int(metadata["root_digest_version"])) != (11, 6):
-        raise OwnerContentIndexUnavailableError("indexed search requires the explicit schema11 introduction; exact reads remain available")
+    if (int(metadata["schema_version"]), int(metadata["root_digest_version"])) != (12, 6):
+        raise OwnerContentIndexUnavailableError("indexed search requires the explicit schema12 introduction; exact reads remain available")
     if type(source_project_commit) is not int or not 0 <= source_project_commit <= int(metadata["current_project_commit"]):
         raise ValueError("owner-content source cut is outside retained Store history")
     rows = tuple(connection.execute(
         "SELECT source_project_commit FROM workspace_root_contract_transition "
-        "WHERE target_schema_version = 11 LIMIT 2"
+        "WHERE target_schema_version = 12 LIMIT 2"
     ))
     if len(rows) > 1:
         raise WorkspaceIntegrityError("owner-content index introduction is ambiguous")
     introduction = 0 if not rows else int(rows[0]["source_project_commit"]) + 1
     authentication_commit = max(introduction, source_project_commit)
     if rows:
-        transition = _validated_schema_v11_root_transition(connection)
+        transition = _validated_schema_v12_root_transition(connection)
         if transition.project_commit_no != introduction:
             raise WorkspaceIntegrityError("owner-content bootstrap differs from its migration authority")
     bindings = _root6_transition_bindings_at_cut(
         connection, project_id=project_id, project_commit_no=authentication_commit,
     )
     if bindings.owner_content_index is None:
-        raise WorkspaceIntegrityError("schema11 source cut lacks its owner-content index")
+        raise WorkspaceIntegrityError("schema12 source cut lacks its owner-content index")
     _validated_commit_envelope(
         connection, project_id=project_id, commit_no=source_project_commit,
     )
@@ -17657,7 +17649,7 @@ def _root6_transition_bindings_at_cut(
             project_id=project_id,
         )
         if active_schema is not None:
-            if active_schema.schema_version not in {10, 11}:
+            if active_schema.schema_version not in {10, 12}:
                 raise WorkspaceIntegrityError(
                     "root6 audit schema proof names another generation"
                 )
@@ -17754,7 +17746,7 @@ def _root6_transition_bindings_at_cut(
                 0,
             ),
             owner_content_index=(
-                _empty_owner_content_descriptor() if schema_contract["schema_version"] == 11 else None
+                _empty_owner_content_descriptor() if schema_contract["schema_version"] == 12 else None
             ),
         )
         if cache is not None:
@@ -17813,7 +17805,7 @@ def _root6_transition_bindings_at_cut(
         )
     row = rows[0]
     owner_content_index = _owner_content_descriptor_from_journal(row)
-    if (owner_content_index is not None) != (schema_contract["schema_version"] == 11):
+    if (owner_content_index is not None) != (schema_contract["schema_version"] == 12):
         raise WorkspaceIntegrityError("owner-content index binding differs from its schema cut")
     try:
         changed_heads = loads_strict_json(str(row["changed_heads_json"]))
@@ -18390,8 +18382,8 @@ def _root_transition_pair(source_schema: int, target_schema: int) -> tuple[int, 
         return (6, 7, 3, 4)
     if (source_schema, target_schema) == (9, 10):
         return (9, 10, 5, 6)
-    if (source_schema, target_schema) == (10, 11):
-        return (10, 11, 6, 6)
+    if (source_schema, target_schema) == (10, 12):
+        return (10, 12, 6, 6)
     raise WorkspaceIntegrityError("unsupported exact schema/root transition")
 
 
@@ -18931,7 +18923,7 @@ def _apply_schema_root_transition(
             ),
         )
         coverage_commitment = coverage_mutation.finish(persist=True)
-    elif target_schema == 11:
+    elif target_schema == 12:
         # This is not another root5 bootstrap. Existing dependency/coverage
         # commitments and the original retained-head witness remain unchanged.
         with _schema_root_transition_source_scope(connection, transition=transition):
@@ -18948,10 +18940,10 @@ def _apply_schema_root_transition(
             or dependency_projection.root_digest != source_binding.current_dependency_root_digest
             or dependency_projection.entry_count != source_binding.current_dependency_entry_count
         ):
-            raise WorkspaceIntegrityError("schema11 source dependency projection is stale")
+            raise WorkspaceIntegrityError("schema12 source dependency projection is stale")
         coverage_commitment = source_binding.capture_coverage
     owner_content_descriptor = None
-    if target_schema == 11:
+    if target_schema == 12:
         from .owner_content_access import bootstrap_owner_content_index
 
         with _schema_root_transition_source_scope(connection, transition=transition):
@@ -18959,12 +18951,12 @@ def _apply_schema_root_transition(
                 connection,
                 project_id=transition.project_id,
                 source_project_commit=transition.source_project_commit,
-                retained_sources=_schema11_index_sources(
+                retained_sources=_schema12_index_sources(
                     connection, project_id=transition.project_id,
                     source_project_commit=transition.source_project_commit,
                     revision_scope="retained_history",
                 ),
-                current_sources=_schema11_index_sources(
+                current_sources=_schema12_index_sources(
                     connection, project_id=transition.project_id,
                     source_project_commit=transition.source_project_commit,
                     revision_scope="current_at_cut",
@@ -18976,7 +18968,7 @@ def _apply_schema_root_transition(
             (commit_no, transition.source_project_commit),
         )
         if int(connection.execute("SELECT changes()").fetchone()[0]) != 1:
-            raise WorkspaceIntegrityError("schema11 dependency projection preimage changed")
+            raise WorkspaceIntegrityError("schema12 dependency projection preimage changed")
         _schema_v7_fault(fault_hook, "after_schema_v7_owner_content_index", transition)
     authorization_payload = canonical_payload(authorization)
     request_digest = _digest(
@@ -19059,9 +19051,9 @@ def _apply_schema_root_transition(
             if target_root == 6
             else ""
         )
-        + ("owner_content_index_json, " if target_schema == 11 else "")
+        + ("owner_content_index_json, " if target_schema == 12 else "")
         + "digest_sha256) VALUES ("
-        + ", ".join("?" for _ in range(25 if target_schema == 11 else 24 if target_root == 6 else 18)) + ")",
+        + ", ".join("?" for _ in range(25 if target_schema == 12 else 24 if target_root == 6 else 18)) + ")",
         (
             transition.journal_sequence,
             transition.project_id,
@@ -19092,7 +19084,7 @@ def _apply_schema_root_transition(
                 if target_root == 6 and dependency_projection is not None
                 else ()
             ),
-            *((canonical_payload(owner_content_descriptor).text,) if target_schema == 11 else ()),
+            *((canonical_payload(owner_content_descriptor).text,) if target_schema == 12 else ()),
             journal_digest,
         ),
     )
@@ -19217,7 +19209,7 @@ def _schema_root_transition_source_scope(
         or not connection.in_transaction
         or int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) != 0
     ):
-        raise WorkspaceIntegrityError("schema11 source reads lack their exclusive migration capture")
+        raise WorkspaceIntegrityError("schema12 source reads lack their exclusive migration capture")
     index = transition.source_journal_index
     previous_schema = index.verified_schema
     previous_source = index.migration_source_transition
@@ -19241,7 +19233,7 @@ def _schema_root_transition_source_scope(
         index.migration_source_transition = previous_source
 
 
-def _schema11_index_sources(
+def _schema12_index_sources(
     connection: sqlite3.Connection, *, project_id: str,
     source_project_commit: int, revision_scope: str,
 ) -> Iterator[Any]:
@@ -19266,7 +19258,7 @@ def _validated_schema_root_transition(
     """Validate one exact root-contract transition and its journal origin."""
 
     source_schema, target_schema, source_root, target_root = _root_transition_pair(
-        {7: 6, 10: 9, 11: 10}.get(target_schema_version, -1), target_schema_version
+        {7: 6, 10: 9, 12: 10}.get(target_schema_version, -1), target_schema_version
     )
 
     if execution is not None and type(execution) is not _OfflineMigrationExecution:
@@ -19318,13 +19310,14 @@ def _validated_schema_root_transition(
     current_root_version = int(metadata["root_digest_version"])
     current_user_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
     historical_under_root5 = (
-        (current_schema_version, current_root_version) in {(9, 5), (10, 6), (11, 6)}
+        (current_schema_version, current_root_version) in {(9, 5), (10, 6), (12, 6)}
         and current_user_version == current_schema_version
         and target_schema == 7
     )
     current_legacy_root4 = (
         ((target_schema == 7 and current_schema_version in {7, 8} and current_root_version == 4)
-         or (target_schema in {10, 11} and target_schema <= current_schema_version <= 11
+         or (target_schema in {10, 12} and current_schema_version in {10, 12}
+             and target_schema <= current_schema_version
              and current_root_version == 6))
         and current_user_version == current_schema_version
     )
@@ -19642,9 +19635,9 @@ def _validated_schema_root_transition(
         if journal["changed_head_rows_json"] != "[]":
             raise WorkspaceIntegrityError("schema10/root6 migration typed-row delta is not empty")
     migration_audit_index = None
-    if target_schema == 11:
+    if target_schema == 12:
         if validated_journal.owner_content_index is None:
-            raise WorkspaceIntegrityError("schema11 migration lacks its owner-content descriptor")
+            raise WorkspaceIntegrityError("schema12 migration lacks its owner-content descriptor")
         expected_journal_body["owner_content_index"] = dict(validated_journal.owner_content_index)
         migration_source_token = None
         if _precommit_schema_contract is not None or _verified_schema is not None:
@@ -19689,7 +19682,7 @@ def _validated_schema_root_transition(
                 (str(row["transition_id"]),),
             ).fetchone() is not None
         ):
-            raise WorkspaceIntegrityError("schema11 migration changed an existing root6 projection")
+            raise WorkspaceIntegrityError("schema12 migration changed an existing root6 projection")
     elif validated_journal.owner_content_index is not None:
         raise WorkspaceIntegrityError("historical schema transition gained an owner-content descriptor")
     journal_digest = _digest(canonical_json_bytes(expected_journal_body))
@@ -19901,18 +19894,18 @@ def _validated_schema_root_transition(
                 root6_start_project_commit=root6_start,
                 journal_index=index,
             )
-            if target_schema == 11:
+            if target_schema == 12:
                 from .owner_content_access import verify_owner_content_relation
 
                 if validated_journal.owner_content_index is None:
-                    raise WorkspaceIntegrityError("schema11 migration lacks its sealed owner-content index")
+                    raise WorkspaceIntegrityError("schema12 migration lacks its sealed owner-content index")
                 verify_owner_content_relation(
                     connection, descriptor=validated_journal.owner_content_index,
-                    retained_sources=_schema11_index_sources(
+                    retained_sources=_schema12_index_sources(
                         connection, project_id=index.project_id,
                         source_project_commit=source_commit_no, revision_scope="retained_history",
                     ),
-                    current_sources=_schema11_index_sources(
+                    current_sources=_schema12_index_sources(
                         connection, project_id=index.project_id,
                         source_project_commit=transition_commit_no, revision_scope="current_at_cut",
                     ),
@@ -19983,31 +19976,31 @@ def _validated_schema_v10_root_transition(
     )
 
 
-def _issue_schema_v11_root_transition(
+def _issue_schema_v12_root_transition(
     connection: sqlite3.Connection, *, execution: _OfflineMigrationExecution,
     capability: _MigrationCapability,
 ) -> _SchemaV7RootTransition:
-    if (execution.source_schema_version, execution.target_schema_version) != (10, 11):
-        raise WorkspaceIntegrityError("schema11 transition requires the exact 10-to-11 execution")
+    if (execution.source_schema_version, execution.target_schema_version) != (10, 12):
+        raise WorkspaceIntegrityError("schema12 transition requires the exact 10-to-12 execution")
     return _issue_schema_root_transition(connection, execution=execution, capability=capability)
 
 
-def _apply_schema_v11_root_transition(
+def _apply_schema_v12_root_transition(
     connection: sqlite3.Connection, *, transition: _SchemaV7RootTransition,
     fault_hook: Callable[[str, Mapping[str, Any]], None] | None = None,
 ) -> _ValidatedSchemaV7RootTransition:
-    if transition.execution.target_schema_version != 11:
-        raise WorkspaceIntegrityError("schema11 transition capture differs")
+    if transition.execution.target_schema_version != 12:
+        raise WorkspaceIntegrityError("schema12 transition capture differs")
     return _apply_schema_root_transition(connection, transition=transition, fault_hook=fault_hook)
 
 
-def _validated_schema_v11_root_transition(
+def _validated_schema_v12_root_transition(
     connection: sqlite3.Connection, *, execution: _OfflineMigrationExecution | None = None,
     _verified_schema: SchemaVerification | None = None,
     validated_journals: tuple[_ValidatedTransitionJournalRow, ...] | None = None,
 ) -> _ValidatedSchemaV7RootTransition:
     return _validated_schema_root_transition(
-        connection, execution=execution, target_schema_version=11,
+        connection, execution=execution, target_schema_version=12,
         _verified_schema=_verified_schema, validated_journals=validated_journals,
     )
 
@@ -20353,7 +20346,7 @@ def _validated_schema_v8_root_refresh(
     )
     current_user_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
     historical_under_root5 = (
-        (current_schema_version, current_root_version) in {(9, 5), (10, 6), (11, 6)}
+        (current_schema_version, current_root_version) in {(9, 5), (10, 6), (12, 6)}
         and current_user_version == current_schema_version
     )
     current_legacy_root4 = (
@@ -23197,7 +23190,7 @@ def _direct_recovery_facts_from_connection(
             or transition.connection_identity != id(connection)
             or transition.project_id != project_id
             or (transition.execution.source_schema_version,
-                transition.execution.target_schema_version) != (10, 11)
+                transition.execution.target_schema_version) != (10, 12)
             or transition.capability.purpose != "offline_upgrade"
             or not transition.capability.offline_proof
             or transition.capability.root_identity != transition.root_identity
@@ -23206,7 +23199,7 @@ def _direct_recovery_facts_from_connection(
             or cut_project_commit is not None
             or not connection.in_transaction
             or int(connection.execute("PRAGMA foreign_keys").fetchone()[0]) != 0
-            or int(connection.execute("PRAGMA user_version").fetchone()[0]) != 11
+            or int(connection.execute("PRAGMA user_version").fetchone()[0]) != 12
             or source_metadata is None
             or tuple((key, source_metadata[key]) for key in source_metadata.keys())
             != transition.source_metadata
@@ -26051,7 +26044,7 @@ def _root_retrieval_route_from_connection(
         ):
             raise ValueError("generation metadata fields have invalid types")
         if (
-            metadata["schema_version"] in {10, 11}
+            metadata["schema_version"] in {10, 12}
             and metadata["root_digest_version"] == 6
             and metadata["operating_mode"] == "mission_runtime"
         ):
@@ -26788,6 +26781,18 @@ class WorkspaceStore:
                 if revalidate_authority is not None:
                     revalidate_authority()
                     authority = canonical_payload(canonical_authority)
+                if root_digest_version == 6:
+                    from .owner_content_index import OwnerContentIndex
+                    from .owner_content_projection import PROFILE_SHA256
+
+                    empty_index = OwnerContentIndex(
+                        connection, PROFILE_SHA256,
+                        integrity_error=WorkspaceIntegrityError,
+                    ).bootstrap(())
+                    if empty_index != _empty_owner_content_descriptor():
+                        raise WorkspaceIntegrityError(
+                            "genesis owner-content graph differs from its empty descriptor"
+                        )
                 root_digest = store._head_root_digest(
                     connection,
                     canonical_authority_digest=authority.sha256,
@@ -26954,7 +26959,7 @@ class WorkspaceStore:
             )):
                 raise WorkspaceIntegrityError("current metadata is not the strict Store envelope")
             if (
-                int(metadata["schema_version"]) not in {10, 11}
+                int(metadata["schema_version"]) not in {10, 12}
                 or int(metadata["root_digest_version"]) != 6
                 or str(metadata["operating_mode"]) != "mission_runtime"
                 or str(metadata["application_version"]) != APPLICATION_VERSION
@@ -27750,7 +27755,7 @@ class WorkspaceStore:
                     "native root retrieval metadata is not a strict Store envelope"
                 )
             if (
-                schema.schema_version not in {10, 11}
+                schema.schema_version not in {10, 12}
                 or int(metadata["schema_version"]) != schema.schema_version
                 or int(metadata["root_digest_version"]) != 6
                 or str(metadata["operating_mode"]) != "mission_runtime"
@@ -28027,7 +28032,7 @@ class WorkspaceStore:
     def read_observation_cut(
         self, *, cut_project_commit: int | None = None,
     ) -> Mapping[str, Any]:
-        """Authenticate a schema11 observation cut for native or migrated root6.
+        """Authenticate a schema12 observation cut for native or migrated root6.
 
         This reuses the current root6 projection-envelope verifier. The ordinary
         root-retrieval route and its legacy compatibility claims do not change.
@@ -28041,15 +28046,15 @@ class WorkspaceStore:
             raise ValueError("observation cut must be nonnegative")
         metadata = self._metadata(bound)
         schema_version = int(metadata["schema_version"])
-        if schema_version not in {10, 11} or int(metadata["root_digest_version"]) != 6:
+        if schema_version not in {10, 12} or int(metadata["root_digest_version"]) != 6:
             raise OwnerContentIndexUnavailableError("bounded observation authentication requires root6")
         self._verify_native_root6_retrieval_boundary(bound, metadata)
         observed = int(metadata["current_project_commit"])
         selected = observed if cut_project_commit is None else cut_project_commit
         if selected > observed:
             raise ValueError("observation cut lies beyond the held Store state")
-        route = "schema11_owner_content"
-        if schema_version == 11:
+        route = "schema12_owner_content"
+        if schema_version == 12:
             binding = _owner_content_binding_at_cut(bound, project_id=self.project_id, source_project_commit=selected)
             if binding["prebootstrap_source"]:
                 route = "owner_content_index_not_introduced_at_cut"
@@ -28123,37 +28128,67 @@ class WorkspaceStore:
 
     def read_observation_capture_page(
         self, *, mission_id: str, source_project_commit: int,
+        origin_epoch_id: str | None, capture_kind: str,
         after: Sequence[Any] | None = None, page_size: int = 25,
     ) -> Mapping[str, Any]:
-        """Read one page of already committed root Capture descriptors only."""
+        """One fixed Epoch/kind page from the same committed root Capture index."""
+        from contextlib import closing
         from .owner_content_access import _index
-        from .owner_content_index import inventory_directory_key
+        from .owner_content_index import capture_epoch_kind_directory_key, inventory_directory_key
         from .owner_content_projection import project_root_capture_fields
 
-        batch = self.read_owner_content_inventory_page(mission_id=mission_id, projection_variant="root",
-            kinds=("capture",), source_project_commit=source_project_commit,
-            revision_scope="current_at_cut", after=after, page_size=page_size)
-        if batch["prebootstrap_source"]:
-            raise OwnerContentIndexUnavailableError("observation Capture page predates index introduction")
-        connection = self._direct_recovery_read_connection.get()
-        if connection is None or not connection.in_transaction:
-            raise WorkspaceIntegrityError("observation Capture page lost its read snapshot")
-        index = _index(connection, batch["owner_content_index"])
-        directory = inventory_directory_key(self.project_id, mission_id, "current_at_cut", "root", "capture")
-        rows = []
-        for item in batch["items"]:
-            reference = item["reference"]
-            posting = index.posting(directory, ("capture", str(reference["identity"]), int(item["projection_commit"])))
-            if posting is None or dict(posting.metadata.get("reference", {})) != dict(reference) or posting.payload_digest != reference["payload_sha256"]:
-                raise WorkspaceIntegrityError("observation Capture inventory lost its exact posting")
-            descriptor = posting.metadata.get("capture_descriptor")
-            if not isinstance(descriptor, Mapping):
-                raise WorkspaceIntegrityError("observation Capture posting has no committed descriptor")
-            project_root_capture_fields(descriptor)
-            if descriptor["id"] != item["handle"]:
-                raise WorkspaceIntegrityError("observation Capture descriptor changed identity")
-            rows.append({"descriptor": deep_thaw(descriptor), "origin_project_commit": item["source_origin_project_commit"]})
-        return deep_freeze({"records": rows, "next_after": batch["next_after"]})
+        selection = capture_epoch_kind_directory_key(self.project_id, mission_id, origin_epoch_id, capture_kind)
+        if type(page_size) is not int or not 1 <= page_size <= 1000:
+            raise ValueError("observation Capture page size must be 1..1000")
+        after_key = None if after is None else tuple(after)
+        if after_key is not None and (len(after_key) != 3 or after_key[0] != "capture"
+                or not isinstance(after_key[1], str) or not after_key[1]
+                or type(after_key[2]) is not int or after_key[2] < 0):
+            raise ValueError("observation Capture continuation must be an exact occurrence key")
+        bound = self._direct_recovery_read_connection.get()
+        if bound is None:
+            raise WorkspaceIntegrityError("observation Capture page requires direct_recovery_read_scope")
+        with self._connection(read_only=True) as connection:
+            if connection is not bound or not connection.in_transaction:
+                raise WorkspaceIntegrityError("observation Capture page lost its read snapshot")
+            binding = _owner_content_binding_at_cut(
+                connection, project_id=self.project_id, source_project_commit=source_project_commit,
+            )
+            if binding["prebootstrap_source"]:
+                raise OwnerContentIndexUnavailableError("observation Capture page predates index introduction")
+            index = _index(connection, binding["owner_content_index"])
+            directory = inventory_directory_key(self.project_id, mission_id, "current_at_cut", "root", "capture")
+            # Exactly one bounded page plus its authenticated lookahead. Never
+            # refill from Mission-wide inventory after consumer-side filtering.
+            with index.operation():
+                with closing(index.postings(selection, after=after_key)) as stream:
+                    selected, more = index.page(stream, page_size)
+                rows = []
+                for member in selected:
+                    reference = {"kind": "capture", "identity": member.key[1], "revision": 0,
+                                 "payload_sha256": member.payload_digest}
+                    if (member.key[2] != member.origin_commit or member.origin_commit > source_project_commit
+                            or member.reference != f"capture:{member.key[1]}"
+                            or canonical_json_bytes(member.metadata.get("reference")) != canonical_json_bytes(reference)):
+                        raise WorkspaceIntegrityError("observation Capture membership lost its exact source")
+                    posting = index.posting(directory, member.key)
+                    if posting is None or (posting.reference != member.reference
+                            or posting.payload_digest != member.payload_digest
+                            or posting.origin_commit != member.origin_commit
+                            or posting.source_origin_commit != member.source_origin_commit
+                            or canonical_json_bytes({key: value for key, value in posting.metadata.items()
+                                                     if key != "capture_descriptor"}) != canonical_json_bytes(member.metadata)):
+                        raise WorkspaceIntegrityError("observation Capture inventory lost its exact posting")
+                    descriptor = posting.metadata.get("capture_descriptor")
+                    if not isinstance(descriptor, Mapping):
+                        raise WorkspaceIntegrityError("observation Capture posting has no committed descriptor")
+                    project_root_capture_fields(descriptor)
+                    if (descriptor["id"] != member.reference
+                            or descriptor["origin_epoch_id"] != origin_epoch_id
+                            or descriptor["capture_kind"] != capture_kind):
+                        raise WorkspaceIntegrityError("observation Capture descriptor differs from its typed membership")
+                    rows.append({"descriptor": deep_thaw(descriptor), "origin_project_commit": member.source_origin_commit})
+                return deep_freeze({"records": rows, "next_after": list(selected[-1].key) if more else None})
 
     def read_root_owner_at_cut(
         self,
@@ -32983,7 +33018,7 @@ class WorkspaceStore:
                         transition_body["capture_coverage_entry_count"] = (
                             coverage_commitment.entry_count
                         )
-                    if int(metadata["schema_version"]) == 11:
+                    if int(metadata["schema_version"]) == 12:
                         transition_body["owner_content_index"] = dict(
                             _owner_content_binding_at_cut(
                                 connection, project_id=self.project_id,
@@ -33065,7 +33100,7 @@ class WorkspaceStore:
                                 command_id,
                             ),
                         )
-                    if int(metadata["schema_version"]) == 11:
+                    if int(metadata["schema_version"]) == 12:
                         connection.execute(
                             "UPDATE transition_journal SET owner_content_index_json = ? WHERE command_id = ?",
                             (canonical_payload(transition_body["owner_content_index"]).text, command_id),
@@ -33208,7 +33243,7 @@ class WorkspaceStore:
         """Read one Evidence meaning and its exact separately journaled sources.
 
         An optional indexed source cut requires a held direct-read snapshot and
-        authenticates the origin internally through the existing schema11
+        authenticates the origin internally through the existing schema12
         inventory. Ordinary callers retain their original origin-resolution
         route; neither route skips source, physical-availability or security
         validation, and neither materializes supporting artifact bodies.
@@ -34493,10 +34528,10 @@ class WorkspaceStore:
                 metadata = self._metadata(connection)
                 _require_mission_host_store_cut(metadata, cut)
                 tail = _validated_writer_epoch_tail(connection, project_id=self.project_id)
-                if (int(metadata["schema_version"]) != 11 or int(metadata["root_digest_version"]) != 6
+                if (int(metadata["schema_version"]) != 12 or int(metadata["root_digest_version"]) != 6
                     or metadata["lifecycle"] != "quiesced" or metadata["current_writer_epoch"] is not None
                     or tail is None or tail["lifecycle"] != "quiesced" or tail["owner"] != owner):
-                    raise StaleWriterError("initialization preflight requires schema11/root6 and the same quiesced principal")
+                    raise StaleWriterError("initialization preflight requires schema12/root6 and the same quiesced principal")
                 before = connection.execute("SELECT payload_json, payload_digest FROM mission_revision WHERE object_id = ? AND revision = ?",
                                             (mission_id, expected_head_revision)).fetchone()
                 if before is None or before["payload_digest"] != expected_head_payload_digest:
@@ -35885,13 +35920,13 @@ class WorkspaceStore:
                     if successor_source.command_kind == _SCIENTIFIC_INITIALIZATION_COMMAND_KIND:
                         tail = _validated_writer_epoch_tail(connection, project_id=self.project_id)
                         semantic = successor_source.semantic_payload
-                        if (int(claim_metadata["schema_version"]) != 11
+                        if (int(claim_metadata["schema_version"]) != 12
                             or int(claim_metadata["root_digest_version"]) != 6
                             or tail is None or tail["lifecycle"] != "quiesced"
                             or tail["owner"] != atomic_writer_claim_owner
                             or semantic["writer_owner"] != atomic_writer_claim_owner
                             or semantic["writer_creation_basis"] != atomic_writer_claim_creation_basis):
-                            raise StaleWriterError("scientific initialization requires schema11/root6 and the same quiesced principal")
+                            raise StaleWriterError("scientific initialization requires schema12/root6 and the same quiesced principal")
                     effective_lease = self._claim_writer_in_transaction(
                         connection,
                         owner=atomic_writer_claim_owner,
@@ -36305,7 +36340,7 @@ class WorkspaceStore:
                 )
                 owner_content_delta = None
                 owner_content_descriptor = None
-                if int(metadata["schema_version"]) == 11:
+                if int(metadata["schema_version"]) == 12:
                     from .owner_content_access import prepare_owner_content_delta
 
                     owner_content_descriptor = _owner_content_binding_at_cut(
@@ -36599,14 +36634,14 @@ class WorkspaceStore:
                     transition_body["capture_coverage_entry_count"] = (
                         coverage_commitment.entry_count
                     )
-                if int(metadata["schema_version"]) == 11:
+                if int(metadata["schema_version"]) == 12:
                     from .owner_content_access import apply_owner_content_delta, with_capture_projection_changes
                     from .owner_content_capture import capture_projection_changes
 
                     if owner_content_descriptor is None or owner_content_delta is None:
-                        raise WorkspaceIntegrityError("schema11 command lost its prepared owner-content delta")
+                        raise WorkspaceIntegrityError("schema12 command lost its prepared owner-content delta")
                     if coverage_commitment is None:
-                        raise WorkspaceIntegrityError("schema11 command lacks exact new Capture coverage")
+                        raise WorkspaceIntegrityError("schema12 command lacks exact new Capture coverage")
                     owner_content_delta = with_capture_projection_changes(
                         owner_content_delta,
                         capture_projection_changes(
@@ -36688,7 +36723,7 @@ class WorkspaceStore:
                     project_commit_no=commit_no,
                     created_at=now,
                 )
-                if int(metadata["schema_version"]) == 11:
+                if int(metadata["schema_version"]) == 12:
                     connection.execute(
                         "UPDATE transition_journal SET owner_content_index_json = ? WHERE command_id = ?",
                         (canonical_payload(owner_content_descriptor).text, command_id),
@@ -39575,11 +39610,11 @@ class WorkspaceStore:
                 and audit.project_id == self.project_id
             )
             if (
-                int(metadata["schema_version"]) == 11
+                int(metadata["schema_version"]) == 12
                 and int(metadata["root_digest_version"]) == 6
                 and not active_audit
             ):
-                origin = _schema11_indexed_typed_source_origin(
+                origin = _schema12_indexed_typed_source_origin(
                     connection, project_id=self.project_id,
                     object_id=reference.object_id, row=row, metadata=metadata,
                     mission_id=hint,
@@ -42319,7 +42354,7 @@ class WorkspaceStore:
                         root6_start_project_commit=root6_start,
                         journal_index=journal_index,
                     )
-                    if schema.schema_version == 11:
+                    if schema.schema_version == 12:
                         from .owner_content_access import verify_owner_content_relation
 
                         index_binding = _owner_content_binding_at_cut(
@@ -42328,11 +42363,11 @@ class WorkspaceStore:
                         )
                         verify_owner_content_relation(
                             connection, descriptor=index_binding["owner_content_index"],
-                            retained_sources=_schema11_index_sources(
+                            retained_sources=_schema12_index_sources(
                                 connection, project_id=self.project_id,
                                 source_project_commit=current_commit_no, revision_scope="retained_history",
                             ),
-                            current_sources=_schema11_index_sources(
+                            current_sources=_schema12_index_sources(
                                 connection, project_id=self.project_id,
                                 source_project_commit=current_commit_no, revision_scope="current_at_cut",
                             ),

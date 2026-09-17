@@ -184,20 +184,20 @@ STORE_ROOT6_PREREQUISITES_OWNER_REQUEST_SCHEMA_VERSION = (
 STORE_ROOT6_PREREQUISITES_RESULT_SCHEMA_VERSION = (
     "mathematical_research.store_root6_prerequisites.v1"
 )
-STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION_V2 = (
-    "mathematical_research.store_root6_transition_owner_request.v2"
+STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION_V3 = (
+    "mathematical_research.store_root6_transition_owner_request.v3"
 )
-STORE_ROOT6_TRANSITION_PREPARATION_SCHEMA_VERSION_V2 = (
-    "mathematical_research.store_root6_transition_preparation.v2"
+STORE_ROOT6_TRANSITION_PREPARATION_SCHEMA_VERSION_V3 = (
+    "mathematical_research.store_root6_transition_preparation.v3"
 )
-STORE_ROOT6_TRANSITION_RUNTIME_READY_SCHEMA_VERSION_V2 = (
-    "mathematical_research.store_root6_transition_runtime_ready.v2"
+STORE_ROOT6_TRANSITION_RUNTIME_READY_SCHEMA_VERSION_V3 = (
+    "mathematical_research.store_root6_transition_runtime_ready.v3"
 )
-STORE_ROOT6_PREREQUISITES_OWNER_REQUEST_SCHEMA_VERSION_V2 = (
-    "mathematical_research.store_root6_prerequisites_owner_request.v2"
+STORE_ROOT6_PREREQUISITES_OWNER_REQUEST_SCHEMA_VERSION_V3 = (
+    "mathematical_research.store_root6_prerequisites_owner_request.v3"
 )
-STORE_ROOT6_PREREQUISITES_RESULT_SCHEMA_VERSION_V2 = (
-    "mathematical_research.store_root6_prerequisites.v2"
+STORE_ROOT6_PREREQUISITES_RESULT_SCHEMA_VERSION_V3 = (
+    "mathematical_research.store_root6_prerequisites.v3"
 )
 CHECKPOINT_SOURCE_TAKEOVER_OWNER_REQUEST_SCHEMA_VERSION = (
     "mathematical_research.portable_checkpoint_source_takeover_owner_request.v1"
@@ -545,7 +545,7 @@ def _usage_contract() -> dict[str, Any]:
                 "name": "owner-prepare-store-root6-prerequisites",
                 "side_effects": (
                     "quiesce and seal the exact stopped source for v1 schema9/root5 "
-                    "to schema10/root6 or explicit v2 schema10/root6 to schema11/root6, then publish "
+                    "to schema10/root6 or explicit v3 schema10/root6 to schema12/root6, then publish "
                     "one source BackupSet, its exact offline migration, and one target BackupSet"
                 ),
             },
@@ -557,14 +557,14 @@ def _usage_contract() -> dict[str, Any]:
                 "name": "owner-prepare-store-root6-transition",
                 "side_effects": (
                     "verify one exact passed v1 schema9/root5 to schema10/root6 "
-                    "or explicit v2 schema10/root6 to schema11/root6 "
+                    "or explicit v3 schema10/root6 to schema12/root6 "
                     "migration and publish its database into the sole fixed exchange slot"
                 ),
             },
             {
                 "name": "owner-open-store-root6-runtime",
                 "side_effects": (
-                    "validate the selected v1 schema10/root6 or explicit v2 schema11/root6 database and converge "
+                    "validate the selected v1 schema10/root6 or explicit v3 schema12/root6 database and converge "
                     "only its ordinary SQLite journal mode to WAL"
                 ),
             },
@@ -1379,27 +1379,27 @@ def _decode_store_root6_request_target(
     request: Mapping[str, Any],
     *,
     schema_v1: str,
-    schema_v2: str,
+    schema_v3: str,
     expected_keys: set[str],
     label: str,
 ) -> int:
-    """Keep the historical implicit target separate from explicit 10-to-11."""
-    is_v2 = request.get("schema_version") == schema_v2
-    keys = expected_keys | {"target_schema_version"} if is_v2 else expected_keys
+    """Keep the historical implicit target separate from explicit 10-to-12."""
+    is_v3 = request.get("schema_version") == schema_v3
+    keys = expected_keys | {"target_schema_version"} if is_v3 else expected_keys
     if set(request) != keys:
         raise ValueError(f"{label} request has the wrong closed shape")
-    if not is_v2:
+    if not is_v3:
         if request["schema_version"] != schema_v1:
             raise ValueError(f"{label} request schema is not current")
         return 10
-    if type(request["target_schema_version"]) is not int or request["target_schema_version"] != 11:
-        raise ValueError(f"{label} v2 requires exact integer target_schema_version 11")
-    return 11
+    if type(request["target_schema_version"]) is not int or request["target_schema_version"] != 12:
+        raise ValueError(f"{label} v3 requires exact integer target_schema_version 12")
+    return 12
 
 
 def _store_root6_source_generation(target_schema_version: int) -> tuple[int, int]:
-    if type(target_schema_version) is not int or target_schema_version not in {10, 11}:
-        raise ValueError("Store root6 target must be exactly schema10 or schema11")
+    if type(target_schema_version) is not int or target_schema_version not in {10, 12}:
+        raise ValueError("Store root6 target must be exactly schema10 or schema12")
     return (9, 5) if target_schema_version == 10 else (10, 6)
 
 
@@ -1606,11 +1606,11 @@ def _run_owner_prepare_store_root6_prerequisites(
     target_schema_version = _decode_store_root6_request_target(
         request,
         schema_v1=STORE_ROOT6_PREREQUISITES_OWNER_REQUEST_SCHEMA_VERSION,
-        schema_v2=STORE_ROOT6_PREREQUISITES_OWNER_REQUEST_SCHEMA_VERSION_V2,
+        schema_v3=STORE_ROOT6_PREREQUISITES_OWNER_REQUEST_SCHEMA_VERSION_V3,
         expected_keys=expected_keys,
         label="Store root6 prerequisite",
     )
-    generation_options = {"target_schema_version": 11} if target_schema_version == 11 else {}
+    generation_options = {"target_schema_version": 12} if target_schema_version == 12 else {}
     mission_id = _require_asr0a_mission(request["mission_id"])
     paths = _store_root6_prerequisite_paths(request)
     source_release_sha = _require_store_root6_release(
@@ -1776,8 +1776,8 @@ def _run_owner_prepare_store_root6_prerequisites(
 
     return {
         "schema_version": (
-            STORE_ROOT6_PREREQUISITES_RESULT_SCHEMA_VERSION_V2
-            if target_schema_version == 11 else STORE_ROOT6_PREREQUISITES_RESULT_SCHEMA_VERSION
+            STORE_ROOT6_PREREQUISITES_RESULT_SCHEMA_VERSION_V3
+            if target_schema_version == 12 else STORE_ROOT6_PREREQUISITES_RESULT_SCHEMA_VERSION
         ),
         "status": "prepared",
         "mission_id": mission_id,
@@ -1958,7 +1958,7 @@ def _run_owner_inspect_prepared_target(
     except (MigrationExecutionError, RecoveryError, WorkspaceStoreError, sqlite3.Error) as exc:
         raise MissionInterfaceError(getattr(exc, "code", "prepared_target_invalid"), str(exc)) from exc
     return {
-        "schema_version": "mathematical_research.prepared_target_owner.v1",
+        "schema_version": "mathematical_research.prepared_target_owner.v2",
         "request": selected,
         "owner": {
             "executing_release_sha": selected["target_release_sha"],
@@ -1995,11 +1995,11 @@ def _run_owner_prepare_store_root6_transition(
     target_schema_version = _decode_store_root6_request_target(
         request,
         schema_v1=STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION,
-        schema_v2=STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION_V2,
+        schema_v3=STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION_V3,
         expected_keys=expected_keys,
         label="Store root6 preparation",
     )
-    generation_options = {"target_schema_version": 11} if target_schema_version == 11 else {}
+    generation_options = {"target_schema_version": 12} if target_schema_version == 12 else {}
     if request["operation"] != "prepare":
         raise ValueError("Store root6 preparation request schema or operation is invalid")
     mission_id = _require_asr0a_mission(request["mission_id"])
@@ -2131,8 +2131,8 @@ def _run_owner_prepare_store_root6_transition(
     target_store = target.manifest.store
     return {
         "schema_version": (
-            STORE_ROOT6_TRANSITION_PREPARATION_SCHEMA_VERSION_V2
-            if target_schema_version == 11 else STORE_ROOT6_TRANSITION_PREPARATION_SCHEMA_VERSION
+            STORE_ROOT6_TRANSITION_PREPARATION_SCHEMA_VERSION_V3
+            if target_schema_version == 12 else STORE_ROOT6_TRANSITION_PREPARATION_SCHEMA_VERSION
         ),
         **generation_options,
         "mission_id": mission_id,
@@ -2263,7 +2263,7 @@ def _run_owner_open_store_root6_runtime(
     target_schema_version = _decode_store_root6_request_target(
         request,
         schema_v1=STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION,
-        schema_v2=STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION_V2,
+        schema_v3=STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION_V3,
         expected_keys=expected_keys,
         label="Store root6 runtime",
     )
@@ -2358,10 +2358,10 @@ def _run_owner_open_store_root6_runtime(
     _fsync_directory(paths.root)
     return {
         "schema_version": (
-            STORE_ROOT6_TRANSITION_RUNTIME_READY_SCHEMA_VERSION_V2
-            if target_schema_version == 11 else STORE_ROOT6_TRANSITION_RUNTIME_READY_SCHEMA_VERSION
+            STORE_ROOT6_TRANSITION_RUNTIME_READY_SCHEMA_VERSION_V3
+            if target_schema_version == 12 else STORE_ROOT6_TRANSITION_RUNTIME_READY_SCHEMA_VERSION
         ),
-        **({"target_schema_version": 11} if target_schema_version == 11 else {}),
+        **({"target_schema_version": 12} if target_schema_version == 12 else {}),
         "mission_id": mission_id,
         "workspace_root": str(request["workspace_root"]),
         "target_release_sha": target_release_sha,

@@ -837,7 +837,9 @@ class RootRetrievalTests(unittest.TestCase):
 
         def changed_descriptor(**kwargs):
             batch = deep_thaw(original(**kwargs))
-            batch["owner_content_index"]["entry_count"] += 1
+            root = batch["owner_content_index"]["root"]
+            digest = root["digest"]
+            root["digest"] = ("0" if digest[0] != "0" else "1") + digest[1:]
             return batch
 
         with mock.patch.object(self.store, "read_owner_content_search_page", side_effect=changed_descriptor):

@@ -5998,7 +5998,7 @@ class StagingPortableIdentityTests(unittest.TestCase):
 
 class StagingSchema10MigrationTests(unittest.TestCase):
     def setUp(self) -> None:
-        from test_workspace_schema11_migration import initialize_schema10_fixture
+        from test_workspace_schema12_migration import initialize_schema10_fixture
 
         self.fixture = WorkspaceRecoveryTests(methodName="runTest")
         self.addCleanup(self.fixture.doCleanups)

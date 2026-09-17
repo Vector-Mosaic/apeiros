@@ -50,8 +50,8 @@ authorize public disclosure. No green check or other surface establishes RH.
 The cumulative scientific Context change is under source integration against
 the [accepted target](../../adr/20260914_mathematical_research_cumulative_scientific_context.md).
 Context v3, Candidate v4, independent Mission binding, orientation and narrow
-publication source paths are present; schema11 authenticated content-access
-integration and its complete route proof remain unfinished. These are source
+publication source paths are present; the selected schema12/root6 compact
+content-access integration and its complete route proof remain unfinished. These are source
 facts, not passed structural tests, behavioral restoration, migration or
 deployment evidence. [Status](Status.md#cumulative-research-restoration) owns
 that distinction and remaining gates.
@@ -200,7 +200,8 @@ without erasing readable siblings or weakening shared integrity checks. The
 [Research Workspace contract](Subsystems/research_workspace/Architecture.md#executive-orientation-and-deliberate-retrieval)
 owns exact membership and pagination semantics.
 
-The schema11 content-access target preserves all nine root search kinds and
+The selected schema12/root6 compact content-access target, not yet a deployment
+claim, preserves all nine root search kinds and
 all eight delegated families, their actual fields/defaults and exact-cut
 membership. It searches the existing caller-specific owner/metadata strings,
 not raw captured bodies. Root Capture search retains its native dynamic

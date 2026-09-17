@@ -599,6 +599,8 @@ def _validate_plan(
     if (
         plan.target_schema_version > SCHEMA_VERSION
         or plan.target_schema_version <= plan.current_schema_version
+        or plan.target_schema_version == 11
+        or plan.current_schema_version == 11
     ):
         raise MigrationExecutionError(
             "migration_target_invalid",
@@ -643,14 +645,14 @@ def _validate_plan(
             "migration_target_invalid",
             "schema10 requires an exact quiesced schema9 Mission/root5 source",
         )
-    if plan.target_schema_version == 11 and (
+    if plan.target_schema_version == 12 and (
         plan.current_schema_version != 10
         or store.operating_mode != "mission_runtime"
         or store.root_digest_version != 6
     ):
         raise MigrationExecutionError(
             "migration_target_invalid",
-            "schema11 requires an exact quiesced schema10 Mission/root6 source",
+            "schema12 requires an exact quiesced schema10 Mission/root6 source",
         )
     registered = {item.version: item for item in load_migrations()}
     expected_pending = tuple(
@@ -1179,11 +1181,11 @@ def _inspect_database(
                 target_schema_version=plan.target_schema_version,
                 allow_sealed_delete=allow_sealed_delete,
             )
-            if plan.target_schema_version in {7, 10, 11}:
+            if plan.target_schema_version in {7, 10, 12}:
                 from .workspace_store import (
                     _validated_schema_v7_root_transition,
                     _validated_schema_v10_root_transition,
-                    _validated_schema_v11_root_transition,
+                    _validated_schema_v12_root_transition,
                 )
                 persisted_execution = _OfflineMigrationExecution(
                     execution_id=str(row["execution_id"]),
@@ -1206,7 +1208,7 @@ def _inspect_database(
                     if plan.target_schema_version == 7
                     else {
                         10: _validated_schema_v10_root_transition,
-                        11: _validated_schema_v11_root_transition,
+                        12: _validated_schema_v12_root_transition,
                     }[plan.target_schema_version](
                         connection,
                         execution=persisted_execution,

@@ -335,14 +335,13 @@ def _catalog(service: Any, request: Mapping[str, Any], cut: int, observed: int, 
             epoch_id = None if not epoch else str(epoch[0]["executive_epoch_id"])
             position = {"after": None, "epoch_id": epoch_id}
         batch = service._store.read_observation_capture_page(mission_id=service._mission_id, source_project_commit=cut,
-                    after=position["after"], page_size=size)
+                    origin_epoch_id=position["epoch_id"], capture_kind="output", after=position["after"], page_size=size)
         rows = []
         for index, descriptor in enumerate(batch["records"]):
             capture = descriptor["descriptor"]
-            if capture["capture_kind"] == "output" and capture["origin_epoch_id"] == position["epoch_id"]:
-                rows.append(row("raw_captures", index, {"handle": capture["id"],
-                    "capture_kind": "output", "executive_epoch_id": capture["origin_epoch_id"],
-                    "project_commit": descriptor["origin_project_commit"], "artifact_count": len(capture["artifacts"])}))
+            rows.append(row("raw_captures", index, {"handle": capture["id"],
+                "capture_kind": "output", "executive_epoch_id": capture["origin_epoch_id"],
+                "project_commit": descriptor["origin_project_commit"], "artifact_count": len(capture["artifacts"])}))
         return rows, None if batch["next_after"] is None else {**position, "after": deep_thaw(batch["next_after"])}, coverage
     if collection == "open_candidates":
         coverage.update(scope="live_open_a1_references", ordering="owner_order")
@@ -412,7 +411,7 @@ def observe_mission(service: Any, request: Mapping[str, Any], *, cursor_mac_key:
             if _binding(service, cut) != requested_binding:
                 return _result(query, requested_binding, state="expired", reason="source_binding_changed")
         binding = _binding(service, cut)
-        if cut["route"] != "schema11_owner_content":
+        if cut["route"] != "schema12_owner_content":
             return _result(query, binding, state="unavailable", reason="owner_content_index_not_introduced_at_cut")
         scope = {"schema_version": SCHEMA, "source_binding": binding,
                  "operation": query["operation"], "collection": query.get("collection"), "page_size": query.get("page_size")}

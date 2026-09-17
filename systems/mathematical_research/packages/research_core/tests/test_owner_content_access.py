@@ -768,9 +768,9 @@ class OwnerContentAccessTests(unittest.TestCase):
         unselected = self._source(revision=2, origin=5)
         descriptor = self._bootstrap((old, unselected), current=(old,), cut=5)
         selected = replace(unselected, selected_at_commit=6)
-        with self.assertRaisesRegex(WorkspaceIntegrityError, "exact removal preimage"):
+        with self.assertRaisesRegex(WorkspaceIntegrityError, "occurrence addition collision qualifications differ"):
             self._delta(descriptor, access.OwnerContentDelta(added_retained=(selected,)))
-        with self.assertRaisesRegex(WorkspaceIntegrityError, "removal differs"):
+        with self.assertRaisesRegex(WorkspaceIntegrityError, "occurrence removal preimage qualifications differ"):
             self._delta(descriptor, access.OwnerContentDelta(removed_retained=(selected,)))
         access.verify_owner_content_relation(
             self.connection, descriptor=descriptor,
@@ -779,7 +779,7 @@ class OwnerContentAccessTests(unittest.TestCase):
 
     def test_mutation_requires_writer_transaction_and_bootstrap_rejects_wrong_cut(self):
         source = self._source()
-        descriptor = OwnerContentIndex(self.connection, PROFILE_DIGEST).descriptor()
+        descriptor = index.empty_descriptor(PROFILE_DIGEST)
         with self.assertRaisesRegex(WorkspaceIntegrityError, "writer transaction"):
             access.apply_owner_content_delta(
                 self.connection, descriptor=descriptor,
@@ -798,12 +798,12 @@ class OwnerContentAccessTests(unittest.TestCase):
         first = self._source()
         second = self._source("evidence.second")
         descriptor = self._bootstrap((first,))
-        with self.assertRaisesRegex(WorkspaceIntegrityError, "omitted an eligible source"):
+        with self.assertRaisesRegex(WorkspaceIntegrityError, "omitted an eligible occurrence"):
             access.verify_owner_content_relation(
                 self.connection, descriptor=descriptor,
                 retained_sources=(first, second), current_sources=(first,),
             )
-        with self.assertRaisesRegex(WorkspaceIntegrityError, "differs from independently derived"):
+        with self.assertRaisesRegex(WorkspaceIntegrityError, "source audit occurrence qualifications differ"):
             access.verify_owner_content_relation(
                 self.connection, descriptor=descriptor,
                 retained_sources=(), current_sources=(first,),
@@ -812,7 +812,7 @@ class OwnerContentAccessTests(unittest.TestCase):
     def test_bootstrap_uses_bulk_owner_and_audit_rederives_exact_membership(self):
         first = self._source(revision=2, origin=2, content="Straße qualified lemma")
         second = self._source(revision=10, origin=10, content="changed qualification")
-        with patch.object(OwnerContentIndex, "apply_entries", side_effect=AssertionError("incremental bootstrap")):
+        with patch.object(OwnerContentIndex, "apply_delta", side_effect=AssertionError("incremental bootstrap")):
             descriptor = self._bootstrap((second, first, first), current=(second,), cut=10)
         access.verify_owner_content_relation(
             self.connection, descriptor=descriptor,
@@ -874,7 +874,7 @@ class LegacyBranchMissionScopeTests(unittest.TestCase):
             "schema_version INTEGER, root_digest_version INTEGER, current_project_commit INTEGER)"
         )
         self.connection.execute(
-            "INSERT INTO workspace_metadata VALUES (1, ?, 11, 6, 8)", (PROJECT,),
+            "INSERT INTO workspace_metadata VALUES (1, ?, 12, 6, 8)", (PROJECT,),
         )
         self.connection.execute(
             "CREATE TABLE owner_content_index_node ("
@@ -915,18 +915,18 @@ class LegacyBranchMissionScopeTests(unittest.TestCase):
         self.inventory_descriptor = self._build_supplied_inventory()
         self.connection.commit()
         inventory_patch = patch.object(
-            self.store, "_schema11_typed_source_inventory", side_effect=self._inventory,
+            self.store, "_schema12_typed_source_inventory", side_effect=self._inventory,
         )
         self.inventory_open = inventory_patch.start()
         self.addCleanup(inventory_patch.stop)
         origin_patch = patch.object(
-            self.store, "_schema11_indexed_typed_source_origin", side_effect=self._origin,
+            self.store, "_schema12_indexed_typed_source_origin", side_effect=self._origin,
         )
         self.sealed_origin = origin_patch.start()
         self.addCleanup(origin_patch.stop)
         historical_patch = patch.object(
             self.store, "_require_historical_typed_revision_origin",
-            side_effect=AssertionError("ordinary schema11 scope must use its sealed source route"),
+            side_effect=AssertionError("ordinary schema12 scope must use its sealed source route"),
         )
         historical_patch.start()
         self.addCleanup(historical_patch.stop)
@@ -954,26 +954,26 @@ class LegacyBranchMissionScopeTests(unittest.TestCase):
         return self.origins[(object_id.kind.value, object_id.value, row["revision"])]
 
     def _build_supplied_inventory(self):
-        from research_core.owner_content_index import entries_for_inventory
-
         index = OwnerContentIndex(self.connection, PROFILE_DIGEST)
-        for kind in ("branch", "strategy", "mission"):
-            for row in self.connection.execute(f"SELECT * FROM {kind}_revision ORDER BY object_id, revision"):
-                document = json.loads(row["payload_json"])
-                identity, revision = row["object_id"], row["revision"]
-                origin = self.origins[(kind, identity, revision)]
-                index.apply_entries(additions=entries_for_inventory(
-                    project_id=PROJECT, mission_id=document.get("mission_id", self.mission_id),
-                    revision_scope="retained_history", variant="root", kind=kind,
-                    owner_id=identity, revision=revision, reference=f"{kind}:{identity}@{revision}",
-                    payload_digest=row["payload_digest"], origin_commit=origin,
-                    source_origin_commit=origin, metadata={
-                        "reference": {"kind": kind, "identity": identity, "revision": revision,
-                                      "payload_sha256": row["payload_digest"]},
-                        "selected_at_commit": origin, "retired_at_commit": None,
-                    },
-                ))
-        return index.persist()
+
+        def inventory():
+            for kind in ("branch", "strategy", "mission"):
+                for row in self.connection.execute(f"SELECT * FROM {kind}_revision ORDER BY object_id, revision"):
+                    document = json.loads(row["payload_json"])
+                    identity, revision = row["object_id"], row["revision"]
+                    origin = self.origins[(kind, identity, revision)]
+                    # This fixture supplies sealed source inventory only;
+                    # linked-row scope/projection below still uses the real rows.
+                    yield "retained_history", access.SourceProjection(
+                        project_id=PROJECT, mission_id=document.get("mission_id", self.mission_id),
+                        kind=kind, identity=identity, revision=revision,
+                        payload_digest=row["payload_digest"], origin_commit=origin,
+                        source_origin_commit=origin, selected_at_commit=origin,
+                        document=document,
+                        fields={"root": {name: "" for name in PROJECTION_FIELDS["root"][kind]}},
+                    )
+
+        return index.bootstrap(inventory())
 
     def _inventory(self, connection, *, project_id, object_id, metadata, mission_id):
         from research_core.owner_content_index import inventory_directory_key

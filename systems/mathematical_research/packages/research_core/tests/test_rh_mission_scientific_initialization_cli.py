@@ -49,13 +49,13 @@ class ScientificContextInitializationCliTests(unittest.TestCase):
             "canonical_authority_digest": "d" * 64,
         }
         self.runtime_request = {
-            "schema_version": TOOL.STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION_V2,
+            "schema_version": TOOL.STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION_V3,
             "operation": "runtime",
             "mission_id": TOOL.DOT6_MISSION_ID,
             "workspace_root": str(self.root),
             "exchange_database": str(self.root / "migration-exchange.sqlite3"),
             "target_release_sha": "a" * 40,
-            "target_schema_version": 11,
+            "target_schema_version": 12,
             "target_backup_manifest_sha256": "e" * 64,
             "target_logical_sha256": "f" * 64,
             "target_project_commit": self.cut["project_commit"],

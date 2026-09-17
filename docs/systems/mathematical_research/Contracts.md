@@ -62,16 +62,21 @@ transition-head and canonical-authority digests. History cursors reuse existing
 authenticated Store cursors and a private transport key, with no cursor ledger.
 Unrelated current writes do not change the selected historical cut. Changed
 incarnation or unavailable cut is explicit; current-only catalog material
-expires when it cannot preserve its cut. Native and migrated schema11/root6
-cuts reuse authenticated owner-content postings for selected semantic owners,
+expires when it cannot preserve its cut. The selected schema12/root6 integration
+reuses authenticated owner-content access for selected semantic owners,
 Evidence creating origins and bounded Capture descriptors. This does not change
 ordinary legacy retrieval classification or claim full legacy row provenance.
-Schema10/root6 and pre-index schema11 cuts return authenticated `unavailable`;
+Unmigrated schema10/root6 cuts without an authenticated introduction return
+`unavailable`; schema11 is not a supported source generation. Older cuts in a
+migrated schema12 Store use only its explicit authenticated bootstrap rules;
 an actual current root5 cannot supply this bounded authenticated cut and fails
 at the private transport boundary. Neither case invokes a whole-history fallback.
 Catalog coverage distinguishes
 selected scientific records, live open-A1 references and bounded captured-output
-scans; a scan can yield an empty nonterminal page.
+pages. Exact current Mission/Epoch/kind membership supplies output selection,
+not an unrelated-Capture scan or page-refill loop. An empty nonterminal page is
+not silently refilled or relabeled exhausted. These are selected integration
+contracts; [Status](Status.md) owns installed-source and runtime evidence.
 
 The facade has no global inventory, synthesis, coverage-maintenance or proof
 authority. Exact artifact integrity still reads the whole selected artifact;
@@ -135,9 +140,11 @@ or state machine.
 
 The Research Workspace uses one SQLite semantic writer and one Evidence CAS.
 The inherited local Store foundation adds schema10/root6 while retaining exact
-schema9/root5 support. The accepted cumulative-research change adds schema11
-content-access commitments under root6; its source integration and structural
-verification remain unfinished as recorded in [Status](Status.md#cumulative-research-restoration).
+schema9/root5 support. The accepted cumulative-research physical design now
+selects schema12/profile2 content-access commitments under root6, replacing the
+schema11 AVL target without retaining its unused ordinary engine. Integration
+and verification remain distinct from that selection, as recorded in
+[Status](Status.md#cumulative-research-restoration).
 Semantic writes are
 immutable revisions plus compare-and-swap heads and project commits. The Store derives
 record IDs, revisions, digests, timestamps, command identity, source bindings,
@@ -351,7 +358,7 @@ remain explicit materialization routes.
 
 ## Authenticated content search
 
-The schema11 source target preserves these existing search contracts; completed
+The selected schema12 source target preserves these existing search contracts; completed
 Store/retrieval integration and structural parity are separate evidence gates.
 
 | Surface | Complete kinds/families | Defaults and scope |
@@ -379,6 +386,25 @@ also supplies unfiltered owner inventory and the five existing checkpoint field
 predicates. None of these facts is a relevance decision, completeness claim
 about science, proof premise or new owner authority. Explicit legacy generation
 read/audit compatibility does not license a silent all-corpus native fallback.
+
+The internal descriptor is closed v2: `contract_version:2`,
+`projection_profile_digest` and `root`, whose exact keys are `digest`, `kind`,
+`count`, `first`, `last`, `height`, `used_bytes`. The root counts five manifest
+roles, never total directories/postings. Profile v2 binds compact page encoding
+as well as unchanged authorized text and lexical semantics. Source10-to12
+migration is direct; schema11 descriptors/sources are not a fallback. Existing
+source-cut/caller/grant/cursor bindings still apply.
+
+The additional internal `capture_epoch_kind` namespace binds exact project,
+Mission, current-at-cut root Capture, nullable Epoch and `assignment`/`output`
+kind. Null is `("none", "")`, not any Epoch; a nonnull Epoch is
+`("epoch", nonempty_id)`. The Store selector requires both filters. This is
+typed membership for the existing observer, not lexical search, a new public
+operation, raw-body permission or a second catalog authority. Its exact
+physical directory and independent source-audit requirements are owned by
+[Data](Data.md#schema12-compact-content-index-integration); the
+[compact-index decision](../../adr/20260917_rh_compact_owner_content_index.md)
+owns the coordinated replacement rationale.
 
 ## Context contract
 

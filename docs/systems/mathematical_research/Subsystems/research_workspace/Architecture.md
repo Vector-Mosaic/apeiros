@@ -673,17 +673,24 @@ nodes amplify work; changing implementation language alone does not remove
 that amplification. The conservation boundary is the complete authorized
 discovery contract above, exact historical retrieval, source verification and
 recognition-critical qualifications, not the incumbent programming language or
-physical layout. No Rust port, replacement database or packed-block format is
-selected. A replacement requires its own justified design and preservation
-evidence; this direction neither changes the current format below nor proves
-scale performance. It serves the existing cumulative-research outcome, not a
-new mandatory redesign before release. The cross-owner preparation and
+physical layout. The [compact-index decision](../../../../adr/20260917_rh_compact_owner_content_index.md)
+selects the tested compact candidate7 for integration into the existing SQLite
+Store. No Rust port or replacement database is selected. This is a physical
+design decision, not completed Store integration, scale qualification or
+deployment. It serves the existing cumulative-research outcome. The cross-owner
+preparation and
 capability-preservation boundary is in
 [RH development and release promotion](../../../workstation_control/Architecture.md#rh-development-verification-and-release-promotion).
 
-The current schema11 design uses one private content-addressed
-directory/posting-node table under the existing Store and its persistent
-AVL/path-copy approach. Lexical directory
+The selected schema12/root6 design uses one private content-addressed table
+under the existing Store, with authenticated copy-on-write multiway pages,
+byte-bounded payloads, maximal whole tuple-component prefixes and leaf/branch
+suffix arrays. Factored immutable sources, occurrence and field maps, current
+membership and retained presence events avoid repeating complete qualified
+source/position facts in every lexical entry. Authenticated overflow and
+position-vector objects preserve large values. Production-owned modules supply
+the one ordinary engine; runtime does not import test implementations. Lexical
+directory
 keys bind project, Mission, revision scope, projection variant, source family,
 declared field and casefolded character gram. Gram lengths one/two preserve
 short-query semantics; longer queries use positional trigrams at required
@@ -691,11 +698,12 @@ relative offsets, followed by exact candidate-body substring verification.
 No stemming, Unicode equivalence rewrite, ranking or semantic similarity is
 introduced. Common queries may legitimately traverse many postings.
 
-Posting identities bind exact owner/revision/payload digest, authenticated
-origin commit and positions. Directory/posting nodes bind domain/profile,
-key/value, children, balance/height and subtree counts. Negative membership
-requires an authenticated root-to-empty-child path; missing/corrupt referenced
-nodes or invalid counts/order/positions are access errors, not zero matches.
+Logical posting identities still bind exact owner/revision/payload digest,
+authenticated origin commit and positions. Pages authenticate domain/profile,
+scope, key/value, child summaries, fences, height, counts and actual used bytes;
+compact decoding preserves all typed-key and position checks. Negative
+membership requires an authenticated seek boundary; missing/corrupt referenced
+pages or invalid counts/order/positions are access errors, not zero matches.
 Deterministic lower-bound/successor traversal pages without materializing and
 sorting the whole result set.
 
@@ -709,16 +717,22 @@ in existing complete audit; hashes alone cannot establish missing-source
 coverage. No asynchronous service, lazy per-query build or all-owner fallback
 is added.
 
-Schema11 retains root6's commitment formula and adds a closed transition
-descriptor `owner_content_index` with `contract_version`,
-`projection_profile_digest`, `root_digest`, `entry_count`. The registered
-profile fixes every family/field/projection, text derivation, gram/position,
+Schema12 retains root6's commitment formula and seals a closed transition
+descriptor `owner_content_index` with exactly `contract_version:2`,
+`projection_profile_digest` and `root`. The root summary has exactly `digest`,
+`kind`, `count`, `first`, `last`, `height`, `used_bytes`. Its count is the five
+manifest roles (`current`, `events`, `heads`, `occurrences`, `ordinary`), not a
+posting or directory total. The registered projection profile v2
+fixes every family/field/projection, text derivation, gram/position,
 scope, ordering and hash-domain rule. Nodes, owner writes, descriptor, sealed
 transition/root and command result commit together. Counts are access metadata,
 not scientific incorporation or progress.
 
-The existing offline migration owner adds exactly `(10,11,6,6)` with a new
-registered migration; do not rewrite schema10 SQL or previous digests. Preserve
+The existing offline migration owner selects exactly `(10,12,6,6)`, applying
+the registered `0011` plus `0012` DDL suffix but building only the final compact
+index. Do not rewrite `0011`, schema10 SQL or previous digests. Schema11 sources
+are rejected instead of keeping an unneeded AVL content engine; discovering a
+real required schema11 artifact would require explicit reassessment. Preserve
 the root6 dependency/coverage roots, WAL-opening behavior and staging schema10
 portable-import compatibility. If B is the verified schema10 source cut, M=B+1
 authenticates the one-time index bootstrap of eligible retained source
@@ -730,8 +744,8 @@ projection, not bootstrap-current values.
 
 Historical root6 verification selects the schema contract at the authenticated
 commit boundary, separately from today's physical schema check. Schema10/root6
-remains a retained supported generation after schema11. Preserve old root5 and
-root6 transition interpretation; entering schema11 does not repeat root5-to-root6
+remains a retained supported generation after schema12. Preserve old root5 and
+root6 transition interpretation; entering schema12 does not repeat root5-to-root6
 bootstrap. Backup/restore/migration/full-audit routes validate the new index
 and its relation to exact source projections through existing owners.
 
@@ -748,6 +762,23 @@ owners and retain exact pointer/order meaning. Complete audit independently
 rederives membership. This is an access optimization, not a new unresolved
 owner, semantic gate or treatment registry. Actual U owners/P pointers still
 cost O(U/P); bootstrap-current membership does not rewrite old checkpoints.
+
+The separate `capture_epoch_kind` namespace binds project, Mission,
+`current_at_cut`, root projection, Capture, exact nullable Epoch and
+assignment/output kind. Null Epoch is tagged `("none", "")`; a real identity is
+tagged `("epoch", epoch_id)`, never a wildcard or omitted filter. The internal
+Store route requires both Epoch and kind. The observer retains its public
+selectors and bounded-page meaning while using that exact membership instead
+of unrelated-capture scans or refill loops. Complete source audit independently
+derives this namespace; it is not lexical substring matching or a scientific
+classification owner.
+
+The ordinary engine uses one operation-local 1,024-entry/8-MiB accounted cache.
+Authenticated raw and decoded logical views are charged conservatively; an
+oversized view can be returned uncached. This is neither a hard process-RSS nor
+transient-allocation bound. Full source derivation and audit remain independent
+of the actual index; fixed-size responses, cached hashes and successful
+synthetic controls alone cannot prove production-scale performance.
 
 Verification counts preparation, all-page traversal, posting/candidate reads,
 source projection, bytes decoded/hashed/written, path copies, initial requests,

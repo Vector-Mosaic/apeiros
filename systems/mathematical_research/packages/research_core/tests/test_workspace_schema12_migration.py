@@ -24,6 +24,7 @@ from research_core.migration_executor import (  # noqa: E402
 )
 from research_core.workspace_paths import WorkspacePaths  # noqa: E402
 from research_core.workspace_recovery import (  # noqa: E402
+    RecoveryError,
     RecoveryLifecycle,
     prepare_offline_migration,
     rebackup_verified_offline_migration,
@@ -104,13 +105,13 @@ def initialize_schema10_fixture(paths, *, project_id, canonical_snapshot, actor,
     return WorkspaceStore.open(paths, expected_project_id=project_id)
 
 
-class Schema11ContractTests(unittest.TestCase):
+class Schema12ContractTests(unittest.TestCase):
     def test_generation_selection_keeps_exact_retained_contracts(self):
-        self.assertTrue(is_current_store_generation(11, 6, "mission_runtime"))
+        self.assertTrue(is_current_store_generation(12, 6, "mission_runtime"))
         for schema, root in ((9, 5), (10, 6)):
             self.assertFalse(is_current_store_generation(schema, root, "mission_runtime"))
             self.assertTrue(is_direct_mission_generation(schema, root, "mission_runtime"))
-        for schema, root in ((9, 6), (10, 5), (11, 5), (12, 6)):
+        for schema, root in ((9, 6), (10, 5), (11, 6), (12, 5), (13, 6)):
             self.assertFalse(is_direct_mission_generation(schema, root, "mission_runtime"))
 
     def test_schema10_migration_bytes_and_contract_remain_distinct(self):
@@ -119,13 +120,13 @@ class Schema11ContractTests(unittest.TestCase):
             "f4289b8fd70dbc2f23d45329876c2d7e4a2b1e05e9557d6147fdabca957b30e1",
         )
         old = registered_schema_contract(10)
-        current = registered_schema_contract(11)
+        current = registered_schema_contract(12)
         self.assertNotEqual(old["migration_set_digest"], current["migration_set_digest"])
         self.assertNotEqual(old["schema_object_digest"], current["schema_object_digest"])
         self.assertEqual(registered_schema_contract(10), old)
 
     def test_physical_contract_cannot_be_verified_as_an_older_cut(self):
-        with tempfile.TemporaryDirectory(prefix="rh-schema11-contract-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="rh-schema12-contract-") as temporary:
             with closing(_connect_workspace(Path(temporary) / "workspace.sqlite3")) as connection:
                 connection.execute("PRAGMA foreign_keys=OFF")
                 for migration in load_migrations():
@@ -135,9 +136,9 @@ class Schema11ContractTests(unittest.TestCase):
                         "INSERT INTO schema_migration VALUES(?,?,?,?)",
                         (migration.version, migration.name, migration.digest_sha256, "fixture"),
                     )
-                connection.execute("PRAGMA user_version=11")
+                connection.execute("PRAGMA user_version=12")
                 connection.execute("PRAGMA foreign_keys=ON")
-                self.assertEqual(verify_schema_contract(connection).schema_version, 11)
+                self.assertEqual(verify_schema_contract(connection).schema_version, 12)
                 with self.assertRaises(WorkspaceSchemaError):
                     verify_schema_contract(connection, schema_version=10)
                 columns = {
@@ -157,14 +158,15 @@ class Schema11ContractTests(unittest.TestCase):
                     and "SEARCH" in str(row[3])
                     for row in capture_seek
                 ), capture_seek)
-                with self.assertRaises(sqlite3.IntegrityError):
-                    connection.execute(
-                        "INSERT INTO owner_content_index_node VALUES(?,?,?)",
-                        ("a" * 64, "unregistered_kind", "{}"),
-                    )
+                for rejected_kind in ("directory", "posting", "unregistered_kind"):
+                    with self.subTest(rejected_kind=rejected_kind), self.assertRaises(sqlite3.IntegrityError):
+                        connection.execute(
+                            "INSERT INTO owner_content_index_node VALUES(?,?,?)",
+                            ("a" * 64, rejected_kind, "{}"),
+                        )
 
 
-class Schema11MigrationTests(unittest.TestCase):
+class Schema12MigrationTests(unittest.TestCase):
     def _fixture(self, *, retained_root5=False):
         fixture = recovery_fixture.WorkspaceRecoveryTests(methodName="runTest")
         self.addCleanup(fixture.doCleanups)
@@ -180,9 +182,12 @@ class Schema11MigrationTests(unittest.TestCase):
             backup=source, target_schema_version=target,
             lifecycle=RecoveryLifecycle.QUIESCED,
         )
+        if target == 12:
+            self.assertEqual(plan.current_schema_version, 10)
+            self.assertEqual(tuple(item[0] for item in plan.pending_migrations), (11, 12))
         try:
             result = execute_offline_migration(
-                plan=plan, backup=source, migration_id=label, actor="test.schema11",
+                plan=plan, backup=source, migration_id=label, actor="test.schema12",
             )
             return rebackup_verified_offline_migration(
                 source_backup=source, migration_result=result, backup_id=label + "-backup",
@@ -199,7 +204,7 @@ class Schema11MigrationTests(unittest.TestCase):
         for retained_root5 in (False, True):
             with self.subTest(retained_root5=retained_root5):
                 fixture = self._fixture(retained_root5=retained_root5)
-                source = fixture.create_backup("schema11-source")
+                source = fixture.create_backup("schema12-source")
                 if retained_root5:
                     source = self._migrate(source, target=10, label="retained-root6")
                 source_database = source.path / "workspace.sqlite3"
@@ -244,7 +249,7 @@ class Schema11MigrationTests(unittest.TestCase):
                         )
                         self.assertIs(facts, index.complete_recovery_facts)
                         # A cached complete derivation alone cannot authorize
-                        # reads while physical schema11 still has schema10
+                        # reads while physical schema12 still has schema10
                         # metadata. Ordinary generation checks remain strict.
                         with patch.object(index, "migration_source_transition", None):
                             with self.assertRaisesRegex(
@@ -279,9 +284,9 @@ class Schema11MigrationTests(unittest.TestCase):
                 with patch.object(
                     store_module, "_schema_root_transition_source_scope", observed_source_scope,
                 ):
-                    migrated = self._migrate(source, target=11, label="indexed-root6")
+                    migrated = self._migrate(source, target=12, label="indexed-root6")
                 self.assertEqual(len(observed_scopes), 2)
-                self.assertEqual(migrated.manifest.store.schema_version, 11)
+                self.assertEqual(migrated.manifest.store.schema_version, 12)
                 self.assertEqual(migrated.manifest.store.root_digest_version, 6)
                 self.assertEqual(migrated.manifest.canonical, source.manifest.canonical)
                 self.assertEqual(migrated.manifest.evidence_inventory, source.manifest.evidence_inventory)
@@ -311,9 +316,19 @@ class Schema11MigrationTests(unittest.TestCase):
                     self.assertTrue(all(row[0] is None for row in descriptors[:-1]))
                     descriptor = json.loads(descriptors[-1][0])
                     self.assertEqual(set(descriptor), {
-                        "contract_version", "projection_profile_digest", "root_digest", "entry_count",
+                        "contract_version", "projection_profile_digest", "root",
                     })
-                    self.assertGreater(descriptor["entry_count"], 0)
+                    self.assertEqual(descriptor["contract_version"], 2)
+                    self.assertEqual(set(descriptor["root"]), {
+                        "digest", "kind", "count", "first", "last", "height", "used_bytes",
+                    })
+                    self.assertEqual(descriptor["root"]["count"], 5)
+                    self.assertEqual(tuple(connection.execute(
+                        "SELECT 1 FROM workspace_root_contract_transition WHERE target_schema_version=11"
+                    )), ())
+                    self.assertEqual(tuple(connection.execute(
+                        "SELECT 1 FROM owner_content_index_node WHERE node_kind IN ('directory','posting')"
+                    )), ())
                     for commit_no in (source.manifest.store.project_commit_id,
                                       migrated.manifest.store.project_commit_id):
                         bindings = store_module._root6_transition_bindings_at_cut(
@@ -321,17 +336,27 @@ class Schema11MigrationTests(unittest.TestCase):
                             project_commit_no=commit_no,
                         )
                         self.assertIsNotNone(bindings)
+                        expected_schema = 10 if commit_no == source.manifest.store.project_commit_id else 12
+                        expected_contract = registered_schema_contract(expected_schema)
+                        self.assertEqual(
+                            bindings.schema_contract_digest,
+                            canonical_payload(expected_contract).sha256,
+                        )
 
     def test_fault_before_commit_restores_exact_source_and_after_commit_replays(self):
         fixture = self._fixture()
-        source = fixture.create_backup("schema11-fault-source")
+        source = fixture.create_backup("schema12-fault-source")
         source_digest = hashlib.sha256((source.path / "workspace.sqlite3").read_bytes()).hexdigest()
+        with self.assertRaisesRegex(RecoveryError, "schema11 is not"):
+            prepare_offline_migration(
+                backup=source, target_schema_version=11, lifecycle=RecoveryLifecycle.QUIESCED,
+            )
         plan = prepare_offline_migration(
-            backup=source, target_schema_version=11, lifecycle=RecoveryLifecycle.QUIESCED,
+            backup=source, target_schema_version=12, lifecycle=RecoveryLifecycle.QUIESCED,
         )
         prior_audit = store_module._ACTIVE_AUDIT_JOURNAL_INDEX.get()
         for point in (
-            "after_migration_statement", "after_schema_v11_owner_content_index",
+            "after_migration_statement", "after_schema_v12_owner_content_index",
             "before_migration_commit",
         ):
             reached = []
@@ -339,12 +364,12 @@ class Schema11MigrationTests(unittest.TestCase):
             def fail(actual, details):
                 reached.append(actual)
                 if actual == point:
-                    raise RuntimeError("injected schema11 fault")
+                    raise RuntimeError("injected schema12 fault")
 
             with self.assertRaises(MigrationExecutionError) as captured:
                 execute_offline_migration(
-                    plan=plan, backup=source, migration_id="schema11-" + point.replace("_", "-"),
-                    actor="test.schema11", fault_hook=fail,
+                    plan=plan, backup=source, migration_id="schema12-" + point.replace("_", "-"),
+                    actor="test.schema12", fault_hook=fail,
                 )
             self.assertIn(point, reached)
             outcome = json.loads((captured.exception.artifact / "attempt-0001.outcome.json").read_text())
@@ -354,16 +379,16 @@ class Schema11MigrationTests(unittest.TestCase):
 
         def postcommit_fail(actual, details):
             if actual == "after_migration_commit_before_return":
-                raise RuntimeError("injected schema11 acknowledgement loss")
+                raise RuntimeError("injected schema12 acknowledgement loss")
 
         with self.assertRaises(MigrationExecutionError):
             execute_offline_migration(
-                plan=plan, backup=source, migration_id="schema11-postcommit",
-                actor="test.schema11", fault_hook=postcommit_fail,
+                plan=plan, backup=source, migration_id="schema12-postcommit",
+                actor="test.schema12", fault_hook=postcommit_fail,
             )
         self.assertIs(store_module._ACTIVE_AUDIT_JOURNAL_INDEX.get(), prior_audit)
         result = execute_offline_migration(
-            plan=plan, backup=source, migration_id="schema11-postcommit", actor="test.schema11",
+            plan=plan, backup=source, migration_id="schema12-postcommit", actor="test.schema12",
         )
         self.assertIs(store_module._ACTIVE_AUDIT_JOURNAL_INDEX.get(), prior_audit)
         with closing(open_snapshot_connection(result.database)) as connection:
@@ -373,7 +398,7 @@ class Schema11MigrationTests(unittest.TestCase):
             with self.assertRaisesRegex(WorkspaceSchemaError, "not in WAL mode"):
                 verify_schema_contract(connection)
         migrated = rebackup_verified_offline_migration(
-            source_backup=source, migration_result=result, backup_id="schema11-postcommit-backup",
+            source_backup=source, migration_result=result, backup_id="schema12-postcommit-backup",
             authority_repo_root=recovery_fixture.REPO_ROOT,
         )
         self.assertIs(store_module._ACTIVE_AUDIT_JOURNAL_INDEX.get(), prior_audit)

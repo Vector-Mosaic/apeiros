@@ -119,12 +119,12 @@ class ScientificPublicationTests(unittest.TestCase):
             updates = [self._patch("science", insert={"a": treatment})]
         return {"updates": updates, "exposure_required": [pair]}
 
-    def test_fresh_schema11_root6_metadata_read_uses_authenticated_current_schema(self):
+    def test_fresh_schema12_root6_metadata_read_uses_authenticated_current_schema(self):
         metadata = self.store.read_metadata()
-        self.assertEqual(metadata["schema_version"], 11)
+        self.assertEqual(metadata["schema_version"], 12)
         self.assertEqual(metadata["root_digest_version"], 6)
         with self.store._connection(read_only=True) as connection:
-            schema = verify_schema_contract(connection, schema_version=11)
+            schema = verify_schema_contract(connection, schema_version=12)
             body, persisted_root = direct_fixture.independent_root6_body_at_commit(
                 connection,
                 schema_contract={
@@ -309,8 +309,8 @@ class ScientificPublicationTests(unittest.TestCase):
             workspace_store, "_validated_transition_journal_chain",
             side_effect=AssertionError("An exact historical read must not scan the journal chain."),
         ), mock.patch.object(
-            workspace_store, "_schema11_indexed_typed_origin_journal",
-            wraps=workspace_store._schema11_indexed_typed_origin_journal,
+            workspace_store, "_schema12_indexed_typed_origin_journal",
+            wraps=workspace_store._schema12_indexed_typed_origin_journal,
         ) as indexed_origin:
             for reference in original["context_references"]:
                 with self.subTest(context=reference["identity"]):
@@ -323,7 +323,7 @@ class ScientificPublicationTests(unittest.TestCase):
 
     def test_multi_context_historical_origin_rejects_missing_index_path_without_fallback(self):
         original, _ = self._superseded_multi_context_publication()
-        # Remove only the current sealed index's directory root in this test's
+        # Remove only the current sealed index's manifest root in this test's
         # disposable Store. Exact owner rows, commands and journals remain.
         with closing(sqlite3.connect(self.store.paths.database)) as connection:
             row = connection.execute(
@@ -333,7 +333,7 @@ class ScientificPublicationTests(unittest.TestCase):
             descriptor = json.loads(row[0])
             removed = connection.execute(
                 "DELETE FROM owner_content_index_node WHERE node_digest = ?",
-                (descriptor["root_digest"],),
+                (descriptor["root"]["digest"],),
             )
             self.assertEqual(removed.rowcount, 1)
             connection.commit()
@@ -343,7 +343,7 @@ class ScientificPublicationTests(unittest.TestCase):
         ), mock.patch.object(
             workspace_store, "_validated_transition_journal_chain",
             side_effect=AssertionError("Corruption must not invoke a journal scan."),
-        ), self.assertRaisesRegex(WorkspaceIntegrityError, "absent node"):
+        ), self.assertRaisesRegex(WorkspaceIntegrityError, "referenced object is absent"):
             self.store.get_revision(self._exact_context_reference(original["context_references"][0]))
 
     def test_multi_context_historical_origin_rejects_swapped_posting_origin(self):
@@ -388,7 +388,7 @@ class ScientificPublicationTests(unittest.TestCase):
     def test_multi_context_full_audit_derives_origins_without_index_under_audit(self):
         self._superseded_multi_context_publication()
         with mock.patch.object(
-            workspace_store, "_schema11_indexed_typed_origin_journal",
+            workspace_store, "_schema12_indexed_typed_origin_journal",
             side_effect=AssertionError("The full audit must derive typed origins from its authenticated journal."),
         ) as indexed_origin:
             report = self.store.verify_integrity()

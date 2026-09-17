@@ -24,7 +24,7 @@ the owning path policy.
 
 ## Current owner families
 
-The source-side schema11/root6 Store preserves the independent
+The selected schema12/root6 Store integration preserves the independent
 immutable revisions and current heads for:
 
 - Mission and Executive Epoch;
@@ -43,14 +43,22 @@ owners. They do not become additional semantic owner families.
 The [system Store data contract](../../Data.md#successor-mission-store) owns
 root6's fixed incremental commitment, exact historical-generation support,
 and the offline9→10 transition. The
-[schema11 source integration](../../Data.md#schema11-cumulative-research-source-integration)
-adds the exact offline10→11/root6 transition and Store-owned authenticated
-content access while retaining schema9/root5 and schema10/root6 history. Its
-`owner_content_index_node` table and journal-bound projection are derived
-access, not another semantic owner or raw-body index. Existing root/delegated
+[compact index integration](../../Data.md#schema12-compact-content-index-integration)
+selects direct offline10→12/root6 migration and one Store-owned authenticated
+compact page engine while retaining schema9/root5 and schema10/root6 history.
+The unchanged `0011` plus `0012` DDL suffix builds only the final representation;
+schema11 sources and its obsolete AVL content engine are not retained as a
+compatibility lane. Its `owner_content_index_node` table and closed v2
+journal-bound descriptor are derived access, not another semantic owner or
+raw-body index. The root summary counts five manifest roles, not postings.
+Existing root/delegated
 search projections, fixed cuts and full dynamic Capture metadata remain
 distinct; historical bootstrap, audit and actual maintenance cost are explicit.
 No retained mathematical payload or CAS binding is reinterpreted by migration.
+This is the accepted storage target; source completion, retained migration and
+deployment are separate claims in [Status](Status.md). The system Data owner
+also specifies exact typed Capture Epoch/kind membership and the operation-local
+1,024-entry/8-MiB cache accounting, which is not a process-memory guarantee.
 
 The private root6 current-dependency projection is derived, replaceable Store
 integrity/continuity state. Candidate-A1 entries carry only exact current route
@@ -252,7 +260,7 @@ the complete successor. Retention is not a compatibility lane.
 ## Current boundary
 
 Current implementation and deployment evidence lives in [Status](Status.md)
-and [Testing](Testing.md). Schema11/Context-v3/Candidate-v4 source presence is
+and [Testing](Testing.md). Schema12/Context-v3/Candidate-v4 integration is
 not structural verification, production migration or live use.
 Historical-advisory, Candidate-v3, checkpoint-stop,
 and capture-recovery data paths were deployed and canaried in exact release

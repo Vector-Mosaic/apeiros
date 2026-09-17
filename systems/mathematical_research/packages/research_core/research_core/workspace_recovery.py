@@ -165,8 +165,8 @@ _STAGING_IMPORT_REPORT_SCHEMA = (
 _STAGING_MIGRATION_REPORT_SCHEMA = (
     "mathematical_research.staging_portable_migration_report.v2"
 )
-_STAGING_SCHEMA11_MIGRATION_REPORT_SCHEMA = (
-    "mathematical_research.staging_portable_migration_report.v3"
+_STAGING_SCHEMA12_MIGRATION_REPORT_SCHEMA = (
+    "mathematical_research.staging_portable_migration_report.v4"
 )
 _STAGING_MIGRATION_OPERATION_SCHEMA = (
     "mathematical_research.staging_portable_migration_operation.v1"
@@ -1354,7 +1354,7 @@ class StoreBinding:
             (self.root_digest_version == 3 and self.schema_version > 6)
             or (self.root_digest_version == 4 and self.schema_version not in {7, 8})
             or (self.root_digest_version == 5 and self.schema_version != 9)
-            or (self.root_digest_version == 6 and self.schema_version not in {10, 11})
+            or (self.root_digest_version == 6 and self.schema_version not in {10, 12})
         ):
             raise ValueError(
                 "Mission Store schema and root-digest generations disagree"
@@ -1741,7 +1741,7 @@ def derive_staging_portable_migration_operation_id(
             {
                 "format": (
                     _STAGING_MIGRATION_OPERATION_SCHEMA if source_schema_version == 9
-                    else "mathematical_research.staging_portable_migration_operation.v2"
+                    else "mathematical_research.staging_portable_migration_operation.v3"
                 ),
                 "mission_id": mission_id,
                 "project_id": (
@@ -1755,7 +1755,7 @@ def derive_staging_portable_migration_operation_id(
                 "migration_executor_release_sha": migration_executor_release_sha,
                 **({"source_schema_version": 10, "source_root_digest_version": 6}
                    if source_schema_version == 10 else {}),
-                "target_schema_version": 10 if source_schema_version == 9 else 11,
+                "target_schema_version": 10 if source_schema_version == 9 else 12,
                 "target_root_digest_version": 6,
             }
         )
@@ -1829,7 +1829,7 @@ class _StagingPortableMigrationScope:
             )
         if kind == "migrated" and (
             manifest.backup_id != self.migrated_backup_id
-            or manifest.store.schema_version != self.source_schema_version + 1
+            or manifest.store.schema_version != (10 if self.source_schema_version == 9 else 12)
             or manifest.store.root_digest_version != 6
         ):
             raise RecoveryError(
@@ -2033,7 +2033,7 @@ class StagingPortableMigrationResult:
             or (
                 self.source.backup_schema_version, self.source_root_digest_version,
                 self.migrated.backup_schema_version, self.migrated_root_digest_version,
-            ) not in {(9, 5, 10, 6), (10, 6, 11, 6)}
+            ) not in {(9, 5, 10, 6), (10, 6, 12, 6)}
             or self.source.project_id != _RH_STAGING_PROJECT_ID
             or self.migrated.project_id != _RH_STAGING_PROJECT_ID
             or not self.mission_id
@@ -2065,7 +2065,7 @@ class StagingPortableMigrationResult:
         return {
             "schema_version": (
                 _STAGING_MIGRATION_REPORT_SCHEMA if self.source.backup_schema_version == 9
-                else _STAGING_SCHEMA11_MIGRATION_REPORT_SCHEMA
+                else _STAGING_SCHEMA12_MIGRATION_REPORT_SCHEMA
             ),
             "status": "staging_migrated_side_by_side",
             "mission_id": self.mission_id,
@@ -4787,7 +4787,7 @@ def _derive_external_reconciliation(
                 "external_reconciliation_invalid",
                 "workspace metadata is absent",
             )
-        if int(metadata["schema_version"]) in {7, 8, 9, 10, 11}:
+        if int(metadata["schema_version"]) in {7, 8, 9, 10, 12}:
             return _derive_external_reconciliation_v7(connection)
         attempts = tuple(
             connection.execute("SELECT * FROM attempt_reference ORDER BY attempt_id")
@@ -6272,10 +6272,10 @@ def rebackup_verified_offline_migration(
     ) or (migration_pair == (7, 8) and source_store.root_digest_version == 4) or (
         migration_pair == (9, 10) and source_store.root_digest_version == 5
     ) or (
-        migration_pair == (10, 11) and source_store.root_digest_version == 6
+        migration_pair == (10, 12) and source_store.root_digest_version == 6
     )
     if (
-        migration_pair not in {(5, 6), (6, 7), (7, 8), (9, 10), (10, 11)}
+        migration_pair not in {(5, 6), (6, 7), (7, 8), (9, 10), (10, 12)}
         or source_store.operating_mode != "mission_runtime"
         or not source_generation_matches
         or source_store.current_writer_epoch is not None
@@ -6286,7 +6286,7 @@ def rebackup_verified_offline_migration(
             "migration_history_unsupported",
             "rebackup supports only exact quiesced Mission/root3 5-to-6 or "
             "6-to-7, Mission/root4 7-to-8, Mission/root5 9-to-10, "
-            "or Mission/root6 10-to-11",
+            "or Mission/root6 10-to-12",
         )
     plan = prepare_offline_migration(
         backup=verified_source,
@@ -7612,7 +7612,7 @@ def _verify_recovery_snapshot_semantics(
             historical_schema8_authority = (
                 _HISTORICAL_SCHEMA8_IMMUTABLE_SNAPSHOT_AUTHORITY
             )
-        elif target_version in {9, 10, 11}:
+        elif target_version in {9, 10, 12}:
             historical_schema6_authority = None
             historical_schema7_authority = None
             historical_schema8_authority = None
@@ -7621,7 +7621,7 @@ def _verify_recovery_snapshot_semantics(
                 "backup_semantic_schema_unsupported",
                 "strong backup semantics support only schema6/root3, "
                 "historical schema7-8/root4, retained schema9/root5 and "
-                "schema10/root6, or current schema11/root6",
+                "schema10/root6, or current schema12/root6",
             )
         integrity = store.verify_integrity(
             _connection_override=connection,
@@ -11774,6 +11774,11 @@ def prepare_offline_migration(
     if verified.manifest.manifest_sha256 != backup.manifest.manifest_sha256:
         raise RecoveryError("verified_backup_required", "BackupSet binding is stale")
     current_schema_version = verified.manifest.store.schema_version
+    if current_schema_version == 11 or target_schema_version == 11:
+        raise RecoveryError(
+            "migration_history_unsupported",
+            "schema11 is not a retained runtime source or migration target",
+        )
     registered = load_migrations()
     registered_by_version = {item.version: item for item in registered}
     for applied in verified.manifest.store.migration_history:
@@ -11847,7 +11852,7 @@ def prepare_offline_migration(
             "migration_history_unsupported",
             "schema10 requires an exact quiesced schema9 Mission/root5 source",
         )
-    if target_schema_version == 11 and (
+    if target_schema_version == 12 and (
         current_schema_version != 10
         or verified.manifest.store.operating_mode != "mission_runtime"
         or verified.manifest.store.root_digest_version != 6
@@ -11858,7 +11863,7 @@ def prepare_offline_migration(
     ):
         raise RecoveryError(
             "migration_history_unsupported",
-            "schema11 requires an exact quiesced schema10 Mission/root6 source",
+            "schema12 requires an exact quiesced schema10 Mission/root6 source",
         )
     pending = tuple(
         (item.version, item.name, item.digest_sha256)
@@ -11925,7 +11930,7 @@ def migrate_portable_backup_to_staging(
     migration_operation_sha256 = migration_operation_id.removeprefix(
         _STAGING_MIGRATION_OPERATION_PREFIX
     )
-    target_schema_version = source_schema_version + 1
+    target_schema_version = 10 if source_schema_version == 9 else 12
     source_root_digest_version = 5 if source_schema_version == 9 else 6
     migration_id = f"research-staging-{migration_operation_id}-schema{target_schema_version}"
     migrated_backup_id = f"{expected_backup_id}.schema{target_schema_version}"

@@ -366,14 +366,16 @@ class _RetainedSetupSpans:
 
     @staticmethod
     def _work_bindings():
-        from research_core import owner_content_access, owner_content_index
+        from research_core import owner_content_access, owner_content_index, owner_content_pages
 
-        # Repeated passes count again. Source/scratch completion is consumption,
+        # Repeated passes count again. Source completion is consumption,
         # written nodes are transaction writes (not commit proof), and verified
         # postings are authenticated yields, not completed relation comparisons.
+        # The occurrence bootstrap does not expand/ingest lexical Postings;
+        # postings_processed therefore stays zero, not a logical-work estimate.
         return (
             (owner_content_access, "iter_authenticated_sources", "sources_processed"),
-            (owner_content_index.OwnerContentIndex, "_write_node", "nodes_written"),
+            (owner_content_pages.PageObjectStore, "_persist", "nodes_written"),
             (owner_content_index.OwnerContentIndex, "postings", "postings_verified"),
         )
 
@@ -391,24 +393,31 @@ class _RetainedSetupSpans:
                 continue
             function = node.func
             if (isinstance(function, ast.Attribute) and isinstance(function.value, ast.Name)
-                    and function.value.id == "connection" and function.attr in {"execute", "commit"}):
+                    and function.value.id in {"connection", "scratch"} and function.attr in {"execute", "commit"}):
                 sql.add(first + node.lineno - 1)
-            elif isinstance(function, ast.Name) and function.id in {"canonical_json_bytes", "loads_strict_json_object"}:
+            elif ((isinstance(function, ast.Name)
+                   and function.id in {"canonical_json_bytes", "loads_strict_json_object"})
+                  or (isinstance(function, ast.Attribute) and isinstance(function.value, ast.Name)
+                      and function.value.id == "index_module"
+                      and function.attr in {"loads_strict_json", "loads_strict_json_object"})):
                 codec.update(range(first + node.lineno - 1, first + node.end_lineno))
         return original.__code__, frozenset(sql), frozenset(codec)
 
     @staticmethod
     def _sampling_bindings():
         from research_core import owner_content_access as access, owner_content_capture as capture
-        from research_core import owner_content_index as index
+        from research_core import owner_content_index as index, owner_content_pages as pages
 
         return {
             "source": (access.iter_authenticated_sources, access.read_authenticated_source,
                        access.owner_source_projection, access.capture_source_projections,
+                       access._source_descriptor_entries,
                        capture.iter_capture_projection_occurrences, capture._root_source),
-            "posting": (index.entries_for_fields, index.entries_for_inventory, index.entries_for_presence),
+            "posting": (index._field_gram_positions, index.entries_for_fields,
+                        index.entries_for_inventory, index.entries_for_presence),
             "codec": (index.Posting._canonical_bytes, index.Posting.to_mapping,
-                      index._validate_posting_value, index._tuple_sort_key),
+                      index._validate_posting_value, index._tuple_sort_key,
+                      pages._native_json_bytes),
         }
 
     def _classify_sample(self, frame):
@@ -569,24 +578,17 @@ class _RetainedSetupSpans:
         @functools.wraps(original)
         def observed(*args, **kwargs):
             with self.span(stage):
-                if stage == "index_ingest":
-                    entry_owner = args[0] if args else None
-                    entries = measured = None
-                    if self._work_supported and entry_owner is not None:
-                        try:
-                            entries = entry_owner._entries
-                            measured = self._count_iterator(iter(entries), "postings_processed", after_resume=True)
-                            entry_owner._entries = measured
-                        except Exception:
-                            measured = None
+                if stage == "index_nodes":
+                    # This existing bootstrap span now includes direct source
+                    # ingestion and page assembly; empty scratch creation is
+                    # not a separate ingestion phase. Sample the actual engine.
+                    target = original
                     try:
-                        with self._sample_ingestion(original):
-                            return original(*args, **kwargs)
-                    finally:
-                        # Preserve the original success assignment to (), and
-                        # restore only our temporary wrapper on failure.
-                        if measured is not None and entry_owner._entries is measured:
-                            entry_owner._entries = entries
+                        target = args[0]._engine.build
+                    except (AttributeError, IndexError):
+                        pass
+                    with self._sample_ingestion(target):
+                        return original(*args, **kwargs)
                 else:
                     return original(*args, **kwargs)
         return observed
@@ -606,7 +608,6 @@ class _RetainedSetupSpans:
             (migration_executor, "_logical_database_digest", "logical_digest"),
             (owner_content_access, "bootstrap_owner_content_index", "index_build"),
             (owner_content_access, "verify_owner_content_relation", "index_audit"),
-            (owner_content_index._SortedEntries, "__enter__", "index_ingest"),
             (owner_content_index.OwnerContentIndex, "bootstrap", "index_nodes"),
             (workspace_recovery, "rebackup_verified_offline_migration", "rebackup"),
         )
@@ -895,7 +896,7 @@ class RetainedSourceShapeTests(unittest.TestCase):
         import sqlite3
         from dataclasses import replace
         from test_workspace_recovery import WorkspaceRecoveryTests
-        from test_workspace_schema11_migration import initialize_schema10_fixture
+        from test_workspace_schema12_migration import initialize_schema10_fixture
         from research_core import owner_content_access, owner_content_index, workspace_recovery
         from research_core.owner_content_projection import PROJECTION_FIELDS
 
@@ -1423,18 +1424,107 @@ class MissionObservationTests(unittest.TestCase):
             self.assertIsNotNone(self.store.read_evidence_source_artifact_page(**options))
 
     def test_output_catalog_scans_one_bounded_page_and_response_extent_is_explicit(self):
+        from dataclasses import replace
+        from research_core import owner_content_access
+        from research_core.mission_evidence import (
+            RawCaptureArtifactInput, commit_raw_capture, prepare_raw_capture,
+        )
+
+        # None is an exact Epoch selection, not a wildcard or an empty string.
+        # Before the first Epoch there can still be authentic unbound custody.
+        self.assertEqual(self._observe("catalog", collection="latest_outputs")["state"], "empty")
+        null_output = None
+        for kind in ("assignment", "output"):
+            capture = prepare_raw_capture(self.store, mission_id="mission.1", executive_epoch_id=None,
+                capture_kind=kind, observation_id=f"observation.null-epoch.{kind}",
+                assignment_id="observation.null-epoch", provenance={"kind": "observation_fixture"},
+                artifacts=(RawCaptureArtifactInput(role="text_result", logical_name="unbound.txt",
+                    content_bytes=b"Unbound synthetic observation.", media_type="text/plain", encoding="utf-8"),))
+            commit_raw_capture(self.store, cas=self.cas, record=capture,
+                lease=self.interface._writer_lease(), actor="test.observation.null-epoch")
+            if kind == "output":
+                null_output = f"capture:{capture.capture_id}"
+        with mock.patch.object(self.store, "read_owner_content_inventory_page",
+                side_effect=AssertionError("latest output must not scan Mission-wide inventory")):
+            unbound = self._observe("catalog", collection="latest_outputs", page_size=1)
+        self.assertEqual([row["value"]["handle"] for row in unbound["items"]], [null_output])
+        self.assertIsNone(unbound["items"][0]["value"]["executive_epoch_id"])
+        self.assertEqual(unbound["completeness"], "exhausted")
+        self.assertIsNone(unbound["next_cursor"])
+        with self.assertRaisesRegex(WorkspaceIntegrityError, "direct_recovery_read_scope"):
+            self.store.read_observation_capture_page(mission_id="mission.1",
+                source_project_commit=unbound["source_binding"]["project_commit"],
+                origin_epoch_id=None, capture_kind="output")
+        with self.store.direct_recovery_read_scope():
+            cut = int(self.store.read_metadata()["current_project_commit"])
+            missing = self.store.read_observation_capture_page(mission_id="mission.1", source_project_commit=cut,
+                origin_epoch_id="epoch.not-present", capture_kind="output", page_size=1)
+            self.assertEqual(deep_thaw(missing), {"records": [], "next_after": None})
+            for changed in ({"origin_epoch_id": ""}, {"origin_epoch_id": False}, {"capture_kind": "unknown"},
+                            {"page_size": True}, {"after": ("capture", "x", True)}):
+                with self.subTest(invalid_selection=changed), self.assertRaises(ValueError):
+                    self.store.read_observation_capture_page(**{
+                        "mission_id": "mission.1", "source_project_commit": cut,
+                        "origin_epoch_id": None, "capture_kind": "output", "page_size": 1, **changed})
+            # Inject a broken positive join after real authenticated membership
+            # traversal. It must fail, not masquerade as negative exhaustion.
+            real_index = owner_content_access._index
+            for fault in (None, "missing", "epoch", "kind"):
+                observed_indexes = []
+
+                def broken_index(*args, **kwargs):
+                    actual = real_index(*args, **kwargs)
+                    observed_indexes.append(actual)
+                    proxy = mock.Mock(wraps=actual)
+
+                    def posting(directory, key):
+                        # Membership traversal has closed its generator, but
+                        # its authenticated page cache must survive the joins.
+                        self.assertEqual(actual._engine._depth, 1)
+                        self.assertTrue(actual._engine._cache)
+                        found = actual.posting(directory, key)
+                        self.assertIsNotNone(found)
+                        if fault is None:
+                            return found
+                        if fault == "missing":
+                            return None
+                        metadata = deep_thaw(found.metadata)
+                        metadata["capture_descriptor"]["origin_epoch_id" if fault == "epoch" else "capture_kind"] = (
+                            "epoch.wrong" if fault == "epoch" else "assignment")
+                        return replace(found, metadata=metadata)
+
+                    proxy.posting.side_effect = posting
+                    return proxy
+
+                with self.subTest(positive_join_fault=fault), mock.patch.object(
+                        owner_content_access, "_index", side_effect=broken_index):
+                    with (contextlib.nullcontext() if fault is None else self.assertRaisesRegex(
+                            WorkspaceIntegrityError, "exact posting|typed membership")):
+                        result = self.store.read_observation_capture_page(mission_id="mission.1", source_project_commit=cut,
+                            origin_epoch_id=None, capture_kind="output", page_size=1)
+                    if fault is None:
+                        self.assertEqual([row["descriptor"]["id"] for row in result["records"]], [null_output])
+                    self.assertEqual(len(observed_indexes), 1)
+                    engine = observed_indexes[0]._engine
+                    self.assertEqual((engine._depth, engine._cache_bytes), (0, 0))
+                    self.assertFalse(engine._cache)
+                    self.assertFalse(engine._pending)
+
         epoch = self._authorize()
         self._bind(epoch)
         retrieval_fixtures.RootRetrievalTests._capture(self, epoch, "observation-assignment", kind="assignment")
         output_id = retrieval_fixtures.RootRetrievalTests._capture(self, epoch, "observation-output")
         other_output_id = retrieval_fixtures.RootRetrievalTests._capture(self, epoch, "observation-other-output")
         expected_outputs = sorted((output_id, other_output_id))
-        with mock.patch.object(self.store, "read_observation_capture_page", wraps=self.store.read_observation_capture_page) as pages:
+        with mock.patch.object(self.store, "read_observation_capture_page", wraps=self.store.read_observation_capture_page) as pages, \
+                mock.patch.object(self.store, "read_owner_content_inventory_page",
+                    side_effect=AssertionError("latest output must not scan Mission-wide inventory")):
             def bounded_page(**selection):
                 calls_before = pages.call_count
                 result = self._observe("catalog", collection="latest_outputs", page_size=1, **selection)
                 self.assertEqual(pages.call_count, calls_before + 1)
                 self.assertEqual(pages.call_args.kwargs["page_size"], 1)
+                self.assertEqual(pages.call_args.kwargs["capture_kind"], "output")
                 self.assertEqual(pages.call_args.kwargs["source_project_commit"], result["source_binding"]["project_commit"])
                 self.assertEqual(result["completeness"], "page" if result["next_cursor"] is not None else "exhausted")
                 self.assertEqual(result["coverage"]["ordering"], "ascending_capture_identity")
@@ -1443,7 +1533,9 @@ class MissionObservationTests(unittest.TestCase):
                 return result
 
             first = bounded_page()
-            self.assertEqual(first["state"], "present" if first["items"] else "empty")
+            self.assertEqual(first["state"], "present")
+            self.assertEqual(first["items"][0]["value"]["handle"], expected_outputs[0])
+            self.assertEqual(pages.call_args.kwargs["origin_epoch_id"], epoch)
             self.assertIsNotNone(first["next_cursor"])
             fixed = first["source_binding"]
 
@@ -1460,11 +1552,12 @@ class MissionObservationTests(unittest.TestCase):
 
             rows = list(first["items"])
             page = first
-            for _ in range(2):  # At most the two remaining original Captures.
+            for _ in range(1):  # Only the second selected output remains.
                 if page["next_cursor"] is None:
                     break
                 page = bounded_page(source_binding=fixed, cursor=page["next_cursor"])
                 self.assertEqual(page["source_binding"], fixed)
+                self.assertEqual(pages.call_args.kwargs["origin_epoch_id"], epoch)
                 rows.extend(page["items"])
             self.assertIsNone(page["next_cursor"])
             self.assertEqual([row["value"]["handle"] for row in rows], expected_outputs)
@@ -1481,15 +1574,9 @@ class MissionObservationTests(unittest.TestCase):
 
             fresh = bounded_page()
             self.assertGreater(fresh["source_binding"]["project_commit"], fixed["project_commit"])
+            self.assertEqual(pages.call_args.kwargs["origin_epoch_id"], successor)
+            self.assertIsNone(fresh["next_cursor"])
             rows = list(fresh["items"])
-            page = fresh
-            for _ in range(3):  # Four Captures now exist; never refill a response.
-                if page["next_cursor"] is None:
-                    break
-                page = bounded_page(source_binding=fresh["source_binding"], cursor=page["next_cursor"])
-                self.assertEqual(page["source_binding"], fresh["source_binding"])
-                rows.extend(page["items"])
-            self.assertIsNone(page["next_cursor"])
             self.assertEqual([row["value"]["handle"] for row in rows], [successor_output])
             self.assertEqual(rows[0]["value"]["executive_epoch_id"], successor)
             self.assertEqual(rows[0]["value"]["capture_kind"], "output")
@@ -1517,12 +1604,12 @@ class MissionObservationMigrationTests(unittest.TestCase):
             import_portable_backup_to_staging,
         )
         from test_workspace_schema10_migration import Schema10MigrationTests
-        from test_workspace_schema11_migration import Schema11MigrationTests
+        from test_workspace_schema12_migration import Schema12MigrationTests
 
         # The established BackupSet fixture supplies its required persisted
         # closure. The ordinary scientific records exercised below are distinct
         # from that reserved recovery/A1 material and predate both migrations.
-        migration = Schema11MigrationTests(methodName="runTest")
+        migration = Schema12MigrationTests(methodName="runTest")
         self.addCleanup(migration.doCleanups)
         source = migration._fixture(retained_root5=True)
         self.fixture = source

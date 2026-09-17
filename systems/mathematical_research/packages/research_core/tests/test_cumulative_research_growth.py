@@ -338,7 +338,7 @@ class CumulativeResearchGrowthTests(unittest.TestCase):
         return context_module.read_context_revision(self.store, context_id=identity)
 
     def test_unchanged_science_across_100_1000_10000_irrelevant_captures(self):
-        self.assertEqual(self.store.read_metadata()["schema_version"], 11)
+        self.assertEqual(self.store.read_metadata()["schema_version"], 12)
         epoch = self._start()
         source = self._scientific_context(epoch, "context.growth.source", {
             "used": self._scientific_treatment("Exact synthetic finite interface.", qualifications=["For each fixed degree only."]),
@@ -430,7 +430,7 @@ class CumulativeResearchGrowthTests(unittest.TestCase):
                 "Checkpoint dynamic Capture reindexing and owner writes are included, not hidden as setup.",
                 "No provider request/framing/history, model child computation, RSS, network or physical disk IO measured.",
                 "Unique-match every supported kind is a separate route-coverage fixture; this is not that claim.",
-                "Bootstrap/migration cost is not measured by a native schema11 fixture.",
+                "Bootstrap/migration cost is not measured by a native schema12 fixture.",
             ],
         }, sort_keys=True), flush=True)
 
@@ -1233,7 +1233,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 target.row_factory = sqlite3.Row
                 # This is the same private node-table shape, not a fake Store or
                 # a migration receipt. Only the real bulk index owner runs here.
-                target.execute("CREATE TABLE owner_content_index_node (node_digest TEXT PRIMARY KEY NOT NULL CHECK(length(node_digest)=64), node_kind TEXT NOT NULL CHECK(node_kind IN ('directory','posting')), node_json TEXT NOT NULL)")
+                target.execute("CREATE TABLE owner_content_index_node (node_digest TEXT PRIMARY KEY NOT NULL CHECK(length(node_digest)=64), node_kind TEXT NOT NULL CHECK(node_kind IN ('range-cell','range-branch','range-source','range-position-vector')), node_json TEXT NOT NULL)")
                 target.execute("BEGIN")
                 return with_sources(lambda retained, current: access_module.bootstrap_owner_content_index(
                     target, project_id="project.rh", source_project_commit=cut,
@@ -1241,7 +1241,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
 
         descriptor, phases["bulk_authenticate_sort_build_commit"] = self._phase(bulk_build)
         extents["bulk_target"] = self._extent(scratch)
-        self.assertGreater(descriptor["entry_count"], 0)
+        self.assertGreater(extents["bulk_target"]["index_node_rows"], 0)
 
         def audit_bulk():
             with closing(sqlite3.connect(f"{scratch.as_uri()}?mode=ro", uri=True)) as target:
@@ -1296,14 +1296,14 @@ class IndexDevelopmentControlTests(unittest.TestCase):
             "unique_context_payload_bytes": payload_bytes,
             "authorized_projected_field_bytes": dict(projected_bytes),
             "initial_current_plus_retained_field_membership_bytes": 2 * sum(projected_bytes.values()),
-            "bulk_entry_count_including_genesis": descriptor["entry_count"],
+            "bulk_index_node_rows_including_genesis": extents["bulk_target"]["index_node_rows"],
             "small_patch_request_bytes": len(canonical_json_bytes(request)),
             "phases": phases, "queries": queries, "extents": extents, "experimental_layouts": layouts,
             }],
             "limits": [
                 "Synthetic ~256 KiB authorized-field development rung; no production source-shape or scale qualification.",
                 "Ordinary construction includes real owner publication; bulk build is a fresh private index from authenticated real Store sources, not an offline migration or deployment proof.",
-                "Bulk scope includes small genesis owners; reported Context payload/field bytes describe only the eight added Contexts.",
+                "Bulk scope includes small genesis owners; its node-row count measures physical stored rows, not logical memberships or the five-role manifest count. Reported Context payload/field bytes describe only the eight added Contexts.",
                 "Instrumented timings include counters and source authentication; cache state is uncontrolled and phases share one process.",
                 "Peak RSS is process-lifetime high water after each phase, not phase allocation. Block counters are OS blocks; Linux IO counters are process observations, not corpus size.",
                 "Extent inspection is outside phase timing/resource deltas; database/node totals include retained historical roots and exclude temporary sort peak storage.",

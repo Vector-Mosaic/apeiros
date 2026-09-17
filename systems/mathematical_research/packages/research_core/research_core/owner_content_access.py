@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from heapq import heappop, heappush
-from itertools import zip_longest
+from contextlib import ExitStack, closing
 from typing import Any
 import hashlib
 import json
@@ -137,10 +137,35 @@ def _source_common(source: SourceProjection, revision_scope: str) -> dict[str, A
 
 def _source_descriptor_entries(source: SourceProjection, revision_scope: str,
                                common: Mapping[str, Any]) -> Iterator[Any]:
-    from .owner_content_index import entries_for_inventory, entries_for_presence
+    from .owner_content_index import (
+        Posting, _validate_posting_value, capture_epoch_kind_directory_key,
+        entries_for_inventory, entries_for_presence,
+    )
     for variant in source.fields:
         inventory_common = {**common, "metadata": {**common["metadata"], **dict(source.inventory_metadata)}}
         yield from entries_for_inventory(**inventory_common, revision_scope=revision_scope, variant=variant)
+        if revision_scope == "current_at_cut" and variant == "root" and source.kind == "capture":
+            # This is a selector of the same authenticated occurrence, not a
+            # second descriptor or an index maintained by the observer.
+            descriptor = source.inventory_metadata.get("capture_descriptor")
+            if (not isinstance(descriptor, Mapping)
+                    or "executive_epoch_id" not in source.document
+                    or "capture_kind" not in source.document):
+                raise ValueError("root Capture membership requires its exact custody selectors")
+            epoch_id, capture_kind = source.document["executive_epoch_id"], source.document["capture_kind"]
+            directory = capture_epoch_kind_directory_key(
+                source.project_id, source.mission_id, epoch_id, capture_kind,
+            )
+            if (descriptor.get("id") != source.handle
+                    or "origin_epoch_id" not in descriptor
+                    or descriptor["origin_epoch_id"] != epoch_id
+                    or descriptor.get("capture_kind") != capture_kind):
+                raise ValueError("root Capture membership differs from its committed descriptor")
+            posting = Posting((source.kind, source.identity, source.revision),
+                source.handle, source.payload_digest, source.origin_commit,
+                source_origin_commit=source.source_origin_commit, metadata=common["metadata"])
+            _validate_posting_value(posting.key, posting.to_mapping(), directory)
+            yield directory, posting
     if revision_scope == "current_at_cut" and current_checkpoint_fields(source.kind, source.document):
         yield from entries_for_presence(**{k: v for k, v in common.items() if k != "revision"}, document=source.document)
 
@@ -187,15 +212,7 @@ def apply_owner_content_delta(
     if delta.pending_capture_projection:
         _integrity("owner-content transaction has not completed its root Capture projection")
     index = _index(connection, descriptor)
-    index.apply_entries(
-        removals=(entry for sources, scope in ((delta.removed_current, "current_at_cut"),
-                                               (delta.removed_retained, "retained_history"))
-                  for source in sources for entry in source_entries(source, scope)),
-        additions=(entry for sources, scope in ((delta.added_retained, "retained_history"),
-                                                (delta.added_current, "current_at_cut"))
-                   for source in sources for entry in source_entries(source, scope)),
-    )
-    return index.persist()
+    return index.apply_delta(delta)
 
 
 def bootstrap_owner_content_index(
@@ -205,18 +222,16 @@ def bootstrap_owner_content_index(
     """Explicit migration-only full derivation; ordinary queries never call it."""
     if not connection.in_transaction:
         _integrity("owner-content bootstrap requires the migration transaction")
-    from .owner_content_index import _SortedEntries
     index = _index(connection)
 
-    def entries():
+    def inventory():
         for scope, sources in (("retained_history", retained_sources), ("current_at_cut", current_sources)):
             for source in sources:
                 if source.project_id != project_id or source.origin_commit > source_project_commit:
                     _integrity("owner-content bootstrap source escaped its authenticated cut")
-                yield from source_entries(source, scope)
+                yield scope, source
 
-    with _SortedEntries(entries(), integrity_error=index.integrity_error) as ordered:
-        return index.bootstrap(ordered)
+    return index.bootstrap(inventory())
 
 
 def verify_owner_content_relation(
@@ -230,22 +245,13 @@ def verify_owner_content_relation(
     """
     if not isinstance(descriptor, Mapping):
         _integrity("owner-content audit has no authenticated descriptor")
-    from .owner_content_index import _SortedEntries
     actual = _index(connection, descriptor)
-    actual.verify_full()
-    entries = (entry
-               for scope, sources in (("retained_history", retained_sources), ("current_at_cut", current_sources))
-               for source in sources for entry in source_entries(source, scope))
-    # Only the independently authenticated sources populate this disposable
-    # sort. The actual graph supplies neither expected members nor values.
-    with _SortedEntries(entries, integrity_error=actual.integrity_error) as expected:
-        for wanted, observed in zip_longest(expected.iter_entries(), actual.iter_entries()):
-            if wanted is not None and (observed is None or (wanted[0], wanted[1].key) < (observed[0], observed[1].key)):
-                _integrity("owner-content index omitted an eligible source projection")
-            if (wanted is None or observed is None
-                    or (wanted[0], wanted[1].key) != (observed[0], observed[1].key)
-                    or wanted[1].to_mapping() != observed[1].to_mapping()):
-                _integrity("owner-content index differs from independently derived source projections")
+    # Expected facts come only from independently authenticated source owners.
+    # The single audit checks complete graph/inverses AND source equality;
+    # do not expand the same lexical corpus into Postings first or traverse it twice.
+    actual.audit_sources((scope, source)
+        for scope, sources in (("retained_history", retained_sources), ("current_at_cut", current_sources))
+        for source in sources)
 
 
 def query_index_candidates(
@@ -288,125 +294,128 @@ def query_index_candidates(
     if after_key is not None and (len(after_key) != 3 or not all(isinstance(x, str) for x in after_key[:2]) or type(after_key[2]) is not int):
         raise ValueError("search continuation must be one exact ordered posting key")
     index = _index(connection, descriptor)
-    scope = "retained_history" if prebootstrap_current else revision_scope
-    heap: list[Any] = []
-    streams: list[Iterator[Any]] = []
-    for kind in selected_kinds:
-        for field in ("",) if inventory else selected_fields:
-            from .owner_content_index import inventory_directory_key
-            stream = iter(index.postings(inventory_directory_key(
-                project_id, mission_id, scope, variant, kind), after=after_key
-            ) if inventory else index.search_field(
-                directory_prefix=("lexical", project_id, mission_id, scope, variant, kind, field),
-                query=query, after=after_key, origin_commit_at_most=source_project_commit,
-            ))
-            ordinal = len(streams)
-            streams.append(stream)
-            posting = next(stream, None)
-            if posting is not None:
-                heappush(heap, (tuple(posting.key), ordinal, field, posting))
-    result: list[Mapping[str, Any]] = []
-    returned_key: tuple[Any, ...] | None = None
-    while heap:
-        key = heap[0][0]
-        matches: list[str] = []
-        reference_posting = None
-        while heap and heap[0][0] == key:
-            _, ordinal, field, posting = heappop(heap)
-            if reference_posting is not None and (
-                posting.reference != reference_posting.reference or
-                posting.payload_digest != reference_posting.payload_digest or
-                posting.origin_commit != reference_posting.origin_commit or
-                posting.source_origin_commit != reference_posting.source_origin_commit or
-                dict(posting.metadata) != dict(reference_posting.metadata)
-            ):
-                _integrity("owner-content field streams disagree about their exact source")
-            reference_posting = posting
-            matches.append(field)
-            next_posting = next(streams[ordinal], None)
-            if next_posting is not None:
-                heappush(heap, (tuple(next_posting.key), ordinal, field, next_posting))
-        assert reference_posting is not None
-        posting = reference_posting
-        if posting.origin_commit > source_project_commit:
-            continue
-        reference = dict(posting.metadata.get("reference", {}))
-        if (set(reference) != {"kind", "identity", "revision", "payload_sha256"}
-            or reference["kind"] != key[0] or reference["identity"] != key[1]
-            or reference["revision"] != (0 if key[0] in {"capture", "capture-artifact"} else key[2])
-            or reference["payload_sha256"] != posting.payload_digest):
-            _integrity("owner-content posting metadata differs from its exact source key")
-        expected_handle = f"{key[0]}:{key[1]}" + ("" if key[0] in {"capture", "capture-artifact"} else f"@{key[2]}")
-        if posting.reference != expected_handle:
-            _integrity("owner-content posting handle differs from its exact source key")
-        if prebootstrap_current:
-            if variant == "root" and reference["kind"] == "capture":
-                # A Capture has one immutable custody identity but several
-                # historical root-metadata occurrences. Select its last exact
-                # occurrence at C, not every old occurrence containing a term.
-                successor = next(index.postings(inventory_directory_key(
-                    project_id, mission_id, "retained_history", "root", "capture"
-                ), after=key), None)
-                if successor is not None and successor.key[:2] == key[:2] and successor.origin_commit <= source_project_commit:
-                    continue
-            elif not head_at_cut(reference, source_project_commit):
+    with index.operation(), ExitStack() as operations:
+        scope = "retained_history" if prebootstrap_current else revision_scope
+        heap: list[Any] = []
+        streams: list[Iterator[Any]] = []
+        for kind in selected_kinds:
+            for field in ("",) if inventory else selected_fields:
+                from .owner_content_index import inventory_directory_key
+                stream = iter(index.postings(inventory_directory_key(
+                    project_id, mission_id, scope, variant, kind), after=after_key
+                ) if inventory else index.search_field(
+                    directory_prefix=("lexical", project_id, mission_id, scope, variant, kind, field),
+                    query=query, after=after_key, origin_commit_at_most=source_project_commit,
+                ))
+                ordinal = len(streams)
+                streams.append(stream)
+                operations.callback(stream.close)
+                posting = next(stream, None)
+                if posting is not None:
+                    heappush(heap, (tuple(posting.key), ordinal, field, posting))
+        result: list[Mapping[str, Any]] = []
+        returned_key: tuple[Any, ...] | None = None
+        while heap:
+            key = heap[0][0]
+            matches: list[str] = []
+            reference_posting = None
+            while heap and heap[0][0] == key:
+                _, ordinal, field, posting = heappop(heap)
+                if reference_posting is not None and (
+                    posting.reference != reference_posting.reference or
+                    posting.payload_digest != reference_posting.payload_digest or
+                    posting.origin_commit != reference_posting.origin_commit or
+                    posting.source_origin_commit != reference_posting.source_origin_commit or
+                    dict(posting.metadata) != dict(reference_posting.metadata)
+                ):
+                    _integrity("owner-content field streams disagree about their exact source")
+                reference_posting = posting
+                matches.append(field)
+                next_posting = next(streams[ordinal], None)
+                if next_posting is not None:
+                    heappush(heap, (tuple(next_posting.key), ordinal, field, next_posting))
+            assert reference_posting is not None
+            posting = reference_posting
+            if posting.origin_commit > source_project_commit:
                 continue
-        item = {"reference": reference, "handle": posting.reference,
-                "origin_project_commit": posting.origin_commit,
-                "source_origin_project_commit": posting.source_origin_commit if posting.source_origin_commit is not None else posting.origin_commit,
-                "projection_commit": posting.origin_commit,
-                "matched_fields": [field for field in selected_fields if field in matches]}
-        if inventory:
-            # The serving descriptor authenticates this derived identity and
-            # origin. Bodies remain behind separately authorized exact reads.
+            reference = dict(posting.metadata.get("reference", {}))
+            if (set(reference) != {"kind", "identity", "revision", "payload_sha256"}
+                or reference["kind"] != key[0] or reference["identity"] != key[1]
+                or reference["revision"] != (0 if key[0] in {"capture", "capture-artifact"} else key[2])
+                or reference["payload_sha256"] != posting.payload_digest):
+                _integrity("owner-content posting metadata differs from its exact source key")
+            expected_handle = f"{key[0]}:{key[1]}" + ("" if key[0] in {"capture", "capture-artifact"} else f"@{key[2]}")
+            if posting.reference != expected_handle:
+                _integrity("owner-content posting handle differs from its exact source key")
+            if prebootstrap_current:
+                if variant == "root" and reference["kind"] == "capture":
+                    # A Capture has one immutable custody identity but several
+                    # historical root-metadata occurrences. Select its last exact
+                    # occurrence at C, not every old occurrence containing a term.
+                    with closing(index.postings(inventory_directory_key(
+                        project_id, mission_id, "retained_history", "root", "capture"
+                    ), after=key)) as following:
+                        successor = next(following, None)
+                    if successor is not None and successor.key[:2] == key[:2] and successor.origin_commit <= source_project_commit:
+                        continue
+                elif not head_at_cut(reference, source_project_commit):
+                    continue
+            item = {"reference": reference, "handle": posting.reference,
+                    "origin_project_commit": posting.origin_commit,
+                    "source_origin_project_commit": posting.source_origin_commit if posting.source_origin_commit is not None else posting.origin_commit,
+                    "projection_commit": posting.origin_commit,
+                    "matched_fields": [field for field in selected_fields if field in matches]}
+            if inventory:
+                # The serving descriptor authenticates this derived identity and
+                # origin. Bodies remain behind separately authorized exact reads.
+                if len(result) == page_size:
+                    return {"items": result, "next_after": list(returned_key), "has_more": True}
+                result.append(item)
+                returned_key = key
+                continue
+            if authenticated_source is None:
+                source = read_authenticated_source(connection, project_id=project_id,
+                    reference=reference, indexed_origin_commit=item["source_origin_project_commit"])
+                if variant == "root" and reference["kind"] == "capture":
+                    inventory_posting = index.posting(inventory_directory_key(
+                        project_id, mission_id, scope, "root", "capture"), key)
+                    if inventory_posting is None or (
+                        inventory_posting.reference != posting.reference
+                        or inventory_posting.payload_digest != posting.payload_digest
+                        or inventory_posting.origin_commit != posting.origin_commit
+                        or inventory_posting.source_origin_commit != posting.source_origin_commit
+                        or {k: v for k, v in inventory_posting.metadata.items() if k != "capture_descriptor"} != dict(posting.metadata)
+                    ):
+                        _integrity("root Capture lexical occurrence lost its exact inventory descriptor")
+                    capture_descriptor = inventory_posting.metadata.get("capture_descriptor")
+                    if not isinstance(capture_descriptor, Mapping):
+                        _integrity("root Capture occurrence has no authenticated metadata descriptor")
+                    if root_capture_projection is not None:
+                        independently_projected = root_capture_projection(source.document, source_project_commit, posting.origin_commit)
+                        if canonical_json_bytes(independently_projected) != canonical_json_bytes(capture_descriptor):
+                            _integrity("root Capture occurrence differs from independent same-cut projection")
+                    source = next(s for s in capture_source_projections(
+                        project_id=project_id, capture=source.document,
+                        origin_commit=item["source_origin_project_commit"],
+                        root_descriptor=capture_descriptor, projection_commit=posting.origin_commit,
+                    ) if set(s.fields) == {"root"})
+                    item["capture_descriptor"] = dict(capture_descriptor)
+            else:
+                source = authenticated_source(item)
+            if source.project_id != project_id or source.mission_id != mission_id or source.reference != reference:
+                _integrity("owner-content candidate failed exact source/scope authentication")
+            if (source.source_origin_commit if source.source_origin_commit is not None else source.origin_commit) != item["source_origin_project_commit"]:
+                _integrity("owner-content candidate source origin changed")
+            if source.origin_commit != posting.origin_commit:
+                _integrity("owner-content candidate projection occurrence changed")
+            values = source.fields.get(variant)
+            if values is None or any(query.casefold() not in values[field].casefold() for field in item["matched_fields"]):
+                _integrity("owner-content positional match differs from its authorized source projection")
             if len(result) == page_size:
                 return {"items": result, "next_after": list(returned_key), "has_more": True}
             result.append(item)
             returned_key = key
-            continue
-        if authenticated_source is None:
-            source = read_authenticated_source(connection, project_id=project_id,
-                reference=reference, indexed_origin_commit=item["source_origin_project_commit"])
-            if variant == "root" and reference["kind"] == "capture":
-                inventory_posting = index.posting(inventory_directory_key(
-                    project_id, mission_id, scope, "root", "capture"), key)
-                if inventory_posting is None or (
-                    inventory_posting.reference != posting.reference
-                    or inventory_posting.payload_digest != posting.payload_digest
-                    or inventory_posting.origin_commit != posting.origin_commit
-                    or inventory_posting.source_origin_commit != posting.source_origin_commit
-                    or {k: v for k, v in inventory_posting.metadata.items() if k != "capture_descriptor"} != dict(posting.metadata)
-                ):
-                    _integrity("root Capture lexical occurrence lost its exact inventory descriptor")
-                capture_descriptor = inventory_posting.metadata.get("capture_descriptor")
-                if not isinstance(capture_descriptor, Mapping):
-                    _integrity("root Capture occurrence has no authenticated metadata descriptor")
-                if root_capture_projection is not None:
-                    independently_projected = root_capture_projection(source.document, source_project_commit, posting.origin_commit)
-                    if canonical_json_bytes(independently_projected) != canonical_json_bytes(capture_descriptor):
-                        _integrity("root Capture occurrence differs from independent same-cut projection")
-                source = next(s for s in capture_source_projections(
-                    project_id=project_id, capture=source.document,
-                    origin_commit=item["source_origin_project_commit"],
-                    root_descriptor=capture_descriptor, projection_commit=posting.origin_commit,
-                ) if set(s.fields) == {"root"})
-                item["capture_descriptor"] = dict(capture_descriptor)
-        else:
-            source = authenticated_source(item)
-        if source.project_id != project_id or source.mission_id != mission_id or source.reference != reference:
-            _integrity("owner-content candidate failed exact source/scope authentication")
-        if (source.source_origin_commit if source.source_origin_commit is not None else source.origin_commit) != item["source_origin_project_commit"]:
-            _integrity("owner-content candidate source origin changed")
-        if source.origin_commit != posting.origin_commit:
-            _integrity("owner-content candidate projection occurrence changed")
-        values = source.fields.get(variant)
-        if values is None or any(query.casefold() not in values[field].casefold() for field in item["matched_fields"]):
-            _integrity("owner-content positional match differs from its authorized source projection")
-        if len(result) == page_size:
-            return {"items": result, "next_after": list(returned_key), "has_more": True}
-        result.append(item)
-        returned_key = key
-    return {"items": result, "next_after": None, "has_more": False}
+        return {"items": result, "next_after": None, "has_more": False}
 
 
 def _mission_id(document: Mapping[str, Any], kind: str) -> str | None:
@@ -872,7 +881,8 @@ def source_is_current_at_cut(
     selected = posting.metadata.get("selected_at_commit")
     if selected is None or selected > cut:
         return False
-    successor = next(index.postings(directory, after=(kind, identity, revision)), None)
+    with closing(index.postings(directory, after=(kind, identity, revision))) as following:
+        successor = next(following, None)
     if successor is None or successor.key[:2] != (kind, identity):
         return True
     next_selected = successor.metadata.get("selected_at_commit")

@@ -24,6 +24,7 @@ if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
 from research_core import owner_content_index as index_module  # noqa: E402
+from research_core import owner_content_pages as pages_module  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
 
 
@@ -32,17 +33,7 @@ PROJECT = "project.rh"
 MISSION = "mission.index-fixture"
 
 
-def _native_json_bytes(value):
-    """Encode caller-proven builtin JSON, without domain normalization.
-
-    Only strict-decoded trees (and closed, explicitly typed scalar records)
-    qualify. This is not a validator or a replacement for canonical_json_bytes:
-    domain mappings and non-string object keys still require its normalization.
-    Keep these options byte-identical to that owner's final JSON encoding.
-    """
-    return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True,
-                      separators=(",", ":")).encode("utf-8")
-
+_native_json_bytes = pages_module._native_json_bytes
 
 class IndexIntegrityError(ValueError):
     pass
@@ -65,18 +56,7 @@ class _SourceFactoredSortedDiscriminator(index_module._SortedEntries):
         self._source_groups = groups
         self._sources = OrderedDict()
 
-    @staticmethod
-    def _same_json(left, right):
-        # Preserve JSON scalar types/qualifications, not Python's True == 1.
-        # Lists and tuples have the same production canonical JSON meaning.
-        if isinstance(left, Mapping) and isinstance(right, Mapping):
-            return (left.keys() == right.keys()
-                    and all(_SourceFactoredSortedDiscriminator._same_json(left[key], right[key]) for key in left))
-        if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
-            return (len(left) == len(right)
-                    and all(_SourceFactoredSortedDiscriminator._same_json(a, b) for a, b in zip(left, right)))
-        return type(left) is type(right) and left == right and (type(left) is not float or repr(left) == repr(right))
-
+    _same_json = staticmethod(pages_module._same_json)
     def __enter__(self):
         super().__enter__()
         try:
@@ -167,7 +147,7 @@ class _SourceFactoredSortedDiscriminator(index_module._SortedEntries):
             yield scope, index_module._posting_from_value(tuple(index_module.loads_strict_json(key)), self._expand(raw), scope)
 
 
-class _PackedPostingDiscriminator:
+class _PackedPostingDiscriminator(pages_module.PageObjectStore):
     """Fixture-only physical comparison, deliberately not a second index engine.
 
     Leaves and source descriptors are authenticated and independently comparable
@@ -185,41 +165,9 @@ class _PackedPostingDiscriminator:
             "CREATE TABLE packed_posting_experiment (digest TEXT PRIMARY KEY, kind TEXT, body TEXT)"
         )
 
-    def _store(self, kind, **payload):
-        body = {"domain": self._DOMAIN, "profile": PROFILE, "kind": kind, **payload}
-        raw = canonical_json_bytes(body)
-        digest = hashlib.sha256(raw).hexdigest()
-        inserted = self.connection.execute(
-            "INSERT INTO packed_posting_experiment VALUES (?,?,?) ON CONFLICT DO NOTHING",
-            (digest, kind, raw.decode("utf-8")),
-        ).rowcount
-        if not inserted:
-            previous = self.connection.execute(
-                "SELECT body FROM packed_posting_experiment WHERE digest=?", (digest,),
-            ).fetchone()
-            if previous is None or previous[0].encode("utf-8") != raw:
-                raise IndexIntegrityError("experimental object collision")
-        return digest
-
-    def _load(self, digest, kind):
-        # Preserve the body-only fixture adapter; authentication and its byte
-        # extent have one owner, shared with the growing candidate's cache.
-        return self._load_record(digest, kind)[0]
-
-    def _load_record(self, digest, kind):
-        row = self.connection.execute(
-            "SELECT kind,body FROM packed_posting_experiment WHERE digest=?", (digest,),
-        ).fetchone()
-        if row is None:
-            raise IndexIntegrityError("experimental referenced object is absent")
-        body = index_module.loads_strict_json_object(row[1])
-        raw = _native_json_bytes(body)
-        if (row[0] != kind or body.get("kind") != kind or body.get("domain") != self._DOMAIN
-                or body.get("profile") != PROFILE or raw.decode("utf-8") != row[1]
-                or hashlib.sha256(raw).hexdigest() != digest):
-            raise IndexIntegrityError("experimental object authentication failed")
-        return body, len(raw)
-
+        super().__init__(connection, profile_sha256=PROFILE, integrity_error=IndexIntegrityError,
+                         table="packed_posting_experiment", digest_column="digest",
+                         kind_column="kind", body_column="body", domain=self._DOMAIN)
     def build(self, ordered):
         directories = []
         sources = OrderedDict()
@@ -395,203 +343,27 @@ class _PackedPostingDiscriminator:
         return tuple(self._leaf_entries(directory, directory["leaves"][leaf_ordinal], OrderedDict()))
 
 
-class _MultiwayRangeDiscriminator:
-    """Test-only byte-packed, growing COW pages; not a production codec.
+class _MultiwayRangeDiscriminator(pages_module.PageTree):
+    """Comparison-only policies over the production page implementation."""
 
-    Operation-local reuse is bounded by count and encoded bytes. The fixture
-    ordinary builder and explicit delta materialize small inputs/new objects;
-    the occurrence bootstrap spills ordered rows and final-page frontiers.
-    Large VALUES use authenticated chunk trees; oversized routing KEYS are not
-    qualified here. Mutations write reachable staged objects; bulk construction
-    writes final pages in the caller's transaction.
-    """
-
-    _OVERFLOW = ("overflow",)
-    _SUMMARY = {"digest", "kind", "count", "first", "last", "height", "used_bytes"}
-    _COMPACT_CODEC = "tuple-prefix-v1"
-    _CHILD_FIELDS = ("digest", "kind", "count", "first", "last", "height", "used_bytes")
-    _VALIDATION_FLAG_BYTES = len(canonical_json_bytes({"basic": False, "children": False, "native_json": False}))
-
-    def __init__(self, packed, *, page_bytes=4096, position_mode="inline", inline_posting_leaves=False,
-                 compact_page_keys=False):
-        self.packed, self.page_bytes = packed, page_bytes
-        # Comparison-only representation switch, never a production profile.
-        # The default continues to encode precisely the existing membership.
+    def __init__(self, packed, *, page_bytes=4096, position_mode="inline",
+                 inline_posting_leaves=False, compact_page_keys=False):
         if position_mode not in {"inline", "shared", "oversized_exact", "oversized_compact"}:
             raise ValueError("experimental position mode is unknown")
         if type(inline_posting_leaves) is not bool:
             raise ValueError("experimental inline posting policy must be boolean")
-        if type(compact_page_keys) is not bool:
-            raise ValueError("experimental compact page policy must be boolean")
-        self.position_mode = position_mode
-        self.inline_posting_leaves = inline_posting_leaves
-        self.compact_page_keys = compact_page_keys
-        self._depth = 0
-        self._cache, self._pending = OrderedDict(), {}
-        self._cache_bytes = 0
-        self.cache_items_limit, self.cache_bytes_limit = 128, 2 * 1024 * 1024
-        self.peak_cache_items = self.peak_cache_bytes = 0
-        self._bootstrap_scratch = None
-        self._bootstrap_cursors = set()
-        self._bootstrap_job = 0
-        self.bootstrap_buffers = {}
+        super().__init__(packed, page_bytes=page_bytes, compact_page_keys=compact_page_keys)
+        self.position_mode, self.inline_posting_leaves = position_mode, inline_posting_leaves
 
-    @contextmanager
-    def _operation(self):
-        self._depth += 1
-        try:
-            yield
-        finally:
-            self._depth -= 1
-            if not self._depth:
-                self._cache.clear()
-                self._pending.clear()
-                self._cache_bytes = 0
+    def _posting_references(self, encoded):
+        value = self._decode(encoded)
+        references = [value["source"]]
+        if "overflow" in encoded:
+            references.append(encoded["overflow"]["digest"])
+        if "position_vector" in value:
+            references.append(value["position_vector"])
+        return references
 
-    def _cached(self, key):
-        found = self._cache.get(key) if self._depth else None
-        if found is not None:
-            self._cache.move_to_end(key)
-            return found[0]
-        return None
-
-    def _remember(self, key, value, size):
-        if self._depth:
-            if key in self._cache:
-                self._cache_bytes -= self._cache.pop(key)[1]
-            if size > self.cache_bytes_limit:
-                return value
-            self._cache[key] = (value, size)
-            self._cache_bytes += size
-            while len(self._cache) > self.cache_items_limit or self._cache_bytes > self.cache_bytes_limit:
-                self._cache_bytes -= self._cache.popitem(last=False)[1][1]
-            self.peak_cache_items = max(self.peak_cache_items, len(self._cache))
-            self.peak_cache_bytes = max(self.peak_cache_bytes, self._cache_bytes)
-        return value
-
-    def _write(self, kind, references=(), **payload):
-        if self._bootstrap_scratch is not None:
-            # Bulk pages are final when sealed. Reuse the existing collision
-            # owner, inside the caller's transaction; never commit here.
-            self.bootstrap_buffers["pending_objects_peak"] = max(
-                self.bootstrap_buffers["pending_objects_peak"], len(self._pending))
-            return self.packed._store(kind, **payload)
-        body = {"domain": self.packed._DOMAIN, "profile": PROFILE, "kind": kind, **payload}
-        raw = canonical_json_bytes(body)
-        digest = hashlib.sha256(raw).hexdigest()
-        previous = self._pending.get(digest)
-        if previous is not None and previous[1] != raw:
-            raise IndexIntegrityError("experimental staged object collision")
-        self._pending[digest] = (body, raw, tuple(references))
-        return digest
-
-    def _object(self, digest, kind):
-        key = ("object", digest, kind)
-        record = self._cached(key)
-        if record is None:
-            if digest in self._pending:
-                body, raw, _references = self._pending[digest]
-                if body["kind"] != kind:
-                    raise IndexIntegrityError("experimental staged kind differs")
-                size = len(raw)
-                native_json = False  # Pending values can retain domain mappings.
-            else:
-                body, size = self.packed._load_record(digest, kind)
-                native_json = True  # The strict decoder owns this builtin tree.
-            # One body/validation record, not separate object/node/False/True
-            # entries. Charge validation/provenance flags at their largest encoded
-            # size; this is bounded encoded accounting, not a Python RSS claim.
-            record = SimpleNamespace(body=body, basic=False, children=False, native_json=native_json, logical_body=None,
-                cache_size=size + self._VALIDATION_FLAG_BYTES)
-            self._remember(key, record, record.cache_size)
-        return record
-
-    def _load(self, digest, kind):
-        return self._object(digest, kind).body
-
-    def _commit(self, root):
-        visited = set()
-
-        def visit(digest):
-            if digest in visited or digest not in self._pending:
-                return
-            visited.add(digest)
-            body, raw, references = self._pending[digest]
-            for reference in references:
-                visit(reference)
-            inserted = self.packed.connection.execute(
-                "INSERT INTO packed_posting_experiment VALUES (?,?,?) ON CONFLICT DO NOTHING",
-                (digest, body["kind"], raw.decode("utf-8")),
-            ).rowcount
-            if not inserted:
-                previous = self.packed.connection.execute(
-                    "SELECT kind,body FROM packed_posting_experiment WHERE digest=?", (digest,),
-                ).fetchone()
-                if previous != (body["kind"], raw.decode("utf-8")):
-                    raise IndexIntegrityError("experimental persisted object collision")
-
-        visit(root["digest"])
-        return root
-
-    def _encode(self, value):
-        raw = canonical_json_bytes(value)
-        if len(raw) <= self.page_bytes // 3:
-            return {"inline": value}
-        chunks = [((ordinal,), {"chunk": base64.b64encode(raw[offset:offset + self.page_bytes // 8]).decode("ascii")})
-                  for ordinal, offset in enumerate(range(0, len(raw), self.page_bytes // 8))]
-        return {"overflow": self._tree(self._OVERFLOW, chunks), "size": len(raw),
-                "sha256": hashlib.sha256(raw).hexdigest()}
-
-    def _decode(self, value):
-        if set(value) == {"inline"}:
-            return value["inline"]
-        if set(value) != {"overflow", "size", "sha256"}:
-            raise IndexIntegrityError("experimental value reference shape differs")
-        if not index_module._integer(value["size"]) or not index_module._digest(value["sha256"]):
-            raise IndexIntegrityError("experimental overflow length/digest differs")
-        key = ("value", value["overflow"]["digest"], value["sha256"], value["size"])
-        decoded = self._cached(key)
-        if decoded is None:
-            chunks = []
-            for ordinal, (index, item) in enumerate(self._items(value["overflow"], self._OVERFLOW)):
-                if index != (ordinal,) or set(item) != {"chunk"}:
-                    raise IndexIntegrityError("experimental overflow sequence differs")
-                chunks.append(base64.b64decode(item["chunk"], validate=True))
-            raw = b"".join(chunks)
-            if len(raw) != value["size"] or hashlib.sha256(raw).hexdigest() != value["sha256"]:
-                raise IndexIntegrityError("experimental overflow bytes differ")
-            decoded = index_module.loads_strict_json_object(raw)
-            self._remember(key, decoded, len(raw))
-        return decoded
-
-    def _seal(self, scope, kind, items, *, prepared=None):
-        leaf = kind == "range-cell"
-        field = "entries" if leaf else "children"
-        if self.compact_page_keys:
-            payload, used = self._compact_payload(kind, items, prepared=prepared)
-        else:
-            payload, used = {field: items}, len(canonical_json_bytes(items))
-        if used > self.page_bytes:
-            raise ValueError("experimental routing key exceeds page capacity")
-        count = len(items) if leaf else sum(child["count"] for child in items)
-        first = (items[0]["key"] if leaf else items[0]["first"]) if items else None
-        last = (items[-1]["key"] if leaf else items[-1]["last"]) if items else None
-        height = 0 if leaf else items[0]["height"] + 1
-        references = []
-        if leaf:
-            for item in items:
-                encoded = item["value"]
-                if "overflow" in encoded:
-                    references.append(encoded["overflow"]["digest"])
-                value = self._decode(encoded)
-                references.extend(self._value_references(scope, tuple(item["key"]), value))
-        else:
-            references.extend(child["digest"] for child in items)
-        digest = self._write(kind, references, scope=list(scope), count=count, first=first, last=last,
-                             height=height, used_bytes=used, **payload,
-                             **({"page_codec": self._COMPACT_CODEC} if self.compact_page_keys else {}))
-        return {"digest": digest, "kind": kind, "count": count, "first": first, "last": last,
-                "height": height, "used_bytes": used}
 
     def _value_references(self, scope, key, value):
         # Only descendant discovery is overridable. Default envelopes, order,
@@ -605,238 +377,6 @@ class _MultiwayRangeDiscriminator:
             return [value["source"]] + ([value["position_vector"]] if "position_vector" in value else [])
         return []
 
-    @staticmethod
-    def _page_key(value):
-        # Check types BEFORE equality/common-prefix work: True is not revision1.
-        if not isinstance(value, (list, tuple)) or any(
-                type(part) is not str and not (type(part) is int and part >= 0) for part in value):
-            raise IndexIntegrityError("experimental page key has invalid components")
-        return tuple(value)
-
-    @staticmethod
-    def _common_key_prefix(left, right):
-        width = 0
-        for a, b in zip(left, right):
-            if type(a) is not type(b) or a != b:
-                break
-            width += 1
-        return left[:width]
-
-    def _compact_profile(self, kind, item):
-        leaf = kind == "range-cell"
-        if not isinstance(item, dict) or set(item) != ({"key", "value"} if leaf else self._SUMMARY):
-            raise IndexIntegrityError("experimental compact input shape differs")
-        keys = [self._page_key(item["key"])] if leaf else [self._page_key(item[name]) for name in ("first", "last")]
-        suffix_sizes, prefix_sizes = [], None
-        for key in keys:
-            lengths = [len(canonical_json_bytes(part)) for part in key]
-            suffix, total = [0] * (len(key) + 1), sum(lengths)
-            for width in range(len(key) + 1):
-                suffix[width] = 2 + total + max(0, len(key) - width - 1)
-                if width < len(key):
-                    total -= lengths[width]
-            suffix_sizes.append(suffix)
-            if prefix_sizes is None:
-                prefix_sizes, total = [2], 0
-                for width, length in enumerate(lengths, 1):
-                    total += length
-                    prefix_sizes.append(2 + total + width - 1)
-        static = (3 + len(canonical_json_bytes(item["value"])) if leaf else
-                  8 + sum(len(canonical_json_bytes(item[name])) for name in self._CHILD_FIELDS if name not in {"first", "last"}))
-        costs = [static + sum(sizes[width] for sizes in suffix_sizes)
-                 for width in range(min(map(len, keys)) + 1)]
-        prefix = keys[0]
-        for key in keys[1:]:
-            prefix = self._common_key_prefix(prefix, key)
-        return SimpleNamespace(prefix=prefix, prefix_sizes=prefix_sizes, costs=costs)
-
-    def _compact_state(self, kind, state, profile):
-        if state is None:
-            count, prefix, sizes, costs = 1, profile.prefix, profile.prefix_sizes, profile.costs
-        else:
-            count = state.count + 1
-            prefix = self._common_key_prefix(state.prefix, profile.prefix)
-            sizes = state.prefix_sizes
-            costs = [a + b for a, b in zip(state.costs, profile.costs)]
-        field = "entries" if kind == "range-cell" else "children"
-        # Fixed JSON punctuation plus additive row/suffix lengths. No complete
-        # candidate page is re-serialized on append or on each possible split.
-        base = len('{"key_prefix":[],"' + field + '":[]}')
-        size = base + sizes[len(prefix)] - 2 + costs[len(prefix)] + count - 1
-        return SimpleNamespace(count=count, prefix=prefix, prefix_sizes=sizes, costs=costs, size=size)
-
-    def _compact_payload(self, kind, items, *, prepared=None):
-        # A finalized packing group already owns these exact row profiles.
-        # Direct seals prepare once; neither path bypasses actual-byte checking.
-        state = prepared
-        if state is None:
-            for item in items:
-                state = self._compact_state(kind, state, self._compact_profile(kind, item))
-        prefix = () if state is None else state.prefix
-        width, leaf = len(prefix), kind == "range-cell"
-        rows = ([[item["key"][width:], item["value"]] for item in items] if leaf else
-                [[item[name][width:] if name in {"first", "last"} else item[name]
-                  for name in self._CHILD_FIELDS] for item in items])
-        payload = {"key_prefix": list(prefix), "entries" if leaf else "children": rows}
-        actual = len(canonical_json_bytes(payload))
-        if state is not None and actual != state.size:
-            raise IndexIntegrityError("experimental compact size accounting differs")
-        return payload, actual
-
-    def _compact_groups(self, items, kind):
-        previous, previous_state, current, state = None, None, [], None
-        for item in items:
-            profile = self._compact_profile(kind, item)
-            alone = self._compact_state(kind, None, profile)
-            if alone.size > self.page_bytes:
-                raise ValueError("experimental routing key exceeds page capacity")
-            proposed = self._compact_state(kind, state, profile)
-            if current and proposed.size > self.page_bytes:
-                if previous is not None:
-                    yield [value for value, _profile in previous], previous_state
-                previous, previous_state, current, state = current, state, [], None
-                proposed = alone
-            current.append((item, profile))
-            state = proposed
-            if self._bootstrap_scratch is not None:
-                peak = state.size + (0 if previous_state is None else previous_state.size)
-                self.bootstrap_buffers["tail_payload_bytes_peak"] = max(self.bootstrap_buffers["tail_payload_bytes_peak"], peak)
-                self.bootstrap_buffers["tail_entries_peak"] = max(self.bootstrap_buffers["tail_entries_peak"],
-                    len(current) + (0 if previous is None else len(previous)))
-        if previous is not None:
-            tail = previous + current
-            suffix_states, suffix = [None] * (len(tail) + 1), None
-            for ordinal in range(len(tail) - 1, -1, -1):
-                suffix = self._compact_state(kind, suffix, tail[ordinal][1])
-                suffix_states[ordinal] = suffix
-            prefix, best = None, None
-            for ordinal in range(1, len(tail)):
-                prefix = self._compact_state(kind, prefix, tail[ordinal - 1][1])
-                right = suffix_states[ordinal]
-                if max(prefix.size, right.size) <= self.page_bytes:
-                    choice = (abs(prefix.size - right.size), ordinal)
-                    if best is None or choice < best[0]:
-                        best = choice, prefix, right
-            if best is not None:
-                split = best[0][1]
-                previous, current = tail[:split], tail[split:]
-                previous_state, state = best[1:]
-            yield [value for value, _profile in previous], previous_state
-        if current:
-            yield [value for value, _profile in current], state
-
-    def _page_groups(self, items, kind=None, *, prepared=False):
-        if self.compact_page_keys:
-            for group, state in self._compact_groups(items, kind):
-                yield (group, state) if prepared else group
-            return
-        # The only uncertain pages are the last completed page and its tail.
-        # Earlier pages cannot participate in the existing final-pair balance.
-        previous, previous_size, current, size = None, 0, [], 2
-        for item in items:
-            cost = len(canonical_json_bytes(item))
-            if cost + 2 > self.page_bytes:
-                raise ValueError("experimental routing key exceeds page capacity")
-            if current and size + cost + 1 > self.page_bytes:
-                if previous is not None:
-                    yield (previous, None) if prepared else previous
-                previous, previous_size = current, size
-                current, size = [], 2
-            size += cost + bool(current)
-            current.append(item)
-            if self._bootstrap_scratch is not None:
-                sizes = size + previous_size
-                self.bootstrap_buffers["tail_payload_bytes_peak"] = max(
-                    self.bootstrap_buffers["tail_payload_bytes_peak"], sizes)
-                self.bootstrap_buffers["tail_entries_peak"] = max(
-                    self.bootstrap_buffers["tail_entries_peak"], len(current) + (0 if previous is None else len(previous)))
-        # Balance the tail instead of permanently retaining a tiny final page.
-        if previous is not None:
-            tail = previous + current
-            costs = [len(canonical_json_bytes(item)) for item in tail]
-            total, prefix, possible = sum(costs), 0, []
-            for i in range(1, len(tail)):
-                prefix += costs[i - 1]
-                left, right = prefix + i + 1, total - prefix + len(tail) - i + 1
-                if max(left, right) <= self.page_bytes:
-                    possible.append((abs(left - right), i))
-            if possible:
-                split = min(possible)[1]
-                previous, current = tail[:split], tail[split:]
-            yield (previous, None) if prepared else previous
-        if current:
-            yield (current, None) if prepared else current
-
-    def _pack(self, scope, kind, items):
-        return [self._seal(scope, kind, group, prepared=state)
-                for group, state in self._page_groups(items, kind, prepared=True)]
-
-    def _finish(self, scope, pages):
-        if not pages:
-            return self._seal(scope, "range-cell", [])
-        while len(pages) > 1:
-            parents = self._pack(scope, "range-branch", pages)
-            if len(parents) >= len(pages):
-                raise ValueError("experimental routing key prevents branching")
-            pages = parents
-        root = pages[0]
-        while root["kind"] == "range-branch":
-            children = self._node(root, scope)["children"]
-            if len(children) != 1:
-                break
-            root = children[0]
-        return root
-
-    def _tree(self, scope, items):
-        if self._bootstrap_scratch is not None:
-            return self._bootstrap_tree(scope, items)
-        return self._finish(scope, self._pack(scope, "range-cell", [
-            {"key": list(key), "value": self._encode(value)} for key, value in items
-        ]))
-
-    def _bootstrap_tree(self, scope, items):
-        # Level summaries spill into the SAME private sorted-input lifetime.
-        # There is no full-level Python frontier or staged-object arena.
-        scratch = self._bootstrap_scratch
-        self._bootstrap_job += 1
-        job, level, previous_count = self._bootstrap_job, 0, None
-        values = ({"key": list(key), "value": self._encode(value)} for key, value in items)
-        try:
-            while True:
-                count = 0
-                kind = "range-cell" if level == 0 else "range-branch"
-                for group, state in self._page_groups(values, kind, prepared=True):
-                    page = self._seal(scope, kind, group, prepared=state)
-                    scratch.execute("INSERT INTO occurrence_bootstrap_levels VALUES (?,?,?,?)",
-                                    (job, level, count, canonical_json_bytes(page).decode("utf-8")))
-                    count += 1
-                self.bootstrap_buffers["level_rows_peak"] = max(self.bootstrap_buffers["level_rows_peak"], count)
-                if level:
-                    scratch.execute("DELETE FROM occurrence_bootstrap_levels WHERE job=? AND level=?", (job, level - 1))
-                    if count >= previous_count:
-                        raise ValueError("experimental routing key prevents branching")
-                if not count:
-                    return self._seal(scope, "range-cell", [])
-                if count == 1:
-                    raw = scratch.execute("SELECT body FROM occurrence_bootstrap_levels WHERE job=? AND level=?",
-                                          (job, level)).fetchone()[0]
-                    return index_module.loads_strict_json_object(raw)
-                previous_count = count
-                cursor = self._bootstrap_select("SELECT body FROM occurrence_bootstrap_levels WHERE job=? AND level=? ORDER BY ordinal",
-                                                (job, level))
-                values = (index_module.loads_strict_json_object(raw) for (raw,) in cursor)
-                level += 1
-        finally:
-            scratch.execute("DELETE FROM occurrence_bootstrap_levels WHERE job=?", (job,))
-
-    def _posting_references(self, encoded):
-        value = self._decode(encoded)
-        references = [value["source"]]
-        if "overflow" in encoded:
-            references.append(encoded["overflow"]["digest"])
-        if "position_vector" in value:
-            references.append(value["position_vector"])
-        return references
 
     def _inline_posting_entries(self, value, scope):
         if "inline_postings" not in value:
@@ -861,12 +401,14 @@ class _MultiwayRangeDiscriminator:
             raise IndexIntegrityError("experimental inline posting order differs")
         return entries
 
+
     def _finalize_posting_tree(self, scope, root):
         if self.inline_posting_leaves and root["kind"] == "range-cell" and root["count"]:
             value = self._inline_posting_value(scope, self._node(root, scope)["entries"])
             if value is not None:
                 return value
         return root
+
 
     def _inline_posting_value(self, scope, entries):
         if not self.inline_posting_leaves or not entries:
@@ -889,11 +431,13 @@ class _MultiwayRangeDiscriminator:
             raise IndexIntegrityError("experimental inline posting value overflowed")
         return value
 
+
     def _posting_count(self, tree, scope):
         inline = self._inline_posting_entries(tree, scope)
         if inline is None:
             self._node(tree, scope)
         return tree["count"]
+
 
     def _posting_get(self, tree, scope, key):
         inline = self._inline_posting_entries(tree, scope)
@@ -901,6 +445,7 @@ class _MultiwayRangeDiscriminator:
             return self._get(tree, scope, key)
         item = next((item for item in inline if tuple(item["key"]) == key), None)
         return None if item is None else self._decode(item["value"])
+
 
     def _posting_items(self, tree, scope, after=None):
         inline = self._inline_posting_entries(tree, scope)
@@ -911,197 +456,6 @@ class _MultiwayRangeDiscriminator:
                 if after is None or tuple(item["key"]) > after:
                     yield tuple(item["key"]), self._decode(item["value"])
 
-    def _node(self, root, scope, *, children=True):
-        if (set(root) != self._SUMMARY or root["kind"] not in {"range-cell", "range-branch"}
-                or not index_module._digest(root["digest"])
-                or any(not index_module._integer(root[name]) for name in ("count", "height", "used_bytes"))):
-            raise IndexIntegrityError("experimental multiway summary shape differs")
-        record = self._object(root["digest"], root["kind"])
-        body = record.body
-        encode_size = _native_json_bytes if record.native_json else canonical_json_bytes
-        leaf = root["kind"] == "range-cell"
-        field = "entries" if leaf else "children"
-        compact = "page_codec" in body or "key_prefix" in body
-        if compact:
-            if (not self.compact_page_keys or body.get("page_codec") != self._COMPACT_CODEC
-                    or set(body) != (self._SUMMARY - {"digest"}) | {"domain", "profile", "scope", field, "page_codec", "key_prefix"}
-                    or not isinstance(body["key_prefix"], list) or not isinstance(body[field], list)):
-                raise IndexIntegrityError("experimental compact page codec or shape differs")
-            if (body["scope"] != list(scope)
-                    or any(body[name] != root[name] or type(body[name]) is not type(root[name])
-                           for name in self._SUMMARY - {"digest"})):
-                raise IndexIntegrityError("experimental multiway scope/summary differs")
-            for name in ("first", "last"):
-                if root[name] is not None:
-                    self._page_key(root[name])
-                if body[name] is not None:
-                    self._page_key(body[name])
-            if not record.basic:
-                payload = {"key_prefix": body["key_prefix"], field: body[field]}
-                if len(encode_size(payload)) != root["used_bytes"] or root["used_bytes"] > self.page_bytes:
-                    raise IndexIntegrityError("experimental multiway page bytes differ")
-            # Authenticate stored bytes first (_object), then reconstruct only
-            # strict typed keys. Source/position/value codecs are unchanged.
-            if record.logical_body is None:
-                prefix = self._page_key(body["key_prefix"])
-                items, common = [], None
-                for row in body[field]:
-                    if not isinstance(row, list) or len(row) != (2 if leaf else len(self._CHILD_FIELDS)):
-                        raise IndexIntegrityError("experimental compact row arity differs")
-                    if leaf:
-                        if not isinstance(row[0], list) or not isinstance(row[1], dict):
-                            raise IndexIntegrityError("experimental compact leaf row differs")
-                        key = prefix + self._page_key(row[0])
-                        item, keys = {"key": list(key), "value": row[1]}, (key,)
-                    else:
-                        item = dict(zip(self._CHILD_FIELDS, row))
-                        keys = []
-                        for name in ("first", "last"):
-                            if not isinstance(item[name], list):
-                                raise IndexIntegrityError("experimental compact child fence differs")
-                            key = prefix + self._page_key(item[name])
-                            item[name] = list(key)
-                            keys.append(key)
-                    for key in keys:
-                        common = key if common is None else self._common_key_prefix(common, key)
-                    items.append(item)
-                if prefix != (() if common is None else common):
-                    raise IndexIntegrityError("experimental compact prefix is not canonical")
-                logical = {name: value for name, value in body.items() if name not in {"key_prefix", "page_codec"}}
-                logical[field] = items
-                record.logical_body = logical
-                # Retain one record but charge BOTH physical and reconstructed
-                # canonical byte extents, conservatively counting shared values
-                # twice. An over-budget decoded view evicts the raw record too.
-                record.cache_size += len(encode_size(logical))
-                self._remember(("object", root["digest"], root["kind"]), record, record.cache_size)
-            body = record.logical_body
-        # A cached body never vouches for a newly supplied parent summary or
-        # scope. Check this binding on EVERY call, including fully warm nodes.
-        if (set(body) != (self._SUMMARY - {"digest"}) | {"domain", "profile", "scope", field}
-                or body["scope"] != list(scope)
-                or any(body[name] != root[name] or type(body[name]) is not type(root[name]) for name in self._SUMMARY - {"digest"})):
-            raise IndexIntegrityError("experimental multiway scope/summary differs")
-        items = body[field]
-        if not record.basic:
-            if not compact and (len(encode_size(items)) != root["used_bytes"] or root["used_bytes"] > self.page_bytes):
-                raise IndexIntegrityError("experimental multiway page bytes differ")
-            if leaf:
-                keys = [tuple(item["key"]) for item in items]
-                if (any(set(item) != {"key", "value"} for item in items) or root["height"] != 0
-                        or len(keys) != root["count"] or any(a >= b for a, b in zip(keys, keys[1:]))
-                        or root["first"] != (list(keys[0]) if keys else None)
-                        or root["last"] != (list(keys[-1]) if keys else None)):
-                    raise IndexIntegrityError("experimental multiway cell order/count differs")
-                record.children = True  # A leaf has no additional child proof.
-            else:
-                if (not items or any(set(item) != self._SUMMARY or not item["count"] for item in items)
-                        or any(item["height"] + 1 != root["height"] for item in items)
-                        or any(tuple(a["last"]) >= tuple(b["first"]) for a, b in zip(items, items[1:]))
-                        or sum(item["count"] for item in items) != root["count"]
-                        or items[0]["first"] != root["first"] or items[-1]["last"] != root["last"]):
-                    raise IndexIntegrityError("experimental multiway branch range/count differs")
-            record.basic = True
-        if children and not record.children:
-            for child in items:
-                self._node(child, scope, children=False)
-            record.children = True  # Never promote after a failed child check.
-        # Child visits can evict the parent. Re-admit this same record through
-        # the one bounded cache; validation state has no separate retention.
-        self._remember(("object", root["digest"], root["kind"]), record, record.cache_size)
-        return body
-
-    @staticmethod
-    def _route(children, key):
-        return max(0, bisect_right([tuple(child["first"]) for child in children], key) - 1)
-
-    def _get(self, root, scope, key):
-        body = self._node(root, scope)
-        if root["kind"] == "range-cell":
-            item = next((item for item in body["entries"] if tuple(item["key"]) == key), None)
-            return None if item is None else self._decode(item["value"])
-        return self._get(body["children"][self._route(body["children"], key)], scope, key)
-
-    def _items(self, root, scope, after=None):
-        body = self._node(root, scope)
-        if root["kind"] == "range-cell":
-            for item in body["entries"]:
-                if after is None or tuple(item["key"]) > after:
-                    yield tuple(item["key"]), self._decode(item["value"])
-        else:
-            for child in body["children"]:
-                if after is None or tuple(child["last"]) > after:
-                    yield from self._items(child, scope, after)
-
-    def _seek(self, root, scope, key, *, reverse=False, strict=False):
-        """Authenticated floor/lower bound; never restart an entry iterator."""
-        body = self._node(root, scope)
-        if root["kind"] == "range-cell":
-            entries = body["entries"]
-            keys = [tuple(item["key"]) for item in entries]
-            if reverse:
-                ordinal = (bisect_left(keys, key) if strict else bisect_right(keys, key)) - 1
-            else:
-                ordinal = bisect_right(keys, key) if strict else bisect_left(keys, key)
-            if 0 <= ordinal < len(entries):
-                return keys[ordinal], self._decode(entries[ordinal]["value"])
-            return None
-        children = reversed(body["children"]) if reverse else body["children"]
-        for child in children:
-            fence = tuple(child["first"] if reverse else child["last"])
-            eligible = ((fence < key if strict else fence <= key) if reverse
-                        else (fence > key if strict else fence >= key))
-            if eligible:
-                found = self._seek(child, scope, key, reverse=reverse, strict=strict)
-                if found is not None:
-                    return found
-        return None
-
-    def _rebalance(self, scope, pages):
-        result = []
-        for page in pages:
-            result.append(page)
-            while len(result) > 1 and min(result[-2]["used_bytes"], result[-1]["used_bytes"]) < self.page_bytes // 3:
-                page, other = result[-2:]
-                if page["kind"] != other["kind"] or page["height"] != other["height"]:
-                    raise IndexIntegrityError("experimental sibling levels differ")
-                field = "entries" if page["kind"] == "range-cell" else "children"
-                repaired = self._pack(scope, page["kind"], self._node(page, scope)[field] + self._node(other, scope)[field])
-                result[-2:] = repaired
-                if len(repaired) > 1:
-                    break  # An indivisible routing entry may limit occupancy.
-        return result
-
-    def _mutate_leaf_entries(self, entries, changes):
-        # One mutation/preimage owner for ordinary and embedded leaves.
-        values = {tuple(item["key"]): item["value"] for item in entries}
-        for key, change in changes.items():
-            previous = None if key not in values else self._decode(values[key])
-            if callable(change):
-                replacement = change(previous)
-            else:
-                expected, replacement = change
-                if not _SourceFactoredSortedDiscriminator._same_json(previous, expected):
-                    raise IndexIntegrityError("experimental replacement preimage differs")
-            if replacement is None:
-                values.pop(key, None)
-            else:
-                values[key] = self._encode(replacement)
-        return [{"key": list(key), "value": value} for key, value in sorted(values.items())]
-
-    def _update(self, root, scope, changes):
-        if not changes:
-            return [root]
-        body = self._node(root, scope)
-        if root["kind"] == "range-cell":
-            items = self._mutate_leaf_entries(body["entries"], changes)
-            return [root] if items == body["entries"] else self._pack(scope, "range-cell", items)
-        children = body["children"]
-        batches = [{} for _child in children]
-        for key, change in changes.items():
-            batches[self._route(children, key)][key] = change
-        pages = [page for child, batch in zip(children, batches) for page in self._update(child, scope, batch)]
-        return self._pack(scope, "range-branch", self._rebalance(scope, pages))
 
     def _position_payload(self, positions):
         exact = {"positions": positions}
@@ -1126,97 +480,6 @@ class _MultiwayRangeDiscriminator:
                 return compact, encoded
         return exact, raw
 
-    @staticmethod
-    def _expand_position_runs(first, runs):
-        positions = [first]
-        for gap, count in runs:
-            positions.extend(first + gap * ordinal for ordinal in range(1, count + 1))
-            first += gap * count
-        return positions
-
-    def _vector_positions(self, decoded, scope, field_length):
-        if not isinstance(decoded, dict):
-            raise IndexIntegrityError("experimental position vector payload differs")
-        if set(decoded) == {"positions"}:
-            return decoded["positions"]
-        if self.position_mode != "oversized_compact" or set(decoded) != {"first", "count", "gaps"}:
-            raise IndexIntegrityError("experimental position vector payload differs")
-        first, count, runs = decoded["first"], decoded["count"], decoded["gaps"]
-        # Every shape, count, run and field bound is checked before allocation
-        # proportional to the decoded count. No scientific field-size cap.
-        if (scope[0] != "lexical" or not index_module._integer(field_length, len(scope[-1]))
-                or not index_module._integer(first) or not index_module._integer(count, 1)
-                or count > field_length - len(scope[-1]) + 1 or not isinstance(runs, list)):
-            raise IndexIntegrityError("experimental compact positions exceed their field")
-        total, last, previous_gap = 1, first, None
-        for run in runs:
-            if (not isinstance(run, list) or len(run) != 2
-                    or any(not index_module._integer(item, 1) for item in run)
-                    or run[0] == previous_gap):
-                raise IndexIntegrityError("experimental compact position runs are noncanonical")
-            gap, repetitions = run
-            total += repetitions
-            last += gap * repetitions
-            if total > count or last + len(scope[-1]) > field_length:
-                raise IndexIntegrityError("experimental compact positions exceed their field")
-            previous_gap = gap
-        if total != count or last + len(scope[-1]) > field_length:
-            raise IndexIntegrityError("experimental compact position count or bound differs")
-        return self._expand_position_runs(first, runs)
-
-    def _factor(self, value):
-        source = {name: value[name] for name in _SourceFactoredSortedDiscriminator._SOURCE_FIELDS}
-        raw = canonical_json_bytes(source)
-        key = ("source-write", raw)
-        digest = self._cached(key)
-        if digest is None:
-            encoded = self._encode(source)
-            references = (encoded["overflow"]["digest"],) if "overflow" in encoded else ()
-            digest = self._write("range-source", references, value=encoded)
-            self._remember(key, digest, len(raw) + len(digest))
-        if self.position_mode == "inline":
-            return {"source": digest, "positions": value["positions"], "field_length": value["field_length"]}
-        payload = self._position_payload(value["positions"])
-        if payload is None:
-            return {"source": digest, "positions": value["positions"], "field_length": value["field_length"]}
-        vector, vector_raw = payload
-        vector_key = ("position-write", vector_raw)
-        vector_digest = self._cached(vector_key)
-        if vector_digest is None:
-            encoded = self._encode(vector)
-            references = (encoded["overflow"]["digest"],) if "overflow" in encoded else ()
-            vector_digest = self._write("range-position-vector", references, value=encoded)
-            self._remember(vector_key, vector_digest, len(vector_raw) + len(vector_digest))
-        # Length belongs to this qualified field occurrence, not the reusable
-        # vector: unchanged positions may survive an append in a new revision.
-        return {"source": digest, "position_vector": vector_digest, "field_length": value["field_length"]}
-
-    def _posting(self, scope, key, value):
-        external = "position_vector" in value
-        position_field = "position_vector" if external else "positions"
-        if (set(value) != {"source", position_field, "field_length"}
-                or (self.position_mode == "inline" and external)
-                or (self.position_mode == "shared" and not external)):
-            raise IndexIntegrityError("experimental range membership shape differs")
-        source = self._load(value["source"], "range-source")
-        if set(source) != {"domain", "profile", "kind", "value"}:
-            raise IndexIntegrityError("experimental range source shape differs")
-        if external:
-            if not index_module._digest(value["position_vector"]):
-                raise IndexIntegrityError("experimental position vector reference differs")
-            vector = self._load(value["position_vector"], "range-position-vector")
-            if set(vector) != {"domain", "profile", "kind", "value"}:
-                raise IndexIntegrityError("experimental position vector shape differs")
-            decoded = self._decode(vector["value"])
-            positions = self._vector_positions(decoded, scope, value["field_length"])
-        else:
-            positions = value["positions"]
-        # The reader validates representation grammar and scientific meaning,
-        # not whether this authenticated value was the writer's cheapest one.
-        # Re-running the size chooser would re-encode every absolute vector.
-        return index_module._posting_from_value(key, {
-            **self._decode(source["value"]), "positions": positions, "field_length": value["field_length"],
-        }, scope)
 
     def build(self, ordered):
         with self._operation():
@@ -1233,27 +496,6 @@ class _MultiwayRangeDiscriminator:
                 directories.append((directory, subtree))
             return self._commit(self._tree((), directories))
 
-    def posting(self, root, directory, key):
-        with self._operation():
-            index_module._validate_directory_key(directory)
-            subtree = self._get(root, (), directory)
-            value = None if subtree is None else self._posting_get(subtree, directory, key)
-            return None if value is None else self._posting(directory, key, value)
-
-    def postings(self, root, directory, after=None):
-        with self._operation():
-            index_module._validate_directory_key(directory)
-            subtree = self._get(root, (), directory)
-            if subtree is not None:
-                for key, value in self._posting_items(subtree, directory, after):
-                    yield self._posting(directory, key, value)
-
-    def iter_entries(self, root):
-        with self._operation():
-            for directory, subtree in self._items(root, ()):
-                index_module._validate_directory_key(directory)
-                for key, value in self._posting_items(subtree, directory):
-                    yield directory, self._posting(directory, key, value)
 
     def replace_source(self, root, removals, additions):
         with self._operation():
@@ -1298,899 +540,27 @@ class _MultiwayRangeDiscriminator:
             return self._commit(self._finish((), self._update(root, (), batch)))
 
 
-class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
-    """Small test-only occurrence/presence comparison, using the ONE page writer.
+    def _vector_positions(self, decoded, scope, field_length):
+        if (isinstance(decoded, dict) and set(decoded) != {"positions"}
+                and self.position_mode != "oversized_compact"):
+            raise IndexIntegrityError("experimental position vector payload differs")
+        return super()._vector_positions(decoded, scope, field_length)
 
-    Inputs are qualified sources, including inventory even for empty fields.
-    Explicit source deltas/largest maps materialize; bootstrap and
-    complete audit spill whole-history ordering into private scratch. Test
-    source oracles still materialize fixtures. No production custody claim.
-    """
+    def _posting(self, scope, key, value):
+        external = "position_vector" in value
+        if ((self.position_mode == "inline" and external)
+                or (self.position_mode == "shared" and not external)):
+            raise IndexIntegrityError("experimental range membership shape differs")
+        return super()._posting(scope, key, value)
 
-    _ROOT = ("occurrence-experiment",)
-    _NAMES = ("current", "events", "heads", "occurrences", "ordinary")
+class _OccurrenceRangeDiscriminator(pages_module.OccurrenceIndex, _MultiwayRangeDiscriminator):
+    """Fixture domain/defaults; all occurrence behavior is production-owned."""
 
     def __init__(self, packed, *, page_bytes=4096, compact_page_keys=False):
-        super().__init__(packed, page_bytes=page_bytes, position_mode="oversized_compact",
-                         compact_page_keys=compact_page_keys)
-
-    def _scope(self, name):
-        return () if name == "ordinary" else self._ROOT + (name,)
-
-    def _value_references(self, scope, key, value):
-        if scope == self._ROOT:
-            if key not in tuple((name,) for name in self._NAMES):
-                raise IndexIntegrityError("experimental occurrence root name differs")
-            return [value["digest"]]
-        if scope == self._scope("occurrences"):
-            return [value["source"], value["map"]["digest"]]
-        if scope[:1] == ("occurrence-field-map",) or scope in (
-                self._scope("current"), self._scope("events"), self._scope("heads")):
-            return []
-        return super()._value_references(scope, key, value)
-
-    def _commit(self, root):
-        # The unchanged nonlexical writer runs nested in this operation. Its
-        # pages join the final root's reachability; no separate publication.
-        return root if self._depth > 1 else super()._commit(root)
-
-    def _roots(self, root):
-        values = dict(self._items(root, self._ROOT))
-        if set(values) != {(name,) for name in self._NAMES}:
-            raise IndexIntegrityError("experimental occurrence manifest differs")
-        return {name: values[(name,)] for name in self._NAMES}
-
-    @staticmethod
-    def _owner(directory, key):
-        return (directory[1], directory[2], directory[4], directory[5], key[1])
-
-    @staticmethod
-    def _map_scope(owner):
-        return ("occurrence-field-map",) + owner
-
-    @staticmethod
-    def _inverse(directory):
-        return directory[1:3] + directory[4:]
-
-    @staticmethod
-    def _source_value(value, *, inventory=False):
-        source = {name: value[name] for name in _SourceFactoredSortedDiscriminator._SOURCE_FIELDS}
-        if inventory:
-            source["metadata"] = {name: item for name, item in source["metadata"].items()
-                                  if name != "capture_descriptor"}
-        return source
-
-    def _source_groups(self, collections):
-        from research_core.owner_content_access import SourceProjection, source_descriptor_entries
-
-        groups, ordinary, seen = {}, [], set()
-        for selected, sources in collections:
-            for source in sources:
-                if not isinstance(source, SourceProjection):
-                    raise IndexIntegrityError("experimental update requires source projections")
-                # Presence is derived once per SOURCE, never once per variant.
-                for directory, posting in source_descriptor_entries(source, selected):
-                    key = (directory, posting.key)
-                    if key in seen:
-                        raise IndexIntegrityError("experimental duplicate source membership")
-                    seen.add(key)
-                    ordinary.append((directory, posting))
-                    if directory[0] != "owner_inventory":
-                        continue
-                    identity = self._owner(directory, posting.key) + (posting.key[2],)
-                    value = posting.to_mapping()
-                    groups[(identity, selected)] = SimpleNamespace(
-                        inventory=posting, source=self._source_value(value, inventory=True),
-                        fields={name: text.casefold() for name, text in source.fields[directory[4]].items()})
-        return groups, ordinary
-
-    def _binding(self, value, identity, *, authenticate=True):
-        if (len(identity) != 6 or any(not isinstance(part, str) or not part for part in identity[:-1])
-                or not index_module._integer(identity[-1])
-                or not isinstance(value, dict)
-                or set(value) != {"source", "map", "lengths", "current", "retained"}
-                or not index_module._digest(value["source"])
-                or not isinstance(value["map"], dict) or set(value["map"]) != self._SUMMARY
-                or type(value["current"]) is not bool or type(value["retained"]) is not bool
-                or not (value["current"] or value["retained"])
-                or not isinstance(value["lengths"], dict)
-                or any(field not in index_module.SEARCH_FIELDS or not index_module._integer(length, 1)
-                       for field, length in value["lengths"].items())):
-            raise IndexIntegrityError("experimental occurrence binding differs")
-        if not authenticate:
-            return None  # Seek reads the authenticated binding, not its bodies.
-        self._node(value["map"], self._map_scope(identity[:-1]))
-        source = self._load(value["source"], "range-source")
-        if set(source) != {"domain", "profile", "kind", "value"}:
-            raise IndexIntegrityError("experimental occurrence source shape differs")
-        return self._decode(source["value"])
-
-    def _map_values(self, value, owner):
-        if value is None:
-            return {}
-        root, scope = value["map"], self._map_scope(owner)
-        # A warm derived map never validates a newly supplied summary/scope.
-        # Its prior COMPLETE traversal is reusable only inside this operation,
-        # in the SAME bounded LRU as authenticated bodies/overflow values.
-        self._node(root, scope)
-        key = ("occurrence-map", scope, root["digest"])
-        values = self._cached(key)
-        if values is None:
-            values = MappingProxyType(dict(self._items(root, scope)))
-            size = len(canonical_json_bytes([scope, root, list(values.items())]))
-            self._remember(key, values, size)
-        return values
-
-    def _prepared_occurrence(self, identity, value):
-        # This record belongs to the current call frame, not another cache or
-        # authority. Full maps are admitted (or refused) by _map_values above.
-        return SimpleNamespace(identity=identity, value=value, source=self._binding(value, identity),
-                               facts=self._map_values(value, identity[:-1]))
-
-    def _logical_scopes(self, prepared, selections):
-        identity, value, source = prepared.identity, prepared.value, prepared.source
-        owner = identity[:-1]
-        for (field, gram), payload in prepared.facts.items():
-            directory = ("lexical", owner[0], owner[1], selections[0], owner[2], owner[3], field, gram)
-            index_module._validate_directory_key(directory)
-            if field not in value["lengths"]:
-                raise IndexIntegrityError("experimental field lacks its occurrence length")
-            positions = self._vector_positions(payload, directory, value["lengths"][field])
-            for selected in selections:
-                scoped = directory[:3] + (selected,) + directory[4:]
-                index_module._validate_directory_key(scoped)
-                # Keep full validation and detached metadata for EACH outward
-                # Posting/scope; only the authenticated map and expansion are
-                # shared. A consumer cannot mutate another scope's metadata.
-                yield scoped, index_module._posting_from_value((owner[3], owner[4], identity[-1]),
-                    {**source, "positions": positions, "field_length": value["lengths"][field]}, scoped)
-
-    def _inventory_at(self, roots, prepared, selected):
-        identity, owner = prepared.identity, prepared.identity[:-1]
-        inventory = ("owner_inventory", owner[0], owner[1], selected, owner[2], owner[3])
-        posting = super().posting(roots["ordinary"], inventory, (owner[3], owner[4], identity[-1]))
-        if posting is None:
-            raise IndexIntegrityError("experimental occurrence inventory is absent")
-        # The ordinary reader already performed the full inventory validator.
-        # Every lexical Posting below derives from this exact bound source;
-        # comparing it once replaces reserializing that source for every gram.
-        if not _SourceFactoredSortedDiscriminator._same_json(
-                self._source_value(posting.to_mapping(), inventory=True), prepared.source):
-            raise IndexIntegrityError("experimental source group mixes qualifications")
-        return inventory, posting
-
-    def _assert_source_fields(self, prepared, fields, selected, *, reason="source audit"):
-        """Fresh source derivation shared by preimages and independent audit.
-
-        Callers supply their own source fields. This checks logical equality,
-        not writer-optimal encoding: authenticated absolute and compact vectors
-        may represent the same positions. No outward lexical Posting is needed.
-        """
-        identity, binding = prepared.identity, prepared.value
-        expected_lengths, lexical_count = {}, 0
-        for field, length, grams in index_module._field_gram_positions(fields):
-            if grams:
-                expected_lengths[field] = length
-            for gram, wanted in grams.items():
-                directory = ("lexical", identity[0], identity[1], selected, identity[2], identity[3], field, gram)
-                index_module._validate_directory_key(directory)
-                payload = prepared.facts.get((field, gram))
-                if payload is None:
-                    raise IndexIntegrityError(f"experimental {reason} omitted a source gram")
-                positions = self._vector_positions(payload, directory, length)
-                # Equality to independently derived valid offsets also checks
-                # the absolute codec's types, strict order and field bounds.
-                if (not isinstance(positions, list) or len(positions) != len(wanted)
-                        or any(type(found) is not int or found != required for found, required in zip(positions, wanted))):
-                    raise IndexIntegrityError(f"experimental {reason} positions differ")
-                lexical_count += 1
-            positions = wanted = payload = None
-            del grams
-        if (lexical_count != len(prepared.facts)
-                or canonical_json_bytes(binding["lengths"]) != canonical_json_bytes(expected_lengths)):
-            raise IndexIntegrityError(f"experimental {reason} field coverage differs")
-        return lexical_count
-
-    def _edit(self, root, scope, changes):
-        return self._finish(scope, self._update(root, scope, changes)) if changes else root
-
-    def build(self, inventory):
-        """Bootstrap directly from caller-qualified source projections.
-
-        Disk rows coalesce exact projected occurrences, not expanded lexical
-        Postings. The independent audit rederives its own source relation.
-        """
-        from research_core.owner_content_access import SourceProjection, source_descriptor_entries
-
-        if not self.packed.connection.in_transaction:
-            raise IndexIntegrityError("experimental bootstrap requires the caller transaction")
-        if self._depth or self._pending or self._bootstrap_scratch is not None:
-            raise IndexIntegrityError("experimental bootstrap requires its own operation")
-        self.bootstrap_buffers = {"source_groups": 0, "source_group_logical_memberships_peak": 0,
-            "source_input_encoded_bytes_peak": 0, "tail_payload_bytes_peak": 0,
-            "tail_entries_peak": 0, "level_rows_peak": 0, "pending_objects_peak": 0,
-            "logical_memberships": 0}
-        with index_module._SortedEntries((), integrity_error=IndexIntegrityError) as ordered:
-            scratch, created = ordered._database(), []
-            try:
-                definitions = {
-                    "occurrence_bootstrap_input": "identity_sort BLOB PRIMARY KEY, identity_json TEXT, source_json TEXT, fields_json TEXT, inventory_json TEXT, is_current INTEGER, is_retained INTEGER",
-                    "occurrence_bootstrap_rows": "role TEXT, scope_sort BLOB, key_sort BLOB, scope_json TEXT, key_json TEXT, value_json TEXT, PRIMARY KEY(role,scope_sort,key_sort)",
-                    "occurrence_bootstrap_levels": "job INTEGER, level INTEGER, ordinal INTEGER, body TEXT, PRIMARY KEY(job,level,ordinal)",
-                }
-                for name, columns in definitions.items():
-                    scratch.execute(f"CREATE TABLE {name} ({columns}) WITHOUT ROWID")
-                    created.append(name)
-                with self._operation():
-                    self._bootstrap_scratch = scratch
-                    # Arbitrary source order becomes typed owner/variant/
-                    # occurrence order on disk. Presence is once per SOURCE.
-                    for selected, source in inventory:
-                        if not isinstance(source, SourceProjection):
-                            raise IndexIntegrityError("experimental bootstrap requires source projections")
-                        for directory, posting in source_descriptor_entries(source, selected):
-                            value = posting.to_mapping()
-                            self._bootstrap_row("ordinary", directory, posting.key, self._factor(value))
-                            if directory[0] != "owner_inventory":
-                                continue
-                            identity = self._owner(directory, posting.key) + (posting.key[2],)
-                            identity_sort = index_module._tuple_sort_key(identity)
-                            source_json = canonical_json_bytes(self._source_value(value, inventory=True)).decode("utf-8")
-                            fields_json = canonical_json_bytes({name: text.casefold()
-                                for name, text in source.fields[directory[4]].items()}).decode("utf-8")
-                            inventory_json = canonical_json_bytes(value).decode("utf-8")
-                            flags = (int(selected == "current_at_cut"), int(selected == "retained_history"))
-                            previous = scratch.execute("SELECT source_json,fields_json,inventory_json FROM occurrence_bootstrap_input "
-                                "WHERE identity_sort=?", (identity_sort,)).fetchone()
-                            if previous is None:
-                                scratch.execute("INSERT INTO occurrence_bootstrap_input VALUES (?,?,?,?,?,?,?)",
-                                    (identity_sort, canonical_json_bytes(identity).decode("utf-8"),
-                                     source_json, fields_json, inventory_json, *flags))
-                            elif previous != (source_json, fields_json, inventory_json):
-                                raise IndexIntegrityError("experimental source occurrence qualifications differ")
-                            else:
-                                # Same-scope equal inputs coalesce, just as the
-                                # old sorted logical relation did. Conflicting
-                                # duplicates never overwrite their preimage.
-                                scratch.execute("UPDATE occurrence_bootstrap_input SET is_current=MAX(is_current,?),"
-                                    "is_retained=MAX(is_retained,?) WHERE identity_sort=?", (*flags, identity_sort))
-                    self.bootstrap_buffers["logical_memberships"] = scratch.execute(
-                        "SELECT COUNT(*) FROM occurrence_bootstrap_rows WHERE role='ordinary'").fetchone()[0]
-                    source = posting = value = source_json = fields_json = inventory_json = previous = None
-                    rows = self._bootstrap_select("SELECT identity_json,source_json,fields_json,inventory_json,is_current,is_retained "
-                        "FROM occurrence_bootstrap_input ORDER BY identity_sort")
-                    prior_owner, prior_presence, current_seen = None, set(), False
-                    for identity_raw, source_raw, fields_raw, inventory_raw, current, retained in rows:
-                        identity = tuple(index_module.loads_strict_json(identity_raw))
-                        owner = identity[:-1]
-                        if owner != prior_owner:
-                            prior_owner, prior_presence, current_seen = owner, set(), False
-                        source_value = index_module.loads_strict_json_object(source_raw)
-                        source_digest = self._factor({**source_value, "positions": [], "field_length": None})["source"]
-                        fields = index_module.loads_strict_json_object(fields_raw)
-                        lengths, facts = {}, {}
-                        for field, length, grams in index_module._field_gram_positions(fields):
-                            if grams:
-                                lengths[field] = length
-                            for gram, absolute in grams.items():
-                                index_module._validate_directory_key(("lexical", owner[0], owner[1],
-                                    "current_at_cut" if current else "retained_history", owner[2], owner[3], field, gram))
-                                payload = self._position_payload(absolute)
-                                facts[(field, gram)] = {"positions": absolute} if payload is None else payload[0]
-                            absolute = payload = None
-                            del grams
-                        count = (len(facts) + 1) * (current + retained)
-                        self.bootstrap_buffers["source_groups"] += 1
-                        self.bootstrap_buffers["source_group_logical_memberships_peak"] = max(
-                            self.bootstrap_buffers["source_group_logical_memberships_peak"], count)
-                        self.bootstrap_buffers["source_input_encoded_bytes_peak"] = max(
-                            self.bootstrap_buffers["source_input_encoded_bytes_peak"],
-                            sum(len(raw.encode("utf-8")) for raw in (identity_raw, source_raw, fields_raw, inventory_raw)))
-                        self.bootstrap_buffers["logical_memberships"] += len(facts) * (current + retained)
-                        map_root = self._tree(self._map_scope(owner), sorted(facts.items()))
-                        binding = {"source": source_digest, "map": map_root, "lengths": lengths,
-                                   "current": bool(current), "retained": bool(retained)}
-                        self._bootstrap_row("occurrences", self._scope("occurrences"), identity, binding)
-                        if current:
-                            if current_seen:
-                                raise IndexIntegrityError("experimental owner has multiple current heads")
-                            current_seen = True
-                            self._bootstrap_row("heads", self._scope("heads"), owner, {"revision": identity[-1]})
-                            for field, gram in facts:
-                                self._bootstrap_row("current", self._scope("current"),
-                                    owner[:4] + (field, gram, owner[4]), {"present": True})
-                        if retained:
-                            for field, gram in prior_presence ^ facts.keys():
-                                self._bootstrap_row("events", self._scope("events"),
-                                    owner[:4] + (field, gram, owner[4], identity[-1]), {"present": (field, gram) in facts})
-                            prior_presence = set(facts)
-                        del source_value, fields, lengths, facts, absolute, payload, binding
-                    # Ordinary inventory/presence uses the same physical
-                    # directory/posting codec, exact keys and source factoring.
-                    for (raw_scope,) in self._bootstrap_select("SELECT scope_json FROM occurrence_bootstrap_rows "
-                            "WHERE role='ordinary' GROUP BY scope_sort ORDER BY scope_sort"):
-                        directory = tuple(index_module.loads_strict_json(raw_scope))
-                        subtree = self._tree(directory, self._bootstrap_values("ordinary", directory))
-                        self._bootstrap_row("ordinary-directory", (), directory, subtree)
-                    roots = {name: self._tree(self._scope(name), self._bootstrap_values(
-                        "ordinary-directory" if name == "ordinary" else name, self._scope(name))) for name in self._NAMES}
-                    return self._tree(self._ROOT, (((name,), roots[name]) for name in self._NAMES))
-            finally:
-                # A rejected page/group can leave a SELECT suspended. Close
-                # it before dropping tables; the outer owner removes scratch.
-                for cursor in tuple(self._bootstrap_cursors):
-                    cursor.close()
-                self._bootstrap_cursors.clear()
-                self._bootstrap_scratch = None
-                for name in reversed(created):
-                    scratch.execute(f"DROP TABLE {name}")
-
-    def _bootstrap_row(self, role, scope, key, value):
-        encoded = canonical_json_bytes(value).decode("utf-8")
-        scratch = self._bootstrap_scratch
-        identity = (role, index_module._tuple_sort_key(scope), index_module._tuple_sort_key(key))
-        inserted = scratch.execute("INSERT INTO occurrence_bootstrap_rows VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING",
-            (*identity, canonical_json_bytes(scope).decode("utf-8"), canonical_json_bytes(key).decode("utf-8"), encoded)).rowcount
-        if not inserted:
-            previous = scratch.execute("SELECT value_json FROM occurrence_bootstrap_rows WHERE role=? AND scope_sort=? AND key_sort=?",
-                                       identity).fetchone()
-            if previous is None or previous[0] != encoded:
-                raise IndexIntegrityError("experimental bootstrap physical membership collision")
-
-    def _bootstrap_values(self, role, scope):
-        for key, value in self._bootstrap_select("SELECT key_json,value_json FROM occurrence_bootstrap_rows "
-                "WHERE role=? AND scope_sort=? ORDER BY key_sort", (role, index_module._tuple_sort_key(scope))):
-            yield tuple(index_module.loads_strict_json(key)), index_module.loads_strict_json_object(value)
-
-    def _bootstrap_select(self, sql, parameters=()):
-        with closing(self._bootstrap_scratch.execute(sql, parameters)) as cursor:
-            self._bootstrap_cursors.add(cursor)
-            try:
-                yield from cursor
-            finally:
-                self._bootstrap_cursors.discard(cursor)
-
-    def _retained_neighbor(self, roots, identity, *, reverse=False, strict=False):
-        found = self._seek(roots["occurrences"], self._scope("occurrences"), identity,
-                           reverse=reverse, strict=strict)
-        while found is not None and found[0][:-1] == identity[:-1]:
-            self._binding(found[1], found[0], authenticate=False)
-            if found[1]["retained"]:
-                return found
-            found = self._seek(roots["occurrences"], self._scope("occurrences"), found[0],
-                               reverse=reverse, strict=True)
-        return None
-
-    def replace_source(self, root, delta):
-        from research_core.owner_content_access import OwnerContentDelta
-
-        if not isinstance(delta, OwnerContentDelta):
-            raise IndexIntegrityError("experimental update requires OwnerContentDelta")
-        if delta.pending_capture_projection:
-            raise IndexIntegrityError("experimental update has pending Capture projection")
-        removed, removals = self._source_groups((("current_at_cut", delta.removed_current),
-                                                ("retained_history", delta.removed_retained)))
-        added, additions = self._source_groups((("retained_history", delta.added_retained),
-                                               ("current_at_cut", delta.added_current)))
-        with self._operation():
-            roots = self._roots(root)
-            changes, affected = {}, {}
-            for identity, selected in removed.keys() | added.keys():
-                affected.setdefault(identity, {})[selected] = added.get((identity, selected))
-            old_bindings, targets = {}, {}
-            for identity, replacement in sorted(affected.items()):
-                old = self._get(roots["occurrences"], self._scope("occurrences"), identity)
-                old_bindings[identity] = old
-                prepared = None if old is None else self._prepared_occurrence(identity, old)
-                checked_fields = None
-
-                def assert_group(group, selected, reason):
-                    nonlocal checked_fields
-                    flag = "current" if selected == "current_at_cut" else "retained"
-                    if prepared is None or not old[flag]:
-                        raise IndexIntegrityError(f"experimental {reason} is absent")
-                    _directory, inventory = self._inventory_at(roots, prepared, selected)
-                    if inventory._canonical_bytes() != group.inventory._canonical_bytes():
-                        raise IndexIntegrityError(f"experimental {reason} qualifications differ")
-                    # Same exact map/source may serve both selections. Each
-                    # inventory is still authenticated, including Capture's
-                    # full descriptor; only equal source-field work is reused.
-                    if checked_fields is None or checked_fields != group.fields:
-                        self._assert_source_fields(prepared, group.fields, selected, reason=reason)
-                        checked_fields = group.fields
-
-                flags = {}
-                for selected, flag in (("current_at_cut", "current"), ("retained_history", "retained")):
-                    key = identity, selected
-                    if key in removed:
-                        assert_group(removed[key], selected, "occurrence removal preimage")
-                    elif key in added and old is not None and old[flag]:
-                        assert_group(added[key], selected, "occurrence addition collision")
-                    flags[flag] = (replacement[selected] is not None if selected in replacement
-                                   else bool(old is not None and old[flag]))
-                incoming = [group for selected, group in replacement.items() if group is not None]
-                chosen = incoming[0] if incoming else None
-                if chosen is not None:
-                    if any(group.fields != chosen.fields or group.inventory._canonical_bytes() != chosen.inventory._canonical_bytes()
-                           for group in incoming[1:]):
-                        raise IndexIntegrityError("experimental current/retained occurrence qualifications differ")
-                    for selected, flag in (("current_at_cut", "current"), ("retained_history", "retained")):
-                        if selected not in replacement and flags[flag]:
-                            assert_group(chosen, selected, "current/retained occurrence qualifications")
-                else:
-                    for selected, flag in (("current_at_cut", "current"), ("retained_history", "retained")):
-                        if flags[flag]:
-                            self._inventory_at(roots, prepared, selected)
-                targets[identity] = chosen, flags
-                del prepared, checked_fields
-            # Every supplied preimage and surviving scope agreement is checked
-            # before staging replacement bindings. No lexical Posting roundtrip
-            # or retained-history scan stands between source and its field map.
-            new_bindings = {}
-            for identity, (chosen, flags) in sorted(targets.items()):
-                old = old_bindings[identity]
-                if not any(flags.values()):
-                    new = None
-                elif chosen is None:
-                    new = {**old, **flags}
-                else:
-                    source_digest = self._factor({**chosen.source, "positions": [], "field_length": None})["source"]
-                    facts, lengths = {}, {}
-                    owner = identity[:-1]
-                    for field, length, grams in index_module._field_gram_positions(chosen.fields):
-                        if grams:
-                            lengths[field] = length
-                        for gram, absolute in grams.items():
-                            index_module._validate_directory_key(("lexical", owner[0], owner[1],
-                                "current_at_cut" if flags["current"] else "retained_history", owner[2], owner[3], field, gram))
-                            payload = self._position_payload(absolute)
-                            facts[(field, gram)] = {"positions": absolute} if payload is None else payload[0]
-                        absolute = payload = None
-                        del grams
-                    previous = self._map_values(old, owner)
-                    # Reuse an adjacent actual occurrence's owner-local map for
-                    # a new revision. No revision-number arithmetic or free map.
-                    anchor = old
-                    if anchor is None:
-                        neighbor = self._seek(roots["occurrences"], self._scope("occurrences"), identity,
-                                              reverse=True, strict=True)
-                        if neighbor is None or neighbor[0][:-1] != owner:
-                            neighbor = self._seek(roots["occurrences"], self._scope("occurrences"), identity)
-                        if neighbor is not None and neighbor[0][:-1] == owner:
-                            anchor = neighbor[1]
-                            self._binding(anchor, neighbor[0])
-                            previous = self._map_values(anchor, owner)
-                    map_root = self._tree(self._map_scope(owner), []) if anchor is None else anchor["map"]
-                    delta = {key: (previous.get(key), facts.get(key)) for key in previous.keys() | facts.keys()
-                             if previous.get(key) != facts.get(key)}
-                    map_root = self._edit(map_root, self._map_scope(owner), delta)
-                    new = {"source": source_digest, "map": map_root, "lengths": lengths, **flags}
-                    del facts, previous
-                new_bindings[identity] = new
-                if old != new:
-                    changes[identity] = (old, new)
-            updated = dict(roots)
-            updated["occurrences"] = self._edit(roots["occurrences"], self._scope("occurrences"), changes)
-            head_changes, current_changes = {}, {}
-            for owner in sorted({identity[:-1] for identity in affected}):
-                old_head = self._get(roots["heads"], self._scope("heads"), owner)
-                revision = None if old_head is None else old_head["revision"]
-                if owner + (revision,) in new_bindings:
-                    new = new_bindings[owner + (revision,)]
-                    if new is None or not new["current"]:
-                        revision = None
-                for identity, new in new_bindings.items():
-                    if identity[:-1] == owner and new is not None and new["current"]:
-                        if revision is not None and revision != identity[-1]:
-                            raise IndexIntegrityError("experimental owner has multiple current heads")
-                        revision = identity[-1]
-                head = None if revision is None else {"revision": revision}
-                if head != old_head:
-                    head_changes[owner] = (old_head, head)
-                old_value = None if old_head is None else self._get(
-                    roots["occurrences"], self._scope("occurrences"), owner + (old_head["revision"],))
-                new_value = None if head is None else self._get(
-                    updated["occurrences"], self._scope("occurrences"), owner + (revision,))
-                old_facts, new_facts = self._map_values(old_value, owner), self._map_values(new_value, owner)
-                for field, gram in old_facts.keys() ^ new_facts.keys():
-                    inverse = owner[:4] + (field, gram, owner[4])
-                    current_changes[inverse] = ({"present": True} if (field, gram) in old_facts else None,
-                                                {"present": True} if (field, gram) in new_facts else None)
-            updated["heads"] = self._edit(roots["heads"], self._scope("heads"), head_changes)
-            updated["current"] = self._edit(roots["current"], self._scope("current"), current_changes)
-            # Only affected occurrence boundaries and their immediate retained
-            # successors can change a canonical presence event. Metadata and
-            # position-only differences do not themselves create new events.
-            targets = {}
-            for identity in affected:
-                old, new = old_bindings[identity], new_bindings[identity]
-                old_facts = self._map_values(old, identity[:-1]) if old is not None and old["retained"] else {}
-                new_facts = self._map_values(new, identity[:-1]) if new is not None and new["retained"] else {}
-                if old_facts.keys() == new_facts.keys() and bool(old and old["retained"]) == bool(new and new["retained"]):
-                    continue
-                targets.setdefault(identity, set()).update(old_facts.keys() | new_facts.keys())
-                successor = self._retained_neighbor(updated, identity, strict=True)
-                if successor is not None:
-                    targets.setdefault(successor[0], set()).update(old_facts.keys() | new_facts.keys())
-            event_changes = {}
-            for identity, hints in sorted(targets.items()):
-                previous = self._retained_neighbor(updated, identity, reverse=True, strict=True)
-                old_previous = self._retained_neighbor(roots, identity, reverse=True, strict=True)
-                current = self._get(updated["occurrences"], self._scope("occurrences"), identity)
-                previous_facts = self._map_values(None if previous is None else previous[1], identity[:-1])
-                old_previous_facts = self._map_values(None if old_previous is None else old_previous[1], identity[:-1])
-                current_facts = self._map_values(current, identity[:-1]) if current is not None and current["retained"] else {}
-                # An insertion can move an ABSENCE transition earlier: a gram
-                # in the old predecessor but neither the inserted occurrence
-                # nor its successor leaves a now-redundant false successor
-                # event. Include old boundary support, not only new presence.
-                # Fixed identity makes (field, gram) the varying event-key
-                # prefix. Keep every preimage/absence read, in page order.
-                for field, gram in sorted(hints | old_previous_facts.keys() | previous_facts.keys() | current_facts.keys()):
-                    key = identity[:4] + (field, gram, identity[4], identity[5])
-                    before = self._get(roots["events"], self._scope("events"), key)
-                    present = (field, gram) in current_facts
-                    after = ({"present": present} if current is not None and current["retained"]
-                             and present != ((field, gram) in previous_facts) else None)
-                    if before != after:
-                        event_changes[key] = (before, after)
-            updated["events"] = self._edit(roots["events"], self._scope("events"), event_changes)
-            updated["ordinary"] = super().replace_source(roots["ordinary"], removals, additions)
-            delta = {(name,): (roots[name], updated[name]) for name in self._NAMES if roots[name] != updated[name]}
-            result = self._edit(root, self._ROOT, delta)
-            # Seal the combined graph, including an explicit caller's nested
-            # update. The ordinary writer's intermediate commit stays deferred.
-            return super()._commit(result)
-
-    @staticmethod
-    def _event(value):
-        if not isinstance(value, dict) or set(value) != {"present"} or type(value["present"]) is not bool:
-            raise IndexIntegrityError("experimental presence event shape differs")
-        return value["present"]
-
-    def _seek_lexical(self, roots, directory, bound=None, *, strict=False):
-        if bound is not None and bound[0] != directory[5]:
-            if bound[0] > directory[5]:
-                return None
-            bound = None
-        prefix = self._inverse(directory)
-        owner_id = "" if bound is None else bound[1]
-        revision = 0 if bound is None else bound[2]
-        if directory[3] == "current_at_cut":
-            found = self._seek(roots["current"], self._scope("current"), prefix + (owner_id,))
-            while found is not None and found[0][:-1] == prefix:
-                if not self._event(found[1]):
-                    raise IndexIntegrityError("experimental current membership is not positive")
-                owner = prefix[:4] + (found[0][-1],)
-                head = self._get(roots["heads"], self._scope("heads"), owner)
-                if (head is None or set(head) != {"revision"} or not index_module._integer(head["revision"])):
-                    raise IndexIntegrityError("experimental current head is absent or malformed")
-                key = (owner[3], owner[4], head["revision"])
-                if bound is None or (key > bound if strict else key >= bound):
-                    return key
-                found = self._seek(roots["current"], self._scope("current"), found[0], strict=True)
-            return None
-        event_key = prefix + (owner_id, revision)
-        event = self._seek(roots["events"], self._scope("events"), event_key, reverse=True)
-        if event is None or event[0][:-1] != event_key[:-1]:
-            event = self._seek(roots["events"], self._scope("events"), event_key)
-        while event is not None and event[0][:6] == prefix:
-            start, state = event
-            following = self._seek(roots["events"], self._scope("events"), start, strict=True)
-            end = following[0][-1] if following is not None and following[0][:-1] == start[:-1] else None
-            if self._event(state):
-                owner = prefix[:4] + (start[-2],)
-                anchor_identity = owner + (start[-1],)
-                anchor = self._get(roots["occurrences"], self._scope("occurrences"), anchor_identity)
-                if anchor is not None:
-                    self._binding(anchor, anchor_identity, authenticate=False)
-                if anchor is None or not anchor["retained"]:
-                    raise IndexIntegrityError("experimental positive event occurrence is absent")
-                same_owner = bound is not None and owner[4] == bound[1]
-                lower = max(start[-1], bound[2]) if same_owner else start[-1]
-                found = self._retained_neighbor(roots, owner + (lower,),
-                    strict=bool(same_owner and strict and lower == bound[2]))
-                if found is not None and (end is None or found[0][-1] < end):
-                    return owner[3], owner[4], found[0][-1]
-            event = following
-        return None
-
-    def _resolved_occurrence(self, roots, directory, key, *, required=False):
-        owner = self._owner(directory, key)
-        identity = owner + (key[2],)
-        value = self._get(roots["occurrences"], self._scope("occurrences"), identity)
-        flag = "current" if directory[3] == "current_at_cut" else "retained"
-        if value is not None:
-            self._binding(value, identity, authenticate=False)
-        if value is None or not value[flag]:
-            if required:
-                raise IndexIntegrityError("experimental inverse points at absent occurrence")
-            return None
-        return SimpleNamespace(identity=identity, value=value, source=self._binding(value, identity))
-
-    def _joined_occurrence(self, prepared, directory, key, *, required=False):
-        owner = self._owner(directory, key)
-        if owner + (key[2],) != prepared.identity:
-            raise IndexIntegrityError("experimental prepared occurrence scope differs")
-        value, source = prepared.value, prepared.source
-        flag = "current" if directory[3] == "current_at_cut" else "retained"
-        if not value[flag]:
-            if required:
-                raise IndexIntegrityError("experimental inverse points at absent occurrence")
-            return None
-        payload = self._get(value["map"], self._map_scope(owner), directory[6:])
-        if payload is None:
-            if required:
-                raise IndexIntegrityError("experimental inverse disagrees with field map")
-            return None
-        if directory[6] not in value["lengths"]:
-            raise IndexIntegrityError("experimental field lacks its occurrence length")
-        length = value["lengths"][directory[6]]
-        return index_module._posting_from_value(key, {**source,
-            "positions": self._vector_positions(payload, directory, length), "field_length": length}, directory)
-
-    def _joined(self, roots, directory, key, *, required=False):
-        prepared = self._resolved_occurrence(roots, directory, key, required=required)
-        return (None if prepared is None else
-                self._joined_occurrence(prepared, directory, key, required=required))
-
-    def posting(self, root, directory, key):
-        with self._operation():
-            index_module._validate_directory_key(directory)
-            roots = self._roots(root)
-            if directory[0] != "lexical":
-                return super().posting(roots["ordinary"], directory, key)
-            actual = self._seek_lexical(roots, directory, key)
-            return self._joined(roots, directory, key, required=True) if actual == key else None
-
-    def postings(self, root, directory, after=None):
-        with self._operation():
-            index_module._validate_directory_key(directory)
-            roots = self._roots(root)
-            if directory[0] != "lexical":
-                yield from super().postings(roots["ordinary"], directory, after)
-                return
-            key = self._seek_lexical(roots, directory, after, strict=after is not None)
-            while key is not None:
-                yield self._joined(roots, directory, key, required=True)
-                key = self._seek_lexical(roots, directory, key, strict=True)
-
-    def search_field(self, root, prefix, query, *, after=None, origin_commit_at_most=None):
-        normalized = query.casefold()
-        if not normalized:
-            raise ValueError("empty experimental query")
-        if origin_commit_at_most is not None and not index_module._integer(origin_commit_at_most):
-            raise ValueError("origin cut must be a nonnegative integer")
-        width = min(3, len(normalized))
-        grams = {}
-        for offset in range(len(normalized) - width + 1):
-            grams.setdefault(normalized[offset:offset + width], []).append(offset)
-        directories = [tuple(prefix) + (gram,) for gram in grams]
-        for directory in directories:
-            index_module._validate_directory_key(directory)
-        with self._operation():
-            roots = self._roots(root)
-            keys = [self._seek_lexical(roots, directory, after, strict=after is not None) for directory in directories]
-            while all(key is not None for key in keys):
-                largest = max(keys)
-                if any(key != largest for key in keys):
-                    keys = [self._seek_lexical(roots, directory, largest) if key < largest else key
-                            for directory, key in zip(directories, keys)]
-                    continue
-                prepared = self._resolved_occurrence(roots, directories[0], largest, required=True)
-                postings = [self._joined_occurrence(prepared, directory, largest, required=True) for directory in directories]
-                first = postings[0]
-                starts = None
-                for posting, offsets in zip(postings, grams.values()):
-                    if any(getattr(posting, name) != getattr(first, name) for name in (
-                            *_SourceFactoredSortedDiscriminator._SOURCE_FIELDS, "field_length")):
-                        raise IndexIntegrityError("experimental intersected source qualifications differ")
-                    for offset in offsets:
-                        shifted = {position - offset for position in posting.positions if position >= offset}
-                        starts = shifted if starts is None else starts & shifted
-                if starts and (origin_commit_at_most is None or first.origin_commit <= origin_commit_at_most):
-                    yield first
-                # Strict progress after both accepted and rejected alignments.
-                keys[0] = self._seek_lexical(roots, directories[0], largest, strict=True)
-
-    @staticmethod
-    def _audit_actual_row(scratch, directory, posting):
-        # Reuse the existing sorter table/order, NOT its expected-source
-        # equal-key deduplication. Repeated actual membership is an error even
-        # when both values happen to be equal.
-        try:
-            scratch.execute("INSERT INTO entries VALUES (?,?,?,?,?)", (
-                index_module._tuple_sort_key(directory), index_module._tuple_sort_key(posting.key),
-                canonical_json_bytes(directory).decode("utf-8"), canonical_json_bytes(posting.key).decode("utf-8"),
-                posting._canonical_bytes().decode("utf-8")))
-        except sqlite3.IntegrityError as exc:
-            raise IndexIntegrityError("experimental duplicate actual audit membership") from exc
-
-    def _audit_occurrences(self, root, scratch):
-        """ONE complete structural traversal for both audit representations.
-
-        Consumers validate each yielded occurrence's lexical meaning. Neither
-        public adapter returns success before exhausting the inverse checks.
-        Ordinary rows remain in scratch; lexical Postings are not required here.
-        """
-        scratch.execute("CREATE TABLE occurrence_audit (role TEXT, key_sort BLOB, key_json TEXT, value_json TEXT, "
-                        "PRIMARY KEY(role,key_sort)) WITHOUT ROWID")
-
-        def expected_row(role, key, value):
-            try:
-                scratch.execute("INSERT INTO occurrence_audit VALUES (?,?,?,?)", (role,
-                    index_module._tuple_sort_key(key), canonical_json_bytes(key).decode("utf-8"),
-                    canonical_json_bytes(value).decode("utf-8")))
-            except sqlite3.IntegrityError as exc:
-                raise IndexIntegrityError("experimental duplicate audit " + role) from exc
-
-        def expected_rows(role):
-            with closing(scratch.execute("SELECT key_json,value_json FROM occurrence_audit WHERE role=? ORDER BY key_sort",
-                                         (role,))) as cursor:
-                for key, value in cursor:
-                    yield key.encode("utf-8"), value.encode("utf-8")
-
-        def compare(role, actual):
-            with closing(expected_rows(role)) as wanted, closing(actual) as observed:
-                for left, right in zip_longest(wanted, observed):
-                    if left != right:
-                        raise IndexIntegrityError("experimental " + role + " inverse/field-map relation differs")
-
-        roots = self._roots(root)
-        with closing(super().iter_entries(roots["ordinary"])) as ordinary:
-            for directory, posting in ordinary:
-                if directory[0] not in {"owner_inventory", "current_field_presence"}:
-                    # Otherwise a rehashed lexical fact moved out of its
-                    # map/inverse could preserve source equality but hide
-                    # from queries. Ordinary storage is not an escape path.
-                    raise IndexIntegrityError("experimental ordinary root has a lexical membership")
-                self._audit_actual_row(scratch, directory, posting)
-                if directory[0] == "owner_inventory":
-                    expected_row("observed_inventory", self._owner(directory, posting.key) + (posting.key[2], directory[3]), {})
-        last_owner, prior_presence = None, set()
-        with closing(self._items(roots["occurrences"], self._scope("occurrences"))) as occurrences:
-            for identity, binding in occurrences:
-                prepared = self._prepared_occurrence(identity, binding)
-                owner = identity[:-1]
-                if owner != last_owner:
-                    last_owner, prior_presence = owner, set()
-                facts, selections = prepared.facts, []
-                for selected, flag in (("current_at_cut", "current"), ("retained_history", "retained")):
-                    if binding[flag]:
-                        expected_row("inventory", identity + (selected,), {})
-                        # Ordinary traversal above already authenticated every
-                        # exact typed row and rejected duplicates. Reuse only
-                        # that audit-local row, not another tree point read or
-                        # a writer/expected-source value. Public/update reads
-                        # still use _inventory_at and authenticate their roots.
-                        directory = ("owner_inventory", owner[0], owner[1], selected, owner[2], owner[3])
-                        key = (owner[3], owner[4], identity[-1])
-                        inventory = scratch.execute("SELECT value_json FROM entries WHERE directory_sort=? AND posting_sort=?",
-                            (index_module._tuple_sort_key(directory), index_module._tuple_sort_key(key))).fetchone()
-                        if inventory is None:
-                            raise IndexIntegrityError("experimental occurrence inventory is absent")
-                        value = index_module.loads_strict_json_object(inventory[0])
-                        if not _SourceFactoredSortedDiscriminator._same_json(
-                                self._source_value(value, inventory=True), prepared.source):
-                            raise IndexIntegrityError("experimental source group mixes qualifications")
-                        del value, inventory
-                        selections.append(selected)
-                yield prepared, tuple(selections)
-                if binding["current"]:
-                    expected_row("heads", owner, {"revision": identity[-1]})
-                    for field, gram in facts:
-                        expected_row("current", owner[:4] + (field, gram, owner[4]), {"present": True})
-                if binding["retained"]:
-                    for field, gram in prior_presence ^ facts.keys():
-                        expected_row("events", owner[:4] + (field, gram, owner[4], identity[-1]),
-                                     {"present": (field, gram) in facts})
-                    prior_presence = set(facts)
-                # No previous map's bodies survive into the next source
-                # outside the existing bounded operation cache.
-                del prepared, facts
-        compare("inventory", expected_rows("observed_inventory"))
-        for name in ("heads", "current", "events"):
-            with closing(self._items(roots[name], self._scope(name))) as actual:
-                # Canonical bytes distinguish 1/true in keys AND values;
-                # dictionary/Python equality cannot provide that check.
-                compare(name, ((canonical_json_bytes(key), canonical_json_bytes(value)) for key, value in actual))
-
-    def iter_entries(self, root):
-        # Preserve the complete logical iterator for its existing consumers.
-        # All internal relations are checked before the first outward row.
-        with self._operation(), index_module._SortedEntries((), integrity_error=IndexIntegrityError) as ordered:
-            scratch = ordered._database()
-            with closing(self._audit_occurrences(root, scratch)) as occurrences:
-                for prepared, selections in occurrences:
-                    for directory, posting in self._logical_scopes(prepared, selections):
-                        self._audit_actual_row(scratch, directory, posting)
-                    del prepared
-            with closing(ordered.iter_entries()) as actual:
-                yield from actual
-
-    def audit_sources(self, root, inventory, components=None):
-        """Compare fresh SOURCE meaning, without expanding lexical Postings.
-
-        Scratch holds qualified source text/descriptors, not an all-history
-        Python inventory. One actual map, one expected field's grams and the
-        existing bounded LRU remain materialized. Sources are authenticated by
-        the caller; synthetic fixture cuts gain no Store custody claim here.
-        """
-        from research_core.owner_content_access import source_descriptor_entries
-
-        started = time.perf_counter()
-        with self._operation(), index_module._SortedEntries((), integrity_error=IndexIntegrityError) as ordered:
-            scratch = ordered._database()
-            scratch.execute("CREATE TABLE source_audit_expected (identity_sort BLOB PRIMARY KEY, source_json TEXT, "
-                            "fields_json TEXT, inventory_json TEXT, is_current INTEGER, is_retained INTEGER, seen INTEGER) WITHOUT ROWID")
-            scratch.execute("CREATE TABLE source_audit_ordinary (directory_sort BLOB, posting_sort BLOB, value_json TEXT, "
-                            "PRIMARY KEY(directory_sort,posting_sort)) WITHOUT ROWID")
-            for selected, source in inventory:
-                for directory, posting in source_descriptor_entries(source, selected):
-                    key = (index_module._tuple_sort_key(directory), index_module._tuple_sort_key(posting.key))
-                    encoded = posting._canonical_bytes().decode("utf-8")
-                    previous = scratch.execute("SELECT value_json FROM source_audit_ordinary "
-                                               "WHERE directory_sort=? AND posting_sort=?", key).fetchone()
-                    if previous is None:
-                        scratch.execute("INSERT INTO source_audit_ordinary VALUES (?,?,?)", (*key, encoded))
-                    elif previous[0] != encoded:
-                        raise IndexIntegrityError("experimental source audit has conflicting descriptor membership")
-                    if directory[0] != "owner_inventory":
-                        continue  # Presence is once per source, NOT per variant.
-                    identity = self._owner(directory, posting.key) + (posting.key[2],)
-                    identity_sort = index_module._tuple_sort_key(identity)
-                    source_json = canonical_json_bytes(self._source_value(posting.to_mapping(), inventory=True)).decode("utf-8")
-                    # Casefolded text is a lossless normalization for this
-                    # lexical relation; raw case differences were never keys.
-                    fields_json = canonical_json_bytes({name: text.casefold()
-                        for name, text in source.fields[directory[4]].items()}).decode("utf-8")
-                    flags = (int(selected == "current_at_cut"), int(selected == "retained_history"))
-                    previous = scratch.execute("SELECT source_json,fields_json,inventory_json FROM source_audit_expected WHERE identity_sort=?",
-                                               (identity_sort,)).fetchone()
-                    if previous is None:
-                        scratch.execute("INSERT INTO source_audit_expected VALUES (?,?,?,?,?,?,0)",
-                                        (identity_sort, source_json, fields_json, encoded, *flags))
-                    elif previous != (source_json, fields_json, encoded):
-                        raise IndexIntegrityError("experimental source audit occurrence qualifications differ")
-                    else:
-                        scratch.execute("UPDATE source_audit_expected SET is_current=MAX(is_current,?),is_retained=MAX(is_retained,?) "
-                                        "WHERE identity_sort=?", (*flags, identity_sort))
-            prepared_at = time.perf_counter()
-            count = 0
-            with closing(self._audit_occurrences(root, scratch)) as occurrences:
-                for prepared, selections in occurrences:
-                    identity, binding = prepared.identity, prepared.value
-                    identity_sort = index_module._tuple_sort_key(identity)
-                    expected = scratch.execute("SELECT source_json,fields_json,is_current,is_retained,seen "
-                        "FROM source_audit_expected WHERE identity_sort=?", (identity_sort,)).fetchone()
-                    if expected is None or expected[4]:
-                        raise IndexIntegrityError("experimental source audit has an extra or repeated occurrence")
-                    source_json, fields_json, current, retained, _seen = expected
-                    if (canonical_json_bytes(prepared.source).decode("utf-8") != source_json
-                            or (int(binding["current"]), int(binding["retained"])) != (current, retained)):
-                        raise IndexIntegrityError("experimental source audit occurrence qualifications differ")
-                    fields = index_module.loads_strict_json_object(fields_json)
-                    lexical_count = self._assert_source_fields(prepared, fields, selections[0])
-                    count += lexical_count * len(selections)
-                    scratch.execute("UPDATE source_audit_expected SET seen=1 WHERE identity_sort=?", (identity_sort,))
-                    del prepared, fields
-            if scratch.execute("SELECT 1 FROM source_audit_expected WHERE seen=0 LIMIT 1").fetchone() is not None:
-                raise IndexIntegrityError("experimental source audit omitted an eligible occurrence")
-            with closing(scratch.execute("SELECT directory_sort,posting_sort,value_json FROM source_audit_ordinary "
-                                         "ORDER BY directory_sort,posting_sort")) as expected:
-                with closing(scratch.execute("SELECT directory_sort,posting_sort,value_json FROM entries "
-                                             "ORDER BY directory_sort,posting_sort")) as actual:
-                    for wanted, observed in zip_longest(expected, actual):
-                        if wanted != observed:
-                            raise IndexIntegrityError("experimental source audit ordinary relation differs")
-                        count += 1
-            compared_at = time.perf_counter()
-        if components is not None:
-            components.update(source_derivation_and_sort_seconds=prepared_at - started,
-                ordered_source_graph_comparison_seconds=compared_at - prepared_at,
-                scratch_cleanup_seconds=time.perf_counter() - compared_at)
-        return count
-
+        # Keep comparison ordinary-subtree adapters for existing fault oracles.
+        pages_module.PageTree.__init__(self, packed, page_bytes=page_bytes,
+                                      compact_page_keys=compact_page_keys)
+        self.position_mode, self.inline_posting_leaves = "oversized_compact", False
 
 class _LayoutSearchDiscriminator:
     """Reuse the production positional algorithm over test-only layout reads.
@@ -2211,7 +581,7 @@ class _LayoutSearchDiscriminator:
         if kind != "directory" or scope != () or root != self.root_digest:
             self._fail("experimental query requested an unsupported tree")
         index_module._validate_directory_key(directory)
-        if isinstance(self.layout, _MultiwayRangeDiscriminator):
+        if isinstance(self.layout, pages_module.PageTree):
             subtree = self.layout._get(root, (), directory)
         else:
             subtree = next((item for item in self.layout._manifest(root)["directories"]
@@ -2223,7 +593,7 @@ class _LayoutSearchDiscriminator:
     def _checked(self, subtree, kind, directory):
         if kind != "posting":
             self._fail("experimental query requested an unsupported commitment")
-        if isinstance(self.layout, _MultiwayRangeDiscriminator):
+        if isinstance(self.layout, pages_module.PageTree):
             self.layout._posting_count(subtree, directory)
         elif tuple(subtree["key"]) != directory:
             self._fail("experimental packed query scope differs")
@@ -2237,20 +607,77 @@ class _LayoutSearchDiscriminator:
     def posting(self, directory, key):
         return self.layout.posting(self.root_digest, directory, key)
 
+    def _search_posting_fields(self, directory_prefix, query, *, after=None, origin_commit_at_most=None):
+        """Test-only positional comparison over authenticated logical Postings.
+
+        Select the smallest authenticated gram posting tree, then perform keyed
+        probes of the remaining grams. Work is proportional to selectivity and
+        positions; it is not independent of the matching posting population.
+        """
+        normalized = query.casefold()
+        if not normalized:
+            raise ValueError("empty lexical query requires the explicit owner_inventory route")
+        if origin_commit_at_most is not None and not index_module._integer(origin_commit_at_most):
+            raise ValueError("origin cut must be a nonnegative integer")
+        width = min(3, len(normalized))
+        offsets = {}
+        for offset in range(len(normalized) - width + 1):
+            offsets.setdefault(normalized[offset:offset + width], []).append(offset)
+        bindings = []
+        absent = False
+        for gram in offsets:
+            directory = tuple(directory_prefix) + (gram,)
+            index_module._validate_directory_key(directory)
+            entry = self._lookup(self.root_digest, "directory", (), directory)
+            if entry is None:
+                absent = True
+            else:
+                root = self._checked(entry.value["root_digest"], "posting", directory)
+                if root.count != entry.value["entry_count"]:
+                    self._fail("query posting cardinality differs from directory")
+                bindings.append((root.count, directory))
+        if absent:
+            return
+        _, base = min(bindings)
+        for candidate in self.postings(base, after=after):
+            if origin_commit_at_most is not None and candidate.origin_commit > origin_commit_at_most:
+                continue
+            starts = None
+            for _, directory in bindings:
+                posting = candidate if directory == base else self.posting(directory, candidate.key)
+                if posting is None:
+                    starts = set()
+                    break
+                if (posting.reference != candidate.reference or posting.payload_digest != candidate.payload_digest
+                        or posting.origin_commit != candidate.origin_commit
+                        or posting.source_origin_commit != candidate.source_origin_commit
+                        or posting.field_length != candidate.field_length or posting.metadata != candidate.metadata):
+                    self._fail("grams disagree about their exact source projection")
+                for offset in offsets[directory[-1]]:
+                    aligned = {position - offset for position in posting.positions if position >= offset}
+                    starts = aligned if starts is None else starts.intersection(aligned)
+                    if not starts:
+                        break
+                if not starts:
+                    break
+            if starts:
+                yield candidate
+
+
     def search_field(self, prefix, query, *, after=None, origin_commit_at_most=None):
-        if isinstance(self.layout, _OccurrenceRangeDiscriminator):
+        if isinstance(self.layout, pages_module.OccurrenceIndex):
             if self.layout._depth:
                 self._fail("experimental query cannot share an active operation")
             with closing(self.layout.search_field(self.root_digest, prefix, query, after=after,
                                                  origin_commit_at_most=origin_commit_at_most)) as iterator:
                 yield from iterator
             return
-        candidate = isinstance(self.layout, _MultiwayRangeDiscriminator)
+        candidate = isinstance(self.layout, pages_module.PageTree)
         if candidate and self.layout._depth:
             self._fail("experimental query cannot share an active operation")
         operation = self.layout._operation() if candidate else nullcontext()
-        iterator = index_module.OwnerContentIndex.search_field(
-            self, prefix, query, after=after, origin_commit_at_most=origin_commit_at_most,
+        iterator = self._search_posting_fields(
+            prefix, query, after=after, origin_commit_at_most=origin_commit_at_most,
         )
         with operation, closing(iterator):
             yield from iterator
@@ -2376,6 +803,8 @@ def _measure_layout(testcase, packed, ranges, action, *, classify=False):
               mock.patch.object(packed, "_load_record", new=load),
               mock.patch.object(sys.modules[__name__], "canonical_json_bytes", new=json_bytes),
               mock.patch.object(sys.modules[__name__], "_native_json_bytes", new=native_json_bytes),
+              mock.patch.object(pages_module, "canonical_json_bytes", new=json_bytes),
+              mock.patch.object(pages_module, "_native_json_bytes", new=native_json_bytes),
               mock.patch.object(packed, "_store", new=store),
               mock.patch.object(ranges, "_write", new=write)):
             started = time.perf_counter()
@@ -2688,13 +1117,13 @@ class OwnerContentIndexTests(unittest.TestCase):
                 scope = engine._OVERFLOW
                 with engine._operation():
                     root = engine._tree(scope, [(("native-provenance", 1), {"chunk": domain})])
-                    with mock.patch(__name__ + "._native_json_bytes",
+                    with mock.patch.object(pages_module, "_native_json_bytes",
                             side_effect=AssertionError("pending domain body entered native encoder")):
                         pending = engine._node(root, scope, children=False)
                         self.assertFalse(engine._object(root["digest"], root["kind"]).native_json)
                         engine._commit(root)
                     expected = canonical_json_bytes(pending)
-                with engine._operation(), mock.patch(__name__ + ".canonical_json_bytes",
+                with engine._operation(), mock.patch.object(pages_module, "canonical_json_bytes",
                         side_effect=AssertionError("strict decoded body was domain-normalized")):
                     observed = engine._node(root, scope, children=False)
                     self.assertTrue(engine._object(root["digest"], root["kind"]).native_json)
@@ -2799,7 +1228,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                 if isinstance(value, list) or (isinstance(value, dict) and set(value) & {"entries", "children", "key_prefix"}):
                     raise AssertionError("packing re-encoded a complete candidate page")
                 return original_canonical(value)
-            with mock.patch(__name__ + ".canonical_json_bytes", new=no_whole_page_encode):
+            with mock.patch.object(pages_module, "canonical_json_bytes", new=no_whole_page_encode):
                 groups = list(compact._page_groups(leaf_items, "range-cell", prepared=True))
             for group, state in groups:
                 with mock.patch.object(compact, "_compact_profile", side_effect=AssertionError("reprofiled finalized page")):
@@ -2974,7 +1403,8 @@ class OwnerContentIndexTests(unittest.TestCase):
                                 roots[ordinal] = engine._commit(engine._finish(scope,
                                     engine._update(roots[ordinal], scope, changes)))
                         equal_physical(roots)
-                occurrences = [_OccurrenceRangeDiscriminator(store, compact_page_keys=True) for store in parity_packed]
+                occurrences = [pages_module.OccurrenceIndex(parity_packed[0]),
+                               _OccurrenceRangeDiscriminator(parity_packed[1], compact_page_keys=True)]
                 direct_seal = occurrences[1]._seal
                 with mock.patch.object(occurrences[1], "_seal", new=unprepared_seal):
                     roots = [engine.build(initial) for engine in occurrences]
@@ -2983,7 +1413,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                         removed_current=(first,), added_current=(second,), added_retained=(second,)))
                         for engine, selected_root in zip(occurrences, roots)]
                     equal_physical(roots)
-            candidate = _OccurrenceRangeDiscriminator(packed, compact_page_keys=True)
+            candidate = pages_module.OccurrenceIndex(packed)
             connection.commit()
             connection.execute("BEGIN")
             initial_root = candidate.build(initial)
@@ -3020,6 +1450,56 @@ class OwnerContentIndexTests(unittest.TestCase):
     def test_compact_page_key_codec_guards(self):
         self._native_json_guards()
         self._compact_page_guards()
+        self._production_page_owner_guards()
+
+    def _production_page_owner_guards(self):
+        """The extracted owner receives schema/profile/error; it creates none."""
+        arguments = dict(profile_sha256=PROFILE, integrity_error=IndexIntegrityError,
+            table="production_page_fixture", digest_column="object_digest",
+            kind_column="object_kind", body_column="object_json", domain="production-page-fixture")
+        pure_store = pages_module.PageObjectStore(None, **arguments)
+        pure = pages_module.OccurrenceIndex(pure_store)
+        expected = pure.empty_root()
+        self.assertEqual((pure_store.node_reads, pure_store.nodes_written), (0, 0))
+        self.assertEqual((pure._cache, pure._pending, pure._depth), ({}, {}, 0))
+        with pure.operation():
+            value = {"payload": "x" * 8192}
+            encoded = pure._encode(value)
+            self.assertEqual(pure._decode(encoded), value)
+            self.assertIsNotNone(pure._cached(("value", encoded["overflow"]["digest"],
+                                              encoded["sha256"], encoded["size"])))
+            forged = {**encoded, "overflow": {**encoded["overflow"],
+                                               "count": encoded["overflow"]["count"] + 1}}
+            with self.assertRaisesRegex(IndexIntegrityError, "summary"):
+                pure._decode(forged)
+        self.assertEqual((pure._cache, pure._pending, pure._depth), ({}, {}, 0))
+        with self.assertRaisesRegex(IndexIntegrityError, "caller transaction"):
+            pure.empty_root(persist=True)
+        with closing(sqlite3.connect(":memory:")) as connection:
+            store = pages_module.PageObjectStore(connection, **arguments)
+            self.assertEqual(connection.execute("SELECT name FROM sqlite_master").fetchall(), [])
+            connection.execute("CREATE TABLE production_page_fixture "
+                               "(object_digest TEXT PRIMARY KEY, object_kind TEXT, object_json TEXT)")
+            engine = pages_module.OccurrenceIndex(store, cache_items_limit=1024,
+                                                 cache_bytes_limit=8 * 1024 * 1024)
+            connection.execute("BEGIN")
+            self.assertEqual(engine.empty_root(persist=True), expected)
+            rows = connection.execute("SELECT * FROM production_page_fixture ORDER BY object_digest").fetchall()
+            self.assertEqual(store.nodes_written, len(rows))
+            self.assertEqual(engine.build(()), expected)
+            self.assertEqual(connection.execute("SELECT * FROM production_page_fixture ORDER BY object_digest").fetchall(), rows)
+            self.assertEqual(store.nodes_written, len(rows))
+            self.assertEqual(engine.audit_sources(expected, ()), 0)
+            self.assertGreater(store.node_reads, 0)
+            before = store.node_reads
+            digest, kind, raw = rows[0]
+            connection.execute("UPDATE production_page_fixture SET object_json=? WHERE object_digest=?",
+                               ('{"duplicate":1,"duplicate":2}', digest))
+            with self.assertRaisesRegex(IndexIntegrityError, "invalid object JSON"):
+                store._load_record(digest, kind)
+            self.assertEqual(store.node_reads, before + 1)
+            connection.rollback()
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM production_page_fixture").fetchone()[0], 0)
 
     def _occurrence_comparison(self):
         from research_core import owner_content_access as access_module
@@ -3812,16 +2292,51 @@ class OwnerContentIndexTests(unittest.TestCase):
     def _prefix(self, *, scope="retained_history", kind="evidence", field="content", variant="root"):
         return ("lexical", PROJECT, MISSION, scope, variant, kind, field)
 
-    def _publish(self, entries, descriptor=None):
+    def _source(self, owner_id, content, *, revision=1, origin=None,
+                kind="evidence", variant="root", fields=None, document=None):
+        from research_core.owner_content_access import SourceProjection
+        variants = (variant,) if isinstance(variant, str) else variant
+        values = {"content": content} if fields is None else fields
+        projections = {name: {field: values.get(field, "")
+                              for field in index_module.PROJECTION_FIELDS[name][kind]}
+                       for name in variants}
+        document = {} if document is None else document
+        digest = hashlib.sha256(canonical_json_bytes({
+            "identity": owner_id, "revision": revision, "fields": projections,
+            "document": document,
+        })).hexdigest()
+        return SourceProjection(PROJECT, MISSION, kind, owner_id, revision,
+                                digest, revision if origin is None else origin,
+                                document, projections)
+
+    def _publish(self, inventory, descriptor=None):
+        from research_core.owner_content_access import OwnerContentDelta
+        inventory = tuple(inventory)
+        self.connection.execute("BEGIN")
         index = self._view(descriptor)
-        index.apply_entries(additions=entries)
-        result = index.persist()
+        if descriptor is None:
+            result = index.bootstrap(iter(inventory))
+        else:
+            result = index.apply_delta(OwnerContentDelta(
+                added_current=tuple(source for scope, source in inventory if scope == "current_at_cut"),
+                added_retained=tuple(source for scope, source in inventory if scope == "retained_history"),
+            ))
         self.connection.commit()
         return result
 
+    def _audit(self, descriptor, inventory):
+        from research_core.owner_content_access import source_entries
+        inventory = tuple(inventory)
+        expected = {(directory, posting.key): posting.to_mapping()
+                    for scope, source in inventory for directory, posting in source_entries(source, scope)}
+        view = self._view(descriptor)
+        self.assertEqual(view.audit_sources(iter(inventory)), len(expected))
+        self.assertEqual({(directory, posting.key): posting.to_mapping()
+                          for directory, posting in view.iter_entries()}, expected)
+
     def _keys(self, descriptor, query, **prefix_options):
         return tuple(item.key for item in self._view(descriptor).search_field(
-            self._prefix(**prefix_options), query,
+            directory_prefix=self._prefix(**prefix_options), query=query,
         ))
 
     def _rows(self):
@@ -3845,215 +2360,204 @@ class OwnerContentIndexTests(unittest.TestCase):
         )
         return digest
 
-    def _assert_staged_arena_reachable(self, mutation):
-        """Independent small-fixture walk; never the production reclaim route."""
-        reachable = set()
-        seen = set()
-        pending = [] if mutation.root_digest is None else [mutation.root_digest]
-        while pending:
-            digest = pending.pop()
-            if digest in seen:
-                continue
-            seen.add(digest)
-            node = mutation._new.get(digest)
-            if node is None:
-                body = self._body(digest)
-            else:
-                reachable.add(digest)
-                body = node.body(PROFILE)
-            pending.extend(child["digest"] for child in (body["left"], body["right"])
-                           if child is not None)
-            if body["kind"] == "directory":
-                pending.append(body["value"]["root_digest"])
-        self.assertEqual(set(mutation._new), reachable)
-        self.assertEqual(mutation._unreferenced_new, set())
-        references = {}
-        if mutation.root_digest is not None:
-            references[mutation.root_digest] = 1
-        for node in mutation._new.values():
-            targets = [child["digest"] for child in (node.left, node.right) if child is not None]
-            if node.kind == "directory":
-                targets.append(node.value["root_digest"])
-            for digest in targets:
-                references[digest] = references.get(digest, 0) + 1
-        self.assertEqual(mutation._new_references, references)
-
-    def _replace_single_directory_posting_root(self, descriptor, posting_body):
-        directory = self._body(descriptor["root_digest"])
-        self.assertIsNone(directory["left"])
-        self.assertIsNone(directory["right"])
-        directory["value"]["root_digest"] = self._seal_fixture_node(posting_body)
-        return {**descriptor, "root_digest": self._seal_fixture_node(directory)}
-
     def test_current_replacement_preserves_retained_memberships_and_every_old_root(self):
-        old_history = self._entries("evidence.program", "old lemma")
-        old_current = self._entries("evidence.program", "old lemma", scope="current_at_cut")
-        old_descriptor = self._publish(old_history + old_current)
+        from research_core.owner_content_access import OwnerContentDelta
+        old = self._source("evidence.program", "old lemma")
+        old_inventory = (("retained_history", old), ("current_at_cut", old))
+        old_descriptor = self._publish(old_inventory)
         old_rows = self._rows()
-
-        new_history = self._entries("evidence.program", "new lemma", revision=2)
-        new_current = self._entries("evidence.program", "new lemma", revision=2, scope="current_at_cut")
-        mutation = self._view(old_descriptor)
-        mutation.apply_entries(removals=old_current, additions=new_history + new_current)
-        new_descriptor = mutation.persist()
+        new = self._source("evidence.program", "new lemma", revision=2)
+        self.connection.execute("BEGIN")
+        new_descriptor = self._view(old_descriptor).apply_delta(OwnerContentDelta(
+            removed_current=(old,), added_retained=(new,), added_current=(new,),
+        ))
         self.connection.commit()
-
         self.assertNotEqual(old_descriptor, new_descriptor)
-        self.assertEqual(self._keys(old_descriptor, "old", scope="current_at_cut"), (
-            ("evidence", "evidence.program", 1),
-        ))
+        self.assertEqual(self._keys(old_descriptor, "old", scope="current_at_cut"),
+                         (("evidence", "evidence.program", 1),))
         self.assertEqual(self._keys(new_descriptor, "old", scope="current_at_cut"), ())
-        self.assertEqual(self._keys(new_descriptor, "new", scope="current_at_cut"), (
-            ("evidence", "evidence.program", 2),
-        ))
-        self.assertEqual(self._keys(new_descriptor, "lemma"), (
-            ("evidence", "evidence.program", 1), ("evidence", "evidence.program", 2),
-        ))
-        current_rows = self._rows()
-        self.assertTrue(all(current_rows[digest] == row for digest, row in old_rows.items()))
-        self._view(old_descriptor).verify_full()
-        self._view(new_descriptor).verify_full()
+        self.assertEqual(self._keys(new_descriptor, "new", scope="current_at_cut"),
+                         (("evidence", "evidence.program", 2),))
+        self.assertEqual(self._keys(new_descriptor, "lemma"),
+                         (("evidence", "evidence.program", 1), ("evidence", "evidence.program", 2)))
+        self.assertTrue(all(self._rows()[digest] == row for digest, row in old_rows.items()))
+        self._audit(old_descriptor, old_inventory)
+        self._audit(new_descriptor, (("retained_history", old), ("retained_history", new), ("current_at_cut", new)))
 
     def test_positional_intersection_matches_literal_casefolded_substrings(self):
         bodies = {
-            "evidence.contiguous": "abcde",
-            "evidence.unordered": "abc--bcd--cde",
-            "evidence.short-repeat": "aaa",
-            "evidence.long-repeat": "aaaaa",
-            "evidence.expanding-casefold": "Straße",
-            "evidence.composed": "café",
+            "evidence.contiguous": "abcde", "evidence.unordered": "abc--bcd--cde",
+            "evidence.short-repeat": "aaa", "evidence.long-repeat": "aaaaa",
+            "evidence.expanding-casefold": "Straße", "evidence.composed": "café",
             "evidence.decomposed": "cafe\u0301",
         }
-        descriptor = self._publish(
-            entry for owner, body in bodies.items() for entry in self._entries(owner, body)
-        )
+        inventory = tuple(("retained_history", self._source(owner, body)) for owner, body in bodies.items())
+        descriptor = self._publish(inventory)
         for query in ("abcde", "aaaa", "A", "aa", "SS", "STRASSE", "é", "e\u0301", "absent"):
             with self.subTest(query=query):
-                expected = tuple(
-                    ("evidence", owner, 1) for owner in sorted(bodies)
-                    if query.casefold() in bodies[owner].casefold()
-                )
+                expected = tuple(("evidence", owner, 1) for owner in sorted(bodies)
+                                 if query.casefold() in bodies[owner].casefold())
                 self.assertEqual(self._keys(descriptor, query), expected)
-
         directory = index_module.lexical_directory_key(
-            PROJECT, MISSION, "retained_history", "root", "evidence", "content", "ss",
-        )
-        folded = self._view(descriptor).posting(
-            directory, ("evidence", "evidence.expanding-casefold", 1),
-        )
+            PROJECT, MISSION, "retained_history", "root", "evidence", "content", "ss")
+        folded = self._view(descriptor).posting(directory, ("evidence", "evidence.expanding-casefold", 1))
         self.assertEqual(folded.positions, (4,))
         self.assertEqual(folded.field_length, len("strasse"))
+        self._audit(descriptor, inventory)
 
     def test_complete_graph_audit_can_be_compared_with_independent_field_rederivation(self):
         documents = {
             "evidence.first": {"title": "Wide", "content": "abaß"},
             "evidence.second": {"title": "", "content": "ba"},
         }
-        descriptor = self._publish(
-            entry for owner, fields in documents.items()
-            for entry in self._entries(owner, "", fields=fields)
-        )
+        inventory = tuple(("retained_history", self._source(owner, "", fields=fields))
+                          for owner, fields in documents.items())
+        descriptor = self._publish(inventory)
         expected = {}
         for owner, fields in documents.items():
             for field_name, original in fields.items():
                 text = original.casefold()
-                # Enumerate every short substring, then locate it independently.
                 grams = {text[start:end] for start in range(len(text))
                          for end in range(start + 1, min(len(text), start + 3) + 1)}
                 for gram in grams:
                     key = self._prefix(field=field_name) + (gram,)
                     positions = tuple(pos for pos in range(len(text)) if text.startswith(gram, pos))
                     expected[(key, ("evidence", owner, 1))] = (positions, len(text))
-
         audit = self._view(descriptor)
         observed = {(directory, posting.key): (posting.positions, posting.field_length)
-                    for directory, posting in audit.iter_entries()}
+                    for directory, posting in audit.iter_entries() if directory[0] == "lexical"}
         self.assertEqual(observed, expected)
-        self.assertEqual(audit.verify_full(), {
-            "directory_entries": len({directory for directory, _ in expected}),
-            "posting_entries": len(expected),
-        })
-        self.assertEqual(descriptor["entry_count"], len({directory for directory, _ in expected}))
+        self.assertEqual(audit.audit_sources(iter(inventory)), len(expected) + len(documents))
+        self.assertEqual(descriptor["contract_version"], 2)
+        self.assertEqual(descriptor["root"]["count"], 5)  # Manifest roles, not logical postings.
+        altered = replace(inventory[0][1], fields={"root": {
+            **inventory[0][1].fields["root"], "content": "different qualified source"}})
+        with self.assertRaises(IndexIntegrityError):
+            audit.audit_sources(iter((("retained_history", altered), inventory[1])))
 
     def test_absent_directory_and_absent_posting_use_authenticated_paths(self):
-        descriptor = self._publish(self._entries("evidence.first", "needle"))
+        descriptor = self._publish((("retained_history", self._source("evidence.first", "needle")),))
         directory = self._prefix() + ("nee",)
         for action in (
-            lambda view: tuple(view.search_field(self._prefix(), "zzz")),
+            lambda view: tuple(view.search_field(directory_prefix=self._prefix(), query="zzz")),
             lambda view: view.posting(directory, ("evidence", "evidence.absent", 1)),
         ):
             with self.subTest(action=action):
                 view = self._view(descriptor)
                 self.assertFalse(action(view))
                 self.assertGreater(view.node_reads, 0)
-
         self.connection.execute(
-            "DELETE FROM owner_content_index_node WHERE node_digest = ?", (descriptor["root_digest"],),
-        )
-        with self.assertRaisesRegex(IndexIntegrityError, "absent node"):
-            tuple(self._view(descriptor).search_field(self._prefix(), "zzz"))
+            "DELETE FROM owner_content_index_node WHERE node_digest = ?", (descriptor["root"]["digest"],))
+        with self.assertRaisesRegex(IndexIntegrityError, "absent"):
+            tuple(self._view(descriptor).search_field(directory_prefix=self._prefix(), query="zzz"))
+
+    def _compact_relation_body(self, descriptor, name):
+        view = self._view(descriptor)
+        with view.operation():
+            root = view._engine._roots(descriptor["root"])[name]
+        return self._body(root["digest"])
+
+    def _compact_reseal_page(self, body):
+        """Rehash physical corruption with its byte extent, not stale-digest rejection."""
+        field = "entries" if body["kind"] == "range-cell" else "children"
+        body["used_bytes"] = len(canonical_json_bytes({
+            "key_prefix": body["key_prefix"], field: body[field],
+        }))
+        return {"digest": self._seal_fixture_node(body), **{
+            name: body[name] for name in ("kind", "count", "first", "last", "height", "used_bytes")
+        }}
+
+    def _compact_replace_relation(self, descriptor, name, summary):
+        manifest = self._body(descriptor["root"]["digest"])
+        self.assertEqual(manifest["kind"], "range-cell")
+        selected = [row for row in manifest["entries"]
+                    if tuple(manifest["key_prefix"] + row[0]) == (name,)]
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(set(selected[0][1]), {"inline"})
+        selected[0][1]["inline"] = summary
+        return {**descriptor, "root": self._compact_reseal_page(manifest)}
+
+    def _compact_replace_single_map(self, descriptor, map_body):
+        occurrences = self._compact_relation_body(descriptor, "occurrences")
+        self.assertEqual(occurrences["kind"], "range-cell")
+        self.assertEqual(len(occurrences["entries"]), 1)
+        binding = occurrences["entries"][0][1]["inline"]
+        binding["map"] = self._compact_reseal_page(map_body)
+        return self._compact_replace_relation(descriptor, "occurrences", self._compact_reseal_page(occurrences))
 
     def test_missing_posting_node_is_not_a_negative_search_result(self):
-        descriptor = self._publish(self._entries("evidence.first", "a"))
-        directory = self._body(descriptor["root_digest"])
-        self.connection.execute(
-            "DELETE FROM owner_content_index_node WHERE node_digest = ?",
-            (directory["value"]["root_digest"],),
-        )
-        with self.assertRaisesRegex(IndexIntegrityError, "absent node"):
-            self._view(descriptor).posting(self._prefix() + ("a",), ("evidence", "missing", 1))
+        descriptor = self._publish((("retained_history", self._source("evidence.first", "a")),))
+        occurrence = self._compact_relation_body(descriptor, "occurrences")
+        map_digest = occurrence["entries"][0][1]["inline"]["map"]["digest"]
+        events = self._compact_relation_body(descriptor, "events")
+        for digest, key in (
+            (map_digest, ("evidence", "evidence.first", 1)),
+            (index_module._hash(events), ("evidence", "missing", 1)),
+        ):
+            with self.subTest(missing=digest):
+                self.connection.execute(
+                    "DELETE FROM owner_content_index_node WHERE node_digest = ?", (digest,),
+                )
+                with self.assertRaisesRegex(IndexIntegrityError, "referenced object is absent"):
+                    self._view(descriptor).posting(self._prefix() + ("a",), key)
+                with self.assertRaisesRegex(IndexIntegrityError, "referenced object is absent"):
+                    tuple(self._view(descriptor).search_field(directory_prefix=self._prefix(), query="a"))
+                self.connection.rollback()
 
     def test_digest_mismatch_and_closed_descriptor_mismatch_reject(self):
-        descriptor = self._publish(self._entries("evidence.first", "a"))
+        descriptor = self._publish((("retained_history", self._source("evidence.first", "a")),))
         for changes in (
-            {"entry_count": descriptor["entry_count"] + 1},
+            {"root": {**descriptor["root"], "count": descriptor["root"]["count"] + 1}},
+            {"root": {**descriptor["root"], "used_bytes": descriptor["root"]["used_bytes"] + 1}},
+            {"root": {**descriptor["root"], "extra": True}},
             {"projection_profile_digest": "f" * 64},
+            {"contract_version": 1},
             {"contract_version": True},
             {"additional_field": "not authorized"},
         ):
             with self.subTest(changes=changes), self.assertRaises(IndexIntegrityError):
                 self._view({**descriptor, **changes})
 
-        body = self._body(descriptor["root_digest"])
+        digest = descriptor["root"]["digest"]
+        body = self._body(digest)
         canonical = canonical_json_bytes(body).decode("utf-8")
-        self.assertEqual(index_module._hash(body), descriptor["root_digest"])
+        self.assertEqual(index_module._hash(body), digest)
         # The same decoded meaning and digest cannot authorize noncanonical
         # bytes; strict decoding also still rejects duplicate/nonfinite JSON.
         for encoded in (
             json.dumps(body, indent=2, ensure_ascii=True),
-            canonical[:-1] + ',"count":1}',
-            canonical.replace('"count":1', '"count":NaN'),
+            canonical[:-1] + ',"count":5}',
+            canonical.replace('"count":5', '"count":NaN', 1),
         ):
             with self.subTest(encoded=encoded):
                 self.connection.execute(
                     "UPDATE owner_content_index_node SET node_json = ? WHERE node_digest = ?",
-                    (encoded, descriptor["root_digest"]),
+                    (encoded, digest),
                 )
                 with self.assertRaises(IndexIntegrityError):
                     self._view(descriptor)
-        for changed in ({**body, "domain": "wrong"}, {**body, "scope": "wrong"}):
+        for changed in ({**body, "domain": "wrong"}, {**body, "scope": ["wrong"]}):
             self.connection.execute(
                 "UPDATE owner_content_index_node SET node_json = ? WHERE node_digest = ?",
-                (canonical_json_bytes(changed).decode("utf-8"), descriptor["root_digest"]),
+                (canonical_json_bytes(changed).decode("utf-8"), digest),
             )
-            # Its empty descriptor has a separate hash job, outside this load.
-            empty_view = self._view()
-            with mock.patch.object(index_module, "canonical_json_bytes", side_effect=AssertionError("encoded before cheap rejection")):
-                with self.assertRaises(IndexIntegrityError):
-                    empty_view._load(descriptor["root_digest"], "directory", ())
-        body["value"]["entry_count"] += 1
+            with self.assertRaisesRegex(IndexIntegrityError, "object authentication failed"):
+                self._view(descriptor)
+        body["count"] += 1
         self.connection.execute(
             "UPDATE owner_content_index_node SET node_json = ? WHERE node_digest = ?",
-            (canonical_json_bytes(body).decode("utf-8"), descriptor["root_digest"]),
+            (canonical_json_bytes(body).decode("utf-8"), digest),
         )
-        with self.assertRaisesRegex(IndexIntegrityError, "digest"):
+        with self.assertRaisesRegex(IndexIntegrityError, "object authentication failed"):
             self._view(descriptor)
 
     def test_rehashed_bad_positions_and_counts_are_rejected(self):
-        descriptor = self._publish(self._entries("evidence.first", "a"))
-        directory = self._body(descriptor["root_digest"])
-        posting_digest = directory["value"]["root_digest"]
-        posting = self._body(posting_digest)
+        descriptor = self._publish((("retained_history", self._source("evidence.first", "a")),))
+        directory = self._prefix() + ("a",)
+        posting = self._view(descriptor).posting(directory, ("evidence", "evidence.first", 1))
+        self.assertIsNotNone(posting)
+        occurrence = self._compact_relation_body(descriptor, "occurrences")
+        map_digest = occurrence["entries"][0][1]["inline"]["map"]["digest"]
         # Validation-only maintenance and returned decoding keep the same
         # closed-shape, identity, then lexical-bound rejection order.
         for changes, message in (
@@ -4064,171 +2568,178 @@ class OwnerContentIndexTests(unittest.TestCase):
             for validate in (index_module._validate_posting_value, index_module._posting_from_value):
                 with self.subTest(changes=changes, validate=validate.__name__):
                     with self.assertRaisesRegex(ValueError, "^" + message + "$"):
-                        validate(tuple(posting["key"]), {**posting["value"], **changes}, tuple(posting["scope"]))
+                        validate(posting.key, {**posting.to_mapping(), **changes}, directory)
         corruptions = (
-            ("negative position", lambda body: body["value"].update(positions=[-1])),
-            ("duplicate position", lambda body: body["value"].update(positions=[0, 0])),
-            ("outside field", lambda body: body["value"].update(positions=[1])),
-            ("bool position", lambda body: body["value"].update(positions=[False])),
-            ("false subtree count", lambda body: body.update(count=2)),
-            ("false subtree height", lambda body: body.update(height=2)),
+            ("negative position", {"positions": [-1]}, None, IndexIntegrityError, "identity, origin or positions are invalid"),
+            ("duplicate position", {"positions": [0, 0]}, None, IndexIntegrityError, "identity, origin or positions are invalid"),
+            ("outside field", {"positions": [1]}, None, IndexIntegrityError, "positions exceed the casefolded field"),
+            ("bool position", {"positions": [False]}, None, IndexIntegrityError, "identity, origin or positions are invalid"),
+            ("unknown position shape", {"positions": [0], "extra": True}, None, IndexIntegrityError, "position vector payload differs"),
+            ("false page count", None, {"count": 2}, IndexIntegrityError, "cell order/count differs"),
+            ("false page height", None, {"height": 2}, IndexIntegrityError, "cell order/count differs"),
         )
-        for name, corrupt in corruptions:
+        for name, payload, summary, error_type, message in corruptions:
             with self.subTest(corruption=name):
-                body = self._body(posting_digest)
-                corrupt(body)
-                forged = self._replace_single_directory_posting_root(descriptor, body)
-                with self.assertRaises(IndexIntegrityError):
-                    tuple(self._view(forged).search_field(self._prefix(), "a"))
+                body = self._body(map_digest)
+                self.assertEqual(body["kind"], "range-cell")
+                self.assertEqual(len(body["entries"]), 1)
+                if payload is not None:
+                    body["entries"][0][1] = {"inline": payload}
+                if summary is not None:
+                    body.update(summary)
+                forged = self._compact_replace_single_map(descriptor, body)
+                with self.assertRaisesRegex(error_type, message):
+                    tuple(self._view(forged).search_field(directory_prefix=self._prefix(), query="a"))
                 self.connection.rollback()
 
-        directory = self._body(descriptor["root_digest"])
-        directory["value"]["entry_count"] = 2
-        forged = {**descriptor, "root_digest": self._seal_fixture_node(directory)}
-        with self.assertRaisesRegex(IndexIntegrityError, "cardinality"):
-            tuple(self._view(forged).search_field(self._prefix(), "a"))
+        occurrence = self._compact_relation_body(descriptor, "occurrences")
+        occurrence["entries"][0][1]["inline"]["map"]["count"] += 1
+        forged = self._compact_replace_relation(descriptor, "occurrences", self._compact_reseal_page(occurrence))
+        with self.assertRaisesRegex(IndexIntegrityError, "scope/summary differs"):
+            tuple(self._view(forged).search_field(directory_prefix=self._prefix(), query="a"))
 
     def test_rehashed_posting_order_and_child_summary_are_rejected(self):
         descriptor = self._publish(
-            entry for owner in ("evidence.a", "evidence.b", "evidence.c")
-            for entry in self._entries(owner, "a")
+            ("retained_history", self._source(f"evidence.{ordinal:03d}", "a")) for ordinal in range(32)
         )
-        directory = self._body(descriptor["root_digest"])
-        posting_digest = directory["value"]["root_digest"]
-        for corruption in ("equal child key", "false child count"):
+        for corruption, message in (
+            ("overlapping child keys", "branch range/count differs"),
+            ("unordered occurrence keys", "cell order/count differs"),
+            ("false child count", "scope/summary differs"),
+        ):
             with self.subTest(corruption=corruption):
-                posting = self._body(posting_digest)
-                self.assertIsNotNone(posting["left"])
-                if corruption == "equal child key":
-                    child = self._body(posting["left"]["digest"])
-                    child["key"] = posting["key"]
-                    posting["left"]["digest"] = self._seal_fixture_node(child)
+                body = self._compact_relation_body(descriptor, "occurrences")
+                self.assertEqual(body["kind"], "range-branch")
+                self.assertGreaterEqual(len(body["children"]), 2)
+                # Compact child order is digest/kind/count/first/last/height/used_bytes.
+                if corruption == "overlapping child keys":
+                    body["children"][1][3] = list(body["children"][0][4])
+                elif corruption == "unordered occurrence keys":
+                    child = self._body(body["children"][0][0])
+                    self.assertEqual(child["kind"], "range-cell")
+                    self.assertGreaterEqual(len(child["entries"]), 4)
+                    child["entries"][1], child["entries"][2] = child["entries"][2], child["entries"][1]
+                    replacement = self._compact_reseal_page(child)
+                    body["children"][0][0] = replacement["digest"]
+                    body["children"][0][6] = replacement["used_bytes"]
                 else:
-                    posting["left"]["count"] += 1
-                    posting["count"] += 1
-                forged = self._replace_single_directory_posting_root(descriptor, posting)
-                with self.assertRaises(IndexIntegrityError):
+                    body["children"][0][2] += 1
+                    body["count"] += 1
+                forged = self._compact_replace_relation(descriptor, "occurrences", self._compact_reseal_page(body))
+                with self.assertRaisesRegex(IndexIntegrityError, message):
                     tuple(self._view(forged).postings(self._prefix() + ("a",)))
                 self.connection.rollback()
 
     def test_paging_uses_numeric_revisions_and_the_frozen_descriptor(self):
-        descriptor = self._publish(
-            entry for revision in (10, 1, 2)
-            for entry in self._entries("evidence.same", "needle", revision=revision)
-        )
-        first, more = index_module.OwnerContentIndex.page(
-            self._view(descriptor).search_field(self._prefix(), "needle"), 2,
-        )
+        descriptor = self._publish(tuple(("retained_history", self._source("evidence.same", "needle", revision=revision))
+                                         for revision in (10, 1, 2)))
+        first, more = index_module.OwnerContentIndex.page(self._view(descriptor).search_field(
+            directory_prefix=self._prefix(), query="needle"), 2)
         self.assertEqual(tuple(item.key[2] for item in first), (1, 2))
         self.assertTrue(more)
-        successor = self._publish(
-            self._entries("evidence.same", "needle", revision=3, origin=11), descriptor,
-        )
-
-        remaining, more = index_module.OwnerContentIndex.page(
-            self._view(descriptor).search_field(self._prefix(), "needle", after=first[-1].key), 2,
-        )
+        successor = self._publish((("retained_history",
+            self._source("evidence.same", "needle", revision=3, origin=11)),), descriptor)
+        remaining, more = index_module.OwnerContentIndex.page(self._view(descriptor).search_field(
+            directory_prefix=self._prefix(), query="needle", after=first[-1].key), 2)
         self.assertEqual(tuple(item.key[2] for item in remaining), (10,))
         self.assertFalse(more)
-        current = tuple(self._view(successor).search_field(self._prefix(), "needle", after=first[-1].key))
+        current = tuple(self._view(successor).search_field(
+            directory_prefix=self._prefix(), query="needle", after=first[-1].key))
         self.assertEqual(tuple(item.key[2] for item in current), (3, 10))
         old_cut = tuple(self._view(successor).search_field(
-            self._prefix(), "needle", origin_commit_at_most=2,
-        ))
+            directory_prefix=self._prefix(), query="needle", origin_commit_at_most=2))
         self.assertEqual(tuple(item.key[2] for item in old_cut), (1, 2))
 
     def test_descriptor_inventory_retains_owners_with_no_lexical_membership(self):
-        entries = []
-        for revision in (10, 1, 2):
-            with mock.patch.object(index_module, "_posting_from_value", side_effect=AssertionError("inventory validation constructed an outward Posting")):
-                entries.extend(index_module.entries_for_inventory(
-                    project_id=PROJECT, mission_id=MISSION, revision_scope="retained_history",
-                    variant="root", kind="evidence", owner_id="evidence.empty",
-                    revision=revision, reference=f"evidence:evidence.empty@{revision}",
-                    payload_digest=hashlib.sha256(str(revision).encode()).hexdigest(),
-                    origin_commit=revision,
-                ))
-            self.assertEqual(self._entries("evidence.empty", "", revision=revision), ())
-        descriptor = self._publish(entries)
+        inventory = tuple(("retained_history", self._source("evidence.empty", "", revision=revision))
+                          for revision in (10, 1, 2))
+        descriptor = self._publish(inventory)
         directory = index_module.inventory_directory_key(
-            PROJECT, MISSION, "retained_history", "root", "evidence",
-        )
+            PROJECT, MISSION, "retained_history", "root", "evidence")
         page, more = index_module.OwnerContentIndex.page(self._view(descriptor).postings(directory), 2)
         self.assertEqual(tuple(posting.key[2] for posting in page), (1, 2))
         self.assertTrue(more)
         self.assertEqual(self._keys(descriptor, "empty"), ())
-        with self.assertRaisesRegex(ValueError, "inventory"):
-            tuple(self._view(descriptor).search_field(self._prefix(), ""))
+        self._audit(descriptor, inventory)
+        with self.assertRaises(ValueError):
+            tuple(self._view(descriptor).search_field(directory_prefix=self._prefix(), query=""))
         with self.assertRaisesRegex(ValueError, "^nonlexical postings cannot contain lexical positions$"):
-            self._view().apply_entries(additions=((directory, replace(entries[0][1], positions=(0,))),))
+            index_module._validate_posting_value(page[0].key,
+                replace(page[0], positions=(0,)).to_mapping(), directory)
 
     def test_removals_require_exact_preimages_and_replacements_require_removal(self):
-        entries = self._entries("evidence.first", "a")
-        self.assertEqual(len(entries), 1)
-        directory, posting = entries[0]
-        descriptor = self._publish(entries)
+        from research_core.owner_content_access import OwnerContentDelta
+        source = self._source("evidence.first", "a")
+        descriptor = self._publish((("retained_history", source),))
         before = self._rows()
-        changed = replace(posting, payload_digest="f" * 64)
-        missing = replace(posting, key=("evidence", "evidence.missing", 1))
-        for removals, additions in (
-            (((directory, missing),), ()),
-            (((directory, changed),), ()),
-            ((), ((directory, changed),)),
+        changed = replace(source, payload_digest="f" * 64)
+        missing = self._source("evidence.missing", "a")
+        wrong_fields = replace(source, fields={"root": {**source.fields["root"], "content": "b"}})
+        for delta in (
+            OwnerContentDelta(removed_retained=(missing,)),
+            OwnerContentDelta(removed_retained=(changed,)),
+            OwnerContentDelta(removed_retained=(wrong_fields,)),
+            OwnerContentDelta(added_retained=(changed,)),
         ):
-            with self.subTest(removals=removals, additions=additions):
+            with self.subTest(delta=delta):
+                self.connection.execute("BEGIN")
                 with self.assertRaises(IndexIntegrityError):
-                    self._view(descriptor).apply_entries(removals=removals, additions=additions)
+                    self._view(descriptor).apply_delta(delta)
                 self.assertEqual(self._rows(), before)
-
+                self.connection.rollback()
+        self.connection.execute("BEGIN")
         unchanged = self._view(descriptor)
-        unchanged.apply_entries(additions=entries)
-        self.assertEqual(unchanged.persist(), descriptor)
+        self.assertEqual(unchanged.apply_delta(OwnerContentDelta(added_retained=(source,))), descriptor)
         self.assertEqual(unchanged.nodes_written, 0)
-
         replacement = self._view(descriptor)
-        replacement.apply_entries(removals=entries, additions=((directory, changed),))
-        replaced = replacement.persist()
-        self.assertEqual(self._view(replaced).posting(directory, posting.key).payload_digest, "f" * 64)
-        self.assertEqual(self._view(descriptor).posting(directory, posting.key).payload_digest, posting.payload_digest)
+        replaced = replacement.apply_delta(OwnerContentDelta(
+            removed_retained=(source,), added_retained=(changed,)))
+        self.connection.commit()
+        directory, key = self._prefix() + ("a",), ("evidence", source.identity, source.revision)
+        self.assertEqual(self._view(replaced).posting(directory, key).payload_digest, "f" * 64)
+        self.assertEqual(self._view(descriptor).posting(directory, key).payload_digest, source.payload_digest)
+        self._audit(replaced, (("retained_history", changed),))
 
     def test_five_presence_predicates_preserve_bool_meaning_without_harvesting_prose(self):
-        def presence(kind, document, revision=1):
-            with mock.patch.object(index_module, "_posting_from_value", side_effect=AssertionError("presence validation constructed an outward Posting")):
-                return tuple(index_module.entries_for_presence(
-                    project_id=PROJECT, mission_id=MISSION, kind=kind, owner_id=f"{kind}.first",
-                    reference=f"{kind}:{kind}.first@{revision}", payload_digest=str(revision) * 64,
-                    origin_commit=revision, document=document,
-                ))
-
-        candidate = presence("candidate", {
+        from research_core.owner_content_access import OwnerContentDelta, source_entries
+        def source(kind, document, revision=1):
+            return self._source(kind + ".first", "", revision=revision, kind=kind, document=document)
+        def presence(value):
+            return tuple((directory, posting) for directory, posting in source_entries(value, "current_at_cut")
+                         if directory[0] == "current_field_presence")
+        candidate = source("candidate", {
             "obligations": ["one"], "gaps": "legacy truthy field",
             "objections": {"legacy": False}, "circularity_risks": 1,
             "question": "not a fifth Candidate predicate",
         })
-        context = presence("context", {
+        context = source("context", {
             "known_omissions": ["one"],
             "treatments": {"unfinished": {"question": "not a checkpoint pointer"}},
             "gaps": ["not a Context predicate"],
         })
-        self.assertEqual({(directory[3], directory[4]) for directory, _ in candidate + context}, {
-            ("candidate", "obligations"), ("candidate", "gaps"),
-            ("candidate", "objections"), ("candidate", "circularity_risks"),
-            ("context", "known_omissions"),
+        self.assertEqual({(directory[3], directory[4]) for directory, _ in presence(candidate) + presence(context)}, {
+            ("candidate", "obligations"), ("candidate", "gaps"), ("candidate", "objections"),
+            ("candidate", "circularity_risks"), ("context", "known_omissions"),
         })
         for value in (None, False, 0, "", [], {}):
             with self.subTest(value=value):
-                self.assertEqual(presence("candidate", {"gaps": value}), ())
-                self.assertEqual(presence("context", {"known_omissions": value}), ())
-        self.assertEqual(presence("context", {"treatments": {"unfinished": "open"}}), ())
-        self.assertEqual(presence("branch", {"obligations": ["not applicable"]}), ())
-
-        descriptor = self._publish(candidate + context)
-        mutation = self._view(descriptor)
-        mutation.apply_entries(removals=candidate, additions=presence("candidate", {"gaps": ["new"]}, 2))
-        successor = mutation.persist()
-        observed = tuple(self._view(successor).iter_entries())
+                self.assertEqual(presence(source("candidate", {"gaps": value})), ())
+                self.assertEqual(presence(source("context", {"known_omissions": value})), ())
+        self.assertEqual(presence(source("context", {"treatments": {"unfinished": "open"}})), ())
+        self.assertEqual(presence(source("branch", {"obligations": ["not applicable"]})), ())
+        descriptor = self._publish((("current_at_cut", candidate), ("current_at_cut", context)))
+        replacement = source("candidate", {"gaps": ["new"]}, 2)
+        self.connection.execute("BEGIN")
+        successor = self._view(descriptor).apply_delta(OwnerContentDelta(
+            removed_current=(candidate,), added_current=(replacement,)))
+        self.connection.commit()
+        observed = tuple((directory, posting) for directory, posting in self._view(successor).iter_entries()
+                         if directory[0] == "current_field_presence")
         self.assertEqual({directory[4] for directory, _ in observed}, {"gaps", "known_omissions"})
-        self.assertEqual(len(tuple(self._view(descriptor).iter_entries())), 5)
+        self.assertEqual(sum(directory[0] == "current_field_presence"
+                             for directory, _ in self._view(descriptor).iter_entries()), 5)
+        self.assertEqual(self._keys(descriptor, "one", scope="current_at_cut", kind="candidate"), ())
+        self._audit(successor, (("current_at_cut", replacement), ("current_at_cut", context)))
 
     def test_input_and_returned_metadata_cannot_mutate_authenticated_cached_values(self):
         with mock.patch.object(index_module, "_posting_from_value", side_effect=AssertionError("field validation constructed an outward Posting")):
@@ -4292,77 +2803,55 @@ class OwnerContentIndexTests(unittest.TestCase):
                 with self.assertRaises(error):
                     with index_module._SortedEntries(((directory, candidate),)):
                         self.fail("invalid posting was accepted")
-        mutation = self._view()
-        serialized_nodes = []
-        serialized_metadata = []
-
-        def encode(value):
-            if (isinstance(value, dict) and value.get("domain") == index_module._DOMAIN
-                    and value.get("kind") in {"posting", "directory"}):
-                serialized_nodes.append(value["kind"])
-            if isinstance(value, dict) and set(value) == {"qualifications"}:
-                serialized_metadata.append(value)
-            return canonical_json_bytes(value)
-
-        with mock.patch.object(index_module, "canonical_json_bytes", side_effect=encode), mock.patch.object(
-            index_module, "_posting_from_value", side_effect=AssertionError("maintenance constructed an outward Posting"),
-        ):
-            mutation.apply_entries(additions=((directory, supplied),))
-        self.assertEqual(serialized_nodes, ["posting", "directory"])
-        self.assertEqual(serialized_metadata, [])
+        from research_core.owner_content_access import OwnerContentDelta
+        capture = self._source("capture.first", "a", kind="capture", revision=0,
+                               document={"executive_epoch_id": None, "capture_kind": "output"})
+        capture = replace(capture, inventory_metadata={"capture_descriptor": {
+            "id": capture.handle, "origin_epoch_id": None, "capture_kind": "output",
+            "qualifications": metadata["qualifications"],
+        }})
+        descriptor = self._publish((("current_at_cut", capture),))
         metadata["qualifications"][0]["scope"].append("caller-side mutation")
-        with mock.patch.object(index_module, "_posting_from_value", side_effect=AssertionError("persistence validation constructed an outward Posting")):
-            descriptor = mutation.persist()
         for digest, (_kind, encoded) in self._rows().items():
             body = json.loads(encoded)
             self.assertEqual(encoded.encode("utf-8"), canonical_json_bytes(body))
             self.assertEqual(digest, index_module._hash(body))
-
-        serialized_nodes.clear()
-        with mock.patch.object(index_module, "canonical_json_bytes", side_effect=encode):
-            view = self._view(descriptor)
-            returned = view.posting(directory, basic.key)
-        self.assertEqual(serialized_nodes, ["directory", "posting"])
-        self.assertEqual(len(serialized_metadata), 1)  # Only the returned defensive copy.
-        expected = {"qualifications": [{"scope": ["fixed order", "π", -0.0, 1e-7]}]}
-        self.assertEqual(returned.metadata, expected)
-        returned.metadata["qualifications"][0]["scope"].append("result-side mutation")
-        self.assertEqual(view.posting(directory, basic.key).metadata, expected)
-        self.assertEqual(self._view(descriptor).posting(directory, basic.key).metadata, expected)
-
-        # Exercise _make itself: upstream Posting.to_mapping isolation must not
-        # mask removal of this constructor's strict encode/decode boundary.
-        direct_value = basic.to_mapping()
-        direct_value["metadata"] = {"scope": ["direct constructor"]}
-        direct = self._view()._make("posting", directory, basic.key, direct_value, None, None)
-        direct_bytes = canonical_json_bytes(direct.body(PROFILE))
-        direct_value["metadata"]["scope"].append("caller mutation")
-        direct_value["positions"].append(1)
-        self.assertEqual(canonical_json_bytes(direct.body(PROFILE)), direct_bytes)
-        self.assertEqual(direct.digest, hashlib.sha256(direct_bytes).hexdigest())
-
-        # A fresh detached read remains an exact removal preimage despite the
-        # caller's original tuple/list representation and later alias edits.
-        exact = view.posting(directory, basic.key)
-        view.apply_entries(removals=((directory, exact),))
-        self.assertEqual(view.persist(), index_module.empty_descriptor(PROFILE))
+        directory = index_module.inventory_directory_key(PROJECT, MISSION, "current_at_cut", "root", "capture")
+        key = ("capture", "capture.first", 0)
+        view = self._view(descriptor)
+        returned = view.posting(directory, key)
+        expected = [{"scope": ["fixed order", "π", -0.0, 1e-7]}]
+        self.assertEqual(returned.metadata["capture_descriptor"]["qualifications"], expected)
+        returned.metadata["capture_descriptor"]["qualifications"][0]["scope"].append("result-side mutation")
+        self.assertEqual(view.posting(directory, key).metadata["capture_descriptor"]["qualifications"], expected)
+        self.assertEqual(self._view(descriptor).posting(directory, key).metadata["capture_descriptor"]["qualifications"], expected)
+        lexical_directory = self._prefix(scope="current_at_cut", kind="capture") + ("a",)
+        lexical = view.posting(lexical_directory, key)
+        lexical.metadata["reference"]["identity"] = "caller-mutated"
+        self.assertEqual(view.posting(lexical_directory, key).metadata["reference"]["identity"], "capture.first")
+        self._audit(descriptor, (("current_at_cut", capture),))
+        self.connection.execute("BEGIN")
+        empty = view.apply_delta(OwnerContentDelta(removed_current=(capture,)))
+        self.assertEqual(empty, index_module.empty_descriptor(PROFILE))
+        self.connection.commit()
+        self._audit(empty, ())
 
     def test_rare_and_absent_query_node_reads_do_not_scan_growing_posting_populations(self):
         descriptor = None
         observations = {"needle": [], "zzq": []}
         previous_size = 0
         for size in (96, 384):
-            additions = [entry for ordinal in range(previous_size, size)
-                         for entry in self._entries(f"evidence.ordinary.{ordinal:04}", "ordinary")]
+            additions = [("retained_history", self._source(f"evidence.ordinary.{ordinal:04}", "ordinary"))
+                         for ordinal in range(previous_size, size)]
             if descriptor is None:
-                additions.extend(self._entries("evidence.rare", "needle"))
+                additions.append(("retained_history", self._source("evidence.rare", "needle")))
             descriptor = self._publish(additions, descriptor)
             for query in observations:
                 statements = []
                 self.connection.set_trace_callback(statements.append)
                 try:
                     view = self._view(descriptor)
-                    page, more = view.page(view.search_field(self._prefix(), query), 2)
+                    page, more = view.page(view.search_field(directory_prefix=self._prefix(), query=query), 2)
                 finally:
                     self.connection.set_trace_callback(None)
                 self.assertEqual(tuple(posting.key[1] for posting in page),
@@ -4371,221 +2860,107 @@ class OwnerContentIndexTests(unittest.TestCase):
                 observations[query].append(view.node_reads)
                 reads = [statement for statement in statements if statement.startswith("SELECT")]
                 self.assertTrue(reads)
-                self.assertTrue(all("WHERE node_digest = " in statement for statement in reads))
+                self.assertTrue(all("WHEREnode_digest=" in statement.replace(" ", "") for statement in reads))
                 self.assertEqual(len(reads), view.node_reads)
             previous_size = size
-
         for query, counts in observations.items():
             with self.subTest(query=query, node_reads=counts):
                 self.assertLess(max(counts), 96)
                 self.assertLessEqual(counts[1], counts[0] + 24)
 
     def test_persistence_uses_and_rolls_back_with_the_callers_transaction(self):
-        descriptor = self._publish(self._entries("evidence.first", "a"))
+        from research_core.owner_content_access import OwnerContentDelta
+        descriptor = self._publish((("retained_history", self._source("evidence.first", "a")),))
         committed_rows = self._rows()
+        source = self._source("evidence.second", "new fact", revision=2)
         mutation = self._view(descriptor)
-        mutation.apply_entries(additions=self._entries("evidence.second", "new fact", revision=2))
+        with self.assertRaisesRegex(IndexIntegrityError, "writer transaction"):
+            mutation.apply_delta(OwnerContentDelta(added_retained=(source,)))
         self.assertEqual(self._rows(), committed_rows)
-        uncommitted = mutation.persist()
+        self.connection.execute("BEGIN")
+        uncommitted = mutation.apply_delta(OwnerContentDelta(added_retained=(source,)))
         self.assertTrue(self.connection.in_transaction)
         self.assertGreater(mutation.nodes_written, 0)
         self.assertEqual(self._keys(uncommitted, "new"), (("evidence", "evidence.second", 2),))
-
         self.connection.rollback()
         self.assertEqual(self._rows(), committed_rows)
         self.assertEqual(self._keys(descriptor, "a"), (("evidence", "evidence.first", 1),))
-        with self.assertRaisesRegex(IndexIntegrityError, "absent node"):
+        with self.assertRaisesRegex(IndexIntegrityError, "absent"):
             self._view(uncommitted)
 
-    def test_staged_arena_reclaims_paths_after_each_stable_entry(self):
-        mutation = self._view()
-        entries = [entry for ordinal in range(24)
-                   for entry in self._entries(f"evidence.staged.{ordinal:02}", "aba")]
-        for entry in entries:
-            mutation.apply_entries(additions=(entry,))
-            self._assert_staged_arena_reachable(mutation)
-        for entry in entries[::2]:
-            mutation.apply_entries(removals=(entry,))
-            self._assert_staged_arena_reachable(mutation)
-        self.assertEqual(self._rows(), {})
-        descriptor = mutation.persist()
-        self._assert_staged_arena_reachable(mutation)
-        self.assertEqual(self._view(descriptor).verify_full()["posting_entries"], len(entries) // 2)
-
-    def test_staged_arena_duplicate_digest_and_remove_readd_preserve_edges(self):
-        mutation = self._view()
-        entries = [entry for ordinal in range(12)
-                   for entry in self._entries(f"evidence.staged.{ordinal:02}", "aba")]
-        mutation.apply_entries(additions=entries)
-        original = mutation.descriptor()
-        root = mutation._new[mutation.root_digest]
-        before = dict(mutation._new_references)
-        self.assertIs(mutation._make(
-            root.kind, root.scope, root.key, root.value,
-            None if root.left is None else root.left["digest"],
-            None if root.right is None else root.right["digest"],
-        ), root)
-        self.assertEqual(mutation._new_references, before)
-        self._assert_staged_arena_reachable(mutation)
-
-        mutation.apply_entries(removals=entries)
-        self.assertEqual(mutation.descriptor(), index_module.empty_descriptor(PROFILE))
-        self.assertEqual(mutation._new, {})
-        self._assert_staged_arena_reachable(mutation)
-        mutation.apply_entries(additions=entries)
-        self.assertEqual(mutation.descriptor(), original)
-        self._assert_staged_arena_reachable(mutation)
-        self.assertEqual(self._rows(), {})
-        mutation.persist()
-        persisted = self._rows()
-        mutation.apply_entries(removals=entries, additions=entries)
-        self.assertEqual(mutation.descriptor(), original)
-        self._assert_staged_arena_reachable(mutation)
-        self.assertEqual(mutation.persist(), original)
-        self.assertEqual(self._rows(), persisted)
-        self._view(original).verify_full()
-
-        # A staged directory can point to a persisted posting node before that
-        # identical posting digest is itself recreated in the staging arena.
-        alias = self._view(original)
-        root = alias._load(alias.root_digest, "directory", ())
-        alias._make(root.kind, root.scope, root.key, root.value,
-                    None if root.left is None else root.left["digest"],
-                    None if root.right is None else root.right["digest"])
-        posting = alias._load(root.value["root_digest"], "posting", root.key)
-        self.assertNotIn(posting.digest, alias._new)
-        self.assertEqual(alias._new_references[posting.digest], 1)
-        alias._make(posting.kind, posting.scope, posting.key, posting.value,
-                    None if posting.left is None else posting.left["digest"],
-                    None if posting.right is None else posting.right["digest"])
-        self.assertEqual(alias._new_references[posting.digest], 1)
-        self._assert_staged_arena_reachable(alias)
-        alias.apply_entries(removals=entries)
-        self._assert_staged_arena_reachable(alias)
-        self.assertEqual(alias._new, {})
-        self.assertEqual(self._rows(), persisted)
-
-    def test_staged_reclamation_preserves_unreclaimed_descriptor_and_node_bytes(self):
-        old_history = self._entries("evidence.old", "old")
-        old_current = self._entries("evidence.old", "old", scope="current_at_cut")
-        old_descriptor = self._publish(old_history + old_current)
-        old_rows = self._rows()
-        reference_connection = sqlite3.connect(":memory:")
-        self.addCleanup(reference_connection.close)
-        self.connection.backup(reference_connection)
-        reference = index_module.OwnerContentIndex(
-            reference_connection, PROFILE, old_descriptor, integrity_error=IndexIntegrityError,
-        )
-        mutation = self._view(old_descriptor)
-        additions = [entry for ordinal in range(24)
-                     for scope in ("retained_history", "current_at_cut")
-                     for entry in self._entries(f"evidence.staged.{ordinal:02}", "aba", scope=scope)]
-        # Same AVL/hash implementation, with precisely the old arena retention
-        # behavior; no second implementation or alternative persistence path.
-        with mock.patch.object(reference, "_reclaim_unreferenced", return_value=None):
-            reference.apply_entries(removals=old_current, additions=additions)
-        mutation.apply_entries(removals=old_current, additions=additions)
-        self._assert_staged_arena_reachable(mutation)
-        self.assertGreater(len(reference._new), len(mutation._new))
-        self.assertEqual(mutation.descriptor(), reference.descriptor())
-        self.assertEqual(self._rows(), old_rows)
-        self.assertEqual(dict((row[0], tuple(row[1:])) for row in reference_connection.execute(
-            "SELECT node_digest, node_kind, node_json FROM owner_content_index_node"
-        )), old_rows)
-        self.assertEqual(mutation.persist(), reference.persist())
-        self.assertEqual(self._rows(), dict((row[0], tuple(row[1:])) for row in reference_connection.execute(
-            "SELECT node_digest, node_kind, node_json FROM owner_content_index_node"
-        )))
-        self.assertTrue(all(self._rows()[digest] == row for digest, row in old_rows.items()))
-        self.assertEqual(self._keys(old_descriptor, "old", scope="current_at_cut"), (
-            ("evidence", "evidence.old", 1),
-        ))
-        self.assertEqual(self._keys(mutation.descriptor(), "old", scope="current_at_cut"), ())
-        self._view(old_descriptor).verify_full()
-        self._view(mutation.descriptor()).verify_full()
-
-
     def test_bulk_bootstrap_matches_incremental_contents_queries_pages_and_old_roots(self):
-        old = self._publish(self._entries("evidence.old", "old retained root"))
-        entries = []
-        bodies = {
-            "evidence.a": "abcde", "evidence.b": "abc--bcd--cde",
-            "evidence.ß": "Straße", "evidence.empty": "",
-        }
+        from research_core.owner_content_access import OwnerContentDelta, source_entries
+        old_source = self._source("evidence.old", "old retained root")
+        old = self._publish((("retained_history", old_source),))
+        bodies = {"evidence.a": "abcde", "evidence.b": "abc--bcd--cde",
+                  "evidence.ß": "Straße", "evidence.empty": ""}
+        inventory = [("retained_history", old_source)]
         for identity, body in bodies.items():
             for revision in (2, 10):
-                for variant in ("root", "delegated"):
-                    entries.extend(self._entries(identity, body, revision=revision, variant=variant))
-                    entries.extend(index_module.entries_for_inventory(
-                        project_id=PROJECT, mission_id=MISSION, revision_scope="retained_history",
-                        variant=variant, kind="evidence", owner_id=identity, revision=revision,
-                        reference=f"evidence:{identity}@{revision}",
-                        payload_digest=hashlib.sha256(f"evidence:{identity}@{revision}".encode()).hexdigest(),
-                        origin_commit=revision,
-                    ))
-        entries.extend(index_module.entries_for_presence(
-            project_id=PROJECT, mission_id=MISSION, kind="candidate", owner_id="candidate.first",
-            reference="candidate:candidate.first@1", payload_digest="a" * 64,
-            origin_commit=1, document={"gaps": ["unresolved qualification"]},
-        ))
-        incremental = self._publish(entries)
+                inventory.append(("retained_history", self._source(
+                    identity, body, revision=revision, variant=("root", "delegated"))))
+        inventory.append(("current_at_cut", self._source("candidate.first", "", kind="candidate",
+                         document={"gaps": ["unresolved qualification"]})))
+        incremental = self._publish(inventory[1:], old)
         committed_rows = self._rows()
-        self.connection.execute("BEGIN")
-        bulk = self._view()
-        with index_module._SortedEntries(reversed(entries), integrity_error=IndexIntegrityError) as ordered:
-            descriptor = bulk.bootstrap(ordered)
-        self.assertTrue(self.connection.in_transaction)
-        self.connection.commit()
-        actual = self._view(descriptor)
-        reference = self._view(incremental)
-        self.assertEqual(
-            [(directory, posting.to_mapping()) for directory, posting in actual.iter_entries()],
-            [(directory, posting.to_mapping()) for directory, posting in reference.iter_entries()],
-        )
-        self.assertEqual(actual.verify_full(), reference.verify_full())
-
-        def pages(view, query):
-            result = []
-            after = None
-            while True:
-                page, more = view.page(view.search_field(self._prefix(), query, after=after), 2)
-                result.extend(posting.to_mapping() for posting in page)
-                if not more:
-                    return result
-                self.assertEqual(len(page), 2)
-                self.assertNotEqual(after, page[-1].key)
-                after = page[-1].key
-
-        for query in ("abcde", "abc", "SS", "Straße", "absent"):
-            with self.subTest(query=query):
-                self.assertEqual(pages(actual, query), pages(reference, query))
-                self.assertEqual(
-                    tuple(item.key for item in actual.search_field(self._prefix(), query, origin_commit_at_most=2)),
-                    tuple(item.key for item in reference.search_field(self._prefix(), query, origin_commit_at_most=2)),
-                )
-        current_rows = self._rows()
-        self.assertTrue(all(current_rows[digest] == value for digest, value in committed_rows.items()))
+        with closing(sqlite3.connect(":memory:")) as destination:
+            destination.execute("CREATE TABLE owner_content_index_node ("
+                                "node_digest TEXT PRIMARY KEY, node_kind TEXT, node_json TEXT)")
+            bulk = index_module.OwnerContentIndex(destination, PROFILE, integrity_error=IndexIntegrityError)
+            self.assertIsInstance(bulk._engine, pages_module.OccurrenceIndex)
+            destination.execute("BEGIN")
+            with mock.patch.object(bulk._engine, "build", wraps=bulk._engine.build) as build:
+                descriptor = bulk.bootstrap(iter(reversed(inventory)))
+            build.assert_called_once()
+            self.assertTrue(destination.in_transaction)
+            destination.commit()
+            reference = self._view(incremental)
+            def logical(view):
+                return [(directory, posting.key, posting.to_mapping()) for directory, posting in view.iter_entries()]
+            self.assertEqual(logical(bulk), logical(reference))
+            expected_count = len({(directory, posting.key) for scope, source in inventory
+                                  for directory, posting in source_entries(source, scope)})
+            with mock.patch.object(bulk._engine, "audit_sources", wraps=bulk._engine.audit_sources) as audit:
+                self.assertEqual(bulk.audit_sources(iter(inventory)), expected_count)
+            audit.assert_called_once()
+            self.assertEqual(reference.audit_sources(iter(inventory)), expected_count)
+            def pages(view, query, variant):
+                result, after = [], None
+                while True:
+                    page, more = view.page(view.search_field(
+                        directory_prefix=self._prefix(variant=variant), query=query, after=after), 2)
+                    result.extend(posting.to_mapping() for posting in page)
+                    if not more:
+                        return result
+                    self.assertEqual(len(page), 2)
+                    self.assertNotEqual(after, page[-1].key)
+                    after = page[-1].key
+            for query in ("abcde", "abc", "SS", "Straße", "absent"):
+                for variant in ("root", "delegated"):
+                    with self.subTest(query=query, variant=variant):
+                        self.assertEqual(pages(bulk, query, variant), pages(reference, query, variant))
+                        self.assertEqual(tuple(item.key for item in bulk.search_field(
+                            directory_prefix=self._prefix(variant=variant), query=query, origin_commit_at_most=2)),
+                            tuple(item.key for item in reference.search_field(
+                                directory_prefix=self._prefix(variant=variant), query=query, origin_commit_at_most=2)))
+            addition = self._source("evidence.after-bulk", "new qualification", revision=11)
+            delta = OwnerContentDelta(added_retained=(addition,))
+            destination.execute("BEGIN")
+            self.connection.execute("BEGIN")
+            with mock.patch.object(bulk._engine, "replace_source", wraps=bulk._engine.replace_source) as replace_source:
+                updated = bulk.apply_delta(delta)
+            replace_source.assert_called_once()
+            updated_reference = reference.apply_delta(delta)
+            destination.commit()
+            self.connection.commit()
+            self.assertEqual(logical(bulk), logical(self._view(updated_reference)))
+            frozen = index_module.OwnerContentIndex(destination, PROFILE, descriptor, integrity_error=IndexIntegrityError)
+            self.assertEqual(frozen.audit_sources(iter(inventory)), expected_count)
+            self.assertNotEqual(updated, descriptor)
+            bulk.audit_sources(iter((*inventory, ("retained_history", addition))))
+        self.assertTrue(all(self._rows()[digest] == value for digest, value in committed_rows.items()))
         self.assertEqual(self._keys(old, "retained"), (("evidence", "evidence.old", 1),))
-        self._view(old).verify_full()
-        additions = self._entries("evidence.after-bulk", "new qualification", revision=11)
-        self.connection.execute("BEGIN")
-        # Keep the very same bulk-building instance: its protected root must
-        # participate in ordinary staged-edge accounting after bootstrap.
-        bulk.apply_entries(additions=additions)
-        self._assert_staged_arena_reachable(bulk)
-        updated = bulk.persist()
-        reference.apply_entries(additions=additions)
-        updated_reference = reference.persist()
-        self.connection.commit()
-        self.assertEqual(
-            [(directory, posting.to_mapping()) for directory, posting in self._view(updated).iter_entries()],
-            [(directory, posting.to_mapping()) for directory, posting in self._view(updated_reference).iter_entries()],
-        )
-        self.assertEqual(self._keys(updated, "qualification"), (("evidence", "evidence.after-bulk", 11),))
-        self.assertEqual(self._keys(descriptor, "qualification"), ())
-        self._view(descriptor).verify_full()
-        after_mutation = self._rows()
-        self.assertTrue(all(after_mutation[digest] == value for digest, value in current_rows.items()))
+        self._audit(old, (("retained_history", old_source),))
 
     def test_sorted_entries_keep_python_tuple_order_first_equal_values_and_close_scratch(self):
         entries = []
@@ -4700,94 +3075,56 @@ class OwnerContentIndexTests(unittest.TestCase):
                 # and one in scratch, rather than the former three per value.
                 self.assertEqual(encoded_values, 2 * count)
 
-    def test_bulk_bootstrap_bypasses_incremental_arena_and_writes_only_final_balanced_nodes(self):
-        entries = [entry for ordinal in range(257)
-                   for entry in self._entries(f"evidence.bulk.{ordinal:03}", "aba")]
-        expected_directories = len({directory for directory, _posting in entries})
-        view = self._view()
-        write_node = view._write_node
-        observed = {"writes": 0, "module_depth": 0}
-
-        def inspect_write(node):
-            self.assertEqual(view._new, {})
-            self.assertLessEqual(len(view._new_references), 1)
-            self.assertEqual(view._unreferenced_new, set())
-            frame = sys._getframe()
-            depth = 0
-            while frame is not None:
-                depth += frame.f_code.co_filename == index_module.__file__
-                frame = frame.f_back
-            observed["module_depth"] = max(observed["module_depth"], depth)
-            observed["writes"] += 1
-            write_node(node)
-
-        self.connection.execute("BEGIN")
-        with (
-            mock.patch.object(view, "apply_entries", side_effect=AssertionError("incremental bootstrap")),
-            mock.patch.object(view, "_make", side_effect=AssertionError("staged bootstrap node")),
-            mock.patch.object(view, "_write_node", side_effect=inspect_write),
-            index_module._SortedEntries(reversed(entries), integrity_error=IndexIntegrityError) as ordered,
-        ):
-            descriptor = view.bootstrap(ordered)
-        self.assertEqual(view._new, {})
-        self.assertLessEqual(len(view._new_references), 1)
-        self.assertLessEqual(len(view._cache), 512)
-        self.assertGreater(observed["module_depth"], 0)
-        self.assertLessEqual(observed["module_depth"], 2 * len(entries).bit_length() + 8)
-        self.assertEqual(observed["writes"], len(entries) + expected_directories)
-        self.assertEqual(len(self._rows()), observed["writes"])
-        self.assertEqual(self._view(descriptor).verify_full(), {
-            "directory_entries": expected_directories, "posting_entries": len(entries),
-        })
-        self.connection.rollback()
-        self.assertEqual(self._rows(), {})
-
     def test_bulk_bootstrap_requires_empty_transaction_and_preserves_rollback_and_collisions(self):
         self.connection.execute("BEGIN")
-        with index_module._SortedEntries((), integrity_error=IndexIntegrityError) as ordered:
-            self.assertEqual(self._view().bootstrap(ordered), index_module.empty_descriptor(PROFILE))
+        empty = self._view().bootstrap(iter(()))
+        self.assertEqual(empty, index_module.empty_descriptor(PROFILE))
         self.assertTrue(self.connection.in_transaction)
-        self.assertEqual(self._rows(), {})
+        self._audit(empty, ())
         self.connection.rollback()
-        old = self._publish(self._entries("evidence.old", "retained"))
+        self.assertEqual(self._rows(), {})
+        inventory = (("retained_history", self._source("evidence.new", "different bootstrap graph", revision=2)),)
+        with self.assertRaisesRegex(IndexIntegrityError, "writer transaction"):
+            self._view().bootstrap(iter(inventory))
+        self.assertFalse(self.connection.in_transaction)
+        self.assertEqual(self._rows(), {})
+        self.connection.execute("BEGIN")
+        uncommitted = self._view().bootstrap(iter(inventory))
+        self.assertTrue(self.connection.in_transaction)
+        self.assertEqual(self._keys(uncommitted, "bootstrap"), (("evidence", "evidence.new", 2),))
+        self.connection.rollback()
+        self.assertEqual(self._rows(), {})
+        with self.assertRaisesRegex(IndexIntegrityError, "absent"):
+            self._view(uncommitted)
+        # Inject actual different bytes at one content address only after the
+        # empty-storage admission. Ordinary collision detection and caller
+        # rollback must discard both this row and any preceding child writes.
+        self.connection.execute("BEGIN")
+        collision = self._view()
+        persist = collision._engine.packed._persist
+        injected = []
+        def collide(digest, kind, raw):
+            if not injected:
+                self.connection.execute("INSERT INTO owner_content_index_node VALUES (?, ?, ?)",
+                                        (digest, kind, "{}"))
+                injected.append(digest)
+            return persist(digest, kind, raw)
+        with mock.patch.object(collision._engine.packed, "_persist", side_effect=collide):
+            with self.assertRaisesRegex(IndexIntegrityError, "persisted object collision"):
+                collision.bootstrap(iter(inventory))
+        self.assertTrue(injected)
+        self.assertTrue(self.connection.in_transaction)
+        self.connection.rollback()
+        self.assertEqual(self._rows(), {})
+        old = self._publish((("retained_history", self._source("evidence.old", "retained")),))
         committed = self._rows()
-        entries = self._entries("evidence.new", "different bootstrap graph", revision=2)
-        with index_module._SortedEntries(entries, integrity_error=IndexIntegrityError) as ordered:
+        self.connection.execute("BEGIN")
+        for view in (self._view(), self._view(old)):
             with self.assertRaises(IndexIntegrityError):
-                self._view().bootstrap(ordered)
-            self.assertFalse(self.connection.in_transaction)
+                view.bootstrap(iter(inventory))
             self.assertEqual(self._rows(), committed)
-            self.connection.execute("BEGIN")
-            with self.assertRaises(IndexIntegrityError):
-                self._view(old).bootstrap(ordered)
-            self.assertEqual(self._rows(), committed)
-            self.connection.rollback()
-            self.connection.execute("BEGIN")
-            uncommitted = self._view().bootstrap(ordered)
-            self.assertTrue(self.connection.in_transaction)
-            self.assertNotEqual(self._rows(), committed)
-            self.assertEqual(self._keys(uncommitted, "bootstrap"), (("evidence", "evidence.new", 2),))
-            self.connection.rollback()
-            self.assertEqual(self._rows(), committed)
-            with self.assertRaisesRegex(IndexIntegrityError, "absent node"):
-                self._view(uncommitted)
-
-            # Rebuild against an exact digest occupied by different bytes. The
-            # caller's rollback must discard partial child writes as well.
-            self.connection.execute(
-                "INSERT INTO owner_content_index_node VALUES (?, 'posting', '{}')",
-                (uncommitted["root_digest"],),
-            )
-            self.connection.commit()
-            before_collision = self._rows()
-            self.connection.execute("BEGIN")
-            with self.assertRaisesRegex(IndexIntegrityError, "existing content-addressed row differs"):
-                self._view().bootstrap(ordered)
-            self.assertTrue(self.connection.in_transaction)
-            self.connection.rollback()
-            self.assertEqual(self._rows(), before_collision)
+        self.connection.rollback()
         self.assertEqual(self._keys(old, "retained"), (("evidence", "evidence.old", 1),))
-
     def test_source_factored_sort_preserves_order_duplicates_qualifications_and_cleanup(self):
         entries = []
         for identity in ("evidence.\x00", "evidence.é", "evidence.😀"):
@@ -4857,232 +3194,6 @@ class OwnerContentIndexTests(unittest.TestCase):
             with self.assertRaisesRegex(IndexIntegrityError, "scratch source collision"):
                 with _SourceFactoredSortedDiscriminator([(first,), (equal,)]):
                     self.fail("different source bodies shared a forced digest")
-
-    def test_packed_factored_physical_cost_discriminator(self):
-        """Small physical candidate comparison; no production-format selection."""
-        def measure(action, *, ingestion=False):
-            metrics = {"hash_calls": 0, "hash_bytes": 0, "object_selects": 0}
-            original_hash = hashlib.sha256
-            original_json = canonical_json_bytes
-            original_posting = index_module.Posting._canonical_bytes
-            original_validate = index_module._validate_posting_value
-            if ingestion:
-                metrics.update(canonical_json_calls=0, canonical_json_bytes=0,
-                               posting_validations=0, full_posting_canonical_calls=0)
-
-            def counted_hash(raw=b"", **kwargs):
-                metrics["hash_calls"] += 1
-                metrics["hash_bytes"] += len(raw)
-                return original_hash(raw, **kwargs)
-
-            def counted_json(value):
-                raw = original_json(value)
-                metrics["canonical_json_calls"] += 1
-                metrics["canonical_json_bytes"] += len(raw)
-                return raw
-
-            def counted_posting(posting):
-                metrics["full_posting_canonical_calls"] += 1
-                return original_posting(posting)
-
-            def counted_validation(*args):
-                metrics["posting_validations"] += 1
-                return original_validate(*args)
-
-            def count_statement(statement):
-                if (statement.upper().startswith("SELECT")
-                        and ("owner_content_index_node" in statement or "packed_posting_experiment" in statement)):
-                    metrics["object_selects"] += 1
-
-            if not ingestion:
-                self.connection.set_trace_callback(count_statement)
-            try:
-                with ExitStack() as patches:
-                    patches.enter_context(mock.patch.object(hashlib, "sha256", new=counted_hash))
-                    if ingestion:
-                        patches.enter_context(mock.patch.object(index_module, "canonical_json_bytes", new=counted_json))
-                        patches.enter_context(mock.patch(__name__ + ".canonical_json_bytes", new=counted_json))
-                        patches.enter_context(mock.patch.object(index_module.Posting, "_canonical_bytes", new=counted_posting))
-                        patches.enter_context(mock.patch.object(index_module, "_validate_posting_value", new=counted_validation))
-                    started = time.perf_counter()
-                    result = action()
-                    metrics["elapsed_seconds"] = time.perf_counter() - started
-            finally:
-                if not ingestion:
-                    self.connection.set_trace_callback(None)
-            return result, metrics
-
-        def project_fixture():
-            groups = []
-            field_payloads = set()
-            projected_bytes = 0
-            source_occurrences = 0
-            for ordinal in range(12):
-                for revision in (2, 10):
-                    identity = f"evidence.physical.{ordinal:03}"
-                    reference = f"evidence:{identity}@{revision}"
-                    content = (
-                        f"Scoped source {ordinal}, revision {revision}. "
-                        + "The parent question survives; the conclusion requires the stated positive-rooted scale. " * 8
-                        + "Straße preserves casefold matching. abc--bcd--cde is not abcde. qualifiedneedle."
-                    )
-                    fields = {"content": content, "id": reference, "title": f"Conditional lemma {ordinal}",
-                              "relationships": '[{"kind":"context","identity":"parent","revision":2}]'}
-                    payload_digest = hashlib.sha256(canonical_json_bytes(fields)).hexdigest()
-                    source_occurrences += 1
-                    field_payloads.update(value.encode("utf-8") for value in fields.values())
-                    metadata = {"reference": {"kind": "evidence", "identity": identity,
-                                              "revision": revision, "payload_sha256": payload_digest},
-                                "selected_at_commit": revision, "retired_at_commit": None}
-                    for scope in (("retained_history",) if revision == 2 else ("retained_history", "current_at_cut")):
-                        for variant in ("root", "delegated"):
-                            projected_bytes += sum(len(value.encode("utf-8")) for value in fields.values())
-                            groups.append(tuple(index_module.entries_for_fields(
-                                project_id=PROJECT, mission_id=MISSION, revision_scope=scope,
-                                variant=variant, kind="evidence", owner_id=identity, revision=revision,
-                                reference=reference, payload_digest=payload_digest, origin_commit=revision,
-                                fields=fields, metadata=metadata,
-                            )))
-            return groups, field_payloads, projected_bytes, source_occurrences
-
-        projected, projection = measure(project_fixture, ingestion=True)
-        groups, field_payloads, projected_bytes, source_occurrences = projected
-        entries = list(chain.from_iterable(groups))
-
-        def ingest(ordered, *, factored=False):
-            ordered.__enter__()
-            database = ordered._database()
-            row_bytes = database.execute(
-                "SELECT COALESCE(SUM(length(CAST(directory_json AS BLOB))+length(CAST(key_json AS BLOB))"
-                "+length(CAST(value_json AS BLOB))),0) FROM entries"
-            ).fetchone()[0]
-            source_count, source_bytes = (database.execute(
-                "SELECT COUNT(*),COALESCE(SUM(length(CAST(body AS BLOB))),0) FROM source_values"
-            ).fetchone() if factored else (0, 0))
-            return {"encoded_entry_bytes": row_bytes, "encoded_source_bytes": source_bytes,
-                    "source_records": source_count}
-
-        def assert_relation(actual):
-            # The expected stream comes from the independent source-derived
-            # fixture entries, never from either stored representation.
-            with index_module._SortedEntries(entries, integrity_error=IndexIntegrityError) as expected:
-                for wanted, observed in zip_longest(expected.iter_entries(), actual):
-                    self.assertIsNotNone(wanted)
-                    self.assertIsNotNone(observed)
-                    self.assertEqual((wanted[0], wanted[1].key, wanted[1].to_mapping()),
-                                     (observed[0], observed[1].key, observed[1].to_mapping()))
-
-        def build_sorted(ordered, builder, sort_metrics, *, factored=False):
-            try:
-                sizes, measured = measure(lambda: ingest(ordered, factored=factored), ingestion=True)
-                sort_metrics.update(measured, **sizes)
-                return builder(ordered)
-            finally:
-                ordered.__exit__()
-
-        self.connection.execute("BEGIN")
-        baseline_sort = {}
-        descriptor, baseline_build = measure(lambda: build_sorted(
-            index_module._SortedEntries(entries, integrity_error=IndexIntegrityError),
-            self._view().bootstrap, baseline_sort,
-        ))
-
-        def audit_baseline():
-            actual = self._view(descriptor)
-            actual.verify_full()
-            assert_relation(actual.iter_entries())
-
-        _, baseline_audit = measure(audit_baseline)
-        baseline_count, baseline_bytes = self.connection.execute(
-            "SELECT COUNT(*),SUM(length(CAST(node_json AS BLOB))) FROM owner_content_index_node"
-        ).fetchone()
-        packed = _PackedPostingDiscriminator(self.connection)
-
-        packed_sort = {}
-        root, packed_build = measure(lambda: build_sorted(
-            index_module._SortedEntries(entries, integrity_error=IndexIntegrityError), packed.build, packed_sort,
-        ))
-        _, packed_audit = measure(lambda: assert_relation(packed.iter_entries(root)))
-        leaf, leaf_read = measure(lambda: packed.read_leaf(root, 0, 0))
-        self.assertTrue(leaf)
-        # Exact selected-leaf data must also agree with source derivation. This
-        # locator measurement includes full manifest authentication, not a query.
-        expected_leaf = {(directory, posting.key): posting.to_mapping() for directory, posting in entries}
-        for directory, posting in leaf:
-            self.assertEqual(posting.to_mapping(), expected_leaf[(directory, posting.key)])
-        packed_count, packed_bytes, source_count, max_leaf_bytes = self.connection.execute(
-            "SELECT COUNT(*),SUM(length(CAST(body AS BLOB))),SUM(kind='source'),"
-            "MAX(CASE WHEN kind='leaf' THEN length(CAST(body AS BLOB)) ELSE 0 END) "
-            "FROM packed_posting_experiment"
-        ).fetchone()
-        self.assertEqual(source_count, source_occurrences)
-        # Same empty destination and same physical builder: isolate the input
-        # staging change, not content-addressed reuse of the previous build.
-        self.connection.execute("DELETE FROM packed_posting_experiment")
-        factored_sort = {}
-        factored_root, factored_build = measure(lambda: build_sorted(
-            _SourceFactoredSortedDiscriminator(groups), packed.build, factored_sort, factored=True,
-        ))
-        self.assertEqual(factored_root, root)
-        _, factored_audit = measure(lambda: assert_relation(packed.iter_entries(factored_root)))
-        factored_leaf, factored_leaf_read = measure(lambda: packed.read_leaf(factored_root, 0, 0))
-        self.assertEqual([(scope, posting.to_mapping()) for scope, posting in factored_leaf],
-                         [(scope, posting.to_mapping()) for scope, posting in leaf])
-        self.assertEqual(self.connection.execute(
-            "SELECT COUNT(*),SUM(length(CAST(body AS BLOB))),SUM(kind='source'),"
-            "MAX(CASE WHEN kind='leaf' THEN length(CAST(body AS BLOB)) ELSE 0 END) "
-            "FROM packed_posting_experiment"
-        ).fetchone(), (packed_count, packed_bytes, source_count, max_leaf_bytes))
-        shared = {
-            "source_occurrences": source_occurrences,
-            "source_groups": len(groups),
-            "authorized_projected_utf8_bytes": projected_bytes,
-            "unique_field_payload_utf8_bytes": sum(map(len, field_payloads)),
-            "logical_postings": len(entries),
-            "directory_entries": len({directory for directory, _posting in entries}),
-            "independent_relation_equal": 1,
-            "substring_query_measured": 0, "incremental_update_measured": 0,
-            "rss_measured": 0, "physical_io_measured": 0,
-            **{"projection_" + key: value for key, value in projection.items()},
-        }
-
-        def result(variant, count, size, metadata, build, audit, sort, **extra):
-            return {**shared, "variant": variant, "object_count": count,
-                    "encoded_object_bytes": size, "metadata_object_count": metadata,
-                    **{"build_" + key: value for key, value in build.items()},
-                    **{"audit_" + key: value for key, value in audit.items()},
-                    **{"sort_" + key: value for key, value in sort.items()}, **extra}
-
-        print("CUMULATIVE_INDEX_LAYOUT_CONTROL=" + json.dumps({
-            "measurements": [
-                result(0, baseline_count, baseline_bytes, 0, baseline_build, baseline_audit, baseline_sort,
-                       leaf_target_bytes=0, exact_leaf_read_available=0),
-                result(1, packed_count, packed_bytes, source_count, packed_build, packed_audit, packed_sort,
-                       leaf_target_bytes=packed.leaf_bytes, exact_leaf_read_available=1,
-                       leaf_read_postings=len(leaf), max_leaf_encoded_bytes=max_leaf_bytes,
-                       **{"leaf_read_" + key: value for key, value in leaf_read.items()}),
-                result(2, packed_count, packed_bytes, source_count, factored_build, factored_audit, factored_sort,
-                       leaf_target_bytes=packed.leaf_bytes, exact_leaf_read_available=1,
-                       leaf_read_postings=len(factored_leaf), max_leaf_encoded_bytes=max_leaf_bytes,
-                       **{"leaf_read_" + key: value for key, value in factored_leaf_read.items()}),
-            ],
-            "limits": [
-                "Variant 0 is the current AVL codec; variants 1 and 2 use identical test-only packed/factored objects with ordinary versus source-grouped factored scratch sorting.",
-                "Build time includes sorting, physical construction and scratch cleanup in all variants; sort is a nested phase, not additional elapsed time.",
-                "Projection is measured once, shared by all variants, and includes synthetic fixture setup; it is outside build time and retains entries_for_fields repeated full metadata encoding/validation.",
-                "Factored scratch reduces full-posting JSON encoding/storage, not per-posting validation or metadata comparisons; pre-grouped fixture sources do not prove arbitrary-history grouping cost.",
-                "Sort encoded bytes count JSON payload only, excluding tuple-sort keys and SQLite indexes/pages; no RSS or physical IO measurement is implied.",
-                "Instrumentation changed from the earlier comparison; compare variants within this run, not elapsed-time regressions across old and new runs.",
-                "Independent equality covers logical postings from synthetic projected fields, not real source custody.",
-                "The candidate authenticates a whole fixture directory manifest; it is not a production range index.",
-                "Leaf target bytes budget entry payload only; max_leaf_encoded_bytes includes the authenticated envelope.",
-                "Baseline audit has two graph traversals; candidate fuses authentication with relation iteration, so audit differences are not packing alone.",
-                "Exact leaf-read work includes manifest and source authentication; substring queries and updates are unmeasured.",
-                "Encoded JSON bytes exclude SQLite pages/indexes, scratch files, RSS and physical IO.",
-                "Hash instrumentation, assertions and an uncontrolled single-run cache/order affect elapsed time; no retained-scale acceptance or format selection is implied.",
-            ],
-        }, sort_keys=True), flush=True)
-        self.connection.rollback()
 
     def test_packed_range_lookup_and_source_replacement_discriminator(self):
         """Small growing range/update experiment, not production design."""
@@ -5571,7 +3682,7 @@ class OwnerContentIndexTests(unittest.TestCase):
             (expanded["digest"],)).fetchone()[0]
         # Cache accounting must reuse the exact canonical bytes authenticated by
         # the one read primitive. It must not serialize that body a second time.
-        with mock.patch.object(sys.modules[__name__], "_native_json_bytes", wraps=_native_json_bytes) as encoded, growth._operation():
+        with mock.patch.object(pages_module, "_native_json_bytes", wraps=_native_json_bytes) as encoded, growth._operation():
             loaded = growth._object(expanded["digest"], expanded["kind"])
             self.assertEqual(encoded.call_count, 1)
             self.assertIs(growth._object(expanded["digest"], expanded["kind"]), loaded)
@@ -5585,7 +3696,7 @@ class OwnerContentIndexTests(unittest.TestCase):
         with growth._operation():
             staged = growth._write("range-source", value={"inline": {"qualification": "Straße Σ"}})
             body, raw, _references = growth._pending[staged]
-            with mock.patch.object(sys.modules[__name__], "canonical_json_bytes",
+            with mock.patch.object(pages_module, "canonical_json_bytes",
                     side_effect=AssertionError("staged body was serialized again for cache accounting")):
                 staged_record = growth._object(staged, "range-source")
                 self.assertIs(staged_record.body, body)
