@@ -1038,7 +1038,10 @@ class RhMissionCliTests(unittest.TestCase):
                 failure = failure.__cause__
             raise failure from None
 
-    def _assert_store_root6_real_migration_and_runtime(self, *, target_schema_version: int) -> None:
+    def test_prepared_target_inspection_reuses_real_migration_and_refuses_changed_identity(self) -> None:
+        self._assert_store_root6_real_migration_and_runtime(target_schema_version=11, inspect_prepared=True)
+
+    def _assert_store_root6_real_migration_and_runtime(self, *, target_schema_version: int, inspect_prepared: bool = False) -> None:
         import test_workspace_recovery as recovery_fixture
         import test_workspace_schema10_migration as schema10_fixture
         import test_workspace_schema11_migration as schema11_fixture
@@ -1210,6 +1213,42 @@ class RhMissionCliTests(unittest.TestCase):
                         for suffix in ("-journal", "-wal", "-shm")
                     )
                 )
+
+            if inspect_prepared:
+                from rh_mission_host_control.templates import asr0a_contract as framing
+                selected = {key: first[key] for key in framing.PREPARED_REQUEST_FIELDS}
+                inspect_path = fixture.root / "prepared-target-inspect.json"
+                inspect_request = {"schema_version": framing.PREPARED_OWNER_REQUEST_SCHEMA, "request": selected}
+                inspect_path.write_text(json.dumps(inspect_request), encoding="utf-8")
+                original_files = {
+                    path: TOOL._sqlite_file_sha256(path)
+                    for parent in (source.path, target.path) for path in parent.rglob("*") if path.is_file()
+                }
+                original_files[fixture.paths.database] = TOOL._sqlite_file_sha256(fixture.paths.database)
+                with (
+                    patch.object(TOOL, "_store_root6_prerequisite_paths", return_value=fixture.paths),
+                    patch.object(TOOL, "_read_owner_release_commit", return_value=target_release_sha),
+                    patch.object(TOOL, "REPO_ROOT", target_release_root),
+                    patch.object(TOOL, "execute_offline_migration", side_effect=AssertionError("must not execute")),
+                    patch.object(TOOL, "rebackup_verified_offline_migration", side_effect=AssertionError("must not rebackup")),
+                    patch.object(TOOL, "_publish_store_root6_exchange", side_effect=AssertionError("must not publish")),
+                ):
+                    inspected = TOOL._run_owner_inspect_prepared_target(SimpleNamespace(request=str(inspect_path)), options)
+                    self.assertEqual(inspected, TOOL._run_owner_inspect_prepared_target(SimpleNamespace(request=str(inspect_path)), options))
+                    self.assertEqual(inspected["request"], selected)
+                    self.assertEqual(inspected["portable"]["manifest_sha256"], first["target_backup_manifest_sha256"])
+                    for field in ("migration_attempt_id", "migration_plan_sha256", "target_backup_manifest_sha256"):
+                        altered = dict(selected)
+                        altered[field] = "wrong.attempt.0001" if field == "migration_attempt_id" else "f" * 64
+                        inspect_path.write_text(json.dumps({**inspect_request, "request": altered}), encoding="utf-8")
+                        with self.assertRaises(TOOL.MissionInterfaceError):
+                            TOOL._run_owner_inspect_prepared_target(SimpleNamespace(request=str(inspect_path)), options)
+                    inspect_path.write_text(json.dumps(inspect_request), encoding="utf-8")
+                    with patch.object(TOOL, "_store_root6_sealed_runtime_facts", return_value=({}, "f" * 64)):
+                        with self.assertRaises(TOOL.MissionInterfaceError) as stale:
+                            TOOL._run_owner_inspect_prepared_target(SimpleNamespace(request=str(inspect_path)), options)
+                        self.assertEqual(stale.exception.code, "migration_source_changed")
+                self.assertEqual(original_files, {path: TOOL._sqlite_file_sha256(path) for path in original_files})
 
             exchange_database = (
                 fixture.paths.recovery

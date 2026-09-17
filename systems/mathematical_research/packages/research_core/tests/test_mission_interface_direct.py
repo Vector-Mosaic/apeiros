@@ -51,7 +51,7 @@ from research_core.candidate_revision import (  # noqa: E402
     prepare_candidate_revision,
 )
 from research_core.complete_claim_admission import AdmissionEvidenceRef  # noqa: E402
-from research_core.evidence_store import EvidenceCAS  # noqa: E402
+from research_core.evidence_store import EvidenceCAS, EvidenceItemRevision  # noqa: E402
 from research_core.formal_session import (  # noqa: E402
     _current_formal_request,
     commit_formal_session_creation,
@@ -1260,6 +1260,135 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             binding=self._historical_execution_binding(binding, grant),
         )
         self.assertEqual(invisible["result"]["items"], [])
+
+    def test_delegated_generic_evidence_discovery_and_exact_reads_share_grant_scope(self):
+        epoch = self._authorize()
+        self._bind(epoch)
+        capture_id = self._capture_pending_material(epoch)
+        evidence_id = "evidence.retained-continuity"
+
+        def commit_revision(revision, statement):
+            prior = (None if revision == 1 else
+                     self.store.read_evidence_meaning_revision(evidence_id, revision - 1))
+            record = EvidenceItemRevision(
+                evidence_id=evidence_id, revision=revision, subtype="executive_continuity",
+                subject={
+                    "mission_id": "mission.1", "statement": statement,
+                    "internal_note": "ctxh1/retained-private-reference",
+                    "provenance": {"private": "withheld-provenance-marker"},
+                },
+                exact_scope="Only the retained bounded continuity judgment.",
+                rigor="model_judgment", limitations=("Not a proved mathematical result.",),
+                non_inferences=("Does not establish RH.",),
+                security_classification="internal", retention="mission",
+                blob_roles=(), availability_state="verified_available",
+            )
+            self.store.commit_evidence_meaning_revision(
+                executive_epoch_id=epoch, record=record,
+                sources=({"source_ordinal": 0, "capture_id": capture_id,
+                          "artifact_ordinal": 0,
+                          "exact_scope": {"scope": "The exact retained source."}},),
+                expected_head_revision=None if prior is None else revision - 1,
+                expected_head_payload_digest=None if prior is None else prior["payload_digest"],
+                lease=self.store.reissue_writer_lease(attest_current_principal()),
+                command_id=f"delegated.generic-evidence.{revision}", actor="test-fixture",
+                expected_canonical_authority_digest=str(
+                    self.store.read_metadata()["canonical_authority_digest"]),
+            )
+
+        commit_revision(1, "continuity-first-needle")
+        commit_revision(2, "continuity-current-needle")
+        assignment = "Compare the retained continuity judgments at this exact cut."
+        context_id = "context:context.generic-evidence-history"
+        context = self._execute(RECORD_CONTEXT, {
+            "context_id": context_id, "subject": "Retained continuity",
+            "question": "Which exact qualification survived the correction?",
+            "material": [{"id": "branch:branch.theta", "why": "Keep the parent question."}],
+            "historical_advisory": {
+                "assignment_mode": "lifecycle_historian", "search_lens": assignment,
+                "source_families": ["evidence"], "historical_references": [],
+                "untrusted_material_locators": [], "known_omissions": [], "coverage_limits": [],
+            },
+        }, executive_epoch_id=epoch)
+        self.assertEqual(context["status"], "completed", context)
+        binding = {
+            "project_id": "project.rh", "mission_id": "mission.1", "executive_epoch_id": epoch,
+            "root_thread_id": self.goal_thread_id, "actual_parent_thread_id": self.goal_thread_id,
+            "actual_child_thread_id": "child-thread:generic-evidence-history", "actual_depth": 1,
+        }
+        grant = self.interface.issue_historical_read_grant({
+            "child_thread_id": binding["actual_child_thread_id"],
+            "assignment_mode": "lifecycle_historian", "assignment": assignment,
+            "context": {"id": context_id, "revision": context["result"]["revision"]},
+            "source_families": ["evidence"], "raw_body_policy": "metadata_only",
+        }, binding=binding)
+        commit_revision(3, "continuity-future-needle")
+        before_reads = int(self.store.read_metadata()["current_project_commit"])
+
+        def retrieve(**selection):
+            return self.interface.execute_delegated_read(
+                self._request(RETRIEVE, {"purpose": assignment, **selection}), grant=grant,
+                binding=self._historical_execution_binding(binding, grant),
+            )
+
+        for revision_scope, expected_revisions in (
+            ("retained_history", [1, 2]), ("current_at_cut", [2]),
+        ):
+            for mode in ("history_inventory", "history_search"):
+                with self.subTest(revision_scope=revision_scope, mode=mode):
+                    options = ({"query": "continuity-", "fields": ["content"]}
+                               if mode == "history_search" else {})
+                    result = retrieve(mode=mode, revision_scope=revision_scope, **options)
+                    self.assertEqual(result["status"], "completed", result)
+                    self.assertIsNone(result["result"]["next_cursor"])
+                    self.assertEqual([item["id"] for item in result["result"]["items"]], [
+                        f"evidence:{evidence_id}@{revision}" for revision in expected_revisions
+                    ])
+        exact = retrieve(mode="history_read", ids=[f"evidence:{evidence_id}@1",
+                                                     f"evidence:{evidence_id}"])
+        self.assertEqual(exact["status"], "completed", exact)
+        self.assertEqual([item["id"] for item in exact["result"]["items"]], [
+            f"evidence:{evidence_id}@1", f"evidence:{evidence_id}@2",
+        ])
+        for item, statement in zip(exact["result"]["items"],
+                                   ("continuity-first-needle", "continuity-current-needle")):
+            document = json.loads(item["readable_content"])
+            self.assertEqual(document["subtype"], "executive_continuity")
+            self.assertEqual(document["subject"]["statement"], statement)
+            self.assertEqual(document["exact_scope"], "Only the retained bounded continuity judgment.")
+            self.assertEqual(document["limitations"], ["Not a proved mathematical result."])
+            self.assertEqual(document["non_inferences"], ["Does not establish RH."])
+            self.assertEqual(item["trust_class"], "untrusted_mathematical_material")
+            for withheld in ("ctxh1", "withheld-provenance-marker", "Pending factual output before checkpoint."):
+                self.assertNotIn(withheld, item["readable_content"])
+        predecessor = retrieve(mode="history_traverse", ids=[f"evidence:{evidence_id}@2"],
+                               relationship_kinds=["revision_predecessor"])
+        self.assertEqual([item["id"] for item in predecessor["result"]["items"]],
+                         [f"evidence:{evidence_id}@1"])
+        for selector in (f"evidence:{evidence_id}@3", "branch:branch.theta@1"):
+            with self.subTest(forbidden_selector=selector), self.assertRaises(MissionInterfaceError):
+                retrieve(mode="history_read", ids=[selector])
+        with self.assertRaises(MissionInterfaceError):
+            retrieve(mode="history_inventory", source_families=["branches"])
+        with self.assertRaises(MissionInterfaceError):
+            retrieve(mode="history_read", ids=[f"evidence:{evidence_id}@1"], include_raw_bodies=True)
+        future = retrieve(mode="history_search", query="continuity-future-needle", fields=["content"])
+        self.assertEqual(future["result"]["items"], [])
+
+        # Cross-Mission rejection and owner integrity failures stay at the same
+        # reader boundary; the fixture payload substitution is not custody proof.
+        foreign = deep_thaw(self.store.read_evidence_meaning_revision(evidence_id, 1))
+        foreign["record"]["subject"]["mission_id"] = "mission.other"
+        with mock.patch.object(self.store, "read_evidence_meaning_revision", return_value=foreign):
+            with self.assertRaises(MissionInterfaceError):
+                retrieve(mode="history_read", ids=[f"evidence:{evidence_id}@1"])
+            with self.assertRaisesRegex(ValueError, "another Mission"):
+                self.interface._historical_authoritative_document(f"evidence:{evidence_id}@1")
+        with mock.patch.object(self.store, "read_evidence_meaning_revision",
+                               side_effect=WorkspaceIntegrityError("authenticated Evidence is corrupt")):
+            with self.assertRaises(WorkspaceIntegrityError):
+                retrieve(mode="history_read", ids=[f"evidence:{evidence_id}@1"])
+        self.assertEqual(int(self.store.read_metadata()["current_project_commit"]), before_reads)
 
     def test_lifecycle_historian_reconstructs_exact_strategy_decision_lineage(
         self,

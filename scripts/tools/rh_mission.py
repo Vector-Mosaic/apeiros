@@ -111,6 +111,7 @@ from research_core.workspace_recovery import (  # noqa: E402
     _copy_verified,
     _fsync_directory,
     _require_migrated_backup_match,
+    _verify_installed_release_canonical_archive,
     activate_portable_checkpoint_source_takeover_from_owner,
     create_installed_current_backup,
     inspect_installed_current_backup,
@@ -479,6 +480,10 @@ def _usage_contract() -> dict[str, Any]:
                 ),
             },
             {
+                "name": "owner-initialize-scientific-context",
+                "side_effects": "validate without writes, or atomically create initial Context and Mission binding after Host rollback closure; no provider or service start",
+            },
+            {
                 "name": "owner-reauthorize-mission",
                 "side_effects": (
                     "append one explicit new Mission grant after its exact fatal "
@@ -543,6 +548,10 @@ def _usage_contract() -> dict[str, Any]:
                     "to schema10/root6 or explicit v2 schema10/root6 to schema11/root6, then publish "
                     "one source BackupSet, its exact offline migration, and one target BackupSet"
                 ),
+            },
+            {
+                "name": "owner-inspect-prepared-target",
+                "side_effects": "none; authenticate one exact retained migration target and unchanged stopped source",
             },
             {
                 "name": "owner-prepare-store-root6-transition",
@@ -767,6 +776,8 @@ def _parser() -> argparse.ArgumentParser:
     migration.add_argument("--request", required=True)
     scientific_binding = subparsers.add_parser("owner-bind-scientific-context")
     scientific_binding.add_argument("--request", required=True)
+    scientific_initialization = subparsers.add_parser("owner-initialize-scientific-context")
+    scientific_initialization.add_argument("--request", required=True)
     reauthorization = subparsers.add_parser("owner-reauthorize-mission")
     reauthorization.add_argument("--request", required=True)
     prepare_backup = subparsers.add_parser("owner-prepare-dot6-backup")
@@ -789,6 +800,8 @@ def _parser() -> argparse.ArgumentParser:
         "owner-prepare-store-root6-prerequisites"
     )
     root6_prerequisites.add_argument("--request", required=True)
+    prepared_target = subparsers.add_parser("owner-inspect-prepared-target")
+    prepared_target.add_argument("--request", type=Path, required=True)
     root6_prepare = subparsers.add_parser("owner-prepare-store-root6-transition")
     root6_prepare.add_argument("--request", required=True)
     root6_runtime = subparsers.add_parser("owner-open-store-root6-runtime")
@@ -1888,6 +1901,76 @@ def _publish_store_root6_exchange(
         raise ValueError("Store root6 exchange publication changed after linking")
 
 
+def _run_owner_inspect_prepared_target(
+    arguments: argparse.Namespace,
+    options: Mapping[str, str | None],
+) -> Mapping[str, Any]:
+    """Authenticate retained preparation without executing or publishing it."""
+    from rh_mission_host_control.templates import asr0a_contract as framing
+
+    verb = "owner-inspect-prepared-target"
+    _require_private_store_root6_invocation(options, verb=verb)
+    request = _read_request(arguments.request)
+    if set(request) != {"schema_version", "request"} or request["schema_version"] != framing.PREPARED_OWNER_REQUEST_SCHEMA:
+        raise ValueError("Prepared target owner request has the wrong closed shape")
+    selected = framing.prepared_request(request["request"])
+    if _read_owner_release_commit() != selected["target_release_sha"]:
+        raise ValueError("Prepared target differs from the executing installed release")
+    paths = _store_root6_prerequisite_paths({
+        "workspace_root": str(MISSION_STATE_ROOT / "projects" / selected["mission_id"])
+    })
+    try:
+        source = verify_backup_set(paths.backups / selected["source_backup_id"])
+        target = verify_backup_set(paths.backups / selected["target_backup_id"])
+        if (source.manifest.manifest_sha256 != selected["source_backup_manifest_sha256"]
+                or target.manifest.manifest_sha256 != selected["target_backup_manifest_sha256"]):
+            raise RecoveryError("backup_manifest_mismatch", "Prepared target BackupSet identity differs")
+        _validate_store_root6_generations(source, target, target_schema_version=selected["target_schema_version"])
+        plan = prepare_offline_migration(
+            backup=source, target_schema_version=selected["target_schema_version"],
+            lifecycle=RecoveryLifecycle(source.manifest.store.writer_lifecycle),
+        )
+        migration = _reissue_validated_offline_migration_result(
+            migration_id=selected["migration_id"], plan=plan, backup=source, require_read_only=True,
+        )
+        if (migration.attempt_id != selected["migration_attempt_id"]
+                or migration.plan_sha256 != selected["migration_plan_sha256"]):
+            raise RecoveryError("migration_identity_mismatch", "Retained migration attempt or plan differs")
+        _require_migrated_backup_match(
+            backup=target, binding=target.manifest.store, source_backup=source, migration_result=migration,
+        )
+        source_portable = verify_portable_backup_set(source.path)
+        target_portable = verify_portable_backup_set(target.path)
+        for database in (paths.database, source.path / source.manifest.sqlite_relative_path,
+                         target.path / target.manifest.sqlite_relative_path):
+            _require_standalone_sqlite(database, location="prepared target sealed database")
+            if _sqlite_journal_mode(database) != "delete":
+                raise RecoveryError("migration_requires_offline", "Prepared source and target must remain sealed")
+        _metadata, source_logical_sha = _store_root6_sealed_runtime_facts(paths=paths, mission_id=selected["mission_id"])
+        if source_logical_sha != migration.pre_logical_sha256:
+            raise RecoveryError("migration_source_changed", "Stopped source changed after preparation")
+        _binding, bundle_sha, record_sha = _verify_installed_release_canonical_archive(
+            target.manifest.canonical, REPO_ROOT, executing_release_sha=selected["target_release_sha"],
+        )
+        if (target.manifest.store.root_digest_version != selected["target_root_digest_version"]
+                or _store_root6_cas_inventory_sha256(source) != _store_root6_cas_inventory_sha256(target)):
+            raise RecoveryError("migration_identity_mismatch", "Prepared target generation or CAS closure differs")
+    except (MigrationExecutionError, RecoveryError, WorkspaceStoreError, sqlite3.Error) as exc:
+        raise MissionInterfaceError(getattr(exc, "code", "prepared_target_invalid"), str(exc)) from exc
+    return {
+        "schema_version": "mathematical_research.prepared_target_owner.v1",
+        "request": selected,
+        "owner": {
+            "executing_release_sha": selected["target_release_sha"],
+            "installed_release_record_sha256": record_sha,
+            "installed_release_bundle_sha256": bundle_sha,
+            "canonical_source_commit": target.manifest.canonical.source_commit,
+        },
+        "source_portable": asdict(source_portable),
+        "portable": asdict(target_portable),
+    }
+
+
 def _run_owner_prepare_store_root6_transition(
     arguments: argparse.Namespace,
     options: Mapping[str, str | None],
@@ -2158,10 +2241,11 @@ def _store_root6_sealed_runtime_facts(
 def _run_owner_open_store_root6_runtime(
     arguments: argparse.Namespace,
     options: Mapping[str, str | None],
+    *, _request_override: Mapping[str, Any] | None = None,
 ) -> Mapping[str, Any]:
     verb = "owner-open-store-root6-runtime"
     _require_private_store_root6_invocation(options, verb=verb)
-    request = _read_request(arguments.request)
+    request = _read_request(arguments.request) if _request_override is None else _request_override
     expected_keys = {
         "schema_version",
         "operation",
@@ -2564,6 +2648,101 @@ def _run_owner_model_migration(
         expected_mission_payload_sha256=request["expected_mission_payload_sha256"],
         expected_canonical_authority_digest=request["expected_canonical_authority_digest"],
     )
+
+
+def _run_owner_scientific_context_initialization(
+    arguments: argparse.Namespace, options: Mapping[str, str | None],
+) -> Mapping[str, Any]:
+    workspace_root, project_id, mission_id = _require_workspace_options(options)
+    request = _read_request(arguments.request)
+    scientific_keys = {
+        "schema_version", "expected_mission_revision", "expected_mission_payload_sha256",
+        "expected_canonical_authority_digest", "expected_store_cut", "context_document",
+    }
+    if set(request) != scientific_keys | {
+        "operation", "project_id", "mission_id", "workspace_root", "target_release_sha", "runtime_request",
+    } or request["schema_version"] != "mathematical_research.mission_scientific_context_initialization_request.v1":
+        raise ValueError("scientific initialization request has the wrong closed shape")
+    if request["operation"] not in {"validate", "commit"}:
+        raise ValueError("scientific initialization operation is invalid")
+    root = Path(workspace_root)
+    if (request["project_id"] != project_id or project_id != DOT6_PROJECT_ID
+        or request["mission_id"] != mission_id or mission_id != DOT6_MISSION_ID
+        or not root.is_absolute() or Path(request["workspace_root"]).resolve(strict=True) != root.resolve(strict=True)
+        or _read_owner_release_commit() != request["target_release_sha"]):
+        raise ValueError("scientific initialization differs from its selected owner")
+    runtime_request = request["runtime_request"]
+    if not isinstance(runtime_request, dict) or any(runtime_request.get(key) != request[key] for key in (
+        "mission_id", "workspace_root", "target_release_sha",
+    )):
+        raise ValueError("scientific initialization runtime preimage is not exactly bound")
+    cut = request["expected_store_cut"]
+    if cut != {
+        "project_commit": runtime_request.get("target_project_commit"),
+        "current_root_digest": runtime_request.get("target_root_digest"),
+        "transition_head_digest": runtime_request.get("target_transition_head"),
+        "canonical_authority_digest": runtime_request.get("canonical_authority_digest"),
+    }:
+        raise ValueError("scientific initialization Store cut differs from the prepared target")
+    paths = WorkspacePaths(root)
+    store = WorkspaceStore(paths, project_id)
+    scientific = {key: request[key] for key in scientific_keys}
+    result: dict[str, Any] = {
+        "schema_version": "mathematical_research.mission_scientific_context_initialization_owner_result.v1",
+        "operation": request["operation"],
+        "request_sha256": hashlib.sha256(canonical_json_bytes(scientific)).hexdigest(),
+        "initialization": None, "runtime_target": None,
+    }
+    if request["operation"] == "validate":
+        # No WAL header change, writer claim or provider effect occurs before
+        # the Host durably closes rollback. This same snapshot authenticates
+        # both the migration image and scientific source qualifications.
+        _require_standalone_sqlite(paths.database, location="scientific initialization target")
+        connection = open_immutable_snapshot_connection(paths.database)
+        try:
+            connection.execute("BEGIN")
+            store.verify_integrity(_connection_override=connection, _allow_sealed_delete=True)
+            metadata = store._metadata(connection)
+            if (_logical_database_digest(connection) != runtime_request.get("target_logical_sha256")
+                or metadata["current_project_commit"] != cut["project_commit"]):
+                raise ValueError("scientific initialization target differs from its prepared image")
+            store.validate_scientific_context_initialization(
+                mission_id=mission_id, expected_head_revision=request["expected_mission_revision"],
+                expected_head_payload_digest=request["expected_mission_payload_sha256"],
+                context_document=request["context_document"], expected_store_cut=cut,
+                expected_canonical_authority_digest=request["expected_canonical_authority_digest"],
+                principal_attestation=attest_current_principal(), _connection_override=connection,
+            )
+        finally:
+            connection.close()
+        return result
+    if _sqlite_journal_mode(paths.database) == "delete":
+        # Only the already-closed Host command may enter this branch. On
+        # lost-ack replay WAL is already open and the Core command's immutable
+        # identity, not stale pre-write head guards, selects the original result.
+        _run_owner_open_store_root6_runtime(arguments, {key: None for key in options}, _request_override=runtime_request)
+    interface = MissionInterface.open(root, expected_project_id=project_id, expected_mission_id=mission_id)
+    initialization = interface.initialize_scientific_context_from_owner(
+        expected_mission_revision=request["expected_mission_revision"],
+        expected_mission_payload_sha256=request["expected_mission_payload_sha256"],
+        expected_canonical_authority_digest=request["expected_canonical_authority_digest"],
+        expected_store_cut=cut, context_document=request["context_document"],
+    )
+    metadata, logical = _store_root6_runtime_facts(paths=paths, mission_id=mission_id)
+    if (metadata["lifecycle"] != "quiesced" or metadata["current_writer_epoch"] is not None
+        or metadata["current_project_commit"] != initialization["project_commit"]
+        or metadata["current_root_digest"] != initialization["current_root_digest"]
+        or metadata["transition_head_digest"] != initialization["transition_head_digest"]
+        or metadata["canonical_authority_digest"] != initialization["canonical_authority_digest"]):
+        raise ValueError("scientific initialization no longer owns the stopped post-initialization cut")
+    result["initialization"] = initialization
+    result["runtime_target"] = {
+        "target_logical_sha256": logical, "target_project_commit": initialization["project_commit"],
+        "target_root_digest": initialization["current_root_digest"],
+        "target_transition_head": initialization["transition_head_digest"],
+        "canonical_authority_digest": initialization["canonical_authority_digest"],
+    }
+    return result
 
 
 def _run_owner_scientific_context_binding(
@@ -4208,6 +4387,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             data = _run_owner_genesis(arguments, options)
         elif verb == "owner-migrate-model-policy":
             data = _run_owner_model_migration(arguments, options)
+        elif verb == "owner-initialize-scientific-context":
+            data = _run_owner_scientific_context_initialization(arguments, options)
         elif verb == "owner-bind-scientific-context":
             data = _run_owner_scientific_context_binding(arguments, options)
         elif verb == "owner-reauthorize-mission":
@@ -4230,6 +4411,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             data = _run_owner_finalize_asr0a_source(arguments, options)
         elif verb == "owner-prepare-store-root6-prerequisites":
             data = _run_owner_prepare_store_root6_prerequisites(arguments, options)
+        elif verb == "owner-inspect-prepared-target":
+            data = _run_owner_inspect_prepared_target(arguments, options)
         elif verb == "owner-prepare-store-root6-transition":
             data = _run_owner_prepare_store_root6_transition(arguments, options)
         elif verb == "owner-open-store-root6-runtime":

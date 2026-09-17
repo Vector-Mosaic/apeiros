@@ -4,7 +4,10 @@ import hashlib
 import json
 import sqlite3
 import sys
+import time
 import unittest
+from collections import OrderedDict
+from itertools import zip_longest
 from dataclasses import replace
 from enum import Enum
 from pathlib import Path
@@ -27,6 +30,185 @@ MISSION = "mission.index-fixture"
 
 class IndexIntegrityError(ValueError):
     pass
+
+
+class _PackedPostingDiscriminator:
+    """Fixture-only physical comparison, deliberately not a second index engine.
+
+    Leaves and source descriptors are authenticated and independently comparable
+    with logical Postings. The small fixture's whole-directory manifest is read
+    in full: it is NOT a production range index, query path or update algorithm.
+    Source custody, migration, concurrency and physical SQLite IO are not tested.
+    """
+
+    _DOMAIN = "rh.test.packed-posting-discriminator.v1"
+
+    def __init__(self, connection, *, leaf_bytes=4096):
+        self.connection = connection
+        self.leaf_bytes = leaf_bytes
+        self.connection.execute(
+            "CREATE TABLE packed_posting_experiment (digest TEXT PRIMARY KEY, kind TEXT, body TEXT)"
+        )
+
+    def _store(self, kind, **payload):
+        body = {"domain": self._DOMAIN, "profile": PROFILE, "kind": kind, **payload}
+        raw = canonical_json_bytes(body)
+        digest = hashlib.sha256(raw).hexdigest()
+        inserted = self.connection.execute(
+            "INSERT INTO packed_posting_experiment VALUES (?,?,?) ON CONFLICT DO NOTHING",
+            (digest, kind, raw.decode("utf-8")),
+        ).rowcount
+        if not inserted:
+            previous = self.connection.execute(
+                "SELECT body FROM packed_posting_experiment WHERE digest=?", (digest,),
+            ).fetchone()
+            if previous is None or previous[0].encode("utf-8") != raw:
+                raise IndexIntegrityError("experimental object collision")
+        return digest
+
+    def _load(self, digest, kind):
+        row = self.connection.execute(
+            "SELECT kind,body FROM packed_posting_experiment WHERE digest=?", (digest,),
+        ).fetchone()
+        if row is None:
+            raise IndexIntegrityError("experimental referenced object is absent")
+        body = index_module.loads_strict_json_object(row[1])
+        raw = canonical_json_bytes(body)
+        if (row[0] != kind or body.get("kind") != kind or body.get("domain") != self._DOMAIN
+                or body.get("profile") != PROFILE or raw.decode("utf-8") != row[1]
+                or hashlib.sha256(raw).hexdigest() != digest):
+            raise IndexIntegrityError("experimental object authentication failed")
+        return body
+
+    def build(self, ordered):
+        directories = []
+        sources = OrderedDict()
+        total = 0
+        for directory, expected_count in ordered.groups():
+            leaves = []
+            items = []
+            size = 0
+
+            def flush():
+                if not items:
+                    return
+                summary = {"first": items[0]["key"], "last": items[-1]["key"], "count": len(items)}
+                leaf = self._store("leaf", scope=list(directory), entries=items, **summary)
+                leaves.append({"digest": leaf, **summary})
+                items.clear()
+
+            for key, value in ordered._values(directory):
+                index_module._validate_posting_value(key, value, directory)
+                shared = {name: value[name] for name in (
+                    "reference", "payload_digest", "origin_commit", "source_origin_commit", "metadata",
+                )}
+                encoded_source = canonical_json_bytes(shared)
+                source = sources.get(encoded_source)
+                if source is None:
+                    source = self._store("source", value=shared)
+                    sources[encoded_source] = source
+                    if len(sources) > 512:
+                        sources.popitem(last=False)
+                else:
+                    sources.move_to_end(encoded_source)
+                item = {"key": list(key), "source": source, "positions": value["positions"],
+                        "field_length": value["field_length"]}
+                item_bytes = len(canonical_json_bytes(item))
+                if items and size + item_bytes > self.leaf_bytes:
+                    flush()
+                    size = 0
+                items.append(item)
+                size += item_bytes
+            flush()
+            count = sum(leaf["count"] for leaf in leaves)
+            if count != expected_count:
+                raise IndexIntegrityError("experimental build cardinality differs")
+            directories.append({"key": list(directory), "leaves": leaves, "count": count})
+            total += count
+        return self._store("manifest", directories=directories, count=len(directories), posting_count=total)
+
+    def _manifest(self, root):
+        body = self._load(root, "manifest")
+        if (set(body) != {"domain", "profile", "kind", "directories", "count", "posting_count"}
+                or not index_module._integer(body["count"])
+                or not index_module._integer(body["posting_count"])):
+            raise IndexIntegrityError("experimental manifest shape differs")
+        previous = None
+        total = 0
+        for directory in body["directories"]:
+            if (set(directory) != {"key", "leaves", "count"}
+                    or not index_module._integer(directory["count"], 1)):
+                raise IndexIntegrityError("experimental directory shape differs")
+            key = tuple(directory["key"])
+            index_module._validate_directory_key(key)
+            if previous is not None and key <= previous:
+                raise IndexIntegrityError("experimental directory order differs")
+            previous = key
+            last = None
+            count = 0
+            for leaf in directory["leaves"]:
+                if set(leaf) != {"digest", "first", "last", "count"}:
+                    raise IndexIntegrityError("experimental leaf summary shape differs")
+                first, end = tuple(leaf["first"]), tuple(leaf["last"])
+                if (not index_module._integer(leaf["count"], 1) or not index_module._digest(leaf["digest"])
+                        or first > end
+                        or (last is not None and first <= last)):
+                    raise IndexIntegrityError("experimental leaf range/order/count differs")
+                last = end
+                count += leaf["count"]
+            if count != directory["count"] or not count:
+                raise IndexIntegrityError("experimental directory count differs")
+            total += count
+        if len(body["directories"]) != body["count"] or total != body["posting_count"]:
+            raise IndexIntegrityError("experimental manifest count differs")
+        return body
+
+    def _leaf_entries(self, directory, summary, sources):
+        leaf = self._load(summary["digest"], "leaf")
+        if (set(leaf) != {"domain", "profile", "kind", "scope", "entries", "first", "last", "count"}
+                or leaf["scope"] != directory["key"] or not leaf["entries"]
+                or not index_module._integer(leaf["count"], 1)
+                or leaf["count"] != len(leaf["entries"])
+                or any(leaf[name] != summary[name] for name in ("first", "last", "count"))
+                or leaf["first"] != leaf["entries"][0]["key"]
+                or leaf["last"] != leaf["entries"][-1]["key"]):
+            raise IndexIntegrityError("experimental leaf scope/range/count differs")
+        previous = None
+        scope = tuple(directory["key"])
+        for item in leaf["entries"]:
+            if set(item) != {"key", "source", "positions", "field_length"}:
+                raise IndexIntegrityError("experimental posting shape differs")
+            key = tuple(item["key"])
+            if previous is not None and key <= previous:
+                raise IndexIntegrityError("experimental posting order differs")
+            previous = key
+            source = sources.get(item["source"])
+            if source is None:
+                body = self._load(item["source"], "source")
+                if set(body) != {"domain", "profile", "kind", "value"}:
+                    raise IndexIntegrityError("experimental source shape differs")
+                source = body["value"]
+                sources[item["source"]] = source
+                if len(sources) > 512:
+                    sources.popitem(last=False)
+            else:
+                sources.move_to_end(item["source"])
+            value = {**source, "positions": item["positions"], "field_length": item["field_length"]}
+            yield scope, index_module._posting_from_value(key, value, scope)
+
+    def iter_entries(self, root):
+        sources = OrderedDict()
+        manifest = self._manifest(root)
+        for directory in manifest["directories"]:
+            for leaf in directory["leaves"]:
+                yield from self._leaf_entries(directory, leaf, sources)
+
+    def read_leaf(self, root, directory_ordinal, leaf_ordinal):
+        # The complete manifest authentication is deliberately charged here;
+        # this is not claimed to be an efficient production point/range lookup.
+        manifest = self._manifest(root)
+        directory = manifest["directories"][directory_ordinal]
+        return tuple(self._leaf_entries(directory, directory["leaves"][leaf_ordinal], OrderedDict()))
 
 
 class OwnerContentIndexTests(unittest.TestCase):
@@ -1036,6 +1218,207 @@ class OwnerContentIndexTests(unittest.TestCase):
             self.connection.rollback()
             self.assertEqual(self._rows(), before_collision)
         self.assertEqual(self._keys(old, "retained"), (("evidence", "evidence.old", 1),))
+
+    def test_packed_factored_physical_cost_discriminator(self):
+        """Small physical candidate comparison; no production-format selection."""
+        entries = []
+        field_payloads = set()
+        projected_bytes = 0
+        source_occurrences = 0
+        for ordinal in range(12):
+            for revision in (2, 10):
+                identity = f"evidence.physical.{ordinal:03}"
+                reference = f"evidence:{identity}@{revision}"
+                content = (
+                    f"Scoped source {ordinal}, revision {revision}. "
+                    + "The parent question survives; the conclusion requires the stated positive-rooted scale. " * 8
+                    + "Straße preserves casefold matching. abc--bcd--cde is not abcde. qualifiedneedle."
+                )
+                fields = {"content": content, "id": reference, "title": f"Conditional lemma {ordinal}",
+                          "relationships": '[{"kind":"context","identity":"parent","revision":2}]'}
+                payload_digest = hashlib.sha256(canonical_json_bytes(fields)).hexdigest()
+                source_occurrences += 1
+                field_payloads.update(value.encode("utf-8") for value in fields.values())
+                metadata = {"reference": {"kind": "evidence", "identity": identity,
+                                          "revision": revision, "payload_sha256": payload_digest},
+                            "selected_at_commit": revision, "retired_at_commit": None}
+                for scope in (("retained_history",) if revision == 2 else ("retained_history", "current_at_cut")):
+                    for variant in ("root", "delegated"):
+                        projected_bytes += sum(len(value.encode("utf-8")) for value in fields.values())
+                        entries.extend(index_module.entries_for_fields(
+                            project_id=PROJECT, mission_id=MISSION, revision_scope=scope,
+                            variant=variant, kind="evidence", owner_id=identity, revision=revision,
+                            reference=reference, payload_digest=payload_digest, origin_commit=revision,
+                            fields=fields, metadata=metadata,
+                        ))
+
+        def measure(action):
+            metrics = {"hash_calls": 0, "hash_bytes": 0, "object_selects": 0}
+            original_hash = hashlib.sha256
+
+            def counted_hash(raw=b"", **kwargs):
+                metrics["hash_calls"] += 1
+                metrics["hash_bytes"] += len(raw)
+                return original_hash(raw, **kwargs)
+
+            def count_statement(statement):
+                if (statement.upper().startswith("SELECT")
+                        and ("owner_content_index_node" in statement or "packed_posting_experiment" in statement)):
+                    metrics["object_selects"] += 1
+
+            self.connection.set_trace_callback(count_statement)
+            try:
+                with mock.patch.object(hashlib, "sha256", side_effect=counted_hash):
+                    started = time.perf_counter()
+                    result = action()
+                    metrics["elapsed_seconds"] = time.perf_counter() - started
+            finally:
+                self.connection.set_trace_callback(None)
+            return result, metrics
+
+        def assert_relation(actual):
+            # The expected stream comes from the independent source-derived
+            # fixture entries, never from either stored representation.
+            with index_module._SortedEntries(entries, integrity_error=IndexIntegrityError) as expected:
+                for wanted, observed in zip_longest(expected.iter_entries(), actual):
+                    self.assertIsNotNone(wanted)
+                    self.assertIsNotNone(observed)
+                    self.assertEqual((wanted[0], wanted[1].key, wanted[1].to_mapping()),
+                                     (observed[0], observed[1].key, observed[1].to_mapping()))
+
+        def build_baseline():
+            with index_module._SortedEntries(entries, integrity_error=IndexIntegrityError) as ordered:
+                return self._view().bootstrap(ordered)
+
+        self.connection.execute("BEGIN")
+        descriptor, baseline_build = measure(build_baseline)
+
+        def audit_baseline():
+            actual = self._view(descriptor)
+            actual.verify_full()
+            assert_relation(actual.iter_entries())
+
+        _, baseline_audit = measure(audit_baseline)
+        baseline_count, baseline_bytes = self.connection.execute(
+            "SELECT COUNT(*),SUM(length(CAST(node_json AS BLOB))) FROM owner_content_index_node"
+        ).fetchone()
+        packed = _PackedPostingDiscriminator(self.connection)
+
+        def build_packed():
+            with index_module._SortedEntries(entries, integrity_error=IndexIntegrityError) as ordered:
+                return packed.build(ordered)
+
+        root, packed_build = measure(build_packed)
+        _, packed_audit = measure(lambda: assert_relation(packed.iter_entries(root)))
+        leaf, leaf_read = measure(lambda: packed.read_leaf(root, 0, 0))
+        self.assertTrue(leaf)
+        # Exact selected-leaf data must also agree with source derivation. This
+        # locator measurement includes full manifest authentication, not a query.
+        expected_leaf = {(directory, posting.key): posting.to_mapping() for directory, posting in entries}
+        for directory, posting in leaf:
+            self.assertEqual(posting.to_mapping(), expected_leaf[(directory, posting.key)])
+        packed_count, packed_bytes, source_count, max_leaf_bytes = self.connection.execute(
+            "SELECT COUNT(*),SUM(length(CAST(body AS BLOB))),SUM(kind='source'),"
+            "MAX(CASE WHEN kind='leaf' THEN length(CAST(body AS BLOB)) ELSE 0 END) "
+            "FROM packed_posting_experiment"
+        ).fetchone()
+        self.assertEqual(source_count, source_occurrences)
+        shared = {
+            "source_occurrences": source_occurrences,
+            "authorized_projected_utf8_bytes": projected_bytes,
+            "unique_field_payload_utf8_bytes": sum(map(len, field_payloads)),
+            "logical_postings": len(entries),
+            "directory_entries": len({directory for directory, _posting in entries}),
+            "independent_relation_equal": 1,
+            "substring_query_measured": 0, "incremental_update_measured": 0,
+            "rss_measured": 0, "physical_io_measured": 0,
+        }
+
+        def result(variant, count, size, metadata, build, audit, **extra):
+            return {**shared, "variant": variant, "object_count": count,
+                    "encoded_object_bytes": size, "metadata_object_count": metadata,
+                    **{"build_" + key: value for key, value in build.items()},
+                    **{"audit_" + key: value for key, value in audit.items()}, **extra}
+
+        print("CUMULATIVE_INDEX_LAYOUT_CONTROL=" + json.dumps({
+            "measurements": [
+                result(0, baseline_count, baseline_bytes, 0, baseline_build, baseline_audit,
+                       leaf_target_bytes=0, exact_leaf_read_available=0),
+                result(1, packed_count, packed_bytes, source_count, packed_build, packed_audit,
+                       leaf_target_bytes=packed.leaf_bytes, exact_leaf_read_available=1,
+                       leaf_read_postings=len(leaf), max_leaf_encoded_bytes=max_leaf_bytes,
+                       **{"leaf_read_" + key: value for key, value in leaf_read.items()}),
+            ],
+            "limits": [
+                "Variant 0 is the current AVL codec; variant 1 is a test-only packed/factored physical representation.",
+                "Independent equality covers logical postings from synthetic projected fields, not real source custody.",
+                "The candidate authenticates a whole fixture directory manifest; it is not a production range index.",
+                "Leaf target bytes budget entry payload only; max_leaf_encoded_bytes includes the authenticated envelope.",
+                "Baseline audit has two graph traversals; candidate fuses authentication with relation iteration, so audit differences are not packing alone.",
+                "Exact leaf-read work includes manifest and source authentication; substring queries and updates are unmeasured.",
+                "Encoded JSON bytes exclude SQLite pages/indexes, scratch files, RSS and physical IO.",
+                "Hash instrumentation, assertions and an uncontrolled single-run cache/order affect elapsed time; no retained-scale acceptance or format selection is implied.",
+            ],
+        }, sort_keys=True), flush=True)
+        self.connection.rollback()
+
+    def test_packed_factored_candidate_rejects_auth_range_count_and_order_corruption(self):
+        entries = [entry for ordinal in range(6)
+                   for entry in self._entries(f"evidence.packed.{ordinal}", "abcde Straße qualified")]
+        packed = _PackedPostingDiscriminator(self.connection, leaf_bytes=16_384)
+        with index_module._SortedEntries(entries, integrity_error=IndexIntegrityError) as ordered:
+            root = packed.build(ordered)
+        self.connection.commit()
+        with index_module._SortedEntries(entries, integrity_error=IndexIntegrityError) as source:
+            expected = [(scope, posting.key, posting.to_mapping())
+                        for scope, posting in source.iter_entries()]
+        self.assertEqual([(scope, posting.key, posting.to_mapping())
+                          for scope, posting in packed.iter_entries(root)], expected)
+        self.assertTrue(expected)
+        for defect in ("missing", "hash", "scope", "range", "count", "order", "positions", "source"):
+            with self.subTest(defect=defect):
+                self.connection.execute("SAVEPOINT corruption")
+                try:
+                    manifest = json.loads(self.connection.execute(
+                        "SELECT body FROM packed_posting_experiment WHERE digest=?", (root,),
+                    ).fetchone()[0])
+                    directory = manifest["directories"][0]
+                    summary = directory["leaves"][0]
+                    leaf = json.loads(self.connection.execute(
+                        "SELECT body FROM packed_posting_experiment WHERE digest=?", (summary["digest"],),
+                    ).fetchone()[0])
+                    self.assertGreaterEqual(len(leaf["entries"]), 3)
+                    changed_root = root
+                    if defect == "missing":
+                        self.connection.execute("DELETE FROM packed_posting_experiment WHERE digest=?", (summary["digest"],))
+                    elif defect == "hash":
+                        self.connection.execute("UPDATE packed_posting_experiment SET body='{}' WHERE digest=?", (summary["digest"],))
+                    elif defect == "source":
+                        self.connection.execute("UPDATE packed_posting_experiment SET body='{}' WHERE digest=?", (leaf["entries"][0]["source"],))
+                    else:
+                        if defect == "scope":
+                            leaf["scope"][-1] = "other gram"
+                        elif defect == "range":
+                            leaf["first"] = leaf["last"]
+                        elif defect == "count":
+                            leaf["count"] += 1
+                        elif defect == "order":
+                            leaf["entries"][1], leaf["entries"][2] = leaf["entries"][2], leaf["entries"][1]
+                        else:
+                            leaf["entries"][0]["positions"] = [-1]
+                        summary["digest"] = packed._store("leaf", **{
+                            key: value for key, value in leaf.items() if key not in {"domain", "profile", "kind"}
+                        })
+                        changed_root = packed._store("manifest", **{
+                            key: value for key, value in manifest.items() if key not in {"domain", "profile", "kind"}
+                        })
+                    with self.assertRaises((IndexIntegrityError, ValueError)):
+                        list(packed.iter_entries(changed_root))
+                finally:
+                    self.connection.execute("ROLLBACK TO corruption")
+                    self.connection.execute("RELEASE corruption")
+                self.assertEqual([(scope, posting.key, posting.to_mapping())
+                                  for scope, posting in packed.iter_entries(root)], expected)
 
 
 if __name__ == "__main__":

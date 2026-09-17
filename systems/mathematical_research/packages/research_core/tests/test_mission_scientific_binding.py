@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import sys
+import sqlite3
 import unittest
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
@@ -27,9 +29,11 @@ from research_core.workspace_schema import (  # noqa: E402
     IdentityKind,
     TypedWorkspaceId,
     canonical_payload,
+    open_immutable_snapshot_connection,
 )
 from research_core.workspace_store import (  # noqa: E402
     CommandConflictError,
+    CommittedCommandAcknowledgementError,
     StaleCommandError,
     StaleWriterError,
     WorkspaceIntegrityError,
@@ -327,6 +331,232 @@ class MissionScientificBindingTests(unittest.TestCase):
         self.assertEqual(self._tables(), before)
         self.assertEqual(self.store.get_head(self.mission_id), latest_mission)
         self.assertEqual(self.store.get_head(self.context_id), latest_context)
+        self.store.verify_integrity()
+
+
+class MissionScientificInitializationTests(unittest.TestCase):
+    """Stopped owner initialization has no model or fabricated Epoch authority."""
+
+    setUpClass = classmethod(migration.MissionModelMigrationTests.setUpClass.__func__)
+    _tables = migration.MissionModelMigrationTests._tables
+    _authorize = fixtures.DirectMissionInterfaceTests._authorize
+    _bind = MissionScientificBindingTests._bind
+    _publish_context = MissionScientificBindingTests._publish_context
+    _fail = migration.MissionModelMigrationTests._fail
+
+    def setUp(self):
+        fixtures.DirectMissionInterfaceTests.setUp(self)
+        self.mission_id = TypedWorkspaceId(IdentityKind.MISSION, "mission.1")
+        self.context_id = TypedWorkspaceId(IdentityKind.CONTEXT, "science.rh")
+        self.before_mission = self.store.get_head(self.mission_id)
+        self.document = {
+            "schema_version": 3, "kind": "first_class_context",
+            "project_id": "project.rh", "mission_id": "mission.1", "context_id": "science.rh",
+            "purpose": "Keep the parent program and qualified survivors visible.",
+            "question": "Which constructions can advance the parent question?",
+            "treatments": {"surviving-contour": {
+                "question": "Can the valid contour support a wider construction?",
+                "account": "The compact-domain estimate survives the normalization correction.",
+                "qualifications": ["Compact domain only; the full Jensen implication remains open."],
+                "sources": [{
+                    "reference": {"kind": "mission", "identity": "mission.1",
+                                  "revision": self.before_mission.reference.revision,
+                                  "payload_sha256": self.before_mission.payload_digest},
+                    "selection": None, "roles": ["recognition"],
+                    "why": "Preserve the exact parent Mission question.", "dependency": None,
+                }],
+            }},
+            "exposed_treatments": [], "known_omissions": [],
+            "restricted_uses": ["Not canonical mathematical authority."],
+            "restrictions": [], "independence_treatment": {"method": "exact qualified source comparison"},
+        }
+        self._quiesce()
+        self.arguments = {
+            "expected_mission_revision": self.before_mission.reference.revision,
+            "expected_mission_payload_sha256": self.before_mission.payload_digest,
+            "expected_canonical_authority_digest": self.store.read_metadata()["canonical_authority_digest"],
+            "expected_store_cut": self._cut(), "context_document": self.document,
+        }
+
+    def _cut(self):
+        metadata = self.store.read_metadata()
+        return {"project_commit": metadata["current_project_commit"],
+                "current_root_digest": metadata["current_root_digest"],
+                "transition_head_digest": metadata["transition_head_digest"],
+                "canonical_authority_digest": metadata["canonical_authority_digest"]}
+
+    def _quiesce(self):
+        metadata = self.store.read_metadata()
+        self.store.release_writer(
+            self.store.reissue_writer_lease(attest_current_principal()),
+            expected_project_commit=metadata["current_project_commit"],
+            expected_root_digest=metadata["current_root_digest"],
+            expected_canonical_authority_digest=metadata["canonical_authority_digest"],
+            lifecycle="quiesced",
+        )
+
+    def _initialize(self, **overrides):
+        return self.interface.initialize_scientific_context_from_owner(**{**self.arguments, **overrides})
+
+    def _preflight(self, **overrides):
+        values = {**self.arguments, **overrides}
+        return self.store.validate_scientific_context_initialization(
+            mission_id="mission.1", expected_head_revision=values["expected_mission_revision"],
+            expected_head_payload_digest=values["expected_mission_payload_sha256"],
+            expected_canonical_authority_digest=values["expected_canonical_authority_digest"],
+            expected_store_cut=values["expected_store_cut"], context_document=values["context_document"],
+            principal_attestation=attest_current_principal(),
+            _connection_override=values.get("_connection_override"),
+        )
+
+    def test_initialization_is_one_joint_commit_and_releases_temporary_custody(self):
+        before = self._tables()
+        first = self._initialize()
+        after = self._tables()
+        mission = self.store.get_head(self.mission_id)
+        context = self.store.get_head(self.context_id)
+        expected = deep_thaw(self.before_mission.payload)
+        expected.update(scientific_context_id="science.rh", control_revision=expected["control_revision"] + 1)
+        self.assertEqual(deep_thaw(mission.payload), expected)
+        self.assertEqual(deep_thaw(context.payload), self.document)
+        self.assertEqual(context.reference.revision, 1)
+        self.assertEqual(first["scientific_context_ref"]["payload_sha256"], canonical_payload(self.document).sha256)
+        self.assertEqual(first["project_commit"], self.arguments["expected_store_cut"]["project_commit"] + 1)
+        self.assertFalse(first["idempotent"])
+        self.assertEqual(len(after["writer_epoch"]), len(before["writer_epoch"]) + 1)
+        metadata = self.store.read_metadata()
+        self.assertEqual(metadata["lifecycle"], "quiesced")
+        self.assertIsNone(metadata["current_writer_epoch"])
+        for name, rows in before.items():
+            if name.startswith(("strategy_", "branch_", "candidate_", "evidence_", "raw_capture", "capture_", "session_", "executive_epoch")):
+                self.assertEqual(after[name], rows, name)
+        self.store.verify_integrity()
+        replay = self._initialize()
+        self.assertTrue(replay["idempotent"])
+        self.assertEqual({**replay, "idempotent": False}, first)
+        self.assertEqual(self._tables(), after)
+
+    def test_preflight_reads_wal_and_sealed_delete_without_writes(self):
+        before = self._tables()
+        result = self._preflight()
+        self.assertFalse(result["writes"])
+        self.assertEqual(result["context_payload_sha256"], canonical_payload(self.document).sha256)
+        self.assertEqual(self._tables(), before)
+        with closing(sqlite3.connect(self.store.paths.database)) as writable:
+            writable.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self.assertEqual(writable.execute("PRAGMA journal_mode=DELETE").fetchone()[0], "delete")
+        database_bytes = self.store.paths.database.read_bytes()
+        connection = open_immutable_snapshot_connection(self.store.paths.database)
+        try:
+            connection.execute("BEGIN")
+            sealed = self._preflight(_connection_override=connection)
+            self.assertEqual(sealed, result)
+            self.assertTrue(connection.in_transaction)
+        finally:
+            connection.close()
+        self.assertEqual(self.store.paths.database.read_bytes(), database_bytes)
+        self.assertEqual(self._tables(), before)
+
+    def test_lost_ack_replays_the_joint_commit_without_a_second_claim(self):
+        with mock.patch.object(self.store, "_after_commit", side_effect=RuntimeError("lost initialization acknowledgement")):
+            with self.assertRaisesRegex(CommittedCommandAcknowledgementError, "lost initialization acknowledgement"):
+                self._initialize()
+        before = self._tables()
+        replay = self._initialize()
+        self.assertTrue(replay["idempotent"])
+        self.assertEqual(self._tables(), before)
+        self.store.verify_integrity()
+
+    def test_release_failure_rolls_back_both_owners_and_writer_claim(self):
+        before = self._tables()
+        with mock.patch.object(self.store, "_release_writer_in_transaction", side_effect=RuntimeError("release failed")):
+            with self.assertRaisesRegex(RuntimeError, "release failed"):
+                self._initialize()
+        self.assertEqual(self._tables(), before)
+        self.assertIsNone(self.store.get_head(self.context_id))
+        self.store.verify_integrity()
+
+    def test_stale_preimages_and_malformed_scope_reject_without_writes(self):
+        stale_cut = dict(self.arguments["expected_store_cut"], project_commit=self.arguments["expected_store_cut"]["project_commit"] + 1)
+        wrong_context = deep_thaw(self.document)
+        wrong_context["mission_id"] = "mission.other"
+        unknown_source = deep_thaw(self.document)
+        unknown_source["treatments"]["surviving-contour"]["sources"][0]["reference"]["payload_sha256"] = "f" * 64
+        for override in (
+            {"expected_store_cut": stale_cut}, {"expected_mission_payload_sha256": "f" * 64},
+            {"expected_canonical_authority_digest": "f" * 64},
+            {"context_document": wrong_context}, {"context_document": unknown_source},
+        ):
+            with self.subTest(override=override):
+                before = self._tables()
+                with self.assertRaises((ValueError, StaleCommandError, WorkspaceIntegrityError)):
+                    self._initialize(**override)
+                self.assertEqual(self._tables(), before)
+
+    def test_foreign_principal_cannot_claim_initialization(self):
+        before = self._tables()
+        with mock.patch("research_core.workspace_store.stable_principal_owner_binding", return_value="os-principal:someone-else"):
+            with self.assertRaises(StaleWriterError):
+                self._initialize()
+        self.assertEqual(self._tables(), before)
+
+    def test_live_epoch_rejects_even_after_owner_writer_is_quiesced(self):
+        self._authorize()
+        self._quiesce()
+        before = self._tables()
+        with self.assertRaisesRegex(StaleCommandError, "authorized or bound"):
+            self._initialize(expected_store_cut=self._cut())
+        self.assertEqual(self._tables(), before)
+
+    def test_existing_context_identity_is_not_rewritten_or_silently_bound(self):
+        epoch = self._authorize()
+        self._bind(epoch)
+        old_context = self._publish_context(epoch)
+        self._fail(epoch)
+        self._quiesce()
+        before = self._tables()
+        with self.assertRaisesRegex(StaleCommandError, "existing Context"):
+            self._initialize(expected_store_cut=self._cut())
+        self.assertEqual(self._tables(), before)
+        self.assertEqual(self.store.get_head(self.context_id), old_context)
+
+    def test_current_sensitive_source_guard_is_not_replaced_by_historical_existence(self):
+        document = deep_thaw(self.document)
+        source = document["treatments"]["surviving-contour"]["sources"][0]
+        source["roles"] = ["reliance"]
+        source["dependency"] = {
+            "observed_current_reference": {**source["reference"], "payload_sha256": "f" * 64},
+            "change_that_matters": "Parent question changed.",
+            "dependent_judgment": "This treatment is useful to the parent question.",
+        }
+        before = self._tables()
+        with self.assertRaises((ValueError, StaleCommandError, WorkspaceIntegrityError)):
+            self._initialize(context_document=document)
+        self.assertEqual(self._tables(), before)
+
+    def test_bound_mission_cannot_be_initialized_again(self):
+        self._initialize()
+        mission = self.store.get_head(self.mission_id)
+        before = self._tables()
+        document = deep_thaw(self.document)
+        document["context_id"] = "science.other"
+        with self.assertRaises((ValueError, WorkspaceIntegrityError)):
+            self._initialize(expected_mission_revision=mission.reference.revision,
+                expected_mission_payload_sha256=mission.payload_digest,
+                expected_store_cut=self._cut(), context_document=document)
+        self.assertEqual(self._tables(), before)
+
+    def test_replay_uses_original_owners_after_later_scientific_revisions(self):
+        first = self._initialize()
+        epoch = self._authorize()
+        self._bind(epoch)
+        self._publish_context(epoch, replace_existing=True)
+        self._fail(epoch)
+        before = self._tables()
+        replay = self._initialize()
+        self.assertEqual({**replay, "idempotent": False}, first)
+        self.assertEqual(self._tables(), before)
+        self.assertGreater(self.store.get_head(self.context_id).reference.revision, 1)
         self.store.verify_integrity()
 
 

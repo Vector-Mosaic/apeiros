@@ -2908,6 +2908,66 @@ class MissionInterface:
             "provider_effect": "none",
         }
 
+    def initialize_scientific_context_from_owner(
+        self, *, expected_mission_revision: int,
+        expected_mission_payload_sha256: str, expected_canonical_authority_digest: str,
+        expected_store_cut: Mapping[str, Any], context_document: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Initial owner-supplied science only; Host must keep the runtime stopped.
+
+        This is not a model operation or authority to close rollback. The sole
+        writer proves initial-create/inactivity/custody and releases its temporary
+        claim in the same commit. Exact replay returns original effects.
+        """
+        attestation = attest_current_principal()
+        basis = {
+            "schema_version": "mathematical_research.mission_scientific_context_initialization_request.v1",
+            "project_id": self._store.project_id, "mission_id": self._mission_id,
+            "expected_mission_revision": expected_mission_revision,
+            "expected_mission_payload_sha256": expected_mission_payload_sha256,
+            "expected_canonical_authority_digest": expected_canonical_authority_digest,
+            "expected_store_cut": deep_thaw(expected_store_cut),
+            "context_document": deep_thaw(context_document),
+            "writer_owner": stable_principal_owner_binding(attestation),
+        }
+        command_id = "owner-scientific-context-initialization:" + hashlib.sha256(canonical_json_bytes(basis)).hexdigest()
+        outcome = self._store.initialize_mission_scientific_context(
+            mission_id=self._mission_id, expected_head_revision=expected_mission_revision,
+            expected_head_payload_digest=expected_mission_payload_sha256,
+            expected_canonical_authority_digest=expected_canonical_authority_digest,
+            expected_store_cut=expected_store_cut, context_document=context_document,
+            principal_attestation=attestation, command_id=command_id,
+            actor="rh-mission-owner-scientific-context-initialization",
+        )
+        expected_heads = {
+            RevisionRef(TypedWorkspaceId(IdentityKind.MISSION, self._mission_id), expected_mission_revision + 1),
+            RevisionRef(TypedWorkspaceId(IdentityKind.CONTEXT, str(context_document["context_id"])), 1),
+        }
+        if set(outcome.changed_heads) != expected_heads:
+            raise WorkspaceIntegrityError("scientific initialization lost its exact joint effect")
+        target_mission = self._store.get_revision(RevisionRef(
+            TypedWorkspaceId(IdentityKind.MISSION, self._mission_id), expected_mission_revision + 1,
+        ))
+        target_context = self._store.get_revision(RevisionRef(
+            TypedWorkspaceId(IdentityKind.CONTEXT, str(context_document["context_id"])), 1,
+        ))
+        if target_mission is None or target_context is None:
+            raise WorkspaceIntegrityError("scientific initialization committed owners are absent")
+        return {
+            "schema_version": "mathematical_research.mission_scientific_context_initialization_result.v1",
+            "project_id": self._store.project_id, "mission_id": self._mission_id,
+            "command_id": command_id, "idempotent": outcome.replayed,
+            "source_mission_ref": {"revision": expected_mission_revision, "payload_sha256": expected_mission_payload_sha256},
+            "target_mission_ref": {"revision": target_mission.reference.revision, "payload_sha256": target_mission.payload_digest},
+            "scientific_context_ref": {"kind": "context", "identity": str(context_document["context_id"]),
+                                       "revision": 1, "payload_sha256": target_context.payload_digest},
+            "project_commit": outcome.project_commit, "current_root_digest": outcome.root_digest,
+            "transition_head_digest": outcome.transition_digest,
+            "canonical_authority_digest": expected_canonical_authority_digest,
+            "writer_lifecycle": "quiesced", "canonical_effect": "none",
+            "mathematical_effect": "none", "strategy_effect": "none", "provider_effect": "none",
+        }
+
     def bind_scientific_context_from_owner(
         self,
         *,
@@ -3550,13 +3610,16 @@ class MissionInterface:
             document = persisted_context.record.document
             selected_revision = persisted_context.revision
         elif kind == "evidence":
-            persisted_evidence = read_evidence_meaning(
-                self._store, evidence_id=identity, revision=revision
+            # A historical family grant covers authenticated Mission Evidence,
+            # including retained non-meaning subtypes. Reading its metadata is
+            # not interpreting it as an EvidenceMeaningRecord or reading Blobs.
+            persisted_evidence = self._store.read_evidence_meaning_revision(
+                identity, revision=revision
             )
-            if persisted_evidence.evidence.subject.get("mission_id") != self._mission_id:
+            document = persisted_evidence["record"]
+            if document["subject"].get("mission_id") != self._mission_id:
                 raise ValueError("Evidence belongs to another Mission")
-            document = persisted_evidence.evidence.to_payload()
-            selected_revision = persisted_evidence.revision
+            selected_revision = int(document["revision"])
         elif kind == "capture-annotation":
             persisted_annotation = read_capture_scope_annotation(
                 self._store,
@@ -3839,14 +3902,13 @@ class MissionInterface:
                 raise ValueError("Context belongs to another Mission")
             return deep_thaw(persisted.record.document)
         if kind == "evidence":
-            persisted = read_evidence_meaning(
-                self._store,
-                evidence_id=identity,
-                revision=revision,
+            persisted = self._store.read_evidence_meaning_revision(
+                identity, revision=revision
             )
-            if persisted.evidence.subject.get("mission_id") != self._mission_id:
+            document = persisted["record"]
+            if document["subject"].get("mission_id") != self._mission_id:
                 raise ValueError("Evidence belongs to another Mission")
-            return persisted.evidence.to_payload()
+            return deep_thaw(document)
         if kind == "capture-annotation":
             annotation = read_capture_scope_annotation(
                 self._store,

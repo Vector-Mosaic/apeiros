@@ -301,6 +301,7 @@ function readPreservedRehearsalDescriptor(filePath: string): PreservedRehearsalD
     assert.equal(typeof parsed[field], 'string', field)
     assert.notEqual(String(parsed[field]).length, 0, field)
   }
+  assert.match(String(parsed.mission_id), /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/)
   return parsed as PreservedRehearsalDescriptor
 }
 
@@ -311,7 +312,7 @@ function runPreservedRehearsalPython(
 ): JsonObject {
   const code = mode === 'prepare'
     ? [
-        'import json, os, shutil, sqlite3, stat, sys',
+        'import json, sys',
         'from pathlib import Path',
         'repo=Path(sys.argv[1])',
         'request=json.loads(sys.argv[2])',
@@ -320,52 +321,33 @@ function runPreservedRehearsalPython(
         'sys.path[:0]=[str(research_root),str(wc_packages)]',
         'from research_core.mission_interface import MissionInterface',
         'from research_core.workspace_paths import WorkspacePaths, attest_current_principal, stable_principal_owner_binding',
-        'from research_core.workspace_recovery import verify_portable_backup_set',
+        'from research_core.workspace_recovery import import_portable_backup_to_staging',
         'from research_core.workspace_store import WorkspaceStore',
         'source=Path(request["source_backup_root"]).resolve(strict=True)',
         'parent=Path(request["scratch_parent"]).resolve(strict=True)',
         'target=Path(sys.argv[3]).resolve(strict=False)',
         'assert parent.is_dir() and source != parent',
         'assert source not in parent.parents and parent not in source.parents',
-        'assert target.parent==parent and not target.exists()',
-        'report=verify_portable_backup_set(source)',
-        'assert report.manifest_sha256==request["backup_manifest_sha256"]',
-        'assert report.database_sha256==request["database_sha256"]',
+        'assert target.parents[3]==parent and not target.exists()',
+        'report=import_portable_backup_to_staging(backup_directory=source,target_root=target,installed_release_root=repo,installed_release_sha=request["release_sha"],mission_id=request["mission_id"],expected_backup_id=source.name,expected_manifest_sha256=request["backup_manifest_sha256"])',
+        'assert report.source_manifest_sha256==request["backup_manifest_sha256"]',
+        'assert report.source_database_sha256==request["database_sha256"]',
         'assert report.project_id==request["project_id"]',
         'assert report.project_commit==request["project_commit"]',
         'assert report.project_root_digest==request["root_digest"]',
         'assert report.transition_head==request["transition_head_digest"]',
-        'assert report.checkpoint_id==request["checkpoint_id"]',
-        'assert report.checkpoint_sha256==request["checkpoint_sha256"]',
-        'shutil.copytree(source,target,copy_function=shutil.copy2)',
-        'for item in [target,*target.rglob("*")]:',
-        ' if item.is_dir():',
-        '  item.chmod(stat.S_IMODE(item.stat().st_mode)|stat.S_IRUSR|stat.S_IWUSR|stat.S_IXUSR)',
-        'database=target/"workspace.sqlite3"',
-        'database.chmod(stat.S_IRUSR|stat.S_IWUSR)',
-        '(target/"manifest.json").unlink()',
+        'assert report.source_material_unchanged and report.mission_mutations==0 and not report.provider_effect and report.canonical_effect=="none"',
+        'assert report.target_root_identity!=report.source_root_identity and report.target_database_sha256!=report.source_database_sha256',
         'paths=WorkspacePaths.from_root(target)',
-        'for directory in (paths.staging,paths.backups,paths.recovery): directory.mkdir(mode=0o700,exist_ok=True)',
-        'with sqlite3.connect(database,timeout=0,isolation_level=None) as connection:',
-        ' connection.row_factory=sqlite3.Row',
-        ' connection.execute("PRAGMA foreign_keys = ON")',
-        ' connection.execute("PRAGMA busy_timeout = 0")',
-        ' connection.execute("PRAGMA trusted_schema = OFF")',
-        ' connection.execute("PRAGMA synchronous = FULL")',
-        ' connection.execute("BEGIN IMMEDIATE")',
-        ' metadata=connection.execute("SELECT * FROM workspace_metadata WHERE singleton = 1").fetchone()',
-        ' assert int(metadata["schema_version"])==10 and int(metadata["root_digest_version"])==6',
-        ' assert metadata["current_writer_epoch"] is None and metadata["lifecycle"]=="quiesced"',
-        ' assert int(metadata["current_project_commit"])==request["project_commit"]',
-        ' assert metadata["current_root_digest"]==request["root_digest"]',
-        ' assert metadata["transition_head_digest"]==request["transition_head_digest"]',
-        '# Test-only physical rebinding makes the verified copy executable; it is not recovery qualification.',
-        ' connection.execute("UPDATE workspace_metadata SET root_identity = ? WHERE singleton = 1",(paths.root_identity,))',
-        ' connection.execute("COMMIT")',
         'store=WorkspaceStore.open(paths,expected_project_id=request["project_id"])',
         'metadata=store.read_metadata()',
+        'assert metadata["current_writer_epoch"] is None and metadata["lifecycle"]=="quiesced"',
+        'assert int(metadata["current_project_commit"])==request["project_commit"]',
+        'assert metadata["current_root_digest"]==request["root_digest"]',
+        'assert metadata["transition_head_digest"]==request["transition_head_digest"]',
         'principal=attest_current_principal()',
         'owner=stable_principal_owner_binding(principal)',
+        'assert report.writer_owner==owner and report.writer_lifecycle=="quiesced"',
         'lease=store.claim_writer(owner=owner,creation_basis="test-only preserved-research rehearsal",expected_project_commit=int(metadata["current_project_commit"]),expected_root_digest=str(metadata["current_root_digest"]),expected_canonical_authority_digest=str(metadata["canonical_authority_digest"]),expected_current_epoch=None)',
         'store.verify_integrity()',
         'interface=MissionInterface.open(target,request["project_id"],request["mission_id"],canonical_repo_root=repo)',
@@ -375,7 +357,7 @@ function runPreservedRehearsalPython(
         'assert snapshot["executive_orientation"]["current_strategy"]["handle"]==request["strategy_handle"]',
         'assert strategy["payload_sha256"]==request["strategy_payload_sha256"]',
         'assert checkpoint=={"checkpoint_id":request["checkpoint_id"],"payload_sha256":request["checkpoint_sha256"]}',
-        'print(json.dumps({"workspace_root":str(target),"writer_epoch":lease.epoch,"writer_owner":lease.owner,"project_commit":snapshot["authorization_cut"]["project_commit"],"root_digest":snapshot["authorization_cut"]["current_root_digest"],"transition_head_digest":snapshot["authorization_cut"]["transition_head_digest"],"checkpoint":checkpoint,"strategy":strategy,"strategy_handle":snapshot["executive_orientation"]["current_strategy"]["handle"],"source_manifest_sha256":report.manifest_sha256,"source_database_sha256":report.database_sha256},sort_keys=True))',
+        'print(json.dumps({"workspace_root":str(target),"writer_epoch":lease.epoch,"writer_owner":lease.owner,"project_commit":snapshot["authorization_cut"]["project_commit"],"root_digest":snapshot["authorization_cut"]["current_root_digest"],"transition_head_digest":snapshot["authorization_cut"]["transition_head_digest"],"checkpoint":checkpoint,"strategy":strategy,"strategy_handle":snapshot["executive_orientation"]["current_strategy"]["handle"],"source_manifest_sha256":report.source_manifest_sha256,"source_database_sha256":report.source_database_sha256},sort_keys=True))',
       ].join('\n')
     : [
         'import json, sqlite3, sys',
@@ -8155,9 +8137,12 @@ test(
     )) as JsonObject
     assert.equal(releaseRecord.release_sha, descriptor.release_sha)
     const contextId = 'context:preserved-checkpoint-contention-rehearsal'
-    const workspaceRoot = path.join(
+    const rehearsalRoot = path.join(
       scratchParent,
       `preserved-rehearsal-${randomUUID().replaceAll('-', '')}`,
+    )
+    const workspaceRoot = path.join(
+      rehearsalRoot, 'research-staging', 'workspaces', descriptor.mission_id,
     )
     let prepared: JsonObject | null = null
     let contentionAcquire: (() => Promise<() => Promise<void>>) | null = null
@@ -8176,6 +8161,8 @@ test(
     let rehearsalSucceeded = false
     let observer: MissionExecutionObserver | null = null
     try {
+      await fs.promises.mkdir(rehearsalRoot, { mode: 0o700 })
+      await fs.promises.mkdir(path.dirname(workspaceRoot), { recursive: true, mode: 0o700 })
       const preparedWorkspace = runPreservedRehearsalPython(
         descriptor,
         'prepare',
@@ -8183,7 +8170,8 @@ test(
       )
       prepared = preparedWorkspace
       assert.equal(String(preparedWorkspace.workspace_root), workspaceRoot)
-      assert.equal(path.dirname(workspaceRoot), scratchParent)
+      assert.equal(path.dirname(rehearsalRoot), scratchParent)
+      assert.equal(path.basename(workspaceRoot), descriptor.mission_id)
       assert.equal(preparedWorkspace.source_manifest_sha256, descriptor.backup_manifest_sha256)
       assert.equal(preparedWorkspace.source_database_sha256, descriptor.database_sha256)
       assert.equal(preparedWorkspace.project_commit, descriptor.project_commit)
@@ -8345,16 +8333,12 @@ test(
       )
       assert.equal(readback.source_manifest_sha256, descriptor.backup_manifest_sha256)
       assert.equal(readback.source_database_sha256, descriptor.database_sha256)
-      await fs.promises.rm(workspaceRoot, { recursive: true })
-      await fs.promises.rm(path.join(
-        path.dirname(workspaceRoot),
-        `.${path.basename(workspaceRoot)}.checkpoint-source.lock`,
-      ), { force: true })
+      await fs.promises.rm(rehearsalRoot, { recursive: true })
       rehearsalSucceeded = true
     } finally {
       await observer?.close()
-      if (!rehearsalSucceeded && fs.existsSync(workspaceRoot)) {
-        t.diagnostic(`retained failed disposable workspace: ${workspaceRoot}`)
+      if (!rehearsalSucceeded && fs.existsSync(rehearsalRoot)) {
+        t.diagnostic(`retained failed disposable rehearsal: ${rehearsalRoot}`)
       }
       await cleanup(harness)
     }
