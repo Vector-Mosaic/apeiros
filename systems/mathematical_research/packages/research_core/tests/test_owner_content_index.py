@@ -641,15 +641,31 @@ class _MultiwayRangeDiscriminator:
 
     def _finalize_posting_tree(self, scope, root):
         if self.inline_posting_leaves and root["kind"] == "range-cell" and root["count"]:
-            entries = self._node(root, scope)["entries"]
-            value = {"scope": list(scope), "count": root["count"], "inline_postings": entries}
-            if len(canonical_json_bytes(value)) <= self.page_bytes // 3:
-                # Bound the COMPLETE directory value, not just member bytes.
-                # Never replace a small posting node with generic overflow.
-                if set(self._encode(value)) != {"inline"}:
-                    raise IndexIntegrityError("experimental inline posting value overflowed")
+            value = self._inline_posting_value(scope, self._node(root, scope)["entries"])
+            if value is not None:
                 return value
         return root
+
+    def _inline_posting_value(self, scope, entries):
+        if not self.inline_posting_leaves or not entries:
+            return None
+        # Count the COMPLETE canonical value. Stop at the existing threshold
+        # instead of serializing an arbitrarily long candidate entry list.
+        value = {"scope": list(scope), "count": len(entries), "inline_postings": []}
+        size = len(canonical_json_bytes(value))
+        if size > self.page_bytes // 3:
+            return None
+        for ordinal, entry in enumerate(entries):
+            size += len(canonical_json_bytes(entry)) + bool(ordinal)
+            if size > self.page_bytes // 3:
+                return None
+        value["inline_postings"] = entries
+        self._inline_posting_entries(value, scope)
+        # Same writer policy as tree finalization, not a new reader optimality
+        # rule. The bounded value must remain inline in its directory page.
+        if set(self._encode(value)) != {"inline"}:
+            raise IndexIntegrityError("experimental inline posting value overflowed")
+        return value
 
     def _posting_count(self, tree, scope):
         inline = self._inline_posting_entries(tree, scope)
@@ -754,25 +770,29 @@ class _MultiwayRangeDiscriminator:
                     break  # An indivisible routing entry may limit occupancy.
         return result
 
+    def _mutate_leaf_entries(self, entries, changes):
+        # One mutation/preimage owner for ordinary and embedded leaves.
+        values = {tuple(item["key"]): item["value"] for item in entries}
+        for key, change in changes.items():
+            previous = None if key not in values else self._decode(values[key])
+            if callable(change):
+                replacement = change(previous)
+            else:
+                expected, replacement = change
+                if not _SourceFactoredSortedDiscriminator._same_json(previous, expected):
+                    raise IndexIntegrityError("experimental replacement preimage differs")
+            if replacement is None:
+                values.pop(key, None)
+            else:
+                values[key] = self._encode(replacement)
+        return [{"key": list(key), "value": value} for key, value in sorted(values.items())]
+
     def _update(self, root, scope, changes):
         if not changes:
             return [root]
         body = self._node(root, scope)
         if root["kind"] == "range-cell":
-            values = {tuple(item["key"]): item["value"] for item in body["entries"]}
-            for key, change in changes.items():
-                previous = None if key not in values else self._decode(values[key])
-                if callable(change):
-                    replacement = change(previous)
-                else:
-                    expected, replacement = change
-                    if not _SourceFactoredSortedDiscriminator._same_json(previous, expected):
-                        raise IndexIntegrityError("experimental replacement preimage differs")
-                if replacement is None:
-                    values.pop(key, None)
-                else:
-                    values[key] = self._encode(replacement)
-            items = [{"key": list(key), "value": value} for key, value in sorted(values.items())]
+            items = self._mutate_leaf_entries(body["entries"], changes)
             return [root] if items == body["entries"] else self._pack(scope, "range-cell", items)
         children = body["children"]
         batches = [{} for _child in children]
@@ -898,9 +918,17 @@ class _MultiwayRangeDiscriminator:
 
     def build(self, ordered):
         with self._operation():
-            directories = [(directory, self._finalize_posting_tree(directory, self._tree(directory, [
-                (key, self._factor(value)) for key, value in ordered._values(directory)
-            ]))) for directory, _count in ordered.groups()]
+            directories = []
+            for directory, _count in ordered.groups():
+                values = [(key, self._factor(value)) for key, value in ordered._values(directory)]
+                if self.inline_posting_leaves:
+                    entries = [{"key": list(key), "value": self._encode(value)} for key, value in values]
+                    subtree = self._inline_posting_value(directory, entries)
+                    if subtree is None:
+                        subtree = self._finish(directory, self._pack(directory, "range-cell", entries))
+                else:
+                    subtree = self._tree(directory, values)
+                directories.append((directory, subtree))
             return self._commit(self._tree((), directories))
 
     def posting(self, root, directory, key):
@@ -945,10 +973,21 @@ class _MultiwayRangeDiscriminator:
                         group[posting.key] = (before, self._factor(value))
 
             def replace_directory(previous, directory, delta):
+                if self.inline_posting_leaves:
+                    entries = [] if previous is None else self._inline_posting_entries(previous, directory)
+                    if entries is None and previous["kind"] == "range-cell":
+                        entries = self._node(previous, directory)["entries"]
+                    if entries is not None:
+                        items = self._mutate_leaf_entries(entries, delta)
+                        if not items:
+                            return None
+                        inline = self._inline_posting_value(directory, items)
+                        if inline is not None:
+                            return inline
+                        if previous is not None and items == entries:
+                            return previous
+                        return self._finish(directory, self._pack(directory, "range-cell", items))
                 before = previous if previous is not None else self._tree(directory, [])
-                inline = self._inline_posting_entries(before, directory)
-                if inline is not None:
-                    before = self._seal(directory, "range-cell", inline)
                 after = self._finish(directory, self._update(before, directory, delta))
                 return self._finalize_posting_tree(directory, after) if after["count"] else None
 
@@ -3436,18 +3475,103 @@ class OwnerContentIndexTests(unittest.TestCase):
                         absolute = experiment._write("range-position-vector", references, value=exact)
                         self.assertEqual(experiment._posting(growth_scope, large_posting.key,
                             {**dense_value, "position_vector": absolute})._canonical_bytes(), large_posting._canonical_bytes())
-                transition_costs = []
+                transition_costs, direct_inline_costs = [], []
                 if mode_id == 5:
+                    def direct_inline_measure(action):
+                        posting_pages = []
+                        original_write = experiment._write
+
+                        def observed_write(kind, references=(), **payload):
+                            if kind in {"range-cell", "range-branch"} and payload["scope"] == list(growth_scope):
+                                posting_pages.append(kind)
+                            return original_write(kind, references, **payload)
+
+                        with mock.patch.object(experiment, "_write", new=observed_write):
+                            result, costs = mode_measure(action, classify=True)
+                        # Persisted-row zero alone misses discarded staging.
+                        self.assertEqual(posting_pages, [])
+                        return result, {**costs, "posting_pages_staged": len(posting_pages)}
+
                     # Exercise representation transitions on the existing
                     # 96-posting fixture, not another corpus or tree engine.
                     initial_entries = growth_entries[:2]
                     with index_module._SortedEntries(initial_entries, integrity_error=IndexIntegrityError) as ordered:
-                        small_root, costs = mode_measure(lambda: experiment.build(ordered), classify=True)
+                        small_root, costs = direct_inline_measure(lambda: experiment.build(ordered))
                     transition_costs.append({"transition": 0, **costs})
                     with experiment._operation():
                         small_tree = experiment._get(small_root, (), growth_scope)
                         self.assertIn("inline_postings", small_tree)
                         self.assertEqual(set(experiment._encode(small_tree)), {"inline"})
+                    stored_before = mode_connection.execute(
+                        "SELECT digest,kind,body FROM packed_posting_experiment ORDER BY digest").fetchall()
+                    # Existing primitives reproduce the former tree-then-inline
+                    # path on two entries; no second mutation engine/oracle.
+                    with experiment._operation():
+                        prior_tree = experiment._finalize_posting_tree(growth_scope, experiment._tree(growth_scope, [
+                            (posting.key, experiment._factor(posting.to_mapping())) for _scope, posting in initial_entries]))
+                        prior_root = experiment._commit(experiment._tree((), [(growth_scope, prior_tree)]))
+                    self.assertEqual(prior_root, small_root)
+                    self.assertEqual(stored_before, mode_connection.execute(
+                        "SELECT digest,kind,body FROM packed_posting_experiment ORDER BY digest").fetchall())
+                    complete_size = len(canonical_json_bytes(small_tree))
+                    with mock.patch.object(experiment, "page_bytes", 3 * complete_size):
+                        self.assertEqual(experiment._inline_posting_value(growth_scope, small_tree["inline_postings"]), small_tree)
+                    with mock.patch.object(experiment, "page_bytes", 3 * complete_size - 1):
+                        self.assertIsNone(experiment._inline_posting_value(growth_scope, small_tree["inline_postings"]))
+                    # The bound fails before encoding a later invalid tail;
+                    # this is a chooser test, not permission to read bad data.
+                    self.assertIsNone(experiment._inline_posting_value(growth_scope, [
+                        {"key": ["evidence", "too-large", 1], "value": {"padding": "x" * experiment.page_bytes}},
+                        {"not_encoded": object()},
+                    ]))
+                    unchanged, costs = direct_inline_measure(
+                        lambda: experiment.replace_source(small_root, initial_entries, initial_entries))
+                    self.assertEqual(unchanged, small_root)
+                    self.assertEqual((costs["new_objects"], costs["new_encoded_bytes"]), (0, 0))
+                    direct_inline_costs.append({"case": 0, **costs})
+                    original_posting = initial_entries[0][1]
+                    corrected_posting = replace(original_posting,
+                        key=(*original_posting.key[:2], original_posting.key[2] + 1),
+                        reference=f"evidence:{original_posting.key[1]}@{original_posting.key[2] + 1}",
+                        payload_digest=hashlib.sha256(b"direct-inline-correction").hexdigest())
+                    mode_connection.execute("SAVEPOINT direct_inline_correction")
+                    try:
+                        corrected_root, costs = direct_inline_measure(lambda: experiment.replace_source(
+                            small_root, [initial_entries[0]], [(growth_scope, corrected_posting)]))
+                        direct_inline_costs.append({"case": 1, **costs})
+                        corrected_entries = [(growth_scope, corrected_posting), initial_entries[1]]
+                        assert_relation(experiment.iter_entries(corrected_root),
+                                        {(scope, posting.key): posting for scope, posting in corrected_entries})
+                        assert_relation(experiment.iter_entries(small_root),
+                                        {(scope, posting.key): posting for scope, posting in initial_entries})
+                        stored_after = mode_connection.execute(
+                            "SELECT digest,kind,body FROM packed_posting_experiment ORDER BY digest").fetchall()
+                        with experiment._operation():
+                            self.assertIn("inline_postings", experiment._get(corrected_root, (), growth_scope))
+                            old_cell = experiment._seal(growth_scope, "range-cell", small_tree["inline_postings"])
+                            old_delta = {
+                                original_posting.key: (experiment._factor(original_posting.to_mapping()), None),
+                                corrected_posting.key: (None, experiment._factor(corrected_posting.to_mapping())),
+                            }
+                            old_result = experiment._finalize_posting_tree(growth_scope,
+                                experiment._finish(growth_scope, experiment._update(old_cell, growth_scope, old_delta)))
+                            old_result_root = experiment._commit(experiment._finish((), experiment._update(
+                                small_root, (), {growth_scope: (small_tree, old_result)})))
+                        self.assertEqual(old_result_root, corrected_root)
+                        self.assertEqual(stored_after, mode_connection.execute(
+                            "SELECT digest,kind,body FROM packed_posting_experiment ORDER BY digest").fetchall())
+                        before_faults = _layout_totals(mode_connection)
+                        for bad_removals, bad_additions in (
+                            ([(growth_scope, replace(original_posting, field_length=original_posting.field_length + 1))], ()),
+                            ((), [initial_entries[0]]),
+                        ):
+                            with self.assertRaisesRegex(IndexIntegrityError, "preimage differs"):
+                                experiment.replace_source(small_root, bad_removals, bad_additions)
+                            mode_closed()
+                            self.assertEqual(_layout_totals(mode_connection), before_faults)
+                    finally:
+                        mode_connection.execute("ROLLBACK TO direct_inline_correction")
+                        mode_connection.execute("RELEASE direct_inline_correction")
                     full_root, costs = mode_measure(
                         lambda: experiment.replace_source(small_root, (), growth_entries[2:]), classify=True)
                     transition_costs.append({"transition": 1, **costs})
@@ -3460,10 +3584,14 @@ class OwnerContentIndexTests(unittest.TestCase):
                     transition_costs.append({"transition": 2, **costs})
                     with experiment._operation():
                         self.assertIn("inline_postings", experiment._get(small_again, (), growth_scope))
-                    empty_again, costs = mode_measure(
-                        lambda: experiment.replace_source(small_again, initial_entries, ()), classify=True)
+                    empty_again, costs = direct_inline_measure(
+                        lambda: experiment.replace_source(small_again, initial_entries, ()))
                     transition_costs.append({"transition": 3, **costs})
                     self.assertEqual(empty_again["count"], 0)
+                    restored, costs = direct_inline_measure(
+                        lambda: experiment.replace_source(empty_again, (), initial_entries))
+                    self.assertEqual(restored, small_root)
+                    direct_inline_costs.append({"case": 2, **costs})
                     for retained_root, retained_entries in ((small_root, initial_entries), (full_root, growth_entries),
                                                            (small_again, initial_entries), (empty_again, ())):
                         assert_relation(experiment.iter_entries(retained_root),
@@ -3596,6 +3724,8 @@ class OwnerContentIndexTests(unittest.TestCase):
                     "complete_old_roots_verified": 1, "missing_tamper_bounds_cleanup_verified": 1,
                     "compact_preexpansion_checks_verified": int(mode_id >= 4),
                     "inline_transitions_verified": int(mode_id == 5), "inline_transition_costs": transition_costs,
+                    "direct_inline_costs": direct_inline_costs, "direct_inline_encoding_preserved": int(mode_id == 5),
+                    "direct_inline_preimages_and_noop_verified": int(mode_id == 5),
                     "cache_peak_items": experiment.peak_cache_items,
                     "cache_peak_encoded_bytes": experiment.peak_cache_bytes})
         rows[2]["oversized_position_modes"] = oversized_modes
@@ -3633,7 +3763,7 @@ class OwnerContentIndexTests(unittest.TestCase):
             "Only explicit fixture deltas are supported. Six savepoint-isolated rebalance cases compare identical replacement and retained revision addition at early/middle/late keys, not current-head removal. Physical identity/writes are observations; pair instrumentation changes timing. The whole-manifest control includes old-relation read/reconstruction/sort/build work.",
             "Page bounds apply to payload JSON, not envelopes/RSS; cache accounting charges each body once plus bounded proof flags, with unchanged 128-entry/2MiB limits. Builders/deltas/staging plus the largest decoded value remain materialized. Default envelope bytes are checked independently.",
             "Oversized values have authenticated chunk trees; arbitrary oversized routing keys, a streaming production builder and crash/restart behavior are not qualified.",
-            "Only reachable staged objects persist; temporary leaf encoding/hashes still cost work. Disjoint byte categories classify whole objects: inline members now count as directory bytes, so compare total retained/new bytes, not category reduction. Vector counts only its envelope; chunks remain overflow. Transition costs start from the mode's existing object union, not fresh builds.",
+            "Only reachable staged objects persist. Direct-inline cases check zero posting-page staging; equivalent tree-path byte oracles run outside measured costs. Other transient encodings remain charged. Categories classify whole objects, so inline members count as directory bytes; compare totals. Vector chunks remain overflow. Transition costs use the existing object union.",
             "Revision/source fanout is unchanged. Sharing retains field_length per membership and the same cache bound. Oversized writer cutoff is the experimental page_bytes/3 payload policy, not an accepted threshold. Compact wins only on complete vector payload bytes, not total storage. Same-owner stored reuse differs from query-cache or cross-owner reuse.",
             "Length-only refers to the lexical positions/length payload; revision/source bindings may also change in those memberships. Census work is outside timed phases.",
             "Point, negative and successor reads authenticate routed cells and direct child summaries; complete source relation and old roots are separately compared.",

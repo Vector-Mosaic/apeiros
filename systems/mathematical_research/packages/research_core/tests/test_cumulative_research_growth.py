@@ -680,15 +680,23 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 result["position_vectors"] = dict(counts)
             return result
 
-        def audit(layout, root, inventory):
+        def audit(layout, root, inventory, components):
             count = 0
+            started = time.perf_counter()
             with index_module._SortedEntries(entries(inventory), integrity_error=layout_fixture.IndexIntegrityError) as expected:
+                prepared = time.perf_counter()
                 for wanted, observed in zip_longest(expected.iter_entries(), layout.iter_entries(root)):
                     self.assertIsNotNone(wanted)
                     self.assertIsNotNone(observed)
                     self.assertEqual((observed[0], observed[1].key), (wanted[0], wanted[1].key))
                     self.assertEqual(observed[1]._canonical_bytes(), wanted[1]._canonical_bytes())
                     count += 1
+                compared = time.perf_counter()
+            components.update(
+                source_derivation_and_sort_seconds=prepared - started,
+                ordered_source_graph_comparison_seconds=compared - prepared,
+                scratch_cleanup_seconds=time.perf_counter() - compared,
+            )
             return count
 
         def query_sources(inventory, scope, variant):
@@ -754,6 +762,16 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                     self, packed, ranges, measured_action, classify=classify,
                 )
                 return result, {"physical": physical, "work": work}
+
+            def measure_audit(layout, root, inventory):
+                components = {}
+                count, costs = measure(lambda: audit(layout, root, inventory, components))
+                self.assertTrue(all(value >= 0 for value in components.values()))
+                self.assertLessEqual(sum(components.values()), costs["physical"]["elapsed_seconds"])
+                # The comparison includes sorted-source decoding, graph reads
+                # and complete Posting equality; it is not isolated graph IO.
+                costs["audit_components"] = components
+                return count, costs
 
             def extent():
                 count, size = layout_fixture._layout_totals(target)
@@ -833,7 +851,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                     if continuations:
                         before_count = source_build_count
                     else:
-                        before_count, costs["before_source_audit"] = measure(lambda: audit(layout, root, before_inventory))
+                        before_count, costs["before_source_audit"] = measure_audit(layout, root, before_inventory)
                     report(7, 1, 1)
                     report(8, 0, 3)
                     changed_root, costs["update"] = measure_update(layout, root, removals, additions)
@@ -841,8 +859,8 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                     if continuations:
                         after_count = before_count - len(removals) + len(additions)
                     else:
-                        after_count, costs["after_source_audit"] = measure(lambda: audit(layout, changed_root, after_inventory))
-                        old_count, costs["old_root_source_audit"] = measure(lambda: audit(layout, root, before_inventory))
+                        after_count, costs["after_source_audit"] = measure_audit(layout, changed_root, after_inventory)
+                        old_count, costs["old_root_source_audit"] = measure_audit(layout, root, before_inventory)
                         self.assertEqual(old_count, before_count)
                     self.assertEqual(after_count, before_count - len(removals) + len(additions))
                     report(8, 1, 3)
@@ -879,7 +897,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                         verified_counts = {}
                         report(9, 0, 4)
                         for audit_number, (saved_root, inventory, saved_cut, expected_count) in enumerate(all_roots, 1):
-                            count, audit_cost = measure(lambda: audit(layout, saved_root, inventory))
+                            count, audit_cost = measure_audit(layout, saved_root, inventory)
                             self.assertEqual(count, expected_count)
                             verified_counts[saved_cut] = count
                             post_update_cut_audits.append({"source_cut": saved_cut, "memberships": count,
@@ -1911,7 +1929,7 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
             "No Store is constructed, published, checkpointed or copied. Temporary-directory setup, source projection and candidate phases are separate; zero copy counters describe absent operations.",
             "Variants1/3/4/5 are inline, oversized-exact, oversized-compact and compact with bounded small posting leaves inside directory values. Fresh per-mode databases use identical source inventories; no unconditional-sharing arm.",
             "Unrelated sorts before used in both canonical projections. Equal-length correction, later append and deliberate pre-run insertion separate source rekey, field-length change and absolute-position translation.",
-            "Every root is independently source-audited after all updates. Current/retained and root/delegated searches verify exact reference, digest, origin, selection metadata and substring results with advancing pages.",
+            "Every root is independently source-audited after all updates. Audit components separate source derivation/sort, ordered source-plus-graph comparison and cleanup, not pure graph IO. Both scopes/projections retain exact reference, digest, origin, selection metadata and substring results with advancing pages.",
             "Qualifications and unchanged treatment/context fields are exact source assertions; index membership never replaces source authority or mathematical validity.",
             "Position census counts current lexical memberships, offsets and canonical absolute-vector bytes, not unique vectors or physical allocations. Equality and nonzero constant translation are distinct.",
             "The compact codec changes only lossless representation and still reconstructs complete positions. Sparse/tiny/grammar/corruption checks belong to the existing codec test owner, not this cost fixture.",
