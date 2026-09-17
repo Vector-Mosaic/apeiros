@@ -1729,84 +1729,197 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
         except sqlite3.IntegrityError as exc:
             raise IndexIntegrityError("experimental duplicate actual audit membership") from exc
 
+    def _audit_occurrences(self, root, scratch):
+        """ONE complete structural traversal for both audit representations.
+
+        Consumers validate each yielded occurrence's lexical meaning. Neither
+        public adapter returns success before exhausting the inverse checks.
+        Ordinary rows remain in scratch; lexical Postings are not required here.
+        """
+        scratch.execute("CREATE TABLE occurrence_audit (role TEXT, key_sort BLOB, key_json TEXT, value_json TEXT, "
+                        "PRIMARY KEY(role,key_sort)) WITHOUT ROWID")
+
+        def expected_row(role, key, value):
+            try:
+                scratch.execute("INSERT INTO occurrence_audit VALUES (?,?,?,?)", (role,
+                    index_module._tuple_sort_key(key), canonical_json_bytes(key).decode("utf-8"),
+                    canonical_json_bytes(value).decode("utf-8")))
+            except sqlite3.IntegrityError as exc:
+                raise IndexIntegrityError("experimental duplicate audit " + role) from exc
+
+        def expected_rows(role):
+            with closing(scratch.execute("SELECT key_json,value_json FROM occurrence_audit WHERE role=? ORDER BY key_sort",
+                                         (role,))) as cursor:
+                for key, value in cursor:
+                    yield key.encode("utf-8"), value.encode("utf-8")
+
+        def compare(role, actual):
+            with closing(expected_rows(role)) as wanted, closing(actual) as observed:
+                for left, right in zip_longest(wanted, observed):
+                    if left != right:
+                        raise IndexIntegrityError("experimental " + role + " inverse/field-map relation differs")
+
+        roots = self._roots(root)
+        with closing(super().iter_entries(roots["ordinary"])) as ordinary:
+            for directory, posting in ordinary:
+                if directory[0] not in {"owner_inventory", "current_field_presence"}:
+                    # Otherwise a rehashed lexical fact moved out of its
+                    # map/inverse could preserve source equality but hide
+                    # from queries. Ordinary storage is not an escape path.
+                    raise IndexIntegrityError("experimental ordinary root has a lexical membership")
+                self._audit_actual_row(scratch, directory, posting)
+                if directory[0] == "owner_inventory":
+                    expected_row("observed_inventory", self._owner(directory, posting.key) + (posting.key[2], directory[3]), {})
+        last_owner, prior_presence = None, set()
+        with closing(self._items(roots["occurrences"], self._scope("occurrences"))) as occurrences:
+            for identity, binding in occurrences:
+                prepared = self._prepared_occurrence(identity, binding)
+                owner = identity[:-1]
+                if owner != last_owner:
+                    last_owner, prior_presence = owner, set()
+                facts, selections = prepared.facts, []
+                for selected, flag in (("current_at_cut", "current"), ("retained_history", "retained")):
+                    if binding[flag]:
+                        expected_row("inventory", identity + (selected,), {})
+                        self._inventory_at(roots, prepared, selected)
+                        selections.append(selected)
+                yield prepared, tuple(selections)
+                if binding["current"]:
+                    expected_row("heads", owner, {"revision": identity[-1]})
+                    for field, gram in facts:
+                        expected_row("current", owner[:4] + (field, gram, owner[4]), {"present": True})
+                if binding["retained"]:
+                    for field, gram in prior_presence ^ facts.keys():
+                        expected_row("events", owner[:4] + (field, gram, owner[4], identity[-1]),
+                                     {"present": (field, gram) in facts})
+                    prior_presence = set(facts)
+                # No previous map's bodies survive into the next source
+                # outside the existing bounded operation cache.
+                del prepared, facts
+        compare("inventory", expected_rows("observed_inventory"))
+        for name in ("heads", "current", "events"):
+            with closing(self._items(roots[name], self._scope(name))) as actual:
+                # Canonical bytes distinguish 1/true in keys AND values;
+                # dictionary/Python equality cannot provide that check.
+                compare(name, ((canonical_json_bytes(key), canonical_json_bytes(value)) for key, value in actual))
+
     def iter_entries(self, root):
-        # Audit from maps, NOT from inverse query results. Private disk rows
-        # replace full-history collections; one decoded map/vector and the
-        # previous owner's presence support remain explicitly materialized.
+        # Preserve the complete logical iterator for its existing consumers.
+        # All internal relations are checked before the first outward row.
         with self._operation(), index_module._SortedEntries((), integrity_error=IndexIntegrityError) as ordered:
             scratch = ordered._database()
-            scratch.execute("CREATE TABLE occurrence_audit (role TEXT, key_sort BLOB, key_json TEXT, value_json TEXT, "
-                            "PRIMARY KEY(role,key_sort)) WITHOUT ROWID")
-
-            def expected_row(role, key, value):
-                try:
-                    scratch.execute("INSERT INTO occurrence_audit VALUES (?,?,?,?)", (role,
-                        index_module._tuple_sort_key(key), canonical_json_bytes(key).decode("utf-8"),
-                        canonical_json_bytes(value).decode("utf-8")))
-                except sqlite3.IntegrityError as exc:
-                    raise IndexIntegrityError("experimental duplicate audit " + role) from exc
-
-            def expected_rows(role):
-                with closing(scratch.execute("SELECT key_json,value_json FROM occurrence_audit WHERE role=? ORDER BY key_sort",
-                                             (role,))) as cursor:
-                    for key, value in cursor:
-                        yield key.encode("utf-8"), value.encode("utf-8")
-
-            def compare(role, actual):
-                with closing(expected_rows(role)) as wanted, closing(actual) as observed:
-                    for left, right in zip_longest(wanted, observed):
-                        if left != right:
-                            raise IndexIntegrityError("experimental " + role + " inverse/field-map relation differs")
-
-            roots = self._roots(root)
-            with closing(super().iter_entries(roots["ordinary"])) as ordinary:
-                for directory, posting in ordinary:
-                    if directory[0] not in {"owner_inventory", "current_field_presence"}:
-                        # Otherwise a rehashed lexical fact moved out of its
-                        # map/inverse could preserve source equality but hide
-                        # from queries. Ordinary storage is not an escape path.
-                        raise IndexIntegrityError("experimental ordinary root has a lexical membership")
-                    self._audit_actual_row(scratch, directory, posting)
-                    if directory[0] == "owner_inventory":
-                        expected_row("observed_inventory", self._owner(directory, posting.key) + (posting.key[2], directory[3]), {})
-            last_owner, prior_presence = None, set()
-            with closing(self._items(roots["occurrences"], self._scope("occurrences"))) as occurrences:
-                for identity, binding in occurrences:
-                    prepared = self._prepared_occurrence(identity, binding)
-                    owner = identity[:-1]
-                    if owner != last_owner:
-                        last_owner, prior_presence = owner, set()
-                    facts, selections = prepared.facts, []
-                    for selected, flag in (("current_at_cut", "current"), ("retained_history", "retained")):
-                        if binding[flag]:
-                            expected_row("inventory", identity + (selected,), {})
-                            self._inventory_at(roots, prepared, selected)
-                            selections.append(selected)
+            with closing(self._audit_occurrences(root, scratch)) as occurrences:
+                for prepared, selections in occurrences:
                     for directory, posting in self._logical_scopes(prepared, selections):
                         self._audit_actual_row(scratch, directory, posting)
-                    if binding["current"]:
-                        expected_row("heads", owner, {"revision": identity[-1]})
-                        for field, gram in facts:
-                            expected_row("current", owner[:4] + (field, gram, owner[4]), {"present": True})
-                    if binding["retained"]:
-                        for field, gram in prior_presence ^ facts.keys():
-                            expected_row("events", owner[:4] + (field, gram, owner[4], identity[-1]),
-                                         {"present": (field, gram) in facts})
-                        prior_presence = set(facts)
-                    # No previous map's bodies survive into the next source
-                    # outside the existing bounded operation cache.
-                    del prepared, facts
-            compare("inventory", expected_rows("observed_inventory"))
-            for name in ("heads", "current", "events"):
-                with closing(self._items(roots[name], self._scope(name))) as actual:
-                    # Canonical bytes distinguish 1/true in keys AND values;
-                    # dictionary/Python equality cannot provide that check.
-                    compare(name, ((canonical_json_bytes(key), canonical_json_bytes(value)) for key, value in actual))
-            # All internal relations are checked before the first outward row.
-            # The caller still independently compares these actual rows with
-            # authenticated SOURCE derivation; these are not its expected set.
+                    del prepared
             with closing(ordered.iter_entries()) as actual:
                 yield from actual
+
+    def audit_sources(self, root, inventory, components=None):
+        """Compare fresh SOURCE meaning, without expanding lexical Postings.
+
+        Scratch holds qualified source text/descriptors, not an all-history
+        Python inventory. One actual map, one expected field's grams and the
+        existing bounded LRU remain materialized. Sources are authenticated by
+        the caller; synthetic fixture cuts gain no Store custody claim here.
+        """
+        from research_core.owner_content_access import source_descriptor_entries
+
+        started = time.perf_counter()
+        with self._operation(), index_module._SortedEntries((), integrity_error=IndexIntegrityError) as ordered:
+            scratch = ordered._database()
+            scratch.execute("CREATE TABLE source_audit_expected (identity_sort BLOB PRIMARY KEY, source_json TEXT, "
+                            "fields_json TEXT, inventory_json TEXT, is_current INTEGER, is_retained INTEGER, seen INTEGER) WITHOUT ROWID")
+            scratch.execute("CREATE TABLE source_audit_ordinary (directory_sort BLOB, posting_sort BLOB, value_json TEXT, "
+                            "PRIMARY KEY(directory_sort,posting_sort)) WITHOUT ROWID")
+            for selected, source in inventory:
+                for directory, posting in source_descriptor_entries(source, selected):
+                    key = (index_module._tuple_sort_key(directory), index_module._tuple_sort_key(posting.key))
+                    encoded = posting._canonical_bytes().decode("utf-8")
+                    previous = scratch.execute("SELECT value_json FROM source_audit_ordinary "
+                                               "WHERE directory_sort=? AND posting_sort=?", key).fetchone()
+                    if previous is None:
+                        scratch.execute("INSERT INTO source_audit_ordinary VALUES (?,?,?)", (*key, encoded))
+                    elif previous[0] != encoded:
+                        raise IndexIntegrityError("experimental source audit has conflicting descriptor membership")
+                    if directory[0] != "owner_inventory":
+                        continue  # Presence is once per source, NOT per variant.
+                    identity = self._owner(directory, posting.key) + (posting.key[2],)
+                    identity_sort = index_module._tuple_sort_key(identity)
+                    source_json = canonical_json_bytes(self._source_value(posting.to_mapping(), inventory=True)).decode("utf-8")
+                    # Casefolded text is a lossless normalization for this
+                    # lexical relation; raw case differences were never keys.
+                    fields_json = canonical_json_bytes({name: text.casefold()
+                        for name, text in source.fields[directory[4]].items()}).decode("utf-8")
+                    flags = (int(selected == "current_at_cut"), int(selected == "retained_history"))
+                    previous = scratch.execute("SELECT source_json,fields_json,inventory_json FROM source_audit_expected WHERE identity_sort=?",
+                                               (identity_sort,)).fetchone()
+                    if previous is None:
+                        scratch.execute("INSERT INTO source_audit_expected VALUES (?,?,?,?,?,?,0)",
+                                        (identity_sort, source_json, fields_json, encoded, *flags))
+                    elif previous != (source_json, fields_json, encoded):
+                        raise IndexIntegrityError("experimental source audit occurrence qualifications differ")
+                    else:
+                        scratch.execute("UPDATE source_audit_expected SET is_current=MAX(is_current,?),is_retained=MAX(is_retained,?) "
+                                        "WHERE identity_sort=?", (*flags, identity_sort))
+            prepared_at = time.perf_counter()
+            count = 0
+            with closing(self._audit_occurrences(root, scratch)) as occurrences:
+                for prepared, selections in occurrences:
+                    identity, binding = prepared.identity, prepared.value
+                    identity_sort = index_module._tuple_sort_key(identity)
+                    expected = scratch.execute("SELECT source_json,fields_json,is_current,is_retained,seen "
+                        "FROM source_audit_expected WHERE identity_sort=?", (identity_sort,)).fetchone()
+                    if expected is None or expected[4]:
+                        raise IndexIntegrityError("experimental source audit has an extra or repeated occurrence")
+                    source_json, fields_json, current, retained, _seen = expected
+                    if (canonical_json_bytes(prepared.source).decode("utf-8") != source_json
+                            or (int(binding["current"]), int(binding["retained"])) != (current, retained)):
+                        raise IndexIntegrityError("experimental source audit occurrence qualifications differ")
+                    expected_lengths, lexical_count = {}, 0
+                    fields = index_module.loads_strict_json_object(fields_json)
+                    for field, length, grams in index_module._field_gram_positions(fields):
+                        if grams:
+                            expected_lengths[field] = length
+                        for gram, wanted in grams.items():
+                            directory = ("lexical", identity[0], identity[1], selections[0], identity[2], identity[3], field, gram)
+                            index_module._validate_directory_key(directory)
+                            payload = prepared.facts.get((field, gram))
+                            if payload is None:
+                                raise IndexIntegrityError("experimental source audit omitted a source gram")
+                            positions = self._vector_positions(payload, directory, length)
+                            # Exact SOURCE equality also proves the absolute
+                            # codec's order/bounds; its decoder alone does not.
+                            if (not isinstance(positions, list) or len(positions) != len(wanted)
+                                    or any(type(found) is not int or found != required
+                                           for found, required in zip(positions, wanted))):
+                                raise IndexIntegrityError("experimental source audit positions differ")
+                            lexical_count += 1
+                        positions = wanted = payload = None
+                        del grams
+                    if (lexical_count != len(prepared.facts)
+                            or canonical_json_bytes(binding["lengths"]) != canonical_json_bytes(expected_lengths)):
+                        raise IndexIntegrityError("experimental source audit field coverage differs")
+                    count += lexical_count * len(selections)
+                    scratch.execute("UPDATE source_audit_expected SET seen=1 WHERE identity_sort=?", (identity_sort,))
+                    del prepared, fields
+            if scratch.execute("SELECT 1 FROM source_audit_expected WHERE seen=0 LIMIT 1").fetchone() is not None:
+                raise IndexIntegrityError("experimental source audit omitted an eligible occurrence")
+            with closing(scratch.execute("SELECT directory_sort,posting_sort,value_json FROM source_audit_ordinary "
+                                         "ORDER BY directory_sort,posting_sort")) as expected:
+                with closing(scratch.execute("SELECT directory_sort,posting_sort,value_json FROM entries "
+                                             "ORDER BY directory_sort,posting_sort")) as actual:
+                    for wanted, observed in zip_longest(expected, actual):
+                        if wanted != observed:
+                            raise IndexIntegrityError("experimental source audit ordinary relation differs")
+                        count += 1
+            compared_at = time.perf_counter()
+        if components is not None:
+            components.update(source_derivation_and_sort_seconds=prepared_at - started,
+                ordered_source_graph_comparison_seconds=compared_at - prepared_at,
+                scratch_cleanup_seconds=time.perf_counter() - compared_at)
+        return count
 
 
 class _LayoutSearchDiscriminator:
@@ -2004,37 +2117,45 @@ def _measure_layout(testcase, packed, ranges, action, *, classify=False):
 class OwnerContentIndexTests(unittest.TestCase):
     """Private access-graph checks, not Store publication or source-custody proof."""
 
-    def _occurrence_audit_oracles(self, experiment, root, source_entries):
+    def _occurrence_audit_oracles(self, experiment, root, source_entries, inventory):
         connection = experiment.packed.connection
 
-        def audit_read_only(selected_root, *, error=None, early_close=False):
-            opened, original_enter = [], index_module._SortedEntries.__enter__
+        def audit_read_only(selected_root, *, error=None, early_close=False, sources=None, source_only=False):
+            for source_shaped in ((True,) if source_only else (False, True)):
+                opened, original_enter = [], index_module._SortedEntries.__enter__
 
-            def record_open(sorter):
-                result = original_enter(sorter)
-                opened.append((sorter, Path(sorter._directory.name)))
-                return result
+                def record_open(sorter):
+                    result = original_enter(sorter)
+                    opened.append((sorter, Path(sorter._directory.name)))
+                    return result
 
-            before = connection.total_changes
-            with mock.patch.object(index_module._SortedEntries, "__enter__", new=record_open):
-                if error is not None:
-                    with self.assertRaisesRegex((IndexIntegrityError, RuntimeError), error):
-                        tuple(experiment.iter_entries(selected_root))
-                elif early_close:
-                    iterator = experiment.iter_entries(selected_root)
-                    self.assertIsNotNone(next(iterator))
-                    self.assertEqual(len(opened), 1)
-                    self.assertTrue(opened[0][1].exists())
-                    iterator.close()
-                else:
-                    tuple(experiment.iter_entries(selected_root))
-            self.assertEqual(connection.total_changes, before)
-            self.assertEqual(len(opened), 1)
-            for sorter, path in opened:
-                self.assertIsNone(sorter._connection)
-                self.assertIsNone(sorter._directory)
-                self.assertFalse(path.exists())
-            self.assertEqual((experiment._depth, experiment._cache, experiment._pending), (0, {}, {}))
+                def run():
+                    if source_shaped:
+                        return experiment.audit_sources(selected_root, inventory if sources is None else sources)
+                    return tuple(experiment.iter_entries(selected_root))
+
+                before = connection.total_changes
+                with mock.patch.object(index_module._SortedEntries, "__enter__", new=record_open):
+                    if error is not None:
+                        with self.assertRaisesRegex((ValueError, RuntimeError), error):
+                            run()
+                    elif early_close and not source_shaped:
+                        iterator = experiment.iter_entries(selected_root)
+                        self.assertIsNotNone(next(iterator))
+                        self.assertEqual(len(opened), 1)
+                        self.assertTrue(opened[0][1].exists())
+                        iterator.close()
+                    else:
+                        result = run()
+                        if source_shaped:
+                            self.assertEqual(result, len(source_entries))
+                self.assertEqual(connection.total_changes, before)
+                self.assertEqual(len(opened), 1)
+                for sorter, path in opened:
+                    self.assertIsNone(sorter._connection)
+                    self.assertIsNone(sorter._directory)
+                    self.assertFalse(path.exists())
+                self.assertEqual((experiment._depth, experiment._cache, experiment._pending), (0, {}, {}))
 
         lexical = next(entry for entry in source_entries
             if entry[0][0] == "lexical" and entry[0][3:5] == ("current_at_cut", "root")
@@ -2110,18 +2231,109 @@ class OwnerContentIndexTests(unittest.TestCase):
             connection.execute("ROLLBACK TO audit_scalar_fault")
             connection.execute("RELEASE audit_scalar_fault")
         audit_read_only(root, early_close=True)
-        original_logical = experiment._logical_scopes
+        original_occurrences = experiment._audit_occurrences
 
-        def interrupted_logical(*args):
-            with closing(original_logical(*args)) as rows:
+        def interrupted_occurrences(*args):
+            with closing(original_occurrences(*args)) as rows:
                 yield next(rows)
                 raise RuntimeError("injected audit reconstruction failure")
 
-        with mock.patch.object(experiment, "_logical_scopes", new=interrupted_logical):
+        with mock.patch.object(experiment, "_audit_occurrences", new=interrupted_occurrences):
             audit_read_only(root, error="audit reconstruction failure")
+
+        # Fresh expectations come from SOURCE, never the stored map or a
+        # builder-prepared digest. Exact duplicate source input may coalesce;
+        # missing, extra, conflicting and same-digest/different-text input may not.
+        audit_read_only(root, sources=inventory + inventory, source_only=True)
+        audit_read_only(root, sources=inventory[:-1], source_only=True, error="source audit")
+        selected_source = inventory[0][1]
+        extra_source = replace(selected_source, identity="context.occurrence.absent")
+        audit_read_only(root, sources=inventory + (("retained_history", extra_source),),
+                        source_only=True, error="omitted an eligible occurrence")
+        for changed_source in (
+                replace(selected_source, selected_at_commit=99),
+                replace(selected_source, fields={variant: {**fields, "content": "xb c"}
+                    for variant, fields in selected_source.fields.items()})):
+            changed_inventory = tuple((scope, changed_source if item == selected_source else item)
+                                      for scope, item in inventory)
+            audit_read_only(root, sources=changed_inventory, source_only=True, error="source audit")
+        conflicting = inventory + (("retained_history", replace(selected_source, selected_at_commit=99)),)
+        audit_read_only(root, sources=conflicting, source_only=True, error="conflicting|qualifications")
+
+        original_row, original_grams = experiment._audit_actual_row, index_module._field_gram_positions
+        derivations = []
+
+        def nonlexical_row(scratch, directory, posting):
+            self.assertNotEqual(directory[0], "lexical")
+            return original_row(scratch, directory, posting)
+
+        def counted_grams(fields):
+            derivations.append(1)
+            yield from original_grams(fields)
+
+        with (mock.patch.object(experiment, "_logical_scopes", side_effect=AssertionError("expanded lexical audit")),
+              mock.patch.object(experiment, "_audit_actual_row", new=nonlexical_row),
+              mock.patch.object(index_module, "_field_gram_positions", new=counted_grams)):
+            audit_read_only(root, source_only=True)
+        self.assertEqual(len(derivations), len({(item.project_id, item.mission_id, variant,
+            item.kind, item.identity, item.revision) for _scope, item in inventory for variant in item.fields}))
+
+        # Rehashed malformed positions include True at the otherwise valid
+        # integer position 1; Python equality alone would incorrectly pass it.
+        for malformed in ({"positions": [True]}, {"positions": [1, 1]}, {"positions": [4]},
+                          {"first": 1, "count": 2, "gaps": [[0, 1]]}):
+            connection.execute("SAVEPOINT audit_position_fault")
+            try:
+                with experiment._operation():
+                    roots = experiment._roots(root)
+                    binding = experiment._get(roots["occurrences"], experiment._scope("occurrences"), identity)
+                    field_key = ("content", "b")
+                    before = experiment._get(binding["map"], experiment._map_scope(owner), field_key)
+                    self.assertEqual(experiment._vector_positions(before, directory[:6] + field_key, 4), [1])
+                    altered_map = experiment._edit(binding["map"], experiment._map_scope(owner), {field_key: (before, malformed)})
+                    altered = experiment._edit(roots["occurrences"], experiment._scope("occurrences"),
+                                              {identity: (binding, {**binding, "map": altered_map})})
+                    broken = experiment._commit(experiment._edit(root, experiment._ROOT,
+                        {("occurrences",): (roots["occurrences"], altered)}))
+                audit_read_only(broken, error="position|invalid|bound")
+            finally:
+                connection.execute("ROLLBACK TO audit_position_fault")
+                connection.execute("RELEASE audit_position_fault")
+
+        for fault in ("inventory", "source", "scope"):
+            connection.execute("SAVEPOINT audit_qualification_fault")
+            try:
+                with experiment._operation():
+                    roots = experiment._roots(root)
+                    binding = experiment._get(roots["occurrences"], experiment._scope("occurrences"), identity)
+                    if fault == "inventory":
+                        inventory_directory = ("owner_inventory", *owner[:2], "current_at_cut", *owner[2:4])
+                        inventory_posting = _MultiwayRangeDiscriminator.posting(
+                            experiment, roots["ordinary"], inventory_directory, posting.key)
+                        self.assertIsNotNone(inventory_posting)
+                        altered = _MultiwayRangeDiscriminator.replace_source(experiment, roots["ordinary"],
+                            ((inventory_directory, inventory_posting),), ())
+                        change = {("ordinary",): (roots["ordinary"], altered)}
+                    else:
+                        if fault == "source":
+                            malformed_source = {**experiment._binding(binding, identity), "source_origin_commit": True}
+                            source_digest = experiment._factor({**malformed_source, "positions": [], "field_length": None})["source"]
+                            altered_binding = {**binding, "source": source_digest}
+                        else:
+                            altered_binding = {**binding, "current": 1}
+                        altered = experiment._edit(roots["occurrences"], experiment._scope("occurrences"),
+                                                  {identity: (binding, altered_binding)})
+                        change = {("occurrences",): (roots["occurrences"], altered)}
+                    broken = experiment._commit(experiment._edit(root, experiment._ROOT, change))
+                audit_read_only(broken, error="inventory|qualifications|binding")
+            finally:
+                connection.execute("ROLLBACK TO audit_qualification_fault")
+                connection.execute("RELEASE audit_qualification_fault")
         return {"ordinary_duplicate_rejected": 1, "ordinary_substitution_rejected": 1,
                 "equal_actual_duplicate_rejected": 1, "canonical_scalar_types_verified": 1,
-                "early_close_and_error_cleanup_verified": 1, "target_read_only_verified": 1}
+                "early_close_and_error_cleanup_verified": 1, "target_read_only_verified": 1,
+                "source_inventory_and_qualifications_verified": 1, "strict_source_positions_verified": 1,
+                "source_audit_avoids_lexical_posting_expansion": 1, "source_derivations_per_occurrence": len(derivations)}
 
     def _occurrence_comparison(self):
         from research_core.owner_content_access import SourceProjection, capture_source_projections, source_entries
@@ -2136,9 +2348,13 @@ class OwnerContentIndexTests(unittest.TestCase):
                 {"root": fields, "delegated": {**fields, "content": "delegated: " + content}},
                 selected_at_commit=revision)
 
+        def qualified_sources(current, retained):
+            return tuple((selected, item) for selected, sources in (("current_at_cut", current), ("retained_history", retained))
+                         for item in sources)
+
         def all_entries(current, retained):
-            return tuple(entry for selected, sources in (("current_at_cut", current), ("retained_history", retained))
-                         for item in sources for entry in source_entries(item, selected))
+            return tuple(entry for selected, item in qualified_sources(current, retained)
+                         for entry in source_entries(item, selected))
 
         initial = [source(ordinal, 2, (f"abcde Straße common owner {ordinal}; " + "a" * 256)[:256]) for ordinal in range(8)]
         # Exact 256-codepoint accounts; lexical diversity is not inferred from
@@ -2159,10 +2375,12 @@ class OwnerContentIndexTests(unittest.TestCase):
             cuts.append((tuple(current), tuple(retained)))
         expected = [all_entries(*cut) for cut in cuts]
 
-        def assert_relation(experiment, root, entries):
+        def assert_relation(experiment, root, entries, inventory=None):
             wanted = sorted((directory, posting.key, posting._canonical_bytes()) for directory, posting in entries)
             actual = [(directory, posting.key, posting._canonical_bytes()) for directory, posting in experiment.iter_entries(root)]
             self.assertEqual(actual, wanted)
+            if inventory is not None:
+                self.assertEqual(experiment.audit_sources(root, inventory), len(wanted))
 
         query_specs = [(selected, variant, query) for selected, variant in (
             ("current_at_cut", "root"), ("retained_history", "delegated"))
@@ -2249,6 +2467,12 @@ class OwnerContentIndexTests(unittest.TestCase):
                     updates.append(cost)
                 _, audit_cost = measure(lambda: [assert_relation(experiment, old_root, entries)
                     for old_root, entries in zip(roots, expected)])
+                source_audit_cost = None
+                if mode == 6:
+                    def source_audits():
+                        for old_root, cut, entries in zip(roots, cuts, expected):
+                            self.assertEqual(experiment.audit_sources(old_root, qualified_sources(*cut)), len(entries))
+                    _, source_audit_cost = measure(source_audits)
                 query_results, query_cost = measure(lambda: [query(experiment, root, cuts[-1], *spec) for spec in query_specs])
                 old_page = query(experiment, roots[0], cuts[0], "retained_history", "root", "abcde")
                 retained_objects, retained_bytes = _layout_totals(connection)
@@ -2271,6 +2495,7 @@ class OwnerContentIndexTests(unittest.TestCase):
 
                     small_old, small_empty, small_new = small_source(2, "ab"), small_source(5, ""), small_source(10, "ab c")
                     small_entries = all_entries((small_new,), (small_old, small_empty, small_new))
+                    small_inventory = qualified_sources((small_new,), (small_old, small_empty, small_new))
                     connection.execute("SAVEPOINT bootstrap_equivalence")
                     try:
                         with index_module._SortedEntries(small_entries, integrity_error=IndexIntegrityError) as ordered:
@@ -2282,11 +2507,11 @@ class OwnerContentIndexTests(unittest.TestCase):
                             empty_root = experiment._tree(experiment._ROOT, [((name,), empty_roots[name]) for name in experiment._NAMES])
                             delta_root = experiment.replace_source(empty_root, (), small_entries)
                             experiment._commit(delta_root)
-                        assert_relation(experiment, bulk_root, small_entries)
-                        assert_relation(experiment, delta_root, small_entries)
+                        assert_relation(experiment, bulk_root, small_entries, small_inventory)
+                        assert_relation(experiment, delta_root, small_entries, small_inventory)
                         query(experiment, bulk_root, ((small_new,), (small_old, small_empty, small_new)),
                               "retained_history", "root", "ab")
-                        audit_guards = self._occurrence_audit_oracles(experiment, bulk_root, small_entries)
+                        audit_guards = self._occurrence_audit_oracles(experiment, bulk_root, small_entries, small_inventory)
                     finally:
                         connection.execute("ROLLBACK TO bootstrap_equivalence")
                         connection.execute("RELEASE bootstrap_equivalence")
@@ -2488,7 +2713,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                         self.assertEqual(binding_before["map"], binding_after["map"])
                         self.assertNotEqual(binding_before["source"], binding_after["source"])
                     adjusted = tuple(selected if item == initial[3] else item for item in retained)
-                    assert_relation(experiment, metadata_root, all_entries(current, adjusted))
+                    assert_relation(experiment, metadata_root, all_entries(current, adjusted), qualified_sources(current, adjusted))
                     middle = source(3, 9, "abcde qzx wrong positional abc--bcd--cde")
                     middle_root = experiment.replace_source(metadata_root, (), tuple(source_entries(middle, "retained_history")))
                     with experiment._operation():
@@ -2501,7 +2726,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                                          {"present": False})
                         self.assertIsNone(experiment._get(new_events, experiment._scope("events"), boundary + (11,)))
                     middle_cut = (tuple(current), adjusted + (middle,))
-                    assert_relation(experiment, middle_root, all_entries(*middle_cut))
+                    assert_relation(experiment, middle_root, all_entries(*middle_cut), qualified_sources(*middle_cut))
                     query(experiment, middle_root, middle_cut, "retained_history", "root", "abcde")
                     prefix = ("lexical", PROJECT, MISSION, "retained_history", "root", "context", "content")
                     # The positive 'a' interval starts at revision 2. Resuming
@@ -2516,7 +2741,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                     decoy_root = experiment.replace_source(middle_root, (), tuple(source_entries(decoy, "retained_history")))
                     decoy_cut = (tuple(current), middle_cut[1] + (decoy,))
                     query(experiment, decoy_root, decoy_cut, "retained_history", "root", "abcde")
-                    assert_relation(experiment, decoy_root, all_entries(*decoy_cut))
+                    assert_relation(experiment, decoy_root, all_entries(*decoy_cut), qualified_sources(*decoy_cut))
 
                     # An inventory-only occurrence is a real absence boundary,
                     # not a missing source. Reappearance and removal of an
@@ -2530,23 +2755,24 @@ class OwnerContentIndexTests(unittest.TestCase):
                     empty_root = experiment.replace_source(root, tuple(source_entries(current[3], "current_at_cut")),
                         tuple(chain(source_entries(empty, "current_at_cut"), source_entries(empty, "retained_history"))))
                     empty_current = tuple(empty if item == current[3] else item for item in current)
-                    assert_relation(experiment, empty_root, all_entries(empty_current, (*retained, empty)))
+                    assert_relation(experiment, empty_root, all_entries(empty_current, (*retained, empty)),
+                                    qualified_sources(empty_current, (*retained, empty)))
                     restored = source(3, 31, "abcde qzx")
                     restored_root = experiment.replace_source(empty_root, tuple(source_entries(empty, "current_at_cut")),
                         tuple(chain(source_entries(restored, "current_at_cut"), source_entries(restored, "retained_history"))))
                     restored_current = tuple(restored if item == empty else item for item in empty_current)
                     restored_cut = (restored_current, (*retained, empty, restored))
-                    assert_relation(experiment, restored_root, all_entries(*restored_cut))
+                    assert_relation(experiment, restored_root, all_entries(*restored_cut), qualified_sources(*restored_cut))
                     query(experiment, restored_root, restored_cut, "retained_history", "root", "abcde")
                     removed_middle_root = experiment.replace_source(middle_root,
                         tuple(source_entries(middle, "retained_history")), ())
-                    assert_relation(experiment, removed_middle_root, all_entries(current, adjusted))
+                    assert_relation(experiment, removed_middle_root, all_entries(current, adjusted), qualified_sources(current, adjusted))
                     retired = replace(restored, retired_at_commit=35)
                     retired_root = experiment.replace_source(restored_root,
                         tuple(chain(source_entries(restored, "current_at_cut"), source_entries(restored, "retained_history"))),
                         tuple(source_entries(retired, "retained_history")))
                     retired_cut = (tuple(item for item in restored_current if item != restored), (*retained, empty, retired))
-                    assert_relation(experiment, retired_root, all_entries(*retired_cut))
+                    assert_relation(experiment, retired_root, all_entries(*retired_cut), qualified_sources(*retired_cut))
                     query(experiment, retired_root, retired_cut, "current_at_cut", "root", "qzx")
 
                     original_items, original_node = experiment._items, experiment._node
@@ -2603,8 +2829,15 @@ class OwnerContentIndexTests(unittest.TestCase):
                         self.assertEqual(page[0].source_origin_commit, 2)
                         self.assertEqual(page[0].origin_commit, 2 if variant == "delegated" else 9)
                         self.assertEqual(page[0].metadata["reference"]["revision"], 0)
-                    assert_relation(experiment, capture_root, expected[-1] + all_entries(captures, captures))
-                    assert_relation(experiment, capture_changed, expected[-1] + all_entries((captures[0], newer), (*captures, newer)))
+                    assert_relation(experiment, capture_root, expected[-1] + all_entries(captures, captures),
+                                    qualified_sources(*cuts[-1]) + qualified_sources(captures, captures))
+                    assert_relation(experiment, capture_changed, expected[-1] + all_entries((captures[0], newer), (*captures, newer)),
+                                    qualified_sources(*cuts[-1]) + qualified_sources((captures[0], newer), (*captures, newer)))
+                    wrong_descriptor = replace(newer, inventory_metadata={"capture_descriptor":
+                        {**newer.inventory_metadata["capture_descriptor"], "pending_state": "current_pending"}})
+                    with self.assertRaisesRegex(IndexIntegrityError, "ordinary relation"):
+                        experiment.audit_sources(capture_changed, qualified_sources(*cuts[-1]) +
+                            qualified_sources((captures[0], wrong_descriptor), (*captures, wrong_descriptor)))
 
                     # Missing/corrupt routed descendants must fail on the NEXT
                     # request, after the previous operation cache was cleared.
@@ -2623,6 +2856,8 @@ class OwnerContentIndexTests(unittest.TestCase):
                                     connection.execute("UPDATE packed_posting_experiment SET body='{}' WHERE digest=?", (digest,))
                                 with self.assertRaises(IndexIntegrityError):
                                     experiment.posting(root, directory, ("context", current[3].identity, 20))
+                                with self.assertRaises(IndexIntegrityError):
+                                    experiment.audit_sources(root, qualified_sources(*cuts[-1]))
                                 self.assertEqual((experiment._cache, experiment._pending, experiment._depth), ({}, {}, 0))
                             finally:
                                 connection.execute("ROLLBACK TO occurrence_damage")
@@ -2641,6 +2876,8 @@ class OwnerContentIndexTests(unittest.TestCase):
                                 {("events",): (bound_roots["events"], bad_events)}))
                         with self.assertRaisesRegex(IndexIntegrityError, "inverse/field-map"):
                             tuple(experiment.iter_entries(broken))
+                        with self.assertRaisesRegex(IndexIntegrityError, "inverse/field-map"):
+                            experiment.audit_sources(broken, qualified_sources(*cuts[-1]))
                     finally:
                         connection.execute("ROLLBACK TO missing_event")
                         connection.execute("RELEASE missing_event")
@@ -2656,6 +2893,8 @@ class OwnerContentIndexTests(unittest.TestCase):
                         with self.assertRaisesRegex(IndexIntegrityError, "positive event occurrence"):
                             tuple(experiment.search_field(broken, guarded_prefix, "qzx",
                                 after=("context", current[7].identity, 0)))
+                        with self.assertRaisesRegex(IndexIntegrityError, "inventory.*relation"):
+                            experiment.audit_sources(broken, qualified_sources(*cuts[-1]))
                         self.assertEqual((experiment._cache, experiment._pending, experiment._depth), ({}, {}, 0))
                     finally:
                         connection.execute("ROLLBACK TO missing_event_anchor")
@@ -2669,6 +2908,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                     iterator.close()
                     self.assertEqual((experiment._cache, experiment._pending, experiment._depth), ({}, {}, 0))
                     extra = {"noop": noop_cost, "metadata_update": metadata_cost, "reconstruction_reuse": reuse,
+                        "source_shaped_all_roots_audit": source_audit_cost,
                         "bootstrap_buffers": bootstrap_buffers, "audit_guards": audit_guards,
                         "event_preimage_order_and_absence_reads_verified": 1,
                         "seek_calls": seek_calls, "current_avoids_retained_events": 1,
@@ -5267,7 +5507,7 @@ class OwnerContentIndexTests(unittest.TestCase):
             "Nested variants 3/4/5 use fresh tables, matching4096-byte pages and the existing2048-position Posting plus alternating gaps;5 adds bounded inline posting leaves. Sorting is outside build. Earlier1024-byte measurements are not causal timing comparisons; old1024 growth/cache controls remain. These are not issued sources or Mission-scale qualification.",
             "Current production persist already writes only reachable final nodes; measurements do not attribute its node growth to writing intermediate ancestors.",
             "Selected-directory fixtures preserve growth/collapse/overflow and cleanup. One authenticated object record retains distinct basic/child proof states under the same limits. Per-page counters isolate within-page rereads; no cross-page cache or sibling-check relaxation.",
-            "Only explicit fixture deltas are supported. Nested occurrence modes4/6 compare fresh tables and complete source_entries groups for eight256-codepoint accounts, not Store custody or real Context projectors.6 shares the page writer, joins qualified occurrences and seeks presence events; audit spills full relations/inverses but retains one map and previous-owner presence. Source fixtures still materialize. Physical counts are not logical counts; rebalance cases are retained additions.",
+            "Occurrence modes4/6 use eight256-codepoint source fixtures, not Store custody.6 separately measures logical and source-shaped four-root audits. The latter spills source text/descriptors and inverse rows, retaining one actual map, one expected field gram map, source text and prior-owner presence plus the bounded LRU; no RSS claim. Both share structural verification. Source fixtures still materialize; physical counts are not logical counts. Rebalance cases are retained additions.",
             "Page bounds are payload JSON, not envelopes/RSS. Mode6 derived maps share the128-entry/2MiB LRU with summary/scope rechecks and over-budget refusal. Bootstrap spills rows/level frontiers and writes final pages transactionally; tail peaks are PER active frame, overflow can nest frames. One source group/largest value still materializes. Other builders/deltas remain materialized; audit disk sorting adds IO. Default envelopes are checked independently.",
             "Oversized values have authenticated chunk trees; arbitrary oversized routing keys, a streaming production builder and crash/restart behavior are not qualified.",
             "Mutations persist only reachable staged objects; occurrence bootstrap writes final pages under caller rollback, with no full pending graph. Its packed bulk shape may differ from prior incremental bootstrap. Direct-inline zero-staging and tree-path byte oracles remain; transient encodings are charged. Categories classify whole objects; compare totals. Vector chunks remain overflow. Transition costs use the existing object union.",

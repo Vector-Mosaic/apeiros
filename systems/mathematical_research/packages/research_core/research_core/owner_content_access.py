@@ -122,11 +122,10 @@ def _index(connection: sqlite3.Connection, descriptor: Mapping[str, Any] | None 
                              integrity_error=WorkspaceIntegrityError)
 
 
-def source_entries(source: SourceProjection, revision_scope: str) -> Iterator[Any]:
-    from .owner_content_index import entries_for_fields, entries_for_inventory, entries_for_presence
+def _source_common(source: SourceProjection, revision_scope: str) -> dict[str, Any]:
     if revision_scope not in {"retained_history", "current_at_cut"}:
         raise ValueError("unsupported owner-content revision scope")
-    common = dict(project_id=source.project_id, mission_id=source.mission_id,
+    return dict(project_id=source.project_id, mission_id=source.mission_id,
                   kind=source.kind, owner_id=source.identity, revision=source.revision,
                   reference=source.handle, payload_digest=source.payload_digest,
                   origin_commit=source.origin_commit,
@@ -134,13 +133,37 @@ def source_entries(source: SourceProjection, revision_scope: str) -> Iterator[An
                   metadata={"reference": source.reference,
                             "selected_at_commit": source.selected_at_commit,
                             "retired_at_commit": source.retired_at_commit})
-    for variant, fields in source.fields.items():
+
+
+def _source_descriptor_entries(source: SourceProjection, revision_scope: str,
+                               common: Mapping[str, Any]) -> Iterator[Any]:
+    from .owner_content_index import entries_for_inventory, entries_for_presence
+    for variant in source.fields:
         inventory_common = {**common, "metadata": {**common["metadata"], **dict(source.inventory_metadata)}}
         yield from entries_for_inventory(**inventory_common, revision_scope=revision_scope, variant=variant)
-        yield from entries_for_fields(**common, revision_scope=revision_scope,
-                                      variant=variant, fields=fields)
     if revision_scope == "current_at_cut" and current_checkpoint_fields(source.kind, source.document):
         yield from entries_for_presence(**{k: v for k, v in common.items() if k != "revision"}, document=source.document)
+
+
+def source_descriptor_entries(source: SourceProjection, revision_scope: str) -> Iterator[Any]:
+    """Validated nonlexical source relation, without expanding lexical postings.
+
+    Inventory retains all Capture qualifications. Presence remains once per
+    source, not once per projection variant. Source authentication belongs to
+    the caller, exactly as for source_entries.
+    """
+    yield from _source_descriptor_entries(source, revision_scope, _source_common(source, revision_scope))
+
+
+def source_entries(source: SourceProjection, revision_scope: str) -> Iterator[Any]:
+    from .owner_content_index import entries_for_fields
+    common = _source_common(source, revision_scope)
+    for directory, posting in _source_descriptor_entries(source, revision_scope, common):
+        yield directory, posting
+        if directory[0] == "owner_inventory":
+            variant = directory[4]
+            yield from entries_for_fields(**common, revision_scope=revision_scope,
+                                          variant=variant, fields=source.fields[variant])
 
 
 @dataclass(frozen=True)

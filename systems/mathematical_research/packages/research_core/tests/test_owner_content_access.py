@@ -15,6 +15,7 @@ if str(PACKAGE_ROOT) not in sys.path:
     sys.path.insert(0, str(PACKAGE_ROOT))
 
 from research_core import owner_content_access as access  # noqa: E402
+from research_core import owner_content_index as index  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
 from research_core.owner_content_index import OwnerContentIndex  # noqa: E402
 from research_core.owner_content_projection import (  # noqa: E402
@@ -151,6 +152,25 @@ class OwnerContentAccessTests(unittest.TestCase):
         return capture, descriptor
 
     def test_source_projection_requires_closed_supported_variants_and_fields(self):
+        # Literal codepoint expectations, not another call to the derivation
+        # helper: casefold expands both sharp-s and capital dotted-I and does
+        # not normalize away the following combining acute accent.
+        self.assertEqual(list(index._field_gram_positions({
+            "title": "İ\u0301", "id": "", "content": "Straße",
+        })), [
+            ("content", 7, {
+                "s": [0, 4, 5], "t": [1], "r": [2], "a": [3], "e": [6],
+                "st": [0], "tr": [1], "ra": [2], "as": [3], "ss": [4], "se": [5],
+                "str": [0], "tra": [1], "ras": [2], "ass": [3], "sse": [4],
+            }),
+            ("id", 0, {}),
+            ("title", 3, {"i": [0], "\u0307": [1], "\u0301": [2],
+                           "i\u0307": [0], "\u0307\u0301": [1], "i\u0307\u0301": [0]}),
+        ])
+        self.assertEqual(list(index._field_gram_positions({})), [])
+        for value in (None, 1, True, b"text"):
+            with self.subTest(non_string=value), self.assertRaisesRegex(ValueError, "supply strings"):
+                list(index._field_gram_positions({"content": value}))
         source = self._source()
         self.assertEqual(set(source.fields), {"root", "delegated"})
         self.assertEqual(source.handle, "evidence:evidence.first@1")
@@ -170,6 +190,9 @@ class OwnerContentAccessTests(unittest.TestCase):
             self._source(kind="mission", variants=("delegated",))
         with self.assertRaisesRegex(ValueError, "source origin"):
             replace(source, source_origin_commit=source.origin_commit + 1)
+        for derive in (access.source_entries, access.source_descriptor_entries):
+            with self.subTest(derive=derive.__name__), self.assertRaisesRegex(ValueError, "revision scope"):
+                list(derive(source, "unknown"))
 
     def test_strategy_projection_preserves_predecessor_sources_and_modern_selectors(self):
         from research_core.mission_frontier import _strategy_record
@@ -299,6 +322,45 @@ class OwnerContentAccessTests(unittest.TestCase):
             )
 
     def test_inventory_and_lexical_entries_cover_root_nine_and_delegated_eight(self):
+        source = access.SourceProjection(
+            PROJECT, MISSION, "context", "context.descriptor", 4, "a" * 64, 9,
+            {"known_omissions": ["Only the qualified finite case is supported."]},
+            {"delegated": {"id": "", "title": "", "content": "İ", "relationships": ""},
+             "root": {"id": "", "title": "", "content": "ß", "relationships": ""}},
+            source_origin_commit=3, selected_at_commit=10, retired_at_commit=12,
+        )
+        expected_value = {
+            "reference": "context:context.descriptor@4", "payload_digest": "a" * 64,
+            "origin_commit": 9, "source_origin_commit": 3, "positions": [], "field_length": None,
+            "metadata": {"reference": {"kind": "context", "identity": "context.descriptor",
+                "revision": 4, "payload_sha256": "a" * 64},
+                "selected_at_commit": 10, "retired_at_commit": 12},
+        }
+        for scope in ("current_at_cut", "retained_history"):
+            with self.subTest(exact_stream_scope=scope):
+                expected, descriptors = [], []
+                # Deliberately delegated first: preserve supplied variant
+                # order, inventory-before-lexical, and lexical gram ordering.
+                for variant, grams in (("delegated", (("i", [0]), ("i\u0307", [0]), ("\u0307", [1]))),
+                                       ("root", (("s", [0, 1]), ("ss", [0])))):
+                    inventory = (("owner_inventory", PROJECT, MISSION, scope, variant, "context"),
+                                 ("context", "context.descriptor", 4), expected_value)
+                    expected.append(inventory)
+                    descriptors.append(inventory)
+                    expected.extend((("lexical", PROJECT, MISSION, scope, variant, "context", "content", gram),
+                        ("context", "context.descriptor", 4),
+                        {**expected_value, "positions": positions, "field_length": 2})
+                        for gram, positions in grams)
+                if scope == "current_at_cut":
+                    presence = (("current_field_presence", PROJECT, MISSION, "context", "known_omissions"),
+                                ("context", "context.descriptor"), expected_value)
+                    expected.append(presence)
+                    descriptors.append(presence)
+                self.assertEqual([(directory, posting.key, posting.to_mapping())
+                                  for directory, posting in access.source_entries(source, scope)], expected)
+                with patch.object(index, "_field_gram_positions", side_effect=AssertionError("lexical work")):
+                    self.assertEqual([(directory, posting.key, posting.to_mapping())
+                        for directory, posting in access.source_descriptor_entries(source, scope)], descriptors)
         self.assertEqual(set(ROOT_KINDS), {
             "mission", "strategy", "branch", "candidate", "context", "evidence",
             "session", "capture", "capture-annotation",
@@ -347,6 +409,29 @@ class OwnerContentAccessTests(unittest.TestCase):
         self.assertEqual(root_source.source_origin_commit, 3)
         self.assertEqual(artifact.handle, "capture-artifact:capture.fixture#0")
         self.assertEqual(artifact.reference["revision"], 0)
+        capture_digest = hashlib.sha256(canonical_json_bytes(capture)).hexdigest()
+        for source, variant, revision, occurrence in ((delegated, "delegated", 0, 3),
+                                                      (root_source, "root", 7, 7)):
+            for scope in ("current_at_cut", "retained_history"):
+                metadata = {"reference": {"kind": "capture", "identity": "capture.fixture",
+                    "revision": 0, "payload_sha256": capture_digest},
+                    "selected_at_commit": None, "retired_at_commit": None}
+                if variant == "root":
+                    metadata["capture_descriptor"] = root
+                expected = [(("owner_inventory", PROJECT, MISSION, scope, variant, "capture"),
+                    ("capture", "capture.fixture", revision), {
+                        "reference": "capture:capture.fixture", "payload_digest": capture_digest,
+                        "origin_commit": occurrence, "source_origin_commit": 3,
+                        "positions": [], "field_length": None, "metadata": metadata,
+                    })]
+                with self.subTest(descriptor_variant=variant, scope=scope):
+                    with patch.object(index, "_field_gram_positions", side_effect=AssertionError("lexical work")):
+                        self.assertEqual([(directory, posting.key, posting.to_mapping())
+                            for directory, posting in access.source_descriptor_entries(source, scope)], expected)
+                    ordinary = list(access.source_entries(source, scope))
+                    self.assertEqual((ordinary[0][0], ordinary[0][1].key, ordinary[0][1].to_mapping()), expected[0])
+                    self.assertTrue(all(directory[0] == "lexical" for directory, _posting in ordinary[1:]))
+                    self.assertTrue(all("capture_descriptor" not in posting.metadata for _directory, posting in ordinary[1:]))
         descriptor = self._bootstrap(sources)
         result = self._query(descriptor, sources, kinds=("capture",), query="current_pending")
         self.assertEqual(len(result["items"]), 1)

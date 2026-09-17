@@ -681,6 +681,12 @@ class IndexDevelopmentControlTests(unittest.TestCase):
             return result
 
         def audit(layout, root, inventory, components):
+            if isinstance(layout, layout_fixture._OccurrenceRangeDiscriminator):
+                # Compare qualified sources and their freshly derived maps
+                # directly; the same graph verifier backs logical iteration.
+                # Do not expand source descriptors once for every gram merely
+                # to refactor them into their stored occurrence form again.
+                return layout.audit_sources(root, inventory, components=components)
             count = 0
             started = time.perf_counter()
             with index_module._SortedEntries(entries(inventory), integrity_error=layout_fixture.IndexIntegrityError) as expected:
@@ -773,8 +779,9 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 count, costs = measure(lambda: audit(layout, root, inventory, components))
                 self.assertTrue(all(value >= 0 for value in components.values()))
                 self.assertLessEqual(sum(components.values()), costs["physical"]["elapsed_seconds"])
-                # The comparison includes sorted-source decoding, graph reads
-                # and complete Posting equality; it is not isolated graph IO.
+                # Component boundaries depend on the representation: occurrence
+                # comparison freshly derives source grams here; other layouts
+                # decode sorted Postings. Neither is isolated graph I/O.
                 costs["audit_components"] = components
                 return count, costs
 

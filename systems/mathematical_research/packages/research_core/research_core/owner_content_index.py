@@ -325,13 +325,12 @@ def entries_for_inventory(
     yield directory, posting
 
 
-def entries_for_fields(
-    *, project_id: str, mission_id: str, revision_scope: str, variant: str,
-    kind: str, owner_id: str, revision: int, reference: str, payload_digest: str,
-    origin_commit: int, fields: Mapping[str, str], source_origin_commit: int | None = None,
-    metadata: Mapping[str, Any] | None = None,
-) -> Iterator[tuple[DirectoryKey, Posting]]:
-    """Derive only supplied authorized fields, with exact casefold substring rules."""
+def _field_gram_positions(fields: Mapping[str, str]) -> Iterator[tuple[str, int, dict[str, list[int]]]]:
+    """The single lexical derivation, before physical Posting/source factoring.
+
+    One field's complete gram map is materialized, as in the Posting wrapper;
+    this is not a constant-memory claim for arbitrarily large fields.
+    """
     for name in sorted(fields):
         if not isinstance(fields[name], str):
             raise ValueError("owner search projections must supply strings")
@@ -340,16 +339,30 @@ def entries_for_fields(
         for width in (1, 2, 3):
             for position in range(len(content) - width + 1):
                 grams.setdefault(content[position:position + width], []).append(position)
+        yield name, len(content), grams
+
+
+def entries_for_fields(
+    *, project_id: str, mission_id: str, revision_scope: str, variant: str,
+    kind: str, owner_id: str, revision: int, reference: str, payload_digest: str,
+    origin_commit: int, fields: Mapping[str, str], source_origin_commit: int | None = None,
+    metadata: Mapping[str, Any] | None = None,
+) -> Iterator[tuple[DirectoryKey, Posting]]:
+    """Derive only supplied authorized fields, with exact casefold substring rules."""
+    for name, field_length, grams in _field_gram_positions(fields):
         for gram in sorted(grams):
             directory = lexical_directory_key(
                 project_id, mission_id, revision_scope, variant, kind, name, gram,
             )
             posting = Posting(
                 (kind, owner_id, revision), reference, payload_digest, origin_commit,
-                tuple(grams[gram]), len(content), source_origin_commit, metadata or {},
+                tuple(grams[gram]), field_length, source_origin_commit, metadata or {},
             )
             _validate_posting_value(posting.key, posting.to_mapping(), directory)
             yield directory, posting
+        # Release the preceding field before the derivation generator builds
+        # the next map; extraction must not retain two full field maps here.
+        del grams
 
 
 def entries_for_presence(
