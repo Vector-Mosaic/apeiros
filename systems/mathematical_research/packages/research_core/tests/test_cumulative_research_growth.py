@@ -787,6 +787,8 @@ class IndexDevelopmentControlTests(unittest.TestCase):
             binding = observe(operation="current_decision")["source_binding"]
             selected_path = cas.path_for_digest(blob.sha256)
             original_open = Path.open
+            original_descriptor_open, original_fdopen = os.open, os.fdopen
+            selected_descriptors: set[int] = set()
             count = Counter()
 
             class MeteredBlobStream:
@@ -813,6 +815,20 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 stream = original_open(path, *args, **kwargs)
                 if path == selected_path:
                     count["selected_blob_opens"] += 1
+                    return MeteredBlobStream(stream)
+                return stream
+
+            def metered_descriptor_open(path, *args, **kwargs):
+                descriptor = original_descriptor_open(path, *args, **kwargs)
+                if Path(path) == selected_path:
+                    count["selected_blob_opens"] += 1
+                    selected_descriptors.add(descriptor)
+                return descriptor
+
+            def metered_fdopen(descriptor, *args, **kwargs):
+                stream = original_fdopen(descriptor, *args, **kwargs)
+                if descriptor in selected_descriptors:
+                    selected_descriptors.remove(descriptor)
                     return MeteredBlobStream(stream)
                 return stream
 
@@ -844,7 +860,9 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 return b"".join(pieces)
 
             before = deep_thaw(self.store.read_metadata())
-            with mock.patch.object(Path, "open", metered_open):
+            with mock.patch.object(Path, "open", metered_open), mock.patch.object(
+                os, "open", metered_descriptor_open,
+            ), mock.patch.object(os, "fdopen", metered_fdopen):
                 returned, work = self._phase(read_source)
             self.assertEqual(returned, raw)
             self.assertEqual(count["response_pages"], size // 1024)

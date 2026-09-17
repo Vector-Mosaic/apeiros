@@ -31824,18 +31824,14 @@ class WorkspaceStore:
                     disposition="security_disposed",
                 ) from exc
             try:
-                cas.verify_record(record)
-                raw = cas.path_for_digest(record.sha256).read_bytes()
+                # This private CAS operation returns the identical chunks it
+                # hashes and secret-scans. Store custody/security above remains
+                # the authorization; no byte snapshot is reused across reads.
+                raw = cas._read_verified_record_bytes(record)
             except (EvidenceStoreError, OSError) as exc:
                 raise WorkspaceIntegrityError(
                     "raw Capture artifact CAS bytes are unavailable or corrupt"
                 ) from exc
-            if len(raw) != record.length or not hmac.compare_digest(
-                hashlib.sha256(raw).hexdigest(), record.sha256
-            ):
-                raise WorkspaceIntegrityError(
-                    "raw Capture artifact CAS bytes changed during the committed read"
-                )
             descriptor = deep_freeze(
                 {
                     "capture_id": capture_id,

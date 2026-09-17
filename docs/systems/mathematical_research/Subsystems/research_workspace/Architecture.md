@@ -1581,6 +1581,17 @@ Capture-artifact handles as `source_navigation`. It does not modify
 artifact bodies, or duplicate synthesis premises. [Contracts](../../Contracts.md#exact-evidence-source-navigation)
 owns the additive navigation meaning and existing integrity-cost qualification.
 
+The authorized raw-Capture Store reader delegates physical retrieval to one
+private CAS byte-snapshot operation. The bytes returned are the same bytes
+hashed and secret-scanned, with length/digest and file-identity checks before
+return. Mission, capture origin, artifact ordinal, current availability,
+quarantine and security dispositions remain Store-owned. This does not turn a
+Blob record into ordinary read authority or change issued-handle Evidence reads.
+Evidence meaning still validates its complete selected dependency set. There
+is no cross-request body/proof cache; the raw operation still reads and returns
+the complete selected Blob, so bounded whole-Blob paging is not established by
+removing duplicate reads.
+
 The [orientation decision](../../../../adr/20260902_mathematical_research_executive_orientation.md),
 with the scoped [scientific Context extension](../../../../adr/20260914_mathematical_research_cumulative_scientific_context.md),
 preserves every existing owner and the complete explicit

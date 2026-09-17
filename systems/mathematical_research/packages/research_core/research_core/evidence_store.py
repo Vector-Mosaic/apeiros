@@ -2708,6 +2708,82 @@ class EvidenceCAS:
             )
         return raw
 
+    def _read_verified_record_bytes(self, record: BlobRecord) -> bytes:
+        """Return one physical byte snapshot, not ordinary-read authority.
+
+        Only the Store's already-authorized raw-Capture reader consumes this
+        private path. Hashing, secret classification and returned bytes share
+        one descriptor; no prior verification result or file-stat cache can
+        authorize a later read. Ordinary Evidence still requires read_bytes'
+        issued handle and current Store authorization.
+        """
+        if type(record) is not BlobRecord:
+            raise TypeError("physical CAS reads require one exact BlobRecord")
+        path = self.root / cas_relative_path(record.sha256)
+
+        def boundary() -> os.stat_result:
+            try:
+                # Reuse path/link mechanics, not the ingress owner's single-
+                # link requirement or receiving-workspace exclusion.
+                self._require_exact_source_boundaries(path)
+                details = os.lstat(path)
+            except EvidenceStoreError as exc:
+                code = "blob_missing" if exc.code == "exact_file_unavailable" else "blob_corrupt"
+                raise EvidenceStoreError(code, "CAS object path is unavailable or unsafe.") from exc
+            except OSError as exc:
+                raise EvidenceStoreError("blob_missing", "CAS object is unavailable.") from exc
+            if not stat.S_ISREG(details.st_mode):
+                raise EvidenceStoreError("blob_corrupt", "CAS object is not a regular file.")
+            return details
+
+        def unchanged(first: os.stat_result, second: os.stat_result) -> bool:
+            return self._same_source_identity(first, second) and first.st_ctime_ns == second.st_ctime_ns
+
+        before = boundary()
+        if self.path_for_digest(record.sha256) != path:
+            raise EvidenceStoreError("blob_corrupt", "CAS object path changed its physical binding.")
+        descriptor = -1
+        try:
+            descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                                 | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            with os.fdopen(descriptor, "rb") as stream:
+                descriptor = -1
+                opened = os.fstat(stream.fileno())
+                if not stat.S_ISREG(opened.st_mode) or not unchanged(before, opened):
+                    raise EvidenceStoreError("blob_corrupt", "CAS object changed while being opened.")
+                # This route already returns the full Blob. Retain one immutable
+                # buffer rather than a chunk list plus a second whole-Blob join;
+                # one extra byte detects growth without reading an unbounded tail.
+                raw = stream.read(record.length + 1)
+                opened_after = os.fstat(stream.fileno())
+        except OSError as exc:
+            code = "blob_corrupt" if exc.errno == errno.ELOOP else "blob_missing"
+            raise EvidenceStoreError(code, "CAS object could not be read safely.") from exc
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+        after = boundary()
+        if not unchanged(opened, opened_after) or not unchanged(opened_after, after):
+            raise EvidenceStoreError("blob_corrupt", "CAS object changed while its bytes were read.")
+        # Integrity has precedence over classification, as in verify_record.
+        # This is the exact immutable buffer returned, not a prior file read.
+        if len(raw) != record.length or not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), record.sha256):
+            raise EvidenceStoreError("blob_corrupt", "CAS object differs from its committed bytes.")
+        if record.quarantine_state == "clear":
+            secret_tail = b""
+            for offset in range(0, len(raw), 1024 * 1024):
+                window = secret_tail + raw[offset:offset + 1024 * 1024]
+                if _contains_secret_like(window):
+                    raise EvidenceStoreError(
+                        "secret_payload_requires_quarantine",
+                        "secret-like CAS bytes cannot be treated as clear Evidence",
+                    )
+                secret_tail = window[-4096:]
+        self._observe_event(EventKind.CAS_VERIFIED, {
+            "digest_sha256": record.sha256, "byte_count": record.length, "status": "passed",
+        })
+        return raw
+
     def scrub(self, records: Iterable[BlobRecord]) -> tuple[dict[str, Any], ...]:
         results: list[dict[str, Any]] = []
         for record in records:

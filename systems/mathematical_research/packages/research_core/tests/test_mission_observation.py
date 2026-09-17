@@ -6,6 +6,7 @@ import functools
 import hashlib
 import inspect
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -834,15 +835,72 @@ class MissionObservationTests(unittest.TestCase):
         self.assertEqual(document["source_navigation"]["items"][0]["exact_scope"], deep_thaw(scopes[0].exact_scope))
         self._source_evidence(epoch, first.evidence_id, sources=(scopes[1],), previous=first)
         before = deep_thaw(self.store.read_metadata())
+
+        @contextlib.contextmanager
+        def selected_blob_io(path):
+            # Count both dependency verification's Path streams and the exact
+            # raw snapshot's descriptor stream; neither is physical disk IO.
+            original_open, original_fdopen = os.open, os.fdopen
+            original_path_open = Path.open
+            descriptors = set()
+            count = {"opens": 0, "bytes": 0}
+
+            class MeteredStream:
+                def __init__(self, stream):
+                    self.stream = stream
+
+                def __enter__(self):
+                    self.stream.__enter__()
+                    return self
+
+                def __exit__(self, *arguments):
+                    return self.stream.__exit__(*arguments)
+
+                def __getattr__(self, name):
+                    return getattr(self.stream, name)
+
+                def read(self, *arguments, **keywords):
+                    raw = self.stream.read(*arguments, **keywords)
+                    count["bytes"] += len(raw)
+                    return raw
+
+            def path_open(selected, *arguments, **keywords):
+                stream = original_path_open(selected, *arguments, **keywords)
+                if selected == path:
+                    count["opens"] += 1
+                    return MeteredStream(stream)
+                return stream
+
+            def descriptor_open(selected, *arguments, **keywords):
+                descriptor = original_open(selected, *arguments, **keywords)
+                if Path(selected) == path:
+                    count["opens"] += 1
+                    descriptors.add(descriptor)
+                return descriptor
+
+            def fdopen(descriptor, *arguments, **keywords):
+                stream = original_fdopen(descriptor, *arguments, **keywords)
+                if descriptor in descriptors:
+                    descriptors.remove(descriptor)
+                    return MeteredStream(stream)
+                return stream
+
+            with mock.patch.object(Path, "open", path_open), mock.patch.object(
+                os, "open", descriptor_open,
+            ), mock.patch.object(os, "fdopen", fdopen):
+                yield count
+
         for ordinal, expected in ((0, binary), (1, text)):
             handle = document["source_navigation"]["items"][ordinal]["handle"]
+            selected_path = self.cas.path_for_digest(hashlib.sha256(expected).hexdigest())
             offset, pieces = 0, []
             while offset is not None:
                 # Isolate the projection's hashing from the Store/CAS hashing
                 # that must still authenticate the exact returned raw bytes.
-                with mock.patch.object(mission_observation, "hashlib", wraps=hashlib) as projection_hashes:
+                with mock.patch.object(mission_observation, "hashlib", wraps=hashlib) as projection_hashes, selected_blob_io(selected_path) as physical:
                     result = self._observe("exact_record", handle=handle, source_evidence=first_handle, source_ordinal=ordinal,
                                            source_binding=read["source_binding"], offset_bytes=offset, max_bytes=7)
+                self.assertEqual(physical, {"opens": 3, "bytes": 3 * len(expected)})
                 page = result["items"][0]
                 chunk = base64.b64decode(page["content_base64"], validate=True)
                 projection_hashes.sha256.assert_called_once_with(chunk)
