@@ -761,8 +761,22 @@ class IndexDevelopmentControlTests(unittest.TestCase):
             view = layout_fixture._LayoutSearchDiscriminator(layout, root)
             prefix = ("lexical", "project.rh", "mission.1", scope, variant, kind, field)
             found, cursor, page_count = [], after, 0
+            # Time only candidate view.page, including its generator close;
+            # this is not Store/Host end-to-end latency or a percentile sample.
+            # Each page's operation-local authentication cache starts empty;
+            # OS/process caches are not reset. Empty pages have their own
+            # disjoint bucket; a nonempty page with an input cursor is a
+            # continuation, including cases that begin at a supplied cursor.
+            page_calls = {name: {"count": 0, "elapsed_seconds": 0.0, "max_elapsed_seconds": 0.0}
+                          for name in ("first", "continuation", "empty")}
             while True:
+                page_started = time.perf_counter()
                 page, more = view.page(prefix, query_text, query_page_size, after=cursor, origin_commit_at_most=cut)
+                page_elapsed = time.perf_counter() - page_started
+                timing = page_calls["empty" if not page else "first" if cursor is None else "continuation"]
+                timing["count"] += 1
+                timing["elapsed_seconds"] += page_elapsed
+                timing["max_elapsed_seconds"] = max(timing["max_elapsed_seconds"], page_elapsed)
                 if isinstance(layout, layout_fixture._MultiwayRangeDiscriminator):
                     self.assertEqual((layout._depth, layout._cache, layout._pending, layout._cache_bytes), (0, {}, {}, 0))
                 page_count += 1
@@ -783,7 +797,8 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 self.assertTrue(page)
                 self.assertTrue(cursor is None or page[-1].key > cursor)
                 cursor = page[-1].key
-            return {"keys": found, "returned_items": len(found), "pages": page_count}
+            return {"keys": found, "returned_items": len(found), "pages": page_count,
+                    "candidate_page_calls": page_calls}
 
         if position_mode is not None:
             self.assertFalse(multiway_only)
@@ -2275,7 +2290,7 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
         """One small-metadata population recipe, selected at either fixed size."""
         self.assertIn(owners, (128, 1024))
         if compact_page_keys:
-            self.assertTrue(cache_diagnostic)
+            self.assertEqual(owners, 128)
         started = time.perf_counter()
         cuts = tuple(32 * owners + offset for offset in (0, 7, 13, 29))
         batch = tuple(range(1, 17))
@@ -2469,15 +2484,16 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
                 "Five truthful phases count source preparation, build, census, one source audit and six query measurements; these are not nodes remaining or ETA. No delta expansion or repeated updates/four-root audits occur in this diagnostic.",
             ]}, sort_keys=True), flush=True)
             return
+        variant = 7 if compact_page_keys else 6
         comparison_started = time.perf_counter()
         layouts, preparation = self._compare_retained_source_layouts(inventories[0], inventories[1], *cuts[:2],
             continuations=tuple(zip(cuts[2:], inventories[2:])), position_mode="oversized_compact",
-            selected_queries=query_cases, occurrence_factoring=True, query_page_size=25,
+            selected_queries=query_cases, occurrence_factoring=True, query_page_size=25, compact_page_keys=compact_page_keys,
             progress=lambda phase, completed, total: self._report_fixture_progress(phase - 5, completed, total))
         comparison_elapsed = time.perf_counter() - comparison_started
         self.assertEqual(len(layouts), 1)
         row = layouts[0]
-        self.assertEqual(row["variant"], 6)
+        self.assertEqual(row["variant"], variant)
         self.assertEqual([audit["source_cut"] for audit in row["post_update_cut_audits"]], list(cuts))
         wanted_counts = {"current_common": owners, "retained_common": summaries[0]["retained_root_occurrences"],
             "current_rare": 1, "retained_rare": 6, "absent": 0, "unicode_casefold": 1, "unicode_short": 1,
@@ -2489,14 +2505,15 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
         for values in row["queries"].values():
             self.assertEqual(values["pages"], max(1, (values["returned_items"] + 24) // 25))
         updates = [row["phases"]["update"]] + [item["update"] for item in row["successive_updates"]]
-        comparison = {"variant": 6, "total_comparison_elapsed_seconds": comparison_elapsed,
+        comparison = {"variant": variant, "total_comparison_elapsed_seconds": comparison_elapsed,
             "build_elapsed_seconds": row["phases"]["build"]["physical"]["elapsed_seconds"],
             "all_updates_elapsed_seconds": sum(item["physical"]["elapsed_seconds"] for item in updates),
             "all_queries_elapsed_seconds": sum(item["physical"]["elapsed_seconds"] for item in row["queries"].values()),
             "all_audits_elapsed_seconds": sum(item["audit"]["physical"]["elapsed_seconds"] for item in row["post_update_cut_audits"]),
             "all_updates_new_encoded_bytes": sum(item["physical"]["new_encoded_bytes"] for item in updates),
             "final_retained_encoded_bytes": row["successive_updates"][-1]["extent"]["encoded_bytes"]}
-        prefix = {128: "CUMULATIVE_CAPTURE_128_CONTROL", 1024: "CUMULATIVE_CAPTURE_1024_CONTROL"}[owners]
+        prefix = ("CUMULATIVE_CAPTURE_128_COMPACT_CONTROL" if compact_page_keys else
+                  {128: "CUMULATIVE_CAPTURE_128_CONTROL", 1024: "CUMULATIVE_CAPTURE_1024_CONTROL"}[owners])
         print(prefix + "=" + json.dumps({"measurements": [{
             "capture_owners": owners, "artifact_owners": owners, "initial_two_occurrence_owners": owners * 7 // 8,
             "initial_six_occurrence_owners": owners // 8, "batch_changed_captures": len(batch),
@@ -2506,12 +2523,14 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
             "initial_delta_preparation": preparation, "experimental_layouts": layouts,
             "comparison_observations": [comparison], "total_elapsed_seconds": time.perf_counter() - started,
         }], "limits": [
-            "Separately selected128/1024-Capture synthetic population controls share one recipe; neither runs automatically with the other or full qualification. Raw unittest discovery includes both.",
+            ("The separately selected128-Capture compact-key control reuses the full population recipe with lossless page-local key packing. Compact1024 is not admitted. Raw unittest discovery includes this control."
+             if compact_page_keys else
+             "Separately selected128/1024-Capture synthetic population controls share one recipe; neither runs automatically with the other or full qualification. Raw unittest discovery includes both."),
             "Real canonical Capture identities, descriptor renderer and source projectors derive fields. Synthetic custody/coverage cuts are not authenticated Store history, retained scientific material or production grants.",
             "Seven-eighths of Captures start with two gapped root occurrences; one-eighth with six. Each has one immutable delegated custody source and one artifact source in each scope, not repeated artifact revisions.",
             "Metadata templates repeat; numeric/hashes distinguish identities but do not establish prose diversity or match actual corpus bytes. Actual projected UTF8/codepoint/casefold extents and largest field are measured.",
             "No Store/index migration, source artifact-byte read, provider call, checkpoint or database copy occurs. Root descriptor metadata and delegated raw-body-withheld metadata are not artifact content.",
-            "Only candidate6 is measured. Single Capture, fixed16-other-Capture batch and first Capture reappearance preserve exact source digest/custody origin and both scopes; no comparison ratio or production format selection.",
+            f"Only candidate{variant} is measured with the default128-item/2MiB operation-local cache. Single Capture, fixed16-other-Capture batch and first Capture reappearance preserve exact source digest/custody origin and both scopes; no comparison ratio or production format selection.",
             "One build and three source-delta updates retain four roots, each independently source-audited after all writes. Fresh source derivation is not a builder-prepared index oracle.",
             "Eighteen lexical queries specify kind/field/variant/cut and optional keyset cursor, then exhaust advancing25-item pages. This is not typed Mission/Epoch/kind membership. Root occurrences and delegated revision0 remain distinct; full references/qualifications and original roots are asserted.",
             "Source deltas are candidate inputs; expanded Posting diagnostics follow measured updates and remain separately timed in total fixture cost. They are not free preparation or a replacement audit.",
@@ -2523,6 +2542,9 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
 
     def test_128_capture_occurrence_population(self):
         self._capture_population_comparison(128)
+
+    def test_128_capture_compact_keys_population(self):
+        self._capture_population_comparison(128, compact_page_keys=True)
 
     def test_1024_capture_occurrence_population(self):
         self._capture_population_comparison(1024)
