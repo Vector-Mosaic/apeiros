@@ -2060,7 +2060,9 @@ class OwnerContentIndexTests(unittest.TestCase):
                     # Bulk shape MAY differ; complete logical meaning may not.
                     def small_source(revision, text):
                         item = source(90, revision, text)
-                        return replace(item, fields={variant: {"content": text} for variant in ("root", "delegated")})
+                        return replace(item, fields={variant: {
+                            field: text if field == "content" else "" for field in fields
+                        } for variant, fields in item.fields.items()})
 
                     small_old, small_empty, small_new = small_source(2, "ab"), small_source(5, ""), small_source(10, "ab c")
                     small_entries = all_entries((small_new,), (small_old, small_empty, small_new))
