@@ -10,7 +10,7 @@ import unittest
 from collections import OrderedDict
 from collections.abc import Mapping
 from contextlib import ExitStack, closing, contextmanager, nullcontext
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from itertools import chain, pairwise, zip_longest
 from dataclasses import replace
 from enum import Enum
@@ -540,23 +540,25 @@ class _MultiwayRangeDiscriminator:
                 if "overflow" in encoded:
                     references.append(encoded["overflow"]["digest"])
                 value = self._decode(encoded)
-                if scope == ():
-                    inline = self._inline_posting_entries(value, tuple(item["key"]))
-                    if inline is None:
-                        references.append(value["digest"])
-                    else:
-                        for posting in inline:
-                            references.extend(self._posting_references(posting["value"]))
-                elif scope != self._OVERFLOW:
-                    references.append(value["source"])
-                    if "position_vector" in value:
-                        references.append(value["position_vector"])
+                references.extend(self._value_references(scope, tuple(item["key"]), value))
         else:
             references.extend(child["digest"] for child in items)
         digest = self._write(kind, references, scope=list(scope), count=count, first=first, last=last,
                              height=height, used_bytes=used, **{"entries" if leaf else "children": items})
         return {"digest": digest, "kind": kind, "count": count, "first": first, "last": last,
                 "height": height, "used_bytes": used}
+
+    def _value_references(self, scope, key, value):
+        # Only descendant discovery is overridable. Default envelopes, order,
+        # overflow, validation, page mutation and commit remain the same owner.
+        if scope == ():
+            inline = self._inline_posting_entries(value, key)
+            if inline is None:
+                return [value["digest"]]
+            return [reference for posting in inline for reference in self._posting_references(posting["value"])]
+        if scope != self._OVERFLOW:
+            return [value["source"]] + ([value["position_vector"]] if "position_vector" in value else [])
+        return []
 
     def _pack(self, scope, kind, items):
         groups, current, size = [], [], 2
@@ -754,6 +756,30 @@ class _MultiwayRangeDiscriminator:
             for child in body["children"]:
                 if after is None or tuple(child["last"]) > after:
                     yield from self._items(child, scope, after)
+
+    def _seek(self, root, scope, key, *, reverse=False, strict=False):
+        """Authenticated floor/lower bound; never restart an entry iterator."""
+        body = self._node(root, scope)
+        if root["kind"] == "range-cell":
+            entries = body["entries"]
+            keys = [tuple(item["key"]) for item in entries]
+            if reverse:
+                ordinal = (bisect_left(keys, key) if strict else bisect_right(keys, key)) - 1
+            else:
+                ordinal = bisect_right(keys, key) if strict else bisect_left(keys, key)
+            if 0 <= ordinal < len(entries):
+                return keys[ordinal], self._decode(entries[ordinal]["value"])
+            return None
+        children = reversed(body["children"]) if reverse else body["children"]
+        for child in children:
+            fence = tuple(child["first"] if reverse else child["last"])
+            eligible = ((fence < key if strict else fence <= key) if reverse
+                        else (fence > key if strict else fence >= key))
+            if eligible:
+                found = self._seek(child, scope, key, reverse=reverse, strict=strict)
+                if found is not None:
+                    return found
+        return None
 
     def _rebalance(self, scope, pages):
         result = []
@@ -996,6 +1022,482 @@ class _MultiwayRangeDiscriminator:
             return self._commit(self._finish((), self._update(root, (), batch)))
 
 
+class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
+    """Small test-only occurrence/presence comparison, using the ONE page writer.
+
+    Inputs are complete source_entries groups, including owner_inventory even
+    for empty fields. Delta preparation and complete audit materialize explicit
+    fixture sources; queries do not. No production codec or custody claim.
+    """
+
+    _ROOT = ("occurrence-experiment",)
+    _NAMES = ("current", "events", "heads", "occurrences", "ordinary")
+
+    def __init__(self, packed, *, page_bytes=4096):
+        super().__init__(packed, page_bytes=page_bytes, position_mode="oversized_compact")
+
+    def _scope(self, name):
+        return () if name == "ordinary" else self._ROOT + (name,)
+
+    def _value_references(self, scope, key, value):
+        if scope == self._ROOT:
+            if key not in tuple((name,) for name in self._NAMES):
+                raise IndexIntegrityError("experimental occurrence root name differs")
+            return [value["digest"]]
+        if scope == self._scope("occurrences"):
+            return [value["source"], value["map"]["digest"]]
+        if scope[:1] == ("occurrence-field-map",) or scope in (
+                self._scope("current"), self._scope("events"), self._scope("heads")):
+            return []
+        return super()._value_references(scope, key, value)
+
+    def _commit(self, root):
+        # The unchanged nonlexical writer runs nested in this operation. Its
+        # pages join the final root's reachability; no separate publication.
+        return root if self._depth > 1 else super()._commit(root)
+
+    def _roots(self, root):
+        values = dict(self._items(root, self._ROOT))
+        if set(values) != {(name,) for name in self._NAMES}:
+            raise IndexIntegrityError("experimental occurrence manifest differs")
+        return {name: values[(name,)] for name in self._NAMES}
+
+    @staticmethod
+    def _owner(directory, key):
+        return (directory[1], directory[2], directory[4], directory[5], key[1])
+
+    @staticmethod
+    def _map_scope(owner):
+        return ("occurrence-field-map",) + owner
+
+    @staticmethod
+    def _inverse(directory):
+        return directory[1:3] + directory[4:]
+
+    @staticmethod
+    def _source_value(posting, *, inventory=False):
+        value = posting.to_mapping()
+        source = {name: value[name] for name in _SourceFactoredSortedDiscriminator._SOURCE_FIELDS}
+        if inventory:
+            source["metadata"] = {name: item for name, item in source["metadata"].items()
+                                  if name != "capture_descriptor"}
+        return source
+
+    def _groups(self, entries):
+        groups = {}
+        for directory, posting in entries:
+            index_module._validate_directory_key(directory)
+            index_module._validate_posting_value(posting.key, posting.to_mapping(), directory)
+            if directory[0] == "current_field_presence":
+                continue
+            identity = self._owner(directory, posting.key) + (posting.key[2],)
+            group = groups.setdefault((identity, directory[3]), {})
+            if directory in group:
+                raise IndexIntegrityError("experimental repeated source membership")
+            group[directory] = posting
+        for (identity, selected), group in groups.items():
+            inventory = ("owner_inventory", identity[0], identity[1], selected, identity[2], identity[3])
+            if inventory not in group:
+                raise IndexIntegrityError("experimental source group needs its inventory")
+            source = self._source_value(group[inventory], inventory=True)
+            lengths = {}
+            for directory, posting in group.items():
+                if directory[0] != "lexical":
+                    continue
+                if not _SourceFactoredSortedDiscriminator._same_json(self._source_value(posting), source):
+                    raise IndexIntegrityError("experimental source group mixes qualifications")
+                previous = lengths.setdefault(directory[6], posting.field_length)
+                if previous != posting.field_length:
+                    raise IndexIntegrityError("experimental source group mixes field lengths")
+        return groups
+
+    def _binding(self, value, identity, *, authenticate=True):
+        if (len(identity) != 6 or any(not isinstance(part, str) or not part for part in identity[:-1])
+                or not index_module._integer(identity[-1])
+                or not isinstance(value, dict)
+                or set(value) != {"source", "map", "lengths", "current", "retained"}
+                or not index_module._digest(value["source"])
+                or not isinstance(value["map"], dict) or set(value["map"]) != self._SUMMARY
+                or type(value["current"]) is not bool or type(value["retained"]) is not bool
+                or not (value["current"] or value["retained"])
+                or not isinstance(value["lengths"], dict)
+                or any(field not in index_module.SEARCH_FIELDS or not index_module._integer(length, 1)
+                       for field, length in value["lengths"].items())):
+            raise IndexIntegrityError("experimental occurrence binding differs")
+        if not authenticate:
+            return None  # Seek reads the authenticated binding, not its bodies.
+        self._node(value["map"], self._map_scope(identity[:-1]))
+        source = self._load(value["source"], "range-source")
+        if set(source) != {"domain", "profile", "kind", "value"}:
+            raise IndexIntegrityError("experimental occurrence source shape differs")
+        return self._decode(source["value"])
+
+    def _map_values(self, value, owner):
+        if value is None:
+            return {}
+        return dict(self._items(value["map"], self._map_scope(owner)))
+
+    def _logical(self, identity, value, selected):
+        source = self._binding(value, identity)
+        owner = identity[:-1]
+        for (field, gram), payload in self._items(value["map"], self._map_scope(owner)):
+            directory = ("lexical", owner[0], owner[1], selected, owner[2], owner[3], field, gram)
+            index_module._validate_directory_key(directory)
+            if field not in value["lengths"]:
+                raise IndexIntegrityError("experimental field lacks its occurrence length")
+            positions = self._vector_positions(payload, directory, value["lengths"][field])
+            yield directory, index_module._posting_from_value((owner[3], owner[4], identity[-1]),
+                {**source, "positions": positions, "field_length": value["lengths"][field]}, directory)
+
+    def _group_at(self, roots, identity, selected):
+        value = self._get(roots["occurrences"], self._scope("occurrences"), identity)
+        flag = "current" if selected == "current_at_cut" else "retained"
+        if value is not None:
+            self._binding(value, identity, authenticate=False)
+        if value is None or not value[flag]:
+            return None
+        owner = identity[:-1]
+        inventory = ("owner_inventory", owner[0], owner[1], selected, owner[2], owner[3])
+        posting = super().posting(roots["ordinary"], inventory, (owner[3], owner[4], identity[-1]))
+        if posting is None:
+            raise IndexIntegrityError("experimental occurrence inventory is absent")
+        group = dict(self._logical(identity, value, selected))
+        group[inventory] = posting
+        self._groups(group.items())  # Bind inventory and lexical qualifications.
+        return group
+
+    @staticmethod
+    def _same_group(left, right):
+        return (left is not None and left.keys() == right.keys()
+                and all(left[key]._canonical_bytes() == right[key]._canonical_bytes() for key in left))
+
+    def _edit(self, root, scope, changes):
+        return self._finish(scope, self._update(root, scope, changes)) if changes else root
+
+    def build(self, ordered):
+        with self._operation():
+            empty = {name: self._tree(self._scope(name), []) for name in self._NAMES}
+            root = self._tree(self._ROOT, [((name,), empty[name]) for name in self._NAMES])
+            return self.replace_source(root, (), tuple(ordered.iter_entries()))
+
+    def _retained_neighbor(self, roots, identity, *, reverse=False, strict=False):
+        found = self._seek(roots["occurrences"], self._scope("occurrences"), identity,
+                           reverse=reverse, strict=strict)
+        while found is not None and found[0][:-1] == identity[:-1]:
+            self._binding(found[1], found[0], authenticate=False)
+            if found[1]["retained"]:
+                return found
+            found = self._seek(roots["occurrences"], self._scope("occurrences"), found[0],
+                               reverse=reverse, strict=True)
+        return None
+
+    def replace_source(self, root, removals, additions):
+        removals, additions = tuple(removals), tuple(additions)
+        removed, added = self._groups(removals), self._groups(additions)
+        with self._operation():
+            roots = self._roots(root)
+            changes, affected = {}, {}
+            for identity, selected in removed.keys() | added.keys():
+                previous = self._group_at(roots, identity, selected)
+                if (identity, selected) in removed:
+                    if not self._same_group(previous, removed[(identity, selected)]):
+                        raise IndexIntegrityError("experimental occurrence removal preimage differs")
+                elif previous is not None and not self._same_group(previous, added[(identity, selected)]):
+                    raise IndexIntegrityError("experimental occurrence addition collision")
+                affected.setdefault(identity, {})[selected] = added.get((identity, selected))
+            # Preimages are checked before staging an alternative binding. Only
+            # changed source occurrences, not all retained history, are decoded.
+            old_bindings, new_bindings = {}, {}
+            for identity, replacement in sorted(affected.items()):
+                old = self._get(roots["occurrences"], self._scope("occurrences"), identity)
+                old_bindings[identity] = old
+                groups = {selected: (replacement[selected] if selected in replacement
+                                     else self._group_at(roots, identity, selected))
+                          for selected in ("current_at_cut", "retained_history")}
+                live = [group for group in groups.values() if group is not None]
+                if not live:
+                    new = None
+                else:
+                    projected = [{(directory[0],) + directory[4:]: posting._canonical_bytes()
+                                  for directory, posting in group.items()} for group in live]
+                    if any(item != projected[0] for item in projected[1:]):
+                        raise IndexIntegrityError("experimental current/retained occurrence qualifications differ")
+                    group = live[0]
+                    inventory = next(posting for directory, posting in group.items() if directory[0] == "owner_inventory")
+                    source = self._source_value(inventory, inventory=True)
+                    source_digest = self._factor({**source, "positions": [], "field_length": None})["source"]
+                    facts, lengths = {}, {}
+                    for directory, posting in group.items():
+                        if directory[0] == "lexical":
+                            absolute = list(posting.positions)
+                            payload = self._position_payload(absolute)
+                            facts[directory[6:]] = {"positions": absolute} if payload is None else payload[0]
+                            lengths[directory[6]] = posting.field_length
+                    owner = identity[:-1]
+                    previous = self._map_values(old, owner)
+                    # Reuse an adjacent actual occurrence's owner-local map for
+                    # a new revision. No revision-number arithmetic or free map.
+                    anchor = old
+                    if anchor is None:
+                        neighbor = self._seek(roots["occurrences"], self._scope("occurrences"), identity,
+                                              reverse=True, strict=True)
+                        if neighbor is None or neighbor[0][:-1] != owner:
+                            neighbor = self._seek(roots["occurrences"], self._scope("occurrences"), identity)
+                        if neighbor is not None and neighbor[0][:-1] == owner:
+                            anchor = neighbor[1]
+                            self._binding(anchor, neighbor[0])
+                            previous = self._map_values(anchor, owner)
+                    map_root = self._tree(self._map_scope(owner), []) if anchor is None else anchor["map"]
+                    delta = {key: (previous.get(key), facts.get(key)) for key in previous.keys() | facts.keys()
+                             if previous.get(key) != facts.get(key)}
+                    map_root = self._edit(map_root, self._map_scope(owner), delta)
+                    new = {"source": source_digest, "map": map_root, "lengths": lengths,
+                           "current": groups["current_at_cut"] is not None,
+                           "retained": groups["retained_history"] is not None}
+                new_bindings[identity] = new
+                if old != new:
+                    changes[identity] = (old, new)
+            updated = dict(roots)
+            updated["occurrences"] = self._edit(roots["occurrences"], self._scope("occurrences"), changes)
+            head_changes, current_changes = {}, {}
+            for owner in sorted({identity[:-1] for identity in affected}):
+                old_head = self._get(roots["heads"], self._scope("heads"), owner)
+                revision = None if old_head is None else old_head["revision"]
+                if owner + (revision,) in new_bindings:
+                    new = new_bindings[owner + (revision,)]
+                    if new is None or not new["current"]:
+                        revision = None
+                for identity, new in new_bindings.items():
+                    if identity[:-1] == owner and new is not None and new["current"]:
+                        if revision is not None and revision != identity[-1]:
+                            raise IndexIntegrityError("experimental owner has multiple current heads")
+                        revision = identity[-1]
+                head = None if revision is None else {"revision": revision}
+                if head != old_head:
+                    head_changes[owner] = (old_head, head)
+                old_value = None if old_head is None else self._get(
+                    roots["occurrences"], self._scope("occurrences"), owner + (old_head["revision"],))
+                new_value = None if head is None else self._get(
+                    updated["occurrences"], self._scope("occurrences"), owner + (revision,))
+                old_facts, new_facts = self._map_values(old_value, owner), self._map_values(new_value, owner)
+                for field, gram in old_facts.keys() ^ new_facts.keys():
+                    inverse = owner[:4] + (field, gram, owner[4])
+                    current_changes[inverse] = ({"present": True} if (field, gram) in old_facts else None,
+                                                {"present": True} if (field, gram) in new_facts else None)
+            updated["heads"] = self._edit(roots["heads"], self._scope("heads"), head_changes)
+            updated["current"] = self._edit(roots["current"], self._scope("current"), current_changes)
+            # Only affected occurrence boundaries and their immediate retained
+            # successors can change a canonical presence event. Metadata and
+            # position-only differences do not themselves create new events.
+            targets = {}
+            for identity in affected:
+                old, new = old_bindings[identity], new_bindings[identity]
+                old_facts = self._map_values(old, identity[:-1]) if old is not None and old["retained"] else {}
+                new_facts = self._map_values(new, identity[:-1]) if new is not None and new["retained"] else {}
+                if old_facts.keys() == new_facts.keys() and bool(old and old["retained"]) == bool(new and new["retained"]):
+                    continue
+                targets.setdefault(identity, set()).update(old_facts.keys() | new_facts.keys())
+                successor = self._retained_neighbor(updated, identity, strict=True)
+                if successor is not None:
+                    targets.setdefault(successor[0], set()).update(old_facts.keys() | new_facts.keys())
+            event_changes = {}
+            for identity, hints in sorted(targets.items()):
+                previous = self._retained_neighbor(updated, identity, reverse=True, strict=True)
+                current = self._get(updated["occurrences"], self._scope("occurrences"), identity)
+                previous_facts = self._map_values(None if previous is None else previous[1], identity[:-1])
+                current_facts = self._map_values(current, identity[:-1]) if current is not None and current["retained"] else {}
+                for field, gram in hints | previous_facts.keys() | current_facts.keys():
+                    key = identity[:4] + (field, gram, identity[4], identity[5])
+                    before = self._get(roots["events"], self._scope("events"), key)
+                    present = (field, gram) in current_facts
+                    after = ({"present": present} if current is not None and current["retained"]
+                             and present != ((field, gram) in previous_facts) else None)
+                    if before != after:
+                        event_changes[key] = (before, after)
+            updated["events"] = self._edit(roots["events"], self._scope("events"), event_changes)
+            updated["ordinary"] = super().replace_source(roots["ordinary"],
+                (item for item in removals if item[0][0] != "lexical"),
+                (item for item in additions if item[0][0] != "lexical"))
+            delta = {(name,): (roots[name], updated[name]) for name in self._NAMES if roots[name] != updated[name]}
+            result = self._edit(root, self._ROOT, delta)
+            # build() owns one outer operation; its only nested call must still
+            # seal the final graph. Other nested ordinary commits stay deferred.
+            return super()._commit(result)
+
+    @staticmethod
+    def _event(value):
+        if not isinstance(value, dict) or set(value) != {"present"} or type(value["present"]) is not bool:
+            raise IndexIntegrityError("experimental presence event shape differs")
+        return value["present"]
+
+    def _seek_lexical(self, roots, directory, bound=None, *, strict=False):
+        if bound is not None and bound[0] != directory[5]:
+            if bound[0] > directory[5]:
+                return None
+            bound = None
+        prefix = self._inverse(directory)
+        owner_id = "" if bound is None else bound[1]
+        revision = 0 if bound is None else bound[2]
+        if directory[3] == "current_at_cut":
+            found = self._seek(roots["current"], self._scope("current"), prefix + (owner_id,))
+            while found is not None and found[0][:-1] == prefix:
+                if not self._event(found[1]):
+                    raise IndexIntegrityError("experimental current membership is not positive")
+                owner = prefix[:4] + (found[0][-1],)
+                head = self._get(roots["heads"], self._scope("heads"), owner)
+                if (head is None or set(head) != {"revision"} or not index_module._integer(head["revision"])):
+                    raise IndexIntegrityError("experimental current head is absent or malformed")
+                key = (owner[3], owner[4], head["revision"])
+                if bound is None or (key > bound if strict else key >= bound):
+                    return key
+                found = self._seek(roots["current"], self._scope("current"), found[0], strict=True)
+            return None
+        event_key = prefix + (owner_id, revision)
+        event = self._seek(roots["events"], self._scope("events"), event_key, reverse=True)
+        if event is None or event[0][:-1] != event_key[:-1]:
+            event = self._seek(roots["events"], self._scope("events"), event_key)
+        while event is not None and event[0][:6] == prefix:
+            start, state = event
+            following = self._seek(roots["events"], self._scope("events"), start, strict=True)
+            end = following[0][-1] if following is not None and following[0][:-1] == start[:-1] else None
+            if self._event(state):
+                owner = prefix[:4] + (start[-2],)
+                anchor_identity = owner + (start[-1],)
+                anchor = self._get(roots["occurrences"], self._scope("occurrences"), anchor_identity)
+                if anchor is not None:
+                    self._binding(anchor, anchor_identity, authenticate=False)
+                if anchor is None or not anchor["retained"]:
+                    raise IndexIntegrityError("experimental positive event occurrence is absent")
+                same_owner = bound is not None and owner[4] == bound[1]
+                lower = max(start[-1], bound[2]) if same_owner else start[-1]
+                found = self._retained_neighbor(roots, owner + (lower,),
+                    strict=bool(same_owner and strict and lower == bound[2]))
+                if found is not None and (end is None or found[0][-1] < end):
+                    return owner[3], owner[4], found[0][-1]
+            event = following
+        return None
+
+    def _joined(self, roots, directory, key, *, required=False):
+        owner = self._owner(directory, key)
+        identity = owner + (key[2],)
+        value = self._get(roots["occurrences"], self._scope("occurrences"), identity)
+        flag = "current" if directory[3] == "current_at_cut" else "retained"
+        if value is not None:
+            self._binding(value, identity, authenticate=False)
+        if value is None or not value[flag]:
+            if required:
+                raise IndexIntegrityError("experimental inverse points at absent occurrence")
+            return None
+        source = self._binding(value, identity)
+        payload = self._get(value["map"], self._map_scope(owner), directory[6:])
+        if payload is None:
+            if required:
+                raise IndexIntegrityError("experimental inverse disagrees with field map")
+            return None
+        if directory[6] not in value["lengths"]:
+            raise IndexIntegrityError("experimental field lacks its occurrence length")
+        length = value["lengths"][directory[6]]
+        return index_module._posting_from_value(key, {**source,
+            "positions": self._vector_positions(payload, directory, length), "field_length": length}, directory)
+
+    def posting(self, root, directory, key):
+        with self._operation():
+            index_module._validate_directory_key(directory)
+            roots = self._roots(root)
+            if directory[0] != "lexical":
+                return super().posting(roots["ordinary"], directory, key)
+            actual = self._seek_lexical(roots, directory, key)
+            return self._joined(roots, directory, key, required=True) if actual == key else None
+
+    def postings(self, root, directory, after=None):
+        with self._operation():
+            index_module._validate_directory_key(directory)
+            roots = self._roots(root)
+            if directory[0] != "lexical":
+                yield from super().postings(roots["ordinary"], directory, after)
+                return
+            key = self._seek_lexical(roots, directory, after, strict=after is not None)
+            while key is not None:
+                yield self._joined(roots, directory, key, required=True)
+                key = self._seek_lexical(roots, directory, key, strict=True)
+
+    def search_field(self, root, prefix, query, *, after=None, origin_commit_at_most=None):
+        normalized = query.casefold()
+        if not normalized:
+            raise ValueError("empty experimental query")
+        if origin_commit_at_most is not None and not index_module._integer(origin_commit_at_most):
+            raise ValueError("origin cut must be a nonnegative integer")
+        width = min(3, len(normalized))
+        grams = {}
+        for offset in range(len(normalized) - width + 1):
+            grams.setdefault(normalized[offset:offset + width], []).append(offset)
+        directories = [tuple(prefix) + (gram,) for gram in grams]
+        for directory in directories:
+            index_module._validate_directory_key(directory)
+        with self._operation():
+            roots = self._roots(root)
+            keys = [self._seek_lexical(roots, directory, after, strict=after is not None) for directory in directories]
+            while all(key is not None for key in keys):
+                largest = max(keys)
+                if any(key != largest for key in keys):
+                    keys = [self._seek_lexical(roots, directory, largest) if key < largest else key
+                            for directory, key in zip(directories, keys)]
+                    continue
+                postings = [self._joined(roots, directory, largest, required=True) for directory in directories]
+                first = postings[0]
+                starts = None
+                for posting, offsets in zip(postings, grams.values()):
+                    if any(getattr(posting, name) != getattr(first, name) for name in (
+                            *_SourceFactoredSortedDiscriminator._SOURCE_FIELDS, "field_length")):
+                        raise IndexIntegrityError("experimental intersected source qualifications differ")
+                    for offset in offsets:
+                        shifted = {position - offset for position in posting.positions if position >= offset}
+                        starts = shifted if starts is None else starts & shifted
+                if starts and (origin_commit_at_most is None or first.origin_commit <= origin_commit_at_most):
+                    yield first
+                # Strict progress after both accepted and rejected alignments.
+                keys[0] = self._seek_lexical(roots, directories[0], largest, strict=True)
+
+    def iter_entries(self, root):
+        # Audit from maps, NOT from the inverse query path: compare BOTH inverse
+        # directions, exact inventories and all source-derived logical Postings.
+        # Sorting/materialization here is explicit small-fixture audit cost.
+        with self._operation():
+            roots = self._roots(root)
+            ordinary = list(super().iter_entries(roots["ordinary"]))
+            relation = list(ordinary)
+            inventories = {(self._owner(directory, posting.key) + (posting.key[2],), directory[3])
+                           for directory, posting in ordinary if directory[0] == "owner_inventory"}
+            expected_inventory, heads, current, events, previous = set(), {}, {}, {}, {}
+            for identity, binding in self._items(roots["occurrences"], self._scope("occurrences")):
+                self._binding(binding, identity)
+                owner = identity[:-1]
+                facts = self._map_values(binding, owner)
+                for selected, flag in (("current_at_cut", "current"), ("retained_history", "retained")):
+                    if binding[flag]:
+                        expected_inventory.add((identity, selected))
+                        group = self._group_at(roots, identity, selected)
+                        relation.extend((directory, posting) for directory, posting in group.items() if directory[0] == "lexical")
+                if binding["current"]:
+                    if owner in heads:
+                        raise IndexIntegrityError("experimental duplicate current head")
+                    heads[owner] = {"revision": identity[-1]}
+                    for field, gram in facts:
+                        current[owner[:4] + (field, gram, owner[4])] = {"present": True}
+                if binding["retained"]:
+                    prior = previous.get(owner, set())
+                    for field, gram in prior ^ facts.keys():
+                        events[owner[:4] + (field, gram, owner[4], identity[-1])] = {"present": (field, gram) in facts}
+                    previous[owner] = facts.keys()
+            if inventories != expected_inventory:
+                raise IndexIntegrityError("experimental source inventory/occurrence relation differs")
+            for name, expected in (("heads", heads), ("current", current), ("events", events)):
+                if dict(self._items(roots[name], self._scope(name))) != expected:
+                    raise IndexIntegrityError("experimental inverse/field-map relation differs")
+            for directory, posting in sorted(relation, key=lambda item: (item[0], item[1].key)):
+                yield directory, posting
+
+
 class _LayoutSearchDiscriminator:
     """Reuse the production positional algorithm over test-only layout reads.
 
@@ -1042,6 +1544,13 @@ class _LayoutSearchDiscriminator:
         return self.layout.posting(self.root_digest, directory, key)
 
     def search_field(self, prefix, query, *, after=None, origin_commit_at_most=None):
+        if isinstance(self.layout, _OccurrenceRangeDiscriminator):
+            if self.layout._depth:
+                self._fail("experimental query cannot share an active operation")
+            with closing(self.layout.search_field(self.root_digest, prefix, query, after=after,
+                                                 origin_commit_at_most=origin_commit_at_most)) as iterator:
+                yield from iterator
+            return
         candidate = isinstance(self.layout, _MultiwayRangeDiscriminator)
         if candidate and self.layout._depth:
             self._fail("experimental query cannot share an active operation")
@@ -1183,6 +1692,331 @@ def _measure_layout(testcase, packed, ranges, action, *, classify=False):
 
 class OwnerContentIndexTests(unittest.TestCase):
     """Private access-graph checks, not Store publication or source-custody proof."""
+
+    def _occurrence_comparison(self):
+        from research_core.owner_content_access import SourceProjection, capture_source_projections, source_entries
+
+        def source(ordinal, revision, content):
+            owner = f"context.occurrence.{ordinal:02}"
+            fields = {"id": owner, "title": "qualified scale", "content": content,
+                      "relationships": "requires positive-rooted scale; does not exclude the parent program"}
+            document = {"account": content, "known_omissions": ["contour normalization remains qualified"]}
+            return SourceProjection(PROJECT, MISSION, "context", owner, revision,
+                hashlib.sha256(canonical_json_bytes(document)).hexdigest(), revision, document,
+                {"root": fields, "delegated": {**fields, "content": "delegated: " + content}},
+                selected_at_commit=revision)
+
+        def all_entries(current, retained):
+            return tuple(entry for selected, sources in (("current_at_cut", current), ("retained_history", retained))
+                         for item in sources for entry in source_entries(item, selected))
+
+        initial = [source(ordinal, 2, (f"abcde Straße common owner {ordinal}; " + "a" * 256)[:256]) for ordinal in range(8)]
+        # Exact 256-codepoint accounts; lexical diversity is not inferred from
+        # numeric owner labels. A single rare marker exercises stream seeking.
+        initial[-1] = source(7, 2, initial[-1].fields["root"]["content"][:-4] + " qzx")
+        current, retained = list(initial), list(initial)
+        cuts, deltas = [(tuple(current), tuple(retained))], []
+        contents = (initial[3].fields["root"]["content"].replace("abcde", "abxde"),
+                    initial[3].fields["root"]["content"] + " qzx",
+                    "prefix shift " + initial[3].fields["root"]["content"] + " qzx")
+        for revision, content in zip((7, 11, 20), contents):
+            old, new = current[3], source(3, revision, content)
+            removed = tuple(source_entries(old, "current_at_cut"))
+            added = tuple(chain(source_entries(new, "retained_history"), source_entries(new, "current_at_cut")))
+            deltas.append((removed, added))
+            current[3] = new
+            retained.append(new)
+            cuts.append((tuple(current), tuple(retained)))
+        expected = [all_entries(*cut) for cut in cuts]
+
+        def assert_relation(experiment, root, entries):
+            wanted = sorted((directory, posting.key, posting._canonical_bytes()) for directory, posting in entries)
+            actual = [(directory, posting.key, posting._canonical_bytes()) for directory, posting in experiment.iter_entries(root)]
+            self.assertEqual(actual, wanted)
+
+        query_specs = [(selected, variant, query) for selected, variant in (
+            ("current_at_cut", "root"), ("retained_history", "delegated"))
+            for query in ("abcde", "qzx", "STRASSE", "common qzx", "a", "never-present")]
+
+        def query(experiment, root, cut, selected, variant, text):
+            sources = cut[0] if selected == "current_at_cut" else cut[1]
+            wanted = sorted((item.kind, item.identity, item.revision) for item in sources
+                            if variant in item.fields and text.casefold() in item.fields[variant]["content"].casefold())
+            prefix = ("lexical", PROJECT, MISSION, selected, variant, "context", "content")
+            reader, found, cursor, pages = _LayoutSearchDiscriminator(experiment, root), [], None, 0
+            while True:
+                page, more = reader.page(prefix, text, 1, after=cursor)
+                pages += 1
+                found.extend(posting.key for posting in page)
+                if not more:
+                    break
+                self.assertEqual(len(page), 1)
+                self.assertNotEqual(cursor, page[-1].key)
+                cursor = page[-1].key
+            self.assertEqual(found, wanted)
+            return pages, len(found)
+
+        results = []
+        for mode in (4, 6):
+            with closing(sqlite3.connect(":memory:")) as connection:
+                packed = _PackedPostingDiscriminator(connection)
+                experiment = (_OccurrenceRangeDiscriminator(packed) if mode == 6
+                              else _MultiwayRangeDiscriminator(packed, position_mode="oversized_compact"))
+
+                def measure(action):
+                    return _measure_layout(self, packed, experiment, action)
+
+                def build():
+                    # Projection input exists independently; source sort and
+                    # candidate ingestion BOTH belong to this measured build.
+                    with index_module._SortedEntries(expected[0], integrity_error=IndexIntegrityError) as ordered:
+                        return experiment.build(ordered)
+
+                root, build_cost = measure(build)
+                roots, updates = [root], []
+                for removals, additions in deltas:
+                    root, cost = measure(lambda: experiment.replace_source(root, removals, additions))
+                    roots.append(root)
+                    updates.append(cost)
+                _, audit_cost = measure(lambda: [assert_relation(experiment, old_root, entries)
+                    for old_root, entries in zip(roots, expected)])
+                query_results, query_cost = measure(lambda: [query(experiment, root, cuts[-1], *spec) for spec in query_specs])
+                old_page = query(experiment, roots[0], cuts[0], "retained_history", "root", "abcde")
+                retained_objects, retained_bytes = _layout_totals(connection)
+                extra = {}
+                if mode == 6:
+                    guarded_prefix = ("lexical", PROJECT, MISSION, "retained_history", "root", "context", "content")
+                    with mock.patch.object(experiment, "_roots", side_effect=AssertionError("invalid cut read graph")):
+                        for invalid_cut in (-1, True, "2", 1.5):
+                            with self.assertRaisesRegex(ValueError, "origin cut"):
+                                tuple(experiment.search_field(root, guarded_prefix, "a", origin_commit_at_most=invalid_cut))
+                    bounded = tuple(experiment.search_field(root, list(guarded_prefix), "a", origin_commit_at_most=11))
+                    self.assertEqual([posting.key for posting in bounded], sorted(
+                        (item.kind, item.identity, item.revision) for item in retained
+                        if item.origin_commit <= 11 and "a" in item.fields["root"]["content"].casefold()))
+                    # No-op and rejected preimages preserve exact published
+                    # roots and the complete existing object table.
+                    same_entries = tuple(chain(source_entries(current[3], "current_at_cut"),
+                                               source_entries(current[3], "retained_history")))
+                    same_root, noop_cost = measure(lambda: experiment.replace_source(root, same_entries, same_entries))
+                    self.assertEqual(same_root, root)
+                    self.assertEqual((noop_cost["new_objects"], noop_cost["new_encoded_bytes"]), (0, 0))
+                    incomplete = tuple(item for item in same_entries if item[0][0] != "lexical")
+                    with self.assertRaisesRegex(IndexIntegrityError, "preimage"):
+                        experiment.replace_source(root, incomplete, same_entries)
+                    bad = replace(current[3], payload_digest="f" * 64)
+                    with self.assertRaisesRegex(IndexIntegrityError, "collision"):
+                        experiment.replace_source(root, (), tuple(source_entries(bad, "current_at_cut")))
+                    self.assertEqual(_layout_totals(connection), (retained_objects, retained_bytes))
+
+                    # Metadata-only replacement at an existing retained key:
+                    # the exact qualifications change, but field maps and
+                    # presence events are byte-identical. Then insert revision
+                    # 9 out of order, proving actual gapped inventory handling.
+                    selected = replace(initial[3], selected_at_commit=23, retired_at_commit=24)
+                    selected_entries = tuple(source_entries(selected, "retained_history"))
+                    metadata_root, metadata_cost = measure(lambda: experiment.replace_source(root,
+                        tuple(source_entries(initial[3], "retained_history")), selected_entries))
+                    with experiment._operation():
+                        before_roots, after_roots = experiment._roots(root), experiment._roots(metadata_root)
+                        self.assertEqual(before_roots["events"], after_roots["events"])
+                        self.assertEqual(before_roots["current"], after_roots["current"])
+                        owner = (PROJECT, MISSION, "root", "context", initial[3].identity)
+                        binding_before = experiment._get(before_roots["occurrences"], experiment._scope("occurrences"), owner + (2,))
+                        binding_after = experiment._get(after_roots["occurrences"], experiment._scope("occurrences"), owner + (2,))
+                        self.assertEqual(binding_before["map"], binding_after["map"])
+                        self.assertNotEqual(binding_before["source"], binding_after["source"])
+                    adjusted = tuple(selected if item == initial[3] else item for item in retained)
+                    assert_relation(experiment, metadata_root, all_entries(current, adjusted))
+                    middle = source(3, 9, "abcde qzx wrong positional abc--bcd--cde")
+                    middle_root = experiment.replace_source(metadata_root, (), tuple(source_entries(middle, "retained_history")))
+                    middle_cut = (tuple(current), adjusted + (middle,))
+                    assert_relation(experiment, middle_root, all_entries(*middle_cut))
+                    query(experiment, middle_root, middle_cut, "retained_history", "root", "abcde")
+                    prefix = ("lexical", PROJECT, MISSION, "retained_history", "root", "context", "content")
+                    # The positive 'a' interval starts at revision 2. Resuming
+                    # inside it MUST find actual revision 9, not skip to a later
+                    # presence event or invent revision 8.
+                    page, _more = _LayoutSearchDiscriminator(experiment, middle_root).page(
+                        prefix, "a", 1, after=("context", initial[3].identity, 7))
+                    self.assertEqual(page[0].key, ("context", initial[3].identity, 9))
+                    # A pure positional decoy contains every trigram but not
+                    # the substring. This uses source-owned expected strings.
+                    decoy = source(4, 3, "abc--bcd--cde")
+                    decoy_root = experiment.replace_source(middle_root, (), tuple(source_entries(decoy, "retained_history")))
+                    decoy_cut = (tuple(current), middle_cut[1] + (decoy,))
+                    query(experiment, decoy_root, decoy_cut, "retained_history", "root", "abcde")
+                    assert_relation(experiment, decoy_root, all_entries(*decoy_cut))
+
+                    # An inventory-only occurrence is a real absence boundary,
+                    # not a missing source. Reappearance and removal of an
+                    # interior retained occurrence repair both neighboring
+                    # event transitions without assuming append-only history.
+                    empty_document = {"known_omissions": []}
+                    empty = SourceProjection(PROJECT, MISSION, "context", current[3].identity, 25,
+                        hashlib.sha256(canonical_json_bytes(empty_document)).hexdigest(), 25, empty_document,
+                        {variant: {field: "" for field in index_module.SEARCH_FIELDS}
+                         for variant in ("root", "delegated")}, selected_at_commit=25)
+                    empty_root = experiment.replace_source(root, tuple(source_entries(current[3], "current_at_cut")),
+                        tuple(chain(source_entries(empty, "current_at_cut"), source_entries(empty, "retained_history"))))
+                    empty_current = tuple(empty if item == current[3] else item for item in current)
+                    assert_relation(experiment, empty_root, all_entries(empty_current, (*retained, empty)))
+                    restored = source(3, 31, "abcde qzx")
+                    restored_root = experiment.replace_source(empty_root, tuple(source_entries(empty, "current_at_cut")),
+                        tuple(chain(source_entries(restored, "current_at_cut"), source_entries(restored, "retained_history"))))
+                    restored_current = tuple(restored if item == empty else item for item in empty_current)
+                    restored_cut = (restored_current, (*retained, empty, restored))
+                    assert_relation(experiment, restored_root, all_entries(*restored_cut))
+                    query(experiment, restored_root, restored_cut, "retained_history", "root", "abcde")
+                    removed_middle_root = experiment.replace_source(middle_root,
+                        tuple(source_entries(middle, "retained_history")), ())
+                    assert_relation(experiment, removed_middle_root, all_entries(current, adjusted))
+                    retired = replace(restored, retired_at_commit=35)
+                    retired_root = experiment.replace_source(restored_root,
+                        tuple(chain(source_entries(restored, "current_at_cut"), source_entries(restored, "retained_history"))),
+                        tuple(source_entries(retired, "retained_history")))
+                    retired_cut = (tuple(item for item in restored_current if item != restored), (*retained, empty, retired))
+                    assert_relation(experiment, retired_root, all_entries(*retired_cut))
+                    query(experiment, retired_root, retired_cut, "current_at_cut", "root", "qzx")
+
+                    original_items, original_node = experiment._items, experiment._node
+                    seek_calls = {"current": 0, "events": 0, "occurrences": 0}
+                    original_seek = experiment._seek
+
+                    def counted_seek(tree, scope, key, **kwargs):
+                        if scope in tuple(experiment._scope(name) for name in seek_calls):
+                            seek_calls[scope[-1]] += 1
+                        return original_seek(tree, scope, key, **kwargs)
+
+                    def no_scan(tree, scope, after=None):
+                        if scope in tuple(experiment._scope(name) for name in seek_calls):
+                            raise AssertionError("query restarted a full candidate inventory iterator")
+                        yield from original_items(tree, scope, after)
+
+                    def current_only(tree, scope, **kwargs):
+                        if scope == experiment._scope("events"):
+                            raise AssertionError("current query read retained presence events")
+                        return original_node(tree, scope, **kwargs)
+
+                    with (mock.patch.object(experiment, "_items", new=no_scan),
+                          mock.patch.object(experiment, "_seek", new=counted_seek),
+                          mock.patch.object(experiment, "_node", new=current_only)):
+                        query(experiment, root, cuts[-1], "current_at_cut", "root", "qzx")
+                    self.assertEqual(seek_calls["events"], 0)
+                    with (mock.patch.object(experiment, "_items", new=no_scan),
+                          mock.patch.object(experiment, "_seek", new=counted_seek)):
+                        query(experiment, middle_root, middle_cut, "retained_history", "root", "qzx")
+                    self.assertGreater(seek_calls["events"], 0)
+
+                    # Capture's delegated occurrence 0 and root occurrence 3
+                    # coexist. Root 3->9 must not change delegated head/source.
+                    capture = {"capture_id": "capture.occurrence", "project_id": PROJECT, "mission_id": MISSION,
+                        "executive_epoch_id": "epoch.one", "capture_kind": "output", "observation_id": "observation.one",
+                        "assignment_id": "assignment.one", "provenance": {}, "completion": {"state": "completed"}, "artifacts": []}
+                    descriptor = {"id": "capture:capture.occurrence", "kind": "capture", "title": "capture.occurrence",
+                        "capture_kind": "output", "origin_epoch_id": "epoch.one", "origin_epoch_state": "completed",
+                        "late_classification": None, "cut_relation": "after_latest_checkpoint", "pending_state": "current_pending",
+                        "native_lineage": None, "artifacts": [], "failed_interval_or_late_output": False,
+                        "trust_class": "custody_descriptor", "completeness": "descriptor"}
+                    captures = capture_source_projections(project_id=PROJECT, capture=capture, origin_commit=2,
+                        root_descriptor=descriptor, projection_commit=3)
+                    capture_root = experiment.replace_source(root, (), all_entries(captures, captures))
+                    newer = capture_source_projections(project_id=PROJECT, capture=capture, origin_commit=2,
+                        root_descriptor={**descriptor, "pending_state": "fully_covered"}, projection_commit=9)[1]
+                    capture_changed = experiment.replace_source(capture_root,
+                        tuple(source_entries(captures[1], "current_at_cut")),
+                        tuple(chain(source_entries(newer, "current_at_cut"), source_entries(newer, "retained_history"))))
+                    for variant, revision in (("delegated", 0), ("root", 9)):
+                        directory = ("lexical", PROJECT, MISSION, "current_at_cut", variant, "capture", "id")
+                        page, _more = _LayoutSearchDiscriminator(experiment, capture_changed).page(directory, "capture", 1)
+                        self.assertEqual(page[0].key, ("capture", capture["capture_id"], revision))
+                        self.assertEqual(page[0].source_origin_commit, 2)
+                        self.assertEqual(page[0].origin_commit, 2 if variant == "delegated" else 9)
+                        self.assertEqual(page[0].metadata["reference"]["revision"], 0)
+                    assert_relation(experiment, capture_root, expected[-1] + all_entries(captures, captures))
+                    assert_relation(experiment, capture_changed, expected[-1] + all_entries((captures[0], newer), (*captures, newer)))
+
+                    # Missing/corrupt routed descendants must fail on the NEXT
+                    # request, after the previous operation cache was cleared.
+                    with experiment._operation():
+                        bound_roots = experiment._roots(root)
+                        binding = experiment._get(bound_roots["occurrences"], experiment._scope("occurrences"),
+                            (PROJECT, MISSION, "root", "context", current[3].identity, 20))
+                    directory = ("lexical", PROJECT, MISSION, "current_at_cut", "root", "context", "content", "qzx")
+                    for digest in (binding["map"]["digest"], binding["source"], bound_roots["current"]["digest"]):
+                        for damage in ("missing", "changed"):
+                            connection.execute("SAVEPOINT occurrence_damage")
+                            try:
+                                if damage == "missing":
+                                    connection.execute("DELETE FROM packed_posting_experiment WHERE digest=?", (digest,))
+                                else:
+                                    connection.execute("UPDATE packed_posting_experiment SET body='{}' WHERE digest=?", (digest,))
+                                with self.assertRaises(IndexIntegrityError):
+                                    experiment.posting(root, directory, ("context", current[3].identity, 20))
+                                self.assertEqual((experiment._cache, experiment._pending, experiment._depth), ({}, {}, 0))
+                            finally:
+                                connection.execute("ROLLBACK TO occurrence_damage")
+                                connection.execute("RELEASE occurrence_damage")
+                    # A rehashed omitted inverse event can be internally
+                    # authenticated. Independent map/inverse audit, not a false
+                    # negative-query guarantee, is what must reject omission.
+                    connection.execute("SAVEPOINT missing_event")
+                    try:
+                        with experiment._operation():
+                            event_key = (PROJECT, MISSION, "root", "context", "content", "qzx", current[3].identity, 11)
+                            event_value = experiment._get(bound_roots["events"], experiment._scope("events"), event_key)
+                            self.assertIsNotNone(event_value)
+                            bad_events = experiment._edit(bound_roots["events"], experiment._scope("events"), {event_key: (event_value, None)})
+                            broken = experiment._commit(experiment._edit(root, experiment._ROOT,
+                                {("events",): (bound_roots["events"], bad_events)}))
+                        with self.assertRaisesRegex(IndexIntegrityError, "inverse/field-map"):
+                            tuple(experiment.iter_entries(broken))
+                    finally:
+                        connection.execute("ROLLBACK TO missing_event")
+                        connection.execute("RELEASE missing_event")
+                    connection.execute("SAVEPOINT missing_event_anchor")
+                    try:
+                        with experiment._operation():
+                            anchor_identity = (PROJECT, MISSION, "root", "context", current[7].identity, 2)
+                            anchor = experiment._get(bound_roots["occurrences"], experiment._scope("occurrences"), anchor_identity)
+                            absent = experiment._edit(bound_roots["occurrences"], experiment._scope("occurrences"),
+                                {anchor_identity: (anchor, None)})
+                            broken = experiment._commit(experiment._edit(root, experiment._ROOT,
+                                {("occurrences",): (bound_roots["occurrences"], absent)}))
+                        with self.assertRaisesRegex(IndexIntegrityError, "positive event occurrence"):
+                            tuple(experiment.search_field(broken, guarded_prefix, "qzx",
+                                after=("context", current[7].identity, 0)))
+                        self.assertEqual((experiment._cache, experiment._pending, experiment._depth), ({}, {}, 0))
+                    finally:
+                        connection.execute("ROLLBACK TO missing_event_anchor")
+                        connection.execute("RELEASE missing_event_anchor")
+                    self.assertEqual(_LayoutSearchDiscriminator(experiment, root).page(
+                        guarded_prefix, "qzx", 1, after=("context", current[7].identity, 2)), ((), False))
+                    # Outward generator cancellation also releases all proof
+                    # state; the next request must authenticate afresh.
+                    iterator = experiment.postings(root, directory)
+                    self.assertIsNotNone(next(iterator))
+                    iterator.close()
+                    self.assertEqual((experiment._cache, experiment._pending, experiment._depth), ({}, {}, 0))
+                    extra = {"noop": noop_cost, "metadata_update": metadata_cost,
+                        "seek_calls": seek_calls, "current_avoids_retained_events": 1,
+                        "independent_inverse_map_audit_verified": 1, "complete_preimages_verified": 1,
+                        "gaps_and_interval_cursor_verified": 1, "variant_partitioned_capture_verified": 1,
+                        "empty_reappearance_retirement_and_interior_removal_verified": 1,
+                        "fresh_descendant_failure_cleanup_verified": 1}
+                self.assertLessEqual(experiment.peak_cache_items, experiment.cache_items_limit)
+                self.assertLessEqual(experiment.peak_cache_bytes, experiment.cache_bytes_limit)
+                results.append({"variant": mode, "build": build_cost, "updates": updates,
+                    "all_roots_audit": audit_cost, "queries": query_cost,
+                    "query_pages": sum(item[0] for item in query_results), "query_items": sum(item[1] for item in query_results),
+                    "old_query_pages": old_page[0], "old_query_items": old_page[1],
+                    "logical_before": len(expected[0]), "logical_after": len(expected[-1]),
+                    "initial_current_projected_utf8_bytes": sum(len(text.encode()) for item in initial
+                        for fields in item.fields.values() for text in fields.values()),
+                    "total_retained_objects": retained_objects, "total_retained_encoded_bytes": retained_bytes,
+                    "page_payload_bytes": experiment.page_bytes, "cache_peak_items": experiment.peak_cache_items,
+                    "cache_peak_encoded_bytes": experiment.peak_cache_bytes, **extra})
+        return results
 
     def setUp(self):
         self.connection = sqlite3.connect(":memory:")
@@ -3729,6 +4563,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                     "cache_peak_items": experiment.peak_cache_items,
                     "cache_peak_encoded_bytes": experiment.peak_cache_bytes})
         rows[2]["oversized_position_modes"] = oversized_modes
+        rows[2]["occurrence_modes"] = self._occurrence_comparison()
         for experiment in (growth, ranges, page_ranges, shared_positions, vector_pages, vector_overflow):
             self.assertLessEqual(experiment.peak_cache_items, experiment.cache_items_limit)
             self.assertLessEqual(experiment.peak_cache_bytes, experiment.cache_bytes_limit)
@@ -3760,11 +4595,11 @@ class OwnerContentIndexTests(unittest.TestCase):
             "Nested variants 3/4/5 use fresh tables, matching4096-byte pages and the existing2048-position Posting plus alternating gaps;5 adds bounded inline posting leaves. Sorting is outside build. Earlier1024-byte measurements are not causal timing comparisons; old1024 growth/cache controls remain. These are not issued sources or Mission-scale qualification.",
             "Current production persist already writes only reachable final nodes; measurements do not attribute its node growth to writing intermediate ancestors.",
             "Selected-directory fixtures preserve growth/collapse/overflow and cleanup. One authenticated object record retains distinct basic/child proof states under the same limits. Per-page counters isolate within-page rereads; no cross-page cache or sibling-check relaxation.",
-            "Only explicit fixture deltas are supported. Six savepoint-isolated rebalance cases compare identical replacement and retained revision addition at early/middle/late keys, not current-head removal. Physical identity/writes are observations; pair instrumentation changes timing. The whole-manifest control includes old-relation read/reconstruction/sort/build work.",
+            "Only explicit fixture deltas are supported. Nested occurrence modes4/6 compare fresh tables and complete source_entries groups for eight256-codepoint accounts, not Store custody or real Context projectors.6 shares the page writer, joins qualified occurrences and seeks presence events; full audit materializes fixture relations. Physical counts are not logical counts. Rebalance cases remain retained additions, not current removal.",
             "Page bounds apply to payload JSON, not envelopes/RSS; cache accounting charges each body once plus bounded proof flags, with unchanged 128-entry/2MiB limits. Builders/deltas/staging plus the largest decoded value remain materialized. Default envelope bytes are checked independently.",
             "Oversized values have authenticated chunk trees; arbitrary oversized routing keys, a streaming production builder and crash/restart behavior are not qualified.",
             "Only reachable staged objects persist. Direct-inline cases check zero posting-page staging; equivalent tree-path byte oracles run outside measured costs. Other transient encodings remain charged. Categories classify whole objects, so inline members count as directory bytes; compare totals. Vector chunks remain overflow. Transition costs use the existing object union.",
-            "Revision/source fanout is unchanged. Sharing retains field_length per membership and the same cache bound. Oversized writer cutoff is the experimental page_bytes/3 payload policy, not an accepted threshold. Compact wins only on complete vector payload bytes, not total storage. Same-owner stored reuse differs from query-cache or cross-owner reuse.",
+            "Revision/source fanout is unchanged in modes0-5; occurrence6 separately factors revision qualifications/length and owner-local lexical maps. Current and retained inverse reads differ; root/delegated heads are separate. Source groups/deltas and audit are materialized; query seeks never walk from revision1. Compact cutoff remains experimental page_bytes/3, not a selected profile or overall-storage guarantee.",
             "Length-only refers to the lexical positions/length payload; revision/source bindings may also change in those memberships. Census work is outside timed phases.",
             "Point, negative and successor reads authenticate routed cells and direct child summaries; complete source relation and old roots are separately compared.",
             "Qualifications/full Posting validation remain exact. Compact bounds precede expansion. Writers keep complete small posting leaves inline; readers accept equivalent authenticated outer overflow only within the same decoded scope/count/order/byte bound, and equivalent absolute vectors without optimality proof. Positions still materialize. Custody, public queries, migration and production atomicity remain unqualified.",

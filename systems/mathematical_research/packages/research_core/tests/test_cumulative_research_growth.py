@@ -588,7 +588,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
     def _compare_retained_source_layouts(self, before_inventory, after_inventory, before_cut, after_cut,
                                         *, continuations=(), multiway_only=False, progress=None,
                                         position_mode=None, selected_queries=None, position_census=False,
-                                        inline_posting_leaves=False):
+                                        inline_posting_leaves=False, occurrence_factoring=False):
         """Existing physical experiments over explicitly supplied source cuts.
 
         Immutable source inventories are shared inputs, never index-derived
@@ -737,15 +737,20 @@ class IndexDevelopmentControlTests(unittest.TestCase):
             self.assertIn(position_mode, ("inline", "oversized_exact", "oversized_compact"))
         if inline_posting_leaves:
             self.assertEqual(position_mode, "oversized_compact")
+        if occurrence_factoring:
+            self.assertEqual(position_mode, "oversized_compact")
+            self.assertFalse(inline_posting_leaves)
         # Each explicit mode needs a fresh schema as well as empty data; the
         # comparison savepoint rolls back rows, not the committed table setup.
         target_name = ("small-layout-control.sqlite3" if position_mode is None
-                       else f"small-layout-control-{position_mode}{'-inline-leaves' if inline_posting_leaves else ''}.sqlite3")
+                       else f"small-layout-control-{position_mode}{'-occurrences' if occurrence_factoring else '-inline-leaves' if inline_posting_leaves else ''}.sqlite3")
         target_path = Path(self.temporary.name) / target_name
         rows = []
         with closing(sqlite3.connect(target_path)) as target:
             packed = layout_fixture._PackedPostingDiscriminator(target, leaf_bytes=2048)
-            if position_mode is None:
+            if occurrence_factoring:
+                ranges = layout_fixture._OccurrenceRangeDiscriminator(packed, page_bytes=4096)
+            elif position_mode is None:
                 ranges = layout_fixture._MultiwayRangeDiscriminator(packed)
             else:
                 ranges = layout_fixture._MultiwayRangeDiscriminator(
@@ -825,7 +830,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 return changed, costs
 
             if position_mode is not None:
-                variant = (5 if inline_posting_leaves else
+                variant = (6 if occurrence_factoring else 5 if inline_posting_leaves else
                            {"inline": 1, "oversized_exact": 3, "oversized_compact": 4}[position_mode])
                 selected_layouts = ((variant, ranges),)
             else:
@@ -986,13 +991,13 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 self.assertEqual(layout_fixture._layout_totals(target), (0, 0))
         return rows, preparation
 
-    def _index_context_treatments(self, owner):
+    def _index_context_treatments(self, owner, *, account_codepoints=2048):
         """The unchanged shared-term recipe, without Store publication."""
         treatments = {}
         qualification = "Synthetic finite interface only; uniform extension requires another argument."
         for ordinal in range(8):
             words = " ".join(f"controlcase Straße finite interface term{number:03d}" for number in range(64))
-            account = (words * 2)[:2048]
+            account = (words * 2)[:account_codepoints]
             if owner == 7 and ordinal == 7:
                 account += " only-owner-07"
             treatments[f"part{ordinal}"] = self._scientific_treatment(account, qualifications=[qualification])
@@ -1763,9 +1768,10 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
         self.temporary, self.setup_work = self._phase(tempfile.TemporaryDirectory)
         self.addCleanup(self.temporary.cleanup)
 
-    def test_eight_owner_projected_population_compact_leaf_comparison(self):
-        """Fixed synthetic population control; raw unittest discovery includes it."""
+    def _projected_population_comparison(self, *, occurrence_control=False):
+        """One fixture and source oracle for the two fixed population controls."""
         started = time.perf_counter()
+        account_codepoints = 256 if occurrence_control else 2048
         affected = "context.index-control.00"
 
         def project(document, revision):
@@ -1812,7 +1818,7 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
                     "project_id": "project.rh", "mission_id": "mission.1", "context_id": identity,
                     "purpose": "Synthetic Mission-wide understanding, not Strategy selection.",
                     "question": "What remains established across the parent program?",
-                    "treatments": self._index_context_treatments(owner), "exposed_treatments": [],
+                    "treatments": self._index_context_treatments(owner, account_codepoints=account_codepoints), "exposed_treatments": [],
                     "known_omissions": [], "restricted_uses": [],
                     "restrictions": ["Synthetic structural fixture; no mathematical proof."],
                     "independence_treatment": {"approach": "Synthetic fixture; no independence claim."},
@@ -1894,18 +1900,19 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
         }
         self.assertEqual(list(expected_counts.values()), [8, 8, 1, 0, 1, 0, 1, 1, 1, 1, 11, 11, 3, 2, 8, 0])
         layouts, preparations, comparisons = [], [], []
-        for phase, inline_leaves in enumerate((False, True), 1):
+        for phase, alternative in enumerate((False, True), 1):
             self._report_fixture_progress(phase, 0, 1)
             comparison_started = time.perf_counter()
             rows, preparation = self._compare_retained_source_layouts(
                 inventories[0], inventories[1], 1, 2,
                 continuations=((3, inventories[2]), (4, inventories[3])),
                 position_mode="oversized_compact", selected_queries=query_cases,
-                position_census=True, inline_posting_leaves=inline_leaves,
+                position_census=True, inline_posting_leaves=alternative and not occurrence_control,
+                occurrence_factoring=alternative and occurrence_control,
             )
             self.assertEqual(len(rows), 1)
             row = rows[0]
-            self.assertEqual(row["variant"], 4 + int(inline_leaves))
+            self.assertEqual(row["variant"], 4 + int(alternative) * (2 if occurrence_control else 1))
             self.assertEqual([item["source_cut"] for item in row["post_update_cut_audits"]], [1, 2, 3, 4])
             for name, expected in expected_counts.items():
                 self.assertEqual(row["queries"][name]["returned_items"], expected)
@@ -1940,13 +1947,16 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
             if comparison["update_cpu_available"] and comparisons[0]["update_cpu_available"] and comparisons[0]["all_updates_user_cpu_seconds"] > 0:
                 comparison["update_cpu_relative_to_external_compact"] = comparison["all_updates_user_cpu_seconds"] / comparisons[0]["all_updates_user_cpu_seconds"]
         current_bytes = summaries[0]["current_at_cut_field_utf8_bytes"]
-        print("CUMULATIVE_PROJECTED_POPULATION_CONTROL=" + json.dumps({"measurements": [{
+        prefix = ("CUMULATIVE_OCCURRENCE_FACTORING_CONTROL" if occurrence_control
+                  else "CUMULATIVE_PROJECTED_POPULATION_CONTROL")
+        print(prefix + "=" + json.dumps({"measurements": [{
             "owners": 8, "treatments_per_owner": 8, "synthetic_cuts": 4, "corrections": 3,
             "final_owner_revisions": 11, "query_cases": 16, "query_page_size": 3,
             "store_setup_performed": 0, "store_publications": 0,
             "checkpoint_copy_calls": 0, "copied_database_bytes": 0,
             "initial_current_projected_field_utf8_bytes": current_bytes,
             "initial_current_projected_bytes_within_nominal_rung": int(256 * 1024 <= current_bytes <= 384 * 1024),
+            **({"account_codepoints": account_codepoints, "occurrence_factoring_control": 1} if occurrence_control else {}),
             "current_field_presence_expected_memberships": 0,
             "page_payload_bytes": 4096, "externalization_threshold_bytes": 4096 // 3,
             "temporary_directory_setup": self.setup_work, "source_projection_preparation": source_work,
@@ -1955,22 +1965,34 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
             "comparison_observations": comparisons, "total_elapsed_seconds": time.perf_counter() - started,
         }], "limits": [
             "Fixed eight-owner synthetic projection control; raw unittest discovery includes it. No larger corpus ladder, production workload, full-growth qualification or format-selection gate.",
-            "The unchanged Store fixture recipe supplies eight treatments per owner, shared prose and one rare marker. Numeric owner labels do not establish meaningful lexical diversity.",
+            ("The same eight-treatment recipe uses256-codepoint accounts, shared prose and one rare marker for a smaller occurrence-factoring control; owner labels are not lexical diversity."
+             if occurrence_control else "The unchanged Store fixture recipe supplies eight treatments per owner, shared prose and one rare marker. Numeric owner labels do not establish meaningful lexical diversity."),
             "The Context owner validates records and real projectors/source_entries derive memberships. Synthetic origins, selections and cuts are not authenticated Store history, grants or publication proof.",
-            "Actual current root-plus-delegated field UTF8 bytes are measured against a nominal256-384KiB rung; the flag reports shape, not assumed size or a cost threshold. Retained extents are separate.",
+            ("Actual current/retained projected field bytes are measured; this256-codepoint-account control is intentionally below the nominal256-384KiB population rung. Its flag is not an acceptance gate."
+             if occurrence_control else "Actual current root-plus-delegated field UTF8 bytes are measured against a nominal256-384KiB rung; the flag reports shape, not assumed size or a cost threshold. Retained extents are separate."),
             "Only owner00/part0 changes: append, equal-length correction, prefix insertion. Seven other owners, other treatments and all non-account qualifications/metadata are asserted equal.",
             "Preserved Context defaults have empty known_omissions and therefore no current-field-presence memberships. This control does not establish presence replacement/removal behavior.",
-            "Only compact external4 and compact inline-leaf5 run, sequentially over identical inputs in separate scratch databases. No rejected control or legacy Store history is constructed.",
+            ("Only compact external4 and occurrence-factored6 run over identical inputs in separate scratch databases. Ordered authenticated seeks replace the count-based query heuristic only for6."
+             if occurrence_control else "Only compact external4 and compact inline-leaf5 run, sequentially over identical inputs in separate scratch databases. No rejected control or legacy Store history is constructed."),
             "Four exact roots are independently source-audited after later writes. Both projections/scopes preserve full Posting meaning, and16 source-derived query cases traverse all advancing pages without writes.",
             "Audit components separate source derivation/sort, ordered source-plus-graph comparison and cleanup. Comparison includes source decoding and equality, not isolated graph IO.",
             "Source validation/projection and delta preparation are separately measured. Candidate build/audit includes source-to-posting work; update cost includes only application of its explicit qualified delta.",
             "No Store checkpoint/copy occurs. Retained encoded JSON, SQLite/database/journal extents and process counters have distinct meanings; savepoint extents are not durable Store growth.",
-            "Encode hash counters include transient staged work, not just persisted objects. Inline payloads count as directory bytes; compare total objects/bytes as well as categories.",
+            ("Encode hashes include transient work. Existing legacy category labels do not identify new occurrence/map roles; total encoded objects/bytes and actual query/audit costs are the comparison."
+             if occurrence_control else "Encode hash counters include transient staged work, not just persisted objects. Inline payloads count as directory bytes; compare total objects/bytes as well as categories."),
             "Owner-affinity instrumentation is not active for these modes; absence is not zero unrelated-page work or locality proof. Position census measures current memberships, not unique vectors or allocations.",
             "Process peak RSS is lifetime high water; fixture source inventories and decoded positions remain materialized. Page/cache bounds do not establish whole-process bounded memory.",
             "Sequential instrumented elapsed/CPU and OS IO are diagnostic and cache-sensitive, not randomized performance proof or an accepted SLO. Unavailable resource counters remain explicit.",
             "Both candidates and relative costs are emitted without a savings gate. A semantic pass does not select a format; missing savings or CPU regression needs explicit interpretation.",
         ]}, sort_keys=True), flush=True)
+
+    def test_eight_owner_projected_population_compact_leaf_comparison(self):
+        """Fixed synthetic population control; raw unittest discovery includes it."""
+        self._projected_population_comparison()
+
+    def test_small_owner_occurrence_factoring_comparison(self):
+        """Reduced actual-projector comparison; native tiny gates precede this run."""
+        self._projected_population_comparison(occurrence_control=True)
 
     def test_single_64kib_context_position_codec_comparison(self):
         """One explicit development rung; raw unittest discovery includes it."""
