@@ -1545,7 +1545,9 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
                 # in the old predecessor but neither the inserted occurrence
                 # nor its successor leaves a now-redundant false successor
                 # event. Include old boundary support, not only new presence.
-                for field, gram in hints | old_previous_facts.keys() | previous_facts.keys() | current_facts.keys():
+                # Fixed identity makes (field, gram) the varying event-key
+                # prefix. Keep every preimage/absence read, in page order.
+                for field, gram in sorted(hints | old_previous_facts.keys() | previous_facts.keys() | current_facts.keys()):
                     key = identity[:4] + (field, gram, identity[4], identity[5])
                     before = self._get(roots["events"], self._scope("events"), key)
                     present = (field, gram) in current_facts
@@ -2206,7 +2208,43 @@ class OwnerContentIndexTests(unittest.TestCase):
                 bootstrap_buffers = dict(experiment.bootstrap_buffers)
                 roots, updates = [root], []
                 for removals, additions in deltas:
-                    root, cost = measure(lambda: experiment.replace_source(root, removals, additions))
+                    if mode == 6:
+                        # Observe the existing measured updates, not another
+                        # replay. Recursive _get calls are not new probes.
+                        original_get, get_depth, probes = experiment._get, 0, {}
+
+                        def ordered_event_get(tree, scope, key):
+                            nonlocal get_depth
+                            outer = get_depth == 0
+                            get_depth += 1
+                            try:
+                                value = original_get(tree, scope, key)
+                            finally:
+                                get_depth -= 1
+                            if outer and scope == experiment._scope("events"):
+                                identity = key[:4] + key[6:]
+                                probes.setdefault(identity, []).append(key)
+                                # These three updates add fresh retained keys;
+                                # negative preimages must still be read.
+                                self.assertIsNone(value)
+                            return value
+
+                        identities = {directory[1:3] + directory[4:] + posting.key[1:]
+                                      for directory, posting in additions
+                                      if directory[0] == "owner_inventory" and directory[3] == "retained_history"}
+                        wanted_probes = {identity: sorted({identity[:4] + directory[6:] + identity[4:]
+                            for directory, posting in chain(removals, additions)
+                            if directory[0] == "lexical"
+                            and (directory[1], directory[2], directory[4], directory[5], posting.key[1]) == identity[:-1]})
+                            for identity in identities}
+                        with mock.patch.object(experiment, "_get", new=ordered_event_get):
+                            root, cost = measure(lambda: experiment.replace_source(root, removals, additions))
+                        self.assertTrue(wanted_probes)
+                        self.assertTrue(all(wanted_probes.values()))
+                        self.assertEqual(probes, wanted_probes)
+                        self.assertEqual(get_depth, 0)
+                    else:
+                        root, cost = measure(lambda: experiment.replace_source(root, removals, additions))
                     roots.append(root)
                     updates.append(cost)
                 _, audit_cost = measure(lambda: [assert_relation(experiment, old_root, entries)
@@ -2632,6 +2670,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                     self.assertEqual((experiment._cache, experiment._pending, experiment._depth), ({}, {}, 0))
                     extra = {"noop": noop_cost, "metadata_update": metadata_cost, "reconstruction_reuse": reuse,
                         "bootstrap_buffers": bootstrap_buffers, "audit_guards": audit_guards,
+                        "event_preimage_order_and_absence_reads_verified": 1,
                         "seek_calls": seek_calls, "current_avoids_retained_events": 1,
                         "independent_inverse_map_audit_verified": 1, "complete_preimages_verified": 1,
                         "gaps_and_interval_cursor_verified": 1, "variant_partitioned_capture_verified": 1,
