@@ -628,9 +628,9 @@ class IndexDevelopmentControlTests(unittest.TestCase):
             prefix = ("lexical", "project.rh", "mission.1", scope, variant, "context", "content")
             found, cursor, page_count = [], None, 0
             while True:
-                page, more = index_module.OwnerContentIndex.page(view.search_field(
-                    prefix, query_text, after=cursor, origin_commit_at_most=cut,
-                ), 3)
+                page, more = view.page(prefix, query_text, 3, after=cursor, origin_commit_at_most=cut)
+                if isinstance(layout, layout_fixture._MultiwayRangeDiscriminator):
+                    self.assertEqual((layout._depth, layout._cache, layout._pending, layout._cache_bytes), (0, {}, {}, 0))
                 page_count += 1
                 for posting in page:
                     source = sources[posting.key]
@@ -696,7 +696,10 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                     old_count, costs["old_root_source_audit"] = measure(lambda: audit(layout, root, before_inventory))
                     self.assertEqual(old_count, before_count)
                     self.assertEqual(after_count, before_count - len(removals) + len(additions))
-                    for name, text, selected_scope, projection, use_before in (
+                    # The rejected whole-manifest query measurements are
+                    # retained at source checkpoint 0000000000; do not repeat
+                    # their expensive full-manifest reads in this next pass.
+                    query_cases = (
                         ("literal", "finite interface", "current_at_cut", "root", True),
                         ("short_casefold", "ß", "current_at_cut", "root", True),
                         ("rare", "only-owner-07", "current_at_cut", "root", True),
@@ -705,7 +708,8 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                         ("updated", "local-delta-control", "current_at_cut", "root", False),
                         ("retained_updated", "local-delta-control", "retained_history", "root", False),
                         ("delegated_short", "ß", "current_at_cut", "delegated", False),
-                    ):
+                    ) if variant else ()
+                    for name, text, selected_scope, projection, use_before in query_cases:
                         selected_root, selected_inventory, selected_cut = (
                             (root, before_inventory, before_cut) if use_before
                             else (changed_root, after_inventory, after_cut)
@@ -719,25 +723,27 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                         self.assertEqual(work["physical"]["new_objects"], 0)
                         self.assertEqual(work["physical"]["new_encoded_bytes"], 0)
                         query_costs[name] = {"source_cut": selected_cut, **result, **work}
-                    sources = query_sources(before_inventory, "current_at_cut", "root")
-                    self.assertFalse(any("local-delta-control" in source.fields["root"]["content"]
-                                         for source in sources.values()))
-                    absent, work = measure(lambda: query(layout, root, sources, before_cut, "local-delta-control"))
-                    self.assertEqual(absent.pop("keys"), [])
-                    self.assertEqual(absent["returned_items"], 0)
-                    self.assertEqual(work["physical"]["new_objects"], 0)
-                    query_costs["old_root_updated"] = {"source_cut": before_cut, **absent, **work}
+                    if variant:
+                        sources = query_sources(before_inventory, "current_at_cut", "root")
+                        self.assertFalse(any("local-delta-control" in source.fields["root"]["content"]
+                                             for source in sources.values()))
+                        absent, work = measure(lambda: query(layout, root, sources, before_cut, "local-delta-control"))
+                        self.assertEqual(absent.pop("keys"), [])
+                        self.assertEqual(absent["returned_items"], 0)
+                        self.assertEqual(work["physical"]["new_objects"], 0)
+                        query_costs["old_root_updated"] = {"source_cut": before_cut, **absent, **work}
                     row = {"variant": variant, "before_cut": before_cut, "after_cut": after_cut,
                            "before_sources": len(before_inventory), "after_sources": len(after_inventory),
                            "before_memberships": before_count, "after_memberships": after_count,
                            "removed_sources": removed_sources, "added_sources": added_sources,
                            "removed_memberships": len(removals), "added_memberships": len(additions),
                            "independent_relation_equal": 1, "old_root_equal": 1,
-                           "phases": costs, "queries": query_costs,
+                           "phases": costs, "query_measurements_available": int(bool(variant)),
                            "extents": {"after_build": initial_extent, "after_update": changed_extent}}
                     if variant:
                         self.assertEqual((ranges._cache, ranges._pending, ranges._depth), ({}, {}, 0))
-                        row.update(page_payload_bytes=ranges.page_bytes, cache_peak_items=ranges.peak_cache_items,
+                        row.update(queries=query_costs, query_page_local_reuse=1,
+                                   page_payload_bytes=ranges.page_bytes, cache_peak_items=ranges.peak_cache_items,
                                    cache_peak_encoded_bytes=ranges.peak_cache_bytes,
                                    cache_items_limit=ranges.cache_items_limit,
                                    cache_encoded_bytes_limit=ranges.cache_bytes_limit)
@@ -884,8 +890,8 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 "Experimental rows reuse the existing whole-manifest and multiway test layouts over authenticated before/after inventories, including genesis; they do not replace the Store's active codec. Each starts with an empty private object table under savepoint rollback.",
                 "Source authentication and source-delta projection are shared, separately measured preparation. Experimental builds/audits include source-to-posting projection and sort; updates include qualified explicit-delta application but not that shared preparation.",
                 "Experimental expected relations are independently source-derived, never read from either index. Current/retained inventory, presence, qualification and both root/delegated projections are fully compared, including old roots after update.",
-                "Experimental queries reuse the production positional algorithm via private layout adapters, source-body checks and keyset pages. The five baseline cases use the same before cut as Store queries; this is not public authorization/cursor, migration, recovery or Store transaction qualification.",
-                "Experimental encodings remain test-only, with fixture-materialized source inventories/deltas/staged graphs and oversized decoded values; encoded cache limits are not RSS. Both layouts preserve their previous cache/validation boundaries.",
+                "Only candidate queries are remeasured; rejected whole-manifest evidence remains at source 0000000000. The five baseline cases use Store's same before cut. Candidate pages reuse production positional search with bounded page-local authentication, unchanged checks, source-body checks and keyset pages; no public cursor/authorization or migration qualification.",
+                "Experimental encodings remain test-only and unchanged, with fixture-materialized source inventories/deltas/staged graphs and oversized decoded values. Candidate cache limits remain 128 entries/2MiB encoded accounting, not RSS; explicit generator close clears them after every page/error, never across pages.",
                 "Experimental directory bytes combine directory cells/branches or the control manifest; posting/source/overflow are disjoint. Hash attribution includes transient/reused encodings, not only new persisted writes; counters themselves add timing/memory cost.",
                 "Private-layout extents are observed inside uncommitted savepoints: encoded rows are exact, while database/journal/page counts are not durable commit/checkpoint costs; rollback may retain allocated file space. Actual Store extents remain separate.",
                 "Experimental physical elapsed includes inner work/resource observation; inner intervals exclude extent/category inspection. Inner work SQL/VM counts cover newly opened sorter connections, not the reused target; physical object SELECT counters cover that target. Retained before-inventory changes memory versus earlier runs.",
@@ -968,7 +974,8 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 "inspected_to_returned_ratio": count["capture_records_inspected"] / len(handles),
                 **dict(count), **work})
 
-        for size in (4096, 65536):
+        for size in (4096, 65536, 2 * 1024 * 1024 + 257):
+            requested_bytes = 1024 if size <= 65536 else 65536
             raw = (b"Finite case only; exact qualifications remain available.\n" * (size // 20 + 1))[:size]
             blob = replace(cas.ingest_bytes(raw, original_name="growthfixture.txt",
                 media_type="text/plain", encoding="utf-8").record, availability_state="verified_available")
@@ -1000,6 +1007,10 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                     return self.stream.__exit__(*args)
 
                 def read(self, *args, **kwargs):
+                    requested = args[0] if args else kwargs.get("size", -1)
+                    self_outer.assertGreater(requested, 0)
+                    self_outer.assertEqual(requested, size + 1)
+                    count["largest_blob_read_request"] = max(count["largest_blob_read_request"], requested)
                     value = self.stream.read(*args, **kwargs)
                     count["selected_blob_read_calls"] += 1
                     count["selected_blob_bytes_read"] += len(value)
@@ -1034,7 +1045,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 while offset is not None:
                     result = observe(operation="exact_record", handle=f"capture-artifact:{identity}#0",
                         source_evidence=f"evidence:{evidence.evidence_id}@1", source_ordinal=0,
-                        source_binding=binding, offset_bytes=offset, max_bytes=1024)
+                        source_binding=binding, offset_bytes=offset, max_bytes=requested_bytes)
                     self.assertEqual(result["state"], "present")
                     page = result["items"][0]
                     chunk = base64.b64decode(page["content_base64"], validate=True)
@@ -1046,7 +1057,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                     self.assertEqual(page["offset_bytes"], offset)
                     self.assertEqual(page["total_bytes"], size)
                     self.assertEqual(page["returned_bytes"], len(chunk))
-                    self.assertLessEqual(len(chunk), 1024)
+                    self.assertLessEqual(len(chunk), requested_bytes)
                     count["response_pages"] += 1
                     count["returned_bytes"] += len(chunk)
                     pieces.append(chunk)
@@ -1057,27 +1068,31 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 return b"".join(pieces)
 
             before = deep_thaw(self.store.read_metadata())
+            self_outer = self
             with mock.patch.object(Path, "open", metered_open), mock.patch.object(
                 os, "open", metered_descriptor_open,
             ), mock.patch.object(os, "fdopen", metered_fdopen):
                 returned, work = self._phase(read_source)
             self.assertEqual(returned, raw)
-            self.assertEqual(count["response_pages"], size // 1024)
-            self.assertGreaterEqual(count["selected_blob_bytes_read"], size)
+            self.assertEqual(count["response_pages"], (size + requested_bytes - 1) // requested_bytes)
+            self.assertEqual(count["selected_blob_opens"], count["response_pages"])
+            self.assertEqual(count["selected_blob_bytes_read"], size * count["response_pages"])
             self.assertEqual(work["counts"].get("write_sql_statements", 0), 0)
             self.assertEqual(deep_thaw(self.store.read_metadata()), before)
-            exact_sources.append({"source_bytes": size, "requested_page_bytes": 1024,
+            exact_sources.append({"source_bytes": size, "requested_page_bytes": requested_bytes,
                 "selected_blob_read_to_returned_ratio": count["selected_blob_bytes_read"] / size,
                 **dict(count), **work})
 
         print("CUMULATIVE_NAVIGATION_CONTROL=" + json.dumps({"measurements": [{
             "latest_outputs": latest_outputs, "exact_sources": exact_sources,
             }], "limits": [
-                "Synthetic 8/32 old Capture and 4/64 KiB source fixtures only; no production-scale or source-shape claim.",
+                "Synthetic 8/32 old Capture and 4/64 KiB plus 2 MiB+257-byte source fixtures only; no production-scale or source-shape claim.",
+                "Source pages reuse one full selected-Blob snapshot per page. Canonical whole-buffer secret classification retains O(Blob size) memory; neither chunk/page allocation nor page-proportional IO is established.",
                 "Read phases exclude fixture construction, source publication, succession and initial source-binding lookup.",
                 "Selected-blob bytes count actual Python stream reads, including security/authentication reads, not physical disk IO or unique bytes.",
                 "Capture records inspected counts authenticated batch descriptors before latest-output filtering, not underlying index nodes; SQL/index counters report separate work.",
                 "Instrumented cache-warm process observations are diagnostic; peak RSS is process-lifetime high water and OS IO counters may reflect caching.",
+                "The caller retains fixture bytes and reassembles all pages; process RSS does not isolate server page working memory.",
                 "Exact bytes, scopes, historical revision binding, page digests and read-only Store metadata remain asserted; no retrieval policy or index format changes here.",
             ]}, sort_keys=True), flush=True)
 

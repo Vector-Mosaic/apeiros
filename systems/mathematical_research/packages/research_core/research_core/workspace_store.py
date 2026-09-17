@@ -8266,15 +8266,40 @@ def _blob_record_from_row(
         ) from exc
 
 
+@dataclass(frozen=True)
+class _SelectedBlobRange:
+    """Private byte selection derived from a validated Evidence source relation."""
+
+    sha256: str
+    offset_bytes: int
+    max_bytes: int
+
+
+@dataclass(frozen=True)
+class _EvidenceSourcePageSelection:
+    """An exact source request, never a verification result or capability."""
+
+    mission_id: str
+    payload_digest: str
+    source_ordinal: int
+    artifact_handle: str
+    offset_bytes: int
+    max_bytes: int
+
+
 def _require_selected_blob_physical_availability(
     connection: sqlite3.Connection,
     *,
     cas: EvidenceCAS,
     blob_sha256s: Sequence[str],
     label: str,
-) -> None:
+    selected_range: _SelectedBlobRange | None = None,
+) -> tuple[BlobRecord, bytes] | None:
     """Reverify only the exact selected Blob set before ordinary Evidence use."""
 
+    if selected_range is not None and type(selected_range) is not _SelectedBlobRange:
+        raise TypeError("selected Blob range must be a private exact selection")
+    selected = None
     for digest in tuple(dict.fromkeys(sorted(blob_sha256s))):
         row = connection.execute(
             "SELECT * FROM blob WHERE sha256 = ?",
@@ -8286,11 +8311,20 @@ def _require_selected_blob_physical_availability(
         if not record.ordinary_available:
             raise StaleCommandError(f"{label} Blob is not ordinarily available")
         try:
-            cas.verify_record(record)
+            if selected_range is not None and digest == selected_range.sha256:
+                selected = (record, cas._read_verified_record_range(
+                    record, offset_bytes=selected_range.offset_bytes,
+                    max_bytes=selected_range.max_bytes,
+                ))
+            else:
+                cas.verify_record(record)
         except EvidenceStoreError as exc:
             raise StaleCommandError(
                 f"{label} Blob bytes are unavailable or corrupt"
             ) from exc
+    if selected_range is not None and selected is None:
+        raise WorkspaceIntegrityError("selected source Blob is outside its Evidence closure")
+    return selected
 
 
 def _digest(raw: bytes) -> str:
@@ -31735,6 +31769,25 @@ class WorkspaceStore:
     ) -> tuple[Mapping[str, Any], bytes]:
         """Read one exact committed raw-Capture artifact under its Mission owner."""
 
+        with self._raw_capture_artifact_read_authority(
+            cas=cas, mission_id=mission_id, capture_id=capture_id,
+            artifact_ordinal=artifact_ordinal,
+        ) as (descriptor, record):
+            try:
+                raw = cas._read_verified_record_bytes(record)
+            except (EvidenceStoreError, OSError) as exc:
+                raise WorkspaceIntegrityError(
+                    "raw Capture artifact CAS bytes are unavailable or corrupt"
+                ) from exc
+            return descriptor, raw
+
+    @contextmanager
+    def _raw_capture_artifact_read_authority(
+        self, *, cas: EvidenceCAS, mission_id: str,
+        capture_id: str, artifact_ordinal: int,
+    ) -> Iterator[tuple[Mapping[str, Any], BlobRecord]]:
+        """Hold the existing Capture/Blob custody and current security boundary."""
+
         if type(cas) is not EvidenceCAS or cas.root != self.paths.root:
             raise WorkspaceIntegrityError(
                 "Evidence CAS is not bound to this workspace root"
@@ -31823,15 +31876,6 @@ class WorkspaceStore:
                     artifact_ordinal=artifact_ordinal,
                     disposition="security_disposed",
                 ) from exc
-            try:
-                # This private CAS operation returns the identical chunks it
-                # hashes and secret-scans. Store custody/security above remains
-                # the authorization; no byte snapshot is reused across reads.
-                raw = cas._read_verified_record_bytes(record)
-            except (EvidenceStoreError, OSError) as exc:
-                raise WorkspaceIntegrityError(
-                    "raw Capture artifact CAS bytes are unavailable or corrupt"
-                ) from exc
             descriptor = deep_freeze(
                 {
                     "capture_id": capture_id,
@@ -31844,7 +31888,7 @@ class WorkspaceStore:
                     "encoding": record.encoding,
                 }
             )
-        return descriptor, raw
+            yield descriptor, record
 
     def list_mission_raw_captures(
         self,
@@ -33170,6 +33214,58 @@ class WorkspaceStore:
         validation, and neither materializes supporting artifact bodies.
         """
 
+        evidence, _page = self._read_evidence_meaning_revision(
+            evidence_id, revision, source_project_commit=source_project_commit,
+        )
+        return evidence
+
+    def read_evidence_source_artifact_page(
+        self, *, mission_id: str, evidence_id: str, revision: int,
+        expected_payload_digest: str, source_project_commit: int,
+        source_ordinal: int, artifact_handle: str,
+        offset_bytes: int, max_bytes: int,
+    ) -> Mapping[str, Any] | None:
+        """Read a bounded range through one exact ordinary Evidence/source relation.
+
+        A held indexed read snapshot is required. The ordinary Evidence reader
+        still authenticates every related Blob; its selected Blob verification
+        also collects the page. A mismatched relation returns no page only after
+        the usual Evidence checks. No result survives this request as authority.
+        """
+        if type(revision) is not int or revision < 1:
+            raise ValueError("source page requires an exact positive Evidence revision")
+        if type(source_project_commit) is not int or source_project_commit < 0:
+            raise ValueError("source page requires an exact nonnegative source cut")
+        if (not isinstance(expected_payload_digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", expected_payload_digest) is None):
+            raise ValueError("source page requires an exact Evidence payload digest")
+        if any(type(value) is not int or value < 0
+               for value in (source_ordinal, offset_bytes)):
+            raise ValueError("source page ordinals and offset must be nonnegative")
+        if type(max_bytes) is not int or not 1 <= max_bytes <= 65536:
+            raise ValueError("source page byte limit must be 1..65536")
+        if not isinstance(artifact_handle, str):
+            raise ValueError("source page artifact handle must be text")
+        selection = _EvidenceSourcePageSelection(
+            mission_id=_require_text(mission_id, "mission_id"),
+            payload_digest=expected_payload_digest, source_ordinal=source_ordinal,
+            artifact_handle=artifact_handle, offset_bytes=offset_bytes,
+            max_bytes=max_bytes,
+        )
+        _evidence, page = self._read_evidence_meaning_revision(
+            evidence_id, revision, source_project_commit=source_project_commit,
+            source_page=selection,
+        )
+        return page
+
+    def _read_evidence_meaning_revision(
+        self, evidence_id: str, revision: int | None = None, *,
+        source_project_commit: int | None = None,
+        source_page: _EvidenceSourcePageSelection | None = None,
+    ) -> tuple[Mapping[str, Any], Mapping[str, Any] | None]:
+        """One Evidence validation path for full meaning and composed source reads."""
+        if source_page is not None and type(source_page) is not _EvidenceSourcePageSelection:
+            raise TypeError("Evidence source page must be a private exact selection")
         evidence_id = _require_text(evidence_id, "evidence_id")
         if revision is not None and (
             isinstance(revision, bool) or not isinstance(revision, int) or revision < 1
@@ -33281,6 +33377,8 @@ class WorkspaceStore:
                         "subject Mission"
                     )
                 subject_mission_id = selected_mission_id
+            selected_source = None
+            selected_range = None
             for source in payload["sources"]:
                 capture = captures.get(str(source["capture_id"]))
                 if (
@@ -33308,6 +33406,15 @@ class WorkspaceStore:
                 source_blob_sha256s.add(
                     str(matching_artifacts[0]["blob_sha256"])
                 )
+                if (source_page is not None
+                    and int(source["source_ordinal"]) == source_page.source_ordinal
+                    and f"capture-artifact:{source['capture_id']}#{source['artifact_ordinal']}"
+                    == source_page.artifact_handle):
+                    selected_source = source
+                    selected_range = _SelectedBlobRange(
+                        str(matching_artifacts[0]["blob_sha256"]),
+                        source_page.offset_bytes, source_page.max_bytes,
+                    )
             selected_blob_sha256s = tuple(
                 sorted(
                     source_blob_sha256s.union(
@@ -33316,11 +33423,12 @@ class WorkspaceStore:
                     )
                 )
             )
-            _require_selected_blob_physical_availability(
+            selected_bytes = _require_selected_blob_physical_availability(
                 connection,
                 cas=EvidenceCAS(self.paths),
                 blob_sha256s=selected_blob_sha256s,
                 label=f"Evidence meaning {evidence_id}@{selected_revision}",
+                selected_range=selected_range,
             )
             try:
                 _require_ordinary_security_availability(
@@ -33335,11 +33443,35 @@ class WorkspaceStore:
                     f"Evidence meaning is security-disposed: "
                     f"{evidence_id}@{selected_revision}"
                 ) from exc
+            page = None
+            if source_page is not None:
+                if str(row["payload_digest"]) != source_page.payload_digest:
+                    raise WorkspaceIntegrityError("observation Evidence changed its authenticated payload")
+                if (payload["record"].get("subtype") != "evidence_meaning"
+                    or payload["record"].get("subject", {}).get("mission_id") != source_page.mission_id):
+                    raise StaleCommandError("source page requires ordinary Evidence in its exact Mission")
+                if selected_source is not None:
+                    if selected_bytes is None:
+                        raise WorkspaceIntegrityError("source page lost its verified byte selection")
+                    verified_record, raw = selected_bytes
+                    with self._raw_capture_artifact_read_authority(
+                        cas=EvidenceCAS(self.paths), mission_id=source_page.mission_id,
+                        capture_id=str(selected_source["capture_id"]),
+                        artifact_ordinal=int(selected_source["artifact_ordinal"]),
+                    ) as (descriptor, record):
+                        if record != verified_record:
+                            raise WorkspaceIntegrityError("source page Blob differs from its verified snapshot")
+                        if source_page.offset_bytes > record.length:
+                            raise ValueError("observation byte offset exceeds exact extent")
+                        page = deep_freeze({
+                            "descriptor": descriptor, "source": selected_source,
+                            "total_bytes": record.length, "content": raw,
+                        })
         thawed = deep_thaw(payload)
         thawed["record"]["revision"] = selected_revision
         thawed["payload_digest"] = str(row["payload_digest"])
         thawed["created_at"] = str(row["created_at"])
-        return deep_freeze(thawed)
+        return deep_freeze(thawed), page
 
     def read_candidate_a1_triage_revision(
         self,

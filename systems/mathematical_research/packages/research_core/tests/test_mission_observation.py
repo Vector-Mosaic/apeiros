@@ -24,11 +24,12 @@ for path in (PACKAGE_ROOT, TEST_ROOT):
 from jsonschema import Draft7Validator
 import test_mission_interface_direct as fixtures
 import test_mission_retrieval as retrieval_fixtures
-from research_core import mission_observation
+from research_core import mission_observation, workspace_store
+from research_core.evidence_store import DeletionDirective
 from research_core.mission_evidence import CaptureScope
 from research_core.mission_operation_contract import CHECKPOINT, RECORD_STRATEGY
 from research_core.research_model import deep_thaw
-from research_core.workspace_store import RawCaptureArtifactUnavailableError, WorkspaceIntegrityError
+from research_core.workspace_store import RawCaptureArtifactUnavailableError, StaleCommandError, WorkspaceIntegrityError
 
 REPO_ROOT = PACKAGE_ROOT.parents[3]
 SCHEMA_PATH = REPO_ROOT / "systems/mathematical_research/contracts/schemas/mission_observation.v1.schema.json"
@@ -837,17 +838,18 @@ class MissionObservationTests(unittest.TestCase):
         before = deep_thaw(self.store.read_metadata())
 
         @contextlib.contextmanager
-        def selected_blob_io(path):
+        def selected_blob_io(paths):
             # Count both dependency verification's Path streams and the exact
             # raw snapshot's descriptor stream; neither is physical disk IO.
             original_open, original_fdopen = os.open, os.fdopen
             original_path_open = Path.open
-            descriptors = set()
-            count = {"opens": 0, "bytes": 0}
+            descriptors = {}
+            counts = {path: {"opens": 0, "bytes": 0, "max_read": 0} for path in paths}
 
             class MeteredStream:
-                def __init__(self, stream):
+                def __init__(self, stream, path):
                     self.stream = stream
+                    self.count = counts[path]
 
                 def __enter__(self):
                     self.stream.__enter__()
@@ -861,35 +863,37 @@ class MissionObservationTests(unittest.TestCase):
 
                 def read(self, *arguments, **keywords):
                     raw = self.stream.read(*arguments, **keywords)
-                    count["bytes"] += len(raw)
+                    requested = arguments[0] if arguments else keywords.get("size", -1)
+                    self.count["max_read"] = max(self.count["max_read"], requested)
+                    self.count["bytes"] += len(raw)
                     return raw
 
             def path_open(selected, *arguments, **keywords):
                 stream = original_path_open(selected, *arguments, **keywords)
-                if selected == path:
-                    count["opens"] += 1
-                    return MeteredStream(stream)
+                if selected in counts:
+                    counts[selected]["opens"] += 1
+                    return MeteredStream(stream, selected)
                 return stream
 
             def descriptor_open(selected, *arguments, **keywords):
                 descriptor = original_open(selected, *arguments, **keywords)
-                if Path(selected) == path:
-                    count["opens"] += 1
-                    descriptors.add(descriptor)
+                if Path(selected) in counts:
+                    counts[Path(selected)]["opens"] += 1
+                    descriptors[descriptor] = Path(selected)
                 return descriptor
 
             def fdopen(descriptor, *arguments, **keywords):
                 stream = original_fdopen(descriptor, *arguments, **keywords)
                 if descriptor in descriptors:
-                    descriptors.remove(descriptor)
-                    return MeteredStream(stream)
+                    return MeteredStream(stream, descriptors.pop(descriptor))
                 return stream
 
             with mock.patch.object(Path, "open", path_open), mock.patch.object(
                 os, "open", descriptor_open,
             ), mock.patch.object(os, "fdopen", fdopen):
-                yield count
+                yield counts
 
+        paths = {self.cas.path_for_digest(hashlib.sha256(raw).hexdigest()): raw for raw in (binary, text)}
         for ordinal, expected in ((0, binary), (1, text)):
             handle = document["source_navigation"]["items"][ordinal]["handle"]
             selected_path = self.cas.path_for_digest(hashlib.sha256(expected).hexdigest())
@@ -897,10 +901,14 @@ class MissionObservationTests(unittest.TestCase):
             while offset is not None:
                 # Isolate the projection's hashing from the Store/CAS hashing
                 # that must still authenticate the exact returned raw bytes.
-                with mock.patch.object(mission_observation, "hashlib", wraps=hashlib) as projection_hashes, selected_blob_io(selected_path) as physical:
+                with mock.patch.object(mission_observation, "hashlib", wraps=hashlib) as projection_hashes, selected_blob_io(paths) as physical:
                     result = self._observe("exact_record", handle=handle, source_evidence=first_handle, source_ordinal=ordinal,
                                            source_binding=read["source_binding"], offset_bytes=offset, max_bytes=7)
-                self.assertEqual(physical, {"opens": 3, "bytes": 3 * len(expected)})
+                for path, expected_bytes in paths.items():
+                    passes = 1 if path == selected_path else 2
+                    self.assertEqual(physical[path]["opens"], passes)
+                    self.assertEqual(physical[path]["bytes"], passes * len(expected_bytes))
+                    self.assertLessEqual(physical[path]["max_read"], 1024 * 1024)
                 page = result["items"][0]
                 chunk = base64.b64decode(page["content_base64"], validate=True)
                 projection_hashes.sha256.assert_called_once_with(chunk)
@@ -913,19 +921,142 @@ class MissionObservationTests(unittest.TestCase):
                 pieces.append(chunk)
                 offset = page["next_offset_bytes"]
             self.assertEqual(b"".join(pieces), expected)
+            descriptor, full = self.store.read_raw_capture_artifact_bytes(
+                cas=self.cas, mission_id="mission.1", capture_id=capture.capture_id,
+                artifact_ordinal=1 if ordinal == 0 else 0,
+            )
+            self.assertEqual(full, expected)
+            self.assertEqual(descriptor["blob_sha256"], hashlib.sha256(expected).hexdigest())
         artifact = document["source_navigation"]["items"][0]["handle"]
         self.assertEqual(self._observe("exact_record", handle=artifact)["state"], "denied")
         self.assertEqual(self._observe("exact_record", handle=artifact, source_evidence=f"evidence:{first.evidence_id}@2", source_ordinal=0)["state"], "denied")
+        for handle, ordinal in ((artifact, 99), (artifact + "@1", 0), ("capture-artifact:malformed", 0)):
+            denied = self._observe("exact_record", handle=handle, source_evidence=first_handle, source_ordinal=ordinal)
+            self.assertEqual((denied["state"], denied["reason"]), ("denied", "artifact_not_in_selected_evidence_relation"))
+        end = self._observe("exact_record", handle=artifact, source_evidence=first_handle,
+                            source_ordinal=0, offset_bytes=len(binary))
+        self.assertEqual(end["items"][0]["content_base64"], "")
+        self.assertIsNone(end["items"][0]["next_offset_bytes"])
+        with self.assertRaisesRegex(ValueError, "exceeds exact extent"):
+            self._observe("exact_record", handle=artifact, source_evidence=first_handle,
+                          source_ordinal=0, offset_bytes=len(binary) + 1)
         for handle in ("session:private@1", "capture-annotation:private@1", f"capture:{capture.capture_id}"):
             self.assertEqual(self._observe("exact_record", handle=handle)["state"], "denied")
-        with mock.patch.object(self.store, "read_raw_capture_artifact_bytes", side_effect=RawCaptureArtifactUnavailableError(
+        with mock.patch.object(self.store, "_raw_capture_artifact_read_authority", side_effect=RawCaptureArtifactUnavailableError(
             capture_id=capture.capture_id, artifact_ordinal=1, disposition="quarantined")):
             unavailable = self._observe("exact_record", handle=artifact, source_evidence=first_handle, source_ordinal=0)
             self.assertEqual(unavailable["state"], "unavailable")
-        with mock.patch.object(self.store, "read_raw_capture_artifact_bytes", side_effect=WorkspaceIntegrityError("fixture integrity failure")):
+        with mock.patch.object(self.store, "_raw_capture_artifact_read_authority", side_effect=WorkspaceIntegrityError("fixture integrity failure")):
             with self.assertRaises(WorkspaceIntegrityError):
                 self._observe("exact_record", handle=artifact, source_evidence=first_handle, source_ordinal=0)
         self.assertEqual(deep_thaw(self.store.read_metadata()), before)
+
+    def test_exact_source_page_rechecks_related_blobs_and_current_security(self):
+        epoch, text, binary, capture = self._prepare_exact_retrieval_fixture()
+        evidence = self._source_evidence(epoch, "evidence.page-dependencies", sources=(
+            CaptureScope(capture.capture_id, 0, "The selected text."),
+            CaptureScope(capture.capture_id, 1, "The independently required binary."),
+        ))
+        selection = {
+            "handle": f"capture-artifact:{capture.capture_id}#0",
+            "source_evidence": f"evidence:{evidence.evidence_id}@1", "source_ordinal": 0,
+            "offset_bytes": 0, "max_bytes": 1,
+            "source_binding": self._observe("current_decision")["source_binding"],
+        }
+        before = deep_thaw(self.store.read_metadata())
+        self.assertEqual(self._observe("exact_record", **selection)["state"], "present")
+        for raw in (text, binary):
+            path = self.cas.path_for_digest(hashlib.sha256(raw).hexdigest())
+            with self.subTest(corrupt_selected=raw == text):
+                path.chmod(0o600)
+                try:
+                    with path.open("r+b") as stream:
+                        stream.seek(len(raw) - 1)
+                        stream.write(b"!")
+                    rejected = self._observe("exact_record", **selection)
+                    self.assertEqual((rejected["state"], rejected["reason"]),
+                                     ("unavailable", "selected_record_not_retained"))
+                    self.assertEqual(rejected["items"], [])
+                    # Missing/mismatched relation remains subordinate to the
+                    # same Evidence dependency failure as the ordinary reader.
+                    rejected = self._observe("exact_record", **{**selection, "source_ordinal": 99})
+                    self.assertEqual(rejected["state"], "unavailable")
+                    with self.assertRaises(StaleCommandError):
+                        self.store.read_evidence_meaning_revision(evidence.evidence_id, 1)
+                finally:
+                    path.write_bytes(raw)
+
+        # Inject a newly observed disposition at the existing security-record
+        # boundary. The real enforcement runs; this does not prove a writer or
+        # invent current ordinary Evidence Blob-role publication authority.
+        for blobs, references in (
+            ((hashlib.sha256(text).hexdigest(),), ()),
+            ((hashlib.sha256(binary).hexdigest(),), ()),
+            ((), ((evidence.evidence_id, 1),)),
+        ):
+            with self.subTest(disposed_blobs=blobs, disposed_evidence=references):
+                directive = DeletionDirective(
+                    directive_id="directive.page-test", authorization_sha256="a" * 64,
+                    reason="Exact fixture security disposition.",
+                    blob_sha256s=blobs, evidence_references=references,
+                )
+                self.assertEqual(self._observe("exact_record", **selection)["state"], "present")
+                with mock.patch.object(workspace_store, "_closure_security_records", return_value=((directive,), ())):
+                    rejected = self._observe("exact_record", **selection)
+                    self.assertEqual((rejected["state"], rejected["reason"]),
+                                     ("unavailable", "selected_record_not_retained"))
+                    self.assertEqual(rejected["items"], [])
+                    with self.assertRaisesRegex(StaleCommandError, "security-disposed"):
+                        self.store.read_evidence_meaning_revision(evidence.evidence_id, 1)
+        self.assertEqual(deep_thaw(self.store.read_metadata()), before)
+
+    def test_source_page_physical_selection_does_not_skip_other_blob_roles(self):
+        _epoch, text, binary, _capture = self._prepare_exact_retrieval_fixture()
+        blobs = sorted((hashlib.sha256(raw).hexdigest(), raw) for raw in (text, binary))
+        selected_digest, selected_raw = blobs[0]
+        role_digest, role_raw = blobs[1]
+        selection = workspace_store._SelectedBlobRange(selected_digest, 0, 1)
+        # The shared physical boundary receives the source/role union, not
+        # source provenance. Current ordinary Evidence writers forbid private
+        # roles; this oracle preserves the retained-role consumer boundary.
+        with self.store.direct_recovery_read_scope(), self.store._connection(read_only=True) as connection:
+            verified, page = workspace_store._require_selected_blob_physical_availability(
+                connection, cas=self.cas, blob_sha256s=(selected_digest, role_digest),
+                label="source plus retained role fixture", selected_range=selection,
+            )
+            self.assertEqual((verified.sha256, page), (selected_digest, selected_raw[:1]))
+            role_path = self.cas.path_for_digest(role_digest)
+            role_path.chmod(0o600)
+            try:
+                role_path.write_bytes(b"!" * len(role_raw))
+                # The selected prefix was already collected; a later role
+                # failure must prevent any page/result from escaping.
+                with self.assertRaises(StaleCommandError):
+                    workspace_store._require_selected_blob_physical_availability(
+                        connection, cas=self.cas, blob_sha256s=(selected_digest, role_digest),
+                        label="source plus retained role fixture", selected_range=selection,
+                    )
+            finally:
+                role_path.write_bytes(role_raw)
+
+    def test_exact_source_page_requires_indexed_digest_and_snapshot(self):
+        epoch, _text, _binary, capture = self._prepare_exact_retrieval_fixture()
+        evidence = self._source_evidence(epoch, "evidence.page-authority", sources=(
+            CaptureScope(capture.capture_id, 0, "The exact selected source."),
+        ))
+        options = {
+            "mission_id": "mission.1", "evidence_id": evidence.evidence_id, "revision": 1,
+            "expected_payload_digest": evidence.payload_digest,
+            "source_project_commit": int(self.store.read_metadata()["current_project_commit"]),
+            "source_ordinal": 0, "artifact_handle": f"capture-artifact:{capture.capture_id}#0",
+            "offset_bytes": 0, "max_bytes": 1,
+        }
+        with self.assertRaisesRegex(WorkspaceIntegrityError, "held read snapshot"):
+            self.store.read_evidence_source_artifact_page(**options)
+        with self.store.direct_recovery_read_scope():
+            with self.assertRaisesRegex(WorkspaceIntegrityError, "authenticated payload"):
+                self.store.read_evidence_source_artifact_page(**{**options, "expected_payload_digest": "0" * 64})
+            self.assertIsNotNone(self.store.read_evidence_source_artifact_page(**options))
 
     def test_output_catalog_scans_one_bounded_page_and_response_extent_is_explicit(self):
         epoch = self._authorize()

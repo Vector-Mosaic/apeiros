@@ -9,7 +9,7 @@ import time
 import unittest
 from collections import OrderedDict
 from collections.abc import Mapping
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from bisect import bisect_right
 from itertools import chain, zip_longest
 from dataclasses import replace
@@ -766,8 +766,9 @@ class _MultiwayRangeDiscriminator:
 class _LayoutSearchDiscriminator:
     """Reuse the production positional algorithm over test-only layout reads.
 
-    This is not a public search/cursor implementation. Each layout retains its
-    existing primitive authentication/cache boundaries; no outer cache is added.
+    This is not a public search/cursor implementation. Candidate query work
+    reuses the existing bounded cache for one generator/page, never across
+    pages. The whole-manifest control and stored representations are unchanged.
     """
 
     def __init__(self, layout, root):
@@ -808,9 +809,23 @@ class _LayoutSearchDiscriminator:
         return self.layout.posting(self.root_digest, directory, key)
 
     def search_field(self, prefix, query, *, after=None, origin_commit_at_most=None):
-        return index_module.OwnerContentIndex.search_field(
+        candidate = isinstance(self.layout, _MultiwayRangeDiscriminator)
+        if candidate and self.layout._depth:
+            self._fail("experimental query cannot share an active operation")
+        operation = self.layout._operation() if candidate else nullcontext()
+        iterator = index_module.OwnerContentIndex.search_field(
             self, prefix, query, after=after, origin_commit_at_most=origin_commit_at_most,
         )
+        with operation, closing(iterator):
+            yield from iterator
+
+    def page(self, prefix, query, limit, *, after=None, origin_commit_at_most=None):
+        # The production page helper intentionally reads one lookahead item.
+        # Explicit close releases its unfinished generator before the next page
+        # request, including validation errors and exceptions during traversal.
+        with closing(self.search_field(prefix, query, after=after,
+                                       origin_commit_at_most=origin_commit_at_most)) as iterator:
+            return index_module.OwnerContentIndex.page(iterator, limit)
 
 
 def _layout_totals(connection):
@@ -2366,6 +2381,75 @@ class OwnerContentIndexTests(unittest.TestCase):
                 self.connection.execute("RELEASE replacement")
             rows.append(row)
 
+        # One-directory fixture makes within-page reuse independently visible
+        # without relying on the larger graph's eviction pattern or timing.
+        page_ranges = _MultiwayRangeDiscriminator(packed)
+        page_entries = [(scope, posting) for (scope, _key), posting in sorted(before.items()) if scope == directory]
+        with index_module._SortedEntries(page_entries, integrity_error=IndexIntegrityError) as ordered:
+            page_root = page_ranges.build(ordered)
+        page_view = _LayoutSearchDiscriminator(page_ranges, page_root)
+        page_prefix = directory[:-1]
+        page_expected = [posting.key for _scope, posting in page_entries]
+
+        def page_closed():
+            self.assertEqual((page_ranges._depth, page_ranges._cache, page_ranges._pending), (0, {}, {}))
+            self.assertEqual(page_ranges._cache_bytes, 0)
+
+        initial_page_totals = totals()
+        with mock.patch.object(packed, "_load", wraps=packed._load) as load:
+            first, more = page_view.page(page_prefix, "abc", 3)
+            self.assertEqual([posting.key for posting in first], page_expected[:3])
+            self.assertTrue(more)
+            page_closed()
+            self.assertEqual(sum(call.args[0] == page_root["digest"] for call in load.call_args_list), 1)
+            second, more = page_view.page(page_prefix, "abc", 3, after=first[-1].key)
+            self.assertEqual([posting.key for posting in second], page_expected[3:6])
+            self.assertTrue(more)
+            page_closed()
+            self.assertEqual(sum(call.args[0] == page_root["digest"] for call in load.call_args_list), 2)
+        last, more = page_view.page(page_prefix, "abc", 3, after=second[-1].key)
+        self.assertEqual([posting.key for posting in last], page_expected[6:])
+        self.assertFalse(more)
+        page_closed()
+
+        iterator = page_view.search_field(page_prefix, "abc")
+        try:
+            self.assertEqual(next(iterator).key, page_expected[0])
+            self.assertGreater(page_ranges._depth, 0)
+            self.assertTrue(page_ranges._cache)
+            with self.assertRaisesRegex(IndexIntegrityError, "active operation"):
+                page_view.page(page_prefix, "abc", 3)
+            self.assertGreater(page_ranges._depth, 0)
+        finally:
+            iterator.close()
+        page_closed()
+        with self.assertRaisesRegex(ValueError, "empty lexical query"):
+            page_view.page(page_prefix, "", 3)
+        page_closed()
+        with mock.patch.object(page_ranges, "_posting", side_effect=IndexIntegrityError("injected decode failure")):
+            with self.assertRaisesRegex(IndexIntegrityError, "injected decode failure"):
+                page_view.page(page_prefix, "abc", 3)
+        page_closed()
+
+        source_value = page_ranges._get(page_ranges._get(page_root, (), directory), directory, page_expected[0])
+        for damaged_digest in (page_root["digest"], source_value["source"]):
+            # Prime a successful request, then require the next one to read and
+            # authenticate again instead of trusting cached page/source bodies.
+            page_view.page(page_prefix, "abc", 3)
+            page_closed()
+            self.connection.execute("SAVEPOINT page_request_tamper")
+            try:
+                self.connection.execute("UPDATE packed_posting_experiment SET body='{}' WHERE digest=?", (damaged_digest,))
+                with self.assertRaises(IndexIntegrityError):
+                    page_view.page(page_prefix, "abc", 3)
+                page_closed()
+            finally:
+                self.connection.execute("ROLLBACK TO page_request_tamper")
+                self.connection.execute("RELEASE page_request_tamper")
+        self.assertEqual([posting.key for posting in page_view.search_field(page_prefix, "abc")], page_expected)
+        page_closed()
+        self.assertEqual(totals(), initial_page_totals)
+
         # Missing/corrupt routed posting cells cannot masquerade as absence.
         subtree = ranges._get(range_root, (), directory)
         routed = subtree
@@ -2504,7 +2588,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                 self.connection.execute("ROLLBACK TO overflow_fault")
                 self.connection.execute("RELEASE overflow_fault")
         self.assertEqual(growth_relation(expanded), [(key, posting._canonical_bytes()) for key, posting in sorted(expected_growth.items())])
-        for experiment in (growth, ranges):
+        for experiment in (growth, ranges, page_ranges):
             self.assertLessEqual(experiment.peak_cache_items, experiment.cache_items_limit)
             self.assertLessEqual(experiment.peak_cache_bytes, experiment.cache_bytes_limit)
             self.assertEqual((experiment._cache, experiment._pending), ({}, {}))
@@ -2517,6 +2601,8 @@ class OwnerContentIndexTests(unittest.TestCase):
             growth_expanded_leaf_pages=leaf_count(expanded), growth_sparse_leaf_pages=leaf_count(sparse),
             overflow_position_count=len(large_posting.positions),
             overflow_metadata_utf8_bytes=len(large_posting.metadata["qualification"].encode("utf-8")),
+            query_page_scope_verified=1, query_close_failure_cleanup_verified=1,
+            query_next_request_reauth_verified=1,
         )
         self.assertTrue(all(len(row) <= 128 for row in rows))
 
@@ -2525,7 +2611,7 @@ class OwnerContentIndexTests(unittest.TestCase):
             "Both update measurements start from the same retained objects; savepoint rollback prevents one variant subsidizing the other's new source objects.",
             "This small synthetic source is not the 2726-byte Store update; it does not establish retained-scale or end-to-end Mission performance.",
             "Current production persist already writes only reachable final nodes; measurements do not attribute its node growth to writing intermediate ancestors.",
-            "A separate small selected-directory fixture exercises splits, multilevel root growth, partial sibling repair, root collapse and oversized source/position values; it is not included in timed update phases.",
+            "Separate small selected-directory fixtures exercise growth/collapse/overflow plus page-local query reuse, explicit generator/page/failure cleanup and fresh page/source authentication on the next request. They are outside timed update phases; no stored graph or validation rule changes.",
             "Only this explicit replacement delta is supported; general public mutation/retry semantics are not qualified. The control materializes the authenticated old relation; its read/reconstruction/sort/build work is included in update timing.",
             "Page bounds apply to payload JSON, not envelopes/RSS; cache bounds use encoded-byte accounting, and fixture builders/deltas/staging plus the largest decoded value are materialized.",
             "Oversized values have authenticated chunk trees; arbitrary oversized routing keys, a streaming production builder and crash/restart behavior are not qualified.",

@@ -15,7 +15,6 @@ from collections.abc import Mapping
 from typing import Any
 
 from .candidate_revision import candidate_a1_requirement
-from .evidence_store import EvidenceCAS
 from .executive_orientation import semantic_owner_document, strategy_connections
 from .json_support import canonical_json_bytes
 from .mission_retrieval import _ref_handle, evidence_source_navigation
@@ -251,6 +250,8 @@ def _exact(service: Any, request: Mapping[str, Any], cut: int) -> dict[str, Any]
     relation = None
     reference = None
     content_digest = None
+    page = None
+    total_bytes = None
     if "source_evidence" in request and not handle.startswith("capture-artifact:"):
         raise _Denied("source_relation_requires_capture_artifact")
     if handle.startswith("checkpoint:"):
@@ -266,22 +267,22 @@ def _exact(service: Any, request: Mapping[str, Any], cut: int) -> dict[str, Any]
         if not isinstance(evidence_handle, str) or not evidence_handle.startswith("evidence:"):
             raise _Denied("recorded_evidence_source_required")
         evidence = _owner(service, evidence_handle, cut)
-        navigation = _evidence_document(service, evidence, cut)["source_navigation"]["items"]
-        selected = next((item for item in navigation if item["ordinal"] == request["source_ordinal"]), None)
-        if selected is None or selected["handle"] != handle:
+        evidence_ref = evidence["reference"]
+        selected = service._store.read_evidence_source_artifact_page(
+            mission_id=service._mission_id, evidence_id=evidence_ref["identity"],
+            revision=evidence_ref["revision"], expected_payload_digest=evidence_ref["payload_sha256"],
+            source_project_commit=cut, source_ordinal=request["source_ordinal"],
+            artifact_handle=handle, offset_bytes=request["offset_bytes"], max_bytes=request["max_bytes"],
+        )
+        if selected is None:
             raise _Denied("artifact_not_in_selected_evidence_relation")
-        _kind, identity, revision = service._parse_retrieval_id(handle)
-        if revision is not None or "#" not in identity:
-            raise _Denied("exact_capture_artifact_required")
-        capture_id, ordinal = identity.rsplit("#", 1)
-        descriptor, raw = service._store.read_raw_capture_artifact_bytes(
-            cas=EvidenceCAS(service._store.paths), mission_id=service._mission_id,
-            capture_id=capture_id, artifact_ordinal=int(ordinal))
-        # Store already authenticated these exact immutable bytes, including
-        # current availability and security disposition; reuse only that digest.
+        descriptor, source = selected["descriptor"], selected["source"]
+        page, total_bytes = selected["content"], selected["total_bytes"]
+        # The Store scanned the full selected Blob once and checked every other
+        # related Blob. Only the verified page is retained by this projection.
         content_digest = descriptor["blob_sha256"]
-        reference = {"capture_id": capture_id, "artifact_ordinal": int(ordinal), "blob_sha256": descriptor["blob_sha256"]}
-        relation = {"evidence_reference": deep_thaw(evidence["reference"]), "source_ordinal": selected["ordinal"], "exact_scope": deep_thaw(selected["exact_scope"])}
+        reference = {"capture_id": descriptor["capture_id"], "artifact_ordinal": descriptor["artifact_ordinal"], "blob_sha256": descriptor["blob_sha256"]}
+        relation = {"evidence_reference": deep_thaw(evidence_ref), "source_ordinal": source["source_ordinal"], "exact_scope": deep_thaw(source["exact_scope"])}
         trust = "untrusted_raw_material"
         media_type = descriptor["media_type"]
     else:
@@ -293,17 +294,19 @@ def _exact(service: Any, request: Mapping[str, Any], cut: int) -> dict[str, Any]
         reference = deep_thaw(owner["reference"])
         trust, media_type = "semantic_owner_projection", "application/json"
     offset = request["offset_bytes"]
-    if offset > len(raw):
-        raise ValueError("observation byte offset exceeds exact extent")
-    page = raw[offset:offset + request["max_bytes"]]
+    if page is None:
+        total_bytes = len(raw)
+        if offset > total_bytes:
+            raise ValueError("observation byte offset exceeds exact extent")
+        page = raw[offset:offset + request["max_bytes"]]
     next_offset = offset + len(page)
     if content_digest is None:
         content_digest = hashlib.sha256(raw).hexdigest()
     return {"kind": "exact_record", "handle": handle, "reference": reference, "source_relation": relation,
             "trust_class": trust, "media_type": media_type, "encoding": "base64", "sha256": content_digest,
-            "total_bytes": len(raw), "offset_bytes": offset, "returned_bytes": len(page),
+            "total_bytes": total_bytes, "offset_bytes": offset, "returned_bytes": len(page),
             "page_sha256": hashlib.sha256(page).hexdigest(), "content_base64": base64.b64encode(page).decode("ascii"),
-            "next_offset_bytes": next_offset if next_offset < len(raw) else None}
+            "next_offset_bytes": next_offset if next_offset < total_bytes else None}
 
 
 def _evidence_document(service: Any, owner: Mapping[str, Any], cut: int) -> dict[str, Any]:

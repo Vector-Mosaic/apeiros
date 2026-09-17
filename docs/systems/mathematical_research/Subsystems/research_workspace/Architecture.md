@@ -431,6 +431,33 @@ Executive Epoch reads retain their exact chain/digest checks, and Evidence/CAS
 reads retain physical and authority-at-write validation. Successful open is
 never blanket permission to trust unaccessed rows.
 
+The observer's exact Evidence-source page is composed at
+`WorkspaceStore.read_evidence_source_artifact_page`, within the existing held
+indexed snapshot. It binds the selected Evidence revision/digest/cut, authored
+source ordinal, exact artifact handle/scope and Mission. The shared Evidence
+reader verifies every distinct source/role Blob and current security disposition;
+for the selected Blob, that same physical verification collects the requested
+range. Raw-Capture custody is checked against the identical verified BlobRecord
+before a page returns. No reusable verified flag, persistent cache or weaker
+Evidence-only page path exists; ordinary exact Evidence reads use the same
+validation owner without collecting bytes.
+
+The private CAS range primitive opens one stable regular file, checks its
+committed extent, reads one immutable whole-Blob snapshot, authenticates the full
+digest, applies the canonical whole-buffer secret classifier, and only then
+slices. Corruption takes precedence over classification, including outside-page
+bytes. Fixed-overlap scanning cannot preserve patterns with unbounded whitespace,
+PEM segments or NUL removal. Successful clear-Blob page reads therefore require
+L+2U Python-stream bytes (selected length L, other distinct related lengths U),
+not page-proportional I/O. Whole-buffer classification and its normalized views
+retain O(L) memory. Efficient authenticated ranges or an equivalent bounded-memory
+classifier are not implied by this request-local consolidation.
+Applying the existing predicate to the whole snapshot strengthens this exact-read
+path beyond its former1MiB/4096-tail windows, and can increase normalization-buffer
+peak memory. Other CAS verification/ingestion paths still use their existing
+windowed scanner; this change does not claim those paths recognize every such
+cross-window pattern.
+
 Within one write transaction, validated commit envelopes and their immutable
 delta lookup maps may be reused only for that exact SQLite connection. The
 maps reject duplicate changed heads, auxiliary identities, and Evidence-head
