@@ -724,7 +724,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 ordinal += 1
             self._fail(epoch)
             epoch = self._successor(f"navigation-control-{old_outputs}")
-            selected = {capture_id(number) for number in range(ordinal, ordinal + 2)}
+            selected = {f"capture:{capture_id(number)}" for number in range(ordinal, ordinal + 2)}
             for number in range(ordinal, ordinal + 2):
                 self._append_capture(epoch, number, blob)
             ordinal += 2
