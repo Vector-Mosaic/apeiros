@@ -24,6 +24,7 @@ from collections import Counter
 from collections.abc import Mapping
 from contextlib import ExitStack, closing
 from dataclasses import replace
+from itertools import zip_longest
 import base64
 import hashlib
 import json
@@ -59,6 +60,7 @@ from research_core.workspace_store import canonical_raw_capture_id
 import test_mission_interface_direct as direct_fixture
 import test_executive_orientation as orientation_fixture
 import test_mission_retrieval as retrieval_fixture
+import test_owner_content_index as layout_fixture
 
 
 _FLAG = "--cumulative-research-growth-qualification"
@@ -574,6 +576,178 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 "database_file_bytes": database.stat().st_size,
                 "wal_file_bytes": Path(str(database) + "-wal").stat().st_size if Path(str(database) + "-wal").exists() else 0}
 
+    def _compare_retained_source_layouts(self, before_inventory, after_inventory, before_cut, after_cut):
+        """Same two physical experiments over this fixture's authenticated cuts.
+
+        Immutable source inventories are shared inputs, never index-derived
+        expected relations. This coordinator does not create a Store codec.
+        """
+        def entries(inventory):
+            for scope, source in inventory:
+                yield from access_module.source_entries(source, scope)
+
+        def keyed_sources(inventory):
+            result = {}
+            for scope, source in inventory:
+                key = (scope, source.project_id, source.mission_id, source.kind, source.identity,
+                       source.revision, source.origin_commit, tuple(sorted(source.fields)))
+                self.assertNotIn(key, result)
+                result[key] = (scope, source)
+            return result
+
+        def prepare_delta():
+            old, new = keyed_sources(before_inventory), keyed_sources(after_inventory)
+            removed_sources = [value for key, value in old.items() if key not in new or new[key] != value]
+            added_sources = [value for key, value in new.items() if key not in old or old[key] != value]
+            return tuple(entries(removed_sources)), tuple(entries(added_sources)), len(removed_sources), len(added_sources)
+
+        (removals, additions, removed_sources, added_sources), preparation = self._phase(prepare_delta)
+        self.assertGreater(len(removals), 0)
+        self.assertGreater(len(additions), len(removals))
+
+        def audit(layout, root, inventory):
+            count = 0
+            with index_module._SortedEntries(entries(inventory), integrity_error=layout_fixture.IndexIntegrityError) as expected:
+                for wanted, observed in zip_longest(expected.iter_entries(), layout.iter_entries(root)):
+                    self.assertIsNotNone(wanted)
+                    self.assertIsNotNone(observed)
+                    self.assertEqual((observed[0], observed[1].key), (wanted[0], wanted[1].key))
+                    self.assertEqual(observed[1]._canonical_bytes(), wanted[1]._canonical_bytes())
+                    count += 1
+            return count
+
+        def query_sources(inventory, scope, variant):
+            return {
+                (source.kind, source.identity, source.revision): source
+                for source_scope, source in inventory
+                if source_scope == scope and source.kind == "context" and variant in source.fields
+            }
+
+        def query(layout, root, sources, cut, query_text, *, scope="current_at_cut", variant="root"):
+            view = layout_fixture._LayoutSearchDiscriminator(layout, root)
+            prefix = ("lexical", "project.rh", "mission.1", scope, variant, "context", "content")
+            found, cursor, page_count = [], None, 0
+            while True:
+                page, more = index_module.OwnerContentIndex.page(view.search_field(
+                    prefix, query_text, after=cursor, origin_commit_at_most=cut,
+                ), 3)
+                page_count += 1
+                for posting in page:
+                    source = sources[posting.key]
+                    self.assertIn(query_text.casefold(), source.fields[variant]["content"].casefold())
+                    self.assertEqual((posting.reference, posting.payload_digest, posting.origin_commit),
+                                     (source.handle, source.payload_digest, source.origin_commit))
+                    self.assertEqual(posting.source_origin_commit,
+                                     source.origin_commit if source.source_origin_commit is None else source.source_origin_commit)
+                    self.assertEqual(posting.metadata, {"reference": source.reference,
+                        "selected_at_commit": source.selected_at_commit, "retired_at_commit": source.retired_at_commit})
+                    found.append(posting.key)
+                if not more:
+                    break
+                self.assertTrue(page)
+                self.assertTrue(cursor is None or page[-1].key > cursor)
+                cursor = page[-1].key
+            return {"keys": found, "returned_items": len(found), "pages": page_count}
+
+        target_path = Path(self.temporary.name) / "small-layout-control.sqlite3"
+        rows = []
+        with closing(sqlite3.connect(target_path)) as target:
+            packed = layout_fixture._PackedPostingDiscriminator(target, leaf_bytes=2048)
+            ranges = layout_fixture._MultiwayRangeDiscriminator(packed)
+            target.commit()
+
+            def measure(action, *, classify=False):
+                work = None
+                def measured_action():
+                    nonlocal work
+                    result, work = self._phase(action)
+                    return result
+                result, physical = layout_fixture._measure_layout(
+                    self, packed, ranges, measured_action, classify=classify,
+                )
+                return result, {"physical": physical, "work": work}
+
+            def extent():
+                count, size = layout_fixture._layout_totals(target)
+                return {"objects": count, "encoded_bytes": size,
+                        "sqlite_logical_bytes": target.execute("PRAGMA page_count").fetchone()[0]
+                            * target.execute("PRAGMA page_size").fetchone()[0],
+                        "database_file_bytes": target_path.stat().st_size,
+                        "journal_file_bytes": Path(str(target_path) + "-journal").stat().st_size
+                            if Path(str(target_path) + "-journal").exists() else 0}
+
+            for variant, layout in enumerate((packed, ranges)):
+                target.execute("SAVEPOINT layout_control")
+                try:
+                    costs, query_costs = {}, {}
+                    def build():
+                        with index_module._SortedEntries(entries(before_inventory),
+                                                        integrity_error=layout_fixture.IndexIntegrityError) as ordered:
+                            return layout.build(ordered)
+
+                    root, costs["build"] = measure(build, classify=True)
+                    initial_extent = extent()
+                    before_count, costs["before_source_audit"] = measure(lambda: audit(layout, root, before_inventory))
+                    changed_root, costs["update"] = measure(
+                        lambda: layout.replace_source(root, removals, additions), classify=True,
+                    )
+                    changed_extent = extent()
+                    after_count, costs["after_source_audit"] = measure(lambda: audit(layout, changed_root, after_inventory))
+                    old_count, costs["old_root_source_audit"] = measure(lambda: audit(layout, root, before_inventory))
+                    self.assertEqual(old_count, before_count)
+                    self.assertEqual(after_count, before_count - len(removals) + len(additions))
+                    for name, text, selected_scope, projection, use_before in (
+                        ("literal", "finite interface", "current_at_cut", "root", True),
+                        ("short_casefold", "ß", "current_at_cut", "root", True),
+                        ("rare", "only-owner-07", "current_at_cut", "root", True),
+                        ("broad", "controlcase", "current_at_cut", "root", True),
+                        ("absent", "absent-control-query-987654321", "current_at_cut", "root", True),
+                        ("updated", "local-delta-control", "current_at_cut", "root", False),
+                        ("retained_updated", "local-delta-control", "retained_history", "root", False),
+                        ("delegated_short", "ß", "current_at_cut", "delegated", False),
+                    ):
+                        selected_root, selected_inventory, selected_cut = (
+                            (root, before_inventory, before_cut) if use_before
+                            else (changed_root, after_inventory, after_cut)
+                        )
+                        sources = query_sources(selected_inventory, selected_scope, projection)
+                        expected = sorted(key for key, source in sources.items()
+                                          if text.casefold() in source.fields[projection]["content"].casefold())
+                        result, work = measure(lambda: query(layout, selected_root, sources, selected_cut,
+                            text, scope=selected_scope, variant=projection))
+                        self.assertEqual(result.pop("keys"), expected)
+                        self.assertEqual(work["physical"]["new_objects"], 0)
+                        self.assertEqual(work["physical"]["new_encoded_bytes"], 0)
+                        query_costs[name] = {"source_cut": selected_cut, **result, **work}
+                    sources = query_sources(before_inventory, "current_at_cut", "root")
+                    self.assertFalse(any("local-delta-control" in source.fields["root"]["content"]
+                                         for source in sources.values()))
+                    absent, work = measure(lambda: query(layout, root, sources, before_cut, "local-delta-control"))
+                    self.assertEqual(absent.pop("keys"), [])
+                    self.assertEqual(absent["returned_items"], 0)
+                    self.assertEqual(work["physical"]["new_objects"], 0)
+                    query_costs["old_root_updated"] = {"source_cut": before_cut, **absent, **work}
+                    row = {"variant": variant, "before_cut": before_cut, "after_cut": after_cut,
+                           "before_sources": len(before_inventory), "after_sources": len(after_inventory),
+                           "before_memberships": before_count, "after_memberships": after_count,
+                           "removed_sources": removed_sources, "added_sources": added_sources,
+                           "removed_memberships": len(removals), "added_memberships": len(additions),
+                           "independent_relation_equal": 1, "old_root_equal": 1,
+                           "phases": costs, "queries": query_costs,
+                           "extents": {"after_build": initial_extent, "after_update": changed_extent}}
+                    if variant:
+                        self.assertEqual((ranges._cache, ranges._pending, ranges._depth), ({}, {}, 0))
+                        row.update(page_payload_bytes=ranges.page_bytes, cache_peak_items=ranges.peak_cache_items,
+                                   cache_peak_encoded_bytes=ranges.peak_cache_bytes,
+                                   cache_items_limit=ranges.cache_items_limit,
+                                   cache_encoded_bytes_limit=ranges.cache_bytes_limit)
+                    rows.append(row)
+                finally:
+                    target.execute("ROLLBACK TO layout_control")
+                    target.execute("RELEASE layout_control")
+                self.assertEqual(layout_fixture._layout_totals(target), (0, 0))
+        return rows, preparation
+
     def test_small_current_codec_build_query_update_and_independent_audit(self):
         epoch = self._start()
         records = {}
@@ -619,12 +793,12 @@ class IndexDevelopmentControlTests(unittest.TestCase):
         scratch = Path(self.temporary.name) / "small-index-control.sqlite3"
         cut = int(self.store.read_metadata()["current_project_commit"])
 
-        def with_sources(action):
+        def with_sources(action, selected_cut=cut):
             with self.store.direct_recovery_read_scope():
                 source = self.store._direct_recovery_read_connection.get()
                 return action(
-                    access_module.iter_authenticated_sources(source, project_id="project.rh", source_project_commit=cut, revision_scope="retained_history"),
-                    access_module.iter_authenticated_sources(source, project_id="project.rh", source_project_commit=cut, revision_scope="current_at_cut"),
+                    access_module.iter_authenticated_sources(source, project_id="project.rh", source_project_commit=selected_cut, revision_scope="retained_history"),
+                    access_module.iter_authenticated_sources(source, project_id="project.rh", source_project_commit=selected_cut, revision_scope="current_at_cut"),
                 )
 
         def bulk_build():
@@ -659,8 +833,17 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 epoch, query=query, kinds=["context"], fields=["content"], page_size=3))
             self.assertEqual(set(pages.pop("handles")), expected)
             self.assertEqual(work["counts"].get("write_sql_statements", 0), 0)
-            queries[name] = {"returned_items": len(expected), **pages, **work}
+            queries[name] = {"source_cut": cut, "returned_items": len(expected), **pages, **work}
 
+        def retain_inventory(selected_cut):
+            return with_sources(lambda retained, current: tuple(
+                (scope, source) for scope, sources in (("retained_history", retained), ("current_at_cut", current))
+                for source in sources
+            ), selected_cut)
+
+        # Current-scope enumeration requires the physical current cut: capture
+        # it before the real patch, never reconstruct it from later head rows.
+        before_inventory, phases["layout_before_source_authentication"] = self._phase(lambda: retain_inventory(cut))
         before = records["context.index-control.00"]
         replacement = deep_thaw(before.record.document["treatments"]["part0"])
         replacement["account"] += " local-delta-control"
@@ -676,6 +859,11 @@ class IndexDevelopmentControlTests(unittest.TestCase):
         self.assertEqual(changed["handles"], ["context:context.index-control.00@2"])
         _, phases["post_delta_independent_audit"] = self._phase(self.store.verify_integrity, routine=False)
         extents["after_delta"] = self._extent()
+        after_cut = int(self.store.read_metadata()["current_project_commit"])
+        after_inventory, phases["layout_after_source_authentication"] = self._phase(lambda: retain_inventory(after_cut))
+        layouts, phases["layout_delta_preparation"] = self._compare_retained_source_layouts(
+            before_inventory, after_inventory, cut, after_cut,
+        )
         print("CUMULATIVE_INDEX_CONTROL=" + json.dumps({"measurements": [{
             "owners": 8, "treatments_per_owner": 8,
             "unique_context_payload_bytes": payload_bytes,
@@ -683,7 +871,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
             "initial_current_plus_retained_field_membership_bytes": 2 * sum(projected_bytes.values()),
             "bulk_entry_count_including_genesis": descriptor["entry_count"],
             "small_patch_request_bytes": len(canonical_json_bytes(request)),
-            "phases": phases, "queries": queries, "extents": extents,
+            "phases": phases, "queries": queries, "extents": extents, "experimental_layouts": layouts,
             }],
             "limits": [
                 "Synthetic ~256 KiB authorized-field development rung; no production source-shape or scale qualification.",
@@ -693,6 +881,15 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 "Peak RSS is process-lifetime high water after each phase, not phase allocation. Block counters are OS blocks; Linux IO counters are process observations, not corpus size.",
                 "Extent inspection is outside phase timing/resource deltas; database/node totals include retained historical roots and exclude temporary sort peak storage.",
                 "No new codec, complete growth qualification, provider experiment, production preparation or performance threshold is selected by this control.",
+                "Experimental rows reuse the existing whole-manifest and multiway test layouts over authenticated before/after inventories, including genesis; they do not replace the Store's active codec. Each starts with an empty private object table under savepoint rollback.",
+                "Source authentication and source-delta projection are shared, separately measured preparation. Experimental builds/audits include source-to-posting projection and sort; updates include qualified explicit-delta application but not that shared preparation.",
+                "Experimental expected relations are independently source-derived, never read from either index. Current/retained inventory, presence, qualification and both root/delegated projections are fully compared, including old roots after update.",
+                "Experimental queries reuse the production positional algorithm via private layout adapters, source-body checks and keyset pages. The five baseline cases use the same before cut as Store queries; this is not public authorization/cursor, migration, recovery or Store transaction qualification.",
+                "Experimental encodings remain test-only, with fixture-materialized source inventories/deltas/staged graphs and oversized decoded values; encoded cache limits are not RSS. Both layouts preserve their previous cache/validation boundaries.",
+                "Experimental directory bytes combine directory cells/branches or the control manifest; posting/source/overflow are disjoint. Hash attribution includes transient/reused encodings, not only new persisted writes; counters themselves add timing/memory cost.",
+                "Private-layout extents are observed inside uncommitted savepoints: encoded rows are exact, while database/journal/page counts are not durable commit/checkpoint costs; rollback may retain allocated file space. Actual Store extents remain separate.",
+                "Experimental physical elapsed includes inner work/resource observation; inner intervals exclude extent/category inspection. Inner work SQL/VM counts cover newly opened sorter connections, not the reused target; physical object SELECT counters cover that target. Retained before-inventory changes memory versus earlier runs.",
+                "Experimental query expected sets are prepared outside timing and never choose index candidates. Returned-body checks use already authenticated source inventories, not per-query Store reads; body/auth acquisition costs are reported in the shared preparation phases.",
             ],
         }, sort_keys=True), flush=True)
 

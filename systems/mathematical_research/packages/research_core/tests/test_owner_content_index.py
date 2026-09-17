@@ -15,7 +15,7 @@ from itertools import chain, zip_longest
 from dataclasses import replace
 from enum import Enum
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from unittest import mock
 
 
@@ -325,6 +325,20 @@ class _PackedPostingDiscriminator:
         for directory in manifest["directories"]:
             for leaf in directory["leaves"]:
                 yield from self._leaf_entries(directory, leaf, sources)
+
+    def postings(self, root, directory, after=None):
+        # Keep the existing whole-manifest control traversal unchanged.
+        manifest = self._manifest(root)
+        for item in manifest["directories"]:
+            if tuple(item["key"]) == directory:
+                for leaf in item["leaves"]:
+                    if after is None or tuple(leaf["last"]) > after:
+                        for _scope, posting in self._leaf_entries(item, leaf, OrderedDict()):
+                            if after is None or posting.key > after:
+                                yield posting
+
+    def posting(self, root, directory, key):
+        return next((posting for posting in self.postings(root, directory) if posting.key == key), None)
 
     def replace_source(self, root, removals, additions):
         # Deliberately rebuild this small control, but charge authentication of
@@ -747,6 +761,172 @@ class _MultiwayRangeDiscriminator:
             batch = {directory: (lambda previous, d=directory, delta=delta: replace_directory(previous, d, delta))
                      for directory, delta in changes.items()}
             return self._commit(self._finish((), self._update(root, (), batch)))
+
+
+class _LayoutSearchDiscriminator:
+    """Reuse the production positional algorithm over test-only layout reads.
+
+    This is not a public search/cursor implementation. Each layout retains its
+    existing primitive authentication/cache boundaries; no outer cache is added.
+    """
+
+    def __init__(self, layout, root):
+        self.layout, self.root_digest = layout, root
+
+    @staticmethod
+    def _fail(message):
+        raise IndexIntegrityError(message)
+
+    def _lookup(self, root, kind, scope, directory):
+        if kind != "directory" or scope != () or root != self.root_digest:
+            self._fail("experimental query requested an unsupported tree")
+        index_module._validate_directory_key(directory)
+        if isinstance(self.layout, _MultiwayRangeDiscriminator):
+            subtree = self.layout._get(root, (), directory)
+        else:
+            subtree = next((item for item in self.layout._manifest(root)["directories"]
+                            if tuple(item["key"]) == directory), None)
+        return None if subtree is None else SimpleNamespace(value={
+            "root_digest": subtree, "entry_count": subtree["count"],
+        })
+
+    def _checked(self, subtree, kind, directory):
+        if kind != "posting":
+            self._fail("experimental query requested an unsupported commitment")
+        if isinstance(self.layout, _MultiwayRangeDiscriminator):
+            self.layout._node(subtree, directory)
+        elif tuple(subtree["key"]) != directory:
+            self._fail("experimental packed query scope differs")
+        # The packed manifest authenticates leaf summaries; the selected leaf
+        # bodies are authenticated by postings/posting, exactly as before.
+        return SimpleNamespace(count=subtree["count"])
+
+    def postings(self, directory, *, after=None):
+        return self.layout.postings(self.root_digest, directory, after)
+
+    def posting(self, directory, key):
+        return self.layout.posting(self.root_digest, directory, key)
+
+    def search_field(self, prefix, query, *, after=None, origin_commit_at_most=None):
+        return index_module.OwnerContentIndex.search_field(
+            self, prefix, query, after=after, origin_commit_at_most=origin_commit_at_most,
+        )
+
+
+def _layout_totals(connection):
+    return connection.execute(
+        "SELECT COUNT(*),COALESCE(SUM(length(CAST(body AS BLOB))),0) FROM packed_posting_experiment"
+    ).fetchone()
+
+
+def _layout_categories(connection):
+    result = {}
+    for category, count, size in connection.execute(
+        "SELECT CASE WHEN node.kind IN ('source','range-source') THEN 'source' "
+        "WHEN json_extract(node.body,'$.scope[0]')='overflow' THEN 'overflow' "
+        "WHEN node.kind='manifest' OR json_extract(node.body,'$.scope')='[]' "
+        "THEN 'directory' ELSE 'posting' END,"
+        "COUNT(*),SUM(length(CAST(node.body AS BLOB))) FROM packed_posting_experiment AS node GROUP BY 1"
+    ):
+        result[category] = (count, size)
+    return result
+
+
+def _measure_layout(testcase, packed, ranges, action, *, classify=False):
+    """Shared small-fixture counters; no production route or resource claim."""
+    connection = packed.connection
+    old_count, old_bytes = _layout_totals(connection)
+    old_categories = _layout_categories(connection) if classify else {}
+    metrics = {"hash_calls": 0, "hash_bytes": 0, "object_loads": 0, "object_selects": 0}
+    original_hash, original_load = hashlib.sha256, packed._load
+    original_store, original_write = packed._store, ranges._write
+    attribution = {
+        name: {"loads": 0, "unique_objects": 0, "repeated_loads": 0, "hash_calls": 0, "hash_bytes": 0}
+        for name in ("page_auth", "source_auth")
+    }
+    attribution.update(
+        object_encode={"hash_calls": 0, "hash_bytes": 0, "unique_digests": 0, "repeated_hashes": 0},
+        other={"hash_calls": 0, "hash_bytes": 0},
+    )
+    seen = {name: set() for name in ("page_auth", "source_auth", "object_encode")}
+    hash_context = ["other"]
+
+    def digest(raw=b"", **kwargs):
+        metrics["hash_calls"] += 1
+        metrics["hash_bytes"] += len(raw)
+        category = hash_context[-1]
+        counts = attribution[category]
+        counts["hash_calls"] += 1
+        counts["hash_bytes"] += len(raw)
+        result = original_hash(raw, **kwargs)
+        if category == "object_encode":
+            identity = result.hexdigest()
+            counts["repeated_hashes" if identity in seen[category] else "unique_digests"] += 1
+            seen[category].add(identity)
+        return result
+
+    def load(identity, kind):
+        metrics["object_loads"] += 1
+        category = "source_auth" if kind in {"source", "range-source"} else "page_auth"
+        counts = attribution[category]
+        counts["loads"] += 1
+        counts["repeated_loads" if identity in seen[category] else "unique_objects"] += 1
+        seen[category].add(identity)
+        hash_context.append(category)
+        try:
+            return original_load(identity, kind)
+        finally:
+            hash_context.pop()
+
+    def encode(method, *args, **kwargs):
+        hash_context.append("object_encode")
+        try:
+            return method(*args, **kwargs)
+        finally:
+            hash_context.pop()
+
+    def store(*args, **kwargs):
+        return encode(original_store, *args, **kwargs)
+
+    def write(*args, **kwargs):
+        return encode(original_write, *args, **kwargs)
+
+    def statement(sql):
+        if sql.upper().startswith("SELECT") and "packed_posting_experiment" in sql:
+            metrics["object_selects"] += 1
+
+    connection.set_trace_callback(statement)
+    try:
+        with (mock.patch.object(hashlib, "sha256", new=digest),
+              mock.patch.object(packed, "_load", new=load),
+              mock.patch.object(packed, "_store", new=store),
+              mock.patch.object(ranges, "_write", new=write)):
+            started = time.perf_counter()
+            result = action()
+            metrics["elapsed_seconds"] = time.perf_counter() - started
+    finally:
+        connection.set_trace_callback(None)
+    new_count, new_bytes = _layout_totals(connection)
+    metrics.update(new_objects=new_count - old_count, new_encoded_bytes=new_bytes - old_bytes)
+    testcase.assertEqual(sum(item["hash_calls"] for item in attribution.values()), metrics["hash_calls"])
+    testcase.assertEqual(sum(item["hash_bytes"] for item in attribution.values()), metrics["hash_bytes"])
+    testcase.assertEqual(sum(attribution[name]["loads"] for name in ("page_auth", "source_auth")),
+                     metrics["object_loads"])
+    for name in ("page_auth", "source_auth"):
+        counts = attribution[name]
+        testcase.assertEqual(counts["loads"], counts["unique_objects"] + counts["repeated_loads"])
+    encoded = attribution["object_encode"]
+    testcase.assertEqual(encoded["hash_calls"], encoded["unique_digests"] + encoded["repeated_hashes"])
+    metrics["attribution"] = attribution
+    if classify:
+        new_categories = _layout_categories(connection)
+        for category in ("source", "directory", "posting", "overflow"):
+            old, new = old_categories.get(category, (0, 0)), new_categories.get(category, (0, 0))
+            metrics[category + "_new_objects"] = new[0] - old[0]
+            metrics[category + "_new_encoded_bytes"] = new[1] - old[1]
+        testcase.assertEqual(sum(metrics[name + "_new_objects"] for name in ("source", "directory", "posting", "overflow")), metrics["new_objects"])
+        testcase.assertEqual(sum(metrics[name + "_new_encoded_bytes"] for name in ("source", "directory", "posting", "overflow")), metrics["new_encoded_bytes"])
+    return result, metrics
 
 
 class OwnerContentIndexTests(unittest.TestCase):
@@ -2118,129 +2298,16 @@ class OwnerContentIndexTests(unittest.TestCase):
         self.assertEqual(census["delta_common_positions_equal"] + census["delta_common_positions_changed"], len(common))
 
         def control_postings(root, directory, after_key=None):
-            # This is the existing whole-manifest control, not a new fast path.
-            manifest = packed._manifest(root)
-            for item in manifest["directories"]:
-                if tuple(item["key"]) == directory:
-                    for leaf in item["leaves"]:
-                        if after_key is None or tuple(leaf["last"]) > after_key:
-                            for _scope, posting in packed._leaf_entries(item, leaf, OrderedDict()):
-                                if after_key is None or posting.key > after_key:
-                                    yield posting
+            return packed.postings(root, directory, after_key)
 
         def control_posting(root, directory, key):
-            return next((posting for posting in control_postings(root, directory) if posting.key == key), None)
+            return packed.posting(root, directory, key)
 
         def totals():
-            return self.connection.execute(
-                "SELECT COUNT(*),COALESCE(SUM(length(CAST(body AS BLOB))),0) FROM packed_posting_experiment"
-            ).fetchone()
-
-        def categories():
-            result = {}
-            for category, count, size in self.connection.execute(
-                "SELECT CASE WHEN node.kind IN ('source','range-source') THEN 'source' "
-                "WHEN json_extract(node.body,'$.scope[0]')='overflow' THEN 'overflow' "
-                "WHEN node.kind='manifest' OR json_extract(node.body,'$.scope')='[]' "
-                "THEN 'directory' ELSE 'posting' END,"
-                "COUNT(*),SUM(length(CAST(node.body AS BLOB))) FROM packed_posting_experiment AS node GROUP BY 1"
-            ):
-                result[category] = (count, size)
-            return result
+            return _layout_totals(self.connection)
 
         def measure(action, *, classify=False):
-            old_count, old_bytes = totals()
-            old_categories = categories() if classify else {}
-            metrics = {"hash_calls": 0, "hash_bytes": 0, "object_loads": 0, "object_selects": 0}
-            original_hash, original_load = hashlib.sha256, packed._load
-            original_store, original_write = packed._store, ranges._write
-            attribution = {
-                name: {"loads": 0, "unique_objects": 0, "repeated_loads": 0, "hash_calls": 0, "hash_bytes": 0}
-                for name in ("page_auth", "source_auth")
-            }
-            attribution.update(
-                object_encode={"hash_calls": 0, "hash_bytes": 0, "unique_digests": 0, "repeated_hashes": 0},
-                other={"hash_calls": 0, "hash_bytes": 0},
-            )
-            seen = {name: set() for name in ("page_auth", "source_auth", "object_encode")}
-            hash_context = ["other"]
-
-            def digest(raw=b"", **kwargs):
-                metrics["hash_calls"] += 1
-                metrics["hash_bytes"] += len(raw)
-                category = hash_context[-1]
-                counts = attribution[category]
-                counts["hash_calls"] += 1
-                counts["hash_bytes"] += len(raw)
-                result = original_hash(raw, **kwargs)
-                if category == "object_encode":
-                    identity = result.hexdigest()
-                    counts["repeated_hashes" if identity in seen[category] else "unique_digests"] += 1
-                    seen[category].add(identity)
-                return result
-
-            def load(identity, kind):
-                metrics["object_loads"] += 1
-                category = "source_auth" if kind in {"source", "range-source"} else "page_auth"
-                counts = attribution[category]
-                counts["loads"] += 1
-                counts["repeated_loads" if identity in seen[category] else "unique_objects"] += 1
-                seen[category].add(identity)
-                hash_context.append(category)
-                try:
-                    return original_load(identity, kind)
-                finally:
-                    hash_context.pop()
-
-            def encode(method, *args, **kwargs):
-                hash_context.append("object_encode")
-                try:
-                    return method(*args, **kwargs)
-                finally:
-                    hash_context.pop()
-
-            def store(*args, **kwargs):
-                return encode(original_store, *args, **kwargs)
-
-            def write(*args, **kwargs):
-                return encode(original_write, *args, **kwargs)
-
-            def statement(sql):
-                if sql.upper().startswith("SELECT") and "packed_posting_experiment" in sql:
-                    metrics["object_selects"] += 1
-
-            self.connection.set_trace_callback(statement)
-            try:
-                with (mock.patch.object(hashlib, "sha256", new=digest),
-                      mock.patch.object(packed, "_load", new=load),
-                      mock.patch.object(packed, "_store", new=store),
-                      mock.patch.object(ranges, "_write", new=write)):
-                    started = time.perf_counter()
-                    result = action()
-                    metrics["elapsed_seconds"] = time.perf_counter() - started
-            finally:
-                self.connection.set_trace_callback(None)
-            new_count, new_bytes = totals()
-            metrics.update(new_objects=new_count - old_count, new_encoded_bytes=new_bytes - old_bytes)
-            self.assertEqual(sum(item["hash_calls"] for item in attribution.values()), metrics["hash_calls"])
-            self.assertEqual(sum(item["hash_bytes"] for item in attribution.values()), metrics["hash_bytes"])
-            self.assertEqual(sum(attribution[name]["loads"] for name in ("page_auth", "source_auth")),
-                             metrics["object_loads"])
-            for name in ("page_auth", "source_auth"):
-                counts = attribution[name]
-                self.assertEqual(counts["loads"], counts["unique_objects"] + counts["repeated_loads"])
-            encoded = attribution["object_encode"]
-            self.assertEqual(encoded["hash_calls"], encoded["unique_digests"] + encoded["repeated_hashes"])
-            metrics["attribution"] = attribution
-            if classify:
-                new_categories = categories()
-                for category in ("source", "directory", "posting", "overflow"):
-                    old, new = old_categories.get(category, (0, 0)), new_categories.get(category, (0, 0))
-                    metrics[category + "_new_objects"] = new[0] - old[0]
-                    metrics[category + "_new_encoded_bytes"] = new[1] - old[1]
-                self.assertEqual(sum(metrics[name + "_new_objects"] for name in ("source", "directory", "posting", "overflow")), metrics["new_objects"])
-                self.assertEqual(sum(metrics[name + "_new_encoded_bytes"] for name in ("source", "directory", "posting", "overflow")), metrics["new_encoded_bytes"])
-            return result, metrics
+            return _measure_layout(self, packed, ranges, action, classify=classify)
 
         directory = self._prefix(scope="current_at_cut") + ("abc",)
         absent_directory = index_module.lexical_directory_key(
