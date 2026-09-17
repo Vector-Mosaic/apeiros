@@ -9,17 +9,20 @@ owning workspace's recovery directory, applies only the suffix named by the
 from __future__ import annotations
 
 import hashlib
+import heapq
 import hmac
 import os
 import re
 import shutil
 import sqlite3
 import stat
-from contextlib import contextmanager
+import sys
+import tempfile
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any, BinaryIO, Callable, Iterable, Iterator, Mapping
 
 from .json_support import canonical_json_bytes, loads_strict_json_bytes
 from .observability import (
@@ -75,6 +78,9 @@ _LEGACY_STATE_TEMP_RE = re.compile(r"^\.migration_state\.json\.[0-9]+\.tmp$")
 _MAX_ATTEMPT_NUMBER = 9999
 _MIGRATION_RESULT_ISSUER_TOKEN = object()
 _MIGRATION_RESULT_ISSUER_SECRET = os.urandom(32)
+# Private working-set controls, not limits on a Store or an individual row.
+_LOGICAL_DIGEST_SORT_BYTES = 8 * 1024 * 1024
+_LOGICAL_DIGEST_MERGE_FAN_IN = 16
 
 
 class MigrationExecutionError(RuntimeError):
@@ -389,8 +395,100 @@ def _acquire_migration_lease(
         raise
 
 
+def _logical_digest_run_rows(stream: BinaryIO) -> Iterator[tuple[str, ...]]:
+    for encoded in stream:
+        yield tuple(loads_strict_json_bytes(encoded))
+
+
+def _write_logical_digest_run(
+    path: Path, rows: Iterable[tuple[str, ...]],
+) -> None:
+    # Canonical JSON escapes embedded newlines; the trailing newline belongs
+    # only to private sort framing, never to the database digest.
+    with path.open("xb") as stream:
+        for row in rows:
+            stream.write(canonical_json_bytes(row))
+            stream.write(b"\n")
+
+
+def _merge_logical_digest_runs(paths: tuple[Path, ...], target: Path) -> None:
+    with ExitStack() as stack:
+        rows = tuple(
+            _logical_digest_run_rows(stack.enter_context(path.open("rb")))
+            for path in paths
+        )
+        # Compare repr strings, not SQL values or JSON-escaped encodings.
+        _write_logical_digest_run(target, heapq.merge(*rows))
+
+
+def _sorted_logical_digest_rows(
+    connection: sqlite3.Connection, table: str, scratch: Path,
+) -> Iterator[tuple[str, ...]]:
+    """Sort one table with bounded chunks/fan-in, retaining row multiplicity."""
+
+    chunk: list[tuple[str, ...]] = []
+    chunk_bytes = 0
+    run_count = 0
+    with closing(connection.execute(f'SELECT * FROM "{table}"')) as cursor:
+        for record in cursor:
+            row = tuple(repr(value) for value in tuple(record))
+            row_bytes = sys.getsizeof(row) + sum(sys.getsizeof(value) for value in row)
+            if chunk and chunk_bytes + sys.getsizeof(chunk) + row_bytes > _LOGICAL_DIGEST_SORT_BYTES:
+                chunk.sort()
+                _write_logical_digest_run(scratch / f"0-{run_count}.jsonl", chunk)
+                run_count += 1
+                chunk.clear()
+                chunk_bytes = 0
+            chunk.append(row)
+            chunk_bytes += row_bytes
+    if not run_count:
+        chunk.sort()
+        yield from chunk
+        return
+    if chunk:
+        chunk.sort()
+        _write_logical_digest_run(scratch / f"0-{run_count}.jsonl", chunk)
+        run_count += 1
+        chunk.clear()
+
+    level = 0
+    # Counts and fixed names avoid retaining a path for every initial run.
+    while run_count > _LOGICAL_DIGEST_MERGE_FAN_IN:
+        merged_count = 0
+        for start in range(0, run_count, _LOGICAL_DIGEST_MERGE_FAN_IN):
+            paths = tuple(
+                scratch / f"{level}-{ordinal}.jsonl"
+                for ordinal in range(start, min(start + _LOGICAL_DIGEST_MERGE_FAN_IN, run_count))
+            )
+            target = scratch / f"{level + 1}-{merged_count}.jsonl"
+            _merge_logical_digest_runs(paths, target)
+            for path in paths:
+                path.unlink()
+            merged_count += 1
+        run_count = merged_count
+        level += 1
+    paths = tuple(scratch / f"{level}-{ordinal}.jsonl" for ordinal in range(run_count))
+    # Hash the final merge directly: do not write and reread another whole
+    # table merely to feed its sorted rows to the caller.
+    with ExitStack() as stack:
+        rows = tuple(
+            _logical_digest_run_rows(stack.enter_context(path.open("rb")))
+            for path in paths
+        )
+        yield from heapq.merge(*rows)
+    for path in paths:
+        path.unlink()
+
+
 def _logical_database_digest(connection: sqlite3.Connection) -> str:
-    """Bind schema, user version, and every application row independent of pages."""
+    """Bind the unchanged logical JSON contract without retaining the database.
+
+    Memory depends on one sort chunk, bounded merge fan-in and the largest row
+    (including sort/JSON scratch), not all application rows. Disk scratch is
+    private and outside protected migration artifacts. Python exceptions and
+    Python-level interruption close streams before cleanup; caller transaction
+    ownership remains unchanged. This is not a hard process-RSS ceiling.
+    """
 
     tables = tuple(
         str(row[0])
@@ -399,29 +497,35 @@ def _logical_database_digest(connection: sqlite3.Connection) -> str:
             "AND name NOT LIKE 'sqlite_%' ORDER BY name"
         )
     )
-    payload: list[dict[str, Any]] = []
-    for table in tables:
-        if '"' in table:
-            raise MigrationExecutionError(
-                "migration_source_invalid", "unsafe table identity"
-            )
-        rows = [
-            [repr(value) for value in tuple(row)]
-            for row in connection.execute(f'SELECT * FROM "{table}"')
-        ]
-        rows.sort()
-        payload.append({"table": table, "rows": rows})
-    return _digest(
-        canonical_json_bytes(
-            {
-                "user_version": int(
-                    connection.execute("PRAGMA user_version").fetchone()[0]
-                ),
-                "schema_object_sha256": schema_object_digest(connection),
-                "tables": payload,
-            }
-        )
-    )
+    if _LOGICAL_DIGEST_SORT_BYTES < 1 or _LOGICAL_DIGEST_MERGE_FAN_IN < 2:
+        raise ValueError("logical digest sort controls are invalid")
+    user_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+    hasher = hashlib.sha256()
+    hasher.update(b'{"schema_object_sha256":')
+    hasher.update(canonical_json_bytes(schema_object_digest(connection)))
+    hasher.update(b',"tables":[')
+    with tempfile.TemporaryDirectory(prefix="rh-logical-digest-") as temporary:
+        scratch = Path(temporary)
+        for table_ordinal, table in enumerate(tables):
+            if '"' in table:
+                raise MigrationExecutionError(
+                    "migration_source_invalid", "unsafe table identity"
+                )
+            if table_ordinal:
+                hasher.update(b",")
+            hasher.update(b'{"rows":[')
+            with closing(_sorted_logical_digest_rows(connection, table, scratch)) as rows:
+                for row_ordinal, row in enumerate(rows):
+                    if row_ordinal:
+                        hasher.update(b",")
+                    hasher.update(canonical_json_bytes(row))
+            hasher.update(b'],"table":')
+            hasher.update(canonical_json_bytes(table))
+            hasher.update(b"}")
+    hasher.update(b'],"user_version":')
+    hasher.update(canonical_json_bytes(user_version))
+    hasher.update(b"}")
+    return hasher.hexdigest()
 
 
 def _read_only_logical_digest(database: Path) -> str:

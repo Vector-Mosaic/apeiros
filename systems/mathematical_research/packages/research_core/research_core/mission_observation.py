@@ -250,6 +250,7 @@ def _exact(service: Any, request: Mapping[str, Any], cut: int) -> dict[str, Any]
     handle = str(request["handle"])
     relation = None
     reference = None
+    content_digest = None
     if "source_evidence" in request and not handle.startswith("capture-artifact:"):
         raise _Denied("source_relation_requires_capture_artifact")
     if handle.startswith("checkpoint:"):
@@ -276,6 +277,9 @@ def _exact(service: Any, request: Mapping[str, Any], cut: int) -> dict[str, Any]
         descriptor, raw = service._store.read_raw_capture_artifact_bytes(
             cas=EvidenceCAS(service._store.paths), mission_id=service._mission_id,
             capture_id=capture_id, artifact_ordinal=int(ordinal))
+        # Store already authenticated these exact immutable bytes, including
+        # current availability and security disposition; reuse only that digest.
+        content_digest = descriptor["blob_sha256"]
         reference = {"capture_id": capture_id, "artifact_ordinal": int(ordinal), "blob_sha256": descriptor["blob_sha256"]}
         relation = {"evidence_reference": deep_thaw(evidence["reference"]), "source_ordinal": selected["ordinal"], "exact_scope": deep_thaw(selected["exact_scope"])}
         trust = "untrusted_raw_material"
@@ -293,8 +297,10 @@ def _exact(service: Any, request: Mapping[str, Any], cut: int) -> dict[str, Any]
         raise ValueError("observation byte offset exceeds exact extent")
     page = raw[offset:offset + request["max_bytes"]]
     next_offset = offset + len(page)
+    if content_digest is None:
+        content_digest = hashlib.sha256(raw).hexdigest()
     return {"kind": "exact_record", "handle": handle, "reference": reference, "source_relation": relation,
-            "trust_class": trust, "media_type": media_type, "encoding": "base64", "sha256": hashlib.sha256(raw).hexdigest(),
+            "trust_class": trust, "media_type": media_type, "encoding": "base64", "sha256": content_digest,
             "total_bytes": len(raw), "offset_bytes": offset, "returned_bytes": len(page),
             "page_sha256": hashlib.sha256(page).hexdigest(), "content_base64": base64.b64encode(page).decode("ascii"),
             "next_offset_bytes": next_offset if next_offset < len(raw) else None}

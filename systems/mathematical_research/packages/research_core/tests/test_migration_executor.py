@@ -23,6 +23,7 @@ for candidate in (PACKAGE_ROOT, TEST_ROOT):
         sys.path.insert(0, str(candidate))
 
 from research_core.canonical_snapshot import load_canonical_snapshot  # noqa: E402
+from research_core import migration_executor as migration_module  # noqa: E402
 from research_core.candidate_revision import (  # noqa: E402
     candidate_a1_requirement,
     candidate_schema_digest_v4,
@@ -2210,6 +2211,230 @@ class SchemaV7MigrationTests(unittest.TestCase):
             )
             self.assertEqual(stale.classification, "ambiguous")
             connection.close()
+
+
+class LogicalDatabaseDigestTests(unittest.TestCase):
+    """Small parity/resource oracles, not retained-corpus performance evidence."""
+
+    @staticmethod
+    def _reference_digest(connection: sqlite3.Connection) -> str:
+        # Independent copy of the retired materializing algorithm, confined to
+        # tiny fixtures. Do not derive the expected order/bytes from sort runs.
+        tables = tuple(str(row[0]) for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' "
+            "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        ))
+        payload = []
+        for table in tables:
+            rows = [[repr(value) for value in tuple(row)]
+                    for row in connection.execute(f'SELECT * FROM "{table}"')]
+            rows.sort()
+            payload.append({"table": table, "rows": rows})
+        return digest(canonical_json_bytes({
+            "user_version": int(connection.execute("PRAGMA user_version").fetchone()[0]),
+            "schema_object_sha256": schema_object_digest(connection),
+            "tables": payload,
+        }))
+
+    @staticmethod
+    def _fixture(connection: sqlite3.Connection) -> list[tuple]:
+        connection.row_factory = sqlite3.Row
+        connection.execute('CREATE TABLE "z empty" (value)')
+        connection.execute('CREATE TABLE "a data" (first, second, third)')
+        # No affinity: integer and real repr forms must remain distinguishable.
+        rows = [
+            (None, 1, b"\x00\xff\n"), (1, 1.0, -0.0), (10, 2, float("inf")),
+            (2, -10, float("-inf")), ("Straße", "ß", "\U0001f642"),
+            ("\x00\n\r\t", "'\"\\", "prefix"), ("prefix", "prefix-long", b"'\"\\"),
+            ("é", "e\u0301", "\uffff"), ("\U00010000", "x", b""),
+            ("'", "JSON-escaped ordering differs", 0), ("\"", "repr ordering", 0),
+        ]
+        rows.extend((str(value), value, "same prefix " + str(value)) for value in range(24))
+        rows.extend(rows[:3])
+        connection.executemany('INSERT INTO "a data" VALUES (?,?,?)', reversed(rows))
+        connection.execute("PRAGMA user_version = 37")
+        return rows
+
+    def test_digest_matches_reference_for_repr_types_duplicates_and_row_order(self) -> None:
+        with closing(sqlite3.connect(":memory:", isolation_level=None)) as connection:
+            connection.row_factory = sqlite3.Row
+            self.assertEqual(migration_module._logical_database_digest(connection),
+                             self._reference_digest(connection))
+            rows = self._fixture(connection)
+            expected = self._reference_digest(connection)
+            self.assertEqual(migration_module._logical_database_digest(connection), expected)
+            connection.execute('DELETE FROM "a data"')
+            connection.executemany('INSERT INTO "a data" VALUES (?,?,?)', rows)
+            connection.execute("VACUUM")
+            self.assertEqual(migration_module._logical_database_digest(connection), expected)
+            connection.execute('INSERT INTO "a data" VALUES (?,?,?)', rows[0])
+            changed = migration_module._logical_database_digest(connection)
+            self.assertNotEqual(changed, expected)
+            self.assertEqual(changed, self._reference_digest(connection))
+
+    def test_digest_binds_schema_user_version_and_all_application_tables(self) -> None:
+        with closing(sqlite3.connect(":memory:", isolation_level=None)) as connection:
+            self._fixture(connection)
+            previous = migration_module._logical_database_digest(connection)
+            for statement in (
+                'CREATE INDEX data_second ON "a data" (second)',
+                'CREATE TRIGGER data_insert AFTER INSERT ON "a data" BEGIN SELECT 1; END',
+                "PRAGMA user_version = 38",
+                "CREATE TABLE generated_index_nodes (node_json)",
+                "INSERT INTO generated_index_nodes VALUES ('derived but still included')",
+                "CREATE TABLE sequence_owner (id INTEGER PRIMARY KEY AUTOINCREMENT)",
+            ):
+                connection.execute(statement)
+                current = migration_module._logical_database_digest(connection)
+                self.assertNotEqual(current, previous)
+                self.assertEqual(current, self._reference_digest(connection))
+                previous = current
+            connection.execute("INSERT INTO sqlite_sequence(name,seq) VALUES ('sequence_owner',99)")
+            self.assertEqual(migration_module._logical_database_digest(connection), previous)
+
+    def test_digest_spills_multiple_passes_with_bounded_fan_in_and_oversized_row(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rh-digest-test-") as directory:
+            parent = Path(directory)
+            temporary_directory = tempfile.TemporaryDirectory
+            made = []
+            writes = []
+            merges = []
+            write_run = migration_module._write_logical_digest_run
+            merge_runs = migration_module._merge_logical_digest_runs
+
+            def scratch(**kwargs):
+                result = temporary_directory(dir=parent, **kwargs)
+                made.append(Path(result.name))
+                return result
+
+            def write(path, rows):
+                if path.name.startswith("0-"):
+                    self.assertIsInstance(rows, list)
+                    sizes = [sys.getsizeof(row) + sum(sys.getsizeof(value) for value in row)
+                             for row in rows]
+                    writes.append((len(rows), sum(sizes) + sys.getsizeof(rows), max(sizes)))
+                return write_run(path, rows)
+
+            def merge(paths, target):
+                merges.append((len(paths), int(target.name.split("-")[0])))
+                return merge_runs(paths, target)
+
+            with closing(sqlite3.connect(":memory:", isolation_level=None)) as connection:
+                self._fixture(connection)
+                connection.execute('INSERT INTO "a data" VALUES (?,?,?)', ("x" * 65_536, 0, b"large"))
+                expected = self._reference_digest(connection)
+                with (
+                    patch.object(migration_module, "_LOGICAL_DIGEST_SORT_BYTES", 512),
+                    patch.object(migration_module, "_LOGICAL_DIGEST_MERGE_FAN_IN", 2),
+                    patch.object(migration_module.tempfile, "TemporaryDirectory", side_effect=scratch),
+                    patch.object(migration_module, "_write_logical_digest_run", side_effect=write),
+                    patch.object(migration_module, "_merge_logical_digest_runs", side_effect=merge),
+                ):
+                    self.assertEqual(migration_module._logical_database_digest(connection), expected)
+            self.assertGreater(len(writes), 4)
+            self.assertTrue(any(count == 1 and largest > 65_536 for count, _size, largest in writes))
+            self.assertTrue(all(size <= 512 + largest for _count, size, largest in writes))
+            self.assertTrue(merges)
+            self.assertLessEqual(max(count for count, _level in merges), 2)
+            self.assertGreaterEqual(max(level for _count, level in merges), 3)
+            self.assertTrue(made)
+            self.assertTrue(all(not path.exists() for path in made))
+            self.assertEqual(list(parent.iterdir()), [])
+
+    def test_digest_cleanup_on_sort_write_merge_and_final_hash_interruption(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rh-digest-test-") as directory:
+            parent = Path(directory)
+            temporary_directory = tempfile.TemporaryDirectory
+            write_run = migration_module._write_logical_digest_run
+            row_encoder = migration_module.canonical_json_bytes
+            for failure in ("write", "merge", "hash"):
+                with self.subTest(failure=failure), closing(
+                    sqlite3.connect(":memory:", isolation_level=None)
+                ) as connection:
+                    self._fixture(connection)
+                    expected = self._reference_digest(connection)
+                    made = []
+                    started_output = False
+
+                    def scratch(**kwargs):
+                        result = temporary_directory(dir=parent, **kwargs)
+                        made.append(Path(result.name))
+                        return result
+
+                    def write(path, rows):
+                        if failure == "write" and path.name.startswith("0-"):
+                            def broken():
+                                yield next(iter(rows))
+                                raise OSError("injected sort disk full")
+                            return write_run(path, broken())
+                        if failure == "merge" and not path.name.startswith("0-"):
+                            def interrupted():
+                                yield next(iter(rows))
+                                raise KeyboardInterrupt("injected merge interruption")
+                            return write_run(path, interrupted())
+                        return write_run(path, rows)
+
+                    original_rows = migration_module._sorted_logical_digest_rows
+
+                    def rows(*args):
+                        nonlocal started_output
+                        with closing(original_rows(*args)) as ordered:
+                            for row in ordered:
+                                started_output = True
+                                yield row
+
+                    def encode(value):
+                        if failure == "hash" and started_output:
+                            raise KeyboardInterrupt("injected final hash interruption")
+                        return row_encoder(value)
+
+                    connection.execute("BEGIN")
+                    with (
+                        patch.object(migration_module, "_LOGICAL_DIGEST_SORT_BYTES", 1),
+                        patch.object(migration_module, "_LOGICAL_DIGEST_MERGE_FAN_IN", 2),
+                        patch.object(migration_module.tempfile, "TemporaryDirectory", side_effect=scratch),
+                        patch.object(migration_module, "_write_logical_digest_run", side_effect=write),
+                        patch.object(migration_module, "_sorted_logical_digest_rows", side_effect=rows),
+                        patch.object(migration_module, "canonical_json_bytes", side_effect=encode),
+                        self.assertRaisesRegex((OSError, KeyboardInterrupt), "injected"),
+                    ):
+                        migration_module._logical_database_digest(connection)
+                    self.assertTrue(connection.in_transaction)
+                    self.assertEqual(self._reference_digest(connection), expected)
+                    connection.rollback()
+                    self.assertTrue(made)
+                    self.assertTrue(all(not path.exists() for path in made))
+                    self.assertEqual(list(parent.iterdir()), [])
+
+    def test_digest_preserves_read_only_source_and_caller_transaction(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="rh-digest-test-") as directory:
+            database = Path(directory) / "source.sqlite3"
+            with closing(sqlite3.connect(database, isolation_level=None)) as connection:
+                self._fixture(connection)
+                expected = self._reference_digest(connection)
+            before = database.read_bytes()
+            with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True,
+                                         isolation_level=None)) as connection:
+                connection.row_factory = sqlite3.Row
+                for active in (False, True):
+                    with self.subTest(active=active):
+                        if active:
+                            connection.execute("BEGIN")
+                        changes = connection.total_changes
+                        statements = []
+                        connection.set_trace_callback(statements.append)
+                        try:
+                            self.assertEqual(migration_module._logical_database_digest(connection), expected)
+                        finally:
+                            connection.set_trace_callback(None)
+                        self.assertEqual(connection.in_transaction, active)
+                        self.assertEqual(connection.total_changes, changes)
+                        self.assertTrue(all(statement.upper().startswith(("SELECT", "PRAGMA"))
+                                            for statement in statements))
+                        if active:
+                            connection.rollback()
+            self.assertEqual(database.read_bytes(), before)
+            self.assertEqual({path.name for path in Path(directory).iterdir()}, {"source.sqlite3"})
 
 
 class GenericMigrationGuardTests(unittest.TestCase):

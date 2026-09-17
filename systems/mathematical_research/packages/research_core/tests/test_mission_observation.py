@@ -827,7 +827,10 @@ class MissionObservationTests(unittest.TestCase):
         first_handle = f"evidence:{first.evidence_id}@1"
         with mock.patch.object(self.store, "read_raw_capture_artifact_bytes", side_effect=AssertionError("navigation loaded raw bytes")):
             read = self._observe("exact_record", handle=first_handle)
-        document = json.loads(base64.b64decode(read["items"][0]["content_base64"]))
+        encoded_document = base64.b64decode(read["items"][0]["content_base64"])
+        document = json.loads(encoded_document)
+        self.assertIsNone(read["items"][0]["next_offset_bytes"])
+        self.assertEqual(read["items"][0]["sha256"], hashlib.sha256(encoded_document).hexdigest())
         self.assertEqual(document["source_navigation"]["items"][0]["exact_scope"], deep_thaw(scopes[0].exact_scope))
         self._source_evidence(epoch, first.evidence_id, sources=(scopes[1],), previous=first)
         before = deep_thaw(self.store.read_metadata())
@@ -835,13 +838,19 @@ class MissionObservationTests(unittest.TestCase):
             handle = document["source_navigation"]["items"][ordinal]["handle"]
             offset, pieces = 0, []
             while offset is not None:
-                result = self._observe("exact_record", handle=handle, source_evidence=first_handle, source_ordinal=ordinal,
-                                       source_binding=read["source_binding"], offset_bytes=offset, max_bytes=7)
+                # Isolate the projection's hashing from the Store/CAS hashing
+                # that must still authenticate the exact returned raw bytes.
+                with mock.patch.object(mission_observation, "hashlib", wraps=hashlib) as projection_hashes:
+                    result = self._observe("exact_record", handle=handle, source_evidence=first_handle, source_ordinal=ordinal,
+                                           source_binding=read["source_binding"], offset_bytes=offset, max_bytes=7)
                 page = result["items"][0]
                 chunk = base64.b64decode(page["content_base64"], validate=True)
+                projection_hashes.sha256.assert_called_once_with(chunk)
                 self.assertEqual(hashlib.sha256(chunk).hexdigest(), page["page_sha256"])
                 self.assertEqual(page["sha256"], hashlib.sha256(expected).hexdigest())
                 self.assertEqual(page["source_relation"]["exact_scope"], deep_thaw(scopes[ordinal].exact_scope))
+                self.assertEqual(page["source_relation"]["source_ordinal"], ordinal)
+                self.assertEqual(page["source_relation"]["evidence_reference"]["revision"], 1)
                 self.assertEqual(page["trust_class"], "untrusted_raw_material")
                 pieces.append(chunk)
                 offset = page["next_offset_bytes"]
