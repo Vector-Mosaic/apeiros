@@ -1416,11 +1416,34 @@ class OwnerContentIndexTests(unittest.TestCase):
             candidate = pages_module.OccurrenceIndex(packed)
             connection.commit()
             connection.execute("BEGIN")
-            initial_root = candidate.build(initial)
+            from research_core.observability import preparation_progress_sink
+            progress = []
+            with preparation_progress_sink(progress.append):
+                initial_root = candidate.build(initial)
+            final_progress = {item["phase"]: item for item in progress}
+            groups = {(item.project_id, item.mission_id, variant, item.kind, item.identity, item.revision)
+                      for _selected, item in initial for variant in item.fields}
+            ordinary = {(directory, posting.key) for directory, posting in expected["before"]
+                        if directory[0] != "lexical"}
+            for phase, total in (("index_source_ingest", len(initial)),
+                    ("index_occurrence_build", len(groups)), ("index_ordinary_build", len(ordinary)),
+                    ("index_directory_build", len({directory for directory, _key in ordinary}) + 5)):
+                self.assertEqual(final_progress[phase], {"phase": phase, "completed": total, "total": total})
+            self.assertEqual(next(item for item in progress if item["phase"] == "index_occurrence_build"),
+                             {"phase": "index_occurrence_build", "completed": 0, "total": len(groups)})
             final_root = candidate.replace_source(initial_root, OwnerContentDelta(
                 removed_current=(first,), added_current=(second,), added_retained=(second,)))
             for candidate_root, inventory, label in ((initial_root, initial, "before"), (final_root, final, "after")):
-                self.assertEqual(candidate.audit_sources(candidate_root, inventory), len(expected[label]))
+                progress.clear()
+                with preparation_progress_sink(progress.append):
+                    self.assertEqual(candidate.audit_sources(candidate_root, inventory), len(expected[label]))
+                final_progress = {item["phase"]: item for item in progress}
+                self.assertEqual(final_progress["index_audit_sources"], {"phase": "index_audit_sources",
+                                 "completed": len(inventory), "total": len(inventory)})
+                groups = {(item.project_id, item.mission_id, variant, item.kind, item.identity, item.revision)
+                          for _selected, item in inventory for variant in item.fields}
+                self.assertEqual(final_progress["index_audit_occurrences"], {"phase": "index_audit_occurrences",
+                                 "completed": len(groups), "total": len(groups)})
                 observed = [(directory, posting.key, posting._canonical_bytes()) for directory, posting in candidate.iter_entries(candidate_root)]
                 wanted = sorted((directory, posting.key, posting._canonical_bytes()) for directory, posting in expected[label])
                 self.assertEqual(observed, wanted)

@@ -32,6 +32,7 @@ from .observability import (
     ObservationLevel,
     WorkspaceObserver,
     emit_event_safely,
+    report_preparation_progress,
 )
 from .workspace_paths import WorkspacePathError, WorkspacePaths
 from .workspace_operation_lease import (
@@ -429,6 +430,8 @@ def _sorted_logical_digest_rows(
     chunk: list[tuple[str, ...]] = []
     chunk_bytes = 0
     run_count = 0
+    input_rows = 0
+    report_preparation_progress("logical_digest_sort_rows")
     with closing(connection.execute(f'SELECT * FROM "{table}"')) as cursor:
         for record in cursor:
             row = tuple(repr(value) for value in tuple(record))
@@ -436,18 +439,22 @@ def _sorted_logical_digest_rows(
             if chunk and chunk_bytes + sys.getsizeof(chunk) + row_bytes > _LOGICAL_DIGEST_SORT_BYTES:
                 chunk.sort()
                 _write_logical_digest_run(scratch / f"0-{run_count}.jsonl", chunk)
+                report_preparation_progress("logical_digest_sort_rows", input_rows)
                 run_count += 1
                 chunk.clear()
                 chunk_bytes = 0
             chunk.append(row)
             chunk_bytes += row_bytes
+            input_rows += 1
     if not run_count:
         chunk.sort()
+        report_preparation_progress("logical_digest_sort_rows", input_rows, input_rows)
         yield from chunk
         return
     if chunk:
         chunk.sort()
         _write_logical_digest_run(scratch / f"0-{run_count}.jsonl", chunk)
+        report_preparation_progress("logical_digest_sort_rows", input_rows)
         run_count += 1
         chunk.clear()
 
@@ -462,6 +469,7 @@ def _sorted_logical_digest_rows(
             )
             target = scratch / f"{level + 1}-{merged_count}.jsonl"
             _merge_logical_digest_runs(paths, target)
+            report_preparation_progress("logical_digest_sort_rows", input_rows)
             for path in paths:
                 path.unlink()
             merged_count += 1
@@ -476,6 +484,7 @@ def _sorted_logical_digest_rows(
             for path in paths
         )
         yield from heapq.merge(*rows)
+    report_preparation_progress("logical_digest_sort_rows", input_rows, input_rows)
     for path in paths:
         path.unlink()
 
@@ -490,6 +499,8 @@ def _logical_database_digest(connection: sqlite3.Connection) -> str:
     ownership remains unchanged. This is not a hard process-RSS ceiling.
     """
 
+    completed_rows = 0
+    report_preparation_progress("logical_digest_rows")
     tables = tuple(
         str(row[0])
         for row in connection.execute(
@@ -519,12 +530,16 @@ def _logical_database_digest(connection: sqlite3.Connection) -> str:
                     if row_ordinal:
                         hasher.update(b",")
                     hasher.update(canonical_json_bytes(row))
+                    completed_rows += 1
+                    if completed_rows % 256 == 0:
+                        report_preparation_progress("logical_digest_rows", completed_rows)
             hasher.update(b'],"table":')
             hasher.update(canonical_json_bytes(table))
             hasher.update(b"}")
     hasher.update(b'],"user_version":')
     hasher.update(canonical_json_bytes(user_version))
     hasher.update(b"}")
+    report_preparation_progress("logical_digest_rows", completed_rows, completed_rows)
     return hasher.hexdigest()
 
 
@@ -738,6 +753,7 @@ def _prepare_artifact(
             stage.mkdir(mode=0o700)
             if fault_hook is not None:
                 fault_hook("after_artifact_stage_created", {"stage": stage.name})
+            report_preparation_progress("database_copy", 0, 1)
             shutil.copyfile(source, stage_database)
             os.chmod(
                 stage_database,
@@ -745,6 +761,7 @@ def _prepare_artifact(
             )
             with stage_database.open("r+b") as handle:
                 os.fsync(handle.fileno())
+            report_preparation_progress("database_copy", 1, 1)
             staged_logical_sha256 = _read_only_logical_digest(stage_database)
             if staged_logical_sha256 != source_logical_sha256:
                 raise MigrationExecutionError(

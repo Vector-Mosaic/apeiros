@@ -46,6 +46,7 @@ from research_core.observability import (  # noqa: E402
     CaptureWorkspaceObserver,
     EventKind,
     ObservationEnvironment,
+    preparation_progress_sink,
 )
 from research_core.workspace_recovery import (  # noqa: E402
     BackupSet,
@@ -2299,6 +2300,7 @@ class LogicalDatabaseDigestTests(unittest.TestCase):
             made = []
             writes = []
             merges = []
+            progress = []
             write_run = migration_module._write_logical_digest_run
             merge_runs = migration_module._merge_logical_digest_runs
 
@@ -2320,7 +2322,7 @@ class LogicalDatabaseDigestTests(unittest.TestCase):
                 return merge_runs(paths, target)
 
             with closing(sqlite3.connect(":memory:", isolation_level=None)) as connection:
-                self._fixture(connection)
+                source_rows = self._fixture(connection)
                 connection.execute('INSERT INTO "a data" VALUES (?,?,?)', ("x" * 65_536, 0, b"large"))
                 expected = self._reference_digest(connection)
                 with (
@@ -2329,8 +2331,20 @@ class LogicalDatabaseDigestTests(unittest.TestCase):
                     patch.object(migration_module.tempfile, "TemporaryDirectory", side_effect=scratch),
                     patch.object(migration_module, "_write_logical_digest_run", side_effect=write),
                     patch.object(migration_module, "_merge_logical_digest_runs", side_effect=merge),
+                    preparation_progress_sink(progress.append),
                 ):
                     self.assertEqual(migration_module._logical_database_digest(connection), expected)
+            row_count = len(source_rows) + 1
+            self.assertEqual(progress[-1], {
+                "phase": "logical_digest_rows", "completed": row_count, "total": row_count})
+            sort_progress = [item for item in progress
+                             if item["phase"] == "logical_digest_sort_rows"]
+            self.assertTrue(any(0 < item["completed"] <= row_count and item["total"] is None
+                                for item in sort_progress))
+            self.assertIn({"phase": "logical_digest_sort_rows", "completed": row_count,
+                           "total": row_count}, sort_progress)
+            self.assertEqual(sort_progress[-1], {
+                "phase": "logical_digest_sort_rows", "completed": 0, "total": 0})
             self.assertGreater(len(writes), 4)
             self.assertTrue(any(count == 1 and largest > 65_536 for count, _size, largest in writes))
             self.assertTrue(all(size <= 512 + largest for _count, size, largest in writes))

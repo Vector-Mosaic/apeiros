@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -124,6 +124,44 @@ def _orientation_result() -> dict[str, object]:
 
 
 class RhMissionCliTests(unittest.TestCase):
+    def test_private_preparation_progress_is_bounded_scoped_and_not_a_result(self):
+        arguments = SimpleNamespace(verb="owner-prepare-store-root6-prerequisites", preparation_progress=True)
+        output, diagnostics = io.StringIO(), io.StringIO()
+        with redirect_stdout(output), redirect_stderr(diagnostics), patch.object(TOOL.time, "monotonic", return_value=5.0):
+            with TOOL._private_preparation_progress(arguments):
+                TOOL.report_preparation_progress("index_source_ingest", 0, None)
+                for completed in range(1, 1001):
+                    TOOL.report_preparation_progress("index_source_ingest", completed, None)
+                TOOL.report_preparation_progress("index_source_ingest", 1000, 1000)
+                TOOL.report_preparation_progress("index_occurrence_build", 0, 10)
+                TOOL.report_preparation_progress("index_occurrence_build", 10, 10)
+            TOOL.report_preparation_progress("index_source_ingest", 123, None)
+        frames = [json.loads(line) for line in diagnostics.getvalue().splitlines()]
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual([item["sequence"] for item in frames], list(range(1, 6)))
+        self.assertIsNone(frames[0]["total"])
+        self.assertEqual((frames[1]["completed"], frames[1]["total"]), (1000, 1000))
+        self.assertEqual(frames[-1]["phase"], "preparation_complete")
+        for frame in frames:
+            self.assertEqual(set(frame), {"schema", "sequence", "phase", "completed", "total"})
+            self.assertEqual(frame["schema"], "mr.preparation_progress.v1")
+            self.assertLess(len(json.dumps(frame)), 2048)
+
+    def test_private_preparation_progress_has_no_success_on_failure_or_ordinary_opt_in(self):
+        diagnostics = io.StringIO()
+        arguments = SimpleNamespace(verb="owner-prepare-store-root6-transition", preparation_progress=True)
+        with redirect_stderr(diagnostics):
+            with self.assertRaisesRegex(ValueError, "synthetic failure"):
+                with TOOL._private_preparation_progress(arguments):
+                    TOOL.report_preparation_progress("transition_prepare", 0, 1)
+                    raise ValueError("synthetic failure")
+            TOOL.report_preparation_progress("preparation_complete", 1, 1)
+        frames = [json.loads(line) for line in diagnostics.getvalue().splitlines()]
+        self.assertEqual([frame["phase"] for frame in frames], ["transition_prepare"])
+        with self.assertRaises(ValueError):
+            with TOOL._private_preparation_progress(SimpleNamespace(verb="capabilities", preparation_progress=True)):
+                self.fail("ordinary verb admitted")
+
     def _run(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [sys.executable, str(SCRIPT), *args],
@@ -1116,9 +1154,13 @@ class RhMissionCliTests(unittest.TestCase):
                     wraps=TOOL._store_root6_sealed_runtime_facts,
                 ) as source_sealed_facts,
             ):
-                first = TOOL._run_owner_prepare_store_root6_prerequisites(
-                    SimpleNamespace(request=str(request_path)), options
+                preparation_diagnostics = io.StringIO()
+                progress_arguments = SimpleNamespace(
+                    request=str(request_path), preparation_progress=True,
+                    verb="owner-prepare-store-root6-prerequisites",
                 )
+                with redirect_stderr(preparation_diagnostics), TOOL._private_preparation_progress(progress_arguments):
+                    first = TOOL._run_owner_prepare_store_root6_prerequisites(progress_arguments, options)
                 with self.assertRaises(TOOL.WorkspaceIntegrityError):
                     TOOL.WorkspaceStore.open(
                         fixture.paths,
@@ -1128,6 +1170,14 @@ class RhMissionCliTests(unittest.TestCase):
                     SimpleNamespace(request=str(request_path)), options
                 )
 
+            progress_frames = [json.loads(line) for line in preparation_diagnostics.getvalue().splitlines()]
+            self.assertEqual(progress_frames[-1]["phase"], "preparation_complete")
+            self.assertEqual([frame["sequence"] for frame in progress_frames], list(range(1, len(progress_frames) + 1)))
+            phases = {frame["phase"] for frame in progress_frames}
+            self.assertTrue({"source_seal", "source_backup", "source_verify", "migration_execute",
+                             "target_backup", "target_verify", "final_invariants"}.issubset(phases))
+            if target_schema_version == 12:
+                self.assertTrue({"index_source_ingest", "index_occurrence_build", "index_audit_sources"}.issubset(phases))
             self.assertEqual(source_sealed_facts.call_count, 2)
             for call in source_sealed_facts.call_args_list:
                 self.assertEqual(call.args, ())

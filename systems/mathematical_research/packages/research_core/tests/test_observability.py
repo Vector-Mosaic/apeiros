@@ -32,6 +32,8 @@ from research_core.observability import (  # noqa: E402
     WorkspaceObserver,
     emit_event_safely,
     observe_metric_safely,
+    preparation_progress_sink,
+    report_preparation_progress,
     validate_observation_attributes,
     verify_observability_catalog,
 )
@@ -288,6 +290,114 @@ class ObserverTests(unittest.TestCase):
                 attributes={"proof_bytes": "must never be observable"},
             )
         )
+
+
+class PreparationProgressTests(unittest.TestCase):
+    def test_closed_phases_emit_only_exact_safe_counter_records(self) -> None:
+        phases = (
+            "logical_digest_rows", "logical_digest_sort_rows", "database_copy", "index_source_ingest",
+            "index_occurrence_build", "index_ordinary_build", "index_inverse_build",
+            "index_directory_build", "index_audit_sources", "index_audit_occurrences",
+            "index_audit_inverses", "source_seal", "source_backup", "source_verify",
+            "migration_prepare", "migration_execute", "target_backup", "target_verify",
+            "final_invariants", "transition_prepare", "preparation_complete",
+        )
+        records = []
+        maximum = 2 ** 53 - 1
+        with preparation_progress_sink(records.append):
+            for phase in phases:
+                report_preparation_progress(phase)
+            report_preparation_progress("index_source_ingest", completed=3, total=9)
+            report_preparation_progress("index_source_ingest", completed=0, total=0)
+            report_preparation_progress("index_source_ingest", completed=maximum, total=maximum)
+        self.assertEqual(records, [
+            *({"phase": phase, "completed": 0, "total": None} for phase in phases),
+            {"phase": "index_source_ingest", "completed": 3, "total": 9},
+            {"phase": "index_source_ingest", "completed": 0, "total": 0},
+            {"phase": "index_source_ingest", "completed": maximum, "total": maximum},
+        ])
+        self.assertTrue(all(type(record) is dict for record in records))
+
+    def test_invalid_progress_is_silently_omitted(self) -> None:
+        class IntegerSubclass(int):
+            pass
+
+        invalid = [
+            {"phase": phase} for phase in ("unknown_phase", "", None, True, [])
+        ]
+        for field in ("completed", "total"):
+            invalid.extend({field: value} for value in (
+                True, False, -1, 2 ** 53, 1.0, math.inf, -math.inf, math.nan,
+                "1", IntegerSubclass(1),
+            ))
+        invalid.extend(({"completed": None}, {"completed": 2, "total": 1}))
+        records = []
+        with preparation_progress_sink(records.append):
+            for payload in invalid:
+                with self.subTest(payload=payload):
+                    report_preparation_progress(**{"phase": "index_source_ingest", **payload})
+                    self.assertEqual(records, [])
+            report_preparation_progress("index_source_ingest", completed=1)
+        self.assertEqual(records, [{"phase": "index_source_ingest", "completed": 1, "total": None}])
+
+    def test_observer_exception_preserves_body_result_and_body_failure(self) -> None:
+        calls = []
+        result = object()
+
+        def failing_observer(record):
+            calls.append(record)
+            raise RuntimeError("observer unavailable")
+
+        def body():
+            with preparation_progress_sink(failing_observer):
+                report_preparation_progress("index_source_ingest", completed=1, total=2)
+                return result
+
+        self.assertIs(body(), result)
+        failure = ValueError("body failed independently")
+        with self.assertRaises(ValueError) as raised:
+            with preparation_progress_sink(failing_observer):
+                report_preparation_progress("index_source_ingest", completed=2, total=2)
+                raise failure
+        self.assertIs(raised.exception, failure)
+        self.assertEqual([record["completed"] for record in calls], [1, 2])
+        report_preparation_progress("index_source_ingest", completed=3)
+        self.assertEqual(len(calls), 2)
+
+    def test_nested_contexts_restore_after_normal_and_exceptional_exit(self) -> None:
+        outer, inner = [], []
+        self.assertIsNone(report_preparation_progress("index_source_ingest"))
+        with preparation_progress_sink(outer.append):
+            report_preparation_progress("index_source_ingest", completed=1)
+            with preparation_progress_sink(inner.append):
+                report_preparation_progress("index_source_ingest", completed=2)
+            report_preparation_progress("index_source_ingest", completed=3)
+            failure = ValueError("nested body failed")
+            with self.assertRaises(ValueError) as raised:
+                with preparation_progress_sink(inner.append):
+                    report_preparation_progress("index_source_ingest", completed=4)
+                    raise failure
+            self.assertIs(raised.exception, failure)
+            report_preparation_progress("index_source_ingest", completed=5)
+        self.assertIsNone(report_preparation_progress("index_source_ingest", completed=6))
+        self.assertEqual([record["completed"] for record in outer], [1, 3, 5])
+        self.assertEqual([record["completed"] for record in inner], [2, 4])
+
+    def test_observer_base_exception_propagates_and_restores_outer_sink(self) -> None:
+        outer = []
+        stop = KeyboardInterrupt("stop preparation")
+
+        def interrupted_observer(record):
+            raise stop
+
+        with preparation_progress_sink(outer.append):
+            with self.assertRaises(KeyboardInterrupt) as raised:
+                with preparation_progress_sink(interrupted_observer):
+                    report_preparation_progress("index_source_ingest")
+            self.assertIs(raised.exception, stop)
+            report_preparation_progress("index_source_ingest", completed=1)
+        report_preparation_progress("index_source_ingest", completed=2)
+        self.assertEqual(outer, [{"phase": "index_source_ingest", "completed": 1, "total": None}])
 
 
 if __name__ == "__main__":

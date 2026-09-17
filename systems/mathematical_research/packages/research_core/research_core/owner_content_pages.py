@@ -22,6 +22,7 @@ from types import MappingProxyType, SimpleNamespace
 
 from . import owner_content_index as index_module
 from .json_support import canonical_json_bytes
+from .observability import report_preparation_progress
 
 _SOURCE_FIELDS = ("reference", "payload_digest", "origin_commit", "source_origin_commit", "metadata")
 
@@ -1125,6 +1126,18 @@ class OccurrenceIndex(PageTree):
             "source_input_encoded_bytes_peak": 0, "tail_payload_bytes_peak": 0,
             "tail_entries_peak": 0, "level_rows_peak": 0, "pending_objects_peak": 0,
             "logical_memberships": 0}
+        source_visits = source_groups = 0
+        role_counts = {name: 0 for name in (*self._NAMES, "ordinary-directory")}
+        completed_rows = {name: 0 for name in ("index_ordinary_build", "index_inverse_build", "index_directory_build")}
+
+        def tracked_rows(values, phase, total):
+            for value in values:
+                yield value
+                completed_rows[phase] += 1
+                if completed_rows[phase] % 256 == 0:
+                    report_preparation_progress(phase, completed_rows[phase], total)
+
+        report_preparation_progress("index_source_ingest")
         with index_module._SortedEntries((), integrity_error=self.integrity_error) as ordered:
             scratch, created = ordered._database(), []
             try:
@@ -1145,7 +1158,7 @@ class OccurrenceIndex(PageTree):
                             raise self.integrity_error("owner content pages: bootstrap requires source projections")
                         for directory, posting in source_descriptor_entries(source, selected):
                             value = posting.to_mapping()
-                            self._bootstrap_row("ordinary", directory, posting.key, self._factor(value))
+                            role_counts["ordinary"] += self._bootstrap_row("ordinary", directory, posting.key, self._factor(value))
                             if directory[0] != "owner_inventory":
                                 continue
                             identity = self._owner(directory, posting.key) + (posting.key[2],)
@@ -1161,6 +1174,7 @@ class OccurrenceIndex(PageTree):
                                 scratch.execute("INSERT INTO occurrence_bootstrap_input VALUES (?,?,?,?,?,?,?)",
                                     (identity_sort, canonical_json_bytes(identity).decode("utf-8"),
                                      source_json, fields_json, inventory_json, *flags))
+                                source_groups += 1
                             elif previous != (source_json, fields_json, inventory_json):
                                 raise self.integrity_error("owner content pages: source occurrence qualifications differ")
                             else:
@@ -1169,12 +1183,16 @@ class OccurrenceIndex(PageTree):
                                 # duplicates never overwrite their preimage.
                                 scratch.execute("UPDATE occurrence_bootstrap_input SET is_current=MAX(is_current,?),"
                                     "is_retained=MAX(is_retained,?) WHERE identity_sort=?", (*flags, identity_sort))
+                        source_visits += 1
+                        report_preparation_progress("index_source_ingest", source_visits)
+                    report_preparation_progress("index_source_ingest", source_visits, source_visits)
                     self.bootstrap_buffers["logical_memberships"] = scratch.execute(
                         "SELECT COUNT(*) FROM occurrence_bootstrap_rows WHERE role='ordinary'").fetchone()[0]
                     source = posting = value = source_json = fields_json = inventory_json = previous = None
                     rows = self._bootstrap_select("SELECT identity_json,source_json,fields_json,inventory_json,is_current,is_retained "
                         "FROM occurrence_bootstrap_input ORDER BY identity_sort")
                     prior_owner, prior_presence, current_seen = None, set(), False
+                    report_preparation_progress("index_occurrence_build", 0, source_groups)
                     for identity_raw, source_raw, fields_raw, inventory_raw, current, retained in rows:
                         identity = tuple(index_module.loads_strict_json(identity_raw))
                         owner = identity[:-1]
@@ -1205,31 +1223,49 @@ class OccurrenceIndex(PageTree):
                         map_root = self._tree(self._map_scope(owner), sorted(facts.items()))
                         binding = {"source": source_digest, "map": map_root, "lengths": lengths,
                                    "current": bool(current), "retained": bool(retained)}
-                        self._bootstrap_row("occurrences", self._scope("occurrences"), identity, binding)
+                        role_counts["occurrences"] += self._bootstrap_row("occurrences", self._scope("occurrences"), identity, binding)
                         if current:
                             if current_seen:
                                 raise self.integrity_error("owner content pages: owner has multiple current heads")
                             current_seen = True
-                            self._bootstrap_row("heads", self._scope("heads"), owner, {"revision": identity[-1]})
+                            role_counts["heads"] += self._bootstrap_row("heads", self._scope("heads"), owner, {"revision": identity[-1]})
                             for field, gram in facts:
-                                self._bootstrap_row("current", self._scope("current"),
+                                role_counts["current"] += self._bootstrap_row("current", self._scope("current"),
                                     owner[:4] + (field, gram, owner[4]), {"present": True})
                         if retained:
                             for field, gram in prior_presence ^ facts.keys():
-                                self._bootstrap_row("events", self._scope("events"),
+                                role_counts["events"] += self._bootstrap_row("events", self._scope("events"),
                                     owner[:4] + (field, gram, owner[4], identity[-1]), {"present": (field, gram) in facts})
                             prior_presence = set(facts)
                         del source_value, fields, lengths, facts, absolute, payload, binding
+                        report_preparation_progress("index_occurrence_build", self.bootstrap_buffers["source_groups"], source_groups)
                     # Ordinary inventory/presence uses the same physical
                     # directory/posting codec, exact keys and source factoring.
+                    report_preparation_progress("index_ordinary_build", 0, role_counts["ordinary"])
                     for (raw_scope,) in self._bootstrap_select("SELECT scope_json FROM occurrence_bootstrap_rows "
                             "WHERE role='ordinary' GROUP BY scope_sort ORDER BY scope_sort"):
                         directory = tuple(index_module.loads_strict_json(raw_scope))
-                        subtree = self._tree(directory, self._bootstrap_values("ordinary", directory))
-                        self._bootstrap_row("ordinary-directory", (), directory, subtree)
-                    roots = {name: self._tree(self._scope(name), self._bootstrap_values(
-                        "ordinary-directory" if name == "ordinary" else name, self._scope(name))) for name in self._NAMES}
-                    return self._tree(self._ROOT, (((name,), roots[name]) for name in self._NAMES))
+                        subtree = self._tree(directory, tracked_rows(self._bootstrap_values("ordinary", directory),
+                            "index_ordinary_build", role_counts["ordinary"]))
+                        role_counts["ordinary-directory"] += self._bootstrap_row("ordinary-directory", (), directory, subtree)
+                    report_preparation_progress("index_ordinary_build", completed_rows["index_ordinary_build"], role_counts["ordinary"])
+                    inverse_total = sum(role_counts[name] for name in self._NAMES if name != "ordinary")
+                    report_preparation_progress("index_inverse_build", 0, inverse_total)
+                    roots = {}
+                    for name in self._NAMES:
+                        if name == "ordinary":
+                            continue
+                        roots[name] = self._tree(self._scope(name), tracked_rows(
+                            self._bootstrap_values(name, self._scope(name)), "index_inverse_build", inverse_total))
+                    report_preparation_progress("index_inverse_build", completed_rows["index_inverse_build"], inverse_total)
+                    directory_total = role_counts["ordinary-directory"] + len(self._NAMES)
+                    report_preparation_progress("index_directory_build", 0, directory_total)
+                    roots["ordinary"] = self._tree((), tracked_rows(self._bootstrap_values("ordinary-directory", ()),
+                        "index_directory_build", directory_total))
+                    root = self._tree(self._ROOT, tracked_rows((((name,), roots[name]) for name in self._NAMES),
+                        "index_directory_build", directory_total))
+                    report_preparation_progress("index_directory_build", completed_rows["index_directory_build"], directory_total)
+                    return root
             finally:
                 # A rejected page/group can leave a SELECT suspended. Close
                 # it before dropping tables; the outer owner removes scratch.
@@ -1251,6 +1287,7 @@ class OccurrenceIndex(PageTree):
                                        identity).fetchone()
             if previous is None or previous[0] != encoded:
                 raise self.integrity_error("owner content pages: bootstrap physical membership collision")
+        return int(bool(inserted))
 
     def _bootstrap_values(self, role, scope):
         for key, value in self._bootstrap_select("SELECT key_json,value_json FROM occurrence_bootstrap_rows "
@@ -1628,12 +1665,16 @@ class OccurrenceIndex(PageTree):
         """
         scratch.execute("CREATE TABLE occurrence_audit (role TEXT, key_sort BLOB, key_json TEXT, value_json TEXT, "
                         "PRIMARY KEY(role,key_sort)) WITHOUT ROWID")
+        expected_counts = {}
+        inverse_completed = 0
+        inverse_total = None
 
         def expected_row(role, key, value):
             try:
                 scratch.execute("INSERT INTO occurrence_audit VALUES (?,?,?,?)", (role,
                     index_module._tuple_sort_key(key), canonical_json_bytes(key).decode("utf-8"),
                     canonical_json_bytes(value).decode("utf-8")))
+                expected_counts[role] = expected_counts.get(role, 0) + 1
             except sqlite3.IntegrityError as exc:
                 raise self.integrity_error("owner content pages: duplicate audit " + role) from exc
 
@@ -1644,12 +1685,18 @@ class OccurrenceIndex(PageTree):
                     yield key.encode("utf-8"), value.encode("utf-8")
 
         def compare(role, actual):
+            nonlocal inverse_completed
             with closing(expected_rows(role)) as wanted, closing(actual) as observed:
                 for left, right in zip_longest(wanted, observed):
                     if left != right:
                         raise self.integrity_error("owner content pages: " + role + " inverse/field-map relation differs")
+                    inverse_completed += 1
+                    if inverse_completed % 256 == 0:
+                        report_preparation_progress("index_audit_inverses", inverse_completed, inverse_total)
 
         roots = self._roots(root)
+        ordinary_completed = 0
+        report_preparation_progress("index_audit_inverses")
         with closing(super().iter_entries(roots["ordinary"])) as ordinary:
             for directory, posting in ordinary:
                 if directory[0] not in {"owner_inventory", "current_field_presence", "capture_epoch_kind"}:
@@ -1660,7 +1707,14 @@ class OccurrenceIndex(PageTree):
                 self._audit_actual_row(scratch, directory, posting)
                 if directory[0] == "owner_inventory":
                     expected_row("observed_inventory", self._owner(directory, posting.key) + (posting.key[2], directory[3]), {})
+                ordinary_completed += 1
+                if ordinary_completed % 256 == 0:
+                    report_preparation_progress("index_audit_inverses", ordinary_completed)
+        report_preparation_progress("index_audit_inverses", ordinary_completed, ordinary_completed)
         last_owner, prior_presence = None, set()
+        occurrence_completed = 0
+        occurrence_total = roots["occurrences"]["count"]
+        report_preparation_progress("index_audit_occurrences", 0, occurrence_total)
         with closing(self._items(roots["occurrences"], self._scope("occurrences"))) as occurrences:
             for identity, binding in occurrences:
                 prepared = self._prepared_occurrence(identity, binding)
@@ -1701,12 +1755,17 @@ class OccurrenceIndex(PageTree):
                 # No previous map's bodies survive into the next source
                 # outside the existing bounded operation cache.
                 del prepared, facts
+                occurrence_completed += 1
+                report_preparation_progress("index_audit_occurrences", occurrence_completed, occurrence_total)
+        inverse_total = sum(expected_counts.get(name, 0) for name in ("inventory", "heads", "current", "events"))
+        report_preparation_progress("index_audit_inverses", 0, inverse_total)
         compare("inventory", expected_rows("observed_inventory"))
         for name in ("heads", "current", "events"):
             with closing(self._items(roots[name], self._scope(name))) as actual:
                 # Canonical bytes distinguish 1/true in keys AND values;
                 # dictionary/Python equality cannot provide that check.
                 compare(name, ((canonical_json_bytes(key), canonical_json_bytes(value)) for key, value in actual))
+        report_preparation_progress("index_audit_inverses", inverse_completed, inverse_total)
 
     def iter_entries(self, root):
         # Preserve the complete logical iterator for its existing consumers.
@@ -1732,6 +1791,8 @@ class OccurrenceIndex(PageTree):
         from research_core.owner_content_access import source_descriptor_entries
 
         started = time.perf_counter()
+        source_visits = ordinary_total = 0
+        report_preparation_progress("index_audit_sources")
         with self._operation(), index_module._SortedEntries((), integrity_error=self.integrity_error) as ordered:
             scratch = ordered._database()
             scratch.execute("CREATE TABLE source_audit_expected (identity_sort BLOB PRIMARY KEY, source_json TEXT, "
@@ -1746,6 +1807,7 @@ class OccurrenceIndex(PageTree):
                                                "WHERE directory_sort=? AND posting_sort=?", key).fetchone()
                     if previous is None:
                         scratch.execute("INSERT INTO source_audit_ordinary VALUES (?,?,?)", (*key, encoded))
+                        ordinary_total += 1
                     elif previous[0] != encoded:
                         raise self.integrity_error("owner content pages: source audit has conflicting descriptor membership")
                     if directory[0] != "owner_inventory":
@@ -1768,6 +1830,9 @@ class OccurrenceIndex(PageTree):
                     else:
                         scratch.execute("UPDATE source_audit_expected SET is_current=MAX(is_current,?),is_retained=MAX(is_retained,?) "
                                         "WHERE identity_sort=?", (*flags, identity_sort))
+                source_visits += 1
+                report_preparation_progress("index_audit_sources", source_visits)
+            report_preparation_progress("index_audit_sources", source_visits, source_visits)
             prepared_at = time.perf_counter()
             count = 0
             with closing(self._audit_occurrences(root, scratch)) as occurrences:
@@ -1789,6 +1854,8 @@ class OccurrenceIndex(PageTree):
                     del prepared, fields
             if scratch.execute("SELECT 1 FROM source_audit_expected WHERE seen=0 LIMIT 1").fetchone() is not None:
                 raise self.integrity_error("owner content pages: source audit omitted an eligible occurrence")
+            ordinary_completed = 0
+            report_preparation_progress("index_audit_inverses", 0, ordinary_total)
             with closing(scratch.execute("SELECT directory_sort,posting_sort,value_json FROM source_audit_ordinary "
                                          "ORDER BY directory_sort,posting_sort")) as expected:
                 with closing(scratch.execute("SELECT directory_sort,posting_sort,value_json FROM entries "
@@ -1797,6 +1864,10 @@ class OccurrenceIndex(PageTree):
                         if wanted != observed:
                             raise self.integrity_error("owner content pages: source audit ordinary relation differs")
                         count += 1
+                        ordinary_completed += 1
+                        if ordinary_completed % 256 == 0:
+                            report_preparation_progress("index_audit_inverses", ordinary_completed, ordinary_total)
+            report_preparation_progress("index_audit_inverses", ordinary_completed, ordinary_total)
             compared_at = time.perf_counter()
         if components is not None:
             components.update(source_derivation_and_sort_seconds=prepared_at - started,

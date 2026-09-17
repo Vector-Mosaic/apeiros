@@ -8,14 +8,63 @@ from __future__ import annotations
 
 import math
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
-from typing import Any, Mapping, Protocol, runtime_checkable
+from typing import Any, Callable, Iterator, Mapping, Protocol, runtime_checkable
 
 
 OBSERVABILITY_CONTRACT_VERSION = 1
 SYSTEM_NAME = "mathematical_research"
+
+# Optional preparation progress is an observation, never migration authority.
+# Counts are phase-local actual work items. Unknown totals stay unknown; these
+# records neither estimate time nor claim a global remaining-node count.
+PREPARATION_PROGRESS_PHASES = frozenset({
+    "logical_digest_rows", "logical_digest_sort_rows", "database_copy", "index_source_ingest",
+    "index_occurrence_build", "index_ordinary_build", "index_inverse_build",
+    "index_directory_build", "index_audit_sources", "index_audit_occurrences",
+    "index_audit_inverses", "source_seal", "source_backup", "source_verify",
+    "migration_prepare", "migration_execute", "target_backup", "target_verify",
+    "final_invariants", "transition_prepare", "preparation_complete",
+})
+_PREPARATION_PROGRESS_INTEGER_MAX = 2 ** 53 - 1
+_preparation_progress_callback: ContextVar[Callable[[dict[str, Any]], None] | None] = ContextVar(
+    "research_core_preparation_progress_callback", default=None)
+
+
+@contextmanager
+def preparation_progress_sink(callback: Callable[[dict[str, Any]], None] | None) -> Iterator[None]:
+    """Bind an optional observer only for the caller's synchronous/async scope.
+
+    No transport, persistence, timer or cancellation behavior is installed.
+    Nested scopes restore the previous observer, including exceptional exits.
+    """
+    token = _preparation_progress_callback.set(callback if callable(callback) else None)
+    try:
+        yield
+    finally:
+        _preparation_progress_callback.reset(token)
+
+
+def report_preparation_progress(phase: str, completed: int = 0, total: int | None = None) -> None:
+    """Best-effort closed numeric observation; invalid reports are omitted."""
+    callback = _preparation_progress_callback.get()
+    if callback is None:
+        return
+    if (type(phase) is not str or phase not in PREPARATION_PROGRESS_PHASES
+            or type(completed) is not int or not 0 <= completed <= _PREPARATION_PROGRESS_INTEGER_MAX
+            or (total is not None and (type(total) is not int
+                or not completed <= total <= _PREPARATION_PROGRESS_INTEGER_MAX))):
+        return
+    try:
+        callback({"phase": phase, "completed": completed, "total": total})
+    except Exception:
+        # An absent/broken telemetry consumer cannot alter the scientific or
+        # migration result. Process cancellation remains caller-owned.
+        pass
 
 _TIMESTAMP_RE = re.compile(
     r"^(?:19|20)\d\d-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])"

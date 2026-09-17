@@ -12,7 +12,8 @@ import re
 import signal
 import sqlite3
 import sys
-from contextlib import closing
+import time
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -84,6 +85,8 @@ from research_core.observability import (  # noqa: E402
     CaptureWorkspaceObserver,
     EventKind,
     ObservationEnvironment,
+    preparation_progress_sink,
+    report_preparation_progress,
 )
 from research_core.mission_attempt_runtime import (  # noqa: E402
     FormalAttemptBridgeError,
@@ -546,7 +549,8 @@ def _usage_contract() -> dict[str, Any]:
                 "side_effects": (
                     "quiesce and seal the exact stopped source for v1 schema9/root5 "
                     "to schema10/root6 or explicit v3 schema10/root6 to schema12/root6, then publish "
-                    "one source BackupSet, its exact offline migration, and one target BackupSet"
+                    "one source BackupSet, its exact offline migration, and one target BackupSet; "
+                    "private --preparation-progress emits only bounded numeric stderr diagnostics"
                 ),
             },
             {
@@ -558,7 +562,8 @@ def _usage_contract() -> dict[str, Any]:
                 "side_effects": (
                     "verify one exact passed v1 schema9/root5 to schema10/root6 "
                     "or explicit v3 schema10/root6 to schema12/root6 "
-                    "migration and publish its database into the sole fixed exchange slot"
+                    "migration and publish its database into the sole fixed exchange slot; "
+                    "private --preparation-progress emits only bounded numeric stderr diagnostics"
                 ),
             },
             {
@@ -800,10 +805,12 @@ def _parser() -> argparse.ArgumentParser:
         "owner-prepare-store-root6-prerequisites"
     )
     root6_prerequisites.add_argument("--request", required=True)
+    root6_prerequisites.add_argument("--preparation-progress", action="store_true")
     prepared_target = subparsers.add_parser("owner-inspect-prepared-target")
     prepared_target.add_argument("--request", type=Path, required=True)
     root6_prepare = subparsers.add_parser("owner-prepare-store-root6-transition")
     root6_prepare.add_argument("--request", required=True)
+    root6_prepare.add_argument("--preparation-progress", action="store_true")
     root6_runtime = subparsers.add_parser("owner-open-store-root6-runtime")
     root6_runtime.add_argument("--request", required=True)
     checkpoint_recovery = subparsers.add_parser("owner-recover-checkpoint-source")
@@ -1586,6 +1593,43 @@ def _quiesce_and_seal_store_root6_source(
     return store, final_metadata, sealed_logical_sha256
 
 
+@contextmanager
+def _private_preparation_progress(arguments: argparse.Namespace):
+    """Opt-in safe diagnostics; stdout remains the one exact final result.
+
+    The Host owns lifetime/cancellation. These observations neither authorize
+    work nor assert rollback, liveness, an ETA or a total across repeated passes.
+    """
+    if not getattr(arguments, "preparation_progress", False):
+        yield
+        return
+    if arguments.verb not in {
+        "owner-prepare-store-root6-prerequisites", "owner-prepare-store-root6-transition",
+    }:
+        raise ValueError("preparation progress is private to the two preparation owners")
+    sequence = 0
+    previous = None
+    emitted_at = 0.0
+
+    def publish(record):
+        nonlocal sequence, previous, emitted_at
+        now = time.monotonic()
+        boundary = (previous is None or record["phase"] != previous["phase"]
+                    or record["completed"] < previous["completed"]
+                    or (record["total"] is not None and record["completed"] == record["total"]))
+        if not boundary and now - emitted_at < 1.0:
+            return
+        sequence += 1
+        frame = {"schema": "mr.preparation_progress.v1", "sequence": sequence, **record}
+        sys.stderr.write(json.dumps(frame, sort_keys=True, separators=(",", ":")) + "\n")
+        sys.stderr.flush()
+        previous, emitted_at = record, now
+
+    with preparation_progress_sink(publish):
+        yield
+        report_preparation_progress("preparation_complete", 1, 1)
+
+
 def _run_owner_prepare_store_root6_prerequisites(
     arguments: argparse.Namespace,
     options: Mapping[str, str | None],
@@ -1638,6 +1682,7 @@ def _run_owner_prepare_store_root6_prerequisites(
         raise ValueError("Store root6 prerequisite operation identities must differ")
 
     try:
+        report_preparation_progress("source_seal", 0, 1)
         store, live_metadata, live_logical_sha256 = (
             _quiesce_and_seal_store_root6_source(
                 paths=paths,
@@ -1645,6 +1690,8 @@ def _run_owner_prepare_store_root6_prerequisites(
                 **generation_options,
             )
         )
+        report_preparation_progress("source_seal", 1, 1)
+        report_preparation_progress("source_backup", 0, 1)
         source_path = paths.backups / source_backup_id
         if os.path.lexists(source_path):
             source, _source_report = inspect_installed_current_backup(
@@ -1667,6 +1714,8 @@ def _run_owner_prepare_store_root6_prerequisites(
                 executing_release_sha=target_release_sha,
                 require_quiesced_current=True,
             )
+        report_preparation_progress("source_backup", 1, 1)
+        report_preparation_progress("source_verify", 0, 1)
         source = verify_backup_set(source.path)
         source_portable = verify_portable_backup_set(source.path)
         source_store = source.manifest.store
@@ -1693,17 +1742,23 @@ def _run_owner_prepare_store_root6_prerequisites(
             raise ValueError(
                 "Store root6 source BackupSet differs from the exact stopped live Store"
             )
+        report_preparation_progress("source_verify", 1, 1)
+        report_preparation_progress("migration_prepare", 0, 1)
         plan = prepare_offline_migration(
             backup=source,
             target_schema_version=target_schema_version,
             lifecycle=RecoveryLifecycle.QUIESCED,
         )
+        report_preparation_progress("migration_prepare", 1, 1)
+        report_preparation_progress("migration_execute", 0, 1)
         migration = execute_offline_migration(
             plan=plan,
             backup=source,
             migration_id=migration_id,
             actor="rh_mission.store_root6_prerequisites",
         )
+        report_preparation_progress("migration_execute", 1, 1)
+        report_preparation_progress("target_backup", 0, 1)
         target = rebackup_verified_offline_migration(
             source_backup=source,
             migration_result=migration,
@@ -1711,6 +1766,8 @@ def _run_owner_prepare_store_root6_prerequisites(
             authority_repo_root=REPO_ROOT,
             installed_release_sha=target_release_sha,
         )
+        report_preparation_progress("target_backup", 1, 1)
+        report_preparation_progress("target_verify", 0, 1)
         target = verify_backup_set(target.path)
         target_portable = verify_portable_backup_set(target.path)
         _validate_store_root6_generations(source, target, **generation_options)
@@ -1720,6 +1777,8 @@ def _run_owner_prepare_store_root6_prerequisites(
             source_backup=source,
             migration_result=migration,
         )
+        report_preparation_progress("target_verify", 1, 1)
+        report_preparation_progress("final_invariants", 0, 1)
         if (
             source.manifest.store.project_commit_id
             != int(live_metadata["current_project_commit"])
@@ -1774,6 +1833,7 @@ def _run_owner_prepare_store_root6_prerequisites(
             getattr(exc, "code", "store_root6_prerequisites_invalid"), str(exc)
         ) from exc
 
+    report_preparation_progress("final_invariants", 1, 1)
     return {
         "schema_version": (
             STORE_ROOT6_PREREQUISITES_RESULT_SCHEMA_VERSION_V3
@@ -4410,11 +4470,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif verb == "owner-finalize-asr0a-source":
             data = _run_owner_finalize_asr0a_source(arguments, options)
         elif verb == "owner-prepare-store-root6-prerequisites":
-            data = _run_owner_prepare_store_root6_prerequisites(arguments, options)
+            with _private_preparation_progress(arguments):
+                data = _run_owner_prepare_store_root6_prerequisites(arguments, options)
         elif verb == "owner-inspect-prepared-target":
             data = _run_owner_inspect_prepared_target(arguments, options)
         elif verb == "owner-prepare-store-root6-transition":
-            data = _run_owner_prepare_store_root6_transition(arguments, options)
+            with _private_preparation_progress(arguments):
+                report_preparation_progress("transition_prepare", 0, 1)
+                data = _run_owner_prepare_store_root6_transition(arguments, options)
+                report_preparation_progress("transition_prepare", 1, 1)
         elif verb == "owner-open-store-root6-runtime":
             data = _run_owner_open_store_root6_runtime(arguments, options)
         elif verb == "owner-recover-checkpoint-source":
