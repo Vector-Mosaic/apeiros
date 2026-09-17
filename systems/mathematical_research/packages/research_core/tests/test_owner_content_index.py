@@ -32,6 +32,18 @@ PROJECT = "project.rh"
 MISSION = "mission.index-fixture"
 
 
+def _native_json_bytes(value):
+    """Encode caller-proven builtin JSON, without domain normalization.
+
+    Only strict-decoded trees (and closed, explicitly typed scalar records)
+    qualify. This is not a validator or a replacement for canonical_json_bytes:
+    domain mappings and non-string object keys still require its normalization.
+    Keep these options byte-identical to that owner's final JSON encoding.
+    """
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True,
+                      separators=(",", ":")).encode("utf-8")
+
+
 class IndexIntegrityError(ValueError):
     pass
 
@@ -201,7 +213,7 @@ class _PackedPostingDiscriminator:
         if row is None:
             raise IndexIntegrityError("experimental referenced object is absent")
         body = index_module.loads_strict_json_object(row[1])
-        raw = canonical_json_bytes(body)
+        raw = _native_json_bytes(body)
         if (row[0] != kind or body.get("kind") != kind or body.get("domain") != self._DOMAIN
                 or body.get("profile") != PROFILE or raw.decode("utf-8") != row[1]
                 or hashlib.sha256(raw).hexdigest() != digest):
@@ -398,7 +410,7 @@ class _MultiwayRangeDiscriminator:
     _SUMMARY = {"digest", "kind", "count", "first", "last", "height", "used_bytes"}
     _COMPACT_CODEC = "tuple-prefix-v1"
     _CHILD_FIELDS = ("digest", "kind", "count", "first", "last", "height", "used_bytes")
-    _VALIDATION_FLAG_BYTES = len(canonical_json_bytes({"basic": False, "children": False}))
+    _VALIDATION_FLAG_BYTES = len(canonical_json_bytes({"basic": False, "children": False, "native_json": False}))
 
     def __init__(self, packed, *, page_bytes=4096, position_mode="inline", inline_posting_leaves=False,
                  compact_page_keys=False):
@@ -482,12 +494,14 @@ class _MultiwayRangeDiscriminator:
                 if body["kind"] != kind:
                     raise IndexIntegrityError("experimental staged kind differs")
                 size = len(raw)
+                native_json = False  # Pending values can retain domain mappings.
             else:
                 body, size = self.packed._load_record(digest, kind)
+                native_json = True  # The strict decoder owns this builtin tree.
             # One body/validation record, not separate object/node/False/True
-            # entries. Charge both validation flags at their largest encoded
+            # entries. Charge validation/provenance flags at their largest encoded
             # size; this is bounded encoded accounting, not a Python RSS claim.
-            record = SimpleNamespace(body=body, basic=False, children=False, logical_body=None,
+            record = SimpleNamespace(body=body, basic=False, children=False, native_json=native_json, logical_body=None,
                 cache_size=size + self._VALIDATION_FLAG_BYTES)
             self._remember(key, record, record.cache_size)
         return record
@@ -550,11 +564,13 @@ class _MultiwayRangeDiscriminator:
             self._remember(key, decoded, len(raw))
         return decoded
 
-    def _seal(self, scope, kind, items):
+    def _seal(self, scope, kind, items, *, prepared=None):
         leaf = kind == "range-cell"
         field = "entries" if leaf else "children"
-        payload = self._compact_payload(kind, items) if self.compact_page_keys else {field: items}
-        used = len(canonical_json_bytes(payload if self.compact_page_keys else items))
+        if self.compact_page_keys:
+            payload, used = self._compact_payload(kind, items, prepared=prepared)
+        else:
+            payload, used = {field: items}, len(canonical_json_bytes(items))
         if used > self.page_bytes:
             raise ValueError("experimental routing key exceeds page capacity")
         count = len(items) if leaf else sum(child["count"] for child in items)
@@ -649,10 +665,13 @@ class _MultiwayRangeDiscriminator:
         size = base + sizes[len(prefix)] - 2 + costs[len(prefix)] + count - 1
         return SimpleNamespace(count=count, prefix=prefix, prefix_sizes=sizes, costs=costs, size=size)
 
-    def _compact_payload(self, kind, items):
-        state = None
-        for item in items:
-            state = self._compact_state(kind, state, self._compact_profile(kind, item))
+    def _compact_payload(self, kind, items, *, prepared=None):
+        # A finalized packing group already owns these exact row profiles.
+        # Direct seals prepare once; neither path bypasses actual-byte checking.
+        state = prepared
+        if state is None:
+            for item in items:
+                state = self._compact_state(kind, state, self._compact_profile(kind, item))
         prefix = () if state is None else state.prefix
         width, leaf = len(prefix), kind == "range-cell"
         rows = ([[item["key"][width:], item["value"]] for item in items] if leaf else
@@ -662,10 +681,10 @@ class _MultiwayRangeDiscriminator:
         actual = len(canonical_json_bytes(payload))
         if state is not None and actual != state.size:
             raise IndexIntegrityError("experimental compact size accounting differs")
-        return payload
+        return payload, actual
 
     def _compact_groups(self, items, kind):
-        previous, previous_size, current, state = None, 0, [], None
+        previous, previous_state, current, state = None, None, [], None
         for item in items:
             profile = self._compact_profile(kind, item)
             alone = self._compact_state(kind, None, profile)
@@ -674,13 +693,13 @@ class _MultiwayRangeDiscriminator:
             proposed = self._compact_state(kind, state, profile)
             if current and proposed.size > self.page_bytes:
                 if previous is not None:
-                    yield [value for value, _profile in previous]
-                previous, previous_size, current, state = current, state.size, [], None
+                    yield [value for value, _profile in previous], previous_state
+                previous, previous_state, current, state = current, state, [], None
                 proposed = alone
             current.append((item, profile))
             state = proposed
             if self._bootstrap_scratch is not None:
-                peak = state.size + previous_size
+                peak = state.size + (0 if previous_state is None else previous_state.size)
                 self.bootstrap_buffers["tail_payload_bytes_peak"] = max(self.bootstrap_buffers["tail_payload_bytes_peak"], peak)
                 self.bootstrap_buffers["tail_entries_peak"] = max(self.bootstrap_buffers["tail_entries_peak"],
                     len(current) + (0 if previous is None else len(previous)))
@@ -690,22 +709,26 @@ class _MultiwayRangeDiscriminator:
             for ordinal in range(len(tail) - 1, -1, -1):
                 suffix = self._compact_state(kind, suffix, tail[ordinal][1])
                 suffix_states[ordinal] = suffix
-            prefix, possible = None, []
+            prefix, best = None, None
             for ordinal in range(1, len(tail)):
                 prefix = self._compact_state(kind, prefix, tail[ordinal - 1][1])
                 right = suffix_states[ordinal]
                 if max(prefix.size, right.size) <= self.page_bytes:
-                    possible.append((abs(prefix.size - right.size), ordinal))
-            if possible:
-                split = min(possible)[1]
+                    choice = (abs(prefix.size - right.size), ordinal)
+                    if best is None or choice < best[0]:
+                        best = choice, prefix, right
+            if best is not None:
+                split = best[0][1]
                 previous, current = tail[:split], tail[split:]
-            yield [value for value, _profile in previous]
+                previous_state, state = best[1:]
+            yield [value for value, _profile in previous], previous_state
         if current:
-            yield [value for value, _profile in current]
+            yield [value for value, _profile in current], state
 
-    def _page_groups(self, items, kind=None):
+    def _page_groups(self, items, kind=None, *, prepared=False):
         if self.compact_page_keys:
-            yield from self._compact_groups(items, kind)
+            for group, state in self._compact_groups(items, kind):
+                yield (group, state) if prepared else group
             return
         # The only uncertain pages are the last completed page and its tail.
         # Earlier pages cannot participate in the existing final-pair balance.
@@ -716,7 +739,7 @@ class _MultiwayRangeDiscriminator:
                 raise ValueError("experimental routing key exceeds page capacity")
             if current and size + cost + 1 > self.page_bytes:
                 if previous is not None:
-                    yield previous
+                    yield (previous, None) if prepared else previous
                 previous, previous_size = current, size
                 current, size = [], 2
             size += cost + bool(current)
@@ -740,12 +763,13 @@ class _MultiwayRangeDiscriminator:
             if possible:
                 split = min(possible)[1]
                 previous, current = tail[:split], tail[split:]
-            yield previous
+            yield (previous, None) if prepared else previous
         if current:
-            yield current
+            yield (current, None) if prepared else current
 
     def _pack(self, scope, kind, items):
-        return [self._seal(scope, kind, group) for group in self._page_groups(items, kind)]
+        return [self._seal(scope, kind, group, prepared=state)
+                for group, state in self._page_groups(items, kind, prepared=True)]
 
     def _finish(self, scope, pages):
         if not pages:
@@ -781,8 +805,8 @@ class _MultiwayRangeDiscriminator:
             while True:
                 count = 0
                 kind = "range-cell" if level == 0 else "range-branch"
-                for group in self._page_groups(values, kind):
-                    page = self._seal(scope, kind, group)
+                for group, state in self._page_groups(values, kind, prepared=True):
+                    page = self._seal(scope, kind, group, prepared=state)
                     scratch.execute("INSERT INTO occurrence_bootstrap_levels VALUES (?,?,?,?)",
                                     (job, level, count, canonical_json_bytes(page).decode("utf-8")))
                     count += 1
@@ -894,6 +918,7 @@ class _MultiwayRangeDiscriminator:
             raise IndexIntegrityError("experimental multiway summary shape differs")
         record = self._object(root["digest"], root["kind"])
         body = record.body
+        encode_size = _native_json_bytes if record.native_json else canonical_json_bytes
         leaf = root["kind"] == "range-cell"
         field = "entries" if leaf else "children"
         compact = "page_codec" in body or "key_prefix" in body
@@ -913,7 +938,7 @@ class _MultiwayRangeDiscriminator:
                     self._page_key(body[name])
             if not record.basic:
                 payload = {"key_prefix": body["key_prefix"], field: body[field]}
-                if len(canonical_json_bytes(payload)) != root["used_bytes"] or root["used_bytes"] > self.page_bytes:
+                if len(encode_size(payload)) != root["used_bytes"] or root["used_bytes"] > self.page_bytes:
                     raise IndexIntegrityError("experimental multiway page bytes differ")
             # Authenticate stored bytes first (_object), then reconstruct only
             # strict typed keys. Source/position/value codecs are unchanged.
@@ -948,7 +973,7 @@ class _MultiwayRangeDiscriminator:
                 # Retain one record but charge BOTH physical and reconstructed
                 # canonical byte extents, conservatively counting shared values
                 # twice. An over-budget decoded view evicts the raw record too.
-                record.cache_size += len(canonical_json_bytes(logical))
+                record.cache_size += len(encode_size(logical))
                 self._remember(("object", root["digest"], root["kind"]), record, record.cache_size)
             body = record.logical_body
         # A cached body never vouches for a newly supplied parent summary or
@@ -959,7 +984,7 @@ class _MultiwayRangeDiscriminator:
             raise IndexIntegrityError("experimental multiway scope/summary differs")
         items = body[field]
         if not record.basic:
-            if not compact and (len(canonical_json_bytes(items)) != root["used_bytes"] or root["used_bytes"] > self.page_bytes):
+            if not compact and (len(encode_size(items)) != root["used_bytes"] or root["used_bytes"] > self.page_bytes):
                 raise IndexIntegrityError("experimental multiway page bytes differ")
             if leaf:
                 keys = [tuple(item["key"]) for item in items]
@@ -2266,9 +2291,9 @@ def _measure_layout(testcase, packed, ranges, action, *, classify=False):
     old_categories = _layout_categories(connection) if classify else {}
     metrics = {"hash_calls": 0, "hash_bytes": 0, "object_loads": 0, "object_selects": 0}
     original_hash, original_load = hashlib.sha256, packed._load_record
-    original_json = canonical_json_bytes
-    # This local helper alias excludes production Posting/source serializers.
-    # Time includes the canonical call only; the enclosing elapsed time also
+    original_json, original_native_json = canonical_json_bytes, _native_json_bytes
+    # Both local encoders count; production Posting/source serializers do not.
+    # Time includes the encoder call only; the enclosing elapsed time also
     # includes this optional counter's clock/call overhead, not just its work.
     helper_json = {"calls": 0, "utf8_bytes": 0, "elapsed_seconds": 0.0}
     original_store, original_write = packed._store, ranges._write
@@ -2284,15 +2309,21 @@ def _measure_layout(testcase, packed, ranges, action, *, classify=False):
     seen = {name: set() for name in (*auth_categories, "object_encode")}
     hash_context = ["other"]
 
-    def json_bytes(value):
+    def counted_json(encoder, value):
         helper_json["calls"] += 1
         started = time.perf_counter()
         try:
-            raw = original_json(value)
+            raw = encoder(value)
         finally:
             helper_json["elapsed_seconds"] += time.perf_counter() - started
         helper_json["utf8_bytes"] += len(raw)
         return raw
+
+    def json_bytes(value):
+        return counted_json(original_json, value)
+
+    def native_json_bytes(value):
+        return counted_json(original_native_json, value)
 
     def digest(raw=b"", **kwargs):
         metrics["hash_calls"] += 1
@@ -2344,6 +2375,7 @@ def _measure_layout(testcase, packed, ranges, action, *, classify=False):
         with (mock.patch.object(hashlib, "sha256", new=digest),
               mock.patch.object(packed, "_load_record", new=load),
               mock.patch.object(sys.modules[__name__], "canonical_json_bytes", new=json_bytes),
+              mock.patch.object(sys.modules[__name__], "_native_json_bytes", new=native_json_bytes),
               mock.patch.object(packed, "_store", new=store),
               mock.patch.object(ranges, "_write", new=write)):
             started = time.perf_counter()
@@ -2619,6 +2651,85 @@ class OwnerContentIndexTests(unittest.TestCase):
                 "source_audit_avoids_lexical_posting_expansion": 1, "source_derivations_per_occurrence": len(derivations),
                 "audit_inventory_scratch_reuse_verified": 1}
 
+    def _native_json_guards(self):
+        """Native encoding preserves bytes; provenance never broadens its input."""
+        texts = ('null', 'true', 'false', '0', '-0.0', '1.25', '1e-100',
+                 '1208925819614629174706193', '""', '[]', '{}',
+                 r'"Stra\u00dfe \u0130 \u03a3 \ud83d\ude00 \u0000 \\ \""',
+                 '{"z":[true,1,null,-0.0],"a":{"nested":[],"text":"Σ"}}')
+        for text in texts:
+            value = index_module.loads_strict_json(text)
+            self.assertEqual(_native_json_bytes(value), canonical_json_bytes(value))
+        self.assertNotEqual(_native_json_bytes({"present": True}), _native_json_bytes({"present": 1}))
+        for raw in ('{"duplicate":1,"duplicate":2}', '{"nested":{"a":0,"a":1}}',
+                    '{"value":NaN}', '{"value":Infinity}', '{"value":-Infinity}'):
+            with self.assertRaises(ValueError):
+                index_module.loads_strict_json_object(raw)
+        for value in (float("inf"), float("-inf"), float("nan"),
+                      index_module.loads_strict_json('1e999')):
+            for encoder in (canonical_json_bytes, _native_json_bytes):
+                with self.assertRaises(ValueError):
+                    encoder(value)
+        surrogate = index_module.loads_strict_json(r'"\ud800"')
+        for encoder in (canonical_json_bytes, _native_json_bytes):
+            with self.assertRaises(UnicodeEncodeError):
+                encoder(surrogate)
+
+        domain = MappingProxyType({True: MappingProxyType({"sequence": ("Σ", 2 ** 80)})})
+        with self.assertRaises(TypeError):
+            _native_json_bytes(domain)
+        # A builtin dict alone is NOT sufficient provenance: domain key
+        # normalization spells True as "True", whereas JSON spells it "true".
+        self.assertNotEqual(_native_json_bytes({True: 1}), canonical_json_bytes({True: 1}))
+        with closing(sqlite3.connect(":memory:")) as connection:
+            packed = _PackedPostingDiscriminator(connection)
+            for compact in (False, True):
+                engine = _MultiwayRangeDiscriminator(packed, compact_page_keys=compact)
+                scope = engine._OVERFLOW
+                with engine._operation():
+                    root = engine._tree(scope, [(("native-provenance", 1), {"chunk": domain})])
+                    with mock.patch(__name__ + "._native_json_bytes",
+                            side_effect=AssertionError("pending domain body entered native encoder")):
+                        pending = engine._node(root, scope, children=False)
+                        self.assertFalse(engine._object(root["digest"], root["kind"]).native_json)
+                        engine._commit(root)
+                    expected = canonical_json_bytes(pending)
+                with engine._operation(), mock.patch(__name__ + ".canonical_json_bytes",
+                        side_effect=AssertionError("strict decoded body was domain-normalized")):
+                    observed = engine._node(root, scope, children=False)
+                    self.assertTrue(engine._object(root["digest"], root["kind"]).native_json)
+                    self.assertEqual(_native_json_bytes(observed), expected)
+
+            value = {"qualification": "Straße Σ", "count": 2 ** 80, "present": True}
+            wanted = canonical_json_bytes(value)
+            observed, measured = _measure_layout(self, packed, engine,
+                lambda: (canonical_json_bytes(value), _native_json_bytes(value)))
+            self.assertEqual(observed, (wanted, wanted))
+            self.assertEqual(measured["helper_canonical_json"]["calls"], 2)
+            self.assertEqual(measured["helper_canonical_json"]["utf8_bytes"], 2 * len(wanted))
+            self.assertGreaterEqual(measured["helper_canonical_json"]["elapsed_seconds"], 0)
+
+            digest = packed._store("native-guard", value=value)
+            body, extent = packed._load_record(digest, "native-guard")
+            raw = canonical_json_bytes(body)
+            self.assertEqual(extent, len(raw))
+            self.assertEqual(_native_json_bytes(body), raw)
+            malformed = [json.dumps(body, ensure_ascii=False, indent=2),
+                         '{"duplicate":1,"duplicate":2}', '{"value":NaN}', '{"value":1e999}']
+            malformed.extend(canonical_json_bytes({**body, name: changed}).decode("utf-8")
+                             for name, changed in (("domain", "wrong-domain"),
+                                                   ("profile", "0" * 64), ("kind", "wrong-kind")))
+            for text in malformed:
+                changed_digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                connection.execute("INSERT OR REPLACE INTO packed_posting_experiment VALUES (?,?,?)",
+                                   (changed_digest, "native-guard", text))
+                with self.assertRaises(ValueError):
+                    packed._load_record(changed_digest, "native-guard")
+            connection.execute("INSERT INTO packed_posting_experiment VALUES (?,?,?)",
+                               ("f" * 64, "native-guard", raw.decode("utf-8")))
+            with self.assertRaises(IndexIntegrityError):
+                packed._load_record("f" * 64, "native-guard")
+
     def _compact_page_guards(self):
         """Bounded codec equivalence/fault cases; no new query or tree engine."""
         from research_core.owner_content_access import OwnerContentDelta, SourceProjection, source_entries
@@ -2689,13 +2800,20 @@ class OwnerContentIndexTests(unittest.TestCase):
                     raise AssertionError("packing re-encoded a complete candidate page")
                 return original_canonical(value)
             with mock.patch(__name__ + ".canonical_json_bytes", new=no_whole_page_encode):
-                groups = list(compact._page_groups(leaf_items, "range-cell"))
-            for group in groups:
-                payload = compact._compact_payload("range-cell", group)
-                self.assertLessEqual(len(canonical_json_bytes(payload)), compact.page_bytes)
+                groups = list(compact._page_groups(leaf_items, "range-cell", prepared=True))
+            for group, state in groups:
+                with mock.patch.object(compact, "_compact_profile", side_effect=AssertionError("reprofiled finalized page")):
+                    payload, used = compact._compact_payload("range-cell", group, prepared=state)
+                    with compact._operation():
+                        compact._seal(scope, "range-cell", group, prepared=state)
+                self.assertEqual(used, len(canonical_json_bytes(payload)))
+                self.assertLessEqual(used, compact.page_bytes)
+                with self.assertRaisesRegex(IndexIntegrityError, "size accounting"):
+                    compact._compact_payload("range-cell", group,
+                        prepared=SimpleNamespace(**{**vars(state), "size": state.size + 1}))
             with compact._operation():
                 logical = compact._node(root, scope, children=False)
-                self.assertEqual(compact._compact_payload(root["kind"], logical["children"]),
+                self.assertEqual(compact._compact_payload(root["kind"], logical["children"])[0],
                     {key: packed._load(root["digest"], root["kind"])[key] for key in ("key_prefix", "children")})
                 record = compact._object(root["digest"], root["kind"])
                 raw_bytes = len(canonical_json_bytes(record.body))
@@ -2821,6 +2939,50 @@ class OwnerContentIndexTests(unittest.TestCase):
             final = (("current_at_cut", second), ("retained_history", first), ("retained_history", second))
             expected = {"before": list(entry for selected, item in initial for entry in source_entries(item, selected)),
                         "after": list(entry for selected, item in final for entry in source_entries(item, selected))}
+            # Discard only the prepared handoff in the control. It exercises
+            # the former direct-sealing route through the SAME writer, rather
+            # than copying a second codec or comparing merely logical output.
+            with (closing(sqlite3.connect(":memory:")) as prepared_db,
+                  closing(sqlite3.connect(":memory:")) as unprepared_db):
+                parity_packed = [_PackedPostingDiscriminator(db) for db in (prepared_db, unprepared_db)]
+                parity = [_MultiwayRangeDiscriminator(store, page_bytes=1024, compact_page_keys=True)
+                          for store in parity_packed]
+
+                def stored_bytes(db):
+                    return db.execute("SELECT digest,kind,body FROM packed_posting_experiment ORDER BY digest").fetchall()
+
+                def equal_physical(roots):
+                    self.assertEqual(roots[0], roots[1])
+                    self.assertEqual(stored_bytes(prepared_db), stored_bytes(unprepared_db))
+
+                direct_seal = parity[1]._seal
+                def unprepared_seal(selected_scope, kind, items, *, prepared=None):
+                    return direct_seal(selected_scope, kind, items)
+
+                with mock.patch.object(parity[1], "_seal", new=unprepared_seal):
+                    for entries in ([], values[:1], values):
+                        roots = [make(engine, entries) for engine in parity]
+                        equal_physical(roots)
+                    for changes in (
+                        {values[10][0]: (values[10][1], {"chunk": "edited", "ordinal": 10})},
+                        {key: (value, None) for key, value in values[1:] if key != values[10][0]},
+                        {values[10][0]: ({"chunk": "edited", "ordinal": 10}, None)},
+                        {values[0][0]: (values[0][1], None)},
+                    ):
+                        for ordinal, engine in enumerate(parity):
+                            with engine._operation():
+                                roots[ordinal] = engine._commit(engine._finish(scope,
+                                    engine._update(roots[ordinal], scope, changes)))
+                        equal_physical(roots)
+                occurrences = [_OccurrenceRangeDiscriminator(store, compact_page_keys=True) for store in parity_packed]
+                direct_seal = occurrences[1]._seal
+                with mock.patch.object(occurrences[1], "_seal", new=unprepared_seal):
+                    roots = [engine.build(initial) for engine in occurrences]
+                    equal_physical(roots)
+                    roots = [engine.replace_source(selected_root, OwnerContentDelta(
+                        removed_current=(first,), added_current=(second,), added_retained=(second,)))
+                        for engine, selected_root in zip(occurrences, roots)]
+                    equal_physical(roots)
             candidate = _OccurrenceRangeDiscriminator(packed, compact_page_keys=True)
             connection.commit()
             connection.execute("BEGIN")
@@ -2856,6 +3018,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                 "growth_height": root["height"], "growth_memberships": len(values)}
 
     def test_compact_page_key_codec_guards(self):
+        self._native_json_guards()
         self._compact_page_guards()
 
     def _occurrence_comparison(self):
@@ -5408,12 +5571,13 @@ class OwnerContentIndexTests(unittest.TestCase):
             (expanded["digest"],)).fetchone()[0]
         # Cache accounting must reuse the exact canonical bytes authenticated by
         # the one read primitive. It must not serialize that body a second time.
-        with mock.patch.object(sys.modules[__name__], "canonical_json_bytes", wraps=canonical_json_bytes) as encoded, growth._operation():
+        with mock.patch.object(sys.modules[__name__], "_native_json_bytes", wraps=_native_json_bytes) as encoded, growth._operation():
             loaded = growth._object(expanded["digest"], expanded["kind"])
             self.assertEqual(encoded.call_count, 1)
             self.assertIs(growth._object(expanded["digest"], expanded["kind"]), loaded)
             self.assertEqual(encoded.call_count, 1)
             self.assertIs(type(loaded.body), dict)
+            self.assertTrue(loaded.native_json)
             self.assertEqual(loaded.cache_size, persisted_bytes + growth._VALIDATION_FLAG_BYTES)
             self.assertEqual(growth._cache_bytes, loaded.cache_size)
         growth_closed()
@@ -5425,6 +5589,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                     side_effect=AssertionError("staged body was serialized again for cache accounting")):
                 staged_record = growth._object(staged, "range-source")
                 self.assertIs(staged_record.body, body)
+                self.assertFalse(staged_record.native_json)
                 self.assertEqual(staged_record.cache_size, len(raw) + growth._VALIDATION_FLAG_BYTES)
                 self.assertEqual(growth._cache_bytes, staged_record.cache_size)
                 with self.assertRaisesRegex(IndexIntegrityError, "staged kind differs"):
@@ -6233,7 +6398,7 @@ class OwnerContentIndexTests(unittest.TestCase):
             "Point, negative and successor reads authenticate routed cells and direct child summaries; complete source relation and old roots are separately compared.",
             "Outward Posting validation and source-qualified meaning remain exact. Compact bounds precede expansion. Writers keep small leaves inline; readers accept equivalent authenticated overflow within the same decoded scope/count/order/byte bound, and equivalent absolute vectors without optimality proof. Source preimages check typed offsets, not encoded equality. Positions still materialize. Custody, public queries, migration and production atomicity remain unqualified.",
             "New encoded bytes count retained object JSON, not SQLite pages/WAL, scratch, physical IO or RSS; single-run instrumentation affects elapsed time.",
-            "Object loads count authenticated persisted decodes; SELECTs include collision probes, not scratch SQL. Page/source/vector authentication retains digest/hash counters. helper_canonical_json counts calls/UTF-8 bytes/time through this test helper's serializer alias only, excluding production Posting/source serializers. Cache hits still validate full memberships; vector overflow remains page loads.",
+            "Object loads count authenticated persisted decodes; SELECTs include collision probes, not scratch SQL. Page/source/vector authentication retains digest/hash counters. helper_canonical_json counts calls/UTF-8 bytes/time through both local encoders (domain-normalizing and proven-native JSON), excluding production Posting/source serializers. Cache hits still validate full memberships; vector overflow remains page loads.",
             "Object-encoding hashes include transient candidate pages and already-existing content, not just newly persisted objects. Other hashes include overflow payload digests. Attribution sets and canonical timer wrappers add instrumentation cost; compare within this run, not timing against earlier controls.",
         ]}, sort_keys=True), flush=True)
 
