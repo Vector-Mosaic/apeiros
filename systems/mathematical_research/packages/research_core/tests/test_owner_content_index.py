@@ -1075,8 +1075,7 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
         return directory[1:3] + directory[4:]
 
     @staticmethod
-    def _source_value(posting, *, inventory=False):
-        value = posting.to_mapping()
+    def _source_value(value, *, inventory=False):
         source = {name: value[name] for name in _SourceFactoredSortedDiscriminator._SOURCE_FIELDS}
         if inventory:
             source["metadata"] = {name: item for name, item in source["metadata"].items()
@@ -1087,8 +1086,8 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
         groups = {}
         for directory, posting in entries:
             index_module._validate_directory_key(directory)
-            index_module._validate_posting_value(posting.key, posting.to_mapping(), directory)
             if directory[0] == "current_field_presence":
+                index_module._validate_posting_value(posting.key, posting.to_mapping(), directory)
                 continue
             identity = self._owner(directory, posting.key) + (posting.key[2],)
             group = groups.setdefault((identity, directory[3]), {})
@@ -1099,12 +1098,18 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
             inventory = ("owner_inventory", identity[0], identity[1], selected, identity[2], identity[3])
             if inventory not in group:
                 raise IndexIntegrityError("experimental source group needs its inventory")
-            source = self._source_value(group[inventory], inventory=True)
+            inventory_value = group[inventory].to_mapping()
+            index_module._validate_posting_value(group[inventory].key, inventory_value, inventory)
+            source = self._source_value(inventory_value, inventory=True)
             lengths = {}
             for directory, posting in group.items():
                 if directory[0] != "lexical":
                     continue
-                if not _SourceFactoredSortedDiscriminator._same_json(self._source_value(posting), source):
+                # One detached mapping serves BOTH checks. Canonical preimage
+                # comparisons below still compare the complete Posting bytes.
+                value = posting.to_mapping()
+                index_module._validate_posting_value(posting.key, value, directory)
+                if not _SourceFactoredSortedDiscriminator._same_json(self._source_value(value), source):
                     raise IndexIntegrityError("experimental source group mixes qualifications")
                 previous = lengths.setdefault(directory[6], posting.field_length)
                 if previous != posting.field_length:
@@ -1135,19 +1140,56 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
     def _map_values(self, value, owner):
         if value is None:
             return {}
-        return dict(self._items(value["map"], self._map_scope(owner)))
+        root, scope = value["map"], self._map_scope(owner)
+        # A warm derived map never validates a newly supplied summary/scope.
+        # Its prior COMPLETE traversal is reusable only inside this operation,
+        # in the SAME bounded LRU as authenticated bodies/overflow values.
+        self._node(root, scope)
+        key = ("occurrence-map", scope, root["digest"])
+        values = self._cached(key)
+        if values is None:
+            values = MappingProxyType(dict(self._items(root, scope)))
+            size = len(canonical_json_bytes([scope, root, list(values.items())]))
+            self._remember(key, values, size)
+        return values
 
-    def _logical(self, identity, value, selected):
-        source = self._binding(value, identity)
+    def _prepared_occurrence(self, identity, value):
+        # This record belongs to the current call frame, not another cache or
+        # authority. Full maps are admitted (or refused) by _map_values above.
+        return SimpleNamespace(identity=identity, value=value, source=self._binding(value, identity),
+                               facts=self._map_values(value, identity[:-1]))
+
+    def _logical_scopes(self, prepared, selections):
+        identity, value, source = prepared.identity, prepared.value, prepared.source
         owner = identity[:-1]
-        for (field, gram), payload in self._items(value["map"], self._map_scope(owner)):
-            directory = ("lexical", owner[0], owner[1], selected, owner[2], owner[3], field, gram)
+        for (field, gram), payload in prepared.facts.items():
+            directory = ("lexical", owner[0], owner[1], selections[0], owner[2], owner[3], field, gram)
             index_module._validate_directory_key(directory)
             if field not in value["lengths"]:
                 raise IndexIntegrityError("experimental field lacks its occurrence length")
             positions = self._vector_positions(payload, directory, value["lengths"][field])
-            yield directory, index_module._posting_from_value((owner[3], owner[4], identity[-1]),
-                {**source, "positions": positions, "field_length": value["lengths"][field]}, directory)
+            for selected in selections:
+                scoped = directory[:3] + (selected,) + directory[4:]
+                index_module._validate_directory_key(scoped)
+                # Keep full validation and detached metadata for EACH outward
+                # Posting/scope; only the authenticated map and expansion are
+                # shared. A consumer cannot mutate another scope's metadata.
+                yield scoped, index_module._posting_from_value((owner[3], owner[4], identity[-1]),
+                    {**source, "positions": positions, "field_length": value["lengths"][field]}, scoped)
+
+    def _inventory_at(self, roots, prepared, selected):
+        identity, owner = prepared.identity, prepared.identity[:-1]
+        inventory = ("owner_inventory", owner[0], owner[1], selected, owner[2], owner[3])
+        posting = super().posting(roots["ordinary"], inventory, (owner[3], owner[4], identity[-1]))
+        if posting is None:
+            raise IndexIntegrityError("experimental occurrence inventory is absent")
+        # The ordinary reader already performed the full inventory validator.
+        # Every lexical Posting below derives from this exact bound source;
+        # comparing it once replaces reserializing that source for every gram.
+        if not _SourceFactoredSortedDiscriminator._same_json(
+                self._source_value(posting.to_mapping(), inventory=True), prepared.source):
+            raise IndexIntegrityError("experimental source group mixes qualifications")
+        return inventory, posting
 
     def _group_at(self, roots, identity, selected):
         value = self._get(roots["occurrences"], self._scope("occurrences"), identity)
@@ -1156,14 +1198,10 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
             self._binding(value, identity, authenticate=False)
         if value is None or not value[flag]:
             return None
-        owner = identity[:-1]
-        inventory = ("owner_inventory", owner[0], owner[1], selected, owner[2], owner[3])
-        posting = super().posting(roots["ordinary"], inventory, (owner[3], owner[4], identity[-1]))
-        if posting is None:
-            raise IndexIntegrityError("experimental occurrence inventory is absent")
-        group = dict(self._logical(identity, value, selected))
+        prepared = self._prepared_occurrence(identity, value)
+        inventory, posting = self._inventory_at(roots, prepared, selected)
+        group = dict(self._logical_scopes(prepared, (selected,)))
         group[inventory] = posting
-        self._groups(group.items())  # Bind inventory and lexical qualifications.
         return group
 
     @staticmethod
@@ -1224,7 +1262,7 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
                         raise IndexIntegrityError("experimental current/retained occurrence qualifications differ")
                     group = live[0]
                     inventory = next(posting for directory, posting in group.items() if directory[0] == "owner_inventory")
-                    source = self._source_value(inventory, inventory=True)
+                    source = self._source_value(inventory.to_mapping(), inventory=True)
                     source_digest = self._factor({**source, "positions": [], "field_length": None})["source"]
                     facts, lengths = {}, {}
                     for directory, posting in group.items():
@@ -1383,7 +1421,7 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
             event = following
         return None
 
-    def _joined(self, roots, directory, key, *, required=False):
+    def _resolved_occurrence(self, roots, directory, key, *, required=False):
         owner = self._owner(directory, key)
         identity = owner + (key[2],)
         value = self._get(roots["occurrences"], self._scope("occurrences"), identity)
@@ -1394,7 +1432,18 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
             if required:
                 raise IndexIntegrityError("experimental inverse points at absent occurrence")
             return None
-        source = self._binding(value, identity)
+        return SimpleNamespace(identity=identity, value=value, source=self._binding(value, identity))
+
+    def _joined_occurrence(self, prepared, directory, key, *, required=False):
+        owner = self._owner(directory, key)
+        if owner + (key[2],) != prepared.identity:
+            raise IndexIntegrityError("experimental prepared occurrence scope differs")
+        value, source = prepared.value, prepared.source
+        flag = "current" if directory[3] == "current_at_cut" else "retained"
+        if not value[flag]:
+            if required:
+                raise IndexIntegrityError("experimental inverse points at absent occurrence")
+            return None
         payload = self._get(value["map"], self._map_scope(owner), directory[6:])
         if payload is None:
             if required:
@@ -1405,6 +1454,11 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
         length = value["lengths"][directory[6]]
         return index_module._posting_from_value(key, {**source,
             "positions": self._vector_positions(payload, directory, length), "field_length": length}, directory)
+
+    def _joined(self, roots, directory, key, *, required=False):
+        prepared = self._resolved_occurrence(roots, directory, key, required=required)
+        return (None if prepared is None else
+                self._joined_occurrence(prepared, directory, key, required=required))
 
     def posting(self, root, directory, key):
         with self._operation():
@@ -1449,7 +1503,8 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
                     keys = [self._seek_lexical(roots, directory, largest) if key < largest else key
                             for directory, key in zip(directories, keys)]
                     continue
-                postings = [self._joined(roots, directory, largest, required=True) for directory in directories]
+                prepared = self._resolved_occurrence(roots, directories[0], largest, required=True)
+                postings = [self._joined_occurrence(prepared, directory, largest, required=True) for directory in directories]
                 first = postings[0]
                 starts = None
                 for posting, offsets in zip(postings, grams.values()):
@@ -1476,14 +1531,15 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
                            for directory, posting in ordinary if directory[0] == "owner_inventory"}
             expected_inventory, heads, current, events, previous = set(), {}, {}, {}, {}
             for identity, binding in self._items(roots["occurrences"], self._scope("occurrences")):
-                self._binding(binding, identity)
+                prepared = self._prepared_occurrence(identity, binding)
                 owner = identity[:-1]
-                facts = self._map_values(binding, owner)
+                facts, selections = prepared.facts, []
                 for selected, flag in (("current_at_cut", "current"), ("retained_history", "retained")):
                     if binding[flag]:
                         expected_inventory.add((identity, selected))
-                        group = self._group_at(roots, identity, selected)
-                        relation.extend((directory, posting) for directory, posting in group.items() if directory[0] == "lexical")
+                        self._inventory_at(roots, prepared, selected)
+                        selections.append(selected)
+                relation.extend(self._logical_scopes(prepared, selections))
                 if binding["current"]:
                     if owner in heads:
                         raise IndexIntegrityError("experimental duplicate current head")
@@ -1494,7 +1550,9 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
                     prior = previous.get(owner, set())
                     for field, gram in prior ^ facts.keys():
                         events[owner[:4] + (field, gram, owner[4], identity[-1])] = {"present": (field, gram) in facts}
-                    previous[owner] = facts.keys()
+                    # Keep presence support, not a dict-keys view retaining
+                    # every prior owner's decoded map outside the bounded LRU.
+                    previous[owner] = set(facts)
             if inventories != expected_inventory:
                 raise IndexIntegrityError("experimental source inventory/occurrence relation differs")
             if dict(self._items(roots["heads"], self._scope("heads"))) != heads:
@@ -1803,6 +1861,94 @@ class OwnerContentIndexTests(unittest.TestCase):
                     self.assertEqual([posting.key for posting in bounded], sorted(
                         (item.kind, item.identity, item.revision) for item in retained
                         if item.origin_commit <= 11 and "a" in item.fields["root"]["content"].casefold()))
+                    reuse = {"input_mappings": 0, "map_walks": 0, "vector_expansions": 0,
+                             "aligned_bindings": 0, "gram_joins": 0}
+                    mapping = index_module.Posting.to_mapping
+
+                    def count_mapping(posting):
+                        reuse["input_mappings"] += 1
+                        return mapping(posting)
+
+                    incoming = tuple(source_entries(initial[0], "current_at_cut"))
+                    with mock.patch.object(index_module.Posting, "to_mapping", new=count_mapping):
+                        experiment._groups(incoming)
+                    self.assertEqual(reuse["input_mappings"], len(incoming))
+                    with experiment._operation():
+                        local_roots = experiment._roots(root)
+                        identity = (PROJECT, MISSION, "root", "context", current[3].identity, 20)
+                        value = experiment._get(local_roots["occurrences"], experiment._scope("occurrences"), identity)
+                    map_scope, map_digest = experiment._map_scope(identity[:-1]), value["map"]["digest"]
+                    items, expand = experiment._items, experiment._vector_positions
+
+                    def count_items(tree, scope, after=None):
+                        if scope == map_scope and tree["digest"] == map_digest:
+                            reuse["map_walks"] += 1
+                        yield from items(tree, scope, after)
+
+                    def count_expansion(*args):
+                        reuse["vector_expansions"] += 1
+                        return expand(*args)
+
+                    with mock.patch.object(experiment, "_items", new=count_items):
+                        with experiment._operation():
+                            first_map = experiment._map_values(value, identity[:-1])
+                            self.assertIs(first_map, experiment._map_values(value, identity[:-1]))
+                            forged = {**value, "map": {**value["map"], "count": value["map"]["count"] + 1}}
+                            with self.assertRaisesRegex(IndexIntegrityError, "summary"):
+                                experiment._map_values(forged, identity[:-1])
+                            with self.assertRaisesRegex(IndexIntegrityError, "scope"):
+                                experiment._map_values(value, (*identity[:-2], "other-owner"))
+                        self.assertEqual(reuse["map_walks"], 1)
+                        self.assertEqual((experiment._cache, experiment._pending), ({}, {}))
+                        del first_map
+                        with experiment._operation():
+                            experiment._map_values(value, identity[:-1])
+                        self.assertEqual(reuse["map_walks"], 2)  # New request reauthenticates.
+                        # Deliberately LOWER the test admission limit: oversized
+                        # derived maps must not obtain an unaccounted side pool.
+                        with mock.patch.object(experiment, "cache_bytes_limit", 1), experiment._operation():
+                            experiment._map_values(value, identity[:-1])
+                            experiment._map_values(value, identity[:-1])
+                            self.assertFalse(experiment._cache)
+                        self.assertEqual(reuse["map_walks"], 4)
+                        with experiment._operation(), mock.patch.object(experiment, "_vector_positions", new=count_expansion):
+                            prepared = experiment._prepared_occurrence(identity, value)
+                            current_inventory = experiment._inventory_at(local_roots, prepared, "current_at_cut")
+                            experiment._inventory_at(local_roots, prepared, "retained_history")
+                            logical = list(experiment._logical_scopes(prepared, ("current_at_cut", "retained_history")))
+                            self.assertEqual(reuse["vector_expansions"], len(prepared.facts))
+                            self.assertEqual(len(logical), 2 * len(prepared.facts))
+                            other_scope_bytes = logical[1][1]._canonical_bytes()
+                            logical[0][1].metadata["selected_at_commit"] = -999
+                            self.assertEqual(logical[1][1]._canonical_bytes(), other_scope_bytes)
+                            bad_inventory = (current_inventory[0], replace(current_inventory[1], metadata={
+                                **current_inventory[1].metadata, "selected_at_commit": 999}))
+                            changed_ordinary = _MultiwayRangeDiscriminator.replace_source(experiment,
+                                local_roots["ordinary"], (current_inventory,), (bad_inventory,))
+                            changed_scope = {**local_roots, "ordinary": changed_ordinary}
+                            experiment._inventory_at(changed_scope, prepared, "retained_history")
+                            with self.assertRaisesRegex(IndexIntegrityError, "qualifications"):
+                                experiment._inventory_at(changed_scope, prepared, "current_at_cut")
+                        self.assertEqual(reuse["map_walks"], 5)
+                    resolve, join = experiment._resolved_occurrence, experiment._joined_occurrence
+
+                    def count_resolve(*args, **kwargs):
+                        reuse["aligned_bindings"] += 1
+                        return resolve(*args, **kwargs)
+
+                    def count_join(*args, **kwargs):
+                        reuse["gram_joins"] += 1
+                        return join(*args, **kwargs)
+
+                    with (mock.patch.object(experiment, "_resolved_occurrence", new=count_resolve),
+                          mock.patch.object(experiment, "_joined_occurrence", new=count_join)):
+                        joined = tuple(experiment.search_field(root,
+                            ("lexical", PROJECT, MISSION, "current_at_cut", "root", "context", "content"), "abcde"))
+                    self.assertEqual(reuse["aligned_bindings"], len(joined))
+                    self.assertEqual(reuse["gram_joins"], 3 * len(joined))
+                    self.assertEqual((experiment._cache, experiment._pending, experiment._depth), ({}, {}, 0))
+                    reuse.update(bounded_map_reuse_verified=1, supplied_summary_scope_rechecked=1,
+                        overbudget_refusal_verified=1, per_scope_inventory_and_metadata_verified=1)
                     # No-op and rejected preimages preserve exact published
                     # roots and the complete existing object table.
                     same_entries = tuple(chain(source_entries(current[3], "current_at_cut"),
@@ -2016,7 +2162,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                     self.assertIsNotNone(next(iterator))
                     iterator.close()
                     self.assertEqual((experiment._cache, experiment._pending, experiment._depth), ({}, {}, 0))
-                    extra = {"noop": noop_cost, "metadata_update": metadata_cost,
+                    extra = {"noop": noop_cost, "metadata_update": metadata_cost, "reconstruction_reuse": reuse,
                         "seek_calls": seek_calls, "current_avoids_retained_events": 1,
                         "independent_inverse_map_audit_verified": 1, "complete_preimages_verified": 1,
                         "gaps_and_interval_cursor_verified": 1, "variant_partitioned_capture_verified": 1,
@@ -4614,7 +4760,7 @@ class OwnerContentIndexTests(unittest.TestCase):
             "Current production persist already writes only reachable final nodes; measurements do not attribute its node growth to writing intermediate ancestors.",
             "Selected-directory fixtures preserve growth/collapse/overflow and cleanup. One authenticated object record retains distinct basic/child proof states under the same limits. Per-page counters isolate within-page rereads; no cross-page cache or sibling-check relaxation.",
             "Only explicit fixture deltas are supported. Nested occurrence modes4/6 compare fresh tables and complete source_entries groups for eight256-codepoint accounts, not Store custody or real Context projectors.6 shares the page writer, joins qualified occurrences and seeks presence events; full audit materializes fixture relations. Physical counts are not logical counts. Rebalance cases remain retained additions, not current removal.",
-            "Page bounds apply to payload JSON, not envelopes/RSS; cache accounting charges each body once plus bounded proof flags, with unchanged 128-entry/2MiB limits. Builders/deltas/staging plus the largest decoded value remain materialized. Default envelope bytes are checked independently.",
+            "Page bounds are payload JSON, not envelopes/RSS. Mode6 derived owner maps share the existing128-entry/2MiB LRU with bodies/proof flags; supplied summary/scope is rechecked before reuse and over-budget maps are not admitted. The refusal oracle lowers its test ceiling. Builders/deltas/staging and largest decoded values remain materialized. Default envelopes are checked independently.",
             "Oversized values have authenticated chunk trees; arbitrary oversized routing keys, a streaming production builder and crash/restart behavior are not qualified.",
             "Only reachable staged objects persist. Direct-inline cases check zero posting-page staging; equivalent tree-path byte oracles run outside measured costs. Other transient encodings remain charged. Categories classify whole objects, so inline members count as directory bytes; compare totals. Vector chunks remain overflow. Transition costs use the existing object union.",
             "Revision/source fanout is unchanged in modes0-5; occurrence6 separately factors revision qualifications/length and owner-local lexical maps. Current and retained inverse reads differ; root/delegated heads are separate. Source groups/deltas and audit are materialized; query seeks never walk from revision1. Compact cutoff remains experimental page_bytes/3, not a selected profile or overall-storage guarantee.",
