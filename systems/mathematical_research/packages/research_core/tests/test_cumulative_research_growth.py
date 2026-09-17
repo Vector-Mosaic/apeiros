@@ -564,6 +564,14 @@ class IndexDevelopmentControlTests(unittest.TestCase):
         }
         return result, {**work.summary(), "process_resources": resources}
 
+    def _report_fixture_progress(self, phase, completed, total):
+        # Ordinary unittest has no progress hook. The focused runner validates
+        # this exact active fixture and owns its closed labels and totals.
+        result = getattr(getattr(self, "_outcome", None), "result", None)
+        report = getattr(result, "fixture_progress", None)
+        if report is not None:
+            report(self, phase, completed, total)
+
     def _extent(self, database=None):
         database = self.store.paths.database if database is None else database
         with closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as connection:
@@ -577,12 +585,16 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 "wal_file_bytes": Path(str(database) + "-wal").stat().st_size if Path(str(database) + "-wal").exists() else 0}
 
     def _compare_retained_source_layouts(self, before_inventory, after_inventory, before_cut, after_cut,
-                                        *, continuations=(), multiway_only=False):
+                                        *, continuations=(), multiway_only=False, progress=None):
         """Same two physical experiments over this fixture's authenticated cuts.
 
         Immutable source inventories are shared inputs, never index-derived
         expected relations. This coordinator does not create a Store codec.
         """
+        def report(phase, completed, total):
+            if progress is not None:
+                progress(phase, completed, total)
+
         def entries(inventory):
             for scope, source in inventory:
                 yield from access_module.source_entries(source, scope)
@@ -602,9 +614,11 @@ class IndexDevelopmentControlTests(unittest.TestCase):
             added_sources = [value for key, value in new.items() if key not in old or old[key] != value]
             return tuple(entries(removed_sources)), tuple(entries(added_sources)), len(removed_sources), len(added_sources)
 
+        report(6, 0, 1)
         (removals, additions, removed_sources, added_sources), preparation = self._phase(prepare_delta)
         self.assertGreater(len(removals), 0)
         self.assertGreater(len(additions), len(removals))
+        report(6, 1, 1)
 
         def delta_census(removed, added):
             # Compare current-cut memberships ignoring only the revision key.
@@ -759,12 +773,15 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                                 source_build_count = sum(count for _directory, count in ordered.groups())
                             return layout.build(ordered)
 
+                    report(7, 0, 1)
                     root, costs["build"] = measure(build, classify=True)
                     initial_extent = extent()
                     if continuations:
                         before_count = source_build_count
                     else:
                         before_count, costs["before_source_audit"] = measure(lambda: audit(layout, root, before_inventory))
+                    report(7, 1, 1)
+                    report(8, 0, 3)
                     changed_root, costs["update"] = measure_update(layout, root, removals, additions)
                     changed_extent = extent()
                     if continuations:
@@ -774,9 +791,10 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                         old_count, costs["old_root_source_audit"] = measure(lambda: audit(layout, root, before_inventory))
                         self.assertEqual(old_count, before_count)
                     self.assertEqual(after_count, before_count - len(removals) + len(additions))
+                    report(8, 1, 3)
                     successive_updates, old_roots = [], [(root, before_inventory, before_cut, before_count)]
                     latest_root, latest_inventory, latest_cut, latest_count = changed_root, after_inventory, after_cut, after_count
-                    for next_cut, next_inventory in continuations:
+                    for update_number, (next_cut, next_inventory) in enumerate(continuations, 2):
                         old_roots.append((latest_root, latest_inventory, latest_cut, latest_count))
                         (removed, added, removed_count, added_count), delta_cost = self._phase(
                             lambda: prepare_delta(latest_inventory, next_inventory))
@@ -792,6 +810,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                             "extent": extent(), "current_delta_census": delta_census(removed, added),
                         })
                         latest_root, latest_inventory, latest_cut, latest_count = next_root, next_inventory, next_cut, next_count
+                        report(8, update_number, 3)
                     post_update_cut_audits = []
                     if continuations:
                         # Each exact root is independently checked once AFTER
@@ -799,13 +818,15 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                         # old-root preservation without repeated full audits.
                         all_roots = old_roots + [(latest_root, latest_inventory, latest_cut, latest_count)]
                         verified_counts = {}
-                        for saved_root, inventory, saved_cut, expected_count in all_roots:
+                        report(9, 0, 4)
+                        for audit_number, (saved_root, inventory, saved_cut, expected_count) in enumerate(all_roots, 1):
                             count, audit_cost = measure(lambda: audit(layout, saved_root, inventory))
                             self.assertEqual(count, expected_count)
                             verified_counts[saved_cut] = count
                             post_update_cut_audits.append({"source_cut": saved_cut, "memberships": count,
                                 "is_old_root": int(saved_cut != latest_cut),
                                 "independent_relation_equal": 1, "audit": audit_cost})
+                            report(9, audit_number, 4)
                         before_count, after_count = verified_counts[before_cut], verified_counts[after_cut]
                         latest_count = verified_counts[latest_cut]
                         for update in successive_updates:
@@ -825,7 +846,8 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                         ("retained_updated", "local-delta-control", "retained_history", "root", False),
                         ("delegated_short", "ß", "current_at_cut", "delegated", False),
                     ) if variant else ()
-                    for name, text, selected_scope, projection, use_before in query_cases:
+                    report(10, 0, 12)
+                    for query_number, (name, text, selected_scope, projection, use_before) in enumerate(query_cases, 1):
                         selected_root, selected_inventory, selected_cut = (
                             (root, before_inventory, before_cut) if use_before
                             else (changed_root, after_inventory, after_cut)
@@ -839,6 +861,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                         self.assertEqual(work["physical"]["new_objects"], 0)
                         self.assertEqual(work["physical"]["new_encoded_bytes"], 0)
                         query_costs[name] = {"source_cut": selected_cut, **result, **work}
+                        report(10, query_number, 12)
                     if variant:
                         sources = query_sources(before_inventory, "current_at_cut", "root")
                         self.assertFalse(any("local-delta-control" in source.fields["root"]["content"]
@@ -848,12 +871,13 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                         self.assertEqual(absent["returned_items"], 0)
                         self.assertEqual(work["physical"]["new_objects"], 0)
                         query_costs["old_root_updated"] = {"source_cut": before_cut, **absent, **work}
+                        report(10, 9, 12)
                     if continuations:
-                        for name, text, selected_scope in (
+                        for query_number, (name, text, selected_scope) in enumerate((
                             ("final_equal_length", "term999", "current_at_cut"),
                             ("final_shift", "offset-shift-control", "current_at_cut"),
                             ("final_retained_equal_length", "term999", "retained_history"),
-                        ):
+                        ), 10):
                             sources = query_sources(latest_inventory, selected_scope, "root")
                             expected = sorted(key for key, source in sources.items()
                                               if text.casefold() in source.fields["root"]["content"].casefold())
@@ -862,6 +886,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                             self.assertEqual(result.pop("keys"), expected)
                             self.assertEqual(work["physical"]["new_objects"], 0)
                             query_costs[name] = {"source_cut": latest_cut, **result, **work}
+                            report(10, query_number, 12)
                     row = {"variant": variant, "before_cut": before_cut, "after_cut": after_cut,
                            "before_sources": len(before_inventory), "after_sources": len(after_inventory),
                            "before_memberships": before_count, "after_memberships": after_count,
@@ -888,7 +913,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 self.assertEqual(layout_fixture._layout_totals(target), (0, 0))
         return rows, preparation
 
-    def _construct_index_contexts(self, epoch, owners):
+    def _construct_index_contexts(self, epoch, owners, *, progress=None):
         records = {}
         qualification = "Synthetic finite interface only; uniform extension requires another argument."
         for owner in range(owners):
@@ -901,6 +926,8 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 treatments[f"part{ordinal}"] = self._scientific_treatment(account, qualifications=[qualification])
             identity = f"context.index-control.{owner:02d}"
             records[identity] = self._scientific_context(epoch, identity, treatments)
+            if progress is not None:
+                progress(owner + 1)
         return records
 
     def test_small_current_codec_build_query_update_and_independent_audit(self):
@@ -1037,7 +1064,9 @@ class IndexDevelopmentControlTests(unittest.TestCase):
         """Named development selection; raw unittest discovery includes it."""
         started = time.perf_counter()
         epoch = self._start()
-        records, construction = self._phase(lambda: self._construct_index_contexts(epoch, 64))
+        self._report_fixture_progress(0, 0, 64)
+        records, construction = self._phase(lambda: self._construct_index_contexts(
+            epoch, 64, progress=lambda completed: self._report_fixture_progress(0, completed, 64)))
         extents = {"after_construction": self._extent()}
         phases, cuts, inventories, summaries, queries, revisions = {}, [], [], [], {}, []
         identity = "context.index-control.00"
@@ -1079,11 +1108,11 @@ class IndexDevelopmentControlTests(unittest.TestCase):
             summaries.append(source_summary(cut, sources))
             return cut, sources
 
-        def public_queries(label, sources, cases):
+        def public_queries(label, sources, cases, *, progress=None):
             current = {source.handle: source for scope, source in sources
                        if scope == "current_at_cut" and source.kind == "context"}
             observed = {}
-            for name, text in cases:
+            for query_number, (name, text) in enumerate(cases, 1):
                 expected = {key for key, source in current.items()
                             if text.casefold() in source.fields["root"]["content"].casefold()}
                 result, cost = self._phase(lambda: self._all_search_pages(
@@ -1092,19 +1121,25 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 self.assertEqual(cost["counts"].get("write_sql_statements", 0), 0)
                 observed[name] = {"source_cut": cuts[-1], "returned_items": len(expected), **result, **cost,
                                   "elapsed_seconds_per_page": cost["instrumented_elapsed_seconds"] / result["pages"]}
+                if progress is not None:
+                    progress(query_number)
             queries[label] = observed
 
+        self._report_fixture_progress(1, 0, 1)
         _, initial = capture("initial")
         actual_initial_bytes = summaries[0]["current_at_cut_context_field_bytes"]
         self.assertGreaterEqual(actual_initial_bytes, 2 * 1024 * 1024)
         self.assertLess(actual_initial_bytes, 3 * 1024 * 1024)
+        self._report_fixture_progress(1, 1, 1)
+        self._report_fixture_progress(2, 0, 5)
         public_queries("initial", initial, (
             ("literal", "finite interface"), ("short_casefold", "ß"),
             ("rare", "only-owner-07"), ("broad", "controlcase"),
             ("absent", "absent-control-query-987654321"),
-        ))
+        ), progress=lambda completed: self._report_fixture_progress(2, completed, 5))
         before = records[identity]
         old_records = [before]
+        self._report_fixture_progress(3, 0, 3)
         for ordinal, label in enumerate(("local_append", "equal_length", "offset_shift"), 1):
             replacement = deep_thaw(before.record.document["treatments"]["part0"])
             previous_account = replacement["account"]
@@ -1148,22 +1183,28 @@ class IndexDevelopmentControlTests(unittest.TestCase):
             public_queries(label, sources, cases)
             old_records.append(after)
             before = after
+            self._report_fixture_progress(3, ordinal, 3)
         # One final real Store audit covers its own graph/history; candidate
         # source equality does not stand in for this distinct guarantee.
+        self._report_fixture_progress(4, 0, 1)
         _, phases["final_independent_store_audit"] = self._phase(self.store.verify_integrity, routine=False)
+        self._report_fixture_progress(4, 1, 1)
         def retained_reads():
-            for record in old_records:
+            for read_number, record in enumerate(old_records, 1):
                 result = self._query(epoch, "read", ids=[f"context:{identity}@{record.revision}"])
                 self.assertEqual(result["items"][0]["status"], "readable")
                 body = result["items"][0]["readable_content"]
                 self.assertEqual("local-delta-control" in body, record.revision >= 2)
                 self.assertEqual("term999" in body, record.revision >= 3)
                 self.assertEqual("offset-shift-control" in body, record.revision >= 4)
+                self._report_fixture_progress(5, read_number, 4)
+        self._report_fixture_progress(5, 0, 4)
         _, phases["retained_exact_revision_reads"] = self._phase(retained_reads)
         preparation_elapsed = time.perf_counter() - started
         layouts, delta_preparation = self._compare_retained_source_layouts(
             inventories[0], inventories[1], cuts[0], cuts[1],
             continuations=tuple(zip(cuts[2:], inventories[2:])), multiway_only=True,
+            progress=self._report_fixture_progress,
         )
         self.assertEqual(len(layouts), 1)
         self.assertEqual(layouts[0]["variant"], 1)
@@ -1203,6 +1244,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
         )
         epoch = self._start()
         phases, extents = {}, {"initial": self._extent()}
+        self._report_fixture_progress(0, 0, 1)
         source, phases["source_publication_and_owner_read"] = self._phase(
             lambda: self._scientific_context(epoch, "context.large-control.source", {
                 "used": selected, "unrelated": self._scientific_treatment(account),
@@ -1211,7 +1253,9 @@ class IndexDevelopmentControlTests(unittest.TestCase):
         self.assertEqual(len(account.encode("utf-8")), size)
         original_bytes = len(canonical_json_bytes(source.record.document))
         self.assertGreaterEqual(original_bytes, size)
+        self._report_fixture_progress(0, 1, 1)
         pinned, _ = self.interface._resolve_owner_selector({"id": "context:context.large-control.source"})
+        self._report_fixture_progress(1, 0, 1)
         root, phases["parent_publication_and_owner_read"] = self._phase(
             lambda: self._scientific_context(epoch, "context.large-control.parent", {
                 "parent": self._scientific_treatment("Use only the selected finite treatment.", sources=[
@@ -1221,22 +1265,28 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 ]),
             }),
         )
+        self._report_fixture_progress(1, 1, 1)
+        self._report_fixture_progress(2, 0, 1)
         epoch, phases["science_binding_and_setup_successor"] = self._phase(
             lambda: CumulativeResearchGrowthTests._bind_science(self, epoch, root),
         )
         extents["after_publication_and_binding"] = self._extent()
+        self._report_fixture_progress(2, 1, 1)
         before_read = deep_thaw(self.store.read_metadata())
+        self._report_fixture_progress(3, 0, 1)
         initial, phases["ordinary_orientation_before_patch"] = self._phase(self.interface.executive_orientation)
         self.assertNotIn(marker, json.dumps(initial["scientific_context"]))
         self.assertEqual(initial["scientific_context"]["source_changes"], [])
         self.assertEqual(phases["ordinary_orientation_before_patch"]["counts"].get("write_sql_statements", 0), 0)
         self.assertEqual(deep_thaw(self.store.read_metadata()), before_read)
+        self._report_fixture_progress(3, 1, 1)
 
         replacement = {**selected, "account": "The selected finite treatment has one local authored refinement."}
         request = self._local_treatment_patch(source, "used", replacement)
         request_bytes = len(canonical_json_bytes(request))
         self.assertLess(request_bytes, 4096)
         self.assertNotIn(marker, json.dumps(request))
+        self._report_fixture_progress(4, 0, 1)
         updated, phases["small_patch_and_owner_read"] = self._phase(
             lambda: self._publish_local_patch(epoch, request),
         )
@@ -1249,7 +1299,9 @@ class IndexDevelopmentControlTests(unittest.TestCase):
         self.assertGreaterEqual(update_cost["context_work"]["context_owner_hash_canonical_document_bytes"], updated_bytes)
         self.assertGreaterEqual(update_cost["counts"]["context_revision_insert_statements"], 1)
         extents["after_small_patch"] = self._extent()
+        self._report_fixture_progress(4, 1, 1)
         before_read = deep_thaw(self.store.read_metadata())
+        self._report_fixture_progress(5, 0, 1)
         corrected, phases["ordinary_orientation_after_patch"] = self._phase(self.interface.executive_orientation)
         science = corrected["scientific_context"]
         self.assertNotIn(marker, json.dumps(science))
@@ -1273,6 +1325,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
         )
         self.assertEqual(phases["ordinary_orientation_after_patch"]["counts"].get("write_sql_statements", 0), 0)
         self.assertEqual(deep_thaw(self.store.read_metadata()), before_read)
+        self._report_fixture_progress(5, 1, 1)
 
         # Observe real owner calls, never replace source publication with a
         # fabricated image or infer that a completed checkpoint copied a DB.
@@ -1328,6 +1381,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
             return result
 
         checkpoint_epoch = epoch
+        self._report_fixture_progress(6, 0, 1)
         with (
             mock.patch.object(self.store, "_copy_quiesced_store_to_checkpoint_source_stage", side_effect=observed_copy),
             mock.patch.object(self.store, "_checkpoint_source_digest", side_effect=observed_digest),
@@ -1360,8 +1414,10 @@ class IndexDevelopmentControlTests(unittest.TestCase):
         extents["after_checkpoint_and_successor"] = self._extent()
         extents["published_checkpoint_source"] = self._extent(handoff.source.path)
         self.assertEqual(extents["published_checkpoint_source"]["database_file_bytes"], handoff.database_bytes)
+        self._report_fixture_progress(6, 1, 1)
 
         before_read = deep_thaw(self.store.read_metadata())
+        self._report_fixture_progress(7, 0, 1)
         retained, phases["retained_source_revision_read_after_successor"] = self._phase(
             lambda: context_module.read_context_revision(
                 self.store, context_id="context.large-control.source", revision=source.revision,
@@ -1371,6 +1427,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
         self.assertTrue(retained.record.document == source.record.document)
         self.assertEqual(phases["retained_source_revision_read_after_successor"]["counts"].get("write_sql_statements", 0), 0)
         self.assertEqual(deep_thaw(self.store.read_metadata()), before_read)
+        self._report_fixture_progress(7, 1, 1)
         print("CUMULATIVE_LARGE_CONTEXT_CONTROL=" + json.dumps({"measurements": [{
             "unrelated_treatment_account_utf8_bytes": size,
             "initial_context_canonical_bytes": original_bytes,
