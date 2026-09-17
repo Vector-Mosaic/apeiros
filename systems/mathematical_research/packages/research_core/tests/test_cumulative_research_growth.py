@@ -576,7 +576,8 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 "database_file_bytes": database.stat().st_size,
                 "wal_file_bytes": Path(str(database) + "-wal").stat().st_size if Path(str(database) + "-wal").exists() else 0}
 
-    def _compare_retained_source_layouts(self, before_inventory, after_inventory, before_cut, after_cut):
+    def _compare_retained_source_layouts(self, before_inventory, after_inventory, before_cut, after_cut,
+                                        *, continuations=(), multiway_only=False):
         """Same two physical experiments over this fixture's authenticated cuts.
 
         Immutable source inventories are shared inputs, never index-derived
@@ -595,8 +596,8 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 result[key] = (scope, source)
             return result
 
-        def prepare_delta():
-            old, new = keyed_sources(before_inventory), keyed_sources(after_inventory)
+        def prepare_delta(left=before_inventory, right=after_inventory):
+            old, new = keyed_sources(left), keyed_sources(right)
             removed_sources = [value for key, value in old.items() if key not in new or new[key] != value]
             added_sources = [value for key, value in new.items() if key not in old or old[key] != value]
             return tuple(entries(removed_sources)), tuple(entries(added_sources)), len(removed_sources), len(added_sources)
@@ -604,6 +605,30 @@ class IndexDevelopmentControlTests(unittest.TestCase):
         (removals, additions, removed_sources, added_sources), preparation = self._phase(prepare_delta)
         self.assertGreater(len(removals), 0)
         self.assertGreater(len(additions), len(removals))
+
+        def delta_census(removed, added):
+            # Compare current-cut memberships ignoring only the revision key.
+            # Retained additions are separately counted by the full delta;
+            # presence/inventory entries remain in these complete memberships.
+            def is_current(directory):
+                return directory[0] == "current_field_presence" or directory[3] == "current_at_cut"
+            def keyed(values):
+                result = {(directory, posting.key[:2]): posting for directory, posting in values
+                          if is_current(directory)}
+                self.assertEqual(len(result), sum(is_current(directory) for directory, _ in values))
+                return result
+            old, new = keyed(removed), keyed(added)
+            common = old.keys() & new.keys()
+            return {
+                "old_current_memberships": len(old), "new_current_memberships": len(new),
+                "common_directories": len(common), "added_directories": len(new.keys() - old.keys()),
+                "removed_directories": len(old.keys() - new.keys()),
+                "common_revision_rekeys": sum(old[key].key != new[key].key for key in common),
+                "common_positions_unchanged": sum(old[key].positions == new[key].positions for key in common),
+                "common_positions_changed": sum(old[key].positions != new[key].positions for key in common),
+                "common_field_length_changed": sum(old[key].field_length != new[key].field_length for key in common),
+                "common_source_digest_changed": sum(old[key].payload_digest != new[key].payload_digest for key in common),
+            }
 
         def audit(layout, root, inventory):
             count = 0
@@ -676,26 +701,117 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                         "journal_file_bytes": Path(str(target_path) + "-journal").stat().st_size
                             if Path(str(target_path) + "-journal").exists() else 0}
 
-            for variant, layout in enumerate((packed, ranges)):
+            def affected_page_counts(body, counts):
+                # Whole encoded pages can contain both owners. Do not charge
+                # their entire byte cost to either logical membership subset.
+                category = "structural_source_overflow"
+                if (body["kind"] == "range-cell" and body["scope"] not in ([], ["overflow"])
+                        and body["entries"]):
+                    affected = sum(item["key"][:2] == ["context", "context.index-control.00"]
+                                   for item in body["entries"])
+                    unrelated = len(body["entries"]) - affected
+                    counts["affected_owner_memberships"] += affected
+                    counts["unrelated_owner_memberships"] += unrelated
+                    category = "mixed" if affected and unrelated else "affected_only" if affected else "unrelated_only"
+                counts[category + "_objects"] += 1
+                counts[category + "_encoded_bytes"] += len(canonical_json_bytes(body))
+
+            def measure_update(layout, root, removed, added):
+                if not multiway_only:
+                    return measure(lambda: layout.replace_source(root, removed, added), classify=True)
+                boundary = target.execute("SELECT COALESCE(MAX(rowid),0) FROM packed_posting_experiment").fetchone()[0]
+                loaded, persisted = Counter(), Counter()
+
+                def update():
+                    original_load = packed._load
+                    def observed_load(digest, kind):
+                        body = original_load(digest, kind)
+                        affected_page_counts(body, loaded)
+                        return body
+                    with mock.patch.object(packed, "_load", new=observed_load):
+                        return layout.replace_source(root, removed, added)
+
+                changed, costs = measure(update, classify=True)
+                # Classification scans only newly inserted immutable objects,
+                # outside measured update time; staged hashes are not writes.
+                for (body,) in target.execute("SELECT body FROM packed_posting_experiment WHERE rowid>?", (boundary,)):
+                    affected_page_counts(json.loads(body), persisted)
+                self.assertEqual(sum(value for key, value in persisted.items() if key.endswith("_objects")),
+                                 costs["physical"]["new_objects"])
+                self.assertEqual(sum(value for key, value in persisted.items() if key.endswith("_encoded_bytes")),
+                                 costs["physical"]["new_encoded_bytes"])
+                costs["owner_affinity"] = {"loaded_objects": dict(loaded), "new_persisted_objects": dict(persisted)}
+                return changed, costs
+
+            selected_layouts = ((1, ranges),) if multiway_only else enumerate((packed, ranges))
+            for variant, layout in selected_layouts:
                 target.execute("SAVEPOINT layout_control")
                 try:
                     costs, query_costs = {}, {}
+                    source_build_count = None
                     def build():
+                        nonlocal source_build_count
                         with index_module._SortedEntries(entries(before_inventory),
                                                         integrity_error=layout_fixture.IndexIntegrityError) as ordered:
+                            if continuations:
+                                # Provisional independent input cardinality,
+                                # not graph equality or an audit substitute.
+                                source_build_count = sum(count for _directory, count in ordered.groups())
                             return layout.build(ordered)
 
                     root, costs["build"] = measure(build, classify=True)
                     initial_extent = extent()
-                    before_count, costs["before_source_audit"] = measure(lambda: audit(layout, root, before_inventory))
-                    changed_root, costs["update"] = measure(
-                        lambda: layout.replace_source(root, removals, additions), classify=True,
-                    )
+                    if continuations:
+                        before_count = source_build_count
+                    else:
+                        before_count, costs["before_source_audit"] = measure(lambda: audit(layout, root, before_inventory))
+                    changed_root, costs["update"] = measure_update(layout, root, removals, additions)
                     changed_extent = extent()
-                    after_count, costs["after_source_audit"] = measure(lambda: audit(layout, changed_root, after_inventory))
-                    old_count, costs["old_root_source_audit"] = measure(lambda: audit(layout, root, before_inventory))
-                    self.assertEqual(old_count, before_count)
+                    if continuations:
+                        after_count = before_count - len(removals) + len(additions)
+                    else:
+                        after_count, costs["after_source_audit"] = measure(lambda: audit(layout, changed_root, after_inventory))
+                        old_count, costs["old_root_source_audit"] = measure(lambda: audit(layout, root, before_inventory))
+                        self.assertEqual(old_count, before_count)
                     self.assertEqual(after_count, before_count - len(removals) + len(additions))
+                    successive_updates, old_roots = [], [(root, before_inventory, before_cut, before_count)]
+                    latest_root, latest_inventory, latest_cut, latest_count = changed_root, after_inventory, after_cut, after_count
+                    for next_cut, next_inventory in continuations:
+                        old_roots.append((latest_root, latest_inventory, latest_cut, latest_count))
+                        (removed, added, removed_count, added_count), delta_cost = self._phase(
+                            lambda: prepare_delta(latest_inventory, next_inventory))
+                        next_root, update_cost = measure_update(layout, latest_root, removed, added)
+                        next_count = latest_count - len(removed) + len(added)
+                        successive_updates.append({
+                            "before_cut": latest_cut, "after_cut": next_cut,
+                            "before_sources": len(latest_inventory), "after_sources": len(next_inventory),
+                            "before_memberships": latest_count, "after_memberships": next_count,
+                            "removed_sources": removed_count, "added_sources": added_count,
+                            "removed_memberships": len(removed), "added_memberships": len(added),
+                            "source_delta_preparation": delta_cost, "update": update_cost,
+                            "extent": extent(), "current_delta_census": delta_census(removed, added),
+                        })
+                        latest_root, latest_inventory, latest_cut, latest_count = next_root, next_inventory, next_cut, next_count
+                    post_update_cut_audits = []
+                    if continuations:
+                        # Each exact root is independently checked once AFTER
+                        # all later writes, proving both source equality and
+                        # old-root preservation without repeated full audits.
+                        all_roots = old_roots + [(latest_root, latest_inventory, latest_cut, latest_count)]
+                        verified_counts = {}
+                        for saved_root, inventory, saved_cut, expected_count in all_roots:
+                            count, audit_cost = measure(lambda: audit(layout, saved_root, inventory))
+                            self.assertEqual(count, expected_count)
+                            verified_counts[saved_cut] = count
+                            post_update_cut_audits.append({"source_cut": saved_cut, "memberships": count,
+                                "is_old_root": int(saved_cut != latest_cut),
+                                "independent_relation_equal": 1, "audit": audit_cost})
+                        before_count, after_count = verified_counts[before_cut], verified_counts[after_cut]
+                        latest_count = verified_counts[latest_cut]
+                        for update in successive_updates:
+                            update["before_memberships"] = verified_counts[update["before_cut"]]
+                            update["after_memberships"] = verified_counts[update["after_cut"]]
+                            update["independent_relation_equal_after_all_updates"] = 1
                     # The rejected whole-manifest query measurements are
                     # retained at source checkpoint 0000000000; do not repeat
                     # their expensive full-manifest reads in this next pass.
@@ -732,6 +848,20 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                         self.assertEqual(absent["returned_items"], 0)
                         self.assertEqual(work["physical"]["new_objects"], 0)
                         query_costs["old_root_updated"] = {"source_cut": before_cut, **absent, **work}
+                    if continuations:
+                        for name, text, selected_scope in (
+                            ("final_equal_length", "term999", "current_at_cut"),
+                            ("final_shift", "offset-shift-control", "current_at_cut"),
+                            ("final_retained_equal_length", "term999", "retained_history"),
+                        ):
+                            sources = query_sources(latest_inventory, selected_scope, "root")
+                            expected = sorted(key for key, source in sources.items()
+                                              if text.casefold() in source.fields["root"]["content"].casefold())
+                            result, work = measure(lambda: query(layout, latest_root, sources, latest_cut,
+                                text, scope=selected_scope))
+                            self.assertEqual(result.pop("keys"), expected)
+                            self.assertEqual(work["physical"]["new_objects"], 0)
+                            query_costs[name] = {"source_cut": latest_cut, **result, **work}
                     row = {"variant": variant, "before_cut": before_cut, "after_cut": after_cut,
                            "before_sources": len(before_inventory), "after_sources": len(after_inventory),
                            "before_memberships": before_count, "after_memberships": after_count,
@@ -747,6 +877,10 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                                    cache_peak_encoded_bytes=ranges.peak_cache_bytes,
                                    cache_items_limit=ranges.cache_items_limit,
                                    cache_encoded_bytes_limit=ranges.cache_bytes_limit)
+                    if continuations:
+                        row.update(successive_updates=successive_updates, post_update_cut_audits=post_update_cut_audits,
+                                   final_cut=latest_cut, final_memberships=latest_count,
+                                   initial_current_delta_census=delta_census(removals, additions))
                     rows.append(row)
                 finally:
                     target.execute("ROLLBACK TO layout_control")
@@ -754,26 +888,26 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 self.assertEqual(layout_fixture._layout_totals(target), (0, 0))
         return rows, preparation
 
+    def _construct_index_contexts(self, epoch, owners):
+        records = {}
+        qualification = "Synthetic finite interface only; uniform extension requires another argument."
+        for owner in range(owners):
+            treatments = {}
+            for ordinal in range(8):
+                words = " ".join(f"controlcase Straße finite interface term{number:03d}" for number in range(64))
+                account = (words * 2)[:2048]
+                if owner == 7 and ordinal == 7:
+                    account += " only-owner-07"
+                treatments[f"part{ordinal}"] = self._scientific_treatment(account, qualifications=[qualification])
+            identity = f"context.index-control.{owner:02d}"
+            records[identity] = self._scientific_context(epoch, identity, treatments)
+        return records
+
     def test_small_current_codec_build_query_update_and_independent_audit(self):
         epoch = self._start()
-        records = {}
         phases = {}
         extents = {"before": self._extent()}
-        qualification = "Synthetic finite interface only; uniform extension requires another argument."
-
-        def construct():
-            for owner in range(8):
-                treatments = {}
-                for ordinal in range(8):
-                    words = " ".join(f"controlcase Straße finite interface term{number:03d}" for number in range(64))
-                    account = (words * 2)[:2048]
-                    if owner == 7 and ordinal == 7:
-                        account += " only-owner-07"
-                    treatments[f"part{ordinal}"] = self._scientific_treatment(account, qualifications=[qualification])
-                identity = f"context.index-control.{owner:02d}"
-                records[identity] = self._scientific_context(epoch, identity, treatments)
-
-        _, phases["ordinary_store_construction"] = self._phase(construct)
+        records, phases["ordinary_store_construction"] = self._phase(lambda: self._construct_index_contexts(epoch, 8))
         extents["after_construction"] = self._extent()
         fields = {}
         payload_bytes = 0
@@ -899,7 +1033,166 @@ class IndexDevelopmentControlTests(unittest.TestCase):
             ],
         }, sort_keys=True), flush=True)
 
-    def test_small_exact_source_and_latest_output_amplification(self):
+    def test_64_owner_current_codec_and_multiway_revision_growth(self):
+        """Named development selection; raw unittest discovery includes it."""
+        started = time.perf_counter()
+        epoch = self._start()
+        records, construction = self._phase(lambda: self._construct_index_contexts(epoch, 64))
+        extents = {"after_construction": self._extent()}
+        phases, cuts, inventories, summaries, queries, revisions = {}, [], [], [], {}, []
+        identity = "context.index-control.00"
+
+        def inventory():
+            cut = int(self.store.read_metadata()["current_project_commit"])
+            with self.store.direct_recovery_read_scope():
+                source = self.store._direct_recovery_read_connection.get()
+                result = tuple((scope, item)
+                    for scope in ("retained_history", "current_at_cut")
+                    for item in access_module.iter_authenticated_sources(source, project_id="project.rh",
+                        source_project_commit=cut, revision_scope=scope))
+            return cut, result
+
+        def source_summary(cut, sources):
+            counts = Counter(source_projections=len(sources))
+            owners, owner_revisions = set(), set()
+            for scope, source in sources:
+                owners.add((source.kind, source.identity))
+                owner_revisions.add((source.kind, source.identity, source.revision))
+                counts[scope + "_source_projections"] += 1
+                for variant, fields in source.fields.items():
+                    size = sum(len(text.encode("utf-8")) for text in fields.values())
+                    counts[scope + "_" + variant + "_field_bytes"] += size
+                    counts[scope + "_field_bytes"] += size
+                    counts[scope + "_fields"] += len(fields)
+                    if source.kind == "context":
+                        counts[scope + "_context_field_bytes"] += size
+                    affected = "affected_owner" if (source.kind, source.identity) == ("context", identity) else "unrelated_owners"
+                    counts[scope + "_" + affected + "_field_bytes"] += size
+            return {"source_cut": cut, "unique_owners": len(owners), "unique_owner_revisions": len(owner_revisions),
+                    "current_plus_retained_field_bytes": counts["current_at_cut_field_bytes"] + counts["retained_history_field_bytes"],
+                    **dict(counts)}
+
+        def capture(label):
+            (cut, sources), phases[label + "_source_authentication"] = self._phase(inventory)
+            cuts.append(cut)
+            inventories.append(sources)
+            summaries.append(source_summary(cut, sources))
+            return cut, sources
+
+        def public_queries(label, sources, cases):
+            current = {source.handle: source for scope, source in sources
+                       if scope == "current_at_cut" and source.kind == "context"}
+            observed = {}
+            for name, text in cases:
+                expected = {key for key, source in current.items()
+                            if text.casefold() in source.fields["root"]["content"].casefold()}
+                result, cost = self._phase(lambda: self._all_search_pages(
+                    epoch, query=text, kinds=["context"], fields=["content"], page_size=3))
+                self.assertEqual(set(result.pop("handles")), expected)
+                self.assertEqual(cost["counts"].get("write_sql_statements", 0), 0)
+                observed[name] = {"source_cut": cuts[-1], "returned_items": len(expected), **result, **cost,
+                                  "elapsed_seconds_per_page": cost["instrumented_elapsed_seconds"] / result["pages"]}
+            queries[label] = observed
+
+        _, initial = capture("initial")
+        actual_initial_bytes = summaries[0]["current_at_cut_context_field_bytes"]
+        self.assertGreaterEqual(actual_initial_bytes, 2 * 1024 * 1024)
+        self.assertLess(actual_initial_bytes, 3 * 1024 * 1024)
+        public_queries("initial", initial, (
+            ("literal", "finite interface"), ("short_casefold", "ß"),
+            ("rare", "only-owner-07"), ("broad", "controlcase"),
+            ("absent", "absent-control-query-987654321"),
+        ))
+        before = records[identity]
+        old_records = [before]
+        for ordinal, label in enumerate(("local_append", "equal_length", "offset_shift"), 1):
+            replacement = deep_thaw(before.record.document["treatments"]["part0"])
+            previous_account = replacement["account"]
+            if label == "local_append":
+                replacement["account"] += " local-delta-control"
+            elif label == "equal_length":
+                self.assertIn("term000", previous_account)
+                replacement["account"] = previous_account.replace("term000", "term999", 1)
+                self.assertEqual(len(replacement["account"].encode("utf-8")), len(previous_account.encode("utf-8")))
+            else:
+                replacement["account"] = "offset-shift-control " + previous_account
+            request = self._local_treatment_patch(before, "part0", replacement)
+            after, cost = self._phase(lambda: self._publish_local_patch(epoch, request))
+            self.assertEqual(after.revision, before.revision + 1)
+            self.assertEqual(
+                {key: value for key, value in after.record.document["treatments"].items() if key != "part0"},
+                {key: value for key, value in before.record.document["treatments"].items() if key != "part0"},
+            )
+            self.assertEqual(
+                {key: value for key, value in after.record.document["treatments"]["part0"].items() if key != "account"},
+                {key: value for key, value in before.record.document["treatments"]["part0"].items() if key != "account"},
+            )
+            cut, sources = capture(label)
+            # Assert equality of actual authenticated unrelated sources, not
+            # just an unchanged source count or assumed owner boundary.
+            def unrelated(items):
+                return {(scope, source.kind, source.identity, source.revision): source for scope, source in items
+                        if (source.kind, source.identity) != ("context", identity)}
+            self.assertEqual(unrelated(inventories[-2]), unrelated(sources))
+            revisions.append({"ordinal": ordinal, "before_revision": before.revision, "after_revision": after.revision,
+                "before_cut": cuts[-2], "after_cut": cut, "patch_request_bytes": len(canonical_json_bytes(request)),
+                "before_account_bytes": len(previous_account.encode("utf-8")),
+                "after_account_bytes": len(replacement["account"].encode("utf-8")),
+                "unrelated_authenticated_sources_equal": 1, "store_update": cost})
+            extents[label] = self._extent()
+            cases = [("updated", "local-delta-control"), ("rare", "only-owner-07")]
+            if ordinal >= 2:
+                cases.append(("equal_length", "term999"))
+            if ordinal == 3:
+                cases.append(("offset_shift", "offset-shift-control"))
+            public_queries(label, sources, cases)
+            old_records.append(after)
+            before = after
+        # One final real Store audit covers its own graph/history; candidate
+        # source equality does not stand in for this distinct guarantee.
+        _, phases["final_independent_store_audit"] = self._phase(self.store.verify_integrity, routine=False)
+        def retained_reads():
+            for record in old_records:
+                result = self._query(epoch, "read", ids=[f"context:{identity}@{record.revision}"])
+                self.assertEqual(result["items"][0]["status"], "readable")
+                body = result["items"][0]["readable_content"]
+                self.assertEqual("local-delta-control" in body, record.revision >= 2)
+                self.assertEqual("term999" in body, record.revision >= 3)
+                self.assertEqual("offset-shift-control" in body, record.revision >= 4)
+        _, phases["retained_exact_revision_reads"] = self._phase(retained_reads)
+        preparation_elapsed = time.perf_counter() - started
+        layouts, delta_preparation = self._compare_retained_source_layouts(
+            inventories[0], inventories[1], cuts[0], cuts[1],
+            continuations=tuple(zip(cuts[2:], inventories[2:])), multiway_only=True,
+        )
+        self.assertEqual(len(layouts), 1)
+        self.assertEqual(layouts[0]["variant"], 1)
+        for result in layouts[0]["queries"].values():
+            result["elapsed_seconds_per_page"] = result["physical"]["elapsed_seconds"] / result["pages"]
+        print("CUMULATIVE_INDEX_SCALE_CONTROL=" + json.dumps({"measurements": [{
+            "owners": 64, "treatments_per_owner": 8, "account_characters_before_markers": 2048,
+            "fixture_preparation_elapsed_seconds": preparation_elapsed,
+            "ordinary_store_construction": construction, "source_cuts": summaries,
+            "store_revisions": revisions, "store_queries": queries, "store_extents": extents,
+            "source_phases": phases, "initial_delta_preparation": delta_preparation,
+            "experimental_layouts": layouts, "total_elapsed_seconds": time.perf_counter() - started,
+        }], "limits": [
+            "Explicit 64-owner development selection; raw unittest discovery includes it. Not a production workload, accepted SLO or full-growth qualification.",
+            "Actual scoped source/field bytes and memberships are measured, including genesis/current/retained/root/delegated distinctions; anticipated ~2MiB is not input evidence.",
+            "One real Store construction and one multiway build carry three real same-owner revisions. No repeated whole-manifest matrix or fresh production bulk build is included.",
+            "Final Store integrity is distinct from candidate audit. Each candidate root/cut is independently source-audited exactly once after all updates, including old roots. Provisional input/delta counts are verified before emission; no index supplies its own expected relation.",
+            "Equal-length correction and early insertion separate revision/header changes from offset/length changes. Other authenticated owners and exact qualifications stay unchanged; no owner fragmentation is proposed.",
+            "Current-delta census includes lexical, inventory and presence memberships, ignoring only revision in matching keys. Position/length/digest counters overlap; they are not disjoint byte allocations or unique grams.",
+            "Whole-page owner affinity distinguishes affected-only, unrelated-only and mixed posting cells; structural/source/overflow costs are unassigned. Loaded visits include repeats; new persisted rows count actual inserted objects, not staged hashes.",
+            "Affinity classification canonicalizes loaded bodies inside update timing and inspects new rows outside it. Diagnostic overhead prevents bare timing comparisons with earlier controls lacking this instrumentation.",
+            "Page counts and per-page averages accompany totals; broad queries legitimately return more owners. Prototype bodies use preauthenticated inventories, excluding per-query Store source acquisition and public cursor/authorization costs.",
+            "Source authentication, fixture preparation, delta projection and candidate phases are separate costs. Retained source cuts/deltas/pending graphs remain materialized test inputs, not a streaming production builder.",
+            "Candidate encoding/profile/cache limits are unchanged: 128 entries and 2MiB encoded accounting, not RAM, cleared each page. Oversized routing keys, general migrations and crash/recovery remain unqualified.",
+            "Experimental encoded extents are exact inside one uncommitted savepoint, not durable commit/checkpoint/copy costs. Store extents are separate; sorter peak disk is not measured.",
+            "Process peak RSS is lifetime high water, not phase allocation. Inner SQL/VM counts omit the reused target; separate physical counters cover it. Hash attempts are not persisted writes.",
+        ]}, sort_keys=True), flush=True)
+
+    def test_small_latest_output_amplification(self):
         epoch = self._start()
         cas = EvidenceCAS(self.store.paths)
         blob = replace(cas.ingest_bytes(
@@ -907,7 +1200,6 @@ class IndexDevelopmentControlTests(unittest.TestCase):
             original_name="growthfixture.txt", media_type="text/plain", encoding="utf-8",
         ).record, availability_state="verified_available")
         latest_outputs = []
-        exact_sources = []
         ordinal = 0
         cursor_key = "cd" * 32
 
@@ -973,6 +1265,30 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 "requested_page_size": 4, "returned_items": len(handles),
                 "inspected_to_returned_ratio": count["capture_records_inspected"] / len(handles),
                 **dict(count), **work})
+
+        print("CUMULATIVE_LATEST_OUTPUT_CONTROL=" + json.dumps({"measurements": [{
+            "latest_outputs": latest_outputs,
+            }], "limits": [
+                "Synthetic 8/32 old Capture fixtures only; no production-scale or source-shape claim.",
+                "Read phases exclude fixture construction and succession.",
+                "Capture records inspected counts authenticated batch descriptors before latest-output filtering, not underlying index nodes; SQL/index counters report separate work.",
+                "Instrumented cache-warm process observations are diagnostic; peak RSS is process-lifetime high water and OS IO counters may reflect caching.",
+                "Exact selected-Epoch output membership, pagination and read-only Store metadata remain asserted; no retrieval policy or index format changes here.",
+            ]}, sort_keys=True), flush=True)
+
+    def test_small_exact_source_amplification(self):
+        epoch = self._start()
+        cas = EvidenceCAS(self.store.paths)
+        exact_sources = []
+        ordinal = 0
+        cursor_key = "cd" * 32
+
+        def observe(**request):
+            return self.interface.observe_mission(request, cursor_mac_key=cursor_key)
+
+        def capture_id(number):
+            return canonical_raw_capture_id(project_id="project.rh", capture_kind="output",
+                observation_id=f"observation.growthfixture.{number:05d}")
 
         for size in (4096, 65536, 2 * 1024 * 1024 + 257):
             requested_bytes = 1024 if size <= 65536 else 65536
@@ -1083,14 +1399,13 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 "selected_blob_read_to_returned_ratio": count["selected_blob_bytes_read"] / size,
                 **dict(count), **work})
 
-        print("CUMULATIVE_NAVIGATION_CONTROL=" + json.dumps({"measurements": [{
-            "latest_outputs": latest_outputs, "exact_sources": exact_sources,
+        print("CUMULATIVE_EXACT_SOURCE_CONTROL=" + json.dumps({"measurements": [{
+            "exact_sources": exact_sources,
             }], "limits": [
-                "Synthetic 8/32 old Capture and 4/64 KiB plus 2 MiB+257-byte source fixtures only; no production-scale or source-shape claim.",
+                "Synthetic 4/64 KiB plus 2 MiB+257-byte sources in a fresh workspace, with three Captures and six Evidence revisions; no production-scale or source-shape claim.",
                 "Source pages reuse one full selected-Blob snapshot per page. Canonical whole-buffer secret classification retains O(Blob size) memory; neither chunk/page allocation nor page-proportional IO is established.",
-                "Read phases exclude fixture construction, source publication, succession and initial source-binding lookup.",
+                "Read phases exclude fixture construction, source publication and initial source-binding lookup. Unrelated latest-output history is not constructed; elapsed/SQL costs are not directly comparable with the prior combined fixture.",
                 "Selected-blob bytes count actual Python stream reads, including security/authentication reads, not physical disk IO or unique bytes.",
-                "Capture records inspected counts authenticated batch descriptors before latest-output filtering, not underlying index nodes; SQL/index counters report separate work.",
                 "Instrumented cache-warm process observations are diagnostic; peak RSS is process-lifetime high water and OS IO counters may reflect caching.",
                 "The caller retains fixture bytes and reassembles all pages; process RSS does not isolate server page working memory.",
                 "Exact bytes, scopes, historical revision binding, page digests and read-only Store metadata remain asserted; no retrieval policy or index format changes here.",
