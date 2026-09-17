@@ -2,115 +2,8 @@
   "artifact_id": "artifact.mathematical_research.mcp_snapshot.local_stdio_os_user",
   "artifact_role": "derived_evidence",
   "catalog": {
-    "tool_count": 2,
+    "tool_count": 1,
     "tools": [
-      {
-        "_meta": {
-          "mr/catalogProfileId": "catalog.mathematical_research.local_stdio_os_user.default",
-          "mr/clientClass": "unauthenticated_local_mcp_host",
-          "mr/contractLineId": "math.mcp.local_operator",
-          "mr/delegationPosture": "fixed_read_only_validators",
-          "mr/interfaceId": "if.mathematical_research.local_operator_mcp",
-          "mr/mathematicalEffect": "none",
-          "mr/partitionId": "partition.mathematical_research.local_stdio_os_user",
-          "mr/principalClass": "local_os_user",
-          "securitySchemes": [
-            {
-              "type": "noauth"
-            }
-          ]
-        },
-        "annotations": {
-          "destructiveHint": false,
-          "idempotentHint": true,
-          "openWorldHint": false,
-          "readOnlyHint": true
-        },
-        "description": "Validate the fixed canonical Mathematical Research state and return only projected counts and validity. An invalid authority state is an observational result and never changes proof state.",
-        "execution": {
-          "taskSupport": "forbidden"
-        },
-        "inputSchema": {
-          "$schema": "http://json-schema.org/draft-07/schema#",
-          "additionalProperties": false,
-          "properties": {},
-          "type": "object"
-        },
-        "name": "mathematical_research.validate_authority",
-        "outputSchema": {
-          "$schema": "http://json-schema.org/draft-07/schema#",
-          "additionalProperties": false,
-          "properties": {
-            "counts": {
-              "additionalProperties": false,
-              "properties": {
-                "claims": {
-                  "maximum": 9007199254740991,
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "counterexamples": {
-                  "maximum": 9007199254740991,
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "dag_edges": {
-                  "maximum": 9007199254740991,
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "dag_nodes": {
-                  "maximum": 9007199254740991,
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "receipts": {
-                  "maximum": 9007199254740991,
-                  "minimum": 0,
-                  "type": "integer"
-                },
-                "sources": {
-                  "maximum": 9007199254740991,
-                  "minimum": 0,
-                  "type": "integer"
-                }
-              },
-              "type": "object"
-            },
-            "error_count": {
-              "maximum": 9007199254740991,
-              "minimum": 0,
-              "type": "integer"
-            },
-            "finding_count": {
-              "maximum": 9007199254740991,
-              "minimum": 0,
-              "type": "integer"
-            },
-            "mathematical_effect": {
-              "const": "none",
-              "type": "string"
-            },
-            "may_change_proof_state": {
-              "const": false,
-              "type": "boolean"
-            },
-            "valid": {
-              "type": "boolean"
-            }
-          },
-          "required": [
-            "valid",
-            "finding_count",
-            "error_count",
-            "counts",
-            "mathematical_effect",
-            "may_change_proof_state"
-          ],
-          "type": "object"
-        },
-        "title": "Validate Mathematical Research authority"
-      },
       {
         "_meta": {
           "mr/catalogProfileId": "catalog.mathematical_research.local_stdio_os_user.default",
@@ -235,10 +128,8 @@
     "source_inputs": [
       "repo_platform/tooling/tool_handshake.py",
       "scripts/tools/rh_remote_research_verification.py",
-      "scripts/tools/validate_mathematical_research.py",
       "systems/mathematical_research/contracts/rh_remote_execution_qualification_profile.v1.json",
       "systems/mathematical_research/contracts/rh_remote_research_verification_profile.v1.json",
-      "systems/mathematical_research/contracts/schemas/research_state.schema.json",
       "systems/mathematical_research/packages/research_core/research_core/json_support.py",
       "systems/mathematical_research/packages/research_core/research_core/remote_research_verification_contract.py",
       "systems/mathematical_research/packages/research_core/research_core/validator.py",
@@ -256,7 +147,7 @@
       "systems/workstation_control/contracts/remote-compute-receipt.v2.schema.json",
       "normalized-live-catalog"
     ],
-    "source_sha256": "98ad09f5f43f0bb6158df3b03b5384015693f56d395e21e55657f4a6202ce227",
+    "source_sha256": "5085d29003b1a8f591900a98a2293b18822330d929127759487a2b0683b8f107",
     "version_gate_source": "systems/mathematical_research/services/mathematical-research-mcp/src/transport.ts"
   },
   "interface_id": "if.mathematical_research.local_operator_mcp",

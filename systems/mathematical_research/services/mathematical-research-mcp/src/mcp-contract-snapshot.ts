@@ -46,10 +46,8 @@ const contractDirectory = path.resolve(serviceRoot, "..", "..", "contracts", "mc
 const DIGEST_SOURCE_PATHS = [
   "repo_platform/tooling/tool_handshake.py",
   "scripts/tools/rh_remote_research_verification.py",
-  "scripts/tools/validate_mathematical_research.py",
   "systems/mathematical_research/contracts/rh_remote_execution_qualification_profile.v1.json",
   "systems/mathematical_research/contracts/rh_remote_research_verification_profile.v1.json",
-  "systems/mathematical_research/contracts/schemas/research_state.schema.json",
   "systems/mathematical_research/packages/research_core/research_core/json_support.py",
   "systems/mathematical_research/packages/research_core/research_core/remote_research_verification_contract.py",
   "systems/mathematical_research/packages/research_core/research_core/validator.py",
@@ -68,9 +66,6 @@ const DIGEST_SOURCE_PATHS = [
 ] as const;
 
 const inertClient: MathematicalResearchValidationClient = {
-  async validateAuthority() {
-    throw new Error("Snapshot discovery must not invoke tools.");
-  },
   async validateRemoteAttempt() {
     throw new Error("Snapshot discovery must not invoke tools.");
   },

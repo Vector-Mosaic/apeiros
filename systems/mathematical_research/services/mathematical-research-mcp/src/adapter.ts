@@ -6,27 +6,17 @@ import { fileURLToPath } from "node:url";
 import type { Readable } from "node:stream";
 import { z } from "zod";
 import {
-  AuthorityCountsSchema,
   REMOTE_EVIDENCE_CLASS,
   RemoteAttemptIdSchema,
-  ValidateAuthorityInputSchema,
-  ValidateAuthorityOutputSchema,
   ValidateRemoteAttemptInputSchema,
   ValidateRemoteAttemptOutputSchema,
-  type ValidateAuthorityInput,
-  type ValidateAuthorityOutput,
   type ValidateRemoteAttemptInput,
   type ValidateRemoteAttemptOutput,
 } from "./mcp-contract.js";
 
 const PYTHON_EXECUTABLE = "python";
 
-const AUTHORITY_WRAPPER = "scripts/tools/validate_mathematical_research.py";
 const REMOTE_WRAPPER = "scripts/tools/rh_remote_research_verification.py";
-const STATE_PATH =
-  "systems/mathematical_research/projects/riemann_hypothesis/research_state.json";
-const STATE_SCHEMA_PATH =
-  "systems/mathematical_research/contracts/schemas/research_state.schema.json";
 const REMOTE_PROFILE_PATH =
   "systems/mathematical_research/contracts/rh_remote_research_verification_profile.v1.json";
 const REMOTE_EVIDENCE_PREFIX =
@@ -52,7 +42,6 @@ export class MathematicalResearchValidationError extends Error {
 }
 
 export interface MathematicalResearchValidationClient {
-  validateAuthority(input: ValidateAuthorityInput): Promise<ValidateAuthorityOutput>;
   validateRemoteAttempt(
     input: ValidateRemoteAttemptInput,
   ): Promise<ValidateRemoteAttemptOutput>;
@@ -232,10 +221,6 @@ async function assertInputsUnchanged(
   }
 }
 
-function authorityInputPaths(): string[] {
-  return [AUTHORITY_WRAPPER, STATE_PATH, STATE_SCHEMA_PATH];
-}
-
 function remoteInputPaths(attemptId: string): string[] {
   return [
     REMOTE_WRAPPER,
@@ -253,31 +238,9 @@ function decodeJson(text: string): unknown {
   }
 }
 
-const FindingWireSchema = z
-  .object({
-    severity: z.enum(["ERROR", "WARNING"]),
-  })
-  .strip();
-
 const ErrorWireSchema = z
   .object({
     code: z.string().min(1),
-  })
-  .strip();
-
-const AuthorityWireSchema = z
-  .object({
-    schema_version: z.literal("tool_result.v1"),
-    tool_id: z.literal("tool.validator.mathematical_research"),
-    status: z.enum(["ok", "error"]),
-    verb: z.literal("validate"),
-    data: z
-      .object({
-        counts: z.record(z.string(), z.unknown()),
-        findings: z.array(FindingWireSchema),
-      })
-      .strip(),
-    errors: z.array(ErrorWireSchema),
   })
   .strip();
 
@@ -301,42 +264,6 @@ const RemoteWireSchema = z
     errors: z.array(ErrorWireSchema),
   })
   .strip();
-
-function parseAuthorityResult(result: ChildResult): ValidateAuthorityOutput {
-  const parsed = AuthorityWireSchema.safeParse(decodeJson(result.stdout));
-  if (!parsed.success) {
-    throw new MathematicalResearchValidationError("child_contract_invalid");
-  }
-  const value = parsed.data;
-  const errorCount = value.data.findings.filter(
-    (item) => item.severity === "ERROR",
-  ).length;
-  const valid = errorCount === 0;
-  if (
-    (valid && (result.exitCode !== 0 || value.status !== "ok" || value.errors.length !== 0)) ||
-    (!valid &&
-      (result.exitCode !== 1 || value.status !== "error" || value.errors.length !== errorCount))
-  ) {
-    throw new MathematicalResearchValidationError("child_exit_invalid");
-  }
-
-  const allowedCountKeys = new Set(Object.keys(AuthorityCountsSchema.shape));
-  const projectedCounts = Object.fromEntries(
-    Object.entries(value.data.counts).filter(([key]) => allowedCountKeys.has(key)),
-  );
-  const counts = AuthorityCountsSchema.safeParse(projectedCounts);
-  if (!counts.success) {
-    throw new MathematicalResearchValidationError("child_contract_invalid");
-  }
-  return ValidateAuthorityOutputSchema.parse({
-    valid,
-    finding_count: value.data.findings.length,
-    error_count: errorCount,
-    counts: counts.data,
-    mathematical_effect: "none",
-    may_change_proof_state: false,
-  });
-}
 
 function parseRemoteResult(
   result: ChildResult,
@@ -455,27 +382,6 @@ export class ChildProcessMathematicalResearchValidationClient
   constructor(options: AdapterOptions = {}) {
     this.#repoRoot = path.resolve(options.repoRoot ?? defaultRepoRoot());
     this.#spawn = options.spawnImpl ?? nodeSpawn;
-  }
-
-  async validateAuthority(input: ValidateAuthorityInput): Promise<ValidateAuthorityOutput> {
-    ValidateAuthorityInputSchema.parse(input);
-    const before = await digestFixedInputs(this.#repoRoot, authorityInputPaths());
-    const result = await runChild(
-      this.#spawn,
-      this.#repoRoot,
-      [
-        "-I",
-        "-B",
-        path.join(this.#repoRoot, ...AUTHORITY_WRAPPER.split("/")),
-        "validate",
-        "--root",
-        this.#repoRoot,
-        "--format",
-        "json",
-      ],
-    );
-    await assertInputsUnchanged(this.#repoRoot, before);
-    return parseAuthorityResult(result);
   }
 
   async validateRemoteAttempt(

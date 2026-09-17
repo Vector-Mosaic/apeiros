@@ -91,11 +91,9 @@ test("snapshot carries exact identities, provenance, revision, and sorted tools"
   assert.match(String(derivation.source_sha256), /^[a-f0-9]{64}$/);
   const sourceInputs = derivation.source_inputs as string[];
   for (const required of [
-    "scripts/tools/validate_mathematical_research.py",
     "scripts/tools/rh_remote_research_verification.py",
     "systems/mathematical_research/packages/research_core/research_core/validator.py",
     "systems/mathematical_research/packages/research_core/research_core/remote_research_verification_contract.py",
-    "systems/mathematical_research/contracts/schemas/research_state.schema.json",
     "systems/mathematical_research/contracts/rh_remote_research_verification_profile.v1.json",
     "systems/mathematical_research/services/mathematical-research-mcp/src/adapter.ts",
     "systems/mathematical_research/services/mathematical-research-mcp/src/audit.ts",
@@ -128,20 +126,15 @@ test("snapshot carries exact identities, provenance, revision, and sorted tools"
       inputSchema: { properties?: Record<string, unknown> };
     }>;
   };
-  assert.equal(catalog.tool_count, 2);
+  assert.equal(catalog.tool_count, 1);
   assert.deepEqual(
     catalog.tools.map((tool) => tool.name),
     [
-      "mathematical_research.validate_authority",
       "mathematical_research.validate_remote_attempt",
     ],
   );
   assert.deepEqual(
     Object.keys(catalog.tools[0]?.inputSchema.properties ?? {}),
-    [],
-  );
-  assert.deepEqual(
-    Object.keys(catalog.tools[1]?.inputSchema.properties ?? {}),
     ["attempt_id"],
   );
 });

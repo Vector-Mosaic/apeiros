@@ -17,30 +17,6 @@ export const MCP_SERVER_VERSION = "0.1.0";
 export const REMOTE_ATTEMPT_ID_PATTERN = "^rca-[0-9a-f]{20}$";
 export const REMOTE_EVIDENCE_CLASS = "software_and_finite_calculations_only";
 
-export const ValidateAuthorityInputSchema = z.object({}).strict();
-
-export const AuthorityCountsSchema = z
-  .object({
-    claims: z.number().int().nonnegative().optional(),
-    counterexamples: z.number().int().nonnegative().optional(),
-    dag_edges: z.number().int().nonnegative().optional(),
-    dag_nodes: z.number().int().nonnegative().optional(),
-    receipts: z.number().int().nonnegative().optional(),
-    sources: z.number().int().nonnegative().optional(),
-  })
-  .strict();
-
-export const ValidateAuthorityOutputSchema = z
-  .object({
-    valid: z.boolean(),
-    finding_count: z.number().int().nonnegative(),
-    error_count: z.number().int().nonnegative(),
-    counts: AuthorityCountsSchema,
-    mathematical_effect: z.literal("none"),
-    may_change_proof_state: z.literal(false),
-  })
-  .strict();
-
 export const RemoteAttemptIdSchema = z
   .string()
   .regex(new RegExp(REMOTE_ATTEMPT_ID_PATTERN));
@@ -63,8 +39,6 @@ export const ValidateRemoteAttemptOutputSchema = z
   })
   .strict();
 
-export type ValidateAuthorityInput = z.input<typeof ValidateAuthorityInputSchema>;
-export type ValidateAuthorityOutput = z.output<typeof ValidateAuthorityOutputSchema>;
 export type ValidateRemoteAttemptInput = z.input<typeof ValidateRemoteAttemptInputSchema>;
 export type ValidateRemoteAttemptOutput = z.output<typeof ValidateRemoteAttemptOutputSchema>;
 
@@ -88,16 +62,6 @@ const LOCAL_NOAUTH_METADATA = {
 } as const;
 
 export const MCP_TOOL_DEFINITIONS = [
-  {
-    name: "mathematical_research.validate_authority",
-    title: "Validate Mathematical Research authority",
-    description:
-      "Validate the fixed canonical Mathematical Research state and return only projected counts and validity. An invalid authority state is an observational result and never changes proof state.",
-    inputSchema: ValidateAuthorityInputSchema,
-    outputSchema: ValidateAuthorityOutputSchema,
-    annotations: READ_ONLY_ANNOTATIONS,
-    _meta: LOCAL_NOAUTH_METADATA,
-  },
   {
     name: "mathematical_research.validate_remote_attempt",
     title: "Validate remote Mathematical Research evidence",

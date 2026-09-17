@@ -29,7 +29,7 @@ evidence, remaining migrated/retained gates and deployment status.
 
 The current source has five different jobs and keeps them separate:
 
-1. `validate_mathematical_research.py` validates tracked canonical RH state.
+1. Review tracked canonical RH state against its owning contracts and evidence.
 2. `rh_mission.py` is the sole Mathematical Research facade for one
    noncanonical Mission workspace.
 3. `mathematical-research-mcp` projects two read-only validation tools over
@@ -123,19 +123,11 @@ requirement, receipt, or cached verification authority is introduced.
 
 [Private operational or separate-project material omitted.]
 
-## Canonical-state validation
+## Canonical-state review
 
-The stable read-only entrypoint is:
-
-```text
-python scripts/tools/validate_mathematical_research.py usage --format json
-python scripts/tools/validate_mathematical_research.py validate --root .
-```
-
-It loads the tracked RH state, validates structural, dependency, reference, and
-epistemic invariants, accumulates all findings, and writes nothing. The former
-Campaign slot is not an input to this validator and is not an active execution
-contract.
+Review tracked RH state against its structural, dependency, reference, and
+epistemic contracts. The standalone canonical-state validator has been removed.
+The former Campaign slot is not an active execution contract.
 
 ## Noncanonical Mission behavior
 

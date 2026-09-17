@@ -909,8 +909,8 @@ there is no repository lifetime worker-count ceiling.
 
 ## CLI and local MCP contract
 
-Tool Handshake `usage` is always read-only. `validate_mathematical_research.py`
-is the canonical-state validator. `rh_mission.py` is the sole Mission facade.
+Tool Handshake `usage` is always read-only. `rh_mission.py` is the sole Mission
+facade.
 The remote interpreters classify exact retained finite evidence only.
 The current remote-attempt interpreter accepts the live-accepted
 profile-version-1/operational-version-2 research family. The separate

@@ -22,15 +22,6 @@ import {
 } from "./server.js";
 import { ExactProtocolVersionTransport } from "./transport.js";
 
-const AUTHORITY_RESULT = {
-  valid: true,
-  finding_count: 0,
-  error_count: 0,
-  counts: { claims: 3, dag_edges: 1 },
-  mathematical_effect: "none" as const,
-  may_change_proof_state: false as const,
-};
-
 const REMOTE_RESULT = {
   attempt_id: "rca-0123456789abcdef0123",
   valid: true as const,
@@ -401,16 +392,13 @@ async function withClient(
 
 function inertClient(): MathematicalResearchValidationClient {
   return {
-    async validateAuthority() {
-      throw new Error("must not run");
-    },
     async validateRemoteAttempt() {
       throw new Error("must not run");
     },
   };
 }
 
-test("exact current revision discovers only the two curated proof-neutral descriptors", async () => {
+test("exact current revision discovers only the curated remote-evidence descriptor", async () => {
   await withClient(inertClient(), () => undefined, async (client) => {
     const listed = await client.listTools();
     const tools = [...listed.tools].sort((left, right) =>
@@ -419,7 +407,6 @@ test("exact current revision discovers only the two curated proof-neutral descri
     assert.deepEqual(
       tools.map((tool) => tool.name),
       [
-        "mathematical_research.validate_authority",
         "mathematical_research.validate_remote_attempt",
       ],
     );
@@ -447,7 +434,7 @@ test("exact current revision discovers only the two curated proof-neutral descri
 });
 
 test(
-  "built stdio process negotiates, lists, and runs fixed authority validation without client-info leakage",
+  "built stdio process negotiates and lists tools without client-info leakage",
   { timeout: 30_000 },
   async () => {
     const sensitiveClientName = "SENSITIVE_CLIENT_INFO_NAME";
@@ -483,16 +470,11 @@ test(
     client.onerror = (error) => protocolErrors.push(error.message);
     let connected = false;
     let listed: Awaited<ReturnType<Client["listTools"]>> | undefined;
-    let authority: Awaited<ReturnType<Client["callTool"]>> | undefined;
     try {
       await client.connect(transport);
       connected = true;
       assert.ok(transport.pid !== null && transport.pid > 0);
       listed = await client.listTools();
-      authority = await client.callTool({
-        name: "mathematical_research.validate_authority",
-        arguments: {},
-      });
       await new Promise<void>((resolve) => setImmediate(resolve));
     } finally {
       if (connected) {
@@ -506,75 +488,30 @@ test(
     assert.deepEqual(
       listed?.tools.map((tool) => tool.name).sort(),
       [
-        "mathematical_research.validate_authority",
         "mathematical_research.validate_remote_attempt",
       ],
     );
-    assert.equal(authority?.isError, undefined);
-    const structured = authority?.structuredContent as Record<string, unknown>;
-    assert.equal(structured.valid, true);
-    assert.equal(structured.finding_count, 0);
-    assert.equal(structured.error_count, 0);
-    assert.equal(structured.mathematical_effect, "none");
-    assert.equal(structured.may_change_proof_state, false);
-    const visibleResult = JSON.stringify({ listed, authority });
+    const visibleResult = JSON.stringify({ listed });
     assert.ok(Buffer.byteLength(visibleResult, "utf8") < 8 * 1024);
     assert.doesNotMatch(
       visibleResult,
       /SENSITIVE_CLIENT_INFO|research_state\.json|RH_Active_Research_Campaign|finding(s)?\b/i,
     );
 
-    assert.ok(stderrBytes > 0 && stderrBytes < 2 * 1024);
-    const stderrText = Buffer.concat(stderrChunks).toString("utf8");
-    const stderrLines = stderrText.split(/\r?\n/).filter((line) => line.length > 0);
-    assert.equal(stderrLines.length, 1);
-    const audit = JSON.parse(stderrLines[0] ?? "") as Record<string, unknown>;
-    assert.deepEqual(Object.keys(audit).sort(), [
-      "acting_client_class",
-      "authentication",
-      "component",
-      "confirmation",
-      "effective_principal_class",
-      "env",
-      "event",
-      "level",
-      "msg",
-      "outcome",
-      "request_correlation",
-      "system",
-      "tool",
-      "ts",
-    ]);
-    assert.equal(audit.tool, "mathematical_research.validate_authority");
-    assert.equal(audit.outcome, "success");
-    assert.match(String(audit.request_correlation), /^[a-f0-9]{64}$/);
-    assert.doesNotMatch(
-      stderrText,
-      /SENSITIVE_CLIENT_INFO|research_state\.json|RH_Active_Research_Campaign|[A-Za-z]:\\|\/home\//i,
-    );
+    assert.equal(stderrBytes, 0);
     assert.equal(transport.pid, null);
   },
 );
 
-test("both successful tool projections return strict structured content", async () => {
+test("remote tool projection returns strict structured content", async () => {
   const audits: AuditRecord[] = [];
   const validationClient: MathematicalResearchValidationClient = {
-    async validateAuthority(input) {
-      assert.deepEqual(input, {});
-      return AUTHORITY_RESULT;
-    },
     async validateRemoteAttempt(input) {
       assert.equal(input.attempt_id, REMOTE_RESULT.attempt_id);
       return REMOTE_RESULT;
     },
   };
   await withClient(validationClient, (record) => audits.push(record), async (client) => {
-    const authority = await client.callTool({
-      name: "mathematical_research.validate_authority",
-      arguments: {},
-    });
-    assert.equal(authority.isError, undefined);
-    assert.deepEqual(authority.structuredContent, AUTHORITY_RESULT);
     const remote = await client.callTool({
       name: "mathematical_research.validate_remote_attempt",
       arguments: { attempt_id: REMOTE_RESULT.attempt_id },
@@ -582,7 +519,7 @@ test("both successful tool projections return strict structured content", async 
     assert.equal(remote.isError, undefined);
     assert.deepEqual(remote.structuredContent, REMOTE_RESULT);
   });
-  assert.equal(audits.length, 2);
+  assert.equal(audits.length, 1);
   for (const record of audits) {
     assert.match(record.ts, /^\d{4}-\d{2}-\d{2}T/);
     assert.equal(record.level, "info");
@@ -660,9 +597,6 @@ test(
 test("tool failures disclose and audit only a fixed safe class", async () => {
   const audits: AuditRecord[] = [];
   const validationClient: MathematicalResearchValidationClient = {
-    async validateAuthority() {
-      throw new Error("must not run");
-    },
     async validateRemoteAttempt() {
       throw new MathematicalResearchValidationError("invalid_evidence");
     },
@@ -688,10 +622,6 @@ test("known-tool extra and null inputs are rejected before the SDK handler", asy
   const audits: AuditRecord[] = [];
   let invoked = false;
   const validationClient: MathematicalResearchValidationClient = {
-    async validateAuthority() {
-      invoked = true;
-      return AUTHORITY_RESULT;
-    },
     async validateRemoteAttempt() {
       invoked = true;
       return REMOTE_RESULT;
@@ -699,14 +629,14 @@ test("known-tool extra and null inputs are rejected before the SDK handler", asy
   };
   await withClient(validationClient, (record) => audits.push(record), async (client) => {
     const extra = await client.callTool({
-      name: "mathematical_research.validate_authority",
-      arguments: { SECRET_PROPERTY: "SECRET_VALUE" },
+      name: "mathematical_research.validate_remote_attempt",
+      arguments: { attempt_id: REMOTE_RESULT.attempt_id, SECRET_PROPERTY: "SECRET_VALUE" },
     });
     assert.equal(extra.isError, true);
     assert.match(JSON.stringify(extra), /invalid_tool_arguments/);
     assert.doesNotMatch(JSON.stringify(extra), /SECRET|unrecognized_keys|validation error/i);
     const nullInput = await client.callTool({
-      name: "mathematical_research.validate_authority",
+      name: "mathematical_research.validate_remote_attempt",
       arguments: null as unknown as Record<string, unknown>,
     });
     assert.equal(nullInput.isError, true);
@@ -716,8 +646,8 @@ test("known-tool extra and null inputs are rejected before the SDK handler", asy
   assert.deepEqual(
     audits.map((record) => [record.tool, record.error_class]),
     [
-      ["mathematical_research.validate_authority", "invalid_tool_arguments"],
-      ["mathematical_research.validate_authority", "invalid_tool_arguments"],
+      ["mathematical_research.validate_remote_attempt", "invalid_tool_arguments"],
+      ["mathematical_research.validate_remote_attempt", "invalid_tool_arguments"],
     ],
   );
   assert.doesNotMatch(JSON.stringify(audits), /SECRET/);
@@ -744,11 +674,8 @@ test("long caller JSON-RPC ids become fixed HMAC correlations", async () => {
   const audits: AuditRecord[] = [];
   const rawRequestId = `SECRET_REQUEST_ID_${"x".repeat(20_000)}`;
   const validationClient: MathematicalResearchValidationClient = {
-    async validateAuthority() {
-      return AUTHORITY_RESULT;
-    },
     async validateRemoteAttempt() {
-      throw new Error("must not run");
+      return REMOTE_RESULT;
     },
   };
   await withClient(
@@ -760,8 +687,8 @@ test("long caller JSON-RPC ids become fixed HMAC correlations", async () => {
         id: rawRequestId,
         method: "tools/call",
         params: {
-          name: "mathematical_research.validate_authority",
-          arguments: {},
+          name: "mathematical_research.validate_remote_attempt",
+          arguments: { attempt_id: REMOTE_RESULT.attempt_id },
         },
       });
       await new Promise<void>((resolve) => setImmediate(resolve));

@@ -9,8 +9,6 @@ import {
   MCP_SERVER_NAME,
   MCP_SERVER_VERSION,
   MCP_TOOL_DEFINITIONS,
-  ValidateAuthorityInputSchema,
-  ValidateAuthorityOutputSchema,
   ValidateRemoteAttemptInputSchema,
   ValidateRemoteAttemptOutputSchema,
   type McpToolName,
@@ -30,16 +28,9 @@ async function invokeTool(
   isError?: boolean;
 }> {
   try {
-    const result =
-      tool === "mathematical_research.validate_authority"
-        ? ValidateAuthorityOutputSchema.parse(
-            await client.validateAuthority(ValidateAuthorityInputSchema.parse(args)),
-          )
-        : ValidateRemoteAttemptOutputSchema.parse(
-            await client.validateRemoteAttempt(
-              ValidateRemoteAttemptInputSchema.parse(args),
-            ),
-          );
+    const result = ValidateRemoteAttemptOutputSchema.parse(
+      await client.validateRemoteAttempt(ValidateRemoteAttemptInputSchema.parse(args)),
+    );
     auditToolInvocation(audit, requestId, tool, "success");
     return {
       content: [{ type: "text", text: JSON.stringify(result) }],
