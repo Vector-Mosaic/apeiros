@@ -3244,7 +3244,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                 self.assertEqual([posting.key for posting in mode_page],
                                  sorted(posting.key for scope, posting in mode_entries if scope == growth_scope)[:2])
                 self.assertTrue(mode_more)
-                self.assertEqual(mode_view.page(growth_scope[:-1], "q", 2), ([], False))
+                self.assertEqual(mode_view.page(growth_scope[:-1], "q", 2), ((), False))
                 iterator = mode_view.search_field(growth_scope[:-1], "a")
                 next(iterator)
                 iterator.close()
