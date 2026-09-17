@@ -7,7 +7,9 @@ import sys
 import time
 import unittest
 from collections import OrderedDict
-from itertools import zip_longest
+from collections.abc import Mapping
+from contextlib import ExitStack
+from itertools import chain, zip_longest
 from dataclasses import replace
 from enum import Enum
 from pathlib import Path
@@ -30,6 +32,125 @@ MISSION = "mission.index-fixture"
 
 class IndexIntegrityError(ValueError):
     pass
+
+
+class _SourceFactoredSortedDiscriminator(index_module._SortedEntries):
+    """Test-only source-grouped scratch encoding, not a projection replacement.
+
+    Reuse the real sort's private disk lifecycle, tuple ordering and grouping.
+    Each input group must have one exact shared source value. Full production
+    validation and metadata comparison still run per posting; only repeated
+    full-posting serialization/storage is avoided. The caller's small fixture
+    supplies groups; this does not discover groups in arbitrary history.
+    """
+
+    _SOURCE_FIELDS = ("reference", "payload_digest", "origin_commit", "source_origin_commit", "metadata")
+
+    def __init__(self, groups):
+        super().__init__((), integrity_error=IndexIntegrityError)
+        self._source_groups = groups
+        self._sources = OrderedDict()
+
+    @staticmethod
+    def _same_json(left, right):
+        # Preserve JSON scalar types/qualifications, not Python's True == 1.
+        # Lists and tuples have the same production canonical JSON meaning.
+        if isinstance(left, Mapping) and isinstance(right, Mapping):
+            return (left.keys() == right.keys()
+                    and all(_SourceFactoredSortedDiscriminator._same_json(left[key], right[key]) for key in left))
+        if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+            return (len(left) == len(right)
+                    and all(_SourceFactoredSortedDiscriminator._same_json(a, b) for a, b in zip(left, right)))
+        return type(left) is type(right) and left == right and (type(left) is not float or repr(left) == repr(right))
+
+    def __enter__(self):
+        super().__enter__()
+        try:
+            connection = self._database()
+            connection.execute("CREATE TABLE source_values (digest TEXT PRIMARY KEY, body TEXT NOT NULL) WITHOUT ROWID")
+            for group in self._source_groups:
+                iterator = iter(group)
+                first = next(iterator, None)
+                if first is None:
+                    continue
+                first_value = first[1].to_mapping()
+                source = {name: first_value[name] for name in self._SOURCE_FIELDS}
+                raw_source = canonical_json_bytes(source)
+                digest = hashlib.sha256(raw_source).hexdigest()
+                inserted = connection.execute(
+                    "INSERT INTO source_values VALUES (?,?) ON CONFLICT DO NOTHING",
+                    (digest, raw_source.decode("utf-8")),
+                ).rowcount
+                if not inserted:
+                    previous = connection.execute("SELECT body FROM source_values WHERE digest=?", (digest,)).fetchone()
+                    if previous is None or previous[0].encode("utf-8") != raw_source:
+                        raise IndexIntegrityError("experimental scratch source collision")
+                for directory, posting in chain((first,), iterator):
+                    index_module._validate_directory_key(directory)
+                    value = {"reference": posting.reference, "payload_digest": posting.payload_digest,
+                             "origin_commit": posting.origin_commit,
+                             "source_origin_commit": posting.origin_commit if posting.source_origin_commit is None else posting.source_origin_commit,
+                             "metadata": posting.metadata, "positions": list(posting.positions),
+                             "field_length": posting.field_length}
+                    index_module._validate_posting_value(posting.key, value, directory)
+                    if not self._same_json({name: value[name] for name in self._SOURCE_FIELDS}, source):
+                        raise IndexIntegrityError("experimental scratch group mixes source values")
+                    slim = {"source": digest, "positions": value["positions"], "field_length": value["field_length"]}
+                    directory_sort = index_module._tuple_sort_key(directory)
+                    posting_sort = index_module._tuple_sort_key(posting.key)
+                    inserted = connection.execute(
+                        "INSERT INTO entries VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING",
+                        (directory_sort, posting_sort, canonical_json_bytes(directory).decode("utf-8"),
+                         canonical_json_bytes(posting.key).decode("utf-8"), canonical_json_bytes(slim).decode("utf-8")),
+                    ).rowcount
+                    if not inserted:
+                        previous = connection.execute(
+                            "SELECT value_json FROM entries WHERE directory_sort=? AND posting_sort=?",
+                            (directory_sort, posting_sort),
+                        ).fetchone()
+                        # Preserve the real sort's first-equal mapping rule,
+                        # including equal values with different JSON scalars.
+                        if previous is None or self._expand(previous[0]) != index_module.loads_strict_json_object(posting._canonical_bytes()):
+                            raise IndexIntegrityError("owner content index: source rederivation has conflicting membership")
+            connection.commit()
+            self._source_groups = ()
+            return self
+        except BaseException:
+            self.__exit__()
+            raise
+
+    def __exit__(self, *_exception):
+        self._sources.clear()
+        super().__exit__(*_exception)
+
+    def _expand(self, raw):
+        item = index_module.loads_strict_json_object(raw)
+        source = self._sources.get(item["source"])
+        if source is None:
+            row = self._database().execute("SELECT body FROM source_values WHERE digest=?", (item["source"],)).fetchone()
+            if row is None or hashlib.sha256(row[0].encode("utf-8")).hexdigest() != item["source"]:
+                raise IndexIntegrityError("experimental scratch source is absent or changed")
+            source = index_module.loads_strict_json_object(row[0])
+            self._sources[item["source"]] = source
+            if len(self._sources) > 64:
+                self._sources.popitem(last=False)
+        else:
+            self._sources.move_to_end(item["source"])
+        return {**source, "positions": item["positions"], "field_length": item["field_length"]}
+
+    def _values(self, directory):
+        for key, raw in self._database().execute(
+            "SELECT key_json,value_json FROM entries WHERE directory_sort=? ORDER BY posting_sort",
+            (index_module._tuple_sort_key(directory),),
+        ):
+            yield tuple(index_module.loads_strict_json(key)), self._expand(raw)
+
+    def iter_entries(self):
+        for directory, key, raw in self._database().execute(
+            "SELECT directory_json,key_json,value_json FROM entries ORDER BY directory_sort,posting_sort"
+        ):
+            scope = tuple(index_module.loads_strict_json(directory))
+            yield scope, index_module._posting_from_value(tuple(index_module.loads_strict_json(key)), self._expand(raw), scope)
 
 
 class _PackedPostingDiscriminator:
@@ -1219,62 +1340,179 @@ class OwnerContentIndexTests(unittest.TestCase):
             self.assertEqual(self._rows(), before_collision)
         self.assertEqual(self._keys(old, "retained"), (("evidence", "evidence.old", 1),))
 
+    def test_source_factored_sort_preserves_order_duplicates_qualifications_and_cleanup(self):
+        entries = []
+        for identity in ("evidence.\x00", "evidence.é", "evidence.😀"):
+            for revision in (10, 2 ** 63 + 17, 2):
+                entries.extend(index_module.entries_for_inventory(
+                    project_id=PROJECT, mission_id=MISSION, revision_scope="retained_history",
+                    variant="root", kind="evidence", owner_id=identity, revision=revision,
+                    reference=f"evidence:{identity}@{revision}", payload_digest="a" * 64,
+                    origin_commit=3, source_origin_commit=1,
+                    metadata={"qualification": {"requires": ["positive scale", "scoped contour"], "excluded": False}},
+                ))
+        directory, posting = entries[0]
+        first = (directory, replace(posting, metadata={"integer": 1, "zero": -0.0}))
+        equal = (directory, replace(posting, metadata={"integer": True, "zero": 0}))
+        entries[0] = first
+        groups = [(entry,) for entry in reversed(entries)] + [(equal,)]
+        for scope in ("retained_history", "current_at_cut"):
+            for variant in ("root", "delegated"):
+                groups.append(self._entries("evidence.qualified", "Straße abcde", scope=scope, variant=variant))
+        groups.append(tuple(index_module.entries_for_presence(
+            project_id=PROJECT, mission_id=MISSION, kind="context", owner_id="context.qualifications",
+            reference="context:context.qualifications@1", payload_digest="c" * 64, origin_commit=1,
+            document={"known_omissions": ["not a whole-Mission exclusion"]},
+            metadata={"qualification": "omission is scoped, not a negative result"},
+        )))
+        # More than the bounded read cache; no corpus-sized source dictionary.
+        groups.extend((entry,) for ordinal in range(70) for entry in index_module.entries_for_inventory(
+            project_id=PROJECT, mission_id=MISSION, revision_scope="current_at_cut", variant="root",
+            kind="evidence", owner_id=f"evidence.cache.{ordinal}", revision=1,
+            reference=f"evidence:evidence.cache.{ordinal}@1", payload_digest="b" * 64, origin_commit=1,
+        ))
+        with index_module._SortedEntries(chain.from_iterable(groups), integrity_error=IndexIntegrityError) as baseline:
+            expected = [(scope, item.key, item._canonical_bytes()) for scope, item in baseline.iter_entries()]
+            expected_groups = list(baseline.groups())
+        with _SourceFactoredSortedDiscriminator(iter(groups)) as candidate:
+            scratch = Path(candidate._directory.name)
+            self.assertEqual([(scope, item.key, item._canonical_bytes()) for scope, item in candidate.iter_entries()], expected)
+            self.assertEqual(list(candidate.groups()), expected_groups)
+            self.assertLessEqual(len(candidate._sources), 64)
+        self.assertFalse(scratch.exists())
+
+        def fail_group():
+            yield (first,)
+            raise RuntimeError("source stream interrupted")
+
+        for bad_groups, error in (
+            ([(first,), ((directory, replace(first[1], metadata={"integer": 2})),)], IndexIntegrityError),
+            ([(first, equal)], IndexIntegrityError),  # Mixed source scalar types cannot be factored together.
+            ([((directory, replace(posting, positions=(-1,))),)], ValueError),
+            (fail_group(), RuntimeError),
+        ):
+            with self.subTest(error=error):
+                paths = []
+                connect = sqlite3.connect
+
+                def capture_path(path):
+                    paths.append(Path(path).parent)
+                    return connect(path)
+
+                with mock.patch.object(sqlite3, "connect", side_effect=capture_path):
+                    with self.assertRaises(error):
+                        with _SourceFactoredSortedDiscriminator(bad_groups):
+                            self.fail("invalid source groups were accepted")
+                self.assertTrue(paths)
+                self.assertTrue(all(not path.exists() for path in paths))
+        with mock.patch.object(hashlib, "sha256", return_value=mock.Mock(hexdigest=lambda: "0" * 64)):
+            with self.assertRaisesRegex(IndexIntegrityError, "scratch source collision"):
+                with _SourceFactoredSortedDiscriminator([(first,), (equal,)]):
+                    self.fail("different source bodies shared a forced digest")
+
     def test_packed_factored_physical_cost_discriminator(self):
         """Small physical candidate comparison; no production-format selection."""
-        entries = []
-        field_payloads = set()
-        projected_bytes = 0
-        source_occurrences = 0
-        for ordinal in range(12):
-            for revision in (2, 10):
-                identity = f"evidence.physical.{ordinal:03}"
-                reference = f"evidence:{identity}@{revision}"
-                content = (
-                    f"Scoped source {ordinal}, revision {revision}. "
-                    + "The parent question survives; the conclusion requires the stated positive-rooted scale. " * 8
-                    + "Straße preserves casefold matching. abc--bcd--cde is not abcde. qualifiedneedle."
-                )
-                fields = {"content": content, "id": reference, "title": f"Conditional lemma {ordinal}",
-                          "relationships": '[{"kind":"context","identity":"parent","revision":2}]'}
-                payload_digest = hashlib.sha256(canonical_json_bytes(fields)).hexdigest()
-                source_occurrences += 1
-                field_payloads.update(value.encode("utf-8") for value in fields.values())
-                metadata = {"reference": {"kind": "evidence", "identity": identity,
-                                          "revision": revision, "payload_sha256": payload_digest},
-                            "selected_at_commit": revision, "retired_at_commit": None}
-                for scope in (("retained_history",) if revision == 2 else ("retained_history", "current_at_cut")):
-                    for variant in ("root", "delegated"):
-                        projected_bytes += sum(len(value.encode("utf-8")) for value in fields.values())
-                        entries.extend(index_module.entries_for_fields(
-                            project_id=PROJECT, mission_id=MISSION, revision_scope=scope,
-                            variant=variant, kind="evidence", owner_id=identity, revision=revision,
-                            reference=reference, payload_digest=payload_digest, origin_commit=revision,
-                            fields=fields, metadata=metadata,
-                        ))
-
-        def measure(action):
+        def measure(action, *, ingestion=False):
             metrics = {"hash_calls": 0, "hash_bytes": 0, "object_selects": 0}
             original_hash = hashlib.sha256
+            original_json = canonical_json_bytes
+            original_posting = index_module.Posting._canonical_bytes
+            original_validate = index_module._validate_posting_value
+            if ingestion:
+                metrics.update(canonical_json_calls=0, canonical_json_bytes=0,
+                               posting_validations=0, full_posting_canonical_calls=0)
 
             def counted_hash(raw=b"", **kwargs):
                 metrics["hash_calls"] += 1
                 metrics["hash_bytes"] += len(raw)
                 return original_hash(raw, **kwargs)
 
+            def counted_json(value):
+                raw = original_json(value)
+                metrics["canonical_json_calls"] += 1
+                metrics["canonical_json_bytes"] += len(raw)
+                return raw
+
+            def counted_posting(posting):
+                metrics["full_posting_canonical_calls"] += 1
+                return original_posting(posting)
+
+            def counted_validation(*args):
+                metrics["posting_validations"] += 1
+                return original_validate(*args)
+
             def count_statement(statement):
                 if (statement.upper().startswith("SELECT")
                         and ("owner_content_index_node" in statement or "packed_posting_experiment" in statement)):
                     metrics["object_selects"] += 1
 
-            self.connection.set_trace_callback(count_statement)
+            if not ingestion:
+                self.connection.set_trace_callback(count_statement)
             try:
-                with mock.patch.object(hashlib, "sha256", side_effect=counted_hash):
+                with ExitStack() as patches:
+                    patches.enter_context(mock.patch.object(hashlib, "sha256", new=counted_hash))
+                    if ingestion:
+                        patches.enter_context(mock.patch.object(index_module, "canonical_json_bytes", new=counted_json))
+                        patches.enter_context(mock.patch(__name__ + ".canonical_json_bytes", new=counted_json))
+                        patches.enter_context(mock.patch.object(index_module.Posting, "_canonical_bytes", new=counted_posting))
+                        patches.enter_context(mock.patch.object(index_module, "_validate_posting_value", new=counted_validation))
                     started = time.perf_counter()
                     result = action()
                     metrics["elapsed_seconds"] = time.perf_counter() - started
             finally:
-                self.connection.set_trace_callback(None)
+                if not ingestion:
+                    self.connection.set_trace_callback(None)
             return result, metrics
+
+        def project_fixture():
+            groups = []
+            field_payloads = set()
+            projected_bytes = 0
+            source_occurrences = 0
+            for ordinal in range(12):
+                for revision in (2, 10):
+                    identity = f"evidence.physical.{ordinal:03}"
+                    reference = f"evidence:{identity}@{revision}"
+                    content = (
+                        f"Scoped source {ordinal}, revision {revision}. "
+                        + "The parent question survives; the conclusion requires the stated positive-rooted scale. " * 8
+                        + "Straße preserves casefold matching. abc--bcd--cde is not abcde. qualifiedneedle."
+                    )
+                    fields = {"content": content, "id": reference, "title": f"Conditional lemma {ordinal}",
+                              "relationships": '[{"kind":"context","identity":"parent","revision":2}]'}
+                    payload_digest = hashlib.sha256(canonical_json_bytes(fields)).hexdigest()
+                    source_occurrences += 1
+                    field_payloads.update(value.encode("utf-8") for value in fields.values())
+                    metadata = {"reference": {"kind": "evidence", "identity": identity,
+                                              "revision": revision, "payload_sha256": payload_digest},
+                                "selected_at_commit": revision, "retired_at_commit": None}
+                    for scope in (("retained_history",) if revision == 2 else ("retained_history", "current_at_cut")):
+                        for variant in ("root", "delegated"):
+                            projected_bytes += sum(len(value.encode("utf-8")) for value in fields.values())
+                            groups.append(tuple(index_module.entries_for_fields(
+                                project_id=PROJECT, mission_id=MISSION, revision_scope=scope,
+                                variant=variant, kind="evidence", owner_id=identity, revision=revision,
+                                reference=reference, payload_digest=payload_digest, origin_commit=revision,
+                                fields=fields, metadata=metadata,
+                            )))
+            return groups, field_payloads, projected_bytes, source_occurrences
+
+        projected, projection = measure(project_fixture, ingestion=True)
+        groups, field_payloads, projected_bytes, source_occurrences = projected
+        entries = list(chain.from_iterable(groups))
+
+        def ingest(ordered, *, factored=False):
+            ordered.__enter__()
+            database = ordered._database()
+            row_bytes = database.execute(
+                "SELECT COALESCE(SUM(length(CAST(directory_json AS BLOB))+length(CAST(key_json AS BLOB))"
+                "+length(CAST(value_json AS BLOB))),0) FROM entries"
+            ).fetchone()[0]
+            source_count, source_bytes = (database.execute(
+                "SELECT COUNT(*),COALESCE(SUM(length(CAST(body AS BLOB))),0) FROM source_values"
+            ).fetchone() if factored else (0, 0))
+            return {"encoded_entry_bytes": row_bytes, "encoded_source_bytes": source_bytes,
+                    "source_records": source_count}
 
         def assert_relation(actual):
             # The expected stream comes from the independent source-derived
@@ -1286,12 +1524,20 @@ class OwnerContentIndexTests(unittest.TestCase):
                     self.assertEqual((wanted[0], wanted[1].key, wanted[1].to_mapping()),
                                      (observed[0], observed[1].key, observed[1].to_mapping()))
 
-        def build_baseline():
-            with index_module._SortedEntries(entries, integrity_error=IndexIntegrityError) as ordered:
-                return self._view().bootstrap(ordered)
+        def build_sorted(ordered, builder, sort_metrics, *, factored=False):
+            try:
+                sizes, measured = measure(lambda: ingest(ordered, factored=factored), ingestion=True)
+                sort_metrics.update(measured, **sizes)
+                return builder(ordered)
+            finally:
+                ordered.__exit__()
 
         self.connection.execute("BEGIN")
-        descriptor, baseline_build = measure(build_baseline)
+        baseline_sort = {}
+        descriptor, baseline_build = measure(lambda: build_sorted(
+            index_module._SortedEntries(entries, integrity_error=IndexIntegrityError),
+            self._view().bootstrap, baseline_sort,
+        ))
 
         def audit_baseline():
             actual = self._view(descriptor)
@@ -1304,11 +1550,10 @@ class OwnerContentIndexTests(unittest.TestCase):
         ).fetchone()
         packed = _PackedPostingDiscriminator(self.connection)
 
-        def build_packed():
-            with index_module._SortedEntries(entries, integrity_error=IndexIntegrityError) as ordered:
-                return packed.build(ordered)
-
-        root, packed_build = measure(build_packed)
+        packed_sort = {}
+        root, packed_build = measure(lambda: build_sorted(
+            index_module._SortedEntries(entries, integrity_error=IndexIntegrityError), packed.build, packed_sort,
+        ))
         _, packed_audit = measure(lambda: assert_relation(packed.iter_entries(root)))
         leaf, leaf_read = measure(lambda: packed.read_leaf(root, 0, 0))
         self.assertTrue(leaf)
@@ -1323,8 +1568,26 @@ class OwnerContentIndexTests(unittest.TestCase):
             "FROM packed_posting_experiment"
         ).fetchone()
         self.assertEqual(source_count, source_occurrences)
+        # Same empty destination and same physical builder: isolate the input
+        # staging change, not content-addressed reuse of the previous build.
+        self.connection.execute("DELETE FROM packed_posting_experiment")
+        factored_sort = {}
+        factored_root, factored_build = measure(lambda: build_sorted(
+            _SourceFactoredSortedDiscriminator(groups), packed.build, factored_sort, factored=True,
+        ))
+        self.assertEqual(factored_root, root)
+        _, factored_audit = measure(lambda: assert_relation(packed.iter_entries(factored_root)))
+        factored_leaf, factored_leaf_read = measure(lambda: packed.read_leaf(factored_root, 0, 0))
+        self.assertEqual([(scope, posting.to_mapping()) for scope, posting in factored_leaf],
+                         [(scope, posting.to_mapping()) for scope, posting in leaf])
+        self.assertEqual(self.connection.execute(
+            "SELECT COUNT(*),SUM(length(CAST(body AS BLOB))),SUM(kind='source'),"
+            "MAX(CASE WHEN kind='leaf' THEN length(CAST(body AS BLOB)) ELSE 0 END) "
+            "FROM packed_posting_experiment"
+        ).fetchone(), (packed_count, packed_bytes, source_count, max_leaf_bytes))
         shared = {
             "source_occurrences": source_occurrences,
+            "source_groups": len(groups),
             "authorized_projected_utf8_bytes": projected_bytes,
             "unique_field_payload_utf8_bytes": sum(map(len, field_payloads)),
             "logical_postings": len(entries),
@@ -1332,25 +1595,36 @@ class OwnerContentIndexTests(unittest.TestCase):
             "independent_relation_equal": 1,
             "substring_query_measured": 0, "incremental_update_measured": 0,
             "rss_measured": 0, "physical_io_measured": 0,
+            **{"projection_" + key: value for key, value in projection.items()},
         }
 
-        def result(variant, count, size, metadata, build, audit, **extra):
+        def result(variant, count, size, metadata, build, audit, sort, **extra):
             return {**shared, "variant": variant, "object_count": count,
                     "encoded_object_bytes": size, "metadata_object_count": metadata,
                     **{"build_" + key: value for key, value in build.items()},
-                    **{"audit_" + key: value for key, value in audit.items()}, **extra}
+                    **{"audit_" + key: value for key, value in audit.items()},
+                    **{"sort_" + key: value for key, value in sort.items()}, **extra}
 
         print("CUMULATIVE_INDEX_LAYOUT_CONTROL=" + json.dumps({
             "measurements": [
-                result(0, baseline_count, baseline_bytes, 0, baseline_build, baseline_audit,
+                result(0, baseline_count, baseline_bytes, 0, baseline_build, baseline_audit, baseline_sort,
                        leaf_target_bytes=0, exact_leaf_read_available=0),
-                result(1, packed_count, packed_bytes, source_count, packed_build, packed_audit,
+                result(1, packed_count, packed_bytes, source_count, packed_build, packed_audit, packed_sort,
                        leaf_target_bytes=packed.leaf_bytes, exact_leaf_read_available=1,
                        leaf_read_postings=len(leaf), max_leaf_encoded_bytes=max_leaf_bytes,
                        **{"leaf_read_" + key: value for key, value in leaf_read.items()}),
+                result(2, packed_count, packed_bytes, source_count, factored_build, factored_audit, factored_sort,
+                       leaf_target_bytes=packed.leaf_bytes, exact_leaf_read_available=1,
+                       leaf_read_postings=len(factored_leaf), max_leaf_encoded_bytes=max_leaf_bytes,
+                       **{"leaf_read_" + key: value for key, value in factored_leaf_read.items()}),
             ],
             "limits": [
-                "Variant 0 is the current AVL codec; variant 1 is a test-only packed/factored physical representation.",
+                "Variant 0 is the current AVL codec; variants 1 and 2 use identical test-only packed/factored objects with ordinary versus source-grouped factored scratch sorting.",
+                "Build time includes sorting, physical construction and scratch cleanup in all variants; sort is a nested phase, not additional elapsed time.",
+                "Projection is measured once, shared by all variants, and includes synthetic fixture setup; it is outside build time and retains entries_for_fields repeated full metadata encoding/validation.",
+                "Factored scratch reduces full-posting JSON encoding/storage, not per-posting validation or metadata comparisons; pre-grouped fixture sources do not prove arbitrary-history grouping cost.",
+                "Sort encoded bytes count JSON payload only, excluding tuple-sort keys and SQLite indexes/pages; no RSS or physical IO measurement is implied.",
+                "Instrumentation changed from the earlier comparison; compare variants within this run, not elapsed-time regressions across old and new runs.",
                 "Independent equality covers logical postings from synthetic projected fields, not real source custody.",
                 "The candidate authenticates a whole fixture directory manifest; it is not a production range index.",
                 "Leaf target bytes budget entry payload only; max_leaf_encoded_bytes includes the authenticated envelope.",
