@@ -190,6 +190,11 @@ class _PackedPostingDiscriminator:
         return digest
 
     def _load(self, digest, kind):
+        # Preserve the body-only fixture adapter; authentication and its byte
+        # extent have one owner, shared with the growing candidate's cache.
+        return self._load_record(digest, kind)[0]
+
+    def _load_record(self, digest, kind):
         row = self.connection.execute(
             "SELECT kind,body FROM packed_posting_experiment WHERE digest=?", (digest,),
         ).fetchone()
@@ -201,7 +206,7 @@ class _PackedPostingDiscriminator:
                 or body.get("profile") != PROFILE or raw.decode("utf-8") != row[1]
                 or hashlib.sha256(raw).hexdigest() != digest):
             raise IndexIntegrityError("experimental object authentication failed")
-        return body
+        return body, len(raw)
 
     def build(self, ordered):
         directories = []
@@ -391,6 +396,7 @@ class _MultiwayRangeDiscriminator:
 
     _OVERFLOW = ("overflow",)
     _SUMMARY = {"digest", "kind", "count", "first", "last", "height", "used_bytes"}
+    _VALIDATION_FLAG_BYTES = len(canonical_json_bytes({"basic": False, "children": False}))
 
     def __init__(self, packed, *, page_bytes=4096, position_mode="inline", inline_posting_leaves=False):
         self.packed, self.page_bytes = packed, page_bytes
@@ -464,17 +470,17 @@ class _MultiwayRangeDiscriminator:
         record = self._cached(key)
         if record is None:
             if digest in self._pending:
-                body = self._pending[digest][0]
+                body, raw, _references = self._pending[digest]
                 if body["kind"] != kind:
                     raise IndexIntegrityError("experimental staged kind differs")
+                size = len(raw)
             else:
-                body = self.packed._load(digest, kind)
+                body, size = self.packed._load_record(digest, kind)
             # One body/validation record, not separate object/node/False/True
             # entries. Charge both validation flags at their largest encoded
             # size; this is bounded encoded accounting, not a Python RSS claim.
             record = SimpleNamespace(body=body, basic=False, children=False,
-                cache_size=len(canonical_json_bytes(body))
-                    + len(canonical_json_bytes({"basic": False, "children": False})))
+                cache_size=size + self._VALIDATION_FLAG_BYTES)
             self._remember(key, record, record.cache_size)
         return record
 
@@ -1843,7 +1849,22 @@ class _OccurrenceRangeDiscriminator(_MultiwayRangeDiscriminator):
                 for selected, flag in (("current_at_cut", "current"), ("retained_history", "retained")):
                     if binding[flag]:
                         expected_row("inventory", identity + (selected,), {})
-                        self._inventory_at(roots, prepared, selected)
+                        # Ordinary traversal above already authenticated every
+                        # exact typed row and rejected duplicates. Reuse only
+                        # that audit-local row, not another tree point read or
+                        # a writer/expected-source value. Public/update reads
+                        # still use _inventory_at and authenticate their roots.
+                        directory = ("owner_inventory", owner[0], owner[1], selected, owner[2], owner[3])
+                        key = (owner[3], owner[4], identity[-1])
+                        inventory = scratch.execute("SELECT value_json FROM entries WHERE directory_sort=? AND posting_sort=?",
+                            (index_module._tuple_sort_key(directory), index_module._tuple_sort_key(key))).fetchone()
+                        if inventory is None:
+                            raise IndexIntegrityError("experimental occurrence inventory is absent")
+                        value = index_module.loads_strict_json_object(inventory[0])
+                        if not _SourceFactoredSortedDiscriminator._same_json(
+                                self._source_value(value, inventory=True), prepared.source):
+                            raise IndexIntegrityError("experimental source group mixes qualifications")
+                        del value, inventory
                         selections.append(selected)
                 yield prepared, tuple(selections)
                 if binding["current"]:
@@ -2060,7 +2081,12 @@ def _measure_layout(testcase, packed, ranges, action, *, classify=False):
     old_count, old_bytes = _layout_totals(connection)
     old_categories = _layout_categories(connection) if classify else {}
     metrics = {"hash_calls": 0, "hash_bytes": 0, "object_loads": 0, "object_selects": 0}
-    original_hash, original_load = hashlib.sha256, packed._load
+    original_hash, original_load = hashlib.sha256, packed._load_record
+    original_json = canonical_json_bytes
+    # This local helper alias excludes production Posting/source serializers.
+    # Time includes the canonical call only; the enclosing elapsed time also
+    # includes this optional counter's clock/call overhead, not just its work.
+    helper_json = {"calls": 0, "utf8_bytes": 0, "elapsed_seconds": 0.0}
     original_store, original_write = packed._store, ranges._write
     auth_categories = ("page_auth", "source_auth", "vector_auth")
     attribution = {
@@ -2073,6 +2099,16 @@ def _measure_layout(testcase, packed, ranges, action, *, classify=False):
     )
     seen = {name: set() for name in (*auth_categories, "object_encode")}
     hash_context = ["other"]
+
+    def json_bytes(value):
+        helper_json["calls"] += 1
+        started = time.perf_counter()
+        try:
+            raw = original_json(value)
+        finally:
+            helper_json["elapsed_seconds"] += time.perf_counter() - started
+        helper_json["utf8_bytes"] += len(raw)
+        return raw
 
     def digest(raw=b"", **kwargs):
         metrics["hash_calls"] += 1
@@ -2122,7 +2158,8 @@ def _measure_layout(testcase, packed, ranges, action, *, classify=False):
     connection.set_trace_callback(statement)
     try:
         with (mock.patch.object(hashlib, "sha256", new=digest),
-              mock.patch.object(packed, "_load", new=load),
+              mock.patch.object(packed, "_load_record", new=load),
+              mock.patch.object(sys.modules[__name__], "canonical_json_bytes", new=json_bytes),
               mock.patch.object(packed, "_store", new=store),
               mock.patch.object(ranges, "_write", new=write)):
             started = time.perf_counter()
@@ -2142,6 +2179,7 @@ def _measure_layout(testcase, packed, ranges, action, *, classify=False):
     encoded = attribution["object_encode"]
     testcase.assertEqual(encoded["hash_calls"], encoded["unique_digests"] + encoded["repeated_hashes"])
     metrics["attribution"] = attribution
+    metrics["helper_canonical_json"] = helper_json
     if classify:
         new_categories = _layout_categories(connection)
         categories = ("source", "directory", "posting", "overflow", "vector")
@@ -2270,7 +2308,8 @@ class OwnerContentIndexTests(unittest.TestCase):
         finally:
             connection.execute("ROLLBACK TO audit_scalar_fault")
             connection.execute("RELEASE audit_scalar_fault")
-        audit_read_only(root, early_close=True)
+        with mock.patch.object(experiment, "_inventory_at", side_effect=AssertionError("audit repeated inventory tree read")):
+            audit_read_only(root, early_close=True)
         original_occurrences = experiment._audit_occurrences
 
         def interrupted_occurrences(*args):
@@ -2348,19 +2387,21 @@ class OwnerContentIndexTests(unittest.TestCase):
                 connection.execute("ROLLBACK TO audit_position_fault")
                 connection.execute("RELEASE audit_position_fault")
 
-        for fault in ("inventory", "source", "scope"):
+        for fault in ("inventory", "inventory_qualification", "source", "scope"):
             connection.execute("SAVEPOINT audit_qualification_fault")
             try:
                 with experiment._operation():
                     roots = experiment._roots(root)
                     binding = experiment._get(roots["occurrences"], experiment._scope("occurrences"), identity)
-                    if fault == "inventory":
+                    if fault in {"inventory", "inventory_qualification"}:
                         inventory_directory = ("owner_inventory", *owner[:2], "current_at_cut", *owner[2:4])
                         inventory_posting = _MultiwayRangeDiscriminator.posting(
                             experiment, roots["ordinary"], inventory_directory, posting.key)
                         self.assertIsNotNone(inventory_posting)
+                        additions = () if fault == "inventory" else ((inventory_directory,
+                            replace(inventory_posting, metadata={**inventory_posting.metadata, "selected_at_commit": 999})),)
                         altered = _MultiwayRangeDiscriminator.replace_source(experiment, roots["ordinary"],
-                            ((inventory_directory, inventory_posting),), ())
+                            ((inventory_directory, inventory_posting),), additions)
                         change = {("ordinary",): (roots["ordinary"], altered)}
                     else:
                         if fault == "source":
@@ -2391,7 +2432,8 @@ class OwnerContentIndexTests(unittest.TestCase):
                 "equal_actual_duplicate_rejected": 1, "canonical_scalar_types_verified": 1,
                 "early_close_and_error_cleanup_verified": 1, "target_read_only_verified": 1,
                 "source_inventory_and_qualifications_verified": 1, "strict_source_positions_verified": 1,
-                "source_audit_avoids_lexical_posting_expansion": 1, "source_derivations_per_occurrence": len(derivations)}
+                "source_audit_avoids_lexical_posting_expansion": 1, "source_derivations_per_occurrence": len(derivations),
+                "audit_inventory_scratch_reuse_verified": 1}
 
     def _occurrence_comparison(self):
         from research_core import owner_content_access as access_module
@@ -4748,7 +4790,7 @@ class OwnerContentIndexTests(unittest.TestCase):
 
         initial_page_totals = totals()
         query_page_costs = []
-        with mock.patch.object(packed, "_load", wraps=packed._load) as load:
+        with mock.patch.object(packed, "_load_record", wraps=packed._load_record) as load:
             (first, more), metrics = measure(lambda: page_view.page(page_prefix, "abc", 3), selected=page_ranges)
             query_page_costs.append({"page_ordinal": 1, "returned_items": len(first), **metrics})
             self.assertEqual([posting.key for posting in first], page_expected[:3])
@@ -4938,7 +4980,34 @@ class OwnerContentIndexTests(unittest.TestCase):
             self.assertEqual((growth._cache, growth._pending, growth._depth, growth._cache_bytes), ({}, {}, 0, 0))
 
         root_cache_key = ("object", expanded["digest"], expanded["kind"])
-        with mock.patch.object(packed, "_load", wraps=packed._load) as load, growth._operation():
+        persisted_bytes = self.connection.execute(
+            "SELECT length(CAST(body AS BLOB)) FROM packed_posting_experiment WHERE digest=?",
+            (expanded["digest"],)).fetchone()[0]
+        # Cache accounting must reuse the exact canonical bytes authenticated by
+        # the one read primitive. It must not serialize that body a second time.
+        with mock.patch.object(sys.modules[__name__], "canonical_json_bytes", wraps=canonical_json_bytes) as encoded, growth._operation():
+            loaded = growth._object(expanded["digest"], expanded["kind"])
+            self.assertEqual(encoded.call_count, 1)
+            self.assertIs(growth._object(expanded["digest"], expanded["kind"]), loaded)
+            self.assertEqual(encoded.call_count, 1)
+            self.assertIs(type(loaded.body), dict)
+            self.assertEqual(loaded.cache_size, persisted_bytes + growth._VALIDATION_FLAG_BYTES)
+            self.assertEqual(growth._cache_bytes, loaded.cache_size)
+        growth_closed()
+        self.assertEqual(packed._load(expanded["digest"], expanded["kind"]), loaded.body)
+        with growth._operation():
+            staged = growth._write("range-source", value={"inline": {"qualification": "Straße Σ"}})
+            body, raw, _references = growth._pending[staged]
+            with mock.patch.object(sys.modules[__name__], "canonical_json_bytes",
+                    side_effect=AssertionError("staged body was serialized again for cache accounting")):
+                staged_record = growth._object(staged, "range-source")
+                self.assertIs(staged_record.body, body)
+                self.assertEqual(staged_record.cache_size, len(raw) + growth._VALIDATION_FLAG_BYTES)
+                self.assertEqual(growth._cache_bytes, staged_record.cache_size)
+                with self.assertRaisesRegex(IndexIntegrityError, "staged kind differs"):
+                    growth._object(staged, "range-cell")
+        growth_closed()
+        with mock.patch.object(packed, "_load_record", wraps=packed._load_record) as load, growth._operation():
             body = growth._node(expanded, growth_scope, children=False)
             record = growth._cache[root_cache_key][0]
             self.assertTrue(record.basic)
@@ -4994,7 +5063,7 @@ class OwnerContentIndexTests(unittest.TestCase):
         # The existing 96-posting/oversized-value graph exceeds 128 distinct
         # authenticated objects. Eviction must discard proof flags as well as
         # the body; retaining them elsewhere would be another unbounded cache.
-        with mock.patch.object(packed, "_load", wraps=packed._load) as load, growth._operation():
+        with mock.patch.object(packed, "_load_record", wraps=packed._load_record) as load, growth._operation():
             growth._node(expanded, growth_scope, children=False)
             prior = growth._cache[root_cache_key][0]
             for item_key, value in growth._items(expanded, growth_scope):
@@ -5741,8 +5810,8 @@ class OwnerContentIndexTests(unittest.TestCase):
             "Point, negative and successor reads authenticate routed cells and direct child summaries; complete source relation and old roots are separately compared.",
             "Outward Posting validation and source-qualified meaning remain exact. Compact bounds precede expansion. Writers keep small leaves inline; readers accept equivalent authenticated overflow within the same decoded scope/count/order/byte bound, and equivalent absolute vectors without optimality proof. Source preimages check typed offsets, not encoded equality. Positions still materialize. Custody, public queries, migration and production atomicity remain unqualified.",
             "New encoded bytes count retained object JSON, not SQLite pages/WAL, scratch, physical IO or RSS; single-run instrumentation affects elapsed time.",
-            "Object loads count authenticated persisted decodes; SELECTs also include collision probes, not scratch SQL. Page/source/vector authentication has unique/repeated digest and hash counters. Vector overflow reads remain page loads; full per-membership validation is preserved on cache hits.",
-            "Object-encoding hashes include transient candidate pages and already-existing content, not just newly persisted objects. Other hashes include overflow payload digests. Attribution sets/wrappers add instrumentation cost; compare within this run, not timing against earlier controls.",
+            "Object loads count authenticated persisted decodes; SELECTs include collision probes, not scratch SQL. Page/source/vector authentication retains digest/hash counters. helper_canonical_json counts calls/UTF-8 bytes/time through this test helper's serializer alias only, excluding production Posting/source serializers. Cache hits still validate full memberships; vector overflow remains page loads.",
+            "Object-encoding hashes include transient candidate pages and already-existing content, not just newly persisted objects. Other hashes include overflow payload digests. Attribution sets and canonical timer wrappers add instrumentation cost; compare within this run, not timing against earlier controls.",
         ]}, sort_keys=True), flush=True)
 
     def test_packed_factored_candidate_rejects_auth_range_count_and_order_corruption(self):
@@ -5758,7 +5827,7 @@ class OwnerContentIndexTests(unittest.TestCase):
         self.assertEqual([(scope, posting.key, posting.to_mapping())
                           for scope, posting in packed.iter_entries(root)], expected)
         self.assertTrue(expected)
-        for defect in ("missing", "hash", "scope", "range", "count", "order", "positions", "source"):
+        for defect in ("missing", "hash", "canonical", "kind", "domain", "profile", "scope", "range", "count", "order", "positions", "source"):
             with self.subTest(defect=defect):
                 self.connection.execute("SAVEPOINT corruption")
                 try:
@@ -5776,6 +5845,23 @@ class OwnerContentIndexTests(unittest.TestCase):
                         self.connection.execute("DELETE FROM packed_posting_experiment WHERE digest=?", (summary["digest"],))
                     elif defect == "hash":
                         self.connection.execute("UPDATE packed_posting_experiment SET body='{}' WHERE digest=?", (summary["digest"],))
+                    elif defect == "canonical":
+                        # Same decoded body and digest, but different stored
+                        # bytes: the shared primitive must reject that extent.
+                        self.connection.execute("UPDATE packed_posting_experiment SET body=? WHERE digest=?",
+                            (json.dumps(leaf, indent=2), summary["digest"]))
+                    elif defect == "kind":
+                        self.connection.execute("UPDATE packed_posting_experiment SET kind='source' WHERE digest=?",
+                            (summary["digest"],))
+                    elif defect in {"domain", "profile"}:
+                        leaf[defect] = "wrong"
+                        raw = canonical_json_bytes(leaf)
+                        summary["digest"] = hashlib.sha256(raw).hexdigest()
+                        self.connection.execute("INSERT INTO packed_posting_experiment VALUES (?,?,?)",
+                            (summary["digest"], "leaf", raw.decode("utf-8")))
+                        changed_root = packed._store("manifest", **{
+                            key: value for key, value in manifest.items() if key not in {"domain", "profile", "kind"}
+                        })
                     elif defect == "source":
                         self.connection.execute("UPDATE packed_posting_experiment SET body='{}' WHERE digest=?", (leaf["entries"][0]["source"],))
                     else:

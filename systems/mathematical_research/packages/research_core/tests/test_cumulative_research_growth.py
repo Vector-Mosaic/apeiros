@@ -588,7 +588,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
     def _compare_retained_source_layouts(self, before_inventory, after_inventory, before_cut, after_cut,
                                         *, continuations=(), multiway_only=False, progress=None,
                                         position_mode=None, selected_queries=None, position_census=False,
-                                        inline_posting_leaves=False, occurrence_factoring=False):
+                                        inline_posting_leaves=False, occurrence_factoring=False, query_page_size=3):
         """Existing physical experiments over explicitly supplied source cuts.
 
         Immutable source inventories are shared inputs, never index-derived
@@ -741,25 +741,28 @@ class IndexDevelopmentControlTests(unittest.TestCase):
             )
             return count
 
-        def query_sources(inventory, scope, variant):
+        def query_sources(inventory, scope, variant, kind="context"):
             return {
                 (source.kind, source.identity, source.revision): source
                 for source_scope, source in inventory
-                if source_scope == scope and source.kind == "context" and variant in source.fields
+                if source_scope == scope and source.kind == kind and variant in source.fields
             }
 
-        def query(layout, root, sources, cut, query_text, *, scope="current_at_cut", variant="root"):
+        def query(layout, root, sources, cut, query_text, *, scope="current_at_cut", variant="root",
+                  kind="context", field="content", after=None):
             view = layout_fixture._LayoutSearchDiscriminator(layout, root)
-            prefix = ("lexical", "project.rh", "mission.1", scope, variant, "context", "content")
-            found, cursor, page_count = [], None, 0
+            prefix = ("lexical", "project.rh", "mission.1", scope, variant, kind, field)
+            found, cursor, page_count = [], after, 0
             while True:
-                page, more = view.page(prefix, query_text, 3, after=cursor, origin_commit_at_most=cut)
+                page, more = view.page(prefix, query_text, query_page_size, after=cursor, origin_commit_at_most=cut)
                 if isinstance(layout, layout_fixture._MultiwayRangeDiscriminator):
                     self.assertEqual((layout._depth, layout._cache, layout._pending, layout._cache_bytes), (0, {}, {}, 0))
                 page_count += 1
                 for posting in page:
                     source = sources[posting.key]
-                    self.assertIn(query_text.casefold(), source.fields[variant]["content"].casefold())
+                    self.assertIn(query_text.casefold(), source.fields[variant][field].casefold())
+                    self.assertLessEqual(posting.origin_commit, cut)
+                    self.assertTrue(cursor is None or posting.key > cursor)
                     self.assertEqual((posting.reference, posting.payload_digest, posting.origin_commit),
                                      (source.handle, source.payload_digest, source.origin_commit))
                     self.assertEqual(posting.source_origin_commit,
@@ -830,7 +833,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                         "journal_file_bytes": Path(str(target_path) + "-journal").stat().st_size
                             if Path(str(target_path) + "-journal").exists() else 0}
 
-            def affected_page_counts(body, counts):
+            def affected_page_counts(body, counts, *, encoded_bytes=None):
                 # Whole encoded pages can contain both owners. Do not charge
                 # their entire byte cost to either logical membership subset.
                 category = "structural_source_overflow"
@@ -843,7 +846,8 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                     counts["unrelated_owner_memberships"] += unrelated
                     category = "mixed" if affected and unrelated else "affected_only" if affected else "unrelated_only"
                 counts[category + "_objects"] += 1
-                counts[category + "_encoded_bytes"] += len(canonical_json_bytes(body))
+                counts[category + "_encoded_bytes"] += (len(canonical_json_bytes(body))
+                    if encoded_bytes is None else encoded_bytes)
 
             def measure_update(layout, root, delta):
                 def apply_delta():
@@ -857,12 +861,12 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 loaded, persisted = Counter(), Counter()
 
                 def update():
-                    original_load = packed._load
+                    original_load = packed._load_record
                     def observed_load(digest, kind):
-                        body = original_load(digest, kind)
-                        affected_page_counts(body, loaded)
-                        return body
-                    with mock.patch.object(packed, "_load", new=observed_load):
+                        record = original_load(digest, kind)
+                        affected_page_counts(record[0], loaded, encoded_bytes=record[1])
+                        return record
+                    with mock.patch.object(packed, "_load_record", new=observed_load):
                         return apply_delta()
 
                 changed, costs = measure(update, classify=True)
@@ -1011,13 +1015,18 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                                     in old_roots + [(latest_root, latest_inventory, latest_cut, latest_count)]}
                     self.assertEqual(len({case[0] for case in query_cases}), len(query_cases))
                     report(10, 0, query_total)
-                    for query_number, (name, text, selected_scope, projection, selected_cut) in enumerate(query_cases, 1):
+                    for query_number, case in enumerate(query_cases, 1):
+                        self.assertIn(len(case), (5, 8))
+                        name, text, selected_scope, projection, selected_cut = case[:5]
+                        kind, field, after = ("context", "content", None) if len(case) == 5 else case[5:]
                         selected_root, selected_inventory = roots_by_cut[selected_cut]
-                        sources = query_sources(selected_inventory, selected_scope, projection)
+                        sources = query_sources(selected_inventory, selected_scope, projection, kind)
                         expected = sorted(key for key, source in sources.items()
-                                          if text.casefold() in source.fields[projection]["content"].casefold())
+                                          if text.casefold() in source.fields[projection][field].casefold()
+                                          and source.origin_commit <= selected_cut
+                                          and (after is None or key > after))
                         result, work = measure(lambda: query(layout, selected_root, sources, selected_cut,
-                            text, scope=selected_scope, variant=projection))
+                            text, scope=selected_scope, variant=projection, kind=kind, field=field, after=after))
                         self.assertEqual(result.pop("keys"), expected)
                         self.assertEqual(work["physical"]["new_objects"], 0)
                         self.assertEqual(work["physical"]["new_encoded_bytes"], 0)
@@ -2170,6 +2179,215 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
     def test_small_owner_occurrence_factoring_comparison(self):
         """One occurrence-only history-density rung; eight owners and four cuts."""
         self._projected_population_comparison(occurrence_control=True)
+
+    def _capture_population_comparison(self, owners):
+        """One small-metadata population recipe, selected at either fixed size."""
+        self.assertIn(owners, (128, 1024))
+        started = time.perf_counter()
+        cuts = tuple(32 * owners + offset for offset in (0, 7, 13, 29))
+        batch = tuple(range(1, 17))
+
+        def prepare_sources():
+            captures, custody, histories = {}, {}, {}
+            for owner in range(owners):
+                observation = f"observation.capture-population.{owner:04d}"
+                identity = canonical_raw_capture_id(project_id="project.rh", capture_kind="output",
+                                                    observation_id=observation)
+                rare = " rarecapture Straße İ" if owner == owners - 1 else ""
+                capture = {
+                    "capture_id": identity, "project_id": "project.rh", "mission_id": "mission.1",
+                    "executive_epoch_id": None if owner % 4 == 0 else f"epoch.capture-population.{owner // 4:04d}",
+                    "capture_kind": "output", "observation_id": observation,
+                    "assignment_id": f"sharedcapture assignment.{owner:04d}{rare}",
+                    "provenance": {"parent_thread_id": f"thread.parent.{owner // 4:04d}",
+                                   "child_thread_id": f"thread.child.{owner:04d}"},
+                    "completion": {"state": "completed"},
+                    "artifacts": [{"ordinal": 0, "role": "output",
+                        "logical_name": f"sharedartifact note.{owner:04d}" + (" rareartifact" if rare else ""),
+                        "blob_sha256": hashlib.sha256(observation.encode("ascii")).hexdigest()}],
+                }
+                captures[owner] = capture
+                origin = 32 * owner + 2
+                custody[owner] = access_module.capture_source_projections(
+                    project_id="project.rh", capture=capture, origin_commit=origin)
+                self.assertEqual([(source.kind, source.revision) for source in custody[owner]],
+                                 [("capture", 0), ("capture-artifact", 0)])
+                self.assertEqual(deep_thaw(custody[owner][0].document), capture)
+                self.assertEqual(deep_thaw(custody[owner][1].document),
+                                 {"capture_id": identity, "artifact": capture["artifacts"][0]})
+                histories[owner] = []
+
+            def root_source(owner, occurrence, *, pending):
+                capture = captures[owner]
+                origin = custody[owner][0].origin_commit
+                descriptor = capture_module.build_capture_descriptor({
+                    "capture_id": capture["capture_id"], "record": capture,
+                    "origin_project_commit": origin, "terminal": None,
+                    "artifacts": [{**capture["artifacts"][0], "pending": pending}],
+                }, checkpoint=None)
+                sources = access_module.capture_source_projections(project_id="project.rh", capture=capture,
+                    origin_commit=origin, root_descriptor=descriptor, projection_commit=occurrence)
+                self.assertEqual((sources[0], sources[2]), custody[owner])
+                selected = sources[1]
+                self.assertEqual((selected.source_origin_commit, selected.origin_commit, selected.revision),
+                                 (origin, occurrence, occurrence))
+                self.assertEqual(selected.reference["revision"], 0)
+                self.assertEqual(selected.payload_digest, custody[owner][0].payload_digest)
+                self.assertEqual(deep_thaw(selected.document), capture)
+                self.assertEqual(deep_thaw(selected.inventory_metadata), {"capture_descriptor": descriptor})
+                self.assertEqual(descriptor["origin_epoch_state"],
+                                 "unbound_to_epoch" if capture["executive_epoch_id"] is None else "epoch_not_terminal")
+                return selected
+
+            for owner in range(owners):
+                origin = custody[owner][0].origin_commit
+                count = 6 if owner % 8 == 7 else 2
+                histories[owner].extend(root_source(owner, origin + 1 + 4 * ordinal, pending=bool(ordinal % 2))
+                                        for ordinal in range(count))
+                self.assertEqual(histories[owner][-1].inventory_metadata["capture_descriptor"]["pending_state"],
+                                 "current_pending")
+            initial_root_occurrences = owners * 2 + (owners // 8) * 4
+            self.assertEqual(sum(map(len, histories.values())), initial_root_occurrences)
+            inventories, summaries = [], []
+
+            def retain_cut(cut):
+                current = tuple(source for owner in range(owners)
+                                for source in (*custody[owner], histories[owner][-1]))
+                retained = tuple(source for owner in range(owners)
+                                 for source in (*custody[owner], *histories[owner]))
+                inventory = tuple((scope, source) for scope, sources in (
+                    ("retained_history", retained), ("current_at_cut", current)) for source in sources)
+                totals, maximum = Counter(), Counter()
+                for scope, source in inventory:
+                    self.assertLessEqual(source.origin_commit, cut)
+                    self.assertIsNone(source.selected_at_commit)
+                    self.assertIsNone(source.retired_at_commit)
+                    for variant, fields in source.fields.items():
+                        self.assertEqual(set(fields), set(projection_module.PROJECTION_FIELDS[variant][source.kind]))
+                        totals[scope + "_projections"] += 1
+                        for text in fields.values():
+                            size = len(text.encode("utf-8"))
+                            totals[scope + "_projected_utf8_bytes"] += size
+                            totals[scope + "_field_codepoints"] += len(text)
+                            totals[scope + "_casefold_field_codepoints"] += len(text.casefold())
+                            maximum["field_utf8_bytes"] = max(maximum["field_utf8_bytes"], size)
+                self.assertEqual(len(current), owners * 3)
+                self.assertEqual(len({(source.kind, source.identity, tuple(source.fields)) for source in current}), owners * 3)
+                inventories.append(inventory)
+                summaries.append({"source_cut": cut, "current_sources": len(current), "retained_sources": len(retained),
+                    "retained_root_occurrences": sum(map(len, histories.values())),
+                    "max_root_occurrences_per_capture": max(map(len, histories.values())),
+                    "largest_field_utf8_bytes": maximum["field_utf8_bytes"], **totals,
+                    "current_and_retained_projected_utf8_bytes": sum(
+                        totals[scope + "_projected_utf8_bytes"] for scope in ("current_at_cut", "retained_history"))})
+
+            retain_cut(cuts[0])
+            for cut, affected, pending in ((cuts[1], (0,), False), (cuts[2], batch, False), (cuts[3], (0,), True)):
+                previous = {owner: histories[owner][-1] for owner in range(owners)}
+                for owner in affected:
+                    source = root_source(owner, cut, pending=pending)
+                    self.assertNotEqual(source.fields, previous[owner].fields)
+                    histories[owner].append(source)
+                for owner in set(range(owners)) - set(affected):
+                    self.assertIs(histories[owner][-1], previous[owner])
+                retain_cut(cut)
+            self.assertEqual(histories[0][-1].fields, histories[0][1].fields)
+            self.assertEqual([summary["retained_root_occurrences"] for summary in summaries],
+                             [initial_root_occurrences + extra for extra in (0, 1, 17, 18)])
+            self.assertEqual(summaries[0]["retained_sources"], owners * 2 + initial_root_occurrences)
+            self.assertEqual(sum(summary["current_sources"] for summary in summaries), owners * 12)
+            initial_roots = sorted((source.identity, source.revision) for scope, source in inventories[0]
+                                   if scope == "current_at_cut" and "root" in source.fields)
+            tail_identity, _tail_revision = initial_roots[-1]
+            prior_identity, prior_revision = initial_roots[-2]
+            retained_tail = sorted(source.revision for scope, source in inventories[0]
+                                   if scope == "retained_history" and "root" in source.fields and source.identity == tail_identity)
+            return tuple(inventories), summaries, ("capture", prior_identity, prior_revision), (
+                "capture", tail_identity, retained_tail[-2])
+
+        self._report_fixture_progress(0, 0, 1)
+        (inventories, summaries, current_after, retained_after), source_work = self._phase(prepare_sources)
+        self._report_fixture_progress(0, 1, 1)
+        # Five existing fields identify the exact cut/scope/variant; the extra
+        # three select kind, field and keyset cursor without changing old callers.
+        query_cases = (
+            ("current_common", "sharedcapture", "current_at_cut", "root", cuts[0], "capture", "title", None),
+            ("retained_common", "sharedcapture", "retained_history", "root", cuts[0], "capture", "title", None),
+            ("current_rare", "rarecapture", "current_at_cut", "root", cuts[0], "capture", "title", None),
+            ("retained_rare", "rarecapture", "retained_history", "root", cuts[0], "capture", "title", None),
+            ("absent", "missing-capture-population-needle", "retained_history", "root", cuts[3], "capture", "content", None),
+            ("unicode_casefold", "STRASSE", "current_at_cut", "root", cuts[0], "capture", "title", None),
+            ("unicode_short", "İ", "current_at_cut", "root", cuts[0], "capture", "title", None),
+            ("current_tail", "sharedcapture", "current_at_cut", "root", cuts[0], "capture", "title", current_after),
+            ("retained_tail", "sharedcapture", "retained_history", "root", cuts[0], "capture", "title", retained_after),
+            ("delegated_current", "sharedcapture", "current_at_cut", "delegated", cuts[3], "capture", "content", None),
+            ("delegated_retained", "sharedcapture", "retained_history", "delegated", cuts[3], "capture", "content", None),
+            ("artifact_current", "sharedartifact", "current_at_cut", "delegated", cuts[3], "capture-artifact", "title", None),
+            ("artifact_retained_rare", "rareartifact", "retained_history", "delegated", cuts[3], "capture-artifact", "content", None),
+            ("single_changed", "fully_covered", "current_at_cut", "root", cuts[1], "capture", "content", None),
+            ("batch_changed", "fully_covered", "current_at_cut", "root", cuts[2], "capture", "content", None),
+            ("reappeared_current", "current_pending", "current_at_cut", "root", cuts[3], "capture", "content", None),
+            ("original_root_pending", "current_pending", "current_at_cut", "root", cuts[0], "capture", "content", None),
+            ("retained_covered", "fully_covered", "retained_history", "root", cuts[3], "capture", "content", None),
+        )
+        self.assertEqual(len(query_cases), 18)
+        comparison_started = time.perf_counter()
+        layouts, preparation = self._compare_retained_source_layouts(inventories[0], inventories[1], *cuts[:2],
+            continuations=tuple(zip(cuts[2:], inventories[2:])), position_mode="oversized_compact",
+            selected_queries=query_cases, occurrence_factoring=True, query_page_size=25,
+            progress=lambda phase, completed, total: self._report_fixture_progress(phase - 5, completed, total))
+        comparison_elapsed = time.perf_counter() - comparison_started
+        self.assertEqual(len(layouts), 1)
+        row = layouts[0]
+        self.assertEqual(row["variant"], 6)
+        self.assertEqual([audit["source_cut"] for audit in row["post_update_cut_audits"]], list(cuts))
+        wanted_counts = {"current_common": owners, "retained_common": summaries[0]["retained_root_occurrences"],
+            "current_rare": 1, "retained_rare": 6, "absent": 0, "unicode_casefold": 1, "unicode_short": 1,
+            "current_tail": 1, "retained_tail": 1, "delegated_current": owners, "delegated_retained": owners,
+            "artifact_current": owners, "artifact_retained_rare": 1, "single_changed": 1, "batch_changed": 17,
+            "reappeared_current": owners - 16, "original_root_pending": owners,
+            "retained_covered": summaries[0]["retained_root_occurrences"] // 2 + 17}
+        self.assertEqual({name: values["returned_items"] for name, values in row["queries"].items()}, wanted_counts)
+        for values in row["queries"].values():
+            self.assertEqual(values["pages"], max(1, (values["returned_items"] + 24) // 25))
+        updates = [row["phases"]["update"]] + [item["update"] for item in row["successive_updates"]]
+        comparison = {"variant": 6, "total_comparison_elapsed_seconds": comparison_elapsed,
+            "build_elapsed_seconds": row["phases"]["build"]["physical"]["elapsed_seconds"],
+            "all_updates_elapsed_seconds": sum(item["physical"]["elapsed_seconds"] for item in updates),
+            "all_queries_elapsed_seconds": sum(item["physical"]["elapsed_seconds"] for item in row["queries"].values()),
+            "all_audits_elapsed_seconds": sum(item["audit"]["physical"]["elapsed_seconds"] for item in row["post_update_cut_audits"]),
+            "all_updates_new_encoded_bytes": sum(item["physical"]["new_encoded_bytes"] for item in updates),
+            "final_retained_encoded_bytes": row["successive_updates"][-1]["extent"]["encoded_bytes"]}
+        prefix = {128: "CUMULATIVE_CAPTURE_128_CONTROL", 1024: "CUMULATIVE_CAPTURE_1024_CONTROL"}[owners]
+        print(prefix + "=" + json.dumps({"measurements": [{
+            "capture_owners": owners, "artifact_owners": owners, "initial_two_occurrence_owners": owners * 7 // 8,
+            "initial_six_occurrence_owners": owners // 8, "batch_changed_captures": len(batch),
+            "updates": 3, "source_cuts": summaries, "query_cases": 18, "query_page_size": 25,
+            "fixture_phase_events": 1, "comparison_baseline_available": 0, "store_setup_performed": 0,
+            "temporary_directory_setup": self.setup_work, "source_projection_preparation": source_work,
+            "initial_delta_preparation": preparation, "experimental_layouts": layouts,
+            "comparison_observations": [comparison], "total_elapsed_seconds": time.perf_counter() - started,
+        }], "limits": [
+            "Separately selected128/1024-Capture synthetic population controls share one recipe; neither runs automatically with the other or full qualification. Raw unittest discovery includes both.",
+            "Real canonical Capture identities, descriptor renderer and source projectors derive fields. Synthetic custody/coverage cuts are not authenticated Store history, retained scientific material or production grants.",
+            "Seven-eighths of Captures start with two gapped root occurrences; one-eighth with six. Each has one immutable delegated custody source and one artifact source in each scope, not repeated artifact revisions.",
+            "Metadata templates repeat; numeric/hashes distinguish identities but do not establish prose diversity or match actual corpus bytes. Actual projected UTF8/codepoint/casefold extents and largest field are measured.",
+            "No Store/index migration, source artifact-byte read, provider call, checkpoint or database copy occurs. Root descriptor metadata and delegated raw-body-withheld metadata are not artifact content.",
+            "Only candidate6 is measured. Single Capture, fixed16-other-Capture batch and first Capture reappearance preserve exact source digest/custody origin and both scopes; no comparison ratio or production format selection.",
+            "One build and three source-delta updates retain four roots, each independently source-audited after all writes. Fresh source derivation is not a builder-prepared index oracle.",
+            "Eighteen lexical queries specify kind/field/variant/cut and optional keyset cursor, then exhaust advancing25-item pages. This is not typed Mission/Epoch/kind membership. Root occurrences and delegated revision0 remain distinct; full references/qualifications and original roots are asserted.",
+            "Source deltas are candidate inputs; expanded Posting diagnostics follow measured updates and remain separately timed in total fixture cost. They are not free preparation or a replacement audit.",
+            "Encoded extents are experimental JSON in uncommitted savepoints, not durable Store/WAL growth. Transient encode hashes are not persisted writes; legacy attribution category names do not classify every occurrence role.",
+            "Process RSS is lifetime high water, not phase allocation. Fixture source inventories, one field map and decoded vectors remain materialized; bounded pages/cache do not establish bounded whole-process memory.",
+            "Reused-target SQL/VM counters omit that existing connection; physical object counters cover it. Instrumented timings and OS cache effects are diagnostic, not an SLO or guaranteed scaling law.",
+            "Six progress phases count source preparation, delta, build, three updates, four audits and eighteen query cases, not index nodes remaining or ETA. Source preparation includes source-oracle assertions and extent accounting.",
+        ]}, sort_keys=True), flush=True)
+
+    def test_128_capture_occurrence_population(self):
+        self._capture_population_comparison(128)
+
+    def test_1024_capture_occurrence_population(self):
+        self._capture_population_comparison(1024)
 
     def test_single_1mib_context_occurrence_comparison(self):
         """One explicit development rung; raw unittest discovery includes it."""
