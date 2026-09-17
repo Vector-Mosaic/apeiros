@@ -2878,16 +2878,19 @@ class OwnerContentIndexTests(unittest.TestCase):
                     connection.execute("SAVEPOINT source_update_failure")
                     try:
                         stored_before = connection.total_changes
-                        original_store = packed._store
+                        class InterruptedUpdateConnection:
+                            def __getattr__(self, name):
+                                return getattr(connection, name)
 
-                        def interrupted_update_store(kind, **payload):
-                            digest = original_store(kind, **payload)
-                            if connection.total_changes > stored_before:
-                                raise RuntimeError("injected source-update persistence failure")
-                            return digest
+                            def execute(self, statement, *args, **kwargs):
+                                cursor = connection.execute(statement, *args, **kwargs)
+                                if (statement.startswith("INSERT INTO packed_posting_experiment ")
+                                        and connection.total_changes > stored_before):
+                                    raise RuntimeError("injected source-update persistence failure")
+                                return cursor
 
                         failed_source = source(3, 41, current[3].fields["root"]["content"] + " failure sentinel")
-                        with mock.patch.object(packed, "_store", new=interrupted_update_store):
+                        with mock.patch.object(packed, "connection", new=InterruptedUpdateConnection()):
                             with self.assertRaisesRegex(RuntimeError, "source-update persistence"):
                                 experiment.replace_source(root, OwnerContentDelta(removed_current=(current[3],),
                                     added_current=(failed_source,), added_retained=(failed_source,)))
