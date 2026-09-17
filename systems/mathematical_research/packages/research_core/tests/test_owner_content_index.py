@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import base64
 import json
 import sqlite3
 import sys
@@ -8,7 +9,8 @@ import time
 import unittest
 from collections import OrderedDict
 from collections.abc import Mapping
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from bisect import bisect_right
 from itertools import chain, zip_longest
 from dataclasses import replace
 from enum import Enum
@@ -332,194 +334,389 @@ class _PackedPostingDiscriminator:
         return tuple(self._leaf_entries(directory, directory["leaves"][leaf_ordinal], OrderedDict()))
 
 
-class _FixedRangeDiscriminator:
-    """Fixture-only immutable range cells with fixed fences, not a B-tree engine.
+class _MultiwayRangeDiscriminator:
+    """Test-only byte-packed, growing COW pages; not a production codec.
 
-    Replacement coalesces the touched paths. No split/merge/rebalancing is
-    implemented: an oversized cell is explicitly unsupported, never truncated.
-    Build and changes may materialize this small fixture, not arbitrary history.
+    Operation-local reuse is bounded by count and encoded bytes. The fixture
+    builder and explicit delta still materialize small inputs/new objects.
+    Large VALUES use authenticated chunk trees; oversized routing KEYS are not
+    qualified here. Only reachable staged objects are written to SQLite.
     """
 
-    def __init__(self, packed, *, cell_entries=4, max_cell_bytes=65536):
-        self.packed = packed
-        self.cell_entries = cell_entries
-        self.max_cell_bytes = max_cell_bytes
+    _OVERFLOW = ("overflow",)
+    _SUMMARY = {"digest", "kind", "count", "first", "last", "height", "used_bytes"}
 
-    def _seal(self, scope, *, entries=None, pivot=None, children=None):
-        if entries is not None:
-            count = len(entries)
-            first, last = (entries[0]["key"], entries[-1]["key"]) if entries else (None, None)
-            payload = {"entries": entries}
-            if len(canonical_json_bytes(entries)) > self.max_cell_bytes:
-                raise ValueError("experimental fixed cell overflow is unsupported")
-        else:
-            count = sum(child["count"] for child in children)
-            live = [child for child in children if child["count"]]
-            first, last = (live[0]["first"], live[-1]["last"]) if live else (None, None)
-            payload = {"pivot": list(pivot), "children": children}
-        kind = "range-cell" if entries is not None else "range-branch"
-        digest = self.packed._store(kind, scope=list(scope), count=count, first=first, last=last, **payload)
-        return {"digest": digest, "kind": kind, "count": count, "first": first, "last": last}
+    def __init__(self, packed, *, page_bytes=4096):
+        self.packed, self.page_bytes = packed, page_bytes
+        self._depth = 0
+        self._cache, self._pending = OrderedDict(), {}
+        self._cache_bytes = 0
+        self.cache_items_limit, self.cache_bytes_limit = 128, 2 * 1024 * 1024
+        self.peak_cache_items = self.peak_cache_bytes = 0
 
-    def _tree(self, scope, items):
-        if len(items) <= self.cell_entries:
-            return self._seal(scope, entries=[{"key": list(key), "value": value} for key, value in items])
-        middle = len(items) // 2
-        return self._seal(scope, pivot=items[middle][0], children=[
-            self._tree(scope, items[:middle]), self._tree(scope, items[middle:]),
-        ])
+    @contextmanager
+    def _operation(self):
+        self._depth += 1
+        try:
+            yield
+        finally:
+            self._depth -= 1
+            if not self._depth:
+                self._cache.clear()
+                self._pending.clear()
+                self._cache_bytes = 0
 
-    def _node(self, root, scope, lower=None, upper=None, *, children=True):
-        if (set(root) != {"digest", "kind", "count", "first", "last"}
-                or root["kind"] not in {"range-cell", "range-branch"}
-                or not index_module._digest(root["digest"])
-                or not index_module._integer(root["count"])):
-            raise IndexIntegrityError("experimental range summary shape differs")
-        body = self.packed._load(root["digest"], root["kind"])
-        common = {"domain", "profile", "kind", "scope", "count", "first", "last"}
-        extra = {"entries"} if root["kind"] == "range-cell" else {"pivot", "children"}
-        if (set(body) != common | extra or body["scope"] != list(scope)
-                or not index_module._integer(body["count"])
-                or any(body[name] != root[name] for name in ("count", "first", "last"))):
-            raise IndexIntegrityError("experimental range scope/summary differs")
-        if root["count"]:
-            if not isinstance(root["first"], list) or not isinstance(root["last"], list):
-                raise IndexIntegrityError("experimental range endpoints are not key arrays")
-            first, last = tuple(root["first"]), tuple(root["last"])
-            if (first > last or (lower is not None and first < lower)
-                    or (upper is not None and last >= upper)):
-                raise IndexIntegrityError("experimental range exceeds its authenticated fence")
-        elif root["first"] is not None or root["last"] is not None:
-            raise IndexIntegrityError("experimental empty range has endpoints")
-        if root["kind"] == "range-cell":
-            keys = [tuple(item["key"]) for item in body["entries"]]
-            if (any(set(item) != {"key", "value"} for item in body["entries"])
-                    or len(keys) != root["count"] or any(a >= b for a, b in zip(keys, keys[1:]))
-                    or (keys and (list(keys[0]) != root["first"] or list(keys[-1]) != root["last"]))
-                    or len(canonical_json_bytes(body["entries"])) > self.max_cell_bytes):
-                raise IndexIntegrityError("experimental cell order/count/capacity differs")
-        else:
-            pivot = tuple(body["pivot"])
-            pair = body["children"]
-            if (len(pair) != 2 or (lower is not None and pivot <= lower)
-                    or (upper is not None and pivot >= upper)
-                    or sum(child["count"] for child in pair) != root["count"]):
-                raise IndexIntegrityError("experimental branch fence/count differs")
-            live = [child for child in pair if child["count"]]
-            if live and (live[0]["first"] != root["first"] or live[-1]["last"] != root["last"]):
-                raise IndexIntegrityError("experimental branch endpoints differ")
-            if children:
-                # Check both directly committed child summaries, not just the
-                # selected one, before relying on their ranges for absence.
-                self._node(pair[0], scope, lower, pivot, children=False)
-                self._node(pair[1], scope, pivot, upper, children=False)
+    def _cached(self, key):
+        found = self._cache.get(key) if self._depth else None
+        if found is not None:
+            self._cache.move_to_end(key)
+            return found[0]
+        return None
+
+    def _remember(self, key, value, size):
+        if self._depth and size <= self.cache_bytes_limit:
+            if key in self._cache:
+                self._cache_bytes -= self._cache.pop(key)[1]
+            self._cache[key] = (value, size)
+            self._cache_bytes += size
+            while len(self._cache) > self.cache_items_limit or self._cache_bytes > self.cache_bytes_limit:
+                self._cache_bytes -= self._cache.popitem(last=False)[1][1]
+            self.peak_cache_items = max(self.peak_cache_items, len(self._cache))
+            self.peak_cache_bytes = max(self.peak_cache_bytes, self._cache_bytes)
+        return value
+
+    def _write(self, kind, references=(), **payload):
+        body = {"domain": self.packed._DOMAIN, "profile": PROFILE, "kind": kind, **payload}
+        raw = canonical_json_bytes(body)
+        digest = hashlib.sha256(raw).hexdigest()
+        previous = self._pending.get(digest)
+        if previous is not None and previous[1] != raw:
+            raise IndexIntegrityError("experimental staged object collision")
+        self._pending[digest] = (body, raw, tuple(references))
+        return digest
+
+    def _load(self, digest, kind):
+        key = ("object", digest, kind)
+        body = self._cached(key)
+        if body is None:
+            if digest in self._pending:
+                body = self._pending[digest][0]
+                if body["kind"] != kind:
+                    raise IndexIntegrityError("experimental staged kind differs")
+            else:
+                body = self.packed._load(digest, kind)
+            self._remember(key, body, len(canonical_json_bytes(body)))
         return body
 
-    def _get(self, root, scope, key, lower=None, upper=None):
-        body = self._node(root, scope, lower, upper)
-        if root["kind"] == "range-cell":
-            return next((item["value"] for item in body["entries"] if tuple(item["key"]) == key), None)
-        pivot = tuple(body["pivot"])
-        return (self._get(body["children"][0], scope, key, lower, pivot) if key < pivot
-                else self._get(body["children"][1], scope, key, pivot, upper))
+    def _commit(self, root):
+        visited = set()
 
-    def _items(self, root, scope, after=None, lower=None, upper=None):
-        body = self._node(root, scope, lower, upper)
-        if root["kind"] == "range-cell":
-            yield from ((tuple(item["key"]), item["value"]) for item in body["entries"]
-                        if after is None or tuple(item["key"]) > after)
+        def visit(digest):
+            if digest in visited or digest not in self._pending:
+                return
+            visited.add(digest)
+            body, raw, references = self._pending[digest]
+            for reference in references:
+                visit(reference)
+            inserted = self.packed.connection.execute(
+                "INSERT INTO packed_posting_experiment VALUES (?,?,?) ON CONFLICT DO NOTHING",
+                (digest, body["kind"], raw.decode("utf-8")),
+            ).rowcount
+            if not inserted:
+                previous = self.packed.connection.execute(
+                    "SELECT kind,body FROM packed_posting_experiment WHERE digest=?", (digest,),
+                ).fetchone()
+                if previous != (body["kind"], raw.decode("utf-8")):
+                    raise IndexIntegrityError("experimental persisted object collision")
+
+        visit(root["digest"])
+        return root
+
+    def _encode(self, value):
+        raw = canonical_json_bytes(value)
+        if len(raw) <= self.page_bytes // 3:
+            return {"inline": value}
+        chunks = [((ordinal,), {"chunk": base64.b64encode(raw[offset:offset + self.page_bytes // 8]).decode("ascii")})
+                  for ordinal, offset in enumerate(range(0, len(raw), self.page_bytes // 8))]
+        return {"overflow": self._tree(self._OVERFLOW, chunks), "size": len(raw),
+                "sha256": hashlib.sha256(raw).hexdigest()}
+
+    def _decode(self, value):
+        if set(value) == {"inline"}:
+            return value["inline"]
+        if set(value) != {"overflow", "size", "sha256"}:
+            raise IndexIntegrityError("experimental value reference shape differs")
+        if not index_module._integer(value["size"]) or not index_module._digest(value["sha256"]):
+            raise IndexIntegrityError("experimental overflow length/digest differs")
+        key = ("value", value["overflow"]["digest"], value["sha256"], value["size"])
+        decoded = self._cached(key)
+        if decoded is None:
+            chunks = []
+            for ordinal, (index, item) in enumerate(self._items(value["overflow"], self._OVERFLOW)):
+                if index != (ordinal,) or set(item) != {"chunk"}:
+                    raise IndexIntegrityError("experimental overflow sequence differs")
+                chunks.append(base64.b64decode(item["chunk"], validate=True))
+            raw = b"".join(chunks)
+            if len(raw) != value["size"] or hashlib.sha256(raw).hexdigest() != value["sha256"]:
+                raise IndexIntegrityError("experimental overflow bytes differ")
+            decoded = index_module.loads_strict_json_object(raw)
+            self._remember(key, decoded, len(raw))
+        return decoded
+
+    def _seal(self, scope, kind, items):
+        leaf = kind == "range-cell"
+        used = len(canonical_json_bytes(items))
+        if used > self.page_bytes:
+            raise ValueError("experimental routing key exceeds page capacity")
+        count = len(items) if leaf else sum(child["count"] for child in items)
+        first = (items[0]["key"] if leaf else items[0]["first"]) if items else None
+        last = (items[-1]["key"] if leaf else items[-1]["last"]) if items else None
+        height = 0 if leaf else items[0]["height"] + 1
+        references = []
+        if leaf:
+            for item in items:
+                encoded = item["value"]
+                if "overflow" in encoded:
+                    references.append(encoded["overflow"]["digest"])
+                value = self._decode(encoded)
+                if scope == ():
+                    references.append(value["digest"])
+                elif scope != self._OVERFLOW:
+                    references.append(value["source"])
         else:
-            pivot = tuple(body["pivot"])
-            if after is None or after < pivot:
-                yield from self._items(body["children"][0], scope, after, lower, pivot)
-            yield from self._items(body["children"][1], scope, after, pivot, upper)
+            references.extend(child["digest"] for child in items)
+        digest = self._write(kind, references, scope=list(scope), count=count, first=first, last=last,
+                             height=height, used_bytes=used, **{"entries" if leaf else "children": items})
+        return {"digest": digest, "kind": kind, "count": count, "first": first, "last": last,
+                "height": height, "used_bytes": used}
 
-    def _update(self, root, scope, changes, lower=None, upper=None):
+    def _pack(self, scope, kind, items):
+        groups, current, size = [], [], 2
+        for item in items:
+            cost = len(canonical_json_bytes(item))
+            if cost + 2 > self.page_bytes:
+                raise ValueError("experimental routing key exceeds page capacity")
+            if current and size + cost + 1 > self.page_bytes:
+                groups.append(current)
+                current, size = [], 2
+            size += cost + bool(current)
+            current.append(item)
+        if current:
+            groups.append(current)
+        # Balance the tail instead of permanently retaining a tiny final page.
+        if len(groups) > 1:
+            tail = groups[-2] + groups[-1]
+            costs = [len(canonical_json_bytes(item)) for item in tail]
+            total, prefix, possible = sum(costs), 0, []
+            for i in range(1, len(tail)):
+                prefix += costs[i - 1]
+                left, right = prefix + i + 1, total - prefix + len(tail) - i + 1
+                if max(left, right) <= self.page_bytes:
+                    possible.append((abs(left - right), i))
+            if possible:
+                split = min(possible)[1]
+                groups[-2:] = [tail[:split], tail[split:]]
+        return [self._seal(scope, kind, group) for group in groups]
+
+    def _finish(self, scope, pages):
+        if not pages:
+            return self._seal(scope, "range-cell", [])
+        while len(pages) > 1:
+            parents = self._pack(scope, "range-branch", pages)
+            if len(parents) >= len(pages):
+                raise ValueError("experimental routing key prevents branching")
+            pages = parents
+        root = pages[0]
+        while root["kind"] == "range-branch":
+            children = self._node(root, scope)["children"]
+            if len(children) != 1:
+                break
+            root = children[0]
+        return root
+
+    def _tree(self, scope, items):
+        return self._finish(scope, self._pack(scope, "range-cell", [
+            {"key": list(key), "value": self._encode(value)} for key, value in items
+        ]))
+
+    def _node(self, root, scope, *, children=True):
+        if (set(root) != self._SUMMARY or root["kind"] not in {"range-cell", "range-branch"}
+                or not index_module._digest(root["digest"])
+                or any(not index_module._integer(root[name]) for name in ("count", "height", "used_bytes"))):
+            raise IndexIntegrityError("experimental multiway summary shape differs")
+        cache_key = ("node", root["digest"], tuple(scope), children, canonical_json_bytes(root))
+        cached = self._cached(cache_key)
+        if cached is not None:
+            return cached
+        body = self._load(root["digest"], root["kind"])
+        leaf = root["kind"] == "range-cell"
+        field = "entries" if leaf else "children"
+        if (set(body) != (self._SUMMARY - {"digest"}) | {"domain", "profile", "scope", field}
+                or body["scope"] != list(scope)
+                or any(body[name] != root[name] or type(body[name]) is not type(root[name]) for name in self._SUMMARY - {"digest"})):
+            raise IndexIntegrityError("experimental multiway scope/summary differs")
+        items = body[field]
+        if len(canonical_json_bytes(items)) != root["used_bytes"] or root["used_bytes"] > self.page_bytes:
+            raise IndexIntegrityError("experimental multiway page bytes differ")
+        if leaf:
+            keys = [tuple(item["key"]) for item in items]
+            if (any(set(item) != {"key", "value"} for item in items) or root["height"] != 0
+                    or len(keys) != root["count"] or any(a >= b for a, b in zip(keys, keys[1:]))
+                    or root["first"] != (list(keys[0]) if keys else None)
+                    or root["last"] != (list(keys[-1]) if keys else None)):
+                raise IndexIntegrityError("experimental multiway cell order/count differs")
+        else:
+            if (not items or any(set(item) != self._SUMMARY or not item["count"] for item in items)
+                    or any(item["height"] + 1 != root["height"] for item in items)
+                    or any(tuple(a["last"]) >= tuple(b["first"]) for a, b in zip(items, items[1:]))
+                    or sum(item["count"] for item in items) != root["count"]
+                    or items[0]["first"] != root["first"] or items[-1]["last"] != root["last"]):
+                raise IndexIntegrityError("experimental multiway branch range/count differs")
+            if children:
+                for child in items:
+                    self._node(child, scope, children=False)
+        return self._remember(cache_key, body, len(canonical_json_bytes(body)) + len(cache_key[-1]))
+
+    @staticmethod
+    def _route(children, key):
+        return max(0, bisect_right([tuple(child["first"]) for child in children], key) - 1)
+
+    def _get(self, root, scope, key):
+        body = self._node(root, scope)
+        if root["kind"] == "range-cell":
+            item = next((item for item in body["entries"] if tuple(item["key"]) == key), None)
+            return None if item is None else self._decode(item["value"])
+        return self._get(body["children"][self._route(body["children"], key)], scope, key)
+
+    def _items(self, root, scope, after=None):
+        body = self._node(root, scope)
+        if root["kind"] == "range-cell":
+            for item in body["entries"]:
+                if after is None or tuple(item["key"]) > after:
+                    yield tuple(item["key"]), self._decode(item["value"])
+        else:
+            for child in body["children"]:
+                if after is None or tuple(child["last"]) > after:
+                    yield from self._items(child, scope, after)
+
+    def _rebalance(self, scope, pages):
+        result = []
+        for page in pages:
+            result.append(page)
+            while len(result) > 1 and min(result[-2]["used_bytes"], result[-1]["used_bytes"]) < self.page_bytes // 3:
+                page, other = result[-2:]
+                if page["kind"] != other["kind"] or page["height"] != other["height"]:
+                    raise IndexIntegrityError("experimental sibling levels differ")
+                field = "entries" if page["kind"] == "range-cell" else "children"
+                repaired = self._pack(scope, page["kind"], self._node(page, scope)[field] + self._node(other, scope)[field])
+                result[-2:] = repaired
+                if len(repaired) > 1:
+                    break  # An indivisible routing entry may limit occupancy.
+        return result
+
+    def _update(self, root, scope, changes):
         if not changes:
-            return root
-        body = self._node(root, scope, lower, upper)
+            return [root]
+        body = self._node(root, scope)
         if root["kind"] == "range-cell":
             values = {tuple(item["key"]): item["value"] for item in body["entries"]}
-            for key, (expected, replacement) in changes.items():
-                if not _SourceFactoredSortedDiscriminator._same_json(values.get(key), expected):
-                    raise IndexIntegrityError("experimental replacement preimage differs")
+            for key, change in changes.items():
+                previous = None if key not in values else self._decode(values[key])
+                if callable(change):
+                    replacement = change(previous)
+                else:
+                    expected, replacement = change
+                    if not _SourceFactoredSortedDiscriminator._same_json(previous, expected):
+                        raise IndexIntegrityError("experimental replacement preimage differs")
                 if replacement is None:
                     values.pop(key, None)
                 else:
-                    values[key] = replacement
-            return self._seal(scope, entries=[{"key": list(key), "value": value} for key, value in sorted(values.items())])
-        pivot = tuple(body["pivot"])
-        left = {key: value for key, value in changes.items() if key < pivot}
-        right = {key: value for key, value in changes.items() if key >= pivot}
-        return self._seal(scope, pivot=pivot, children=[
-            self._update(body["children"][0], scope, left, lower, pivot),
-            self._update(body["children"][1], scope, right, pivot, upper),
-        ])
+                    values[key] = self._encode(replacement)
+            items = [{"key": list(key), "value": value} for key, value in sorted(values.items())]
+            return [root] if items == body["entries"] else self._pack(scope, "range-cell", items)
+        children = body["children"]
+        batches = [{} for _child in children]
+        for key, change in changes.items():
+            batches[self._route(children, key)][key] = change
+        pages = [page for child, batch in zip(children, batches) for page in self._update(child, scope, batch)]
+        return self._pack(scope, "range-branch", self._rebalance(scope, pages))
 
     def _factor(self, value):
         source = {name: value[name] for name in _SourceFactoredSortedDiscriminator._SOURCE_FIELDS}
-        return {"source": self.packed._store("source", value=source),
-                "positions": value["positions"], "field_length": value["field_length"]}
+        raw = canonical_json_bytes(source)
+        key = ("source-write", raw)
+        digest = self._cached(key)
+        if digest is None:
+            encoded = self._encode(source)
+            references = (encoded["overflow"]["digest"],) if "overflow" in encoded else ()
+            digest = self._write("range-source", references, value=encoded)
+            self._remember(key, digest, len(raw) + len(digest))
+        return {"source": digest, "positions": value["positions"], "field_length": value["field_length"]}
 
     def _posting(self, scope, key, value):
-        source = self.packed._load(value["source"], "source")
+        source = self._load(value["source"], "range-source")
         if set(source) != {"domain", "profile", "kind", "value"} or set(value) != {"source", "positions", "field_length"}:
             raise IndexIntegrityError("experimental range source shape differs")
         return index_module._posting_from_value(key, {
-            **source["value"], "positions": value["positions"], "field_length": value["field_length"],
+            **self._decode(source["value"]), "positions": value["positions"], "field_length": value["field_length"],
         }, scope)
 
     def build(self, ordered):
-        directories = []
-        for directory, _count in ordered.groups():
-            items = [(key, self._factor(value)) for key, value in ordered._values(directory)]
-            directories.append((directory, self._tree(directory, items)))
-        return self._tree((), directories)
+        with self._operation():
+            directories = [(directory, self._tree(directory, [
+                (key, self._factor(value)) for key, value in ordered._values(directory)
+            ])) for directory, _count in ordered.groups()]
+            return self._commit(self._tree((), directories))
 
     def posting(self, root, directory, key):
-        index_module._validate_directory_key(directory)
-        subtree = self._get(root, (), directory)
-        value = None if subtree is None else self._get(subtree, directory, key)
-        return None if value is None else self._posting(directory, key, value)
+        with self._operation():
+            index_module._validate_directory_key(directory)
+            subtree = self._get(root, (), directory)
+            value = None if subtree is None else self._get(subtree, directory, key)
+            return None if value is None else self._posting(directory, key, value)
 
     def postings(self, root, directory, after=None):
-        index_module._validate_directory_key(directory)
-        subtree = self._get(root, (), directory)
-        if subtree is not None:
-            for key, value in self._items(subtree, directory, after):
-                yield self._posting(directory, key, value)
+        with self._operation():
+            index_module._validate_directory_key(directory)
+            subtree = self._get(root, (), directory)
+            if subtree is not None:
+                for key, value in self._items(subtree, directory, after):
+                    yield self._posting(directory, key, value)
 
     def iter_entries(self, root):
-        for directory, subtree in self._items(root, ()):
-            index_module._validate_directory_key(directory)
-            for key, value in self._items(subtree, directory):
-                yield directory, self._posting(directory, key, value)
+        with self._operation():
+            for directory, subtree in self._items(root, ()):
+                index_module._validate_directory_key(directory)
+                for key, value in self._items(subtree, directory):
+                    yield directory, self._posting(directory, key, value)
 
     def replace_source(self, root, removals, additions):
-        # Materialize only this fixture's explicit source delta, not old history.
-        changes = {}
-        for removing, entries in ((True, removals), (False, additions)):
-            for directory, posting in entries:
-                index_module._validate_directory_key(directory)
-                value = posting.to_mapping()
-                index_module._validate_posting_value(posting.key, value, directory)
-                group = changes.setdefault(directory, {})
-                if removing:
-                    if posting.key in group:
-                        raise IndexIntegrityError("experimental duplicate removal")
-                    group[posting.key] = (self._factor(value), None)
-                else:
-                    before, pending = group.get(posting.key, (None, None))
-                    if pending is not None:
-                        raise IndexIntegrityError("experimental duplicate addition")
-                    group[posting.key] = (before, self._factor(value))
-        directory_changes = {}
-        for directory, delta in changes.items():
-            before = self._get(root, (), directory)
-            subtree = before if before is not None else self._tree(directory, [])
-            after = self._update(subtree, directory, delta)
-            directory_changes[directory] = (before, after if after["count"] else None)
-        return self._update(root, (), directory_changes)
+        with self._operation():
+            changes = {}
+            for removing, entries in ((True, removals), (False, additions)):
+                for directory, posting in entries:
+                    index_module._validate_directory_key(directory)
+                    value = posting.to_mapping()
+                    index_module._validate_posting_value(posting.key, value, directory)
+                    group = changes.setdefault(directory, {})
+                    if removing:
+                        if posting.key in group:
+                            raise IndexIntegrityError("experimental duplicate removal")
+                        group[posting.key] = (self._factor(value), None)
+                    else:
+                        before, pending = group.get(posting.key, (None, None))
+                        if pending is not None:
+                            raise IndexIntegrityError("experimental duplicate addition")
+                        group[posting.key] = (before, self._factor(value))
+
+            def replace_directory(previous, directory, delta):
+                before = previous if previous is not None else self._tree(directory, [])
+                after = self._finish(directory, self._update(before, directory, delta))
+                return after if after["count"] else None
+
+            batch = {directory: (lambda previous, d=directory, delta=delta: replace_directory(previous, d, delta))
+                     for directory, delta in changes.items()}
+            return self._commit(self._finish((), self._update(root, (), batch)))
 
 
 class OwnerContentIndexTests(unittest.TestCase):
@@ -1827,7 +2024,7 @@ class OwnerContentIndexTests(unittest.TestCase):
         self.connection.rollback()
 
     def test_packed_range_lookup_and_source_replacement_discriminator(self):
-        """Small fixed-capacity range/update experiment, not production design."""
+        """Small growing range/update experiment, not production design."""
         def source(ordinal, revision, content, scopes=("retained_history", "current_at_cut")):
             return [
                 (scope, replace(posting, metadata={
@@ -1854,7 +2051,7 @@ class OwnerContentIndexTests(unittest.TestCase):
         after.update({(scope, posting.key): posting for scope, posting in additions})
         after_entries = [(scope, posting) for (scope, _key), posting in sorted(after.items())]
         packed = _PackedPostingDiscriminator(self.connection, leaf_bytes=2048)
-        ranges = _FixedRangeDiscriminator(packed)
+        ranges = _MultiwayRangeDiscriminator(packed)
         with index_module._SortedEntries(entries, integrity_error=IndexIntegrityError) as ordered:
             control_root = packed.build(ordered)
             range_root = ranges.build(ordered)
@@ -1867,6 +2064,29 @@ class OwnerContentIndexTests(unittest.TestCase):
 
         assert_relation(packed.iter_entries(control_root), before)
         assert_relation(ranges.iter_entries(range_root), before)
+        old_source = {scope: posting for scope, posting in source(3, 1, texts[3])}
+        new_source = {scope: posting for scope, posting in additions}
+        common = old_source.keys() & new_source.keys()
+        census = {
+            "delta_old_memberships": len(old_source), "delta_new_memberships": len(new_source),
+            "delta_added_grams": len(new_source.keys() - old_source.keys()),
+            "delta_removed_grams": len(old_source.keys() - new_source.keys()),
+            "delta_common_revision_rekeys": sum(old_source[key].key != new_source[key].key for key in common),
+            "delta_common_source_binding_changed": sum(
+                any(getattr(old_source[key], name) != getattr(new_source[key], name)
+                    for name in _SourceFactoredSortedDiscriminator._SOURCE_FIELDS) for key in common),
+            "delta_common_positions_equal": sum(old_source[key].positions == new_source[key].positions for key in common),
+            "delta_common_positions_changed": sum(old_source[key].positions != new_source[key].positions for key in common),
+            "delta_common_length_only": sum(old_source[key].positions == new_source[key].positions
+                                             and old_source[key].field_length != new_source[key].field_length for key in common),
+            "delta_common_source_only": sum(old_source[key].positions == new_source[key].positions
+                                             and old_source[key].field_length == new_source[key].field_length
+                                             and old_source[key]._canonical_bytes() != new_source[key]._canonical_bytes()
+                                             for key in common),
+        }
+        self.assertEqual(census["delta_old_memberships"] + census["delta_added_grams"] - census["delta_removed_grams"],
+                         census["delta_new_memberships"])
+        self.assertEqual(census["delta_common_positions_equal"] + census["delta_common_positions_changed"], len(common))
 
         def control_postings(root, directory, after_key=None):
             # This is the existing whole-manifest control, not a new fast path.
@@ -1887,8 +2107,20 @@ class OwnerContentIndexTests(unittest.TestCase):
                 "SELECT COUNT(*),COALESCE(SUM(length(CAST(body AS BLOB))),0) FROM packed_posting_experiment"
             ).fetchone()
 
-        def measure(action):
+        def categories():
+            result = {}
+            for category, count, size in self.connection.execute(
+                "SELECT CASE WHEN node.kind IN ('source','range-source') THEN 'source' "
+                "WHEN json_extract(node.body,'$.scope[0]')='overflow' THEN 'overflow' "
+                "WHEN node.kind IN ('manifest','range-branch') THEN 'branch' ELSE 'leaf' END,"
+                "COUNT(*),SUM(length(CAST(node.body AS BLOB))) FROM packed_posting_experiment AS node GROUP BY 1"
+            ):
+                result[category] = (count, size)
+            return result
+
+        def measure(action, *, classify=False):
             old_count, old_bytes = totals()
+            old_categories = categories() if classify else {}
             metrics = {"hash_calls": 0, "hash_bytes": 0, "object_loads": 0, "object_selects": 0}
             original_hash, original_load = hashlib.sha256, packed._load
 
@@ -1915,6 +2147,14 @@ class OwnerContentIndexTests(unittest.TestCase):
                 self.connection.set_trace_callback(None)
             new_count, new_bytes = totals()
             metrics.update(new_objects=new_count - old_count, new_encoded_bytes=new_bytes - old_bytes)
+            if classify:
+                new_categories = categories()
+                for category in ("source", "leaf", "branch", "overflow"):
+                    old, new = old_categories.get(category, (0, 0)), new_categories.get(category, (0, 0))
+                    metrics[category + "_new_objects"] = new[0] - old[0]
+                    metrics[category + "_new_encoded_bytes"] = new[1] - old[1]
+                self.assertEqual(sum(metrics[name + "_new_objects"] for name in ("source", "leaf", "branch", "overflow")), metrics["new_objects"])
+                self.assertEqual(sum(metrics[name + "_new_encoded_bytes"] for name in ("source", "leaf", "branch", "overflow")), metrics["new_encoded_bytes"])
             return result, metrics
 
         directory = self._prefix(scope="current_at_cut") + ("abc",)
@@ -1932,7 +2172,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                    "final_logical_postings": len(after), "removed_postings": len(removals),
                    "added_postings": len(additions), "source_before_utf8_bytes": len(texts[3].encode()),
                    "source_after_utf8_bytes": len(changed_text.encode()), "independent_relation_equal": 1,
-                   "old_root_equal": 1, "rss_measured": 0, "physical_io_measured": 0}
+                   "old_root_equal": 1, "rss_measured": 0, "physical_io_measured": 0, **census}
             for phase, selected_directory, selected_key in (
                 ("point", directory, key),
                 ("absent_directory", absent_directory, key),
@@ -1955,7 +2195,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                     with index_module._SortedEntries(after_entries, integrity_error=IndexIntegrityError) as ordered:
                         return packed.build(ordered)
 
-                changed_root, metrics = measure(update)
+                changed_root, metrics = measure(update, classify=True)
                 row.update({"update_" + name: number for name, number in metrics.items()})
                 iterate = packed.iter_entries if variant == 0 else ranges.iter_entries
                 _, metrics = measure(lambda: assert_relation(iterate(changed_root), after))
@@ -1977,7 +2217,7 @@ class OwnerContentIndexTests(unittest.TestCase):
         routed = subtree
         while routed["kind"] != "range-cell":
             body = ranges._node(routed, directory)
-            routed = body["children"][0 if key < tuple(body["pivot"]) else 1]
+            routed = body["children"][ranges._route(body["children"], key)]
         for defect in ("missing", "corrupt"):
             self.connection.execute("SAVEPOINT broken_page")
             try:
@@ -1995,28 +2235,132 @@ class OwnerContentIndexTests(unittest.TestCase):
             if defect == "count":
                 body["count"] += 1
             else:
-                body["pivot"] = body["children"][0]["first"]
-            damaged = {**range_root, "count": body["count"], "digest": packed._store("range-branch", **{
+                body["children"][1]["first"] = body["children"][0]["last"]
+                body["used_bytes"] = len(canonical_json_bytes(body["children"]))
+            damaged = {**range_root, "count": body["count"], "used_bytes": body["used_bytes"], "digest": packed._store("range-branch", **{
                 name: value for name, value in body.items() if name not in {"domain", "profile", "kind"}
             })}
             with self.assertRaises(IndexIntegrityError):
                 ranges.posting(damaged, absent_directory, key)
-        with self.assertRaisesRegex(ValueError, "overflow"):
-            _FixedRangeDiscriminator(packed, max_cell_bytes=1)._tree((), [(directory, subtree)])
         bad_removals = [(scope, replace(posting, metadata={"qualification": "incorrect preimage"}))
                         for scope, posting in removals]
+        unchanged_totals = totals()
         with self.assertRaisesRegex(IndexIntegrityError, "preimage"):
             ranges.replace_source(range_root, bad_removals, additions)
+        self.assertEqual(totals(), unchanged_totals)
         assert_relation(ranges.iter_entries(range_root), before)
 
+        # Small selected-directory growth fixture, outside timed source update:
+        # force page/root splits, partial sibling repair, root collapse, and
+        # exact overflow of both positions and recognition-critical metadata.
+        growth = _MultiwayRangeDiscriminator(packed, page_bytes=1024)
+        growth_scope = self._prefix(scope="retained_history") + ("a",)
+        growth_entries = []
+        for ordinal in range(96):
+            content = "a" * (2048 if ordinal == 31 else 1)
+            qualification = "positive scale; preserve Σ and the parent program. " * (120 if ordinal == 31 else 1)
+            growth_entries.extend((scope, replace(posting, metadata={"qualification": qualification}))
+                                  for scope, posting in self._entries(
+                                      f"evidence.growth.{ordinal // 3:03}", content,
+                                      revision=(10, 2 ** 63 + 17, 2)[ordinal % 3], scope="retained_history",
+                                  )
+                                  if scope == growth_scope)
+        expected_growth = {posting.key: posting for _scope, posting in growth_entries}
+
+        def growth_relation(root):
+            with growth._operation():
+                return [(key, growth._posting(growth_scope, key, value)._canonical_bytes())
+                        for key, value in growth._items(root, growth_scope)]
+
+        def leaf_count(root):
+            with growth._operation():
+                def visit(page):
+                    body = growth._node(page, growth_scope)
+                    return 1 if page["kind"] == "range-cell" else sum(visit(child) for child in body["children"])
+                return visit(root)
+
+        first_posting = growth_entries[0][1]
+        with growth._operation():
+            initial = growth._commit(growth._tree(growth_scope, [(first_posting.key, growth._factor(first_posting.to_mapping()))]))
+        with growth._operation():
+            delta = {posting.key: (None, growth._factor(posting.to_mapping())) for _scope, posting in growth_entries[1:]}
+            expanded = growth._commit(growth._finish(growth_scope, growth._update(initial, growth_scope, delta)))
+        self.assertGreaterEqual(expanded["height"], 2)
+        self.assertEqual(growth_relation(expanded), [(key, posting._canonical_bytes()) for key, posting in sorted(expected_growth.items())])
+        self.assertEqual(growth_relation(initial), [(first_posting.key, first_posting._canonical_bytes())])
+
+        kept = {key: posting for ordinal, (key, posting) in enumerate(sorted(expected_growth.items())) if ordinal % 3 == 0}
+        kept[first_posting.key] = first_posting
+        with growth._operation():
+            delta = {key: (growth._factor(posting.to_mapping()), None) for key, posting in expected_growth.items() if key not in kept}
+            sparse = growth._commit(growth._finish(growth_scope, growth._update(expanded, growth_scope, delta)))
+        self.assertLess(leaf_count(sparse), leaf_count(expanded))
+        self.assertEqual(growth_relation(sparse), [(key, posting._canonical_bytes()) for key, posting in sorted(kept.items())])
+        with growth._operation():
+            delta = {key: (growth._factor(posting.to_mapping()), None) for key, posting in kept.items() if key != first_posting.key}
+            collapsed = growth._commit(growth._finish(growth_scope, growth._update(sparse, growth_scope, delta)))
+        self.assertEqual((collapsed["height"], collapsed["count"]), (0, 1))
+        with growth._operation():
+            empty = growth._commit(growth._finish(growth_scope, growth._update(
+                collapsed, growth_scope, {first_posting.key: (growth._factor(first_posting.to_mapping()), None)},
+            )))
+        self.assertEqual((empty["height"], empty["count"], growth_relation(empty)), (0, 0, []))
+        self.assertEqual(growth_relation(collapsed), [(first_posting.key, first_posting._canonical_bytes())])
+        self.assertEqual(growth_relation(expanded), [(key, posting._canonical_bytes()) for key, posting in sorted(expected_growth.items())])
+
+        large_posting = growth_entries[31][1]
+        large_value = growth._get(expanded, growth_scope, large_posting.key)
+        self.assertIn("overflow", growth._load(large_value["source"], "range-source")["value"])
+        page = expanded
+        while page["kind"] != "range-cell":
+            children = growth._node(page, growth_scope)["children"]
+            page = children[growth._route(children, large_posting.key)]
+        encoded = next(item["value"] for item in growth._node(page, growth_scope)["entries"]
+                       if tuple(item["key"]) == large_posting.key)
+        self.assertIn("overflow", encoded)
+        overflow_page = encoded["overflow"]
+        while overflow_page["kind"] != "range-cell":
+            overflow_page = growth._node(overflow_page, growth._OVERFLOW)["children"][0]
+        for defect in ("missing", "corrupt"):
+            self.connection.execute("SAVEPOINT overflow_fault")
+            try:
+                if defect == "missing":
+                    self.connection.execute("DELETE FROM packed_posting_experiment WHERE digest=?", (overflow_page["digest"],))
+                else:
+                    self.connection.execute("UPDATE packed_posting_experiment SET body='{}' WHERE digest=?", (overflow_page["digest"],))
+                with self.assertRaises(IndexIntegrityError), growth._operation():
+                    growth._get(expanded, growth_scope, large_posting.key)
+            finally:
+                self.connection.execute("ROLLBACK TO overflow_fault")
+                self.connection.execute("RELEASE overflow_fault")
+        self.assertEqual(growth_relation(expanded), [(key, posting._canonical_bytes()) for key, posting in sorted(expected_growth.items())])
+        for experiment in (growth, ranges):
+            self.assertLessEqual(experiment.peak_cache_items, experiment.cache_items_limit)
+            self.assertLessEqual(experiment.peak_cache_bytes, experiment.cache_bytes_limit)
+            self.assertEqual((experiment._cache, experiment._pending), ({}, {}))
+        rows[1].update(
+            page_payload_bytes=ranges.page_bytes, cache_peak_items=ranges.peak_cache_items,
+            cache_peak_encoded_bytes=ranges.peak_cache_bytes, cache_items_limit=ranges.cache_items_limit,
+            cache_encoded_bytes_limit=ranges.cache_bytes_limit, growth_page_payload_bytes=growth.page_bytes,
+            growth_initial_height=initial["height"], growth_expanded_height=expanded["height"],
+            growth_collapsed_height=collapsed["height"], growth_empty_count=empty["count"],
+            growth_expanded_leaf_pages=leaf_count(expanded), growth_sparse_leaf_pages=leaf_count(sparse),
+            overflow_position_count=len(large_posting.positions),
+            overflow_metadata_utf8_bytes=len(large_posting.metadata["qualification"].encode("utf-8")),
+        )
+
         print("CUMULATIVE_INDEX_RANGE_UPDATE_CONTROL=" + json.dumps({"measurements": rows, "limits": [
-            "Variant 0 rebuilds the existing whole-manifest packed control; variant 1 coalesces a delta through fixed-fence authenticated range cells.",
+            "Variant 0 rebuilds the whole-manifest packed control; variant 1 uses byte-packed multiway pages, batched paths and operation-local authentication reuse.",
             "Both update measurements start from the same retained objects; savepoint rollback prevents one variant subsidizing the other's new source objects.",
             "This small synthetic source is not the 2726-byte Store update; it does not establish retained-scale or end-to-end Mission performance.",
             "Current production persist already writes only reachable final nodes; measurements do not attribute its node growth to writing intermediate ancestors.",
-            "The candidate supports only replacements fitting fixed cells: no split, merge, balancing, unbounded growth or format selection is demonstrated.",
+            "A separate small selected-directory fixture exercises splits, multilevel root growth, partial sibling repair, root collapse and oversized source/position values; it is not included in timed update phases.",
             "Only this explicit replacement delta is supported; duplicate operations and general public mutation/retry semantics are not implemented.",
-            "The 65536-byte cell bound applies to entry JSON, not envelopes or RSS; builders and explicit delta materialize only this bounded fixture.",
+            "Page bounds apply to payload JSON, not envelopes/RSS; cache bounds use encoded-byte accounting, and fixture builders/deltas/staging plus the largest decoded value are materialized.",
+            "Oversized values have authenticated chunk trees; arbitrary oversized routing keys, a streaming production builder and crash/restart behavior are not qualified.",
+            "Only reachable staged objects are persisted. Source/leaf/branch/overflow byte categories are mutually exclusive and exclude unrelated retained objects.",
+            "Revision-key and source-binding fanout is unchanged. The source-derived delta census separates new/lost grams, equal/changed positions and field-length-only versus source-only changes.",
+            "Length-only refers to the lexical positions/length payload; revision/source bindings may also change in those memberships. Census work is outside timed phases.",
             "Point, negative and successor reads authenticate routed cells and direct child summaries; complete source relation and old roots are separately compared.",
             "Source bodies and qualifications are preserved, but custody, public substring-query execution, migration and production atomicity are not established.",
             "New encoded bytes count retained object JSON, not SQLite pages/WAL, scratch, physical IO or RSS; single-run instrumentation affects elapsed time.",
