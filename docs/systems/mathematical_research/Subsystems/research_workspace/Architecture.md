@@ -776,6 +776,45 @@ scientific account, followed by explicit owner binding in an inactive window;
 schema migration invents no scientific content. Source support does not
 authorize production formation or binding.
 
+#### Stopped initial scientific Context target
+
+The accepted owner-initialization target provides the missing quiescent initial
+creation path; it does not loosen ordinary executive/advisory authoring or the
+existing binding command. An exact owner-supplied, scientifically reviewed v3
+document must preserve the parent questions, surviving results, scoped
+exclusions/non-exclusions, useful interfaces and recognition-critical
+qualifications. Neither migration nor a whole-history summary generates that
+account, and it is not one entry per retained owner.
+
+One closed `initialize_mission_scientific_context` command uses the existing
+Mission command family and successor storage journal without an Executive
+Epoch. It requires an unbound Mission, absent new Context identity, exact
+Mission/canonical/Store preimages, correct quiesced writer principal, no active
+Epoch, and validated exact references/current-sensitive qualifications. In one
+Store transaction it temporarily claims the same principal's writer custody,
+writes exactly Context revision 1 and the Mission binding successor, then
+releases custody quiescent before commit. No other scientific record, Strategy,
+purpose, policy, provider authority or canonical state changes. The existing
+source-to-write, root/index, full audit and reconstruction owners gain only
+this joint-write case; the prior bind rule requiring an existing Context stays.
+
+Immutable request identity and principal govern exact replay, which returns the
+original result before applying current-head preconditions. Failure before
+commit leaves no partial writer or scientific change; post-commit lost replies
+replay the original result. Extracting an in-transaction release primitive must
+preserve ordinary `release_writer` transaction ownership. Existing Contexts are
+not silently replaced or selected; an existing suitable v3 uses an explicitly
+supported binding path. No generic inactive editing API or fabricated Epoch is
+introduced. Retained Context v1/v2, ordinary advisory authority, selected-source
+reliance, paired publication and succession are unchanged.
+
+The Host must explicitly close its paired rollback window while stopped before
+this command; later start validates the authenticated post-initialization cut.
+That [Host target](../../../workstation_control/Architecture.md#fixed-research-staging-rehearsal-and-account-usage-boundary)
+and the [decision rationale](../../../../adr/20260916_rh_reusable_preparation_and_stopped_context.md)
+preserve original preparation and recovery custody. This section establishes
+target meaning, not production initialization authority or implementation proof.
+
 The [model-policy revision decision](../../../../adr/20260904_mathematical_research_model_policy_revision.md)
 permits one explicit owner-only Sol/ultra-to-Astra/ultra successor under the
 same Mission identity. The existing writer lease, exact predecessor
