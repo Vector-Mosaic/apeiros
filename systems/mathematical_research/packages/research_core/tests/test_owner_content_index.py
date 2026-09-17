@@ -442,18 +442,27 @@ class _MultiwayRangeDiscriminator:
         self._pending[digest] = (body, raw, tuple(references))
         return digest
 
-    def _load(self, digest, kind):
+    def _object(self, digest, kind):
         key = ("object", digest, kind)
-        body = self._cached(key)
-        if body is None:
+        record = self._cached(key)
+        if record is None:
             if digest in self._pending:
                 body = self._pending[digest][0]
                 if body["kind"] != kind:
                     raise IndexIntegrityError("experimental staged kind differs")
             else:
                 body = self.packed._load(digest, kind)
-            self._remember(key, body, len(canonical_json_bytes(body)))
-        return body
+            # One body/validation record, not separate object/node/False/True
+            # entries. Charge both validation flags at their largest encoded
+            # size; this is bounded encoded accounting, not a Python RSS claim.
+            record = SimpleNamespace(body=body, basic=False, children=False,
+                cache_size=len(canonical_json_bytes(body))
+                    + len(canonical_json_bytes({"basic": False, "children": False})))
+            self._remember(key, record, record.cache_size)
+        return record
+
+    def _load(self, digest, kind):
+        return self._object(digest, kind).body
 
     def _commit(self, root):
         visited = set()
@@ -593,38 +602,44 @@ class _MultiwayRangeDiscriminator:
                 or not index_module._digest(root["digest"])
                 or any(not index_module._integer(root[name]) for name in ("count", "height", "used_bytes"))):
             raise IndexIntegrityError("experimental multiway summary shape differs")
-        cache_key = ("node", root["digest"], tuple(scope), children, canonical_json_bytes(root))
-        cached = self._cached(cache_key)
-        if cached is not None:
-            return cached
-        body = self._load(root["digest"], root["kind"])
+        record = self._object(root["digest"], root["kind"])
+        body = record.body
         leaf = root["kind"] == "range-cell"
         field = "entries" if leaf else "children"
+        # A cached body never vouches for a newly supplied parent summary or
+        # scope. Check this binding on EVERY call, including fully warm nodes.
         if (set(body) != (self._SUMMARY - {"digest"}) | {"domain", "profile", "scope", field}
                 or body["scope"] != list(scope)
                 or any(body[name] != root[name] or type(body[name]) is not type(root[name]) for name in self._SUMMARY - {"digest"})):
             raise IndexIntegrityError("experimental multiway scope/summary differs")
         items = body[field]
-        if len(canonical_json_bytes(items)) != root["used_bytes"] or root["used_bytes"] > self.page_bytes:
-            raise IndexIntegrityError("experimental multiway page bytes differ")
-        if leaf:
-            keys = [tuple(item["key"]) for item in items]
-            if (any(set(item) != {"key", "value"} for item in items) or root["height"] != 0
-                    or len(keys) != root["count"] or any(a >= b for a, b in zip(keys, keys[1:]))
-                    or root["first"] != (list(keys[0]) if keys else None)
-                    or root["last"] != (list(keys[-1]) if keys else None)):
-                raise IndexIntegrityError("experimental multiway cell order/count differs")
-        else:
-            if (not items or any(set(item) != self._SUMMARY or not item["count"] for item in items)
-                    or any(item["height"] + 1 != root["height"] for item in items)
-                    or any(tuple(a["last"]) >= tuple(b["first"]) for a, b in zip(items, items[1:]))
-                    or sum(item["count"] for item in items) != root["count"]
-                    or items[0]["first"] != root["first"] or items[-1]["last"] != root["last"]):
-                raise IndexIntegrityError("experimental multiway branch range/count differs")
-            if children:
-                for child in items:
-                    self._node(child, scope, children=False)
-        return self._remember(cache_key, body, len(canonical_json_bytes(body)) + len(cache_key[-1]))
+        if not record.basic:
+            if len(canonical_json_bytes(items)) != root["used_bytes"] or root["used_bytes"] > self.page_bytes:
+                raise IndexIntegrityError("experimental multiway page bytes differ")
+            if leaf:
+                keys = [tuple(item["key"]) for item in items]
+                if (any(set(item) != {"key", "value"} for item in items) or root["height"] != 0
+                        or len(keys) != root["count"] or any(a >= b for a, b in zip(keys, keys[1:]))
+                        or root["first"] != (list(keys[0]) if keys else None)
+                        or root["last"] != (list(keys[-1]) if keys else None)):
+                    raise IndexIntegrityError("experimental multiway cell order/count differs")
+                record.children = True  # A leaf has no additional child proof.
+            else:
+                if (not items or any(set(item) != self._SUMMARY or not item["count"] for item in items)
+                        or any(item["height"] + 1 != root["height"] for item in items)
+                        or any(tuple(a["last"]) >= tuple(b["first"]) for a, b in zip(items, items[1:]))
+                        or sum(item["count"] for item in items) != root["count"]
+                        or items[0]["first"] != root["first"] or items[-1]["last"] != root["last"]):
+                    raise IndexIntegrityError("experimental multiway branch range/count differs")
+            record.basic = True
+        if children and not record.children:
+            for child in items:
+                self._node(child, scope, children=False)
+            record.children = True  # Never promote after a failed child check.
+        # Child visits can evict the parent. Re-admit this same record through
+        # the one bounded cache; validation state has no separate retention.
+        self._remember(("object", root["digest"], root["kind"]), record, record.cache_size)
+        return body
 
     @staticmethod
     def _route(children, key):
@@ -2576,21 +2591,29 @@ class OwnerContentIndexTests(unittest.TestCase):
             self.assertEqual(page_ranges._cache_bytes, 0)
 
         initial_page_totals = totals()
+        query_page_costs = []
         with mock.patch.object(packed, "_load", wraps=packed._load) as load:
-            first, more = page_view.page(page_prefix, "abc", 3)
+            (first, more), metrics = measure(lambda: page_view.page(page_prefix, "abc", 3), selected=page_ranges)
+            query_page_costs.append({"page_ordinal": 1, "returned_items": len(first), **metrics})
             self.assertEqual([posting.key for posting in first], page_expected[:3])
             self.assertTrue(more)
             page_closed()
             self.assertEqual(sum(call.args[0] == page_root["digest"] for call in load.call_args_list), 1)
-            second, more = page_view.page(page_prefix, "abc", 3, after=first[-1].key)
+            (second, more), metrics = measure(
+                lambda: page_view.page(page_prefix, "abc", 3, after=first[-1].key), selected=page_ranges)
+            query_page_costs.append({"page_ordinal": 2, "returned_items": len(second), **metrics})
             self.assertEqual([posting.key for posting in second], page_expected[3:6])
             self.assertTrue(more)
             page_closed()
             self.assertEqual(sum(call.args[0] == page_root["digest"] for call in load.call_args_list), 2)
-        last, more = page_view.page(page_prefix, "abc", 3, after=second[-1].key)
+        (last, more), metrics = measure(
+            lambda: page_view.page(page_prefix, "abc", 3, after=second[-1].key), selected=page_ranges)
+        query_page_costs.append({"page_ordinal": 3, "returned_items": len(last), **metrics})
         self.assertEqual([posting.key for posting in last], page_expected[6:])
         self.assertFalse(more)
         page_closed()
+        for costs in query_page_costs:
+            self.assertEqual((costs["new_objects"], costs["new_encoded_bytes"]), (0, 0))
 
         iterator = page_view.search_field(page_prefix, "abc")
         try:
@@ -2629,6 +2652,38 @@ class OwnerContentIndexTests(unittest.TestCase):
         self.assertEqual([posting.key for posting in page_view.search_field(page_prefix, "abc")], page_expected)
         page_closed()
         self.assertEqual(totals(), initial_page_totals)
+
+        # Independently spell the existing default envelopes: cache state must
+        # not enter stored bytes, descriptors or the authenticated hash domain.
+        legacy_posting = page_entries[0][1]
+        legacy_source = {name: legacy_posting.to_mapping()[name]
+                         for name in _SourceFactoredSortedDiscriminator._SOURCE_FIELDS}
+        self.assertLessEqual(len(canonical_json_bytes(legacy_source)), page_ranges.page_bytes // 3)
+        legacy_source_body = {"domain": packed._DOMAIN, "profile": PROFILE, "kind": "range-source",
+                              "value": {"inline": legacy_source}}
+        legacy_source_raw = canonical_json_bytes(legacy_source_body)
+        legacy_source_digest = hashlib.sha256(legacy_source_raw).hexdigest()
+
+        def legacy_single_cell(scope, key, value):
+            items = [{"key": list(key), "value": {"inline": value}}]
+            summary = {"kind": "range-cell", "count": 1, "first": list(key), "last": list(key),
+                       "height": 0, "used_bytes": len(canonical_json_bytes(items))}
+            raw = canonical_json_bytes({"domain": packed._DOMAIN, "profile": PROFILE,
+                                        **summary, "scope": list(scope), "entries": items})
+            return {"digest": hashlib.sha256(raw).hexdigest(), **summary}, raw
+
+        legacy_cell, legacy_cell_raw = legacy_single_cell(directory, legacy_posting.key, {
+            "source": legacy_source_digest, "positions": list(legacy_posting.positions),
+            "field_length": legacy_posting.field_length,
+        })
+        legacy_root, legacy_root_raw = legacy_single_cell((), directory, legacy_cell)
+        with index_module._SortedEntries([page_entries[0]], integrity_error=IndexIntegrityError) as ordered:
+            self.assertEqual(page_ranges.build(ordered), legacy_root)
+        for digest, raw in ((legacy_source_digest, legacy_source_raw),
+                            (legacy_cell["digest"], legacy_cell_raw), (legacy_root["digest"], legacy_root_raw)):
+            self.assertEqual(self.connection.execute(
+                "SELECT body FROM packed_posting_experiment WHERE digest=?", (digest,),
+            ).fetchone()[0].encode("utf-8"), raw)
 
         # Missing/corrupt routed posting cells cannot masquerade as absence.
         subtree = ranges._get(range_root, (), directory)
@@ -2722,6 +2777,111 @@ class OwnerContentIndexTests(unittest.TestCase):
         self.assertGreaterEqual(expanded["height"], 2)
         self.assertEqual(growth_relation(expanded), [(key, posting._canonical_bytes()) for key, posting in sorted(expected_growth.items())])
         self.assertEqual(growth_relation(initial), [(first_posting.key, first_posting._canonical_bytes())])
+
+        def growth_closed():
+            self.assertEqual((growth._cache, growth._pending, growth._depth, growth._cache_bytes), ({}, {}, 0, 0))
+
+        root_cache_key = ("object", expanded["digest"], expanded["kind"])
+        with mock.patch.object(packed, "_load", wraps=packed._load) as load, growth._operation():
+            body = growth._node(expanded, growth_scope, children=False)
+            record = growth._cache[root_cache_key][0]
+            self.assertTrue(record.basic)
+            self.assertFalse(record.children)
+            self.assertEqual(len(growth._cache), 1)
+            self.assertEqual(load.call_count, 1)
+            self.assertGreater(len(body["children"]), 1)
+            growth._node(expanded, growth_scope)
+            self.assertTrue(record.children)
+            self.assertIs(growth._cache[root_cache_key][0], record)
+            self.assertEqual(load.call_count, 1 + len(body["children"]))
+            growth._node(expanded, growth_scope, children=False)
+            growth._node(expanded, growth_scope)
+            self.assertEqual(load.call_count, 1 + len(body["children"]))
+            self.assertTrue(all(key[0] == "object" for key in growth._cache))
+            self.assertEqual(len(growth._cache), 1 + len(body["children"]))
+            for name, value in (("count", expanded["count"] + 1), ("count", True),
+                                ("height", expanded["height"] + 1), ("used_bytes", expanded["used_bytes"] + 1),
+                                ("first", list(expanded["last"])), ("last", tuple(expanded["last"]))):
+                with self.subTest(warm_summary=name, replacement_type=type(value).__name__):
+                    with self.assertRaises(IndexIntegrityError):
+                        growth._node({**expanded, name: value}, growth_scope)
+            with self.assertRaises(IndexIntegrityError):
+                growth._node(expanded, growth_scope[:-1] + ("b",))
+            self.assertTrue(record.children)
+            self.assertEqual(growth._cache_bytes, sum(size for _value, size in growth._cache.values()))
+        growth_closed()
+
+        # Basic validation does not authenticate the child bodies. A later
+        # routed read must reject an UNROUTED immediate child that is missing
+        # or corrupt, even though the parent is already in the same cache.
+        unrouted_child = body["children"][-1]
+        self.assertEqual(growth._route(body["children"], tuple(expanded["first"])), 0)
+        for defect in ("missing", "corrupt"):
+            self.connection.execute("SAVEPOINT cache_child_fault")
+            try:
+                with growth._operation():
+                    growth._node(expanded, growth_scope, children=False)
+                    record = growth._cache[root_cache_key][0]
+                    self.assertFalse(record.children)
+                    if defect == "missing":
+                        self.connection.execute("DELETE FROM packed_posting_experiment WHERE digest=?", (unrouted_child["digest"],))
+                    else:
+                        self.connection.execute("UPDATE packed_posting_experiment SET body='{}' WHERE digest=?", (unrouted_child["digest"],))
+                    with self.assertRaises(IndexIntegrityError):
+                        growth._get(expanded, growth_scope, tuple(expanded["first"]))
+                    self.assertFalse(record.children)
+                growth_closed()
+            finally:
+                self.connection.execute("ROLLBACK TO cache_child_fault")
+                self.connection.execute("RELEASE cache_child_fault")
+
+        # The existing 96-posting/oversized-value graph exceeds 128 distinct
+        # authenticated objects. Eviction must discard proof flags as well as
+        # the body; retaining them elsewhere would be another unbounded cache.
+        with mock.patch.object(packed, "_load", wraps=packed._load) as load, growth._operation():
+            growth._node(expanded, growth_scope, children=False)
+            prior = growth._cache[root_cache_key][0]
+            for item_key, value in growth._items(expanded, growth_scope):
+                self.assertEqual(growth._posting(growth_scope, item_key, value)._canonical_bytes(),
+                                 expected_growth[item_key]._canonical_bytes())
+            self.assertTrue(prior.children)
+            self.assertEqual(len(growth._cache), growth.cache_items_limit)
+            self.assertNotIn(root_cache_key, growth._cache)
+            reloaded = growth._object(expanded["digest"], expanded["kind"])
+            self.assertIsNot(reloaded, prior)
+            self.assertFalse(reloaded.basic)
+            self.assertFalse(reloaded.children)
+            growth._node(expanded, growth_scope)
+            self.assertTrue(reloaded.basic and reloaded.children)
+            pressure_loads = load.call_count
+            pressure_unique = len({call.args[0] for call in load.call_args_list})
+            self.assertGreater(pressure_unique, growth.cache_items_limit)
+            self.assertEqual(sum(call.args[0] == expanded["digest"] for call in load.call_args_list), 2)
+            self.assertEqual(growth._cache_bytes, sum(size for _value, size in growth._cache.values()))
+        growth_closed()
+
+        # Counters restart for each query PAGE, so a later cold request is not
+        # misreported as a redundant load within the preceding page. Reuse the
+        # same growth tree, including the existing oversized position vector.
+        with growth._operation():
+            growth_query_root = growth._commit(growth._tree((), [(growth_scope, expanded)]))
+        growth_view = _LayoutSearchDiscriminator(growth, growth_query_root)
+        growth_keys = sorted(expected_growth)
+        large_key = next(key for key, posting in expected_growth.items() if len(posting.positions) == 2048)
+        growth_query_page_costs = []
+        for ordinal, after_rank in enumerate((-1, growth_keys.index(large_key) - 1, len(growth_keys) - 4), 1):
+            cursor = None if after_rank < 0 else growth_keys[after_rank]
+            (page, more), costs = measure(
+                lambda: growth_view.page(growth_scope[:-1], "a", 3, after=cursor), selected=growth)
+            selected_keys = growth_keys[after_rank + 1:after_rank + 4]
+            self.assertEqual([item.key for item in page], selected_keys)
+            self.assertEqual([item._canonical_bytes() for item in page],
+                             [expected_growth[item_key]._canonical_bytes() for item_key in selected_keys])
+            self.assertEqual(more, after_rank + 4 < len(growth_keys))
+            self.assertEqual((costs["new_objects"], costs["new_encoded_bytes"]), (0, 0))
+            growth_query_page_costs.append({"page_ordinal": ordinal, "first_rank": after_rank + 1,
+                                           "returned_items": len(page), **costs})
+            growth_closed()
 
         kept = {key: posting for ordinal, (key, posting) in enumerate(sorted(expected_growth.items())) if ordinal % 3 == 0}
         kept[first_posting.key] = first_posting
@@ -2827,6 +2987,12 @@ class OwnerContentIndexTests(unittest.TestCase):
             overflow_metadata_utf8_bytes=len(large_posting.metadata["qualification"].encode("utf-8")),
             query_page_scope_verified=1, query_close_failure_cleanup_verified=1,
             query_next_request_reauth_verified=1,
+            query_page_costs=query_page_costs, growth_query_page_costs=growth_query_page_costs,
+            single_record_validation_verified=1, warm_scope_summary_checks_verified=1,
+            false_to_true_unrouted_child_checks_verified=1, eviction_discards_validation_verified=1,
+            cache_pressure_loads=pressure_loads, cache_pressure_unique_objects=pressure_unique,
+            default_encoding_fixture_unchanged=1, default_encoding_objects_checked=3,
+            default_encoding_bytes_checked=sum(map(len, (legacy_source_raw, legacy_cell_raw, legacy_root_raw))),
         )
         self.assertTrue(all(len(row) <= 128 for row in rows))
 
@@ -2835,9 +3001,9 @@ class OwnerContentIndexTests(unittest.TestCase):
             "All three updates start from the same retained object union; savepoint rollback prevents one update subsidizing another. The added initial vector graph changes shared preparation/SQLite state, so old elapsed measurements are not a causal comparison.",
             "This small synthetic source is not the 2726-byte Store update; it does not establish retained-scale or end-to-end Mission performance.",
             "Current production persist already writes only reachable final nodes; measurements do not attribute its node growth to writing intermediate ancestors.",
-            "Untimed selected-directory fixtures preserve baseline growth/collapse/overflow and page-local cleanup checks. Sharing adds equal-length/offset revisions, empty inventory vectors, missing/corrupt vector and chunk, closed-shape/field-bound refusal and fresh-request reauthentication.",
+            "Selected-directory fixtures preserve growth/collapse/overflow and cleanup. One authenticated object record retains distinct basic/child proof states under the same limits. Per-page counters isolate within-page rereads; no cross-page cache or sibling-check relaxation.",
             "Only this explicit replacement delta is supported; general public mutation/retry semantics are not qualified. The control materializes the authenticated old relation; its read/reconstruction/sort/build work is included in update timing.",
-            "Page bounds apply to payload JSON, not envelopes/RSS; cache bounds use encoded-byte accounting, and fixture builders/deltas/staging plus the largest decoded value are materialized.",
+            "Page bounds apply to payload JSON, not envelopes/RSS; cache accounting charges each body once plus bounded proof flags, with unchanged 128-entry/2MiB limits. Builders/deltas/staging plus the largest decoded value remain materialized. Default envelope bytes are checked independently.",
             "Oversized values have authenticated chunk trees; arbitrary oversized routing keys, a streaming production builder and crash/restart behavior are not qualified.",
             "Only reachable staged objects persist. Source/directory/posting/overflow/vector byte categories are disjoint. Vector counts only its envelope; its chunks remain generic overflow, not falsely identified as all vector cost. Directory includes manifests and directory pages.",
             "Revision/source fanout is unchanged. Sharing keeps field_length in the membership and authenticates positions separately under the same cache bound. Same-owner old-to-new digest reuse is distinct from query-cache hits or incidental cross-owner similarity in this tiny corpus.",
