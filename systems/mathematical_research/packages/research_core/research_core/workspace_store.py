@@ -34358,7 +34358,7 @@ class WorkspaceStore:
                 self.paths.revalidate_physical(require_root=True, require_database=True)
                 schema = verify_schema_contract(
                     connection, schema_version=int(connection.execute("PRAGMA user_version").fetchone()[0]),
-                    allow_sealed_delete=True,
+                    allow_sealed_delete=str(connection.execute("PRAGMA journal_mode").fetchone()[0]).casefold() == "delete",
                 )
                 schema_token = _ACTIVE_SEALED_READ_SCHEMA.set((connection, self.project_id, schema))
                 self._verify_current_boundary(connection, schema=schema)

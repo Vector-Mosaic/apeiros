@@ -515,10 +515,12 @@ class MissionScientificInitializationTests(unittest.TestCase):
         self._fail(epoch)
         self._quiesce()
         before = self._tables()
-        with self.assertRaisesRegex(StaleCommandError, "existing Context"):
-            self._initialize(expected_store_cut=self._cut())
-        self.assertEqual(self._tables(), before)
-        self.assertEqual(self.store.get_head(self.context_id), old_context)
+        for operation in (self._preflight, self._initialize):
+            with self.subTest(operation=operation.__name__):
+                with self.assertRaises(StaleCommandError):
+                    operation(expected_store_cut=self._cut())
+                self.assertEqual(self._tables(), before)
+                self.assertEqual(self.store.get_head(self.context_id), old_context)
 
     def test_current_sensitive_source_guard_is_not_replaced_by_historical_existence(self):
         document = deep_thaw(self.document)

@@ -1326,6 +1326,10 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         before_reads = int(self.store.read_metadata()["current_project_commit"])
 
         def retrieve(**selection):
+            if selection.get("mode") == "history_read":
+                # Exact historical reads require an explicit raw-body choice,
+                # including denials that must reach the grant/cut boundary.
+                selection.setdefault("include_raw_bodies", False)
             return self.interface.execute_delegated_read(
                 self._request(RETRIEVE, {"purpose": assignment, **selection}), grant=grant,
                 binding=self._historical_execution_binding(binding, grant),
@@ -1366,12 +1370,16 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertEqual([item["id"] for item in predecessor["result"]["items"]],
                          [f"evidence:{evidence_id}@1"])
         for selector in (f"evidence:{evidence_id}@3", "branch:branch.theta@1"):
-            with self.subTest(forbidden_selector=selector), self.assertRaises(MissionInterfaceError):
-                retrieve(mode="history_read", ids=[selector])
-        with self.assertRaises(MissionInterfaceError):
+            with self.subTest(forbidden_selector=selector):
+                with self.assertRaises(MissionInterfaceError) as denied:
+                    retrieve(mode="history_read", ids=[selector])
+                self.assertEqual(denied.exception.code, "historical_read_material_unavailable")
+        with self.assertRaises(MissionInterfaceError) as denied:
             retrieve(mode="history_inventory", source_families=["branches"])
-        with self.assertRaises(MissionInterfaceError):
+        self.assertEqual(denied.exception.code, "historical_read_scope_denied")
+        with self.assertRaises(MissionInterfaceError) as denied:
             retrieve(mode="history_read", ids=[f"evidence:{evidence_id}@1"], include_raw_bodies=True)
+        self.assertEqual(denied.exception.code, "historical_read_raw_body_denied")
         future = retrieve(mode="history_search", query="continuity-future-needle", fields=["content"])
         self.assertEqual(future["result"]["items"], [])
 
@@ -1380,8 +1388,9 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         foreign = deep_thaw(self.store.read_evidence_meaning_revision(evidence_id, 1))
         foreign["record"]["subject"]["mission_id"] = "mission.other"
         with mock.patch.object(self.store, "read_evidence_meaning_revision", return_value=foreign):
-            with self.assertRaises(MissionInterfaceError):
+            with self.assertRaises(MissionInterfaceError) as denied:
                 retrieve(mode="history_read", ids=[f"evidence:{evidence_id}@1"])
+            self.assertEqual(denied.exception.code, "historical_read_material_unavailable")
             with self.assertRaisesRegex(ValueError, "another Mission"):
                 self.interface._historical_authoritative_document(f"evidence:{evidence_id}@1")
         with mock.patch.object(self.store, "read_evidence_meaning_revision",
