@@ -1771,8 +1771,43 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
     def _projected_population_comparison(self, *, occurrence_control=False):
         """One fixture and source oracle for the two fixed population controls."""
         started = time.perf_counter()
-        account_codepoints = 256 if occurrence_control else 2048
+        account_codepoints = 2048
         affected = "context.index-control.00"
+
+        def treatments(owner):
+            result = self._index_context_treatments(owner, account_codepoints=account_codepoints)
+            if not occurrence_control:
+                return result
+            # Moderate, alphabetic vocabulary rather than numeric labels or a
+            # random near-maximal trigram corpus. Repeated sentence structure
+            # remains deliberate and is not representative Mission prose.
+            vocabularies = (
+                "apricot blossom cedar daffodil elder fern garden hazel iris jasmine kale lavender meadow nectarine orchard petal quince rosemary seed thyme umber violet willow yarrow zinnia acorn bramble clover dahlia elm fig grove heather ivy juniper lilac moss nettle olive pear",
+                "anchor beacon canvas dock estuary ferry gulf harbor inlet jetty keel lagoon marina narwhal ocean pier quay rudder sailor tide vessel wharf yacht ballast channel current drift eider foam gull horizon island launch mast oar pilot reef shoal trawler wake",
+                "anvil bracket chisel drill enamel forge gauge hinge iron joint kiln lathe mallet nail oil plane rivet saw tongs varnish wedge axle bolt clamp dowel edge file groove handle inlay jig knurl lever mould notch panel rasp spindle timber vise",
+                "badger canopy deer evergreen fox glade hawk insect jay kestrel lichen maple nest owl pine rabbit squirrel thicket undergrowth vole woodpecker bark creek dusk earth feather granite hollow leaf mist needle pebble root shade trail valley walnut brook clearing soil",
+                "almond barley cinnamon dumpling endive fennel ginger honey icing jelly kidney lemon millet nutmeg oat parsley radish saffron turnip vanilla yeast zest basil carrot date escarole flour garlic herb lentil mushroom onion pepper raisin sesame tarragon vinegar wheat yogurt zucchini",
+                "archive binding chapter dictionary edition folio glossary heading index journal keyword ledger margin notebook outline paragraph quotation reader shelf title volume writing appendix bibliography catalogue document excerpt footnote guide handbook illustration leaflet manuscript novel preface register section transcript typology verse",
+                "ascent boulder cairn descent escarpment foothill glacier height incline knoll ledge moraine outcrop plateau ridge scree summit traverse upland vista watershed altitude basin col peak saddle slope talus ravine pass contour ice snow gravel crag couloir gully horizon shelter terrace",
+                "avenue bakery courtyard doorway entrance fountain gallery hospital inn kiosk lane market nursery office pavement plaza quarter roadway station tower arcade bridge clock district fence gate hall intersection landmark mill porch ramp sidewalk tavern viaduct wall window workshop square park",
+            )
+            words = vocabularies[owner].split()
+            self.assertEqual(len(words), len(set(words)))
+            self.assertTrue(32 <= len(words) <= 64)
+            for ordinal, treatment in enumerate(result.values()):
+                sentences = []
+                for number in range(48):
+                    offset = ordinal * 7 + number * 11
+                    terms = [words[(offset + step) % len(words)] for step in (0, 3, 9, 14, 22, 31)]
+                    sentences.append(f"The {terms[0]} account links {terms[1]} with {terms[2]}. "
+                                     f"A {terms[3]} note preserves {terms[4]} alongside {terms[5]}. ")
+                account = ("controlcase Straße finite interface term000. " + "".join(sentences))[:account_codepoints]
+                self.assertEqual(len(account), account_codepoints)
+                if owner == 7 and ordinal == 7:
+                    account += " only-owner-07"
+                treatment["account"] = account
+            self.assertEqual(len({item["account"] for item in result.values()}), 8)
+            return result
 
         def project(document, revision):
             record = context_module._record_from_document(document)
@@ -1789,6 +1824,7 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
 
         def source_summary(cut, inventory):
             counts = Counter()
+            distinct_grams, distinct_accounts = {}, {}
             for scope, source in inventory:
                 counts[scope + "_source_projections"] += 1
                 counts[scope + "_document_utf8_bytes"] += len(canonical_json_bytes(source.document))
@@ -1801,6 +1837,25 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
                     counts[scope + "_field_utf8_bytes"] += size
                     counts[scope + "_" + variant + "_casefolded_field_codepoints"] += sum(
                         len(text.casefold()) for text in fields.values())
+                    if occurrence_control:
+                        vocabulary = distinct_grams.setdefault((scope, variant), set())
+                        for text in fields.values():
+                            folded = text.casefold()
+                            grams = {folded[position:position + width] for width in (1, 2, 3)
+                                     for position in range(len(folded) - width + 1)}
+                            vocabulary.update(grams)
+                            counts[scope + "_" + variant + "_distinct_field_grams_sum"] += len(grams)
+                            counts["expected_lexical_memberships"] += len(grams)
+                            counts[scope + "_" + variant + "_position_offsets"] += sum(
+                                max(0, len(folded) - width + 1) for width in (1, 2, 3))
+                        counts["expected_inventory_memberships"] += 1
+                if occurrence_control:
+                    distinct_accounts.setdefault(scope, set()).update(
+                        treatment["account"] for treatment in source.document["treatments"].values())
+            for (scope, variant), grams in distinct_grams.items():
+                counts[scope + "_" + variant + "_unique_grams"] = len(grams)
+            for scope, accounts in distinct_accounts.items():
+                counts[scope + "_distinct_accounts"] = len(accounts)
             return {"synthetic_cut": cut, "source_projections": len(inventory),
                     "unique_owners": len({source.identity for _, source in inventory}),
                     "unique_owner_revisions": len({(source.identity, source.revision) for _, source in inventory}),
@@ -1818,7 +1873,7 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
                     "project_id": "project.rh", "mission_id": "mission.1", "context_id": identity,
                     "purpose": "Synthetic Mission-wide understanding, not Strategy selection.",
                     "question": "What remains established across the parent program?",
-                    "treatments": self._index_context_treatments(owner, account_codepoints=account_codepoints), "exposed_treatments": [],
+                    "treatments": treatments(owner), "exposed_treatments": [],
                     "known_omissions": [], "restricted_uses": [],
                     "restrictions": ["Synthetic structural fixture; no mathematical proof."],
                     "independence_treatment": {"approach": "Synthetic fixture; no independence claim."},
@@ -1836,6 +1891,8 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
                 summaries.append(source_summary(cut, inventory))
                 self.assertEqual(summaries[-1]["current_at_cut_source_projections"], 8)
                 self.assertEqual(summaries[-1]["retained_history_source_projections"], 7 + cut)
+                if occurrence_control:
+                    self.assertEqual(summaries[-1]["current_at_cut_distinct_accounts"], 64)
 
             capture(1)
             for revision in (2, 3, 4):
@@ -1872,9 +1929,14 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
                 capture(revision)
             return tuple(inventories), summaries, corrections
 
-        self._report_fixture_progress(0, 0, 1)
+        # The admitted three-phase profile cannot skip its external-control
+        # phase. This candidate-only rung emits no fixture events; ordinary
+        # test-level progress and the final numeric result remain available.
+        if not occurrence_control:
+            self._report_fixture_progress(0, 0, 1)
         (inventories, summaries, corrections), source_work = self._phase(prepare_sources)
-        self._report_fixture_progress(0, 1, 1)
+        if not occurrence_control:
+            self._report_fixture_progress(0, 1, 1)
         query_cases = (
             ("common_initial_root", "controlcase", "current_at_cut", "root", 1),
             ("common_initial_delegated", "controlcase", "current_at_cut", "delegated", 1),
@@ -1900,8 +1962,9 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
         }
         self.assertEqual(list(expected_counts.values()), [8, 8, 1, 0, 1, 0, 1, 1, 1, 1, 11, 11, 3, 2, 8, 0])
         layouts, preparations, comparisons = [], [], []
-        for phase, alternative in enumerate((False, True), 1):
-            self._report_fixture_progress(phase, 0, 1)
+        for phase, alternative in enumerate((True,) if occurrence_control else (False, True), 1):
+            if not occurrence_control:
+                self._report_fixture_progress(phase, 0, 1)
             comparison_started = time.perf_counter()
             rows, preparation = self._compare_retained_source_layouts(
                 inventories[0], inventories[1], 1, 2,
@@ -1914,6 +1977,10 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
             row = rows[0]
             self.assertEqual(row["variant"], 4 + int(alternative) * (2 if occurrence_control else 1))
             self.assertEqual([item["source_cut"] for item in row["post_update_cut_audits"]], [1, 2, 3, 4])
+            if occurrence_control:
+                for observed, source_shape in zip(row["post_update_cut_audits"], summaries):
+                    self.assertEqual(observed["memberships"], source_shape["expected_lexical_memberships"]
+                                     + source_shape["expected_inventory_memberships"])
             for name, expected in expected_counts.items():
                 self.assertEqual(row["queries"][name]["returned_items"], expected)
                 self.assertEqual(row["queries"][name]["pages"], max(1, (expected + 2) // 3))
@@ -1936,16 +2003,18 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
             layouts.append(row)
             preparations.append({"variant": row["variant"], "initial_delta_preparation": preparation})
             comparisons.append(comparison)
-            self._report_fixture_progress(phase, 1, 1)
-        self.assertEqual(layouts[0]["initial_current_delta_census"], layouts[1]["initial_current_delta_census"])
-        self.assertEqual([item["current_delta_census"] for item in layouts[0]["successive_updates"]],
-                         [item["current_delta_census"] for item in layouts[1]["successive_updates"]])
-        for comparison in comparisons:
-            for metric in ("final_retained_encoded_bytes", "all_updates_new_encoded_bytes",
-                           "all_updates_elapsed_seconds", "all_queries_elapsed_seconds"):
-                comparison[metric + "_relative_to_external_compact"] = comparison[metric] / comparisons[0][metric]
-            if comparison["update_cpu_available"] and comparisons[0]["update_cpu_available"] and comparisons[0]["all_updates_user_cpu_seconds"] > 0:
-                comparison["update_cpu_relative_to_external_compact"] = comparison["all_updates_user_cpu_seconds"] / comparisons[0]["all_updates_user_cpu_seconds"]
+            if not occurrence_control:
+                self._report_fixture_progress(phase, 1, 1)
+        if not occurrence_control:
+            self.assertEqual(layouts[0]["initial_current_delta_census"], layouts[1]["initial_current_delta_census"])
+            self.assertEqual([item["current_delta_census"] for item in layouts[0]["successive_updates"]],
+                             [item["current_delta_census"] for item in layouts[1]["successive_updates"]])
+            for comparison in comparisons:
+                for metric in ("final_retained_encoded_bytes", "all_updates_new_encoded_bytes",
+                               "all_updates_elapsed_seconds", "all_queries_elapsed_seconds"):
+                    comparison[metric + "_relative_to_external_compact"] = comparison[metric] / comparisons[0][metric]
+                if comparison["update_cpu_available"] and comparisons[0]["update_cpu_available"] and comparisons[0]["all_updates_user_cpu_seconds"] > 0:
+                    comparison["update_cpu_relative_to_external_compact"] = comparison["all_updates_user_cpu_seconds"] / comparisons[0]["all_updates_user_cpu_seconds"]
         current_bytes = summaries[0]["current_at_cut_field_utf8_bytes"]
         prefix = ("CUMULATIVE_OCCURRENCE_FACTORING_CONTROL" if occurrence_control
                   else "CUMULATIVE_PROJECTED_POPULATION_CONTROL")
@@ -1956,7 +2025,8 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
             "checkpoint_copy_calls": 0, "copied_database_bytes": 0,
             "initial_current_projected_field_utf8_bytes": current_bytes,
             "initial_current_projected_bytes_within_nominal_rung": int(256 * 1024 <= current_bytes <= 384 * 1024),
-            **({"account_codepoints": account_codepoints, "occurrence_factoring_control": 1} if occurrence_control else {}),
+            **({"account_codepoints": account_codepoints, "occurrence_factoring_control": 1,
+                "external_compact_control_available": 0, "fixture_phase_events": 0} if occurrence_control else {}),
             "current_field_presence_expected_memberships": 0,
             "page_payload_bytes": 4096, "externalization_threshold_bytes": 4096 // 3,
             "temporary_directory_setup": self.setup_work, "source_projection_preparation": source_work,
@@ -1965,14 +2035,14 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
             "comparison_observations": comparisons, "total_elapsed_seconds": time.perf_counter() - started,
         }], "limits": [
             "Fixed eight-owner synthetic projection control; raw unittest discovery includes it. No larger corpus ladder, production workload, full-growth qualification or format-selection gate.",
-            ("The same eight-treatment recipe uses256-codepoint accounts, shared prose and one rare marker for a smaller occurrence-factoring control; owner labels are not lexical diversity."
+            ("Occurrence6 alone uses2048-codepoint accounts with32-64 distinct alphabetic vocabulary words per owner and deterministic sentence rotations. Query anchors and a rare marker remain; templates/vocabulary repeat and are not real Mission prose."
              if occurrence_control else "The unchanged Store fixture recipe supplies eight treatments per owner, shared prose and one rare marker. Numeric owner labels do not establish meaningful lexical diversity."),
             "The Context owner validates records and real projectors/source_entries derive memberships. Synthetic origins, selections and cuts are not authenticated Store history, grants or publication proof.",
-            ("Actual current/retained projected field bytes are measured; this256-codepoint-account control is intentionally below the nominal256-384KiB population rung. Its flag is not an acceptance gate."
+            ("Actual current/retained bytes, per-field distinct-gram sums, per-projection gram unions and positional offsets are measured. Gram unions are not physical counts; the nominal256-384KiB flag describes size, not an acceptance gate."
              if occurrence_control else "Actual current root-plus-delegated field UTF8 bytes are measured against a nominal256-384KiB rung; the flag reports shape, not assumed size or a cost threshold. Retained extents are separate."),
             "Only owner00/part0 changes: append, equal-length correction, prefix insertion. Seven other owners, other treatments and all non-account qualifications/metadata are asserted equal.",
             "Preserved Context defaults have empty known_omissions and therefore no current-field-presence memberships. This control does not establish presence replacement/removal behavior.",
-            ("Only compact external4 and occurrence-factored6 run over identical inputs in separate scratch databases. Ordered authenticated seeks replace the count-based query heuristic only for6."
+            ("Only occurrence-factored6 runs; no external4 baseline or relative costs are emitted. No fixture-phase events are sent because the admitted sequence cannot skip its external phase; ordinary test progress and final numeric output remain."
              if occurrence_control else "Only compact external4 and compact inline-leaf5 run, sequentially over identical inputs in separate scratch databases. No rejected control or legacy Store history is constructed."),
             "Four exact roots are independently source-audited after later writes. Both projections/scopes preserve full Posting meaning, and16 source-derived query cases traverse all advancing pages without writes.",
             "Audit components separate source derivation/sort, ordered source-plus-graph comparison and cleanup. Comparison includes source decoding and equality, not isolated graph IO.",
@@ -1983,7 +2053,8 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
             "Owner-affinity instrumentation is not active for these modes; absence is not zero unrelated-page work or locality proof. Position census measures current memberships, not unique vectors or allocations.",
             "Process peak RSS is lifetime high water; fixture source inventories and decoded positions remain materialized. Page/cache bounds do not establish whole-process bounded memory.",
             "Sequential instrumented elapsed/CPU and OS IO are diagnostic and cache-sensitive, not randomized performance proof or an accepted SLO. Unavailable resource counters remain explicit.",
-            "Both candidates and relative costs are emitted without a savings gate. A semantic pass does not select a format; missing savings or CPU regression needs explicit interpretation.",
+            ("This larger alphabetic source shape differs from prior256-codepoint/shared-prose controls; cross-checkpoint timings are not direct speedup ratios. No format/SLO selection, owner/history scaling or production claim follows from a semantic pass."
+             if occurrence_control else "Both candidates and relative costs are emitted without a savings gate. A semantic pass does not select a format; missing savings or CPU regression needs explicit interpretation."),
         ]}, sort_keys=True), flush=True)
 
     def test_eight_owner_projected_population_compact_leaf_comparison(self):
@@ -1991,7 +2062,7 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
         self._projected_population_comparison()
 
     def test_small_owner_occurrence_factoring_comparison(self):
-        """Reduced actual-projector comparison; native tiny gates precede this run."""
+        """One occurrence-only field-growth rung; same eight owners and four cuts."""
         self._projected_population_comparison(occurrence_control=True)
 
     def test_single_64kib_context_position_codec_comparison(self):
