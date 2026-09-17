@@ -2883,6 +2883,148 @@ class OwnerContentIndexTests(unittest.TestCase):
                                            "returned_items": len(page), **costs})
             growth_closed()
 
+        # Isolate incidental sibling normalization from a real retained
+        # revision addition. Each case starts at this SAME immutable tree;
+        # retained originals are never relabelled as replaceable current heads.
+        # Observe the existing calls, without copying/changing the algorithm.
+        def rebalance_case(posting, replacement):
+            touched, changed_operands, pair_outputs = set(), set(), {}
+            pairs = {"repacked_pairs": 0, "touched_pairs": 0, "untouched_pairs": 0,
+                     "changed_operand_pairs": 0, "unchanged_operand_pairs": 0}
+            frames, node_depth, pack_depth = [], 0, 0
+            original_update, original_rebalance = growth._update, growth._rebalance
+            original_node, original_pack = growth._node, growth._pack
+
+            def observed_update(root, scope, changes):
+                if changes:
+                    touched.add(root["digest"])
+                result = original_update(root, scope, changes)
+                if changes:
+                    touched.update(page["digest"] for page in result)
+                    changed_operands.update(page["digest"] for page in result if page["digest"] != root["digest"])
+                return result
+
+            def observed_rebalance(scope, pages):
+                frame = {"scope": scope, "operands": []}
+                frames.append(frame)
+                try:
+                    result = original_rebalance(scope, pages)
+                    self.assertEqual(frame["operands"], [])
+                    return result
+                finally:
+                    self.assertIs(frames.pop(), frame)
+
+            def observed_node(root, scope, *, children=True):
+                nonlocal node_depth
+                # Only the two direct sibling reads in _rebalance are pair
+                # operands; recursive child/overflow authentication is not.
+                if frames and not node_depth and not pack_depth:
+                    self.assertEqual(scope, frames[-1]["scope"])
+                    frames[-1]["operands"].append(root)
+                node_depth += 1
+                try:
+                    return original_node(root, scope, children=children)
+                finally:
+                    node_depth -= 1
+
+            def observed_pack(scope, kind, items):
+                nonlocal pack_depth
+                operands = None
+                if frames and not pack_depth:
+                    frame = frames[-1]
+                    self.assertEqual(scope, frame["scope"])
+                    self.assertEqual(len(frame["operands"]), 2)
+                    operands, frame["operands"] = frame["operands"], []
+                pack_depth += 1
+                try:
+                    result = original_pack(scope, kind, items)
+                finally:
+                    pack_depth -= 1
+                if operands is not None:
+                    digests = {page["digest"] for page in operands}
+                    requested = bool(digests & touched)
+                    already_changed = bool(digests & changed_operands)
+                    pairs["repacked_pairs"] += 1
+                    pairs["touched_pairs" if requested else "untouched_pairs"] += 1
+                    pairs["changed_operand_pairs" if already_changed else "unchanged_operand_pairs"] += 1
+                    for page in result:
+                        digest = page["digest"]
+                        pair_outputs[digest] = pair_outputs.get(digest, 0) | (1 if requested else 2)
+                        if requested:
+                            touched.add(digest)
+                        if digest not in digests:
+                            changed_operands.add(digest)
+                return result
+
+            def action():
+                with growth._operation():
+                    if replacement is None:
+                        value = growth._factor(posting.to_mapping())
+                        delta = {posting.key: (value, value)}
+                    else:
+                        delta = {replacement.key: (None, growth._factor(replacement.to_mapping()))}
+                    with (mock.patch.object(growth, "_update", new=observed_update),
+                          mock.patch.object(growth, "_rebalance", new=observed_rebalance),
+                          mock.patch.object(growth, "_node", new=observed_node),
+                          mock.patch.object(growth, "_pack", new=observed_pack)):
+                        return growth._commit(growth._finish(growth_scope, growth._update(expanded, growth_scope, delta)))
+
+            boundary = self.connection.execute("SELECT COALESCE(MAX(rowid),0) FROM packed_posting_experiment").fetchone()[0]
+            root, costs = measure(action, classify=True, selected=growth)
+            self.assertEqual(pairs["touched_pairs"] + pairs["untouched_pairs"], pairs["repacked_pairs"])
+            self.assertEqual(pairs["changed_operand_pairs"] + pairs["unchanged_operand_pairs"], pairs["repacked_pairs"])
+            self.assertEqual((frames, node_depth, pack_depth), ([], 0, 0))
+            # Intersect pair outputs with genuinely inserted reachable objects.
+            # Hash attempts/staged intermediates are not charged as disk writes.
+            attribution = {name: {"objects": 0, "encoded_bytes": 0}
+                           for name in ("touched_pair_only", "untouched_pair_only", "both_pair_kinds", "other")}
+            for digest, raw in self.connection.execute(
+                    "SELECT digest,body FROM packed_posting_experiment WHERE rowid>?", (boundary,)):
+                category = {1: "touched_pair_only", 2: "untouched_pair_only", 3: "both_pair_kinds"}.get(
+                    pair_outputs.get(digest), "other")
+                attribution[category]["objects"] += 1
+                attribution[category]["encoded_bytes"] += len(raw.encode("utf-8"))
+            self.assertEqual(sum(item["objects"] for item in attribution.values()), costs["new_objects"])
+            self.assertEqual(sum(item["encoded_bytes"] for item in attribution.values()), costs["new_encoded_bytes"])
+            growth_closed()
+            return root, costs, pairs, attribution
+
+        rebalance_cases = []
+        initial_rebalance_totals = totals()
+        initial_growth_relation = [(key, posting._canonical_bytes()) for key, posting in sorted(expected_growth.items())]
+        for location, owner_ordinal in enumerate((0, 16, 31)):
+            owner_id = f"evidence.growth.{owner_ordinal:03}"
+            old = max((posting for key, posting in expected_growth.items() if key[1] == owner_id), key=lambda item: item.key[2])
+            revised = next(replace(posting, metadata=old.metadata)
+                           for scope, posting in self._entries(owner_id, "a" * (old.field_length + 1),
+                               revision=old.key[2] + 1, scope="retained_history") if scope == growth_scope)
+            self.assertNotIn(revised.key, expected_growth)
+            self.assertEqual(revised.metadata, old.metadata)
+            self.assertEqual(revised.positions, old.positions + (old.field_length,))
+            for delta_kind, replacement in enumerate((None, revised)):
+                self.connection.execute("SAVEPOINT isolated_rebalance_case")
+                try:
+                    changed_root, costs, pairs, attribution = rebalance_case(old, replacement)
+                    expected = dict(expected_growth)
+                    if replacement is not None:
+                        expected[replacement.key] = replacement
+                    self.assertEqual(growth_relation(changed_root),
+                                     [(key, posting._canonical_bytes()) for key, posting in sorted(expected.items())])
+                    self.assertEqual(growth_relation(expanded), initial_growth_relation)
+                    # No-op logical identity is required; physical identity and
+                    # writes are observations, not an assumed normalization bug.
+                    rebalance_cases.append({"location": location, "delta_kind": delta_kind,
+                        "initial_height": expanded["height"], "result_height": changed_root["height"],
+                        "initial_memberships": len(expected_growth), "result_memberships": len(expected),
+                        "physical_root_changed": int(changed_root["digest"] != expanded["digest"]),
+                        "independent_relation_equal": 1, "old_root_equal": 1,
+                        "measurement": costs, "pairs": pairs, "new_object_attribution": attribution})
+                finally:
+                    self.connection.execute("ROLLBACK TO isolated_rebalance_case")
+                    self.connection.execute("RELEASE isolated_rebalance_case")
+                self.assertEqual(totals(), initial_rebalance_totals)
+                growth_closed()
+
         kept = {key: posting for ordinal, (key, posting) in enumerate(sorted(expected_growth.items())) if ordinal % 3 == 0}
         kept[first_posting.key] = first_posting
         with growth._operation():
@@ -2993,6 +3135,7 @@ class OwnerContentIndexTests(unittest.TestCase):
             cache_pressure_loads=pressure_loads, cache_pressure_unique_objects=pressure_unique,
             default_encoding_fixture_unchanged=1, default_encoding_objects_checked=3,
             default_encoding_bytes_checked=sum(map(len, (legacy_source_raw, legacy_cell_raw, legacy_root_raw))),
+            rebalance_cases=rebalance_cases,
         )
         self.assertTrue(all(len(row) <= 128 for row in rows))
 
@@ -3002,7 +3145,7 @@ class OwnerContentIndexTests(unittest.TestCase):
             "This small synthetic source is not the 2726-byte Store update; it does not establish retained-scale or end-to-end Mission performance.",
             "Current production persist already writes only reachable final nodes; measurements do not attribute its node growth to writing intermediate ancestors.",
             "Selected-directory fixtures preserve growth/collapse/overflow and cleanup. One authenticated object record retains distinct basic/child proof states under the same limits. Per-page counters isolate within-page rereads; no cross-page cache or sibling-check relaxation.",
-            "Only this explicit replacement delta is supported; general public mutation/retry semantics are not qualified. The control materializes the authenticated old relation; its read/reconstruction/sort/build work is included in update timing.",
+            "Only explicit fixture deltas are supported. Six savepoint-isolated rebalance cases compare identical replacement and retained revision addition at early/middle/late keys, not current-head removal. Physical identity/writes are observations; pair instrumentation changes timing. The whole-manifest control includes old-relation read/reconstruction/sort/build work.",
             "Page bounds apply to payload JSON, not envelopes/RSS; cache accounting charges each body once plus bounded proof flags, with unchanged 128-entry/2MiB limits. Builders/deltas/staging plus the largest decoded value remain materialized. Default envelope bytes are checked independently.",
             "Oversized values have authenticated chunk trees; arbitrary oversized routing keys, a streaming production builder and crash/restart behavior are not qualified.",
             "Only reachable staged objects persist. Source/directory/posting/overflow/vector byte categories are disjoint. Vector counts only its envelope; its chunks remain generic overflow, not falsely identified as all vector cost. Directory includes manifests and directory pages.",
