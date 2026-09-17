@@ -587,7 +587,8 @@ class IndexDevelopmentControlTests(unittest.TestCase):
 
     def _compare_retained_source_layouts(self, before_inventory, after_inventory, before_cut, after_cut,
                                         *, continuations=(), multiway_only=False, progress=None,
-                                        position_mode=None, selected_queries=None, position_census=False):
+                                        position_mode=None, selected_queries=None, position_census=False,
+                                        inline_posting_leaves=False):
         """Existing physical experiments over explicitly supplied source cuts.
 
         Immutable source inventories are shared inputs, never index-derived
@@ -726,10 +727,12 @@ class IndexDevelopmentControlTests(unittest.TestCase):
         if position_mode is not None:
             self.assertFalse(multiway_only)
             self.assertIn(position_mode, ("inline", "oversized_exact", "oversized_compact"))
+        if inline_posting_leaves:
+            self.assertEqual(position_mode, "oversized_compact")
         # Each explicit mode needs a fresh schema as well as empty data; the
         # comparison savepoint rolls back rows, not the committed table setup.
         target_name = ("small-layout-control.sqlite3" if position_mode is None
-                       else f"small-layout-control-{position_mode}.sqlite3")
+                       else f"small-layout-control-{position_mode}{'-inline-leaves' if inline_posting_leaves else ''}.sqlite3")
         target_path = Path(self.temporary.name) / target_name
         rows = []
         with closing(sqlite3.connect(target_path)) as target:
@@ -737,7 +740,8 @@ class IndexDevelopmentControlTests(unittest.TestCase):
             if position_mode is None:
                 ranges = layout_fixture._MultiwayRangeDiscriminator(packed)
             else:
-                ranges = layout_fixture._MultiwayRangeDiscriminator(packed, position_mode=position_mode)
+                ranges = layout_fixture._MultiwayRangeDiscriminator(
+                    packed, position_mode=position_mode, inline_posting_leaves=inline_posting_leaves)
             target.commit()
 
             def measure(action, *, classify=False):
@@ -803,7 +807,8 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 return changed, costs
 
             if position_mode is not None:
-                variant = {"inline": 1, "oversized_exact": 3, "oversized_compact": 4}[position_mode]
+                variant = (5 if inline_posting_leaves else
+                           {"inline": 1, "oversized_exact": 3, "oversized_compact": 4}[position_mode])
                 selected_layouts = ((variant, ranges),)
             else:
                 selected_layouts = ((1, ranges),) if multiway_only else enumerate((packed, ranges))
@@ -1834,18 +1839,22 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
             ("unicode_casefold", "STRASSE", "current_at_cut", "root", 4),
         )
         layouts, preparations, comparisons = [], [], []
-        for phase, mode in enumerate(("inline", "oversized_exact", "oversized_compact"), 1):
+        for phase, (mode, inline_leaves) in enumerate((
+            ("inline", False), ("oversized_exact", False),
+            ("oversized_compact", False), ("oversized_compact", True),
+        ), 1):
             self._report_fixture_progress(phase, 0, 1)
             comparison_started = time.perf_counter()
             rows, preparation = self._compare_retained_source_layouts(
                 inventories[0], inventories[1], 1, 2,
                 continuations=((3, inventories[2]), (4, inventories[3])),
                 position_mode=mode, selected_queries=query_cases, position_census=True,
+                inline_posting_leaves=inline_leaves,
             )
             comparison_elapsed = time.perf_counter() - comparison_started
             self.assertEqual(len(rows), 1)
             row = rows[0]
-            self.assertEqual(row["variant"], (1, 3, 4)[phase - 1])
+            self.assertEqual(row["variant"], (1, 3, 4, 5)[phase - 1])
             self.assertEqual([audit["source_cut"] for audit in row["post_update_cut_audits"]], [1, 2, 3, 4])
             censuses = [row["initial_current_delta_census"]] + [item["current_delta_census"] for item in row["successive_updates"]]
             self.assertGreaterEqual(censuses[0]["position_vectors"]["oversized_exact_vector_equal"], 2)
@@ -1873,15 +1882,16 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
             preparations.append({"variant": row["variant"], "initial_delta_preparation": preparation})
             comparisons.append(comparison)
             self._report_fixture_progress(phase, 1, 1)
-        self.assertEqual([row["initial_current_delta_census"] for row in layouts], [layouts[0]["initial_current_delta_census"]] * 3)
+        self.assertEqual([row["initial_current_delta_census"] for row in layouts], [layouts[0]["initial_current_delta_census"]] * len(layouts))
         successive_censuses = [[item["current_delta_census"] for item in row["successive_updates"]] for row in layouts]
-        self.assertEqual(successive_censuses, [successive_censuses[0]] * 3)
+        self.assertEqual(successive_censuses, [successive_censuses[0]] * len(layouts))
         for comparison in comparisons:
             baseline = comparisons[0]
             for metric in ("final_retained_encoded_bytes", "all_updates_new_encoded_bytes",
                            "all_updates_elapsed_seconds", "all_queries_elapsed_seconds"):
                 comparison[metric + "_relative_to_inline"] = comparison[metric] / baseline[metric]
                 comparison[metric + "_below_inline"] = int(comparison[metric] < baseline[metric])
+                comparison[metric + "_relative_to_external_compact"] = comparison[metric] / comparisons[2][metric]
             if (comparison["update_cpu_available"] and baseline["update_cpu_available"]
                     and baseline["all_updates_user_cpu_seconds"] > 0):
                 comparison["update_cpu_relative_to_inline"] = comparison["all_updates_user_cpu_seconds"] / baseline["all_updates_user_cpu_seconds"]
@@ -1899,13 +1909,13 @@ class IndexProjectionDevelopmentControlTests(unittest.TestCase):
             "One explicit 64KiB synthetic Context control; raw unittest discovery includes it. Not the 1MiB Store result, an 8MiB rung, production workload or full-growth qualification.",
             "The Context owner validates semantic records; real projectors and source_entries derive all memberships. Synthetic origin/cut/selection numbers are not authenticated Store history or grants.",
             "No Store is constructed, published, checkpointed or copied. Temporary-directory setup, source projection and candidate phases are separate; zero copy counters describe absent operations.",
-            "Variants1/3/4 are inline, oversized-exact and oversized-compact. Each starts from the same source inventories in a rolled-back savepoint; no unconditional-sharing arm is repeated.",
+            "Variants1/3/4/5 are inline, oversized-exact, oversized-compact and compact with bounded small posting leaves inside directory values. Fresh per-mode databases use identical source inventories; no unconditional-sharing arm.",
             "Unrelated sorts before used in both canonical projections. Equal-length correction, later append and deliberate pre-run insertion separate source rekey, field-length change and absolute-position translation.",
             "Every root is independently source-audited after all updates. Current/retained and root/delegated searches verify exact reference, digest, origin, selection metadata and substring results with advancing pages.",
             "Qualifications and unchanged treatment/context fields are exact source assertions; index membership never replaces source authority or mathematical validity.",
             "Position census counts current lexical memberships, offsets and canonical absolute-vector bytes, not unique vectors or physical allocations. Equality and nonzero constant translation are distinct.",
             "The compact codec changes only lossless representation and still reconstructs complete positions. Sparse/tiny/grammar/corruption checks belong to the existing codec test owner, not this cost fixture.",
-            "Writer externalizes above page/3 and uses compact only when smaller. Reader accepts authenticated equivalent absolute vectors and validates positions, without recomputing optimal encoding choice.",
+            "Writer externalizes positions above page/3 and uses compact only when smaller. Variant5 additionally inlines only complete small posting values within page/3; exact scope/count/ordering and external-tree transitions remain required.",
             "Encoded extents are retained experimental JSON inside uncommitted savepoints, not durable SQLite/WAL/checkpoint growth. Database/journal extents and phase resource counters remain separate.",
             "Hash calls/bytes include authentication and transient encodings, not just persisted writes. Overflow categories include every overflow use, not position vectors alone.",
             "Instrumented elapsed and process CPU observations are diagnostic, not an accepted SLO. Smaller retained bytes with material CPU regression does not authorize candidate promotion.",

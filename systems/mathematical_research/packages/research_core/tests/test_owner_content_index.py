@@ -390,13 +390,16 @@ class _MultiwayRangeDiscriminator:
     _OVERFLOW = ("overflow",)
     _SUMMARY = {"digest", "kind", "count", "first", "last", "height", "used_bytes"}
 
-    def __init__(self, packed, *, page_bytes=4096, position_mode="inline"):
+    def __init__(self, packed, *, page_bytes=4096, position_mode="inline", inline_posting_leaves=False):
         self.packed, self.page_bytes = packed, page_bytes
         # Comparison-only representation switch, never a production profile.
         # The default continues to encode precisely the existing membership.
         if position_mode not in {"inline", "shared", "oversized_exact", "oversized_compact"}:
             raise ValueError("experimental position mode is unknown")
+        if type(inline_posting_leaves) is not bool:
+            raise ValueError("experimental inline posting policy must be boolean")
         self.position_mode = position_mode
+        self.inline_posting_leaves = inline_posting_leaves
         self._depth = 0
         self._cache, self._pending = OrderedDict(), {}
         self._cache_bytes = 0
@@ -538,7 +541,12 @@ class _MultiwayRangeDiscriminator:
                     references.append(encoded["overflow"]["digest"])
                 value = self._decode(encoded)
                 if scope == ():
-                    references.append(value["digest"])
+                    inline = self._inline_posting_entries(value, tuple(item["key"]))
+                    if inline is None:
+                        references.append(value["digest"])
+                    else:
+                        for posting in inline:
+                            references.extend(self._posting_references(posting["value"]))
                 elif scope != self._OVERFLOW:
                     references.append(value["source"])
                     if "position_vector" in value:
@@ -598,6 +606,72 @@ class _MultiwayRangeDiscriminator:
         return self._finish(scope, self._pack(scope, "range-cell", [
             {"key": list(key), "value": self._encode(value)} for key, value in items
         ]))
+
+    def _posting_references(self, encoded):
+        value = self._decode(encoded)
+        references = [value["source"]]
+        if "overflow" in encoded:
+            references.append(encoded["overflow"]["digest"])
+        if "position_vector" in value:
+            references.append(value["position_vector"])
+        return references
+
+    def _inline_posting_entries(self, value, scope):
+        if "inline_postings" not in value:
+            return None
+        if (not self.inline_posting_leaves or set(value) != {"scope", "count", "inline_postings"}
+                or value["scope"] != list(scope) or not index_module._integer(value["count"], 1)
+                or not isinstance(value["inline_postings"], list)
+                or len(canonical_json_bytes(value)) > self.page_bytes // 3):
+            raise IndexIntegrityError("experimental inline posting binding or bytes differ")
+        entries = value["inline_postings"]
+        if (len(entries) != value["count"]
+                or any(not isinstance(item, dict) or set(item) != {"key", "value"}
+                       or not isinstance(item["key"], list) for item in entries)):
+            raise IndexIntegrityError("experimental inline posting shape or count differs")
+        keys = [tuple(item["key"]) for item in entries]
+        revisioned = scope[0] != "current_field_presence"
+        kind = scope[5] if revisioned else scope[3]
+        if (any(len(key) != (3 if revisioned else 2) or key[0] != kind
+                or not isinstance(key[1], str) or not key[1]
+                or (revisioned and not index_module._integer(key[2])) for key in keys)
+                or any(a >= b for a, b in pairwise(keys))):
+            raise IndexIntegrityError("experimental inline posting order differs")
+        return entries
+
+    def _finalize_posting_tree(self, scope, root):
+        if self.inline_posting_leaves and root["kind"] == "range-cell" and root["count"]:
+            entries = self._node(root, scope)["entries"]
+            value = {"scope": list(scope), "count": root["count"], "inline_postings": entries}
+            if len(canonical_json_bytes(value)) <= self.page_bytes // 3:
+                # Bound the COMPLETE directory value, not just member bytes.
+                # Never replace a small posting node with generic overflow.
+                if set(self._encode(value)) != {"inline"}:
+                    raise IndexIntegrityError("experimental inline posting value overflowed")
+                return value
+        return root
+
+    def _posting_count(self, tree, scope):
+        inline = self._inline_posting_entries(tree, scope)
+        if inline is None:
+            self._node(tree, scope)
+        return tree["count"]
+
+    def _posting_get(self, tree, scope, key):
+        inline = self._inline_posting_entries(tree, scope)
+        if inline is None:
+            return self._get(tree, scope, key)
+        item = next((item for item in inline if tuple(item["key"]) == key), None)
+        return None if item is None else self._decode(item["value"])
+
+    def _posting_items(self, tree, scope, after=None):
+        inline = self._inline_posting_entries(tree, scope)
+        if inline is None:
+            yield from self._items(tree, scope, after)
+        else:
+            for item in inline:
+                if after is None or tuple(item["key"]) > after:
+                    yield tuple(item["key"]), self._decode(item["value"])
 
     def _node(self, root, scope, *, children=True):
         if (set(root) != self._SUMMARY or root["kind"] not in {"range-cell", "range-branch"}
@@ -824,16 +898,16 @@ class _MultiwayRangeDiscriminator:
 
     def build(self, ordered):
         with self._operation():
-            directories = [(directory, self._tree(directory, [
+            directories = [(directory, self._finalize_posting_tree(directory, self._tree(directory, [
                 (key, self._factor(value)) for key, value in ordered._values(directory)
-            ])) for directory, _count in ordered.groups()]
+            ]))) for directory, _count in ordered.groups()]
             return self._commit(self._tree((), directories))
 
     def posting(self, root, directory, key):
         with self._operation():
             index_module._validate_directory_key(directory)
             subtree = self._get(root, (), directory)
-            value = None if subtree is None else self._get(subtree, directory, key)
+            value = None if subtree is None else self._posting_get(subtree, directory, key)
             return None if value is None else self._posting(directory, key, value)
 
     def postings(self, root, directory, after=None):
@@ -841,14 +915,14 @@ class _MultiwayRangeDiscriminator:
             index_module._validate_directory_key(directory)
             subtree = self._get(root, (), directory)
             if subtree is not None:
-                for key, value in self._items(subtree, directory, after):
+                for key, value in self._posting_items(subtree, directory, after):
                     yield self._posting(directory, key, value)
 
     def iter_entries(self, root):
         with self._operation():
             for directory, subtree in self._items(root, ()):
                 index_module._validate_directory_key(directory)
-                for key, value in self._items(subtree, directory):
+                for key, value in self._posting_items(subtree, directory):
                     yield directory, self._posting(directory, key, value)
 
     def replace_source(self, root, removals, additions):
@@ -872,8 +946,11 @@ class _MultiwayRangeDiscriminator:
 
             def replace_directory(previous, directory, delta):
                 before = previous if previous is not None else self._tree(directory, [])
+                inline = self._inline_posting_entries(before, directory)
+                if inline is not None:
+                    before = self._seal(directory, "range-cell", inline)
                 after = self._finish(directory, self._update(before, directory, delta))
-                return after if after["count"] else None
+                return self._finalize_posting_tree(directory, after) if after["count"] else None
 
             batch = {directory: (lambda previous, d=directory, delta=delta: replace_directory(previous, d, delta))
                      for directory, delta in changes.items()}
@@ -912,7 +989,7 @@ class _LayoutSearchDiscriminator:
         if kind != "posting":
             self._fail("experimental query requested an unsupported commitment")
         if isinstance(self.layout, _MultiwayRangeDiscriminator):
-            self.layout._node(subtree, directory)
+            self.layout._posting_count(subtree, directory)
         elif tuple(subtree["key"]) != directory:
             self._fail("experimental packed query scope differs")
         # The packed manifest authenticates leaf summaries; the selected leaf
@@ -3194,11 +3271,12 @@ class OwnerContentIndexTests(unittest.TestCase):
         current_scope = (*growth_scope[:3], "current_at_cut", *growth_scope[4:])
         mode_entries = [*vector_large_entries, (current_scope, large_posting),
                         (growth_scope, sparse_posting), (growth_scope, first_posting)]
-        for mode_id, mode in ((3, "oversized_exact"), (4, "oversized_compact")):
+        for mode_id, mode in ((3, "oversized_exact"), (4, "oversized_compact"), (5, "oversized_compact")):
             with closing(sqlite3.connect(":memory:")) as mode_connection:
                 mode_packed = _PackedPostingDiscriminator(mode_connection, leaf_bytes=2048)
-                experiment = _MultiwayRangeDiscriminator(mode_packed, page_bytes=1024, position_mode=mode)
-                inline_oracle = _MultiwayRangeDiscriminator(mode_packed, page_bytes=1024)
+                experiment = _MultiwayRangeDiscriminator(mode_packed, page_bytes=4096, position_mode=mode,
+                                                        inline_posting_leaves=mode_id == 5)
+                inline_oracle = _MultiwayRangeDiscriminator(mode_packed, page_bytes=4096)
 
                 def mode_measure(action, *, classify=False):
                     return _measure_layout(self, mode_packed, experiment, action, classify=classify)
@@ -3213,15 +3291,15 @@ class OwnerContentIndexTests(unittest.TestCase):
                 saved_modes = [(mode_root, dict(expected_mode))]
                 with experiment._operation():
                     mode_tree = experiment._get(mode_root, (), growth_scope)
-                    dense_value = experiment._get(mode_tree, growth_scope, large_posting.key)
-                    sparse_value = experiment._get(mode_tree, growth_scope, sparse_posting.key)
-                    tiny_value = experiment._get(mode_tree, growth_scope, first_posting.key)
+                    dense_value = experiment._posting_get(mode_tree, growth_scope, large_posting.key)
+                    sparse_value = experiment._posting_get(mode_tree, growth_scope, sparse_posting.key)
+                    tiny_value = experiment._posting_get(mode_tree, growth_scope, first_posting.key)
                     dense_vector = experiment._load(dense_value["position_vector"], "range-position-vector")
                     dense_payload = experiment._decode(dense_vector["value"])
                     sparse_vector = experiment._load(sparse_value["position_vector"], "range-position-vector")
                     sparse_payload = experiment._decode(sparse_vector["value"])
-                    inventory_value = experiment._get(experiment._get(mode_root, (), inventory_scope),
-                                                     inventory_scope, inventory_posting.key)
+                    inventory_value = experiment._posting_get(experiment._get(mode_root, (), inventory_scope),
+                                                             inventory_scope, inventory_posting.key)
                     with inline_oracle._operation():
                         default_factor = inline_oracle._factor(first_posting.to_mapping())
                     self.assertEqual(canonical_json_bytes(tiny_value), canonical_json_bytes(default_factor))
@@ -3229,7 +3307,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                 self.assertEqual(inventory_value["positions"], [])
                 self.assertEqual(sparse_payload, {"positions": list(sparse_positions)})
                 self.assertIn("overflow", sparse_vector["value"])
-                if mode_id == 4:
+                if mode_id >= 4:
                     self.assertEqual(dense_payload, {"first": 0, "count": 2048, "gaps": [[1, 2047]]})
                     self.assertLess(len(canonical_json_bytes(dense_payload)),
                                     len(canonical_json_bytes({"positions": list(large_posting.positions)})))
@@ -3267,21 +3345,27 @@ class OwnerContentIndexTests(unittest.TestCase):
                     expected_mode.update({(scope, posting.key): posting for scope, posting in add})
                     saved_modes.append((evolving, dict(expected_mode)))
                     with experiment._operation():
-                        corrected_value = experiment._get(experiment._get(evolving, (), growth_scope),
-                                                          growth_scope, corrected.key)
+                        corrected_value = experiment._posting_get(experiment._get(evolving, (), growth_scope),
+                                                                  growth_scope, corrected.key)
                     reused = corrected_value["position_vector"] == dense_value["position_vector"]
                     self.assertEqual(reused, ordinal < 3)
                     updates.append({"correction": ordinal, "same_owner_vector_reused": int(reused), **cost})
                     previous = corrected
                 _, audit_cost = mode_measure(lambda: [
                     assert_relation(experiment.iter_entries(saved), wanted) for saved, wanted in saved_modes])
+                retained_objects, retained_bytes = _layout_totals(mode_connection)
+                with experiment._operation():
+                    directory_values = list(experiment._items(evolving, ()))
+                inline_directories = sum("inline_postings" in value for _scope, value in directory_values)
+                self.assertEqual(inline_directories > 0, mode_id == 5)
                 # Both vector envelopes and overflow pages reauthenticate in a
                 # fresh request; no borrowed validation state survives errors.
                 with experiment._operation():
                     chunk = sparse_vector["value"]["overflow"]
                     while chunk["kind"] != "range-cell":
                         chunk = experiment._node(chunk, experiment._OVERFLOW)["children"][0]
-                for target, scope, posting in ((dense_value["position_vector"], growth_scope, large_posting),
+                for target, scope, posting in ((dense_value["source"], growth_scope, large_posting),
+                                               (dense_value["position_vector"], growth_scope, large_posting),
                                                (chunk["digest"], growth_scope, sparse_posting)):
                     for fault in ("missing", "tamper"):
                         experiment.posting(mode_root, scope, posting.key)
@@ -3300,7 +3384,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                 with self.assertRaises(ValueError), experiment._operation():
                     experiment._posting(growth_scope, large_posting.key, {**dense_value, "field_length": 1})
                 mode_closed()
-                if mode_id == 4:
+                if mode_id >= 4:
                     malformed = [
                         {"first": True, "count": 2, "gaps": [[1, 1]]},
                         {"first": -1, "count": 2, "gaps": [[1, 1]]},
@@ -3352,6 +3436,148 @@ class OwnerContentIndexTests(unittest.TestCase):
                         absolute = experiment._write("range-position-vector", references, value=exact)
                         self.assertEqual(experiment._posting(growth_scope, large_posting.key,
                             {**dense_value, "position_vector": absolute})._canonical_bytes(), large_posting._canonical_bytes())
+                transition_costs = []
+                if mode_id == 5:
+                    # Exercise representation transitions on the existing
+                    # 96-posting fixture, not another corpus or tree engine.
+                    initial_entries = growth_entries[:2]
+                    with index_module._SortedEntries(initial_entries, integrity_error=IndexIntegrityError) as ordered:
+                        small_root, costs = mode_measure(lambda: experiment.build(ordered), classify=True)
+                    transition_costs.append({"transition": 0, **costs})
+                    with experiment._operation():
+                        small_tree = experiment._get(small_root, (), growth_scope)
+                        self.assertIn("inline_postings", small_tree)
+                        self.assertEqual(set(experiment._encode(small_tree)), {"inline"})
+                    full_root, costs = mode_measure(
+                        lambda: experiment.replace_source(small_root, (), growth_entries[2:]), classify=True)
+                    transition_costs.append({"transition": 1, **costs})
+                    with experiment._operation():
+                        full_tree = experiment._get(full_root, (), growth_scope)
+                        self.assertNotIn("inline_postings", full_tree)
+                        self.assertGreater(full_tree["height"], 0)
+                    small_again, costs = mode_measure(
+                        lambda: experiment.replace_source(full_root, growth_entries[2:], ()), classify=True)
+                    transition_costs.append({"transition": 2, **costs})
+                    with experiment._operation():
+                        self.assertIn("inline_postings", experiment._get(small_again, (), growth_scope))
+                    empty_again, costs = mode_measure(
+                        lambda: experiment.replace_source(small_again, initial_entries, ()), classify=True)
+                    transition_costs.append({"transition": 3, **costs})
+                    self.assertEqual(empty_again["count"], 0)
+                    for retained_root, retained_entries in ((small_root, initial_entries), (full_root, growth_entries),
+                                                           (small_again, initial_entries), (empty_again, ())):
+                        assert_relation(experiment.iter_entries(retained_root),
+                                        {(scope, posting.key): posting for scope, posting in retained_entries})
+                    ordered_small = sorted(posting.key for _scope, posting in initial_entries)
+                    view = _LayoutSearchDiscriminator(experiment, small_root)
+                    page, more = view.page(growth_scope[:-1], "a", 1)
+                    self.assertEqual(([posting.key for posting in page], more), (ordered_small[:1], True))
+                    page, more = view.page(growth_scope[:-1], "a", 1, after=page[-1].key)
+                    self.assertEqual(([posting.key for posting in page], more), (ordered_small[1:], False))
+                    self.assertIsNone(experiment.posting(small_root, growth_scope, ("evidence", "absent-inline", 1)))
+                    self.assertEqual(list(experiment.postings(small_root, growth_scope, after=ordered_small[-1])), [])
+
+                    def equivalent_overflow(value):
+                        raw = canonical_json_bytes(value)
+                        # Force an authenticated alternative wrapper that the
+                        # normal writer's physical selection never produces.
+                        with experiment._operation():
+                            overflow = experiment._commit(experiment._tree(experiment._OVERFLOW, [
+                                ((ordinal,), {"chunk": base64.b64encode(raw[offset:offset + 512]).decode("ascii")})
+                                for ordinal, offset in enumerate(range(0, len(raw), 512))]))
+                        return {"overflow": overflow, "size": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+
+                    wrapped = equivalent_overflow(small_tree)
+                    with experiment._operation():
+                        wrapped_root = experiment._commit(experiment._seal((), "range-cell", [
+                            {"key": list(growth_scope), "value": wrapped}]))
+                    assert_relation(experiment.iter_entries(wrapped_root),
+                                    {(scope, posting.key): posting for scope, posting in initial_entries})
+
+                    # Rehash a malformed enclosing directory page directly,
+                    # bypassing the writer's refusal so ordinary reads must
+                    # independently reject the bad inline value.
+                    small_body = mode_packed._load(small_root["digest"], small_root["kind"])
+                    self.assertEqual(small_root["kind"], "range-cell")
+                    for fault in ("scope", "count", "boolean_count", "order", "duplicate", "key_kind",
+                                  "key_revision", "entry_shape", "positions", "oversize"):
+                        bad_body = json.loads(canonical_json_bytes(small_body))
+                        bad_inline = bad_body["entries"][0]["value"]["inline"]
+                        inline_entries = bad_inline["inline_postings"]
+                        if fault == "scope":
+                            bad_inline["scope"][-1] = "b"
+                        elif fault == "count":
+                            bad_inline["count"] += 1
+                        elif fault == "boolean_count":
+                            bad_inline["count"] = True
+                        elif fault == "order":
+                            inline_entries.reverse()
+                        elif fault == "duplicate":
+                            inline_entries[1] = dict(inline_entries[0])
+                        elif fault == "key_kind":
+                            inline_entries[0]["key"][0] = "context"
+                        elif fault == "key_revision":
+                            inline_entries[0]["key"][2] = True
+                        elif fault == "entry_shape":
+                            inline_entries[0]["unexpected"] = True
+                        elif fault == "positions":
+                            inline_entries[0]["value"]["inline"]["positions"] = [2]
+                        else:
+                            while len(canonical_json_bytes(bad_inline)) <= experiment.page_bytes // 3:
+                                member = json.loads(canonical_json_bytes(inline_entries[0]))
+                                member["key"][1] = f"evidence.inline-limit.{len(inline_entries):03}"
+                                inline_entries.append(member)
+                                bad_inline["count"] = len(inline_entries)
+                        bad_body["used_bytes"] = len(canonical_json_bytes(bad_body["entries"]))
+                        bad_digest = mode_packed._store("range-cell", **{
+                            name: value for name, value in bad_body.items() if name not in {"domain", "profile", "kind"}})
+                        bad_root = {**small_root, "digest": bad_digest, "used_bytes": bad_body["used_bytes"]}
+                        with self.assertRaises(ValueError):
+                            _LayoutSearchDiscriminator(experiment, bad_root).page(growth_scope[:-1], "a", 1)
+                        mode_closed()
+                        if fault == "oversize":
+                            bad_body["entries"][0]["value"] = equivalent_overflow(bad_inline)
+                            bad_body["used_bytes"] = len(canonical_json_bytes(bad_body["entries"]))
+                            bad_digest = mode_packed._store("range-cell", **{
+                                name: value for name, value in bad_body.items() if name not in {"domain", "profile", "kind"}})
+                            bad_root = {**small_root, "digest": bad_digest, "used_bytes": bad_body["used_bytes"]}
+                            with self.assertRaises(IndexIntegrityError):
+                                experiment.posting(bad_root, growth_scope, initial_entries[0][1].key)
+                            mode_closed()
+
+                    # The reader admits equivalent absolute memberships even
+                    # when the writer would externalize their positions. Force
+                    # that legitimate member-overflow form under an inline leaf
+                    # to prove its descendant closure, not just vector closure.
+                    with experiment._operation():
+                        source_value = experiment._factor(large_posting.to_mapping())
+                        member_value = {"source": source_value["source"], "positions": list(large_posting.positions),
+                                        "field_length": large_posting.field_length}
+                        member_tree = experiment._finalize_posting_tree(growth_scope,
+                            experiment._tree(growth_scope, [(large_posting.key, member_value)]))
+                        self.assertIn("inline_postings", member_tree)
+                        member_encoded = member_tree["inline_postings"][0]["value"]
+                        self.assertIn("overflow", member_encoded)
+                        member_root = experiment._commit(experiment._tree((), [(growth_scope, member_tree)]))
+                        member_chunk = member_encoded["overflow"]
+                        while member_chunk["kind"] != "range-cell":
+                            member_chunk = experiment._node(member_chunk, experiment._OVERFLOW)["children"][0]
+                    assert_relation(experiment.iter_entries(member_root), {(growth_scope, large_posting.key): large_posting})
+                    for fault in ("missing", "tamper"):
+                        experiment.posting(member_root, growth_scope, large_posting.key)
+                        mode_connection.execute("SAVEPOINT inline_member_fault")
+                        try:
+                            if fault == "missing":
+                                mode_connection.execute("DELETE FROM packed_posting_experiment WHERE digest=?", (member_chunk["digest"],))
+                            else:
+                                mode_connection.execute("UPDATE packed_posting_experiment SET body='{}' WHERE digest=?", (member_chunk["digest"],))
+                            with self.assertRaises(IndexIntegrityError):
+                                experiment.posting(member_root, growth_scope, large_posting.key)
+                            mode_closed()
+                        finally:
+                            mode_connection.execute("ROLLBACK TO inline_member_fault")
+                            mode_connection.execute("RELEASE inline_member_fault")
+                    assert_relation(experiment.iter_entries(member_root), {(growth_scope, large_posting.key): large_posting})
                 mode_closed()
                 self.assertLessEqual(experiment.peak_cache_items, experiment.cache_items_limit)
                 self.assertLessEqual(experiment.peak_cache_bytes, experiment.cache_bytes_limit)
@@ -3361,9 +3587,15 @@ class OwnerContentIndexTests(unittest.TestCase):
                     "dense_payload_bytes": len(canonical_json_bytes(dense_payload)),
                     "sparse_payload_bytes": len(canonical_json_bytes(sparse_payload)),
                     "writer_threshold_bytes": experiment.page_bytes // 3,
+                    "page_payload_bytes": experiment.page_bytes,
+                    "inline_directory_values": inline_directories,
+                    "external_directory_values": len(directory_values) - inline_directories,
+                    "final_directory_height": evolving["height"],
+                    "total_retained_objects": retained_objects, "total_retained_encoded_bytes": retained_bytes,
                     "tiny_inline_default_bytes_verified": 1, "sparse_exact_fallback_verified": 1,
                     "complete_old_roots_verified": 1, "missing_tamper_bounds_cleanup_verified": 1,
-                    "compact_preexpansion_checks_verified": int(mode_id == 4),
+                    "compact_preexpansion_checks_verified": int(mode_id >= 4),
+                    "inline_transitions_verified": int(mode_id == 5), "inline_transition_costs": transition_costs,
                     "cache_peak_items": experiment.peak_cache_items,
                     "cache_peak_encoded_bytes": experiment.peak_cache_bytes})
         rows[2]["oversized_position_modes"] = oversized_modes
@@ -3395,17 +3627,17 @@ class OwnerContentIndexTests(unittest.TestCase):
         print("CUMULATIVE_INDEX_RANGE_UPDATE_CONTROL=" + json.dumps({"measurements": rows, "limits": [
             "Variant 0 authenticates its old relation and rebuilds the whole-manifest control after exact delta validation. Variant 1 uses unchanged byte-packed multiway pages; variant 2 enables position-vector sharing in that same helper. Expected relations remain source-derived oracles.",
             "All three updates start from the same retained object union; savepoint rollback prevents one update subsidizing another. The added initial vector graph changes shared preparation/SQLite state, so old elapsed measurements are not a causal comparison.",
-            "Nested variants 3/4 use separate fresh object tables with the existing 2048-position Posting plus one alternating-gap vector; sorting is outside measured build. They test oversized exact/compact sharing, not issued sources, the 2726-byte Store update or retained-scale Mission performance.",
+            "Nested variants 3/4/5 use fresh tables, matching4096-byte pages and the existing2048-position Posting plus alternating gaps;5 adds bounded inline posting leaves. Sorting is outside build. Earlier1024-byte measurements are not causal timing comparisons; old1024 growth/cache controls remain. These are not issued sources or Mission-scale qualification.",
             "Current production persist already writes only reachable final nodes; measurements do not attribute its node growth to writing intermediate ancestors.",
             "Selected-directory fixtures preserve growth/collapse/overflow and cleanup. One authenticated object record retains distinct basic/child proof states under the same limits. Per-page counters isolate within-page rereads; no cross-page cache or sibling-check relaxation.",
             "Only explicit fixture deltas are supported. Six savepoint-isolated rebalance cases compare identical replacement and retained revision addition at early/middle/late keys, not current-head removal. Physical identity/writes are observations; pair instrumentation changes timing. The whole-manifest control includes old-relation read/reconstruction/sort/build work.",
             "Page bounds apply to payload JSON, not envelopes/RSS; cache accounting charges each body once plus bounded proof flags, with unchanged 128-entry/2MiB limits. Builders/deltas/staging plus the largest decoded value remain materialized. Default envelope bytes are checked independently.",
             "Oversized values have authenticated chunk trees; arbitrary oversized routing keys, a streaming production builder and crash/restart behavior are not qualified.",
-            "Only reachable staged objects persist. Source/directory/posting/overflow/vector byte categories are disjoint. Vector counts only its envelope; its chunks remain generic overflow, not falsely identified as all vector cost. Directory includes manifests and directory pages.",
+            "Only reachable staged objects persist; temporary leaf encoding/hashes still cost work. Disjoint byte categories classify whole objects: inline members now count as directory bytes, so compare total retained/new bytes, not category reduction. Vector counts only its envelope; chunks remain overflow. Transition costs start from the mode's existing object union, not fresh builds.",
             "Revision/source fanout is unchanged. Sharing retains field_length per membership and the same cache bound. Oversized writer cutoff is the experimental page_bytes/3 payload policy, not an accepted threshold. Compact wins only on complete vector payload bytes, not total storage. Same-owner stored reuse differs from query-cache or cross-owner reuse.",
             "Length-only refers to the lexical positions/length payload; revision/source bindings may also change in those memberships. Census work is outside timed phases.",
             "Point, negative and successor reads authenticate routed cells and direct child summaries; complete source relation and old roots are separately compared.",
-            "Qualifications/full Posting validation remain exact. Compact grammar and field bounds precede expansion; readers accept authenticated equivalent absolute vectors without reproving writer compression choice. Decoded positions still materialize. Custody, public queries, migration and production atomicity are not established.",
+            "Qualifications/full Posting validation remain exact. Compact bounds precede expansion. Writers keep complete small posting leaves inline; readers accept equivalent authenticated outer overflow only within the same decoded scope/count/order/byte bound, and equivalent absolute vectors without optimality proof. Positions still materialize. Custody, public queries, migration and production atomicity remain unqualified.",
             "New encoded bytes count retained object JSON, not SQLite pages/WAL, scratch, physical IO or RSS; single-run instrumentation affects elapsed time.",
             "Object loads count authenticated persisted decodes; SELECTs also include collision probes, not scratch SQL. Page/source/vector authentication has unique/repeated digest and hash counters. Vector overflow reads remain page loads; full per-membership validation is preserved on cache hits.",
             "Object-encoding hashes include transient candidate pages and already-existing content, not just newly persisted objects. Other hashes include overflow payload digests. Attribution sets/wrappers add instrumentation cost; compare within this run, not timing against earlier controls.",
