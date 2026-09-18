@@ -49,6 +49,7 @@ from research_core.json_support import (  # noqa: E402
 )
 from research_core.migration_executor import (  # noqa: E402
     MigrationExecutionError,
+    _inspect_offline_migration_source_binding,
     _logical_database_digest,
     _read_only_logical_digest,
     _reissue_validated_offline_migration_result,
@@ -1134,7 +1135,17 @@ def _run_owner_create_asr0a_backup(
     )
     _require_private_asr0a_invocation(options, verb=verb)
     request = _read_request(arguments.request)
-    if set(request) != {"schema_version", "mission_id", "generation_id"}:
+    existing_source = request.get("existing_source")
+    expected_keys = {"schema_version", "mission_id", "generation_id"}
+    if "existing_source" in request:
+        expected_keys.add("existing_source")
+        if not inspect_existing or not isinstance(existing_source, dict) or set(existing_source) != {
+            "inspection_release_sha", "source_backup_id", "source_backup_manifest_sha256", "migration_id",
+        }:
+            raise ValueError("Existing ASR source is an inspection-only closed binding")
+        from rh_mission_host_control.templates import asr0a_contract as framing
+        framing.validate(existing_source, "ExistingSourceBinding")
+    if set(request) != expected_keys:
         raise ValueError("ASR-0A backup owner request has the wrong closed shape")
     if request["schema_version"] != ASR0A_BACKUP_OWNER_REQUEST_SCHEMA_VERSION:
         raise ValueError("ASR-0A backup owner request schema is not current")
@@ -1145,6 +1156,10 @@ def _run_owner_create_asr0a_backup(
     store = _asr0a_store()
     cas = EvidenceCAS(store.paths)
     backup_id = f"asr0a.{generation_id}"
+    if existing_source is not None:
+        if existing_source["inspection_release_sha"] != release_sha:
+            raise ValueError("Existing ASR source differs from the executing installed release")
+        backup_id = existing_source["source_backup_id"]
     try:
         owner = inspect_installed_current_backup if inspect_existing else create_installed_current_backup
         checkpoint_source = (
@@ -1168,8 +1183,28 @@ def _run_owner_create_asr0a_backup(
             project_id=DOT6_PROJECT_ID,
             installed_release_root=REPO_ROOT,
             executing_release_sha=release_sha,
+            **({"require_quiesced_current": True} if existing_source is not None else {}),
         )
-    except RecoveryError as exc:
+        if existing_source is not None:
+            if (backup.manifest.manifest_sha256 != existing_source["source_backup_manifest_sha256"]
+                    or backup.manifest.store.schema_version != 10
+                    or backup.manifest.store.root_digest_version != 6):
+                raise RecoveryError("backup_manifest_mismatch", "Existing ASR source differs from the exact schema10/root6 input")
+            source_database = backup.path / backup.manifest.sqlite_relative_path
+            for database in (store.paths.database, source_database):
+                _require_standalone_sqlite(database, location="existing ASR source")
+                if _sqlite_journal_mode(database) != "delete":
+                    raise RecoveryError("migration_requires_offline", "Existing ASR source must remain sealed")
+            plan = prepare_offline_migration(
+                backup=backup, target_schema_version=12, lifecycle=RecoveryLifecycle.QUIESCED,
+            )
+            _verified, _plan_sha, _artifact, _database, state = _inspect_offline_migration_source_binding(
+                migration_id=existing_source["migration_id"], plan=plan, backup=backup,
+            )
+            _metadata, live_logical_sha = _store_root6_sealed_runtime_facts(paths=store.paths, mission_id=mission_id)
+            if live_logical_sha != state["source_logical_sha256"]:
+                raise RecoveryError("migration_source_changed", "Existing ASR source differs from the stopped live Store")
+    except (RecoveryError, MigrationExecutionError) as exc:
         raise MissionInterfaceError(exc.code, str(exc)) from exc
     return {
         **asdict(report),

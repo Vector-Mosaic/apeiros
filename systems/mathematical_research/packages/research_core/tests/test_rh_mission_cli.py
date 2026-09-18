@@ -1356,6 +1356,65 @@ class RhMissionCliTests(unittest.TestCase):
                         with self.assertRaises(TOOL.MissionInterfaceError) as changed_canonical:
                             TOOL._run_owner_inspect_prepared_target(SimpleNamespace(request=str(inspect_path)), options)
                         self.assertEqual(changed_canonical.exception.code, "canonical_binding_stale")
+
+                    # Exporting the exact prerequisite source authenticates its
+                    # saved migration binding without auditing/rebuilding the
+                    # already prepared target or claiming a checkpoint source.
+                    from research_core import migration_executor
+                    later_canonical.write_bytes(fixture.canonical_bytes)
+                    existing_source = {
+                        "inspection_release_sha": later_sha,
+                        "source_backup_id": selected["source_backup_id"],
+                        "source_backup_manifest_sha256": selected["source_backup_manifest_sha256"],
+                        "migration_id": selected["migration_id"],
+                    }
+                    existing_request = {
+                        "schema_version": TOOL.ASR0A_BACKUP_OWNER_REQUEST_SCHEMA_VERSION,
+                        "mission_id": TOOL.DOT6_MISSION_ID,
+                        "generation_id": "existing-prerequisite-source",
+                        "existing_source": existing_source,
+                    }
+                    existing_path = fixture.root / "existing-source-inspect.json"
+                    existing_path.write_text(json.dumps(existing_request), encoding="utf-8")
+                    existing_arguments = SimpleNamespace(request=str(existing_path))
+                    with (
+                        patch.object(TOOL, "_asr0a_store", return_value=fixture.store),
+                        patch.object(TOOL, "_read_owner_release_commit", return_value=later_sha),
+                        patch.object(TOOL, "REPO_ROOT", later_root),
+                        patch.object(TOOL, "create_installed_current_backup", side_effect=AssertionError("must not create a backup")),
+                        patch.object(migration_executor, "_inspect_database", side_effect=AssertionError("must not audit the target")),
+                    ):
+                        existing = TOOL._run_owner_create_asr0a_backup(existing_arguments, options, inspect_existing=True)
+                        self.assertEqual(existing["backup_id"], selected["source_backup_id"])
+                        self.assertEqual(existing["portable"], inspected["source_portable"])
+                        self.assertEqual(existing["executing_release_sha"], later_sha)
+                        for effect in ("writer_leases_created", "mission_mutations", "lifecycle_mutations", "host_effects", "provider_effects"):
+                            self.assertEqual(existing[effect], 0)
+                        with self.assertRaisesRegex(ValueError, "inspection-only"):
+                            TOOL._run_owner_create_asr0a_backup(existing_arguments, options)
+                        existing_path.write_text(json.dumps({
+                            **existing_request, "existing_source": {
+                                **existing_source, "source_backup_manifest_sha256": "0" * 64,
+                            },
+                        }), encoding="utf-8")
+                        with self.assertRaises(TOOL.MissionInterfaceError) as foreign_manifest:
+                            TOOL._run_owner_create_asr0a_backup(existing_arguments, options, inspect_existing=True)
+                        self.assertEqual(foreign_manifest.exception.code, "backup_manifest_mismatch")
+                        existing_path.write_text(json.dumps(existing_request), encoding="utf-8")
+                        read_object = migration_executor._read_object
+
+                        def changed_plan(path, **kwargs):
+                            value = read_object(path, **kwargs)
+                            return {**value, "plan_sha256": "0" * 64} if path.name == "migration_state.json" else value
+
+                        with patch.object(migration_executor, "_read_object", side_effect=changed_plan):
+                            with self.assertRaises(TOOL.MissionInterfaceError) as foreign_plan:
+                                TOOL._run_owner_create_asr0a_backup(existing_arguments, options, inspect_existing=True)
+                        self.assertEqual(foreign_plan.exception.code, "migration_result_stale")
+                        with patch.object(TOOL, "_store_root6_sealed_runtime_facts", return_value=({}, "0" * 64)):
+                            with self.assertRaises(TOOL.MissionInterfaceError) as changed_live:
+                                TOOL._run_owner_create_asr0a_backup(existing_arguments, options, inspect_existing=True)
+                        self.assertEqual(changed_live.exception.code, "migration_source_changed")
                 retained_files = {
                     path: TOOL._sqlite_file_sha256(path)
                     for parent in retained_roots for path in parent.rglob("*") if path.is_file()

@@ -1426,14 +1426,17 @@ def _result_from_values(
     )
 
 
-def _reissue_validated_offline_migration_result(
+def _inspect_offline_migration_source_binding(
     *,
     migration_id: str,
     plan: OfflineMigrationPlan,
     backup: BackupSet,
-    require_read_only: bool = True,
-) -> OfflineMigrationResult:
-    """Reissue one exact closed passed artifact without creating an Attempt."""
+) -> tuple[BackupSet, str, Path, Path, dict[str, Any]]:
+    """Authenticate saved passed-state/source correspondence, not the target.
+
+    This read does not issue a migration result or establish target integrity.
+    Reissue separately verifies receipts, the target database and closed custody.
+    """
 
     verified, plan_sha256 = _validate_plan(plan, backup)
     _paths, expected_artifact = _artifact_paths(verified, migration_id)
@@ -1493,6 +1496,22 @@ def _reissue_validated_offline_migration_result(
             "issued migration state differs from its exact passed result",
             artifact=artifact,
         )
+    return verified, plan_sha256, artifact, database, state
+
+
+def _reissue_validated_offline_migration_result(
+    *,
+    migration_id: str,
+    plan: OfflineMigrationPlan,
+    backup: BackupSet,
+    require_read_only: bool = True,
+) -> OfflineMigrationResult:
+    """Reissue one exact closed passed artifact without creating an Attempt."""
+
+    verified, plan_sha256, artifact, database, state = _inspect_offline_migration_source_binding(
+        migration_id=migration_id, plan=plan, backup=backup,
+    )
+    attempt_count = state["attempt_count"]
     started_receipts, outcome_receipts = _attempt_receipts(
         artifact=artifact,
         migration_id=migration_id,
