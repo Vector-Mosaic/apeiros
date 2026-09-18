@@ -1271,9 +1271,14 @@ class RhMissionCliTests(unittest.TestCase):
                 inspect_path = fixture.root / "prepared-target-inspect.json"
                 inspect_request = {"schema_version": framing.PREPARED_OWNER_REQUEST_SCHEMA, "request": selected}
                 inspect_path.write_text(json.dumps(inspect_request), encoding="utf-8")
+                retained_roots = (
+                    source.path,
+                    target.path,
+                    fixture.paths.recovery / f"migration-{selected['migration_id']}",
+                )
                 original_files = {
                     path: TOOL._sqlite_file_sha256(path)
-                    for parent in (source.path, target.path) for path in parent.rglob("*") if path.is_file()
+                    for parent in retained_roots for path in parent.rglob("*") if path.is_file()
                 }
                 original_files[fixture.paths.database] = TOOL._sqlite_file_sha256(fixture.paths.database)
                 with (
@@ -1300,7 +1305,63 @@ class RhMissionCliTests(unittest.TestCase):
                         with self.assertRaises(TOOL.MissionInterfaceError) as stale:
                             TOOL._run_owner_inspect_prepared_target(SimpleNamespace(request=str(inspect_path)), options)
                         self.assertEqual(stale.exception.code, "migration_source_changed")
-                self.assertEqual(original_files, {path: TOOL._sqlite_file_sha256(path) for path in original_files})
+
+                    # A later code release authenticates the retained preparation
+                    # under its own installer record, without rebinding the
+                    # canonical authority origin or rebuilding the target.
+                    later_sha = "d" * 40
+                    later_root = target_release_root.parent / later_sha
+                    later_canonical = later_root / target.manifest.canonical.path
+                    later_canonical.parent.mkdir(parents=True)
+                    later_canonical.write_bytes(fixture.canonical_bytes)
+                    record_name = ".vector-mosaic-rh-mission-release.json"
+                    later_record = json.loads((target_release_root / record_name).read_bytes())
+                    later_record.update(
+                        release_sha=later_sha,
+                        bundle_sha256=hashlib.sha256(b"later-installed-bundle").hexdigest(),
+                    )
+                    later_record_bytes = recovery_fixture.canonical_json_bytes(later_record)
+                    (later_root / record_name).write_bytes(later_record_bytes)
+                    later_selected = {**selected, "target_release_sha": later_sha}
+                    with (
+                        patch.object(TOOL, "_read_owner_release_commit", return_value=later_sha),
+                        patch.object(TOOL, "REPO_ROOT", later_root),
+                    ):
+                        with self.assertRaisesRegex(ValueError, "executing installed release"):
+                            TOOL._run_owner_inspect_prepared_target(SimpleNamespace(request=str(inspect_path)), options)
+                        inspect_path.write_text(json.dumps({**inspect_request, "request": later_selected}), encoding="utf-8")
+                        later_inspected = TOOL._run_owner_inspect_prepared_target(SimpleNamespace(request=str(inspect_path)), options)
+                        self.assertEqual(later_inspected["request"], later_selected)
+                        for field in ("source_portable", "portable"):
+                            self.assertEqual(later_inspected[field], inspected[field])
+                        self.assertEqual(later_inspected["owner"], {
+                            "executing_release_sha": later_sha,
+                            "installed_release_record_sha256": hashlib.sha256(later_record_bytes).hexdigest(),
+                            "installed_release_bundle_sha256": later_record["bundle_sha256"],
+                            "canonical_source_commit": inspected["owner"]["canonical_source_commit"],
+                        })
+                        self.assertNotEqual(
+                            framing.prepared_generation(later_selected), framing.prepared_generation(selected),
+                        )
+                        # Exercise the ordinary installer-record validator, not
+                        # only the executing-release request comparison above.
+                        (later_root / record_name).write_bytes(recovery_fixture.canonical_json_bytes({
+                            **later_record, "release_sha": target_release_sha,
+                        }))
+                        with self.assertRaises(TOOL.MissionInterfaceError) as mismatched_record:
+                            TOOL._run_owner_inspect_prepared_target(SimpleNamespace(request=str(inspect_path)), options)
+                        self.assertEqual(mismatched_record.exception.code, "installed_release_invalid")
+                        (later_root / record_name).write_bytes(later_record_bytes)
+                        later_canonical.write_bytes(fixture.canonical_bytes + b"\n")
+                        with self.assertRaises(TOOL.MissionInterfaceError) as changed_canonical:
+                            TOOL._run_owner_inspect_prepared_target(SimpleNamespace(request=str(inspect_path)), options)
+                        self.assertEqual(changed_canonical.exception.code, "canonical_binding_stale")
+                retained_files = {
+                    path: TOOL._sqlite_file_sha256(path)
+                    for parent in retained_roots for path in parent.rglob("*") if path.is_file()
+                }
+                retained_files[fixture.paths.database] = TOOL._sqlite_file_sha256(fixture.paths.database)
+                self.assertEqual(original_files, retained_files)
 
             exchange_database = (
                 fixture.paths.recovery
