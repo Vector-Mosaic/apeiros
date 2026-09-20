@@ -2969,7 +2969,71 @@ class OwnerContentIndexTests(unittest.TestCase):
     def test_rare_and_absent_query_node_reads_do_not_scan_growing_posting_populations(self):
         descriptor = None
         observations = {"needle": [], "zzq": []}
+        routed_observations = {query: [] for query in observations}
         measurements = []
+        manifest_scope = pages_module.OccurrenceIndex._ROOT
+        event_scope = manifest_scope + ("events",)
+        occurrence_scope = manifest_scope + ("occurrences",)
+        rare_map_scope = ("occurrence-field-map", PROJECT, MISSION, "root", "evidence", "evidence.rare")
+        original_node = pages_module.PageTree._node
+
+        def read_query(query, *, scan_events=False):
+            statements, routed = [], {}
+
+            def counted_node(tree, root, scope, *, children=True):
+                # A routed visit authenticates its immediate children too.
+                # Those children=False calls are bounded page fanout, not
+                # additional descents into their unrelated subtrees.
+                if children:
+                    routed[scope] = routed.get(scope, 0) + 1
+                return original_node(tree, root, scope, children=children)
+
+            self.connection.set_trace_callback(statements.append)
+            try:
+                with mock.patch.object(pages_module.PageTree, "_node", counted_node):
+                    view = self._view(descriptor)
+                    if scan_events:
+                        # Discriminator: real authenticated population reads,
+                        # not fabricated counters or changed query results.
+                        with view.operation():
+                            engine = view._engine
+                            roots = engine._roots(descriptor["root"])
+                            for _entry in engine._items(roots["events"], event_scope):
+                                pass
+                    page, more = view.page(view.search_field(directory_prefix=self._prefix(), query=query), 2)
+            finally:
+                self.connection.set_trace_callback(None)
+            self.assertEqual(tuple(posting.key[1] for posting in page),
+                             ("evidence.rare",) if query == "needle" else ())
+            self.assertFalse(more)
+            reads = [statement for statement in statements if statement.startswith("SELECT")]
+            self.assertTrue(reads)
+            self.assertTrue(all("WHEREnode_digest=" in statement.replace(" ", "") for statement in reads))
+            self.assertEqual(len(reads), view.node_reads)
+            return view.node_reads, routed
+
+        def assert_routed_work(query, routed, geometry):
+            # This fixture has one retained revision per owner and no ordinary
+            # owner contains any needle trigram. Each initial rare gram takes
+            # three event routes and two occurrence routes. Resolving its one
+            # result adds one occurrence route; exhaustion adds two of each.
+            # An absent gram takes only floor/lower event routes. A route visits
+            # at most height+1 nodes, independently of posting population.
+            grams = len({query[offset:offset + 3] for offset in range(len(query) - 2)})
+            event_routes = 3 * grams + 2 if query == "needle" else 2
+            occurrence_routes = 2 * grams + 3 if query == "needle" else 0
+            self.assertLessEqual(routed.get(event_scope, 0),
+                                 event_routes * (geometry["event_height"] + 1), "events routed work")
+            self.assertLessEqual(routed.get(occurrence_scope, 0),
+                                 occurrence_routes * (geometry["occurrence_height"] + 1), "occurrences routed work")
+            allowed = {manifest_scope, event_scope, occurrence_scope}
+            if query == "needle":
+                # The six-character rare source has one leaf-sized field map:
+                # one binding authentication and one exact lookup per gram.
+                self.assertLessEqual(routed.get(rare_map_scope, 0), grams + 1, "rare map routed work")
+                allowed.add(rare_map_scope)
+            self.assertFalse(set(routed) - allowed, "query visited an unrelated relation or owner map")
+
         previous_size = 0
         for size in (96, 384):
             additions = [("retained_history", self._source(f"evidence.ordinary.{ordinal:04}", "ordinary"))
@@ -2978,21 +3042,9 @@ class OwnerContentIndexTests(unittest.TestCase):
                 additions.append(("retained_history", self._source("evidence.rare", "needle")))
             descriptor = self._publish(additions, descriptor)
             for query in observations:
-                statements = []
-                self.connection.set_trace_callback(statements.append)
-                try:
-                    view = self._view(descriptor)
-                    page, more = view.page(view.search_field(directory_prefix=self._prefix(), query=query), 2)
-                finally:
-                    self.connection.set_trace_callback(None)
-                self.assertEqual(tuple(posting.key[1] for posting in page),
-                                 ("evidence.rare",) if query == "needle" else ())
-                self.assertFalse(more)
-                observations[query].append(view.node_reads)
-                reads = [statement for statement in statements if statement.startswith("SELECT")]
-                self.assertTrue(reads)
-                self.assertTrue(all("WHEREnode_digest=" in statement.replace(" ", "") for statement in reads))
-                self.assertEqual(len(reads), view.node_reads)
+                count, routed = read_query(query)
+                observations[query].append(count)
+                routed_observations[query].append(routed)
             # Inspect only the two relation roots outside the measured query
             # intervals. Their height/fanout distinguishes compact-page shape
             # changes without traversing the unrelated posting population.
@@ -3017,7 +3069,14 @@ class OwnerContentIndexTests(unittest.TestCase):
         for query, counts in observations.items():
             with self.subTest(query=query, node_reads=counts):
                 self.assertLess(max(counts), 96)
-                self.assertLessEqual(counts[1], counts[0] + 24)
+                for routed, geometry in zip(routed_observations[query], measurements):
+                    assert_routed_work(query, routed, geometry)
+        # Correct empty results and digest-keyed SQL alone would admit a scan.
+        # The structural oracle must reject one on the larger real fixture,
+        # independently of the unchanged absolute node-read cap above.
+        _scan_reads, scanned = read_query("zzq", scan_events=True)
+        with self.assertRaisesRegex(AssertionError, "events routed work"):
+            assert_routed_work("zzq", scanned, measurements[-1])
 
     def test_persistence_uses_and_rolls_back_with_the_callers_transaction(self):
         from research_core.owner_content_access import OwnerContentDelta

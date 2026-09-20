@@ -205,6 +205,14 @@ class CumulativeResearchGrowthTests(unittest.TestCase):
     _scientific_source = staticmethod(orientation_fixture.ExecutiveOrientationTests._scientific_source)
     _scientific_context = orientation_fixture.ExecutiveOrientationTests._scientific_context
 
+    def _report_fixture_progress(self, phase, completed, total):
+        # Ordinary unittest has no progress hook. The staging runner validates
+        # this exact active fixture and owns its closed labels and totals.
+        result = getattr(getattr(self, "_outcome", None), "result", None)
+        report = getattr(result, "fixture_progress", None)
+        if report is not None:
+            report(self, phase, completed, total)
+
     def _bind_science(self, epoch, root):
         self._fail(epoch)
         mission, _ = self.interface._resolve_owner_selector({"id": "mission:mission.1"})
@@ -338,6 +346,7 @@ class CumulativeResearchGrowthTests(unittest.TestCase):
         return context_module.read_context_revision(self.store, context_id=identity)
 
     def test_unchanged_science_across_100_1000_10000_irrelevant_captures(self):
+        self._report_fixture_progress(0, 0, 1)
         self.assertEqual(self.store.read_metadata()["schema_version"], 12)
         epoch = self._start()
         source = self._scientific_context(epoch, "context.growth.source", {
@@ -369,7 +378,9 @@ class CumulativeResearchGrowthTests(unittest.TestCase):
         baseline = self.interface.executive_orientation()["scientific_context"]
         measurements = []
         count = 0
-        for size in HISTORY_SIZES:
+        self._report_fixture_progress(0, 1, 1)
+        for rung, size in enumerate(HISTORY_SIZES):
+            phase = 1 + 5 * rung
             start_count = count
 
             def grow():
@@ -380,12 +391,19 @@ class CumulativeResearchGrowthTests(unittest.TestCase):
                     if count % 1_000 == 0:
                         print("CUMULATIVE_GROWTH_PROGRESS=" + json.dumps({"captures": count}), flush=True)
 
+            # Fixed stage boundaries stay outside all measured operations;
+            # progress does not add per-capture or per-page callbacks.
+            self._report_fixture_progress(phase, 0, 1)
             _, maintenance = _measure(grow)
+            self._report_fixture_progress(phase, 1, 1)
+            self._report_fixture_progress(phase + 1, 0, 1)
             orientation, opening = _measure(self.interface.executive_orientation)
             self.assertEqual(orientation["scientific_context"], baseline)
             self.assertNotIn("observation.growthfixture", json.dumps(orientation))
             self.assertEqual(opening.counts["write_sql_statements"], 0)
+            self._report_fixture_progress(phase + 1, 1, 1)
             searches = {}
+            self._report_fixture_progress(phase + 2, 0, 5)
             for name, selection in (
                 ("mathematical_rare", {"query": _NEEDLE, "kinds": _MATH_KINDS, "page_size": 2}),
                 ("mathematical_absent", {"query": _ABSENT, "kinds": _MATH_KINDS, "page_size": 2}),
@@ -407,10 +425,14 @@ class CumulativeResearchGrowthTests(unittest.TestCase):
                     self.assertGreaterEqual(sum(handle.startswith("capture:") for handle in handles), size)
                 self.assertEqual(work.counts["write_sql_statements"], 0)
                 searches[name] = {**pages, "items": len(handles), **work.summary()}
+                self._report_fixture_progress(phase + 2, len(searches), 5)
+            self._report_fixture_progress(phase + 3, 0, 1)
             child, child_work = _measure(lambda: self._child_orientation(epoch, str(size)))
             self.assertEqual(child["status"], "completed", child)
             self.assertNotIn("current_frontier", json.dumps(child))
             self.assertNotIn("observation.growthfixture", json.dumps(child))
+            self._report_fixture_progress(phase + 3, 1, 1)
+            self._report_fixture_progress(phase + 4, 0, 1)
             (epoch, successor), succession = _measure(lambda: self._checkpoint_successor(epoch, size))
             self.assertEqual(successor["executive_orientation"]["scientific_context"], baseline)
             measurements.append({
@@ -421,6 +443,7 @@ class CumulativeResearchGrowthTests(unittest.TestCase):
                 "strategy_checkpoint_authorization_binding_successor_snapshot": succession.summary(),
                 "owner_orientation_utf8_bytes": len(canonical_json_bytes(orientation)),
             })
+            self._report_fixture_progress(phase + 4, 1, 1)
         self.assertEqual([item["irrelevant_captures"] for item in measurements], list(HISTORY_SIZES))
         print("CUMULATIVE_RESEARCH_GROWTH=" + json.dumps({
             "history_sizes": HISTORY_SIZES, "measurements": measurements,
@@ -435,6 +458,7 @@ class CumulativeResearchGrowthTests(unittest.TestCase):
         }, sort_keys=True), flush=True)
 
     def test_full_context_update_cost_and_scoped_source_correction(self):
+        self._report_fixture_progress(0, 0, 1)
         epoch = self._start()
         selected = self._scientific_treatment("The exact used treatment remains finite.", qualifications=["Normalization: pi; fixed degree only."])
         source = self._scientific_context(epoch, "context.growth.source", {
@@ -449,11 +473,16 @@ class CumulativeResearchGrowthTests(unittest.TestCase):
         epoch = self._bind_science(epoch, root)
         measurements = []
         prior_output_bytes = None
-        for size in CONTEXT_SIZES:
+        self._report_fixture_progress(0, 1, 1)
+        for rung, size in enumerate(CONTEXT_SIZES):
+            phase = 1 + 3 * rung
+            self._report_fixture_progress(phase, 0, 1)
             source = self._scientific_context(epoch, "context.growth.source", {
                 "used": selected,
                 "unrelated": self._scientific_treatment("UNRELATED-CONTEXT-GROWTH:" + "x" * size),
             }, previous=source)
+            self._report_fixture_progress(phase, 1, 1)
+            self._report_fixture_progress(phase + 1, 0, 1)
             orientation, exposure = _measure(self.interface.executive_orientation)
             science = orientation["scientific_context"]
             self.assertNotIn("UNRELATED-CONTEXT-GROWTH", json.dumps(science))
@@ -465,6 +494,8 @@ class CumulativeResearchGrowthTests(unittest.TestCase):
                 self.assertEqual(output_bytes, prior_output_bytes)
             prior_output_bytes = output_bytes
             self.assertGreaterEqual(exposure.contexts["typed_row_authenticated_payload_bytes"], size)
+            self._report_fixture_progress(phase + 1, 1, 1)
+            self._report_fixture_progress(phase + 2, 0, 1)
             replacement = {**selected, "account": "The same exact used treatment now has a local authored refinement."}
             before = source
             request = self._local_treatment_patch(before, "used", replacement)
@@ -483,6 +514,8 @@ class CumulativeResearchGrowthTests(unittest.TestCase):
                 "full_persisted_context_canonical_bytes": persisted_bytes,
                 "source_exposure": exposure.summary(), "small_treatment_update": update.summary(),
             })
+            self._report_fixture_progress(phase + 2, 1, 1)
+        self._report_fixture_progress(10, 0, 1)
         selected_correction = {**selected, "qualifications": [
             "Corrected normalization: 2*pi, not pi.", "All uses require n>=N; not uniform in degree.",
         ]}
@@ -493,6 +526,7 @@ class CumulativeResearchGrowthTests(unittest.TestCase):
         self.assertEqual(final["source_changes"][0]["qualification"]["treatments"]["used"], selected_correction)
         self.assertEqual(final["source_changes"][0]["cited_reference"], pinned)
         self.assertNotIn("UNRELATED-CONTEXT-GROWTH", json.dumps(final))
+        self._report_fixture_progress(10, 1, 1)
         print("CUMULATIVE_CONTEXT_COST=" + json.dumps({
             "measurements": measurements,
             "limits": [
@@ -526,6 +560,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
     _local_treatment_patch = staticmethod(CumulativeResearchGrowthTests._local_treatment_patch)
     _publish_local_patch = CumulativeResearchGrowthTests._publish_local_patch
     _append_capture = CumulativeResearchGrowthTests._append_capture
+    _report_fixture_progress = CumulativeResearchGrowthTests._report_fixture_progress
 
     @staticmethod
     def _resources():
@@ -564,14 +599,6 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                for key, value in after.items() if key in before and key not in availability},
         }
         return result, {**work.summary(), "process_resources": resources}
-
-    def _report_fixture_progress(self, phase, completed, total):
-        # Ordinary unittest has no progress hook. The focused runner validates
-        # this exact active fixture and owns its closed labels and totals.
-        result = getattr(getattr(self, "_outcome", None), "result", None)
-        report = getattr(result, "fixture_progress", None)
-        if report is not None:
-            report(self, phase, completed, total)
 
     def _extent(self, database=None):
         database = self.store.paths.database if database is None else database
