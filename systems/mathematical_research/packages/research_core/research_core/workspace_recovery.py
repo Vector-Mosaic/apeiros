@@ -8939,6 +8939,20 @@ def _make_staging_workspace_writable(paths: WorkspacePaths) -> None:
     ):
         _make_owner_writable(directory)
     _make_owner_writable(paths.database)
+    # A failed completion may already have entered WAL before containment
+    # protected the entire derivative. Resume only these SQLite-owned mutable
+    # files; protected Evidence and source BackupSet bytes stay untouched.
+    for suffix in ("-wal", "-shm"):
+        sidecar = paths.database.with_name(paths.database.name + suffix)
+        if os.path.lexists(sidecar):
+            entry = sidecar.lstat()
+            if (_is_reparse_point(sidecar) or not stat.S_ISREG(entry.st_mode)
+                    or int(entry.st_nlink) != 1):
+                raise RecoveryError(
+                    "staging_import_state_invalid",
+                    "staging SQLite sidecar is not a plain independent file",
+                )
+            _make_owner_writable(sidecar)
 
 
 def _unseal_staging_import_prestate(

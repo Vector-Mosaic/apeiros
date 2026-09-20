@@ -2227,6 +2227,11 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             ):
                 with self.subTest(late_import_source_change=tamper):
                     def change_after_source_audit(paths):
+                        for suffix in ("-wal", "-shm"):
+                            sidecar = paths.database.with_name(paths.database.name + suffix)
+                            if sidecar.exists():
+                                self.assertTrue(stat.S_IMODE(sidecar.stat().st_mode) & stat.S_IWUSR,
+                                    "exact replay must unseal its existing SQLite sidecars before checkpointing")
                         normalize(paths)
                         self.unlock_fixture_tree(portable)
                         database = portable / "workspace.sqlite3"
@@ -2253,6 +2258,11 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                         source_audit.assert_called_once()
                         self.assertIn(rejected.exception.code, expected_codes)
                         self.assertTrue(marker.is_file())
+                        for suffix in ("-wal", "-shm"):
+                            sidecar = target / ("workspace.sqlite3" + suffix)
+                            if sidecar.exists():
+                                self.assertFalse(stat.S_IMODE(sidecar.stat().st_mode) & stat.S_IWUSR,
+                                    "failed completion must contain existing SQLite sidecars")
                     finally:
                         self.unlock_fixture_tree(portable)
                         for name, raw in original_files.items():
