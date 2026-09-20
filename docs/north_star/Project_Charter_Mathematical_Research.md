@@ -7,7 +7,7 @@
 - `docs/north_star/INDEX.md` — Routes this charter through the canonical intent index.
 - `docs/systems/mathematical_research/INDEX.md` — The system docs implement this research and epistemic boundary.
 - `docs/systems/mathematical_research/Status.md`; `systems/mathematical_research/projects/riemann_hypothesis/research_state.json` — Status and tracked state record what has and has not been proved.
-- `docs/instructions/repo_organization/testing_verification_standard_v1.md` — The verification standard governs executable verification.
+- `docs/instructions/practice/verifying_work.md` — The verification standard governs executable verification.
 - `docs/north_star/Project_Charter_Vector_Mosaic_Company.md` — Mathematical Research is an internal research system in the Vector Mosaic portfolio.
 
 ## Intent

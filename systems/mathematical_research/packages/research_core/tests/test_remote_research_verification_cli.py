@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import importlib.util
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -46,6 +48,35 @@ class RemoteResearchVerificationCliTests(unittest.TestCase):
         payload = json.loads(result.stdout)
         self.assertEqual(payload["status"], "error")
         self.assertEqual(payload["data"]["mathematical_effect"], "none")
+
+    def test_validate_selects_bound_current_and_historical_profiles(self) -> None:
+        fixture_path = Path(__file__).with_name("test_remote_research_verification_contract.py")
+        spec = importlib.util.spec_from_file_location("research_verification_fixtures", fixture_path)
+        assert spec is not None and spec.loader is not None
+        fixtures = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fixtures)
+        for version, selector in ((1, "rh_sys_ci"), (2, "rh_store_focused"),
+                                  (3, "rh_store_sys_ci"), (4, "rh_sys_ci")):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                source_authority = fixtures._candidate_authority() if version == 4 else None
+                receipt = fixtures._receipt(selector, version=version, source_authority=source_authority)
+                evidence = root / "artifacts/workstation_control/remote_compute/collected" / receipt["attempt_id"]
+                evidence.mkdir(parents=True)
+                (evidence / "receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
+                (evidence / "collection-attestation.json").write_text(
+                    json.dumps(fixtures._collection(receipt)), encoding="utf-8",
+                )
+                relative = fixtures.profile_relative_path(version)
+                profile = root / relative
+                profile.parent.mkdir(parents=True)
+                profile.write_bytes((REPO_ROOT / relative).read_bytes())
+                result = self._run("validate", "--root", str(root), "--attempt-id",
+                                   receipt["attempt_id"], "--format", "json")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                payload = json.loads(result.stdout)
+                self.assertEqual(payload["data"]["mathematical_effect"], "none")
+                self.assertFalse(payload["data"]["may_promote_claim"])
 
 
 if __name__ == "__main__":

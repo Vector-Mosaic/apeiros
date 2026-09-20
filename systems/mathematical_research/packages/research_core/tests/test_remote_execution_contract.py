@@ -800,7 +800,7 @@ class RhRemoteExecutionContractTests(unittest.TestCase):
         profile["execution"]["commands"][0]["argv"].append("--invented")
         messages = [item.message for item in validate_profile(profile).errors]
         self.assertGreaterEqual(
-            sum("canonical version-1 profile" in item for item in messages),
+            sum("selected canonical qualification profile" in item for item in messages),
             2,
         )
 
@@ -1630,6 +1630,8 @@ class RhRemoteExecutionContractTests(unittest.TestCase):
                     "--workstation-receipt",
                     operational_path,
                     "--dry-run",
+                    "--profile-version",
+                    "1",
                     "--root",
                     str(root),
                     "--format",
@@ -1677,6 +1679,8 @@ class RhRemoteExecutionContractTests(unittest.TestCase):
             command.extend(
                 [
                     "--dry-run",
+                    "--profile-version",
+                    "1",
                     "--root",
                     str(root),
                     "--format",
@@ -1712,6 +1716,189 @@ class RhRemoteExecutionContractTests(unittest.TestCase):
                     relative_path="outside.json",
                     payload={"not": "allowed"},
                 )
+
+
+def _v2_receipt(replica: int = 1) -> dict:
+    receipt = _replica_receipt(replica)
+    spec = remote_contract.QUALIFICATION_V2
+    receipt["schema_version"] = spec.version
+    receipt["profile_id"] = spec.profile_id
+    for key in ("expected_sha256", "observed_sha256"):
+        receipt["source_binding"][key] = {name: DIGEST for name in spec.hash_bindings}
+    for step, command in zip(receipt["steps"], spec.commands):
+        step["argv"] = [PYTHON_EXECUTABLE, *command["argv"][1:]]
+    return receipt
+
+
+def _v2_bundle(root: Path, replica: int = 1) -> tuple[dict, dict, str]:
+    aggregate, operational, _ = _qualified_bundle(root, _v2_receipt(replica))
+    operational["schema_version"] = "wc.remote_compute_receipt.v9"
+    reference = aggregate["operational_evidence"]["attempt_receipts"][0]
+    reference["sha256"] = _write_json(root, reference["path"], operational)
+    relative_path = aggregate_receipt_relative_path(replica, aggregate["attempt_id"])
+    _write_json(root, relative_path, aggregate)
+    return aggregate, operational, relative_path
+
+
+class RhRemoteExecutionV2ContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.profile_path = PROFILE_PATH.with_name(
+            "rh_remote_execution_qualification_profile.v2.json"
+        )
+        cls.profile = json.loads(cls.profile_path.read_text(encoding="utf-8"))
+        cls.legacy_profile = json.loads(PROFILE_PATH.read_text(encoding="utf-8"))
+
+    def assert_valid(self, result) -> None:
+        self.assertTrue(result.ok, [item.to_dict() for item in result.errors])
+
+    def test_v2_profile_and_receipt_preserve_v1_without_shared_mutation(self) -> None:
+        legacy_before = copy.deepcopy(EXPECTED_COMMANDS)
+        self.assert_valid(validate_profile(self.profile))
+        self.assert_valid(validate_receipt(_v2_receipt(), self.profile))
+        self.assert_valid(validate_receipt(_qualified_receipt(), self.legacy_profile))
+        self.assertEqual(EXPECTED_COMMANDS, legacy_before)
+        self.assertFalse(validate_receipt(_v2_receipt(), self.legacy_profile).ok)
+        self.assertFalse(validate_receipt(_qualified_receipt(), self.profile).ok)
+        changed = remote_contract.QUALIFICATION_V2.commands
+        changed[0]["argv"].append("untrusted")
+        self.assert_valid(validate_profile(self.profile))
+
+    def test_v2_rejects_drift_retry_candidate_and_missing_runner_binding(self) -> None:
+        mutations = (
+            lambda value: value["steps"][0].update(argv=_step(0)["argv"]),
+            lambda value: value.update(attempt=2),
+            lambda value: value.update(retry_of=ATTEMPT_ID),
+            lambda value: value.update(qualification_replica=4),
+            lambda value: value["source_binding"].update(
+                source_delivery="exact_candidate_commit_archive"
+            ),
+            lambda value: value["source_binding"]["expected_sha256"].pop("tool_handshake"),
+        )
+        for mutate in mutations:
+            with self.subTest(mutation=mutate):
+                receipt = _v2_receipt()
+                mutate(receipt)
+                self.assertFalse(validate_receipt(receipt, self.profile).ok)
+
+    def test_v2_command_profile_remains_exact(self) -> None:
+        changed = copy.deepcopy(self.profile)
+        changed["execution"]["commands"][0]["argv"] = _step(0)["argv"]
+        self.assertFalse(validate_profile(changed).ok)
+        changed = copy.deepcopy(self.profile)
+        changed["outcomes"]["automatic_retry_allowed_after"] = ["environment_error"]
+        self.assertFalse(validate_profile(changed).ok)
+
+    def test_v2_aggregate_and_set_builders_bind_new_wire_and_schemas(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            remote_contract, "_validate_collection_provenance", return_value=1
+        ):
+            root = Path(directory)
+            paths = []
+            for replica in (1, 2, 3):
+                expected, _, aggregate_path = _v2_bundle(root, replica)
+                reference = expected["operational_evidence"]["attempt_receipts"][0]
+                aggregate, path = build_aggregate_receipt(
+                    repo_root=root, profile=self.profile,
+                    operational_receipt_path=reference["path"],
+                )
+                self.assertEqual(aggregate, expected)
+                self.assertEqual(path, aggregate_path)
+                schema = json.loads((REPO_ROOT / self.profile["receipt_schema"]).read_text())
+                Draft202012Validator.check_schema(schema)
+                self.assertEqual(list(Draft202012Validator(schema).iter_errors(aggregate)), [])
+                paths.append(path)
+            receipt, _ = build_qualification_set_receipt(
+                repo_root=root, profile=self.profile, aggregate_receipt_paths=paths,
+            )
+            self.assert_valid(validate_qualification_set_receipt(
+                receipt, self.profile, repo_root=root,
+            ))
+            self.assertEqual(receipt["schema_version"], 2)
+            schema = json.loads(QUALIFICATION_SET_SCHEMA_PATH.with_name(
+                "rh_remote_execution_qualification_set_receipt.v2.schema.json"
+            ).read_text())
+            Draft202012Validator.check_schema(schema)
+            self.assertEqual(list(Draft202012Validator(schema).iter_errors(receipt)), [])
+            self.assertFalse(validate_qualification_set_receipt(
+                receipt, self.legacy_profile, repo_root=root,
+            ).ok)
+
+    def test_v2_rejects_old_operational_wire_even_with_rebound_hash(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            remote_contract, "_validate_collection_provenance", return_value=1
+        ):
+            root = Path(directory)
+            receipt, operational, _ = _v2_bundle(root)
+            operational["schema_version"] = "wc.remote_compute_receipt.v1"
+            reference = receipt["operational_evidence"]["attempt_receipts"][0]
+            reference["sha256"] = _write_json(root, reference["path"], operational)
+            result = validate_receipt_bundle(receipt, self.profile, repo_root=root)
+        self.assertTrue(any(
+            item.location == "operational_receipt.schema_version" for item in result.errors
+        ))
+
+    def test_v2_fabricated_bundle_still_requires_full_collection(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            receipt, _, _ = _v2_bundle(root)
+            result = validate_receipt_bundle(receipt, self.profile, repo_root=root)
+        self.assertTrue(any("full-collection attestation is missing" in item.message
+                            for item in result.errors))
+
+    def test_reader_selection_requires_exact_identity_and_canonical_path(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = aggregate_receipt_relative_path(1, ATTEMPT_ID)
+            for receipt, version in ((_qualified_receipt(), 1), (_v2_receipt(), 2)):
+                _write_json(root, path, receipt)
+                self.assertEqual(remote_contract.qualification_artifact_profile_version(
+                    artifact_path=path, repo_root=root,
+                ), version)
+            receipt["schema_version"] = 1
+            _write_json(root, path, receipt)
+            with self.assertRaisesRegex(QualificationContractError, "version/identity"):
+                remote_contract.qualification_artifact_profile_version(
+                    artifact_path=path, repo_root=root,
+                )
+            with self.assertRaisesRegex(QualificationContractError, "canonical"):
+                remote_contract.qualification_artifact_profile_version(
+                    artifact_path="../outside.json", repo_root=root,
+                )
+
+    def test_cli_validate_preserves_historical_default_reading(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _write_json(root, PROFILE_PATH.relative_to(REPO_ROOT).as_posix(), self.legacy_profile)
+            path, _, _, _ = _persist_aggregate_bundle(root, 1)
+            completed = subprocess.run(
+                [sys.executable, str(QUALIFICATION_TOOL_PATH), "validate", "--path", path,
+                 "--root", str(root), "--format", "json"],
+                check=False, capture_output=True, text=True,
+            )
+            payload = json.loads(completed.stdout)
+        self.assertEqual(completed.returncode, 1, completed.stderr)
+        self.assertTrue(any("full-collection attestation is missing" in item["message"]
+                            for item in payload["errors"]))
+        self.assertFalse(any("profile" in item["message"] for item in payload["errors"]))
+
+    def test_cli_defaults_to_v2_and_rejects_fabricated_evidence_without_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _write_json(root, self.profile_path.relative_to(REPO_ROOT).as_posix(), self.profile)
+            receipt, _, _ = _v2_bundle(root)
+            reference = receipt["operational_evidence"]["attempt_receipts"][0]
+            before = _tree_snapshot(root)
+            completed = subprocess.run(
+                [sys.executable, str(QUALIFICATION_TOOL_PATH), "build-aggregate",
+                 "--workstation-receipt", reference["path"], "--dry-run",
+                 "--root", str(root), "--format", "json"],
+                check=False, capture_output=True, text=True,
+            )
+            payload = json.loads(completed.stdout)
+            self.assertEqual(_tree_snapshot(root), before)
+        self.assertEqual(completed.returncode, 2, completed.stderr)
+        self.assertIn("full-collection attestation is missing", payload["errors"][0]["message"])
 
 
 if __name__ == "__main__":
