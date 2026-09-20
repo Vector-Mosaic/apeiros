@@ -193,6 +193,8 @@ def prepare_preserved_rehearsal_oracle(request):
             document = {"subtype": row["subtype"], "subject": subject, "rigor": row["rigor"],
                         **{field: json.loads(row[field + "_json"])
                            for field in ("exact_scope", "limitations", "non_inferences")}}
+            if set(document["exact_scope"]) == {"scope"}:
+                document["exact_scope"] = document["exact_scope"]["scope"]
             content = canonical_json_bytes(semantic_owner_document("evidence", document)).decode("utf-8").casefold()
             assert content_absent.casefold() not in content
             if content_query.casefold() in content:
@@ -1059,7 +1061,7 @@ class RetainedSourceShapeTests(unittest.TestCase):
         """Inert selection seam; not a real portable/source-custody proof."""
         import sqlite3
         from types import SimpleNamespace
-        from research_core import workspace_recovery
+        from research_core import executive_orientation, workspace_recovery
 
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary).resolve() / "oracle-backup"
@@ -1077,8 +1079,9 @@ class RetainedSourceShapeTests(unittest.TestCase):
                     statement = "An authored content-only needle" if identity != "evidence.b" else "Another authored result"
                     if identity == "evidence.a":
                         statement = statement.upper()
-                    connection.execute("INSERT INTO evidence_item_revision VALUES (?,2,?,'evidence_meaning','{}','heuristic','[]','[]')",
-                                       (identity, json.dumps({"mission_id": mission, "statement": statement})))
+                    scope = {"scope": "fixture source scope"} if identity == "evidence.A" else {"region": "finite"}
+                    connection.execute("INSERT INTO evidence_item_revision VALUES (?,2,?,'evidence_meaning',?,'heuristic','[]','[]')",
+                                       (identity, json.dumps({"mission_id": mission, "statement": statement}), json.dumps(scope)))
                 for revision in (1, 2):
                     connection.execute("INSERT INTO strategy_revision VALUES ('strategy.one',?,?,?)",
                                        (revision, str(revision) * 64, json.dumps({"mission_id": "mission.example.rh.fixture6"})))
@@ -1089,9 +1092,12 @@ class RetainedSourceShapeTests(unittest.TestCase):
             report = SimpleNamespace(backup_id=source.name, manifest_sha256="a" * 64,
                                      database_sha256="b" * 64, backup_schema_version=10, project_id="project.fixture")
             with mock.patch.object(workspace_recovery, "verify_portable_backup_set", return_value=report) as verify, \
+                 mock.patch.object(executive_orientation, "semantic_owner_document", wraps=executive_orientation.semantic_owner_document) as projection, \
                  mock.patch(__name__ + "._retained_source_selection", return_value=({}, (), {})):
                 oracle = prepare_preserved_rehearsal_oracle(request)
                 verify.assert_called_once_with(source)
+                self.assertEqual(projection.call_args_list[0].args[1]["exact_scope"], "fixture source scope")
+                self.assertEqual(projection.call_args_list[1].args[1]["exact_scope"], {"region": "finite"})
                 self.assertEqual(oracle["search"]["known_query"], "evidence:evidence.A@2")
                 self.assertEqual(oracle["search"]["known_ids"], ["evidence:evidence.A@2"])
                 self.assertTrue(oracle["search"]["known_has_more"])
