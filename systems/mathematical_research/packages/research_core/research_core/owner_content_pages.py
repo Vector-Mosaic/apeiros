@@ -1401,7 +1401,7 @@ class OccurrenceIndex(PageTree):
             # Every supplied preimage and surviving scope agreement is checked
             # before staging replacement bindings. No lexical Posting roundtrip
             # or retained-history scan stands between source and its field map.
-            new_bindings = {}
+            new_bindings, current_revisions_by_owner = {}, {}
             for identity, (chosen, flags) in sorted(targets.items()):
                 old = old_bindings[identity]
                 if not any(flags.values()):
@@ -1442,6 +1442,8 @@ class OccurrenceIndex(PageTree):
                     new = {"source": source_digest, "map": map_root, "lengths": lengths, **flags}
                     del facts, previous
                 new_bindings[identity] = new
+                if new is not None and new["current"]:
+                    current_revisions_by_owner.setdefault(identity[:-1], []).append(identity[-1])
                 if old != new:
                     changes[identity] = (old, new)
             updated = dict(roots)
@@ -1454,11 +1456,12 @@ class OccurrenceIndex(PageTree):
                     new = new_bindings[owner + (revision,)]
                     if new is None or not new["current"]:
                         revision = None
-                for identity, new in new_bindings.items():
-                    if identity[:-1] == owner and new is not None and new["current"]:
-                        if revision is not None and revision != identity[-1]:
-                            raise self.integrity_error("owner content pages: owner has multiple current heads")
-                        revision = identity[-1]
+                # Keep the sorted occurrence order and conflict checks, but
+                # inspect only this owner's candidates, not the whole batch.
+                for candidate_revision in current_revisions_by_owner.get(owner, ()):
+                    if revision is not None and revision != candidate_revision:
+                        raise self.integrity_error("owner content pages: owner has multiple current heads")
+                    revision = candidate_revision
                 head = None if revision is None else {"revision": revision}
                 if head != old_head:
                     head_changes[owner] = (old_head, head)

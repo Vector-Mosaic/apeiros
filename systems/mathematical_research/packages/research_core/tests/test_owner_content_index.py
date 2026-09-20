@@ -2385,27 +2385,96 @@ class OwnerContentIndexTests(unittest.TestCase):
 
     def test_current_replacement_preserves_retained_memberships_and_every_old_root(self):
         from research_core.owner_content_access import OwnerContentDelta
-        old = self._source("evidence.program", "old lemma")
-        old_inventory = (("retained_history", old), ("current_at_cut", old))
+        identities = ("evidence.program", "evidence.sibling", "evidence.retired", "evidence.history")
+        old = tuple(self._source(identity, "old lemma", variant=("root", "delegated"))
+                    for identity in identities)
+        old_inventory = tuple((scope, source) for scope in ("retained_history", "current_at_cut")
+                              for source in old)
         old_descriptor = self._publish(old_inventory)
         old_rows = self._rows()
-        new = self._source("evidence.program", "new lemma", revision=2)
+        new = tuple(self._source(identity, "new lemma", revision=2, variant=("root", "delegated"))
+                    for identity in (identities[0], identities[1], identities[3]))
+        # Replace two heads, clear one without deleting its history, and add
+        # retained-only history to another owner whose current head survives.
+        delta = OwnerContentDelta(removed_current=old[:3], added_retained=new, added_current=new[:2])
         self.connection.execute("BEGIN")
-        new_descriptor = self._view(old_descriptor).apply_delta(OwnerContentDelta(
-            removed_current=(old,), added_retained=(new,), added_current=(new,),
-        ))
+        plain_descriptor = self._view(old_descriptor).apply_delta(delta)
+        plain_rows = self._rows()
+        self.connection.rollback()
+        self.assertEqual(self._rows(), old_rows)
+
+        view = self._view(old_descriptor)
+        engine = view._engine
+        original_groups, original_get = engine._source_groups, engine._get
+        active_head_owner, get_depth, observed_heads = None, 0, set()
+
+        class ObservedIdentity(tuple):
+            def __getitem__(identity, key):
+                value = super().__getitem__(key)
+                if key == slice(None, -1) and active_head_owner is not None:
+                    self.assertEqual(value, active_head_owner,
+                                     "head selection rescanned another owner's occurrence")
+                return value
+
+        def observed_groups(inventory):
+            groups, ordinary = original_groups(inventory)
+            return {(ObservedIdentity(identity), selected): group
+                    for (identity, selected), group in groups.items()}, ordinary
+
+        def observed_get(tree, scope, key):
+            nonlocal active_head_owner, get_depth
+            outer = get_depth == 0
+            if outer:
+                active_head_owner = None
+            get_depth += 1
+            try:
+                value = original_get(tree, scope, key)
+            finally:
+                get_depth -= 1
+            if outer and scope == engine._scope("heads"):
+                active_head_owner = tuple(key)
+                observed_heads.add(active_head_owner)
+            return value
+
+        # Observe only candidate selection between the real head lookup and
+        # its next occurrence lookup. Every affected owner has an old head,
+        # so removal also closes that interval. Ordinary tuple meaning and
+        # source/index work remain unchanged; the former all-binding scan
+        # fails on its first foreign owner without a timing or count limit.
+        self.connection.execute("BEGIN")
+        with (mock.patch.object(engine, "_source_groups", new=observed_groups),
+              mock.patch.object(engine, "_get", new=observed_get)):
+            new_descriptor = view.apply_delta(delta)
+        self.assertEqual(get_depth, 0)
+        self.assertEqual(observed_heads, {(PROJECT, MISSION, variant, "evidence", identity)
+                                         for variant in ("root", "delegated") for identity in identities})
+        self.assertEqual(new_descriptor, plain_descriptor)
+        self.assertEqual(self._rows(), plain_rows)
         self.connection.commit()
         self.assertNotEqual(old_descriptor, new_descriptor)
-        self.assertEqual(self._keys(old_descriptor, "old", scope="current_at_cut"),
-                         (("evidence", "evidence.program", 1),))
-        self.assertEqual(self._keys(new_descriptor, "old", scope="current_at_cut"), ())
-        self.assertEqual(self._keys(new_descriptor, "new", scope="current_at_cut"),
-                         (("evidence", "evidence.program", 2),))
-        self.assertEqual(self._keys(new_descriptor, "lemma"),
-                         (("evidence", "evidence.program", 1), ("evidence", "evidence.program", 2)))
+        for variant in ("root", "delegated"):
+            self.assertEqual(self._keys(old_descriptor, "old", scope="current_at_cut", variant=variant),
+                             tuple(("evidence", identity, 1) for identity in sorted(identities)))
+            self.assertEqual(self._keys(new_descriptor, "old", scope="current_at_cut", variant=variant),
+                             (("evidence", identities[3], 1),))
+            self.assertEqual(self._keys(new_descriptor, "new", scope="current_at_cut", variant=variant),
+                             tuple(("evidence", source.identity, 2) for source in new[:2]))
+            self.assertEqual(self._keys(new_descriptor, "lemma", variant=variant),
+                             tuple(sorted(("evidence", source.identity, source.revision) for source in (*old, *new))))
         self.assertTrue(all(self._rows()[digest] == row for digest, row in old_rows.items()))
         self._audit(old_descriptor, old_inventory)
-        self._audit(new_descriptor, (("retained_history", old), ("retained_history", new), ("current_at_cut", new)))
+        self._audit(new_descriptor, tuple(("retained_history", source) for source in (*old, *new))
+                    + tuple(("current_at_cut", source) for source in (*new[:2], old[3])))
+        # Conflicting incoming revisions must still be checked after clearing
+        # the old head, not silently collapsed by the per-owner grouping.
+        conflicts = tuple(self._source(identities[0], "conflicting lemma", revision=revision,
+                                       variant=("root", "delegated")) for revision in (3, 4))
+        self.connection.execute("BEGIN")
+        with self.assertRaisesRegex(IndexIntegrityError, "owner has multiple current heads"):
+            self._view(new_descriptor).apply_delta(OwnerContentDelta(
+                removed_current=(new[0],), added_current=conflicts, added_retained=conflicts))
+        self.assertEqual(self._rows(), plain_rows)
+        self.connection.rollback()
 
     def test_positional_intersection_matches_literal_casefolded_substrings(self):
         bodies = {
