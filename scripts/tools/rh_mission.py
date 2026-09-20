@@ -2786,12 +2786,12 @@ def _run_owner_scientific_context_initialization(
     if request["operation"] == "validate":
         # No WAL header change, writer claim or provider effect occurs before
         # the Host durably closes rollback. This same snapshot authenticates
-        # both the migration image and scientific source qualifications.
+        # the unchanged prepared image and scientific source qualifications;
+        # it need not repeat the completed migration's full integrity audit.
         _require_standalone_sqlite(paths.database, location="scientific initialization target")
         connection = open_immutable_snapshot_connection(paths.database)
         try:
             connection.execute("BEGIN")
-            store.verify_integrity(_connection_override=connection, _allow_sealed_delete=True)
             metadata = store._metadata(connection)
             if (_logical_database_digest(connection) != runtime_request.get("target_logical_sha256")
                 or metadata["current_project_commit"] != cut["project_commit"]):

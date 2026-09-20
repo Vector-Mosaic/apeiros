@@ -140,14 +140,15 @@ class ScientificContextInitializationCliTests(unittest.TestCase):
         self.runtime_facts.assert_not_called()
 
     def test_validation_uses_one_immutable_snapshot_and_never_opens_wal(self) -> None:
+        self.store.verify_integrity.side_effect = AssertionError(
+            "unchanged prepared image must not repeat its full integrity audit"
+        )
         result = self._invoke()
         paths = TOOL.WorkspacePaths(self.root)
         self.standalone.assert_called_once_with(paths.database, location="scientific initialization target")
         self.immutable.assert_called_once_with(paths.database)
         self.connection.execute.assert_called_once_with("BEGIN")
-        self.store.verify_integrity.assert_called_once_with(
-            _connection_override=self.connection, _allow_sealed_delete=True,
-        )
+        self.store.verify_integrity.assert_not_called()
         self.digest.assert_called_once_with(self.connection)
         self.store.validate_scientific_context_initialization.assert_called_once_with(
             mission_id=TOOL.DOT6_MISSION_ID,

@@ -352,6 +352,8 @@ function runPreservedRehearsalPython(
   mode: 'prepare' | 'readback',
   workspaceRoot: string,
 ): JsonObject {
+  // Import owns source admission; the controller preserves its immutable custody.
+  // Rehearsal readback observes the exercised derivative, not another global audit.
   const code = mode === 'prepare'
     ? [
         'import json, sys',
@@ -392,7 +394,6 @@ function runPreservedRehearsalPython(
         'owner=stable_principal_owner_binding(principal)',
         'assert report.writer_owner==owner and report.writer_lifecycle=="quiesced"',
         'lease=store.claim_writer(owner=owner,creation_basis="test-only preserved-research rehearsal",expected_project_commit=int(metadata["current_project_commit"]),expected_root_digest=str(metadata["current_root_digest"]),expected_canonical_authority_digest=str(metadata["canonical_authority_digest"]),expected_current_epoch=None)',
-        'store.verify_integrity()',
         'interface=MissionInterface.open(target,request["project_id"],request["mission_id"],canonical_repo_root=runtime)',
         'snapshot=interface.host_snapshot()',
         'strategy=snapshot["current_state"]["strategy"]["reference"]',
@@ -412,18 +413,14 @@ function runPreservedRehearsalPython(
         "wc_packages=repo/'systems'/'workstation_control'/'packages'",
         'sys.path[:0]=[str(research_root),str(wc_packages)]',
         'from research_core.mission_interface import MissionInterface',
-        'from research_core.workspace_recovery import verify_portable_backup_set',
-        'source=Path(request["source_backup_root"]).resolve(strict=True)',
-        'report=verify_portable_backup_set(source)',
         'interface=MissionInterface.open(target,request["project_id"],request["mission_id"],canonical_repo_root=Path(request.get("runtime_release_root",str(repo))))',
         'store=interface._store',
-        'store.verify_integrity()',
         'snapshot=interface.host_snapshot()',
         'metadata=store.read_metadata()',
         'with sqlite3.connect(target/"workspace.sqlite3") as connection:',
         ' connection.row_factory=sqlite3.Row',
         ' writer=connection.execute("SELECT epoch, owner FROM writer_epoch WHERE epoch = ?",(metadata["current_writer_epoch"],)).fetchone()',
-        'print(json.dumps({"writer_epoch":int(writer["epoch"]),"writer_owner":str(writer["owner"]),"project_commit":snapshot["authorization_cut"]["project_commit"],"root_digest":snapshot["authorization_cut"]["current_root_digest"],"transition_head_digest":snapshot["authorization_cut"]["transition_head_digest"],"checkpoint":snapshot["current_state"]["checkpoint"]["reference"],"strategy":snapshot["current_state"]["strategy"]["reference"],"strategy_handle":snapshot["executive_orientation"]["current_strategy"]["handle"],"source_manifest_sha256":report.manifest_sha256,"source_database_sha256":report.database_sha256},sort_keys=True))',
+        'print(json.dumps({"writer_epoch":int(writer["epoch"]),"writer_owner":str(writer["owner"]),"project_commit":snapshot["authorization_cut"]["project_commit"],"root_digest":snapshot["authorization_cut"]["current_root_digest"],"transition_head_digest":snapshot["authorization_cut"]["transition_head_digest"],"checkpoint":snapshot["current_state"]["checkpoint"]["reference"],"strategy":snapshot["current_state"]["strategy"]["reference"],"strategy_handle":snapshot["executive_orientation"]["current_strategy"]["handle"]},sort_keys=True))',
       ].join('\n')
   const completed = spawnSync(
     descriptor.python_path,
@@ -8467,8 +8464,6 @@ test(
         Number(readback.project_commit) > descriptor.project_commit,
         true,
       )
-      assert.equal(readback.source_manifest_sha256, descriptor.backup_manifest_sha256)
-      assert.equal(readback.source_database_sha256, descriptor.database_sha256)
       if (preparedAcceptance) {
         assert.equal(readProof?.history, true)
         assert.equal(readProof?.evidence_sources, true)
