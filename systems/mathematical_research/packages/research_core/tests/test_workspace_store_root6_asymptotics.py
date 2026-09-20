@@ -1708,6 +1708,15 @@ class Root6AsymptoticTests(unittest.TestCase):
 
     def test_equal_delta_open_write_reissue_and_full_audit_at_three_history_sizes(self):
         """The 1000-commit probe is one sequential fixture, never a production root."""
+        result = getattr(getattr(self, "_outcome", None), "result", None)
+        fixture_progress = getattr(result, "fixture_progress", None)
+
+        def report(phase, completed):
+            # Reuse the staging runner's optional fixed-phase hook. Ordinary
+            # unittest has no hook; reporting never enters a measured operation.
+            if fixture_progress is not None:
+                fixture_progress(self, phase, completed, 1)
+
         observations = []
         with tempfile.TemporaryDirectory() as temporary:
             fixture = _HistoryFixture(Path(temporary) / "workspace", self.canonical)
@@ -1723,8 +1732,12 @@ class Root6AsymptoticTests(unittest.TestCase):
                 # retained schema10 compatibility belongs to migration tests.
                 (12, 6),
             )
-            for size in (16, 128, 1000):
+            for rung, size in enumerate((16, 128, 1000)):
+                phase = 4 * rung
+                report(phase, 0)
                 fixture.grow_to(size)
+                report(phase, 1)
+                report(phase + 1, 0)
                 _, opened = _measure(lambda: WorkspaceStore.open(fixture.paths), routine=True)
                 opened_interface, interface_opened = _measure(
                     lambda: MissionInterface.open(
@@ -1756,12 +1769,16 @@ class Root6AsymptoticTests(unittest.TestCase):
                     ),
                     ("candidate.root6.current-a1",),
                 )
+                report(phase + 1, 1)
+                report(phase + 2, 0)
                 # This complete audit consumes only aggregate counts below;
                 # retain SQL text for the routine query-plan checks, not here.
                 audited, audit = _measure(
                     fixture.store.verify_integrity, routine=False, retain_statements=False,
                 )
                 self.assertEqual(audited.current_project_commit, size + 2)
+                report(phase + 2, 1)
+                report(phase + 3, 0)
                 for work in (
                     opened,
                     interface_opened,
@@ -1800,7 +1817,9 @@ class Root6AsymptoticTests(unittest.TestCase):
                     ),
                     capture_written.statements,
                 )
+                report(phase + 3, 1)
 
+            report(12, 0)
             plans = {}
             with closing(sqlite3.connect(fixture.paths.database)) as connection:
                 for table in ("transition_journal", "command_result"):
@@ -1814,6 +1833,7 @@ class Root6AsymptoticTests(unittest.TestCase):
                     )]
                     self.assertTrue(any("SEARCH " in plan and index_name in plan for plan in plans[table]), plans)
                     self.assertFalse(any("SCAN " in plan for plan in plans[table]), plans)
+            report(12, 1)
 
         print("ROOT6_ASYMPTOTIC_EVIDENCE=" + json.dumps({
             "fixture": "supported_branch_and_raw_capture_commands_one_sequential_store",
