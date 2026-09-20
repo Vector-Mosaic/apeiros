@@ -160,8 +160,10 @@ aggregate writers and compatibility coordinators are not valid current sources.
 Schema10/root6 ordinary open establishes the current envelope and exact current
 transition under one snapshot; each operation validates the persisted rows and
 authority it consumes. `verify_integrity()` remains a separate complete audit
-of retained history and SQLite/schema integrity, and backup/restore/migration
-continue to invoke it. Root6 is an incremental transition commitment and stale
+of retained history and SQLite/schema integrity. Backup/restore/migration reuse
+established semantic results for exact authenticated unchanged content through
+the recovery owner; unpinned or materially changed content receives the checks
+needed to establish its actual state. Root6 is an incremental transition commitment and stale
 state token; it is not a claim that unaccessed historical rows were just
 reaudited. [Data](Data.md#successor-mission-store) owns the fixed commitment and
 historical-generation compatibility; the [Store trust architecture](Subsystems/research_workspace/Architecture.md#store-current-trust-and-complete-audit)

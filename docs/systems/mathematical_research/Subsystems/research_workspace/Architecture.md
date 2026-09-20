@@ -465,27 +465,26 @@ advances while making repeated selected-row checks proportional to the one
 transition delta rather than multiplying its work. They are discarded on
 commit or rollback and create no persisted or cross-snapshot trust state.
 
-Further integrity-work optimization must distinguish repeated establishment
-of the same fact from checks protecting different boundaries. Reuse a result
-within a protected operation only while the exact bytes, custody and fact it
-establishes remain valid; two checks reading the same database is not evidence
-of redundancy. The accepted direction is to avoid genuinely duplicated work,
-not to scatter skip-verification switches or weaken complete audit.
+Integrity work distinguishes an unestablished or changed fact from an already
+established fact about the same protected content. The existing completed
+BackupSet manifest and passed receipt can support semantic-result reuse across
+calls when an independently pinned manifest identity and current database/CAS
+bytes, exact tree and protection establish that it is the same object. A saved
+success label alone is insufficient. Ordinary unpinned verification remains the
+explicit full-audit route.
 
-The [prepared-staging decision](../../../../adr/20260919_rh_prepared_staging_acceptance.md)
-adds one precise boundary: a portable staging import performs a complete source
-verification once and privately carries that exact verified BackupSet through
-its nested restore, inspection and completion calls. Every reuse rechecks the
-complete physical bytes, manifest equality and read-only custody. Changed
-bytes, rebound identity or lost protection invalidate the fact. The writable
-derivative still receives its own complete Store audit, and completion still
-checks source preservation and installed canonical correspondence. The fact
-does not survive the invocation, authorize another BackupSet, or alter public
-verification/restore defaults. Replays are new invocations and verify again.
-Independent transport-publication and migration-result checks remain separate.
-No persistent cache, caller skip switch or general cross-operation reuse follows.
-The [migration procedure](../../Operations/Migrations.md) retains its other
-source revalidation, restore-copy test and publication verification obligations.
+Within a protected operation, pass the verified source and validated plan to
+their consumers rather than rereading every byte or rebuilding every logical
+digest at each nested call. Check the relevant identity and custody when it
+can have changed. Copying, sealing or renaming exact bytes does not by itself
+invalidate their semantic result; verify the copy/publication and protection
+actually at issue. A changed database needs evidence for its actual change,
+which can be a bounded owner transition and exact readback rather than another
+whole-history audit. Preserve source-to-target, canonical and recovery meaning.
+The [migration procedure](../../Operations/Migrations.md) and
+[prepared-staging decision](../../../../adr/20260919_rh_prepared_staging_acceptance.md)
+use these existing owners; no new audit cache, skip switch or proof ledger is
+introduced.
 
 [Private operational or separate-project material omitted.]
 
@@ -591,8 +590,10 @@ their sole ownership.
 
 `verify_integrity()` remains the complete explicit audit of SQLite/schema
 integrity, all retained rows and relationships, replay/result bindings, and
-each historical root contract. Backup, restore, and migration retain this full
-audit. One audit/recovery derivation validates the journal once and reuses exact
+each historical root contract. Backup, restore and migration use it when that
+complete semantic result is not already established for the exact protected
+content or when a change requires it. One audit/recovery derivation validates
+the journal once and reuses exact
 indexes/maps; no row causes another complete history scan. Routine current
 validation can leave unrelated old-row corruption for exact access or full
 audit. Integrity outcomes do not change mathematical truth, and historical
@@ -683,10 +684,10 @@ that amplification. The conservation boundary is the complete authorized
 discovery contract above, exact historical retrieval, source verification and
 recognition-critical qualifications, not the incumbent programming language or
 physical layout. The [compact-index decision](../../../../adr/20260917_rh_compact_owner_content_index.md)
-selects the tested compact candidate7 for integration into the existing SQLite
-Store. No Rust port or replacement database is selected. This is a physical
-design decision, not completed Store integration, scale qualification or
-deployment. It serves the existing cumulative-research outcome. The cross-owner
+selects the compact representation integrated into the existing SQLite Store.
+No Rust port or replacement database is selected. Current preparation, cost and
+deployment evidence lives in [Status](../../Status.md) and [Testing](../../Testing.md).
+It serves the existing cumulative-research outcome. The cross-owner
 preparation and
 capability-preservation boundary is in
 [RH development and release promotion](../../../workstation_control/Architecture.md#rh-development-verification-and-release-promotion).
@@ -2153,23 +2154,16 @@ compatibility lane. No new semantic table is created absent a demonstrated query
 or index property, and never for Portfolio, Opportunity, Bet, Residue,
 Synthesis, HistoricalRecovery, or Progress.
 
-### Build and cutover order
+### Exclusive successor and retained history
 
-The local source work is one continuous implementation workstream. These
-numbered passes are dependency order and internal green checkpoints, not
-artificial scope ceilings, a receipt sequence, or nine separate approval gates:
+The successor conversion and exclusive coordinator cut are implemented; their
+dated execution evidence lives in [Status](../../Status.md) and
+[Migrations](../../Operations/Migrations.md). The former construction sequence
+is not a recurring release or start gate. Later changes preserve one active
+writer per owner, update its real callers together and retain readable recovery
+for the actual data involved.
 
-A replacement writer may be prepared behind internal tests before its source
-cut, but each semantic owner activates only in the same atomic pass that rewires
-its callers and disables the exact incumbent writer for that owner. No source
-interval may expose old and new mutation authority together. Step 8 cuts the
-remaining external Host, CLI, model, and aggregate-interface routes; it is not a
-later cleanup for dual writers introduced by steps 4 or 5.
-
-[Private operational or separate-project material omitted.]
-
-After real callers and retained data are traced and the successor's exclusive
-source route has been proven in step 8, delete executable Campaign-v4
+The exclusive cut retired executable Campaign-v4
 validation/discovery/compatibility,
 CLI/MCP/catalog/test surfaces; Card 11 runtime surfaces; historical-replay
 qualification after extracting its neutral JSON-delta helper; fixed Context
@@ -2199,14 +2193,14 @@ remains after cutover.
 
 ## Verification and operation boundary
 
-The noncanonical runtime becomes technically eligible to run only after steps
-1-10 are complete: its contained execution, semantic-owner, material-delivery,
-checkpoint, reconstruction, and containment paths pass their focused source
-tests; exclusive coordinator cutover has succeeded; and the selected exact
-release plus offline `.6` upgrade have been read back inactive. Every actual
-start still requires its own explicit authority. There is no separate
-activation qualifier, semantic-review cohort, receipt threshold, or fixed
-worker choreography.
+The noncanonical runtime uses the exclusive current coordinator and compatible
+selected Store/release with effective containment and recoverable state. The
+completed `.6` successor conversion is not a recurring launch prerequisite.
+Use relevant implementation, retained evidence and inactive readback to resolve
+the actual changed boundary, not a full catalog or fresh-review sequence.
+Every actual start still requires its own authority; there is no separate
+activation qualifier, semantic-review cohort, receipt threshold or fixed worker
+choreography.
 
 Qualitative semantic scenarios verify exact owner state before and after mixed
 result salvage, property-local failure, independent correction, multi-Branch

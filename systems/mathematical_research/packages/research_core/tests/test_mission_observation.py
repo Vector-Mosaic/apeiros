@@ -135,12 +135,14 @@ def prepare_preserved_rehearsal_oracle(request):
     """
     from research_core.executive_orientation import semantic_owner_document
     from research_core.json_support import canonical_json_bytes
-    from research_core.workspace_recovery import verify_portable_backup_set
+    from research_core.workspace_recovery import inspect_portable_backup_set
     from research_core.workspace_schema import open_immutable_snapshot_connection
 
     source = Path(request["oracle_backup_root"])
     assert source.is_absolute() and source.resolve(strict=True) == source
-    report = verify_portable_backup_set(source)
+    _backup, report = inspect_portable_backup_set(
+        source, expected_manifest_sha256=request["oracle_manifest_sha256"],
+    )
     assert report.backup_id == request["oracle_backup_id"]
     assert report.manifest_sha256 == request["oracle_manifest_sha256"]
     assert report.database_sha256 == request["oracle_database_sha256"]
@@ -1091,11 +1093,11 @@ class RetainedSourceShapeTests(unittest.TestCase):
                        "strategy_handle": "strategy:strategy.one@2"}
             report = SimpleNamespace(backup_id=source.name, manifest_sha256="a" * 64,
                                      database_sha256="b" * 64, backup_schema_version=10, project_id="project.fixture")
-            with mock.patch.object(workspace_recovery, "verify_portable_backup_set", return_value=report) as verify, \
+            with mock.patch.object(workspace_recovery, "inspect_portable_backup_set", return_value=(None, report)) as verify, \
                  mock.patch.object(executive_orientation, "semantic_owner_document", wraps=executive_orientation.semantic_owner_document) as projection, \
                  mock.patch(__name__ + "._retained_source_selection", return_value=({}, (), {})):
                 oracle = prepare_preserved_rehearsal_oracle(request)
-                verify.assert_called_once_with(source)
+                verify.assert_called_once_with(source, expected_manifest_sha256=request["oracle_manifest_sha256"])
                 self.assertEqual(projection.call_args_list[0].args[1]["exact_scope"], "fixture source scope")
                 self.assertEqual(projection.call_args_list[1].args[1]["exact_scope"], {"region": "finite"})
                 self.assertEqual(oracle["search"]["known_query"], "evidence:evidence.A@2")

@@ -548,6 +548,14 @@ def _remove_windows_write_deny(root: Path, *, recursive: bool = False) -> None:
 def _verify_windows_write_denied(root: Path, *, deny_delete: bool = True) -> None:
     if os.name != "nt":
         return
+    _verify_windows_paths_write_denied((root, *root.rglob("*")), deny_delete=deny_delete)
+
+
+def _verify_windows_paths_write_denied(
+    paths: Iterable[Path], *, deny_delete: bool = True,
+) -> None:
+    if os.name != "nt":
+        return
     # Query the effective token against each security descriptor. A create/delete
     # probe can repair the very ACL it rejects, violating observation-only use.
     import ctypes
@@ -608,7 +616,7 @@ def _verify_windows_write_denied(root: Path, *, deny_delete: bool = True) -> Non
         if not advapi.DuplicateToken(token, 2, ctypes.byref(effective)):
             raise ctypes.WinError(ctypes.get_last_error())
         mapping = GenericMapping(0x120089, 0x120116, 0x1200A0, 0x1F01FF)
-        for path in (root, *root.rglob("*")):
+        for path in paths:
             size = wintypes.DWORD()
             # OWNER | GROUP | DACL; AccessCheck requires all three.
             if (
@@ -1846,7 +1854,7 @@ _STAGING_PORTABLE_MIGRATION_SCOPE: ContextVar[
 
 @dataclass(frozen=True, slots=True)
 class PortableBackupVerificationReport:
-    """Closed facts from full semantic verification of one moved BackupSet."""
+    """Closed facts retaining a BackupSet's passed audit, with current byte/custody binding."""
 
     schema_version: str
     backup_schema_version: int
@@ -4870,12 +4878,6 @@ def _store_binding_from_verified_snapshot(
     connection: sqlite3.Connection,
     integrity: Any,
 ) -> StoreBinding:
-    metadata = connection.execute(
-        "SELECT * FROM workspace_metadata WHERE singleton = 1"
-    ).fetchone()
-    if metadata is None:
-        raise RecoveryError("workspace_store_changed", "backup metadata is absent")
-    history = _migration_history(connection)
     integrity_payload = {
         "project_id": integrity.project_id,
         "schema_version": integrity.schema_version,
@@ -4887,6 +4889,20 @@ def _store_binding_from_verified_snapshot(
         "command_count": integrity.command_count,
         "journal_count": integrity.journal_count,
     }
+    return _store_binding_from_snapshot_fields(store, connection, integrity_payload)
+
+
+def _store_binding_from_snapshot_fields(
+    store: WorkspaceStore,
+    connection: sqlite3.Connection,
+    integrity_payload: Mapping[str, Any],
+) -> StoreBinding:
+    metadata = connection.execute(
+        "SELECT * FROM workspace_metadata WHERE singleton = 1"
+    ).fetchone()
+    if metadata is None:
+        raise RecoveryError("workspace_store_changed", "backup metadata is absent")
+    history = _migration_history(connection)
     history_sha256 = _digest(
         canonical_json_bytes([item.to_payload() for item in history])
     )
@@ -4946,6 +4962,64 @@ def _store_binding(
         )
     finally:
         connection.close()
+    return _require_exported_store_binding(backup_report, binding)
+
+
+def _store_binding_from_verified_export(
+    store: WorkspaceStore,
+    backup_report: WorkspaceBackupReport,
+    backup_database: Path,
+) -> StoreBinding:
+    """Project the already audited export, retaining its exact byte binding."""
+
+    return _require_exported_store_binding(
+        backup_report,
+        _store_binding_from_retained_snapshot(store, backup_database),
+    )
+
+
+def _store_binding_from_retained_snapshot(
+    store: WorkspaceStore, backup_database: Path,
+) -> StoreBinding:
+    """Project metadata/counts only after the caller binds an already audited image."""
+
+    connection = open_snapshot_connection(backup_database)
+    try:
+        metadata = connection.execute(
+            "SELECT * FROM workspace_metadata WHERE singleton = 1"
+        ).fetchone()
+        if metadata is None:
+            raise RecoveryError("workspace_store_changed", "backup metadata is absent")
+        integrity_payload = {
+            "project_id": str(metadata["project_id"]),
+            "schema_version": int(metadata["schema_version"]),
+            "current_writer_epoch": metadata["current_writer_epoch"],
+            "current_project_commit": int(metadata["current_project_commit"]),
+            "current_root_digest": str(metadata["current_root_digest"]),
+            "transition_head_digest": metadata["transition_head_digest"],
+            "revision_count": sum(
+                int(connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+                for table in (
+                    "mission_revision", "branch_revision", "strategy_revision",
+                    "context_revision", "session_revision", "candidate_revision",
+                )
+            ),
+            "command_count": int(connection.execute(
+                "SELECT COUNT(*) FROM command_result"
+            ).fetchone()[0]),
+            "journal_count": int(connection.execute(
+                "SELECT COUNT(*) FROM transition_journal"
+            ).fetchone()[0]),
+        }
+        binding = _store_binding_from_snapshot_fields(store, connection, integrity_payload)
+    finally:
+        connection.close()
+    return binding
+
+
+def _require_exported_store_binding(
+    backup_report: WorkspaceBackupReport, binding: StoreBinding,
+) -> StoreBinding:
     report_binding = (
         backup_report.project_id,
         backup_report.root_identity,
@@ -5099,7 +5173,8 @@ def _execute_restore_copy(
         )
         _write_exclusive(target_root / "deletion_fence.json", fence_raw, read_only=True)
         relative_files.append("deletion_fence.json")
-        _sqlite_integrity(target_root / "workspace.sqlite3")
+        # The copy above verifies the exact audited source bytes. Reopening
+        # that identical image for another SQLite scan establishes no new fact.
         for digest in deleted_blobs:
             if (target_root / cas_relative_path(digest)).exists():
                 raise RecoveryError(
@@ -5219,7 +5294,7 @@ def _publish_bound_backup_stage(
     _protect_closed_tree(stage, deny_delete=False)
     if fault_hook is not None:
         fault_hook("before_publish", stage, manifest)
-    _verify_backup_set_semantic(verify_backup_set(stage))
+    _inspect_pinned_bound_backup(stage, manifest.manifest_sha256)
     if final.exists():
         raise RecoveryError(
             "backup_exists",
@@ -5227,7 +5302,9 @@ def _publish_bound_backup_stage(
         )
     os.rename(stage, final)
     _fsync_directory(backup_root)
-    result = _verify_backup_set_semantic(verify_backup_set(final))
+    # Rename retains the protected inode/tree just inspected; publication does
+    # not create a different snapshot requiring another semantic audit.
+    result = BackupSet(path=final.resolve(), manifest=manifest)
     if fault_hook is not None:
         fault_hook("after_publish", final, manifest)
     return result
@@ -5683,7 +5760,6 @@ def create_bound_backup(
                 "workspace_store_changed",
                 "WorkspaceStore backup report names another target",
             )
-        _sqlite_integrity(db_target)
         sqlite_sha256, sqlite_length = _sha256_file(db_target)
         if (sqlite_sha256, sqlite_length) != (
             backup_report.backup_sha256,
@@ -5709,7 +5785,7 @@ def create_bound_backup(
             cas_inventory_contract=_COMMITTED_BLOB_CAS_INVENTORY,
         )
         inventory = persisted.inventory
-        store_binding = _store_binding(store, backup_report, db_target)
+        store_binding = _store_binding_from_verified_export(store, backup_report, db_target)
         for record in inventory:
             source = cas.path_for_digest(record.sha256)
             target = _contained(stage, stage / record.logical_path)
@@ -5854,7 +5930,6 @@ def create_installed_current_backup(
                 "workspace_store_changed",
                 "WorkspaceStore backup report names another target",
             )
-        _sqlite_integrity(database)
         sqlite_sha256, sqlite_length = _sha256_file(database)
         if (sqlite_sha256, sqlite_length) != (
             backup_report.backup_sha256,
@@ -5904,7 +5979,11 @@ def create_installed_current_backup(
                 "backup_closure_invalid",
                 "selected closure changed within the immutable copied snapshot",
             )
-        store_binding = _store_binding(store, backup_report, database)
+        store_binding = (
+            _store_binding_from_verified_export(store, backup_report, database)
+            if checkpoint_source is None
+            else _store_binding(store, backup_report, database)
+        )
         for record in persisted.inventory:
             source = cas.path_for_digest(record.sha256)
             target = _contained(stage, stage / record.logical_path)
@@ -5998,11 +6077,14 @@ def inspect_installed_current_backup(
     *, store: WorkspaceStore, backup_id: str, mission_id: str, project_id: str,
     installed_release_root: Path | str, executing_release_sha: str,
     require_quiesced_current: bool = False,
+    expected_manifest_sha256: str | None = None,
 ) -> tuple[BackupSet, InstalledCurrentBackupReport]:
     """Read an existing source-bound cut; never create, overwrite or claim a writer.
 
     The operational owner must separately prove its journaled pre-effect identity.
     This seam establishes content/source authority, not operational provenance.
+    An independently retained completed manifest pin reuses its prior audit;
+    without that pin the existing full verification remains necessary.
     """
     from .mission_attempt_runtime import installed_release_source_digest
 
@@ -6015,8 +6097,10 @@ def inspect_installed_current_backup(
     record = release / ".vector-mosaic-rh-mission-release.json"
     record_before = _sha256_file(record)
     bundle = installed_release_source_digest(release, executing_release_sha)
-    backup = _verify_backup_set_semantic(
-        verify_backup_set(store.paths.backups / backup_id)
+    backup = (
+        _inspect_pinned_bound_backup(store.paths.backups / backup_id, expected_manifest_sha256)
+        if expected_manifest_sha256 is not None
+        else _verify_backup_set_semantic(verify_backup_set(store.paths.backups / backup_id))
     )
     manifest = backup.manifest
     if require_quiesced_current and manifest.checkpoint_source is not None:
@@ -6118,7 +6202,7 @@ def _reconcile_existing_migrated_backup(
             "migration_result_invalid",
             "rebackup reconciliation requires the exact executor result",
         )
-    existing = _verify_backup_set_semantic(verify_backup_set(final))
+    existing = verify_backup_set(final)
     if (
         existing.path.name != backup_id
         or existing.manifest.backup_id != backup_id
@@ -6153,7 +6237,7 @@ def _reconcile_existing_migrated_backup(
         authority_repo_root,
         installed_release_sha=installed_release_sha,
     )
-    fresh = _verify_backup_set_semantic(verify_backup_set(final))
+    fresh = _inspect_pinned_bound_backup(final, existing.manifest.manifest_sha256)
     if fresh != existing:
         raise RecoveryError(
             "rebackup_collision",
@@ -6261,7 +6345,11 @@ def rebackup_verified_offline_migration(
         raise RecoveryError("invalid_backup_id", "backup ID is not portable")
     migration_result.verify_issued()
     result_digest = _digest(canonical_json_bytes(migration_result.to_payload()))
-    verified_source = _verify_backup_for_trust_transition(source_backup)
+    verified_source = _inspect_pinned_bound_backup(
+        source_backup.path, migration_result.backup_manifest_sha256,
+    )
+    if verified_source != source_backup:
+        raise RecoveryError("stale_backup", "migration source differs from its issued result")
     source_store = verified_source.manifest.store
     migration_pair = (
         source_store.schema_version,
@@ -6288,7 +6376,7 @@ def rebackup_verified_offline_migration(
             "6-to-7, Mission/root4 7-to-8, Mission/root5 9-to-10, "
             "or Mission/root6 10-to-12",
         )
-    plan = prepare_offline_migration(
+    plan = _prepare_offline_migration_from_verified(
         backup=verified_source,
         target_schema_version=migration_result.target_schema_version,
         lifecycle=RecoveryLifecycle(source_store.writer_lifecycle),
@@ -6327,8 +6415,10 @@ def rebackup_verified_offline_migration(
             actor="workspace_recovery.rebackup",
             fault_hook=None,
         ) as migration_lease:
-            verified_source = _verify_backup_for_trust_transition(source_backup)
-            current_plan = prepare_offline_migration(
+            verified_source = _inspect_pinned_bound_backup(
+                source_backup.path, migration_result.backup_manifest_sha256,
+            )
+            current_plan = _prepare_offline_migration_from_verified(
                 backup=verified_source,
                 target_schema_version=migration_result.target_schema_version,
                 lifecycle=RecoveryLifecycle(
@@ -6385,7 +6475,7 @@ def rebackup_verified_offline_migration(
                     stage_state = None
                 if stage_state == "manifested":
                     try:
-                        staged = _verify_backup_set_semantic(verify_backup_set(stage))
+                        staged = verify_backup_set(stage)
                     except RecoveryError:
                         _remove_tree(stage, owned_parent=paths.backups)
                         stage_state = None
@@ -6959,6 +7049,161 @@ def _verify_backup_tree_contents(
     *,
     enforce_source_location: bool,
 ) -> BackupSet:
+    """Audit an unpinned BackupSet, including its persisted Store/Evidence binding."""
+
+    root = Path(backup_directory)
+    _assert_plain_tree(
+        root, code="backup_manifest_invalid",
+        require_independent_files=not enforce_source_location,
+    )
+    manifest_path = root / "manifest.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise RecoveryError("backup_incomplete", "backup manifest is absent")
+    try:
+        payload = loads_strict_json_bytes(manifest_path.read_bytes())
+        manifest = _manifest_from_payload(payload)
+    except RecoveryError:
+        raise
+    except Exception as exc:
+        raise RecoveryError("backup_manifest_invalid", "backup manifest is invalid") from exc
+    backup = _inspect_backup_tree_contents(
+        root,
+        enforce_source_location=enforce_source_location,
+        expected_manifest_sha256=manifest.manifest_sha256,
+    )
+    db_path = backup.path / manifest.sqlite_relative_path
+    _sqlite_integrity(db_path)
+    _verify_sqlite_store_binding(db_path, manifest.store, manifest.canonical)
+    if manifest.checkpoint_source is not None:
+        metadata, checkpoint = _installed_current_snapshot_facts(
+            db_path,
+            mission_id=manifest.checkpoint_source.mission_id,
+            project_id=manifest.checkpoint_source.project_id,
+            require_quiesced_source=True,
+        )
+        _require_checkpoint_source_snapshot_binding(
+            manifest.checkpoint_source, metadata=metadata, checkpoint=checkpoint,
+        )
+    blobs = {item.sha256: item for item in manifest.evidence_inventory}
+    backup_cas = EvidenceCAS(WorkspacePaths.from_root(backup.path))
+    persisted = _load_persisted_backup_evidence(
+        db_path,
+        closure_id=manifest.closure.closure_id,
+        cas=backup_cas,
+        cas_inventory_contract=manifest.cas_inventory_contract,
+    )
+    if (
+        persisted.closure != manifest.closure
+        or tuple(persisted.blobs) != tuple(blobs)
+        or persisted.deletion_directives != manifest.deletion_directives
+        or persisted.tombstones != manifest.tombstones
+        or persisted.metadata_sha256 != manifest.evidence_metadata_sha256
+    ):
+        raise RecoveryError(
+            "backup_evidence_metadata_invalid",
+            "backup manifest does not match persisted Evidence metadata",
+        )
+    try:
+        verify_closure_manifest(
+            manifest.closure,
+            blobs={digest: blobs[digest] for digest in manifest.closure.blob_sha256s},
+            cas=backup_cas,
+            deletion_directives=manifest.deletion_directives,
+            tombstones=manifest.tombstones,
+        )
+    except EvidenceStoreError as exc:
+        raise RecoveryError("backup_closure_invalid", str(exc)) from exc
+    return backup
+
+
+def _require_pinned_completed_backup_manifest(
+    manifest: BackupManifest, expected_manifest_sha256: str,
+) -> None:
+    if (
+        not isinstance(expected_manifest_sha256, str)
+        or re.fullmatch(r"[0-9a-f]{64}", expected_manifest_sha256) is None
+    ):
+        raise RecoveryError("backup_manifest_invalid", "an exact manifest pin is required")
+    if manifest.manifest_sha256 != expected_manifest_sha256:
+        raise RecoveryError("stale_backup", "BackupSet differs from the retained manifest pin")
+    if (
+        not manifest.complete
+        or manifest.canonical_effect != "none"
+        or manifest.integrity_result != "passed"
+    ):
+        raise RecoveryError("backup_incomplete", "backup is incomplete or not proof-neutral")
+    if _digest(canonical_json_bytes(manifest.body_payload())) != manifest.manifest_sha256:
+        raise RecoveryError("backup_manifest_corrupt", "backup manifest digest mismatch")
+    restore = manifest.restore_test
+    if (
+        restore.status != "passed"
+        or restore.sqlite_integrity != "passed"
+        or _digest(canonical_json_bytes(restore.body_payload())) != restore.receipt_sha256
+    ):
+        raise RecoveryError("backup_not_restore_tested", "backup lacks its passed restore-test receipt")
+
+
+def _read_pinned_completed_backup_manifest(
+    backup_directory: Path | str,
+    *,
+    expected_manifest_sha256: str,
+) -> BackupManifest:
+    """Read only protected source-bound identity for an already accepted backup.
+
+    This is not portable verification and reports no current database/CAS facts.
+    Finalizing an exact checkpoint-source claim needs the independently retained
+    accepted manifest, not another scan of the exported data it already names.
+    """
+
+    provided = Path(backup_directory)
+    if _is_reparse_point(provided) or not provided.is_dir():
+        raise RecoveryError("backup_manifest_invalid", "backup root is not a plain directory")
+    root = provided.resolve(strict=True)
+    manifest_path = root / "manifest.json"
+    try:
+        entry = manifest_path.lstat()
+        if (
+            _is_reparse_point(manifest_path)
+            or not stat.S_ISREG(entry.st_mode)
+            or entry.st_nlink != 1
+        ):
+            raise RecoveryError("backup_manifest_invalid", "backup manifest is not an independent plain file")
+        if _write_bit_present((entry.st_mode,)) or (
+            os.name != "nt" and _write_bit_present((root.stat().st_mode,))
+        ):
+            raise RecoveryError("recovery_tree_mutable", "backup manifest custody is writable")
+        _verify_windows_paths_write_denied((root, manifest_path), deny_delete=False)
+        payload = loads_strict_json_bytes(manifest_path.read_bytes())
+        manifest = _manifest_from_payload(payload)
+    except RecoveryError:
+        raise
+    except Exception as exc:
+        raise RecoveryError("backup_manifest_invalid", "backup manifest is unavailable or invalid") from exc
+    _require_pinned_completed_backup_manifest(manifest, expected_manifest_sha256)
+    owning_paths = _workspace_paths_for_backup(root, manifest.backup_id)
+    if owning_paths.root_identity != manifest.store.root_identity:
+        raise RecoveryError("backup_store_binding_invalid", "backup moved to another workspace root")
+    return manifest
+
+
+def _inspect_backup_tree_contents(
+    backup_directory: Path | str,
+    *,
+    enforce_source_location: bool,
+    expected_manifest_sha256: str,
+) -> BackupSet:
+    """Bind physical custody to exact completed-manifest bytes.
+
+    Callers separately establish the pin's provenance: accepted request, current
+    creation, or the issued migration result's exact source/target correspondence.
+    Reading a candidate's self-hash alone does not establish prior semantics.
+    """
+
+    if (
+        not isinstance(expected_manifest_sha256, str)
+        or re.fullmatch(r"[0-9a-f]{64}", expected_manifest_sha256) is None
+    ):
+        raise RecoveryError("backup_manifest_invalid", "an exact manifest pin is required")
     provided = Path(backup_directory)
     if not enforce_source_location:
         # Inspect the supplied root before resolution, and the complete tree
@@ -6986,6 +7231,7 @@ def _verify_backup_tree_contents(
         raise RecoveryError(
             "backup_manifest_invalid", f"manifest parse failed: {exc}"
         ) from exc
+    _require_pinned_completed_backup_manifest(manifest, expected_manifest_sha256)
     if enforce_source_location:
         owning_paths = _workspace_paths_for_backup(root, manifest.backup_id)
         if owning_paths.root_identity != manifest.store.root_identity:
@@ -6997,31 +7243,7 @@ def _verify_backup_tree_contents(
         code="backup_manifest_invalid",
         require_independent_files=not enforce_source_location,
     )
-    if (
-        not manifest.complete
-        or manifest.canonical_effect != "none"
-        or manifest.integrity_result != "passed"
-    ):
-        raise RecoveryError(
-            "backup_incomplete", "backup is incomplete or not proof-neutral"
-        )
-    if (
-        _digest(canonical_json_bytes(manifest.body_payload()))
-        != manifest.manifest_sha256
-    ):
-        raise RecoveryError(
-            "backup_manifest_corrupt", "backup manifest digest mismatch"
-        )
     restore = manifest.restore_test
-    if (
-        restore.status != "passed"
-        or restore.sqlite_integrity != "passed"
-        or _digest(canonical_json_bytes(restore.body_payload()))
-        != restore.receipt_sha256
-    ):
-        raise RecoveryError(
-            "backup_not_restore_tested", "backup lacks an actual restore-test receipt"
-        )
     if manifest.sqlite_relative_path != "workspace.sqlite3":
         raise RecoveryError("backup_manifest_invalid", "unexpected SQLite path")
     db_path = _contained(root, root / "workspace.sqlite3")
@@ -7030,20 +7252,6 @@ def _verify_backup_tree_contents(
     db_digest, db_length = _sha256_file(db_path)
     if (db_digest, db_length) != (manifest.sqlite_sha256, manifest.sqlite_length):
         raise RecoveryError("backup_sqlite_corrupt", "backup SQLite bytes changed")
-    _sqlite_integrity(db_path)
-    _verify_sqlite_store_binding(db_path, manifest.store, manifest.canonical)
-    if manifest.checkpoint_source is not None:
-        metadata, checkpoint = _installed_current_snapshot_facts(
-            db_path,
-            mission_id=manifest.checkpoint_source.mission_id,
-            project_id=manifest.checkpoint_source.project_id,
-            require_quiesced_source=True,
-        )
-        _require_checkpoint_source_snapshot_binding(
-            manifest.checkpoint_source,
-            metadata=metadata,
-            checkpoint=checkpoint,
-        )
     inventory_payload = [item.to_payload() for item in manifest.evidence_inventory]
     if (
         _digest(canonical_json_bytes(inventory_payload))
@@ -7117,33 +7325,6 @@ def _verify_backup_tree_contents(
     if len(blobs) != len(manifest.evidence_inventory):
         raise RecoveryError("backup_manifest_invalid", "duplicate Blob inventory")
     backup_cas = EvidenceCAS(WorkspacePaths.from_root(root))
-    persisted = _load_persisted_backup_evidence(
-        db_path,
-        closure_id=manifest.closure.closure_id,
-        cas=backup_cas,
-        cas_inventory_contract=manifest.cas_inventory_contract,
-    )
-    if (
-        persisted.closure != manifest.closure
-        or tuple(persisted.blobs) != tuple(blobs)
-        or persisted.deletion_directives != manifest.deletion_directives
-        or persisted.tombstones != manifest.tombstones
-        or persisted.metadata_sha256 != manifest.evidence_metadata_sha256
-    ):
-        raise RecoveryError(
-            "backup_evidence_metadata_invalid",
-            "backup manifest does not match persisted Evidence metadata",
-        )
-    try:
-        verify_closure_manifest(
-            manifest.closure,
-            blobs={digest: blobs[digest] for digest in manifest.closure.blob_sha256s},
-            cas=backup_cas,
-            deletion_directives=manifest.deletion_directives,
-            tombstones=manifest.tombstones,
-        )
-    except EvidenceStoreError as exc:
-        raise RecoveryError("backup_closure_invalid", str(exc)) from exc
     expected_files = {manifest_path.resolve(), db_path.resolve()}
     for record in manifest.evidence_inventory:
         blob_path = _contained(root, root / record.logical_path)
@@ -7211,6 +7392,22 @@ def verify_backup_set(backup_directory: Path | str) -> BackupSet:
     )
 
 
+def _inspect_pinned_bound_backup(
+    backup_directory: Path | str, expected_manifest_sha256: str,
+) -> BackupSet:
+    portable_scope = _STAGING_PORTABLE_MIGRATION_SCOPE.get()
+    portable = portable_scope is not None and portable_scope._kind(Path(backup_directory)) is not None
+    backup = _inspect_backup_tree_contents(
+        backup_directory,
+        enforce_source_location=not portable,
+        expected_manifest_sha256=expected_manifest_sha256,
+    )
+    if portable:
+        assert portable_scope is not None
+        portable_scope.authorize(backup)
+    return backup
+
+
 def _offline_migration_root_identity(
     backup: BackupSet,
     paths: WorkspacePaths,
@@ -7264,9 +7461,10 @@ def _issue_verified_backup_integrity_authority(
     scoped_portable = (
         portable_scope is not None and portable_scope.authorize(backup)
     )
-    verified = _verify_backup_tree_contents(
+    verified = _inspect_backup_tree_contents(
         backup.path,
         enforce_source_location=not (portable_materialization or scoped_portable),
+        expected_manifest_sha256=backup.manifest.manifest_sha256,
     )
     if scoped_portable:
         assert portable_scope is not None
@@ -7514,11 +7712,12 @@ def _verify_recovery_snapshot_semantics(
         portable_scope is not None
         and portable_scope._kind(authority.backup_path) is not None
     )
-    source = _verify_backup_tree_contents(
+    source = _inspect_backup_tree_contents(
         authority.backup_path,
         enforce_source_location=not (
             authority.portable_materialization or scoped_portable
         ),
+        expected_manifest_sha256=authority.source_backup_manifest_sha256,
     )
     if _source_projection_sink is not None and (
         source.manifest.store.schema_version != 10
@@ -7689,10 +7888,12 @@ def _verify_migrated_snapshot_semantics(
         rebackup_lease=rebackup_lease,
         rebackup_id=backup_id,
     )
-    binding = _verify_recovery_snapshot_semantics(
-        authority,
-        migration_lease=migration_lease,
-        rebackup_lease=rebackup_lease,
+    # The executor already audited the changed target. Its issued result and
+    # copy authority above bind this database/CAS exactly; rebackup changes no
+    # logical rows, so project the same audited image instead of re-auditing it.
+    binding = _store_binding_from_retained_snapshot(
+        WorkspaceStore(WorkspacePaths.from_root(snapshot_root), source_backup.manifest.store.project_id),
+        authority.database,
     )
     try:
         migration_lease.assert_held()
@@ -7707,7 +7908,7 @@ def _verify_backup_set_semantic(backup: BackupSet) -> BackupSet:
 
     authority = _issue_verified_backup_integrity_authority(backup)
     binding = _verify_recovery_snapshot_semantics(authority)
-    verified = verify_backup_set(backup.path)
+    verified = _inspect_pinned_bound_backup(backup.path, backup.manifest.manifest_sha256)
     if binding != verified.manifest.store:
         raise RecoveryError(
             "backup_store_binding_invalid",
@@ -7805,10 +8006,7 @@ def _verify_portable_backup_set(
             **({"_source_projection_sink": _source_projection_sink}
                if _source_projection_sink is not None else {}),
         )
-        reread = _verify_backup_tree_contents(
-            backup.path,
-            enforce_source_location=False,
-        )
+        reread = _revalidate_unchanged_portable_backup(backup)
     except RecoveryError as exc:
         translated = _portable_backup_verification_error(exc)
         if translated is not None:
@@ -7823,7 +8021,7 @@ def _verify_portable_backup_set(
 
 
 def _portable_backup_report_from_verified(backup: BackupSet) -> PortableBackupVerificationReport:
-    """Describe an immediately verified BackupSet; this grants no authority."""
+    """Describe earned semantics plus current exact byte/custody binding; no write authority."""
 
     checkpoint = _latest_checkpoint_identity_from_snapshot(
         backup.path / backup.manifest.sqlite_relative_path,
@@ -7858,6 +8056,29 @@ def _portable_backup_report_from_verified(backup: BackupSet) -> PortableBackupVe
     )
 
 
+def inspect_portable_backup_set(
+    backup_directory: Path | str,
+    *,
+    expected_manifest_sha256: str,
+) -> tuple[BackupSet, PortableBackupVerificationReport]:
+    """Inspect current bytes/custody of an independently pinned completed backup.
+
+    The pin must come from the accepted preparation or transfer request, not
+    from the candidate manifest being inspected. Its completed manifest and
+    restore receipt retain the original semantic result; this operation checks
+    that the exact database and CAS bytes remain protected and unchanged. It
+    creates no new proof record and grants no write capability. Use the full
+    portable verifier when there is no independently retained completed pin.
+    """
+
+    backup = _inspect_backup_tree_contents(
+        backup_directory,
+        enforce_source_location=False,
+        expected_manifest_sha256=expected_manifest_sha256,
+    )
+    return backup, _portable_backup_report_from_verified(backup)
+
+
 def _portable_backup_report_from_unchanged_verified(
     backup: BackupSet,
 ) -> PortableBackupVerificationReport:
@@ -7874,9 +8095,13 @@ def _portable_backup_report_from_unchanged_verified(
 
 
 def _revalidate_unchanged_portable_backup(backup: BackupSet) -> BackupSet:
-    """Recheck the exact bytes and protection of a same-operation verified source."""
+    """Recheck exact bytes/protection against the already accepted manifest."""
 
-    reread = _verify_backup_tree_contents(backup.path, enforce_source_location=False)
+    reread = _inspect_backup_tree_contents(
+        backup.path,
+        enforce_source_location=False,
+        expected_manifest_sha256=backup.manifest.manifest_sha256,
+    )
     if reread != backup:
         raise RecoveryError("stale_backup", "portable BackupSet changed after semantic verification")
     return reread
@@ -7887,15 +8112,13 @@ def _verify_portable_restore_source(
     *,
     verified_source: BackupSet | None,
 ) -> BackupSet:
-    # Only the staging import owner passes its lexically retained full-verifier
-    # result. Public restore/verification calls supply None and remain full
-    # trust transitions. No fact survives an import call or authorizes another
-    # source, the changed derivative, or a later public verification.
+    # Only the staging import owner passes its exact accepted source. Public
+    # unpinned restore/verification calls retain the full trust transition.
     if verified_source is None:
         return _verify_portable_backup_for_trust_transition(backup)
     if backup != verified_source:
         raise RecoveryError("stale_backup", "portable restore source differs from the verified import source")
-    return _revalidate_unchanged_portable_backup(verified_source)
+    return verified_source
 
 
 def _verify_backup_for_trust_transition(backup: BackupSet) -> BackupSet:
@@ -8856,6 +9079,9 @@ def _classify_staging_import_database(
             != manifest.store.transition_head
             or str(metadata["canonical_authority_digest"])
             != manifest.store.canonical_authority_digest
+            or int(metadata["schema_version"]) != manifest.store.schema_version
+            or str(metadata["operating_mode"]) != manifest.store.operating_mode
+            or int(metadata["root_digest_version"]) != manifest.store.root_digest_version
         ):
             raise RecoveryError(
                 "staging_import_state_invalid",
@@ -8961,7 +9187,10 @@ def _unseal_staging_import_prestate(
     paths: WorkspacePaths,
     verified_source: BackupSet,
 ) -> bytes:
-    _verify_restored_workspace(restored, verified_source=verified_source)
+    # The same import owner just inspected this exact protected target under
+    # its held lease. Unsealing does not need another full byte/custody scan.
+    if restored.backup != verified_source:
+        raise RecoveryError("stale_backup", "staging restore source changed")
     manifest = restored.backup.manifest
     expected_raw = _staging_import_seal_raw(manifest)
     seal_name = (
@@ -9190,7 +9419,11 @@ def _complete_staging_import(
         paths.revalidate_physical(require_root=True, require_database=True)
         _reject_staging_credential_material(paths.root)
         store = WorkspaceStore(paths, _RH_STAGING_PROJECT_ID)
-        integrity = store.verify_integrity()
+        # The protected exact copy has already earned its semantic result.
+        # The only writer operation is the transaction in
+        # _commit_staging_root_rebind (one writer row and physical metadata),
+        # followed by SQLite's journal-mode change. Read back that exact
+        # bounded transformation; do not audit unchanged mathematical history.
         metadata = store.read_metadata()
         mission_revision, mission_payload_sha256 = (
             _staging_mission_binding_from_database(paths.database, mission_id=mission_id)
@@ -9238,8 +9471,6 @@ def _complete_staging_import(
             != manifest.store.transition_head
             or str(metadata["canonical_authority_digest"])
             != manifest.store.canonical_authority_digest
-            or integrity.current_project_commit != manifest.store.project_commit_id
-            or integrity.current_root_digest != manifest.store.project_root_digest
         ):
             raise RecoveryError(
                 "staging_import_state_invalid",
@@ -9380,11 +9611,10 @@ def import_portable_backup_to_staging(
         target_root=target,
         mission_id=mission_id,
     )
-    source = _verify_backup_tree_contents(
+    verified, _source_report = inspect_portable_backup_set(
         backup_directory,
-        enforce_source_location=False,
+        expected_manifest_sha256=expected_manifest_sha256,
     )
-    verified = _verify_portable_backup_for_trust_transition(source)
     _reject_production_path(verified.path, label="portable BackupSet")
     _reject_staging_credential_material(verified.path)
     manifest = verified.manifest
@@ -9821,7 +10051,7 @@ def _verify_restored_workspace(
         raise RecoveryError(
             "restored_workspace_corrupt", "restored SQLite bytes changed"
         )
-    _sqlite_integrity(restored_root / "workspace.sqlite3")
+    # Exact database bytes above preserve the source's verified SQLite state.
     fence_raw = canonical_json_bytes(
         _deletion_fence_payload(manifest.deletion_directives, manifest.tombstones)
     )
@@ -11854,6 +12084,22 @@ def prepare_offline_migration(
     verified = _verify_backup_for_trust_transition(backup)
     if verified.manifest.manifest_sha256 != backup.manifest.manifest_sha256:
         raise RecoveryError("verified_backup_required", "BackupSet binding is stale")
+    return _prepare_offline_migration_from_verified(
+        backup=verified,
+        target_schema_version=target_schema_version,
+        lifecycle=lifecycle,
+    )
+
+
+def _prepare_offline_migration_from_verified(
+    *,
+    backup: BackupSet,
+    target_schema_version: int,
+    lifecycle: RecoveryLifecycle | str,
+) -> OfflineMigrationPlan:
+    """Derive the existing plan from a just-inspected exact source, without auditing it again."""
+
+    verified = backup
     current_schema_version = verified.manifest.store.schema_version
     if current_schema_version == 11 or target_schema_version == 11:
         raise RecoveryError(
@@ -12022,11 +12268,10 @@ def migrate_portable_backup_to_staging(
             "staging portable migration source path must be absolute",
         )
     _reject_production_path(supplied, label="portable migration source")
-    source = _verify_backup_tree_contents(
+    verified, _source_report = inspect_portable_backup_set(
         supplied,
-        enforce_source_location=False,
+        expected_manifest_sha256=expected_manifest_sha256,
     )
-    verified = _verify_portable_backup_for_trust_transition(source)
     manifest = verified.manifest
     paths = _workspace_paths_for_backup(verified.path, expected_backup_id)
     operation_root = paths.root
@@ -12125,12 +12370,7 @@ def migrate_portable_backup_to_staging(
             scope=scope,
         ) as operation_lease:
             operation_lease.assert_held()
-            locked = _verify_portable_backup_for_trust_transition(
-                _verify_backup_tree_contents(
-                    verified.path,
-                    enforce_source_location=False,
-                )
-            )
+            locked = _revalidate_unchanged_portable_backup(verified)
             if locked != verified:
                 raise RecoveryError(
                     "portable_migration_source_changed",
@@ -12155,7 +12395,7 @@ def migrate_portable_backup_to_staging(
             )
             scope_token = _STAGING_PORTABLE_MIGRATION_SCOPE.set(verification_scope)
             try:
-                plan = prepare_offline_migration(
+                plan = _prepare_offline_migration_from_verified(
                     backup=locked,
                     target_schema_version=target_schema_version,
                     lifecycle=RecoveryLifecycle(store.writer_lifecycle),
@@ -12179,19 +12419,8 @@ def migrate_portable_backup_to_staging(
             finally:
                 _STAGING_PORTABLE_MIGRATION_SCOPE.reset(scope_token)
             operation_lease.assert_held()
-            source_after = _verify_portable_backup_for_trust_transition(
-                _verify_backup_tree_contents(
-                    verified.path,
-                    enforce_source_location=False,
-                )
-            )
-            migrated = _verify_portable_backup_for_trust_transition(
-                _verify_backup_tree_contents(
-                    migrated.path,
-                    enforce_source_location=False,
-                )
-            )
-            source_report = _portable_backup_report_from_unchanged_verified(source_after)
+            source_after = _revalidate_unchanged_portable_backup(verified)
+            source_report = _portable_backup_report_from_verified(source_after)
             migrated_report = _portable_backup_report_from_unchanged_verified(migrated)
             target_mission = _staging_mission_binding_from_database(
                 migrated.path / "workspace.sqlite3",

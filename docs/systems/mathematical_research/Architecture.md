@@ -1507,39 +1507,31 @@ ends with an owner delta, a confirmed duplicate, demonstrated inapplicability,
 unsupported material, or that exact unresolved omission. Unique source material
 is never deleted merely because its useful meaning has been normalized.
 
-### Cross-system cutover sequence
+### Cross-system preservation and cutover
 
-This sequence governs preservation and authority across systems. The exact
-workspace build order and executable-surface dispositions are owned by the
-[Research Workspace Architecture](Subsystems/research_workspace/Architecture.md),
-not duplicated here as a second implementation authority.
+Preserve canonical state, readable raw history and the actual safety/effect
+boundaries while changing the noncanonical runtime. Mathematical Research owns
+semantic and Store compatibility; the Host and Workstation Control retain their
+process, credential, network and deployment responsibilities. Retire displaced
+executable paths after handling their real consumers without deleting scientific
+provenance or required recovery readers.
 
-1. preserve the incumbent canonical state, raw historical material, and exact
-   runtime safety/effect boundaries while repairing the existing workspace;
-2. retain `mission.example.rh.fixture6`, define its pure deterministic conversion,
-   and obtain the required fresh inactive source readback without creating
-   `.7`, re-genesis, automatic Host-start migration, or any live compatibility
-   coordinator;
-3. implement and verify the workspace owner and physical-root changes in the
-   blueprint's exact inside-out order, then finalize and locally test the
-   write-capable offline upgrader only after the storage and root contract it
-   writes exist;
-4. cut the Host, CLI, model projection, prompt, and selected capability surface
-   to those owners while keeping provider, credential, network, canonical,
-   destructive, and public effects inside their explicit boundaries;
-5. after dependency tracing and exclusive cutover, complete the blueprint's
-   exact executable-surface dispositions while preserving receipts, Git, ADRs,
-   backups, exact mathematics, and old outputs as non-executable provenance;
-6. verify qualitative owner-state, locality, synthesis, correction, crash,
-   retrieval, large-content, secretless-egress, checkpoint, and fresh-successor
-   scenarios without a productivity benchmark or receipt threshold;
-7. deploy an exact pushed release inactive, run the explicit offline `.6`
-   upgrade and readback, then use separately authorized starts for a genuine
-   smoke, frontier-first historical bootstrap, fresh-successor exercise, and
-   long Mission; and
-8. deploy the separately enabled **Canonical Admission effect class** only
-   after its role-disjoint Case/review/Decision, exact writer, inactive rebind,
-   and closeout-successor liveness path have passed their focused tests.
+The historical `.6` conversion and inside-out implementation sequence are not
+standing prerequisites to repeat for later releases. Current data transitions,
+source/target identity, inactive writer custody and recovery belong to
+[Migrations](Operations/Migrations.md) and the
+[Research Workspace architecture](Subsystems/research_workspace/Architecture.md).
+Do not create a new Mission identity, silently migrate on Host start, or rerun a
+completed conversion merely to satisfy an old plan.
+
+Use sufficient evidence for the actual changed owners and dependent effects,
+including applicable earlier results. Qualitative locality, synthesis,
+correction, crash recovery, retrieval, large-content handling, secretless egress,
+checkpoint and successor properties remain meaningful; they do not impose a
+fresh all-scenario suite or a productivity/receipt threshold on every release.
+Canonical Admission keeps its separate role-disjoint Case/review/Decision,
+exclusive writer, inactive rebind and closeout-successor behavior. Its readiness
+is established at that effect boundary, not by a universal package checklist.
 
 There is never dual proof authority. Canonical JSON and Git history remain the
 sole current mathematical authority. The accepted writer is exclusive and
@@ -1549,12 +1541,14 @@ the mathematics.
 
 ### Gates and rollback
 
-The noncanonical Mission may run only after the target implementation and
-qualitative checks are complete, the exact pushed release is deployed inactive,
-the exclusive successor cutover and offline `.6` upgrade/readback have succeeded,
-the effective provider and safety boundaries are active, and an operator has
-explicitly authorized that start. It does not need a separate deterministic
-qualification, operational receipt set, or model-attestation pass. Its
+The noncanonical Mission starts against an explicitly selected compatible
+release and retained data, with its provider and safety boundaries active and
+the operator's start authority. Resolve material readiness or data-integrity
+defects for that actual target; a previously completed conversion does not
+become a fresh prerequisite. Relevant source, artifact, data and runtime evidence
+may be reused when its basis remains valid. No mandatory full-suite qualification,
+special qualification-completion route, operational receipt set, or
+model-attestation pass is a general start gate. Its
 substantive success is evaluated from the mathematics it preserves and how it
 changes the frontier and next decision.
 

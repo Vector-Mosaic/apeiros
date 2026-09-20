@@ -49,10 +49,10 @@ from research_core.json_support import (  # noqa: E402
 )
 from research_core.migration_executor import (  # noqa: E402
     MigrationExecutionError,
+    _inspect_passed_offline_migration,
     _inspect_offline_migration_source_binding,
     _logical_database_digest,
     _read_only_logical_digest,
-    _reissue_validated_offline_migration_result,
     execute_offline_migration,
 )
 from research_core.evidence_store import EvidenceCAS, IntegrityFreeze  # noqa: E402
@@ -107,6 +107,7 @@ from research_core.workspace_schema import (  # noqa: E402
     IdentityKind,
     TypedWorkspaceId,
     open_immutable_snapshot_connection,
+    open_snapshot_connection,
 )
 from research_core.workspace_recovery import (  # noqa: E402
     BACKUP_ID_RE,
@@ -114,14 +115,16 @@ from research_core.workspace_recovery import (  # noqa: E402
     RecoveryLifecycle,
     _copy_verified,
     _fsync_directory,
-    _require_migrated_backup_match,
+    _inspect_backup_tree_contents,
+    _prepare_offline_migration_from_verified,
+    _portable_backup_report_from_verified,
+    _read_pinned_completed_backup_manifest,
     _verify_installed_release_canonical_archive,
     activate_portable_checkpoint_source_takeover_from_owner,
     create_installed_current_backup,
     inspect_installed_current_backup,
-    prepare_offline_migration,
+    inspect_portable_backup_set,
     rebackup_verified_offline_migration,
-    verify_portable_backup_set,
     verify_backup_set,
 )
 from research_core.workspace_store import (  # noqa: E402
@@ -1183,7 +1186,10 @@ def _run_owner_create_asr0a_backup(
             project_id=DOT6_PROJECT_ID,
             installed_release_root=REPO_ROOT,
             executing_release_sha=release_sha,
-            **({"require_quiesced_current": True} if existing_source is not None else {}),
+            **({
+                "require_quiesced_current": True,
+                "expected_manifest_sha256": existing_source["source_backup_manifest_sha256"],
+            } if existing_source is not None else {}),
         )
         if existing_source is not None:
             if (backup.manifest.manifest_sha256 != existing_source["source_backup_manifest_sha256"]
@@ -1191,26 +1197,28 @@ def _run_owner_create_asr0a_backup(
                     or backup.manifest.store.root_digest_version != 6):
                 raise RecoveryError("backup_manifest_mismatch", "Existing ASR source differs from the exact schema10/root6 input")
             source_database = backup.path / backup.manifest.sqlite_relative_path
-            for database in (store.paths.database, source_database):
-                _require_standalone_sqlite(database, location="existing ASR source")
-                if _sqlite_journal_mode(database) != "delete":
-                    raise RecoveryError("migration_requires_offline", "Existing ASR source must remain sealed")
-            plan = prepare_offline_migration(
+            _require_standalone_sqlite(source_database, location="existing ASR source")
+            if _sqlite_journal_mode(source_database) != "delete":
+                raise RecoveryError("migration_requires_offline", "Existing ASR source must remain sealed")
+            plan = _prepare_offline_migration_from_verified(
                 backup=backup, target_schema_version=12, lifecycle=RecoveryLifecycle.QUIESCED,
             )
-            _verified, _plan_sha, _artifact, _database, state = _inspect_offline_migration_source_binding(
+            _inspect_offline_migration_source_binding(
                 migration_id=existing_source["migration_id"], plan=plan, backup=backup,
             )
-            _metadata, live_logical_sha = _store_root6_sealed_runtime_facts(paths=store.paths, mission_id=mission_id)
-            if live_logical_sha != state["source_logical_sha256"]:
-                raise RecoveryError("migration_source_changed", "Existing ASR source differs from the stopped live Store")
+            # This exports the accepted historical source, not a new live cut.
+            # Live equality is established by actual cutover, not backup custody.
     except (RecoveryError, MigrationExecutionError) as exc:
+        if existing_source is not None and exc.code == "stale_backup":
+            raise MissionInterfaceError(
+                "backup_manifest_mismatch", "Existing ASR source differs from its manifest pin",
+            ) from exc
         raise MissionInterfaceError(exc.code, str(exc)) from exc
     return {
         **asdict(report),
         "generation_id": generation_id,
         "backup_path": str(backup.path),
-        **({"portable": asdict(verify_portable_backup_set(backup.path))} if inspect_existing else {}),
+        **({"portable": asdict(_portable_backup_report_from_verified(backup))} if inspect_existing else {}),
     }
 
 
@@ -1242,19 +1250,14 @@ def _run_owner_finalize_asr0a_source(
         raise ValueError("request.manifest_sha256 must be one lowercase SHA-256")
     backup_id = f"asr0a.{generation_id}"
     store = _asr0a_store()
-    release_sha = _read_owner_release_commit()
     try:
-        backup, _report = inspect_installed_current_backup(
-            store=store,
-            backup_id=backup_id,
-            mission_id=mission_id,
-            project_id=DOT6_PROJECT_ID,
-            installed_release_root=REPO_ROOT,
-            executing_release_sha=release_sha,
+        manifest = _read_pinned_completed_backup_manifest(
+            store.paths.backups / backup_id,
+            expected_manifest_sha256=manifest_sha256,
         )
-        source = backup.manifest.checkpoint_source
+        source = manifest.checkpoint_source
         if (
-            backup.manifest.manifest_sha256 != manifest_sha256
+            manifest.backup_id != backup_id
             or source is None
             or source.mission_id != mission_id
         ):
@@ -1498,18 +1501,49 @@ def _store_root6_prerequisite_paths(request: Mapping[str, Any]) -> WorkspacePath
     return paths
 
 
-def _open_sealed_quiesced_store_root6_source(
-    *,
-    paths: WorkspacePaths,
-    mission_id: str,
-) -> WorkspaceStore:
-    """Authenticate one already-sealed replay source without enabling writes."""
-
-    _store_root6_sealed_runtime_facts(
-        paths=paths,
-        mission_id=mission_id,
+def _inspect_store_root6_prepared_pair(
+    *, paths: WorkspacePaths, source_backup_id: str, source_manifest_sha256: str,
+    target_backup_id: str, target_manifest_sha256: str, migration_id: str,
+    target_schema_version: int,
+) -> tuple[Any, Any, Any, Any, Mapping[str, Any]]:
+    """Bind existing completed records to unchanged bytes, without re-auditing them."""
+    try:
+        source, source_portable = inspect_portable_backup_set(
+            paths.backups / source_backup_id,
+            expected_manifest_sha256=source_manifest_sha256,
+        )
+        # Prerequisite replay has only the protected completed target manifest,
+        # not an externally pinned target request. Admit its bytes provisionally;
+        # the saved migration supplies the independent target correspondence.
+        target = _inspect_backup_tree_contents(
+            paths.backups / target_backup_id,
+            enforce_source_location=True,
+            expected_manifest_sha256=target_manifest_sha256,
+        )
+    except RecoveryError as exc:
+        if exc.code == "stale_backup":
+            raise RecoveryError(
+                "backup_manifest_mismatch", "Prepared BackupSet manifest differs",
+            ) from exc
+        raise
+    if (source.manifest.backup_id != source_backup_id
+            or target.manifest.backup_id != target_backup_id):
+        raise RecoveryError("backup_manifest_mismatch", "Prepared BackupSet identity differs")
+    _validate_store_root6_generations(source, target, target_schema_version=target_schema_version)
+    plan = _prepare_offline_migration_from_verified(
+        backup=source, target_schema_version=target_schema_version,
+        lifecycle=RecoveryLifecycle(source.manifest.store.writer_lifecycle),
     )
-    return WorkspaceStore(paths, DOT6_PROJECT_ID)
+    migration = _inspect_passed_offline_migration(
+        migration_id=migration_id, plan=plan, backup=source, target_backup=target,
+    )
+    for backup in (source, target):
+        database = backup.path / backup.manifest.sqlite_relative_path
+        _require_standalone_sqlite(database, location="prepared sealed database")
+        if _sqlite_journal_mode(database) != "delete":
+            raise RecoveryError("migration_requires_offline", "Prepared inputs must remain sealed")
+    target_portable = _portable_backup_report_from_verified(target)
+    return source, target, source_portable, target_portable, migration
 
 
 def _quiesce_and_seal_store_root6_source(
@@ -1717,6 +1751,43 @@ def _run_owner_prepare_store_root6_prerequisites(
         raise ValueError("Store root6 prerequisite operation identities must differ")
 
     try:
+        source_path = paths.backups / source_backup_id
+        target_path = paths.backups / target_backup_id
+        if os.path.lexists(source_path) and os.path.lexists(target_path):
+            # Replay has no external manifest selectors. Its existing passed
+            # migration pins the source; the protected completed target is
+            # matched to that migration's exact database by the same reader
+            # used by export and cutover. Do not execute/rebackup it again.
+            state = _read_request(str(
+                paths.recovery / f"migration-{migration_id}" / "migration_state.json"
+            ))
+            target_manifest = _read_request(str(target_path / "manifest.json"))
+            source, target, _source_portable, _target_portable, migration = (
+                _inspect_store_root6_prepared_pair(
+                    paths=paths, source_backup_id=source_backup_id,
+                    source_manifest_sha256=state.get("backup_manifest_sha256"),
+                    target_backup_id=target_backup_id,
+                    target_manifest_sha256=target_manifest.get("manifest_sha256"),
+                    migration_id=migration_id, target_schema_version=target_schema_version,
+                )
+            )
+            _metadata, live_logical = _store_root6_sealed_runtime_facts(
+                paths=paths, mission_id=mission_id,
+            )
+            if live_logical != migration["pre_logical_sha256"]:
+                raise RecoveryError(
+                    "migration_source_changed",
+                    "Prepared source differs from the exact stopped live Store",
+                )
+            _verify_installed_release_canonical_archive(
+                target.manifest.canonical, REPO_ROOT,
+                executing_release_sha=target_release_sha,
+            )
+            report_preparation_progress("final_invariants", 1, 1)
+            return _store_root6_prerequisite_result(
+                request=request, paths=paths, source=source, target=target,
+                migration=migration, target_schema_version=target_schema_version,
+            )
         report_preparation_progress("source_seal", 0, 1)
         store, live_metadata, live_logical_sha256 = (
             _quiesce_and_seal_store_root6_source(
@@ -1727,7 +1798,6 @@ def _run_owner_prepare_store_root6_prerequisites(
         )
         report_preparation_progress("source_seal", 1, 1)
         report_preparation_progress("source_backup", 0, 1)
-        source_path = paths.backups / source_backup_id
         if os.path.lexists(source_path):
             source, _source_report = inspect_installed_current_backup(
                 store=store,
@@ -1751,8 +1821,7 @@ def _run_owner_prepare_store_root6_prerequisites(
             )
         report_preparation_progress("source_backup", 1, 1)
         report_preparation_progress("source_verify", 0, 1)
-        source = verify_backup_set(source.path)
-        source_portable = verify_portable_backup_set(source.path)
+        source_portable = _portable_backup_report_from_verified(source)
         source_store = source.manifest.store
         source_database = source.path / source.manifest.sqlite_relative_path
         if (
@@ -1779,7 +1848,7 @@ def _run_owner_prepare_store_root6_prerequisites(
             )
         report_preparation_progress("source_verify", 1, 1)
         report_preparation_progress("migration_prepare", 0, 1)
-        plan = prepare_offline_migration(
+        plan = _prepare_offline_migration_from_verified(
             backup=source,
             target_schema_version=target_schema_version,
             lifecycle=RecoveryLifecycle.QUIESCED,
@@ -1803,15 +1872,8 @@ def _run_owner_prepare_store_root6_prerequisites(
         )
         report_preparation_progress("target_backup", 1, 1)
         report_preparation_progress("target_verify", 0, 1)
-        target = verify_backup_set(target.path)
-        target_portable = verify_portable_backup_set(target.path)
+        target_portable = _portable_backup_report_from_verified(target)
         _validate_store_root6_generations(source, target, **generation_options)
-        _require_migrated_backup_match(
-            backup=target,
-            binding=target.manifest.store,
-            source_backup=source,
-            migration_result=migration,
-        )
         report_preparation_progress("target_verify", 1, 1)
         report_preparation_progress("final_invariants", 0, 1)
         if (
@@ -1834,12 +1896,6 @@ def _run_owner_prepare_store_root6_prerequisites(
             )
             or _store_root6_cas_inventory_sha256(source)
             != _store_root6_cas_inventory_sha256(target)
-            or _read_only_logical_digest(source_database)
-            != migration.pre_logical_sha256
-            or _read_only_logical_digest(
-                target.path / target.manifest.sqlite_relative_path
-            )
-            != migration.post_logical_sha256
             # The logical digest includes every workspace_metadata field;
             # do not reopen this sealed source through an ordinary WAL read.
             or _read_only_logical_digest(paths.database) != live_logical_sha256
@@ -1869,22 +1925,32 @@ def _run_owner_prepare_store_root6_prerequisites(
         ) from exc
 
     report_preparation_progress("final_invariants", 1, 1)
+    return _store_root6_prerequisite_result(
+        request=request, paths=paths, source=source, target=target,
+        migration=migration.to_payload(), target_schema_version=target_schema_version,
+    )
+
+
+def _store_root6_prerequisite_result(
+    *, request: Mapping[str, Any], paths: WorkspacePaths, source: Any, target: Any,
+    migration: Mapping[str, Any], target_schema_version: int,
+) -> Mapping[str, Any]:
     return {
         "schema_version": (
             STORE_ROOT6_PREREQUISITES_RESULT_SCHEMA_VERSION_V3
             if target_schema_version == 12 else STORE_ROOT6_PREREQUISITES_RESULT_SCHEMA_VERSION
         ),
         "status": "prepared",
-        "mission_id": mission_id,
+        "mission_id": request["mission_id"],
         "workspace_root": str(paths.root),
-        "source_release_sha": source_release_sha,
-        "target_release_sha": target_release_sha,
-        "source_backup_id": source_backup_id,
+        "source_release_sha": request["source_release_sha"],
+        "target_release_sha": request["target_release_sha"],
+        "source_backup_id": request["source_backup_id"],
         "source_backup_manifest_sha256": source.manifest.manifest_sha256,
-        "migration_id": migration_id,
-        "migration_attempt_id": migration.attempt_id,
-        "migration_plan_sha256": migration.plan_sha256,
-        "target_backup_id": target_backup_id,
+        "migration_id": request["migration_id"],
+        "migration_attempt_id": migration["attempt_id"],
+        "migration_plan_sha256": migration["plan_sha256"],
+        "target_backup_id": request["target_backup_id"],
         "target_backup_manifest_sha256": target.manifest.manifest_sha256,
         "source_schema_version": source.manifest.store.schema_version,
         "source_root_digest_version": source.manifest.store.root_digest_version,
@@ -1906,7 +1972,6 @@ def _publish_store_root6_exchange(
     target_database: Path,
     target_sha256: str,
     target_length: int,
-    target_logical_sha256: str,
 ) -> None:
     recovery = paths.recovery.resolve(strict=True)
     exchange_parent = exchange_database.parent
@@ -1943,7 +2008,6 @@ def _publish_store_root6_exchange(
             return (
                 _sqlite_file_sha256(candidate) == (target_sha256, target_length)
                 and _sqlite_journal_mode(candidate) == "delete"
-                and _read_only_logical_digest(candidate) == target_logical_sha256
             )
         except (OSError, sqlite3.Error, ValueError, MigrationExecutionError):
             return False
@@ -2015,37 +2079,18 @@ def _run_owner_inspect_prepared_target(
         "workspace_root": str(MISSION_STATE_ROOT / "projects" / selected["mission_id"])
     })
     try:
-        source = verify_backup_set(paths.backups / selected["source_backup_id"])
-        target = verify_backup_set(paths.backups / selected["target_backup_id"])
-        if (source.manifest.manifest_sha256 != selected["source_backup_manifest_sha256"]
-                or target.manifest.manifest_sha256 != selected["target_backup_manifest_sha256"]):
-            raise RecoveryError("backup_manifest_mismatch", "Prepared target BackupSet identity differs")
-        _validate_store_root6_generations(source, target, target_schema_version=selected["target_schema_version"])
-        if source.manifest.canonical != target.manifest.canonical:
-            raise RecoveryError("canonical_binding_stale", "Prepared source and target canonical bindings differ")
-        plan = prepare_offline_migration(
-            backup=source, target_schema_version=selected["target_schema_version"],
-            lifecycle=RecoveryLifecycle(source.manifest.store.writer_lifecycle),
+        source, target, source_portable, target_portable, migration = _inspect_store_root6_prepared_pair(
+            paths=paths, source_backup_id=selected["source_backup_id"],
+            source_manifest_sha256=selected["source_backup_manifest_sha256"],
+            target_backup_id=selected["target_backup_id"],
+            target_manifest_sha256=selected["target_backup_manifest_sha256"],
+            migration_id=selected["migration_id"], target_schema_version=selected["target_schema_version"],
         )
-        migration = _reissue_validated_offline_migration_result(
-            migration_id=selected["migration_id"], plan=plan, backup=source, require_read_only=True,
-        )
-        if (migration.attempt_id != selected["migration_attempt_id"]
-                or migration.plan_sha256 != selected["migration_plan_sha256"]):
+        if (migration["attempt_id"] != selected["migration_attempt_id"]
+                or migration["plan_sha256"] != selected["migration_plan_sha256"]):
             raise RecoveryError("migration_identity_mismatch", "Retained migration attempt or plan differs")
-        _require_migrated_backup_match(
-            backup=target, binding=target.manifest.store, source_backup=source, migration_result=migration,
-        )
-        source_portable = verify_portable_backup_set(source.path)
-        target_portable = verify_portable_backup_set(target.path)
-        for database in (paths.database, source.path / source.manifest.sqlite_relative_path,
-                         target.path / target.manifest.sqlite_relative_path):
-            _require_standalone_sqlite(database, location="prepared target sealed database")
-            if _sqlite_journal_mode(database) != "delete":
-                raise RecoveryError("migration_requires_offline", "Prepared source and target must remain sealed")
-        _metadata, source_logical_sha = _store_root6_sealed_runtime_facts(paths=paths, mission_id=selected["mission_id"])
-        if source_logical_sha != migration.pre_logical_sha256:
-            raise RecoveryError("migration_source_changed", "Stopped source changed after preparation")
+        # Export is a copy of retained historical inputs, not a live cutover.
+        # Live logical equality belongs to transition preparation below.
         _binding, bundle_sha, record_sha = _verify_installed_release_canonical_archive(
             target.manifest.canonical, REPO_ROOT, executing_release_sha=selected["inspection_release_sha"],
         )
@@ -2131,37 +2176,11 @@ def _run_owner_prepare_store_root6_transition(
         location="request.target_backup_manifest_sha256",
     )
     try:
-        source = verify_backup_set(paths.backups / source_backup_id)
-        target = verify_backup_set(paths.backups / target_backup_id)
-        if (
-            source.manifest.backup_id != source_backup_id
-            or source.manifest.manifest_sha256 != source_manifest_sha256
-            or target.manifest.backup_id != target_backup_id
-            or target.manifest.manifest_sha256 != target_manifest_sha256
-        ):
-            raise RecoveryError(
-                "backup_manifest_mismatch",
-                "Store root6 BackupSet identities differ from the exact request",
-            )
-        _validate_store_root6_generations(source, target, **generation_options)
-        plan = prepare_offline_migration(
-            backup=source,
-            target_schema_version=target_schema_version,
-            lifecycle=RecoveryLifecycle(source.manifest.store.writer_lifecycle),
-        )
-        migration = _reissue_validated_offline_migration_result(
-            migration_id=migration_id,
-            plan=plan,
-            backup=source,
-            require_read_only=True,
-        )
-        source_portable = verify_portable_backup_set(source.path)
-        target_portable = verify_portable_backup_set(target.path)
-        _require_migrated_backup_match(
-            backup=target,
-            binding=target.manifest.store,
-            source_backup=source,
-            migration_result=migration,
+        source, target, source_portable, target_portable, migration = _inspect_store_root6_prepared_pair(
+            paths=paths, source_backup_id=source_backup_id,
+            source_manifest_sha256=source_manifest_sha256,
+            target_backup_id=target_backup_id, target_manifest_sha256=target_manifest_sha256,
+            migration_id=migration_id, target_schema_version=target_schema_version,
         )
         if (
             source_portable.checkpoint_id is None
@@ -2182,33 +2201,11 @@ def _run_owner_prepare_store_root6_transition(
                 "checkpoint_invalid",
                 "Store root6 target did not preserve the exact latest checkpoint",
             )
-        live_database = paths.database
-        _require_standalone_sqlite(live_database, location="live Store root6 source")
-        _require_standalone_sqlite(
-            source.path / source.manifest.sqlite_relative_path,
-            location="Store root6 source BackupSet database",
-        )
-        _require_standalone_sqlite(
-            target.path / target.manifest.sqlite_relative_path,
-            location="Store root6 target BackupSet database",
-        )
-        if any(
-            _sqlite_journal_mode(database) != "delete"
-            for database in (
-                live_database,
-                source.path / source.manifest.sqlite_relative_path,
-                target.path / target.manifest.sqlite_relative_path,
-            )
-        ):
-            raise RecoveryError(
-                "migration_requires_offline",
-                "Store root6 database inputs must already use standalone DELETE mode",
-            )
-        _open_sealed_quiesced_store_root6_source(
+        _metadata, live_logical_sha256 = _store_root6_sealed_runtime_facts(
             paths=paths,
             mission_id=mission_id,
         )
-        if _read_only_logical_digest(live_database) != migration.pre_logical_sha256:
+        if live_logical_sha256 != migration["pre_logical_sha256"]:
             raise RecoveryError(
                 "migration_source_changed",
                 "live stopped Store differs from the verified migration source",
@@ -2219,7 +2216,6 @@ def _run_owner_prepare_store_root6_transition(
             target_database=target.path / target.manifest.sqlite_relative_path,
             target_sha256=target.manifest.sqlite_sha256,
             target_length=target.manifest.sqlite_length,
-            target_logical_sha256=migration.post_logical_sha256,
         )
     except (MigrationExecutionError, RecoveryError, sqlite3.Error) as exc:
         raise MissionInterfaceError(getattr(exc, "code", "store_root6_invalid"), str(exc)) from exc
@@ -2242,8 +2238,8 @@ def _run_owner_prepare_store_root6_transition(
         "migration_id": migration_id,
         "target_backup_id": target_backup_id,
         "target_backup_manifest_sha256": target_manifest_sha256,
-        "source_logical_sha256": migration.pre_logical_sha256,
-        "target_logical_sha256": migration.post_logical_sha256,
+        "source_logical_sha256": migration["pre_logical_sha256"],
+        "target_logical_sha256": migration["post_logical_sha256"],
         "source_project_commit": source_store.project_commit_id,
         "target_project_commit": target_store.project_commit_id,
         "source_root_digest": source_store.project_root_digest,
@@ -2265,13 +2261,12 @@ def _store_root6_runtime_facts(
     mission_id: str,
 ) -> tuple[Mapping[str, Any], str]:
     try:
-        MissionInterface.open(
-            paths.root,
-            expected_project_id=DOT6_PROJECT_ID,
-            expected_mission_id=mission_id,
-        )
-        store = WorkspaceStore.open(paths, expected_project_id=DOT6_PROJECT_ID)
-        return store.read_metadata(), _read_only_logical_digest(paths.database)
+        with closing(open_snapshot_connection(paths.database)) as connection:
+            connection.execute("BEGIN")
+            return _store_root6_snapshot_facts(
+                store=WorkspaceStore(paths, DOT6_PROJECT_ID),
+                connection=connection, mission_id=mission_id,
+            )
     except sqlite3.Error as exc:
         raise ValueError("selected Store root6 database cannot be inspected") from exc
 
@@ -2281,46 +2276,51 @@ def _store_root6_sealed_runtime_facts(
     paths: WorkspacePaths,
     mission_id: str,
 ) -> tuple[Mapping[str, Any], str]:
-    """Authenticate one quiesced root6 DELETE image in one immutable snapshot."""
+    """Read live identity and logical equality for sealed preparation/cutover.
+
+    Integrity of a newly created backup/migration is established by its owning
+    operation. Comparing this stopped live image with that retained result does
+    not require repeating its semantic audit.
+    """
 
     _require_standalone_sqlite(
         paths.database,
         location="selected Store root6 database",
     )
-    store = WorkspaceStore(paths, DOT6_PROJECT_ID)
-    connection = open_immutable_snapshot_connection(paths.database)
-    try:
+    if _sqlite_journal_mode(paths.database) != "delete":
+        raise ValueError("selected Store root6 source is not sealed in DELETE mode")
+    with closing(open_immutable_snapshot_connection(paths.database)) as connection:
         connection.execute("BEGIN")
-        store.verify_integrity(
-            _connection_override=connection,
-            _allow_sealed_delete=True,
+        metadata, logical_sha256 = _store_root6_snapshot_facts(
+            store=WorkspaceStore(paths, DOT6_PROJECT_ID),
+            connection=connection, mission_id=mission_id,
         )
-        metadata = dict(store._metadata(connection))
-        mission_row = connection.execute(
-            "SELECT r.payload_json, r.payload_digest "
-            "FROM mission_head AS h "
-            "JOIN mission_revision AS r "
-            "ON r.object_id = h.object_id AND r.revision = h.revision "
-            "WHERE h.object_id = ? AND h.payload_digest = r.payload_digest",
-            (mission_id,),
-        ).fetchone()
-        mission = (
-            None
-            if mission_row is None
-            else loads_strict_json_object(str(mission_row["payload_json"]))
+    _require_standalone_sqlite(paths.database, location="selected Store root6 database")
+    return metadata, logical_sha256
+
+
+def _store_root6_snapshot_facts(
+    *, store: WorkspaceStore, connection: sqlite3.Connection, mission_id: str,
+) -> tuple[Mapping[str, Any], str]:
+    metadata = dict(store._metadata(connection))
+    mission_row = connection.execute(
+        "SELECT r.payload_json, r.payload_digest "
+        "FROM mission_head AS h "
+        "JOIN mission_revision AS r "
+        "ON r.object_id = h.object_id AND r.revision = h.revision "
+        "WHERE h.object_id = ? AND h.payload_digest = r.payload_digest",
+        (mission_id,),
+    ).fetchone()
+    mission = (
+        None if mission_row is None
+        else loads_strict_json_object(str(mission_row["payload_json"]))
+    )
+    if (mission is None or mission.get("mission_id") != mission_id
+            or mission.get("project_id") != DOT6_PROJECT_ID):
+        raise MissionInterfaceError(
+            "mission_interface_identity_mismatch",
+            "Expected current Mission owner is absent in the workspace.",
         )
-        if (
-            mission is None
-            or mission.get("mission_id") != mission_id
-            or mission.get("project_id") != DOT6_PROJECT_ID
-        ):
-            raise MissionInterfaceError(
-                "mission_interface_identity_mismatch",
-                "Expected current Mission owner is absent in the workspace.",
-            )
-        logical_sha256 = _logical_database_digest(connection)
-    finally:
-        connection.close()
     if (
         str(metadata["lifecycle"]) != RecoveryLifecycle.QUIESCED.value
         or metadata["current_writer_epoch"] is not None
@@ -2328,11 +2328,7 @@ def _store_root6_sealed_runtime_facts(
         raise ValueError(
             "selected Store root6 database is not the exact quiesced target"
         )
-    _require_standalone_sqlite(
-        paths.database,
-        location="selected Store root6 database",
-    )
-    return metadata, logical_sha256
+    return metadata, _logical_database_digest(connection)
 
 
 def _run_owner_open_store_root6_runtime(
@@ -2438,11 +2434,8 @@ def _run_owner_open_store_root6_runtime(
         if row is None or str(row[0]).lower() != "wal":
             raise ValueError("selected Store root6 database did not enter WAL mode")
     _require_runtime_sqlite_path(paths.database, location="selected Store root6 database")
-    metadata, logical_sha256 = _store_root6_runtime_facts(
-        paths=paths,
-        mission_id=mission_id,
-    )
-    require_target(metadata, logical_sha256)
+    # Changing SQLite's journal mode changes no logical rows. The exact live
+    # equality above remains applicable; read back the changed property only.
     if _sqlite_journal_mode(paths.database) != "wal":
         raise ValueError("selected Store root6 runtime journal mode is not WAL")
     # Persist the WAL header on both first execution and replay.  A crash may

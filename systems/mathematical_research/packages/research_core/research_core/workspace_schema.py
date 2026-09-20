@@ -180,6 +180,34 @@ class _OfflineMigrationExecution:
     completed_at: str
 
 
+@dataclass(frozen=True, slots=True)
+class _AppliedOfflineMigration:
+    """One precommit transition result, usable only on its unchanged connection."""
+
+    connection: sqlite3.Connection
+    execution: _OfflineMigrationExecution
+    transition: Any
+    total_changes: int
+    data_version: int
+    schema_versions: tuple[int, int, int]
+
+    def validated_transition(
+        self, connection: sqlite3.Connection, execution: _OfflineMigrationExecution
+    ) -> Any:
+        if (
+            connection is not self.connection
+            or execution != self.execution
+            or connection.total_changes != self.total_changes
+            or int(connection.execute("PRAGMA data_version").fetchone()[0]) != self.data_version
+            or tuple(
+                int(connection.execute(f"PRAGMA {name}").fetchone()[0])
+                for name in ("user_version", "schema_version", "temp.schema_version")
+            ) != self.schema_versions
+        ):
+            raise WorkspaceSchemaError("migration changed after its precommit validation")
+        return self.transition
+
+
 def _genesis_migration_capability(database: Path, *, root_identity: str) -> _MigrationCapability:
     if database.exists():
         raise WorkspaceSchemaError("genesis migration requires an absent database")
@@ -545,7 +573,7 @@ def _apply_offline_migration_plan(
     execution: _OfflineMigrationExecution,
     capability: _MigrationCapability,
     fault_hook: Any | None = None,
-) -> None:
+) -> _AppliedOfflineMigration | None:
     """Apply one exact registered suffix under a single exclusive transaction.
 
     The executor intentionally accepts only the closed suffix already bound by
@@ -631,6 +659,8 @@ def _apply_offline_migration_plan(
     )
     root_transition = None
     root_refresh = None
+    validated_transition = None
+    applied = None
     try:
         if rebuilds_runtime_parents:
             connection.execute("PRAGMA foreign_keys = OFF")
@@ -751,7 +781,7 @@ def _apply_offline_migration_plan(
 
             if root_transition is None:
                 raise WorkspaceSchemaError("schema7 root transition capture is absent")
-            _apply_schema_v7_root_transition(
+            validated_transition = _apply_schema_v7_root_transition(
                 connection,
                 transition=root_transition,
                 fault_hook=fault_hook,
@@ -771,7 +801,7 @@ def _apply_offline_migration_plan(
 
             if root_transition is None:
                 raise WorkspaceSchemaError("schema10 root transition capture is absent")
-            _apply_schema_v10_root_transition(
+            validated_transition = _apply_schema_v10_root_transition(
                 connection, transition=root_transition, fault_hook=fault_hook,
             )
         elif execution.target_schema_version == 12:
@@ -779,8 +809,18 @@ def _apply_offline_migration_plan(
 
             if root_transition is None:
                 raise WorkspaceSchemaError("schema12 root transition capture is absent")
-            _apply_schema_v12_root_transition(
+            validated_transition = _apply_schema_v12_root_transition(
                 connection, transition=root_transition, fault_hook=fault_hook,
+            )
+        if validated_transition is not None:
+            applied = _AppliedOfflineMigration(
+                connection=connection, execution=execution, transition=validated_transition,
+                total_changes=connection.total_changes,
+                data_version=int(connection.execute("PRAGMA data_version").fetchone()[0]),
+                schema_versions=tuple(
+                    int(connection.execute(f"PRAGMA {name}").fetchone()[0])
+                    for name in ("user_version", "schema_version", "temp.schema_version")
+                ),
             )
         if fault_hook is not None:
             fault_hook(
@@ -796,6 +836,8 @@ def _apply_offline_migration_plan(
                 raise WorkspaceSchemaError(
                     "offline Mission runtime migration produced a foreign-key violation"
                 )
+        if applied is not None:
+            applied.validated_transition(connection, execution)
         connection.execute("COMMIT")
         if fault_hook is not None:
             fault_hook(
@@ -807,6 +849,9 @@ def _apply_offline_migration_plan(
                     "target_schema_version": execution.target_schema_version,
                 },
             )
+        if applied is not None:
+            applied.validated_transition(connection, execution)
+        return applied
     except BaseException:
         if connection.in_transaction:
             connection.execute("ROLLBACK")

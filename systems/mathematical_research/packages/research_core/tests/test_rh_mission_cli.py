@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -24,6 +24,23 @@ assert SPEC is not None and SPEC.loader is not None
 TOOL = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = TOOL
 SPEC.loader.exec_module(TOOL)
+
+
+@contextmanager
+def _no_repeated_preparation_audits():
+    from research_core import migration_executor, workspace_recovery
+
+    with ExitStack() as stack:
+        for owner, method in (
+            (TOOL.WorkspaceStore, "verify_integrity"),
+            (migration_executor, "_inspect_database"),
+            (workspace_recovery, "_verify_recovery_snapshot_semantics"),
+            (workspace_recovery, "_sqlite_integrity"),
+        ):
+            stack.enter_context(patch.object(
+                owner, method, side_effect=AssertionError(f"repeated audit: {method}"),
+            ))
+        yield
 
 
 def _request(operation: str, payload: dict[str, object]) -> dict[str, object]:
@@ -438,6 +455,46 @@ class RhMissionCliTests(unittest.TestCase):
             self.assertEqual(call["cas"].root, workspace.resolve())
             self.assertIs(call["checkpoint_source"], checkpoint_source)
 
+            # Accepted export finalization consumes its exact manifest/source
+            # identity, not another full database/CAS or release inspection.
+            backup_id = "asr0a.generation-0123456789abcdef"
+            source = SimpleNamespace(mission_id=TOOL.DOT6_MISSION_ID, source_incarnation="c" * 64)
+            manifest = SimpleNamespace(backup_id=backup_id, checkpoint_source=source)
+            store.finalize_claimed_checkpoint_source = Mock(return_value="finalized")
+            request_path.write_text(json.dumps({
+                "schema_version": TOOL.ASR0A_SOURCE_FINALIZE_OWNER_REQUEST_SCHEMA_VERSION,
+                "mission_id": TOOL.DOT6_MISSION_ID,
+                "generation_id": "generation-0123456789abcdef",
+                "manifest_sha256": "a" * 64,
+            }), encoding="utf-8")
+            with (
+                patch.object(TOOL, "_asr0a_store", return_value=store),
+                patch.object(TOOL, "_read_pinned_completed_backup_manifest", return_value=manifest) as read_manifest,
+                patch.object(TOOL, "inspect_installed_current_backup", side_effect=AssertionError("finalization must not re-audit")),
+                patch.object(TOOL, "_read_owner_release_commit", side_effect=AssertionError("finalization must not reopen release custody")),
+            ):
+                result = TOOL._run_owner_finalize_asr0a_source(
+                    SimpleNamespace(request=str(request_path)),
+                    {"workspace_root": None, "project_id": None, "mission_id": None},
+                )
+                self.assertEqual(result["disposition"], "finalized")
+                read_manifest.assert_called_once_with(
+                    store.paths.backups / backup_id, expected_manifest_sha256="a" * 64,
+                )
+                store.finalize_claimed_checkpoint_source.assert_called_once_with(
+                    mission_id=TOOL.DOT6_MISSION_ID,
+                    expected_source_incarnation="c" * 64, claim_id=backup_id,
+                )
+                store.finalize_claimed_checkpoint_source.reset_mock()
+                source.mission_id = "mission.other"
+                with self.assertRaises(TOOL.MissionInterfaceError) as wrong_source:
+                    TOOL._run_owner_finalize_asr0a_source(
+                        SimpleNamespace(request=str(request_path)),
+                        {"workspace_root": None, "project_id": None, "mission_id": None},
+                    )
+                self.assertEqual(wrong_source.exception.code, "checkpoint_source_binding_invalid")
+                store.finalize_claimed_checkpoint_source.assert_not_called()
+
     def test_asr0a_owner_rejects_caller_paths_and_open_request_fields(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             request_path = Path(temporary) / "request.json"
@@ -607,460 +664,6 @@ class RhMissionCliTests(unittest.TestCase):
         store.release_writer.assert_not_called()
         store.checkpoint_wal.assert_not_called()
 
-    def test_store_root6_owner_verifies_existing_artifacts_and_replays_fixed_exchange(
-        self,
-    ) -> None:
-        self._assert_store_root6_owner_exchange(target_schema_version=10)
-
-    def test_store_schema12_owner_verifies_existing_artifacts_and_replays_fixed_exchange(self) -> None:
-        self._assert_store_root6_owner_exchange(target_schema_version=12)
-
-    def _assert_store_root6_owner_exchange(self, *, target_schema_version: int) -> None:
-        source_schema, source_root = (9, 5) if target_schema_version == 10 else (10, 6)
-        source_release = "1" * 40
-        target_release = "2" * 40
-        source_manifest_sha256 = "3" * 64
-        target_manifest_sha256 = "4" * 64
-        source_logical_sha256 = "5" * 64
-        target_logical_sha256 = "6" * 64
-        checkpoint = SimpleNamespace(
-            checkpoint_id="checkpoint:root6:fixture",
-            checkpoint_sha256="7" * 64,
-            checkpoint_project_commit=9,
-        )
-        source_store = SimpleNamespace(
-            schema_version=source_schema,
-            root_digest_version=source_root,
-            operating_mode="mission_runtime",
-            current_writer_epoch=None,
-            writer_lifecycle=TOOL.RecoveryLifecycle.QUIESCED.value,
-            project_commit_id=9,
-            project_root_digest="8" * 64,
-            transition_head="9" * 64,
-            canonical_authority_digest="a" * 64,
-        )
-        target_store = SimpleNamespace(
-            schema_version=target_schema_version,
-            root_digest_version=6,
-            operating_mode="mission_runtime",
-            current_writer_epoch=None,
-            writer_lifecycle=TOOL.RecoveryLifecycle.QUIESCED.value,
-            project_commit_id=10,
-            project_root_digest="b" * 64,
-            transition_head="c" * 64,
-            canonical_authority_digest="a" * 64,
-        )
-
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary).resolve()
-            state_root = root / "state"
-            workspace = state_root / "projects" / TOOL.DOT6_MISSION_ID
-            for directory in (
-                workspace / "cas" / "sha256",
-                workspace / "staging",
-                workspace / "backups",
-                workspace / "recovery",
-            ):
-                directory.mkdir(parents=True, exist_ok=True)
-            live_database = workspace / "workspace.sqlite3"
-            live_database.write_bytes(b"source-root5")
-            source_path = workspace / "backups" / "source-root5"
-            target_path = workspace / "backups" / "target-root6"
-            source_path.mkdir()
-            target_path.mkdir()
-            source_database = source_path / "workspace.sqlite3"
-            target_database = target_path / "workspace.sqlite3"
-            source_database.write_bytes(b"source-backup-root5")
-            target_database.write_bytes(b"target-backup-root6")
-            target_sha256 = hashlib.sha256(target_database.read_bytes()).hexdigest()
-            record = SimpleNamespace(to_payload=lambda: {"sha256": "d" * 64})
-            source = SimpleNamespace(
-                path=source_path,
-                manifest=SimpleNamespace(
-                    backup_id="source-root5",
-                    manifest_sha256=source_manifest_sha256,
-                    store=source_store,
-                    sqlite_relative_path="workspace.sqlite3",
-                    sqlite_sha256=hashlib.sha256(
-                        source_database.read_bytes()
-                    ).hexdigest(),
-                    sqlite_length=source_database.stat().st_size,
-                    evidence_inventory=(record,),
-                ),
-            )
-            target = SimpleNamespace(
-                path=target_path,
-                manifest=SimpleNamespace(
-                    backup_id="target-root6",
-                    manifest_sha256=target_manifest_sha256,
-                    store=target_store,
-                    sqlite_relative_path="workspace.sqlite3",
-                    sqlite_sha256=target_sha256,
-                    sqlite_length=target_database.stat().st_size,
-                    evidence_inventory=(record,),
-                ),
-            )
-            migration = SimpleNamespace(
-                pre_logical_sha256=source_logical_sha256,
-                post_logical_sha256=target_logical_sha256,
-            )
-            exchange_database = (
-                workspace
-                / "recovery"
-                / ".store-root6-exchange"
-                / "workspace.sqlite3"
-            )
-            request = {
-                "schema_version": TOOL.STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION,
-                "operation": "prepare",
-                "mission_id": TOOL.DOT6_MISSION_ID,
-                "workspace_root": str(workspace),
-                "exchange_database": str(exchange_database),
-                "source_release_sha": source_release,
-                "target_release_sha": target_release,
-                "source_backup_id": "source-root5",
-                "source_backup_manifest_sha256": source_manifest_sha256,
-                "migration_id": "migration-root6",
-                "target_backup_id": "target-root6",
-                "target_backup_manifest_sha256": target_manifest_sha256,
-            }
-            request_path = root / "root6-prepare.json"
-            if target_schema_version == 12:
-                request.update(
-                    schema_version=TOOL.STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION_V3,
-                    target_schema_version=12,
-                )
-            request_path.write_text(json.dumps(request), encoding="utf-8")
-
-            def backup_for(path: Path) -> object:
-                return source if Path(path).name == "source-root5" else target
-
-            def logical_for(path: Path) -> str:
-                return (
-                    source_logical_sha256
-                    if Path(path).resolve() == live_database.resolve()
-                    else target_logical_sha256
-                )
-
-            argv = [
-                "owner-prepare-store-root6-transition",
-                "--request",
-                str(request_path),
-                "--format",
-                "json",
-            ]
-            with (
-                patch.object(TOOL, "MISSION_STATE_ROOT", state_root),
-                patch.object(
-                    TOOL, "_read_owner_release_commit", return_value=target_release
-                ),
-                patch.object(TOOL, "verify_backup_set", side_effect=backup_for),
-                patch.object(
-                    TOOL,
-                    "verify_portable_backup_set",
-                    return_value=checkpoint,
-                ),
-                patch.object(TOOL, "prepare_offline_migration", return_value=object()) as planned,
-                patch.object(
-                    TOOL,
-                    "_reissue_validated_offline_migration_result",
-                    return_value=migration,
-                ),
-                patch.object(TOOL, "_require_migrated_backup_match") as matched,
-                patch.object(
-                    TOOL,
-                    "_open_sealed_quiesced_store_root6_source",
-                ) as opened,
-                patch.object(
-                    TOOL.MissionInterface,
-                    "open",
-                    side_effect=AssertionError(
-                        "stopped DELETE-mode transition preparation must not use a WAL runtime open"
-                    ),
-                ) as runtime_opened,
-                patch.object(TOOL, "_sqlite_journal_mode", return_value="delete"),
-                patch.object(
-                    TOOL, "_read_only_logical_digest", side_effect=logical_for
-                ),
-            ):
-                for _replay in range(2):
-                    output = io.StringIO()
-                    with redirect_stdout(output):
-                        code = TOOL.main(argv)
-                    result = json.loads(output.getvalue())
-                    self.assertEqual(code, 0, result)
-                    self.assertEqual(
-                        result["data"]["schema_version"],
-                        TOOL.STORE_ROOT6_TRANSITION_PREPARATION_SCHEMA_VERSION
-                        if target_schema_version == 10
-                        else TOOL.STORE_ROOT6_TRANSITION_PREPARATION_SCHEMA_VERSION_V3,
-                    )
-                    if target_schema_version == 12:
-                        self.assertEqual(result["data"]["target_schema_version"], 12)
-                    else:
-                        self.assertNotIn("target_schema_version", result["data"])
-                    self.assertEqual(
-                        result["data"]["target_logical_sha256"],
-                        target_logical_sha256,
-                    )
-                    self.assertEqual(result["data"]["normalized_journal_mode"], "delete")
-                    self.assertEqual(
-                        exchange_database.read_bytes(), target_database.read_bytes()
-                    )
-                    self.assertFalse(
-                        (exchange_database.parent / ".workspace.sqlite3.pending").exists()
-                    )
-            self.assertEqual(matched.call_count, 2)
-            self.assertEqual(planned.call_count, 2)
-            for call in planned.call_args_list:
-                self.assertEqual(call.kwargs["target_schema_version"], target_schema_version)
-            self.assertEqual(opened.call_count, 2)
-            for call in opened.call_args_list:
-                self.assertEqual(call.kwargs["paths"].root, workspace.resolve())
-                self.assertEqual(call.kwargs["mission_id"], TOOL.DOT6_MISSION_ID)
-            runtime_opened.assert_not_called()
-
-    def test_store_root6_prerequisite_owner_publishes_exact_replayable_inputs(
-        self,
-    ) -> None:
-        self._assert_store_root6_prerequisite_inputs(target_schema_version=10)
-
-    def test_store_schema12_prerequisite_owner_publishes_exact_replayable_inputs(self) -> None:
-        self._assert_store_root6_prerequisite_inputs(target_schema_version=12)
-
-    def _assert_store_root6_prerequisite_inputs(self, *, target_schema_version: int) -> None:
-        source_schema, source_root = (9, 5) if target_schema_version == 10 else (10, 6)
-        source_release = "1" * 40
-        target_release = "2" * 40
-        source_manifest_sha256 = "3" * 64
-        target_manifest_sha256 = "4" * 64
-        source_logical_sha256 = "5" * 64
-        target_logical_sha256 = "6" * 64
-        root_identity = "7" * 64
-        source_root_digest = "8" * 64
-        target_root_digest = "9" * 64
-        source_transition = "a" * 64
-        target_transition = "b" * 64
-        authority_digest = "c" * 64
-        checkpoint = SimpleNamespace(
-            checkpoint_id="checkpoint:root6:prerequisite",
-            checkpoint_sha256="d" * 64,
-            checkpoint_project_commit=9,
-        )
-        source_store = SimpleNamespace(
-            schema_version=source_schema,
-            root_digest_version=source_root,
-            operating_mode="mission_runtime",
-            current_writer_epoch=None,
-            writer_lifecycle=TOOL.RecoveryLifecycle.QUIESCED.value,
-            root_identity=root_identity,
-            project_commit_id=9,
-            project_root_digest=source_root_digest,
-            transition_head=source_transition,
-            canonical_authority_digest=authority_digest,
-        )
-        target_store = SimpleNamespace(
-            schema_version=target_schema_version,
-            root_digest_version=6,
-            operating_mode="mission_runtime",
-            current_writer_epoch=None,
-            writer_lifecycle=TOOL.RecoveryLifecycle.QUIESCED.value,
-            root_identity=root_identity,
-            project_commit_id=10,
-            project_root_digest=target_root_digest,
-            transition_head=target_transition,
-            canonical_authority_digest=authority_digest,
-        )
-        live_metadata = {
-            "schema_version": source_schema,
-            "root_digest_version": source_root,
-            "operating_mode": "mission_runtime",
-            "lifecycle": TOOL.RecoveryLifecycle.QUIESCED.value,
-            "current_writer_epoch": None,
-            "root_identity": root_identity,
-            "current_project_commit": 9,
-            "current_root_digest": source_root_digest,
-            "transition_head_digest": source_transition,
-            "canonical_authority_digest": authority_digest,
-        }
-
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary).resolve()
-            workspace = root / "state" / "projects" / TOOL.DOT6_MISSION_ID
-            backups = workspace / "backups"
-            backups.mkdir(parents=True)
-            database = workspace / "workspace.sqlite3"
-            database.write_bytes(b"stopped-source-root5")
-            paths = SimpleNamespace(
-                root=workspace,
-                backups=backups,
-                database=database,
-            )
-            source_path = backups / "source-root5"
-            target_path = backups / "target-root6"
-            source_database = source_path / "workspace.sqlite3"
-            target_database = target_path / "workspace.sqlite3"
-            record = SimpleNamespace(to_payload=lambda: {"sha256": "e" * 64})
-            source = SimpleNamespace(
-                path=source_path,
-                manifest=SimpleNamespace(
-                    manifest_sha256=source_manifest_sha256,
-                    store=source_store,
-                    sqlite_relative_path="workspace.sqlite3",
-                    evidence_inventory=(record,),
-                ),
-            )
-            target = SimpleNamespace(
-                path=target_path,
-                manifest=SimpleNamespace(
-                    manifest_sha256=target_manifest_sha256,
-                    store=target_store,
-                    sqlite_relative_path="workspace.sqlite3",
-                    evidence_inventory=(record,),
-                ),
-            )
-            migration = SimpleNamespace(
-                attempt_id="migration-root6.attempt.0001",
-                plan_sha256="f" * 64,
-                pre_logical_sha256=source_logical_sha256,
-                post_logical_sha256=target_logical_sha256,
-            )
-            store = SimpleNamespace(read_metadata=lambda: live_metadata)
-            request = {
-                "schema_version": TOOL.STORE_ROOT6_PREREQUISITES_OWNER_REQUEST_SCHEMA_VERSION,
-                "mission_id": TOOL.DOT6_MISSION_ID,
-                "workspace_root": str(workspace),
-                "source_release_sha": source_release,
-                "target_release_sha": target_release,
-                "source_backup_id": "source-root5",
-                "migration_id": "migration-root6",
-                "target_backup_id": "target-root6",
-            }
-            request_path = root / "root6-prerequisites.json"
-            if target_schema_version == 12:
-                request.update(
-                    schema_version=TOOL.STORE_ROOT6_PREREQUISITES_OWNER_REQUEST_SCHEMA_VERSION_V3,
-                    target_schema_version=12,
-                )
-            request_path.write_text(json.dumps(request), encoding="utf-8")
-            options = {
-                "workspace_root": None,
-                "project_id": None,
-                "mission_id": None,
-                "format": "json",
-            }
-
-            def create_source(**kwargs: object):
-                source_path.mkdir()
-                source_database.write_bytes(b"source-root5")
-                return source, object()
-
-            def rebackup(**kwargs: object):
-                target_path.mkdir(exist_ok=True)
-                target_database.write_bytes(b"target-root6")
-                return target
-
-            def verify(path: Path):
-                return source if Path(path).name == "source-root5" else target
-
-            def portable(path: Path):
-                return checkpoint
-
-            def logical(path: Path) -> str:
-                selected = Path(path)
-                if selected in {database, source_database}:
-                    return source_logical_sha256
-                if selected == target_database:
-                    return target_logical_sha256
-                self.fail(f"unexpected logical-digest path: {selected}")
-
-            with (
-                patch.object(
-                    TOOL, "_store_root6_prerequisite_paths", return_value=paths
-                ),
-                patch.object(
-                    TOOL,
-                    "_quiesce_and_seal_store_root6_source",
-                    return_value=(store, live_metadata, source_logical_sha256),
-                ) as quiesced,
-                patch.object(
-                    TOOL, "_read_owner_release_commit", return_value=target_release
-                ),
-                patch.object(TOOL, "EvidenceCAS", return_value=object()),
-                patch.object(
-                    TOOL,
-                    "create_installed_current_backup",
-                    side_effect=create_source,
-                ) as created,
-                patch.object(
-                    TOOL,
-                    "inspect_installed_current_backup",
-                    return_value=(source, object()),
-                ) as inspected,
-                patch.object(TOOL, "verify_backup_set", side_effect=verify),
-                patch.object(
-                    TOOL, "verify_portable_backup_set", side_effect=portable
-                ),
-                patch.object(TOOL, "prepare_offline_migration", return_value=object()) as planned,
-                patch.object(
-                    TOOL, "execute_offline_migration", return_value=migration
-                ),
-                patch.object(
-                    TOOL,
-                    "rebackup_verified_offline_migration",
-                    side_effect=rebackup,
-                ) as rebacked,
-                patch.object(TOOL, "_require_migrated_backup_match"),
-                patch.object(
-                    TOOL, "_read_only_logical_digest", side_effect=logical
-                ),
-                patch.object(TOOL, "_sqlite_journal_mode", return_value="delete"),
-            ):
-                results = [
-                    TOOL._run_owner_prepare_store_root6_prerequisites(
-                        SimpleNamespace(request=str(request_path)), options
-                    )
-                    for _replay in range(2)
-                ]
-
-            self.assertEqual(results[0], results[1])
-            self.assertEqual(
-                results[0]["schema_version"],
-                TOOL.STORE_ROOT6_PREREQUISITES_RESULT_SCHEMA_VERSION
-                if target_schema_version == 10
-                else TOOL.STORE_ROOT6_PREREQUISITES_RESULT_SCHEMA_VERSION_V3,
-            )
-            self.assertEqual(results[0]["source_schema_version"], source_schema)
-            self.assertEqual(results[0]["source_root_digest_version"], source_root)
-            self.assertEqual(results[0]["target_schema_version"], target_schema_version)
-            self.assertEqual(results[0]["target_root_digest_version"], 6)
-            for call in quiesced.call_args_list:
-                self.assertEqual(
-                    call.kwargs,
-                    {"paths": paths, "mission_id": TOOL.DOT6_MISSION_ID,
-                     **({"target_schema_version": 12} if target_schema_version == 12 else {})},
-                )
-            self.assertEqual(planned.call_count, 2)
-            for call in planned.call_args_list:
-                self.assertEqual(call.kwargs["target_schema_version"], target_schema_version)
-            self.assertEqual(results[0]["source_backup_manifest_sha256"], source_manifest_sha256)
-            self.assertEqual(results[0]["target_backup_manifest_sha256"], target_manifest_sha256)
-            self.assertEqual(results[0]["mission_start_effect"], "none")
-            self.assertEqual(results[0]["release_selection_effect"], "none")
-            self.assertEqual(created.call_count, 1)
-            self.assertEqual(inspected.call_count, 1)
-            self.assertTrue(created.call_args.kwargs["require_quiesced_current"])
-            self.assertEqual(
-                created.call_args.kwargs["executing_release_sha"], target_release
-            )
-            self.assertTrue(inspected.call_args.kwargs["require_quiesced_current"])
-            self.assertEqual(rebacked.call_count, 2)
-            self.assertTrue(
-                all(
-                    call.kwargs["installed_release_sha"] == target_release
-                    for call in rebacked.call_args_list
-                )
-            )
 
     def test_store_root6_prerequisite_owner_runs_real_quiesce_migration_and_replay(
         self,
@@ -1070,7 +673,7 @@ class RhMissionCliTests(unittest.TestCase):
     def test_store_schema12_prerequisite_owner_runs_real_quiesce_migration_and_replay(self) -> None:
         try:
             self._assert_store_root6_real_migration_and_runtime(
-                target_schema_version=12, successor_reuse=True,
+                target_schema_version=12, successor_reuse=True, inspect_prepared=True,
             )
         except TOOL.MissionInterfaceError as failure:
             # The closed staging reporter retains only the raised traceback's
@@ -1078,9 +681,6 @@ class RhMissionCliTests(unittest.TestCase):
             while failure.__cause__ is not None:
                 failure = failure.__cause__
             raise failure from None
-
-    def test_prepared_target_inspection_reuses_real_migration_and_refuses_changed_identity(self) -> None:
-        self._assert_store_root6_real_migration_and_runtime(target_schema_version=12, inspect_prepared=True)
 
     def _assert_store_root6_real_migration_and_runtime(
         self, *, target_schema_version: int, inspect_prepared: bool = False,
@@ -1171,9 +771,10 @@ class RhMissionCliTests(unittest.TestCase):
                         fixture.paths,
                         expected_project_id=TOOL.DOT6_PROJECT_ID,
                     )
-                replay = TOOL._run_owner_prepare_store_root6_prerequisites(
-                    SimpleNamespace(request=str(request_path)), options
-                )
+                with _no_repeated_preparation_audits():
+                    replay = TOOL._run_owner_prepare_store_root6_prerequisites(
+                        SimpleNamespace(request=str(request_path)), options
+                    )
 
             progress_frames = [json.loads(line) for line in preparation_diagnostics.getvalue().splitlines()]
             self.assertEqual(progress_frames[-1]["phase"], "preparation_complete")
@@ -1206,14 +807,14 @@ class RhMissionCliTests(unittest.TestCase):
             self.assertEqual(first["provider_effect"], "none")
             self.assertEqual(first["canonical_effect"], "none")
 
-            source = TOOL.verify_backup_set(
-                fixture.paths.backups / request["source_backup_id"]
+            source, source_portable = TOOL.inspect_portable_backup_set(
+                fixture.paths.backups / request["source_backup_id"],
+                expected_manifest_sha256=first["source_backup_manifest_sha256"],
             )
-            target = TOOL.verify_backup_set(
-                fixture.paths.backups / request["target_backup_id"]
+            target, target_portable = TOOL.inspect_portable_backup_set(
+                fixture.paths.backups / request["target_backup_id"],
+                expected_manifest_sha256=first["target_backup_manifest_sha256"],
             )
-            source_portable = TOOL.verify_portable_backup_set(source.path)
-            target_portable = TOOL.verify_portable_backup_set(target.path)
             self.assertEqual(
                 first["source_backup_manifest_sha256"],
                 source.manifest.manifest_sha256,
@@ -1288,6 +889,7 @@ class RhMissionCliTests(unittest.TestCase):
                 }
                 original_files[fixture.paths.database] = TOOL._sqlite_file_sha256(fixture.paths.database)
                 with (
+                    _no_repeated_preparation_audits(),
                     patch.object(TOOL, "_store_root6_prerequisite_paths", return_value=fixture.paths),
                     patch.object(TOOL, "_read_owner_release_commit", return_value=target_release_sha),
                     patch.object(TOOL, "REPO_ROOT", target_release_root),
@@ -1307,10 +909,8 @@ class RhMissionCliTests(unittest.TestCase):
                         with self.assertRaises(TOOL.MissionInterfaceError):
                             TOOL._run_owner_inspect_prepared_target(SimpleNamespace(request=str(inspect_path)), options)
                     inspect_path.write_text(json.dumps(inspect_request), encoding="utf-8")
-                    with patch.object(TOOL, "_store_root6_sealed_runtime_facts", return_value=({}, "f" * 64)):
-                        with self.assertRaises(TOOL.MissionInterfaceError) as stale:
-                            TOOL._run_owner_inspect_prepared_target(SimpleNamespace(request=str(inspect_path)), options)
-                        self.assertEqual(stale.exception.code, "migration_source_changed")
+                    with patch.object(TOOL, "_store_root6_sealed_runtime_facts", side_effect=AssertionError("export must not audit live Store")):
+                        self.assertEqual(inspected, TOOL._run_owner_inspect_prepared_target(SimpleNamespace(request=str(inspect_path)), options))
 
                     # A later code release authenticates the retained preparation
                     # under its own installer record, without rebinding the
@@ -1418,10 +1018,8 @@ class RhMissionCliTests(unittest.TestCase):
                             with self.assertRaises(TOOL.MissionInterfaceError) as foreign_plan:
                                 TOOL._run_owner_create_asr0a_backup(existing_arguments, options, inspect_existing=True)
                         self.assertEqual(foreign_plan.exception.code, "migration_result_stale")
-                        with patch.object(TOOL, "_store_root6_sealed_runtime_facts", return_value=({}, "0" * 64)):
-                            with self.assertRaises(TOOL.MissionInterfaceError) as changed_live:
-                                TOOL._run_owner_create_asr0a_backup(existing_arguments, options, inspect_existing=True)
-                        self.assertEqual(changed_live.exception.code, "migration_source_changed")
+                        with patch.object(TOOL, "_store_root6_sealed_runtime_facts", side_effect=AssertionError("retained source export must not audit live Store")):
+                            self.assertEqual(existing, TOOL._run_owner_create_asr0a_backup(existing_arguments, options, inspect_existing=True))
                 retained_files = {
                     path: TOOL._sqlite_file_sha256(path)
                     for parent in retained_roots for path in parent.rglob("*") if path.is_file()
@@ -1456,7 +1054,7 @@ class RhMissionCliTests(unittest.TestCase):
                 successor_sha = "d" * 40
                 successor_root = target_release_root.parent / successor_sha
                 successor_canonical = successor_root / target.manifest.canonical.path
-                successor_canonical.parent.mkdir(parents=True)
+                successor_canonical.parent.mkdir(parents=True, exist_ok=True)
                 successor_canonical.write_bytes(fixture.canonical_bytes)
                 record_name = ".vector-mosaic-rh-mission-release.json"
                 successor_record = json.loads((target_release_root / record_name).read_bytes())
@@ -1472,6 +1070,7 @@ class RhMissionCliTests(unittest.TestCase):
                 successor_path.write_text(json.dumps(successor_request), encoding="utf-8")
                 successor_arguments = SimpleNamespace(request=str(successor_path))
                 with (
+                    _no_repeated_preparation_audits(),
                     patch.object(TOOL, "_store_root6_prerequisite_paths", return_value=fixture.paths),
                     patch.object(TOOL, "_read_owner_release_commit", return_value=successor_sha),
                     patch.object(TOOL, "REPO_ROOT", successor_root),
@@ -1489,8 +1088,8 @@ class RhMissionCliTests(unittest.TestCase):
                     self.assertEqual(changed_canonical.exception.code, "canonical_binding_stale")
                     successor_canonical.write_bytes(fixture.canonical_bytes)
                     with patch.object(
-                        TOOL, "_quiesce_and_seal_store_root6_source",
-                        return_value=(fixture.store, live, "0" * 64),
+                        TOOL, "_store_root6_sealed_runtime_facts",
+                        return_value=(live, "0" * 64),
                     ):
                         with self.assertRaisesRegex(TOOL.MissionInterfaceError, "exact stopped live Store"):
                             TOOL._run_owner_prepare_store_root6_prerequisites(successor_arguments, options)
@@ -1516,6 +1115,7 @@ class RhMissionCliTests(unittest.TestCase):
                 transition_path = fixture.root / "root6-successor-transition.json"
                 transition_path.write_text(json.dumps(transition_request), encoding="utf-8")
                 with (
+                    _no_repeated_preparation_audits(),
                     patch.object(TOOL, "_store_root6_paths", return_value=(fixture.paths, exchange_database)),
                     patch.object(TOOL, "_read_owner_release_commit", return_value=successor_sha),
                     patch.object(TOOL, "REPO_ROOT", successor_root),
@@ -1529,6 +1129,10 @@ class RhMissionCliTests(unittest.TestCase):
                         TOOL._run_owner_prepare_store_root6_transition(SimpleNamespace(request=str(transition_path)), options)
                     self.assertEqual(changed_manifest.exception.code, "backup_manifest_mismatch")
                     transition_path.write_text(json.dumps(transition_request), encoding="utf-8")
+                    with patch.object(TOOL, "_store_root6_sealed_runtime_facts", return_value=(live, "0" * 64)):
+                        with self.assertRaises(TOOL.MissionInterfaceError) as changed_live:
+                            TOOL._run_owner_prepare_store_root6_transition(SimpleNamespace(request=str(transition_path)), options)
+                        self.assertEqual(changed_live.exception.code, "migration_source_changed")
                     prepared = TOOL._run_owner_prepare_store_root6_transition(SimpleNamespace(request=str(transition_path)), options)
                 for key in ("source_backup_id", "source_backup_manifest_sha256", "migration_id",
                             "target_backup_id", "target_backup_manifest_sha256", "target_release_sha"):
@@ -1599,16 +1203,8 @@ class RhMissionCliTests(unittest.TestCase):
             runtime_request_path.write_text(
                 json.dumps(runtime_request), encoding="utf-8"
             )
-            mission_open_modes: list[str] = []
-            mission_open = TOOL.MissionInterface.open
-
-            def open_runtime_mission(*args, **kwargs):
-                mission_open_modes.append(
-                    TOOL._sqlite_journal_mode(fixture.paths.database)
-                )
-                return mission_open(*args, **kwargs)
-
             with (
+                _no_repeated_preparation_audits(),
                 patch.object(
                     TOOL,
                     "_store_root6_paths",
@@ -1632,8 +1228,8 @@ class RhMissionCliTests(unittest.TestCase):
                 patch.object(
                     TOOL.MissionInterface,
                     "open",
-                    side_effect=open_runtime_mission,
-                ),
+                    side_effect=AssertionError("runtime preparation must not re-audit the Mission"),
+                ) as mission_opened,
                 patch.object(TOOL, "_fsync_directory"),
             ):
                 runtime_results = [
@@ -1663,8 +1259,8 @@ class RhMissionCliTests(unittest.TestCase):
                 paths=fixture.paths,
                 mission_id=TOOL.DOT6_MISSION_ID,
             )
-            self.assertEqual(runtime_facts.call_count, 3)
-            self.assertEqual(mission_open_modes, ["wal", "wal", "wal"])
+            self.assertEqual(runtime_facts.call_count, 1)
+            mission_opened.assert_not_called()
             self.assertEqual(
                 TOOL._sqlite_journal_mode(fixture.paths.database), "wal"
             )
@@ -1789,7 +1385,7 @@ class RhMissionCliTests(unittest.TestCase):
                         self.assertEqual(result["data"]["target_schema_version"], 12)
                     else:
                         self.assertNotIn("target_schema_version", result["data"])
-            self.assertEqual(facts.call_count, 3)
+            self.assertEqual(facts.call_count, 1)
             sealed.assert_called_once_with(
                 paths=paths,
                 mission_id=TOOL.DOT6_MISSION_ID,
@@ -1927,7 +1523,6 @@ class RhMissionCliTests(unittest.TestCase):
             connection.commit()
             connection.close()
             target_sha256, target_length = TOOL._sqlite_file_sha256(target_database)
-            target_logical_sha256 = "a" * 64
             pending = exchange_parent / ".workspace.sqlite3.pending"
             final = exchange_parent / "workspace.sqlite3"
             pending.write_bytes(target_database.read_bytes())
@@ -1937,7 +1532,7 @@ class RhMissionCliTests(unittest.TestCase):
             with patch.object(
                 TOOL,
                 "_read_only_logical_digest",
-                return_value=target_logical_sha256,
+                side_effect=AssertionError("byte-identical copy needs no logical re-audit"),
             ):
                 TOOL._publish_store_root6_exchange(
                     paths=SimpleNamespace(recovery=recovery),
@@ -1945,7 +1540,6 @@ class RhMissionCliTests(unittest.TestCase):
                     target_database=target_database,
                     target_sha256=target_sha256,
                     target_length=target_length,
-                    target_logical_sha256=target_logical_sha256,
                 )
 
             self.assertFalse(pending.exists())

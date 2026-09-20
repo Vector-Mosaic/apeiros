@@ -3725,12 +3725,23 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
             lifecycle=RecoveryLifecycle.OFFLINE,
         )
 
-        result = execute_offline_migration(
-            plan=plan,
-            backup=backup,
-            migration_id="v1-to-v2-historical-target",
-            actor="test.migration",
-        )
+        with (
+            patch.object(
+                migration_module, "_verify_target_schema",
+                wraps=migration_module._verify_target_schema,
+            ) as verify_target,
+            patch(
+                "research_core.workspace_recovery._verify_backup_for_trust_transition",
+                side_effect=AssertionError("executor rebuilt unchanged source semantics"),
+            ),
+        ):
+            result = execute_offline_migration(
+                plan=plan,
+                backup=backup,
+                migration_id="v1-to-v2-historical-target",
+                actor="test.migration",
+            )
+        self.assertEqual(verify_target.call_count, 1)
 
         self.assertEqual(result.target_schema_version, 2)
         self.assertEqual(result.migration_history_count, 2)
@@ -4052,12 +4063,17 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
             f"{migration_id}.attempt.0001",
         )
 
-        result = execute_offline_migration(
-            plan=plan,
-            backup=backup,
-            migration_id=migration_id,
-            actor="test.pass-before-protect.reissue",
-        )
+        with patch.object(
+            migration_module, "_verify_target_schema",
+            wraps=migration_module._verify_target_schema,
+        ) as verify_target:
+            result = execute_offline_migration(
+                plan=plan,
+                backup=backup,
+                migration_id=migration_id,
+                actor="test.pass-before-protect.reissue",
+            )
+        self.assertEqual(verify_target.call_count, 1)
 
         self.assertEqual(result.attempt_id, f"{migration_id}.attempt.0001")
         self.assertEqual(

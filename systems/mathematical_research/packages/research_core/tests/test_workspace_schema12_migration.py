@@ -45,6 +45,8 @@ from research_core.workspace_schema import (  # noqa: E402
     verify_schema_contract,
 )
 from research_core import workspace_store as store_module  # noqa: E402
+from research_core import migration_executor as migration_executor_module  # noqa: E402
+from research_core import owner_content_access as content_access_module  # noqa: E402
 from research_core.workspace_store import WorkspaceStore  # noqa: E402
 import test_workspace_recovery as recovery_fixture  # noqa: E402
 from test_workspace_schema10_migration import initialize_schema9_fixture  # noqa: E402
@@ -186,9 +188,14 @@ class Schema12MigrationTests(unittest.TestCase):
             self.assertEqual(plan.current_schema_version, 10)
             self.assertEqual(tuple(item[0] for item in plan.pending_migrations), (11, 12))
         try:
-            result = execute_offline_migration(
-                plan=plan, backup=source, migration_id=label, actor="test.schema12",
-            )
+            with patch.object(
+                content_access_module, "verify_owner_content_relation",
+                wraps=content_access_module.verify_owner_content_relation,
+            ) as audit_content:
+                result = execute_offline_migration(
+                    plan=plan, backup=source, migration_id=label, actor="test.schema12",
+                )
+            self.assertEqual(audit_content.call_count, 1 if target == 12 else 0)
             return rebackup_verified_offline_migration(
                 source_backup=source, migration_result=result, backup_id=label + "-backup",
                 authority_repo_root=recovery_fixture.REPO_ROOT,
@@ -387,9 +394,14 @@ class Schema12MigrationTests(unittest.TestCase):
                 actor="test.schema12", fault_hook=postcommit_fail,
             )
         self.assertIs(store_module._ACTIVE_AUDIT_JOURNAL_INDEX.get(), prior_audit)
-        result = execute_offline_migration(
-            plan=plan, backup=source, migration_id="schema12-postcommit", actor="test.schema12",
-        )
+        with patch.object(
+            content_access_module, "verify_owner_content_relation",
+            wraps=content_access_module.verify_owner_content_relation,
+        ) as audit_content:
+            result = execute_offline_migration(
+                plan=plan, backup=source, migration_id="schema12-postcommit", actor="test.schema12",
+            )
+        self.assertEqual(audit_content.call_count, 1)
         self.assertIs(store_module._ACTIVE_AUDIT_JOURNAL_INDEX.get(), prior_audit)
         with closing(open_snapshot_connection(result.database)) as connection:
             self.assertEqual(connection.execute("PRAGMA journal_mode").fetchone()[0], "delete")
@@ -406,6 +418,39 @@ class Schema12MigrationTests(unittest.TestCase):
                          source.manifest.store.project_commit_id + 1)
         self.assertEqual(hashlib.sha256((source.path / "workspace.sqlite3").read_bytes()).hexdigest(),
                          source_digest)
+
+        # Reuse is tied to the actual transaction/connection, not a skip flag.
+        # A same-connection row write after its full audit must roll back, even
+        # when it writes the existing value and leaves the logical rows equal.
+        actual_apply = migration_executor_module._apply_offline_migration_plan
+
+        def apply_with_late_write(connection, **kwargs):
+            original_hook = kwargs.get("fault_hook")
+
+            def write_after_audit(point, details):
+                if point == "before_migration_commit":
+                    connection.execute(
+                        "UPDATE workspace_metadata SET updated_at=updated_at WHERE singleton=1"
+                    )
+                if original_hook is not None:
+                    original_hook(point, details)
+
+            return actual_apply(connection, **{**kwargs, "fault_hook": write_after_audit})
+
+        with patch.object(
+            migration_executor_module, "_apply_offline_migration_plan",
+            side_effect=apply_with_late_write,
+        ):
+            with self.assertRaises(MigrationExecutionError) as changed_after_audit:
+                execute_offline_migration(
+                    plan=plan, backup=source, migration_id="schema12-changed-after-audit",
+                    actor="test.schema12",
+                )
+        outcome = json.loads((
+            changed_after_audit.exception.artifact / "attempt-0001.outcome.json"
+        ).read_text())
+        self.assertTrue(outcome["rollback_exact"])
+        self.assertEqual(outcome["schema_version"], 10)
 
 
 if __name__ == "__main__":

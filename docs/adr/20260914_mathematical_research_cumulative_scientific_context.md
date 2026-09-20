@@ -104,9 +104,10 @@ the whole construction/maintenance/query/audit cost, not merely the current
 builder or its language. Reuse genuinely repeated integrity work only while
 the same protected bytes, custody and established fact remain valid; retain
 checks protecting distinct boundaries. The workspace architecture owns both
-directions. No replacement representation, language/database, broader reuse
-scope or invalidation mechanism is selected, and existing migration checks
-remain controlling. The [release-efficiency decision](20260915_rh_focused_verification_and_artifact_promotion.md)
+directions. The later [compact-index decision](20260917_rh_compact_owner_content_index.md)
+selects the representation; the [prepared-acceptance decision](20260919_rh_prepared_staging_acceptance.md)
+and current workspace owner define unchanged-content reuse without repeated
+semantic audits. The [release-efficiency decision](20260915_rh_focused_verification_and_artifact_promotion.md)
 preserves staged capabilities and bounds cross-environment preparation reuse.
 
 ## Alternatives Considered
@@ -136,8 +137,8 @@ preserves staged capabilities and bounds cross-environment preparation reuse.
 - Schemas, owner writers, frozen basis, recovery/audit, retrieval and Host
   producer/consumer versions must agree. No silent old-panorama fallback or
   implicit historical theorem upgrade is permitted.
-- Deterministic/structural verification and behavioral fixture preparation are
-  authorized through existing Protocol Runner and dedicated RH staging.
+- Deterministic/structural verification uses the existing dedicated RH staging
+  owner; Protocol Runner is optional coordination, not a prerequisite.
   Model-bearing qualification, production formation/binding/migration,
   deployment/activation and live-Mission changes remain separate explicit
   decisions. Structural success establishes only tested structure.

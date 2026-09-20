@@ -1935,12 +1935,10 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                     expected_backup_id=backup.manifest.backup_id,
                     expected_manifest_sha256=backup.manifest.manifest_sha256,
                 )
-            # Count the real full verifiers, not helper invocations: one source
-            # audit and one independent audit of the physically rebound copy.
-            source_audit.assert_called_once()
-            self.assertEqual(store_audit.call_count, 2)
-            self.assertEqual(store_audit.call_args_list[-1].args[0].paths.root, target)
-            self.assertNotIn("_connection_override", store_audit.call_args_list[-1].kwargs)
+            # The independent request pin retains the earned source audit;
+            # copying and the bounded writer/root rebind do not change science.
+            source_audit.assert_not_called()
+            store_audit.assert_not_called()
             self.assertIsInstance(imported, StagingPortableImportReport)
             self.assertEqual(imported.status, "staging_imported_quiesced")
             self.assertEqual(imported.mission_id, self.mission_id)
@@ -2037,10 +2035,10 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                     expected_backup_id=backup.manifest.backup_id,
                     expected_manifest_sha256=backup.manifest.manifest_sha256,
                 )
-            # An earlier invocation/report is never a semantic-verification
-            # cache for another import, even when its exact replay succeeds.
-            replay_source_audit.assert_called_once()
-            self.assertEqual(replay_store_audit.call_count, 2)
+            # Replay rechecks the exact pin, bytes, custody and writer binding,
+            # not the unchanged mathematical history.
+            replay_source_audit.assert_not_called()
+            replay_store_audit.assert_not_called()
             self.assertEqual(replay.to_payload(), imported.to_payload())
             self.assertEqual(
                 {
@@ -2255,7 +2253,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                         ) as source_audit:
                             with self.assertRaises(RecoveryError) as rejected:
                                 import_portable_backup_to_staging(**arguments)
-                        source_audit.assert_called_once()
+                        source_audit.assert_not_called()
                         self.assertIn(rejected.exception.code, expected_codes)
                         self.assertTrue(marker.is_file())
                         for suffix in ("-wal", "-shm"):
@@ -4338,8 +4336,22 @@ recovery.activate_portable_checkpoint_source_takeover_from_owner(
         with patch.object(
             recovery_module, "_verify_recovery_snapshot_semantics",
             side_effect=AssertionError("descriptive closeout repeated Store semantics"),
+        ), patch.object(
+            recovery_module, "_sqlite_integrity",
+            side_effect=AssertionError("unchanged snapshot repeated SQLite integrity"),
+        ), patch.object(
+            recovery_module, "_load_persisted_backup_evidence",
+            side_effect=AssertionError("unchanged snapshot repeated persisted Evidence audit"),
         ):
             closeout_report = recovery_module._portable_backup_report_from_unchanged_verified(verified)
+            inspected, pinned_report = recovery_module.inspect_portable_backup_set(
+                moved, expected_manifest_sha256=backup.manifest.manifest_sha256,
+            )
+            self.assertEqual(inspected, verified)
+            self.assertEqual(pinned_report, report)
+            with self.assertRaises(RecoveryError) as wrong_pin:
+                recovery_module.inspect_portable_backup_set(moved, expected_manifest_sha256="0" * 64)
+            self.assertEqual(wrong_pin.exception.code, "stale_backup")
         self.assertEqual(closeout_report, report)
 
         self.assertIs(type(report), PortableBackupVerificationReport)
@@ -4365,6 +4377,40 @@ recovery.activate_portable_checkpoint_source_takeover_from_owner(
         )
         with self.assertRaises(FrozenInstanceError):
             report.backup_id = "changed"  # type: ignore[misc]
+
+        # A retained pin does not waive fresh byte/custody checks or accept a
+        # self-rebound replacement manifest, even though no semantic scan runs.
+        original = {name: (moved / name).read_bytes() for name in (
+            "manifest.json", "workspace.sqlite3", backup.manifest.evidence_inventory[0].logical_path,
+        )}
+        for changed, expected_codes in (
+            ("workspace.sqlite3", {"backup_sqlite_corrupt"}),
+            (backup.manifest.evidence_inventory[0].logical_path, {"backup_cas_invalid"}),
+            ("manifest.json", {"stale_backup"}),
+            ("protection", {"recovery_tree_mutable", "restore_not_physically_read_only", "backup_evidence_mutable"}),
+        ):
+            with self.subTest(pinned_inspection_change=changed):
+                self.unlock_fixture_tree(moved)
+                try:
+                    if changed == "manifest.json":
+                        self.rewrite_manifest(moved, lambda value: value.update(created_at="2026-01-01T00:00:00Z"))
+                    elif changed != "protection":
+                        path = moved / changed
+                        os.chmod(path, stat.S_IMODE(path.stat().st_mode) | stat.S_IWUSR)
+                        path.write_bytes(original[changed] + b"changed")
+                    if changed != "protection":
+                        _protect_closed_tree(moved, deny_delete=False)
+                    with patch.object(WorkspaceStore, "verify_integrity", side_effect=AssertionError("pinned inspection must not audit")):
+                        with self.assertRaises(RecoveryError) as rejected:
+                            recovery_module.inspect_portable_backup_set(moved, expected_manifest_sha256=backup.manifest.manifest_sha256)
+                    self.assertIn(rejected.exception.code, expected_codes)
+                finally:
+                    self.unlock_fixture_tree(moved)
+                    for name, raw in original.items():
+                        path = moved / name
+                        os.chmod(path, stat.S_IMODE(path.stat().st_mode) | stat.S_IWUSR)
+                        path.write_bytes(raw)
+                    _protect_closed_tree(moved, deny_delete=False)
 
     def test_portable_verifier_rejects_source_provenance_substitution(self) -> None:
         backup = self.create_backup("portable-provenance")
@@ -5034,11 +5080,13 @@ recovery.activate_portable_checkpoint_source_takeover_from_owner(
                 )
             self.assertEqual(report.database_project_commit, cut_commit)
             before_read = self.store.read_metadata()
-            existing, recovered = inspect_installed_current_backup(
-                store=self.store, backup_id=backup.manifest.backup_id,
-                mission_id=self.mission_id, project_id=self.project_id,
-                installed_release_root=release_root, executing_release_sha=release_sha,
-            )
+            with patch.object(WorkspaceStore, "verify_integrity", side_effect=AssertionError("pinned existing backup must not be audited again")):
+                existing, recovered = inspect_installed_current_backup(
+                    store=self.store, backup_id=backup.manifest.backup_id,
+                    mission_id=self.mission_id, project_id=self.project_id,
+                    installed_release_root=release_root, executing_release_sha=release_sha,
+                    expected_manifest_sha256=backup.manifest.manifest_sha256,
+                )
             self.assertEqual(recovered, report)
             self.assertEqual(existing, backup)
             self.assertEqual(self.store.read_metadata(), before_read)
@@ -5293,9 +5341,27 @@ recovery.activate_portable_checkpoint_source_takeover_from_owner(
         _remove_tree(target, owned_parent=middle)
 
     def test_backup_is_bound_to_real_store_live_authority_exact_closure_and_actual_restore(self) -> None:
+        from research_core import workspace_recovery as recovery_module
+
         before = self.canonical_path.read_bytes()
-        backup = self.create_backup()
+        with patch.object(WorkspaceStore, "verify_integrity", autospec=True, side_effect=WorkspaceStore.verify_integrity) as audit:
+            backup = self.create_backup()
+        audit.assert_called_once()
         manifest = backup.manifest
+        # Finalizing the accepted checkpoint-source claim consumes only this
+        # protected identity. It must not reopen or rehash the database/CAS.
+        with patch.object(recovery_module, "_sha256_file", side_effect=AssertionError("manifest-only read hashed a data file")), \
+             patch.object(recovery_module, "open_snapshot_connection", side_effect=AssertionError("manifest-only read opened SQLite")), \
+             patch.object(WorkspaceStore, "verify_integrity", side_effect=AssertionError("manifest-only read repeated semantics")):
+            retained = recovery_module._read_pinned_completed_backup_manifest(
+                backup.path, expected_manifest_sha256=manifest.manifest_sha256,
+            )
+            self.assertEqual(retained, manifest)
+            with self.assertRaises(RecoveryError) as wrong_pin:
+                recovery_module._read_pinned_completed_backup_manifest(
+                    backup.path, expected_manifest_sha256="0" * 64,
+                )
+            self.assertEqual(wrong_pin.exception.code, "stale_backup")
         metadata = self.store.read_metadata()
         self.assertEqual(manifest.store.project_id, self.store.project_id)
         self.assertEqual(manifest.store.root_identity, self.paths.root_identity)
@@ -6196,12 +6262,9 @@ class StagingSchema10MigrationTests(unittest.TestCase):
                 recovery_module, "_portable_backup_report_from_unchanged_verified", side_effect=report_unchanged,
             ):
                 outcome = migrate_portable_backup_to_staging(**arguments)
-            # Count actual full semantic entrypoints only after real rebackup;
-            # neither its audits nor executor checks are removed or counted.
+            # Publication and closeout retain the executor's result, never
+            # re-auditing the unchanged copied source or target.
             self.assertEqual(events, [
-                ("semantics", portable, self.backup.manifest.store),
-                ("semantics", migrated_path, outcome.backup.manifest.store),
-                ("guarded_report", portable, self.backup.manifest.store),
                 ("guarded_report", migrated_path, outcome.backup.manifest.store),
             ])
             return outcome

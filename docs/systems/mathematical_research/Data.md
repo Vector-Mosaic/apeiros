@@ -332,9 +332,10 @@ ambiguous rather than silently ignored.
 ## Schema12 compact content-index integration
 
 The [compact-index decision](../../adr/20260917_rh_compact_owner_content_index.md)
-selects the tested compact page design for the ordinary Store. This section
-specifies the accepted integration contract, not a deployed schema12 Store or
-completed retained-source migration/restore qualification. The prior schema11
+selects the compact page design implemented in the ordinary Store. This section
+specifies its data contract; [Status](Status.md#cumulative-research-restoration)
+owns retained preparation, deployment and remaining acceptance facts. The prior
+schema11
 AVL target is displaced; no schema11 source compatibility engine is retained.
 
 Direct schema10/root6-to-schema12/root6 migration applies the registered
@@ -896,14 +897,7 @@ BackupSet. The same source, migration, and target identities are required on
 replay. The live database physical identity, selected/bound source release,
 Host state, provider, and canonical state remain unchanged.
 
-The local 9→10 migration uses the existing offline preparation, execution,
-rebackup, and portable verification owners. It requires a fully verified,
-inactive source with no current writer, creates a side-by-side schema10/root6
-copy, preserves every mathematical revision/head, auxiliary row, journal/result,
-checkpoint, canonical binding, and CAS binding, and appends only the warranted
-nonmathematical schema/root transition. Full audit remains mandatory for both
-generations at backup, restore, and migration boundaries. No production
-replacement, activation, or automatic migration is part of this candidate.
+[Private operational or separate-project material omitted.]
 
 Selecting that migrated database for production is a separate stopped
 transaction. Under the existing controller mutex, one fixed transition marker
