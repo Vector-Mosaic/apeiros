@@ -14,6 +14,7 @@ import math
 import os
 import re
 import tempfile
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence
@@ -563,6 +564,74 @@ class QualificationContractError(ValueError):
     """Raised when qualification evidence cannot be safely built."""
 
 
+@dataclass(frozen=True)
+class QualificationSpec:
+    """Explicit immutable version selection; historical constants stay unchanged."""
+
+    version: int
+    profile_id: str
+    receipt_schema: str
+    hash_bindings: tuple[str, ...]
+    workstation_wire_version: int
+
+    @property
+    def commands(self) -> list[dict[str, Any]]:
+        commands = json.loads(json.dumps(EXPECTED_COMMANDS))
+        if self.version == 2:
+            for index, operation in ((0, "software"), (3, "software-and-finite-checks")):
+                commands[index]["argv"] = [
+                    "{python}",
+                    "systems/mathematical_research/checks/run_system_checks.py",
+                    "run", "--operation", operation,
+                ]
+                commands[index]["canonical_target"] = operation
+        return commands
+
+    @property
+    def source_binding(self) -> dict[str, Any]:
+        return {**EXPECTED_SOURCE_BINDING, "required_hash_bindings": list(self.hash_bindings)}
+
+    @property
+    def execution(self) -> dict[str, Any]:
+        return {**json.loads(json.dumps(EXPECTED_EXECUTION)), "commands": self.commands}
+
+    @property
+    def workstation_profile_ref(self) -> str:
+        return (
+            "systems/workstation_control/contracts/"
+            f"remote-compute-profile.rh_linux.v{self.version}.json"
+        )
+
+
+QUALIFICATION_V1 = QualificationSpec(
+    1, PROFILE_ID, EXPECTED_RECEIPT_SCHEMA, EXPECTED_HASH_BINDINGS, 1,
+)
+QUALIFICATION_V2 = QualificationSpec(
+    2,
+    "rh.remote_execution.qualification.v2",
+    "systems/mathematical_research/contracts/schemas/"
+    "rh_remote_execution_qualification_receipt.v2.schema.json",
+    (
+        "source_tree", "qualification_profile", "receipt_schema", "requirements_lock",
+        "system_checks_runner", "bounded_process_runner", "tool_handshake",
+        "exact_runner", "numerical_runner", "output_discipline_runner",
+    ),
+    9,
+)
+
+
+def qualification_spec(profile: Mapping[str, Any]) -> QualificationSpec:
+    """Resolve only explicit supported identities, never infer an upgrade."""
+
+    for spec in (QUALIFICATION_V1, QUALIFICATION_V2):
+        if type(profile.get("schema_version")) is int and (
+            profile.get("schema_version") == spec.version
+            and profile.get("profile_id") == spec.profile_id
+        ):
+            return spec
+    raise QualificationContractError("unsupported qualification profile version/identity")
+
+
 def _error(findings: list[Finding], location: str, message: str) -> None:
     findings.append(Finding("ERROR", location, message))
 
@@ -683,7 +752,7 @@ def _must_equal(
     actual: Any, expected: Any, location: str, findings: list[Finding]
 ) -> None:
     if actual != expected:
-        _error(findings, location, "must match the canonical version-1 profile")
+        _error(findings, location, "must match the selected canonical qualification profile")
 
 
 def strict_json_loads(value: str | bytes) -> Any:
@@ -806,30 +875,35 @@ def _load_hash_bound_json(
 
 
 def validate_profile(profile: Mapping[str, Any]) -> ValidationResult:
-    """Validate the immutable semantic boundary of the v1 profile."""
+    """Validate the selected immutable qualification profile boundary."""
 
     findings: list[Finding] = []
+    try:
+        spec = qualification_spec(profile)
+    except QualificationContractError as exc:
+        _error(findings, "profile", str(exc))
+        return ValidationResult(tuple(findings), {"commands": 0})
     _exact_keys(profile, PROFILE_TOP_LEVEL_KEYS, "profile", findings)
     _must_equal(
         profile.get("schema_version"),
-        PROFILE_SCHEMA_VERSION,
+        spec.version,
         "profile.schema_version",
         findings,
     )
     _must_equal(profile.get("kind"), PROFILE_KIND, "profile.kind", findings)
-    _must_equal(profile.get("profile_id"), PROFILE_ID, "profile.profile_id", findings)
+    _must_equal(profile.get("profile_id"), spec.profile_id, "profile.profile_id", findings)
     _must_equal(
         profile.get("receipt_schema"),
-        EXPECTED_RECEIPT_SCHEMA,
+        spec.receipt_schema,
         "profile.receipt_schema",
         findings,
     )
     expected_sections = {
         "authority": EXPECTED_AUTHORITY,
-        "source_binding": EXPECTED_SOURCE_BINDING,
+        "source_binding": spec.source_binding,
         "environment": EXPECTED_ENVIRONMENT,
         "host_resources": EXPECTED_HOST_RESOURCES,
-        "execution": EXPECTED_EXECUTION,
+        "execution": spec.execution,
         "telemetry": EXPECTED_TELEMETRY,
         "artifacts": EXPECTED_ARTIFACTS,
         "operational_evidence": EXPECTED_OPERATIONAL_EVIDENCE,
@@ -861,6 +935,7 @@ def _validate_source_binding(
     value: Any,
     findings: list[Finding],
     *,
+    spec: QualificationSpec,
     allow_partial: bool,
 ) -> Mapping[str, Any] | None:
     source = _mapping(value, "receipt.source_binding", findings)
@@ -929,7 +1004,7 @@ def _validate_source_binding(
             "receipt.source_binding.observed_sha256",
             findings,
         )
-    required = set(EXPECTED_HASH_BINDINGS)
+    required = set(spec.hash_bindings)
     if expected is not None:
         _exact_keys(
             expected,
@@ -1272,10 +1347,12 @@ def _validate_steps(
     value: Any,
     findings: list[Finding],
     *,
+    spec: QualificationSpec,
     python_executable: str | None,
     host_memory_bytes: int | None,
     qualified: bool,
 ) -> list[Mapping[str, Any]]:
+    commands = spec.commands
     raw_steps = _list(value, "receipt.steps", findings)
     steps: list[Mapping[str, Any]] = []
     if len(raw_steps) > len(EXPECTED_SEQUENCE):
@@ -1291,9 +1368,9 @@ def _validate_steps(
             continue
         steps.append(step)
         _exact_keys(step, STEP_KEYS, location, findings)
-        if index >= len(EXPECTED_COMMANDS):
+        if index >= len(commands):
             continue
-        command = EXPECTED_COMMANDS[index]
+        command = commands[index]
         expected_step_id = command["step_id"]
         if step.get("step_id") != expected_step_id:
             _error(
@@ -1629,7 +1706,7 @@ def _validate_failure_evidence(
         _error(
             findings,
             f"{location}.retry_supported",
-            "qualification v1 terminal failures are not automatically retryable",
+            "qualification terminal failures are not automatically retryable",
         )
 
 
@@ -1825,6 +1902,7 @@ def _validate_bootstrap_receipt(
 
 def _validate_collection_provenance(
     *,
+    spec: QualificationSpec,
     repo_root: Path,
     reference: Mapping[str, Any],
     operational: Mapping[str, Any],
@@ -1873,12 +1951,16 @@ def _validate_collection_provenance(
         )
         return 0
     try:
-        workstation_profile = load_profile(repo_root)
+        workstation_profile = load_profile(repo_root, profile_ref=spec.workstation_profile_ref)
         attestation = validate_collection_attestation(
             repo_root=repo_root,
             profile=workstation_profile,
             attestation_path=attestation_path,
         )
+        if attestation.payload.get("schema_version") != (
+            f"wc.remote_compute_collection_attestation.v{spec.workstation_wire_version}"
+        ):
+            raise ValueError("collection attestation version does not match qualification profile")
     except (OSError, ValueError, RemoteComputeError) as exc:
         _error(
             findings,
@@ -1908,6 +1990,7 @@ def _validate_collection_provenance(
 def _validate_operational_receipt_bundle(
     receipt: Mapping[str, Any],
     *,
+    spec: QualificationSpec,
     repo_root: Path,
     findings: list[Finding],
 ) -> tuple[int, int, int]:
@@ -1941,7 +2024,7 @@ def _validate_operational_receipt_bundle(
     location = "operational_receipt"
     _exact_keys(operational, WORKSTATION_RECEIPT_KEYS, location, findings)
     scalar_bindings = {
-        "schema_version": WORKSTATION_RECEIPT_SCHEMA_VERSION,
+        "schema_version": f"wc.remote_compute_receipt.v{spec.workstation_wire_version}",
         "job_id": receipt.get("job_id"),
         "attempt_id": attempt_id,
         "qualification_replica": receipt.get("qualification_replica"),
@@ -2005,11 +2088,11 @@ def _validate_operational_receipt_bundle(
     if authority_hashes is not None:
         _exact_keys(
             authority_hashes,
-            set(EXPECTED_HASH_BINDINGS),
+            set(spec.hash_bindings),
             f"{location}.authority_hashes",
             findings,
         )
-        for key in EXPECTED_HASH_BINDINGS:
+        for key in spec.hash_bindings:
             _sha256(
                 authority_hashes.get(key),
                 f"{location}.authority_hashes.{key}",
@@ -2198,6 +2281,7 @@ def _validate_operational_receipt_bundle(
         )
 
     collection_count = _validate_collection_provenance(
+        spec=spec,
         repo_root=repo_root,
         reference=reference,
         operational=operational,
@@ -2238,15 +2322,18 @@ def validate_receipt(
     """Validate one RH remote execution qualification receipt."""
 
     findings = list(validate_profile(profile).findings)
+    if findings:
+        return ValidationResult(tuple(findings), {"steps": 0})
+    spec = qualification_spec(profile)
     _exact_keys(receipt, RECEIPT_TOP_LEVEL_KEYS, "receipt", findings)
     _must_equal(
         receipt.get("schema_version"),
-        RECEIPT_SCHEMA_VERSION,
+        spec.version,
         "receipt.schema_version",
         findings,
     )
     _must_equal(receipt.get("kind"), RECEIPT_KIND, "receipt.kind", findings)
-    _must_equal(receipt.get("profile_id"), PROFILE_ID, "receipt.profile_id", findings)
+    _must_equal(receipt.get("profile_id"), spec.profile_id, "receipt.profile_id", findings)
     _must_equal(receipt.get("purpose"), RECEIPT_PURPOSE, "receipt.purpose", findings)
 
     job_id = _string(receipt.get("job_id"), "receipt.job_id", findings)
@@ -2283,13 +2370,13 @@ def validate_receipt(
         _error(
             findings,
             "receipt.attempt",
-            "Workstation Control qualification v1 permits only attempt 1",
+            "Workstation Control qualification permits only attempt 1",
         )
     if receipt.get("retry_of") is not None:
         _error(
             findings,
             "receipt.retry_of",
-            "automatic retries are forbidden by qualification v1",
+            "automatic retries are forbidden by qualification",
         )
     _validate_operational_evidence(
         receipt.get("operational_evidence"),
@@ -2319,6 +2406,7 @@ def validate_receipt(
     _validate_source_binding(
         receipt.get("source_binding"),
         findings,
+        spec=spec,
         allow_partial=partial_failure,
     )
     environment = _validate_environment(
@@ -2338,7 +2426,7 @@ def validate_receipt(
             _error(
                 findings,
                 "receipt.execution.sharded",
-                "sharding is forbidden by the v1 qualification profile",
+                "sharding is forbidden by the qualification profile",
             )
         if execution.get("shard_count") != 1:
             _error(
@@ -2365,6 +2453,7 @@ def validate_receipt(
     steps = _validate_steps(
         receipt.get("steps"),
         findings,
+        spec=spec,
         python_executable=python_executable,
         host_memory_bytes=host_memory_bytes,
         qualified=qualified,
@@ -2442,12 +2531,17 @@ def validate_receipt_bundle(
 
     aggregate = validate_receipt(receipt, profile)
     findings = list(aggregate.findings)
+    try:
+        spec = qualification_spec(profile)
+    except QualificationContractError:
+        return aggregate
     (
         operational_count,
         bootstrap_count,
         collection_attestation_count,
     ) = _validate_operational_receipt_bundle(
         receipt,
+        spec=spec,
         repo_root=repo_root,
         findings=findings,
     )
@@ -2463,14 +2557,15 @@ def validate_receipt_bundle(
 
 
 def _infer_repo_root(profile_path: Path) -> Path | None:
-    expected = Path(
-        "systems/mathematical_research/contracts/"
-        "rh_remote_execution_qualification_profile.v1.json"
-    )
     resolved = profile_path.resolve()
-    for parent in resolved.parents:
-        if (parent / expected).resolve() == resolved:
-            return parent
+    for version in (1, 2):
+        expected = Path(
+            "systems/mathematical_research/contracts/"
+            f"rh_remote_execution_qualification_profile.v{version}.json"
+        )
+        for parent in resolved.parents:
+            if (parent / expected).resolve() == resolved:
+                return parent
     return None
 
 
@@ -2716,6 +2811,7 @@ def build_aggregate_receipt(
         profile_result.findings,
         context="invalid qualification profile",
     )
+    spec = qualification_spec(profile)
     operational, operational_sha256 = _load_unbound_repo_json(
         repo_root=repo_root,
         relative_path=operational_receipt_path,
@@ -2763,9 +2859,9 @@ def build_aggregate_receipt(
                 ),
             }
         aggregate = {
-            "schema_version": RECEIPT_SCHEMA_VERSION,
+            "schema_version": spec.version,
             "kind": RECEIPT_KIND,
-            "profile_id": PROFILE_ID,
+            "profile_id": spec.profile_id,
             "job_id": str(operational["job_id"]),
             "attempt_id": attempt_id,
             "qualification_replica": qualification_replica,
@@ -2844,9 +2940,10 @@ def build_aggregate_receipt(
 def _qualification_set_identity(
     replicas: Sequence[Mapping[str, Any]],
     common_binding: Mapping[str, Any],
+    spec: QualificationSpec,
 ) -> str:
     material = {
-        "profile_id": PROFILE_ID,
+        "profile_id": spec.profile_id,
         "replicas": replicas,
         "common_binding": common_binding,
     }
@@ -2959,6 +3056,7 @@ def build_qualification_set_receipt(
         profile_result.findings,
         context="invalid qualification profile",
     )
+    spec = qualification_spec(profile)
     if len(aggregate_receipt_paths) != 3:
         raise QualificationContractError(
             "qualification set requires exactly three aggregate receipts"
@@ -3026,12 +3124,13 @@ def build_qualification_set_receipt(
     set_id = _qualification_set_identity(
         replica_references,
         common_binding,
+        spec,
     )
     receipt = {
-        "schema_version": QUALIFICATION_SET_SCHEMA_VERSION,
+        "schema_version": spec.version,
         "kind": QUALIFICATION_SET_KIND,
         "set_id": set_id,
-        "profile_id": PROFILE_ID,
+        "profile_id": spec.profile_id,
         "status": QUALIFICATION_SET_STATUS,
         "qualification_complete": True,
         "replicas": replica_references,
@@ -3090,6 +3189,9 @@ def validate_qualification_set_receipt(
     """Validate a qualified set and every aggregate, operational, and bootstrap file."""
 
     findings = list(validate_profile(profile).findings)
+    if findings:
+        return ValidationResult(tuple(findings), {"replicas": 0})
+    spec = qualification_spec(profile)
     _exact_keys(
         receipt,
         QUALIFICATION_SET_TOP_LEVEL_KEYS,
@@ -3097,9 +3199,9 @@ def validate_qualification_set_receipt(
         findings,
     )
     expected_scalars = {
-        "schema_version": QUALIFICATION_SET_SCHEMA_VERSION,
+        "schema_version": spec.version,
         "kind": QUALIFICATION_SET_KIND,
-        "profile_id": PROFILE_ID,
+        "profile_id": spec.profile_id,
         "status": QUALIFICATION_SET_STATUS,
         "qualification_complete": True,
     }
@@ -3469,11 +3571,11 @@ def validate_qualification_set_receipt(
         if authority is not None:
             _exact_keys(
                 authority,
-                set(EXPECTED_HASH_BINDINGS),
+                set(spec.hash_bindings),
                 "qualification_set.common_binding.authority_hashes",
                 findings,
             )
-            for key in EXPECTED_HASH_BINDINGS:
+            for key in spec.hash_bindings:
                 _sha256(
                     authority.get(key),
                     (f"qualification_set.common_binding.authority_hashes.{key}"),
@@ -3665,6 +3767,7 @@ def validate_qualification_set_receipt(
         expected_set_id = _qualification_set_identity(
             replica_values,
             common,
+            spec,
         )
         if receipt.get("set_id") != expected_set_id:
             _error(
@@ -3681,6 +3784,24 @@ def validate_qualification_set_receipt(
             "bootstrap_receipts": len(chains),
         },
     )
+
+
+def qualification_artifact_profile_version(*, artifact_path: str, repo_root: Path) -> int:
+    """Select a historical/current reader from an exact canonical artifact identity."""
+
+    if AGGREGATE_RECEIPT_PATH_RE.fullmatch(artifact_path):
+        pattern, kind = AGGREGATE_RECEIPT_PATH_RE, RECEIPT_KIND
+    elif QUALIFICATION_SET_RECEIPT_PATH_RE.fullmatch(artifact_path):
+        pattern, kind = QUALIFICATION_SET_RECEIPT_PATH_RE, QUALIFICATION_SET_KIND
+    else:
+        raise QualificationContractError("must use a canonical qualification artifact path")
+    artifact, _ = _load_unbound_repo_json(
+        repo_root=repo_root, relative_path=artifact_path,
+        location="qualification_artifact.path", path_pattern=pattern,
+    )
+    if artifact.get("kind") != kind:
+        raise QualificationContractError("qualification artifact kind does not match its path")
+    return qualification_spec(artifact).version
 
 
 def validate_qualification_artifact_file(

@@ -1,4 +1,4 @@
-"""Read-only semantic validation for RH remote research verification v2.
+"""Read-only semantic validation for versioned RH research verification.
 
 Workstation Control owns execution, isolation, collection, and the structural
 JSON schemas.  This module supplies the independent Mathematical Research
@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Mapping
 
@@ -35,6 +36,7 @@ COLLECTION_ROLE = "workstation_control_validated_research_collection"
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 GIT_SHA1_RE = re.compile(r"^[0-9a-f]{40}$")
+GIT_OBJECT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 JOB_ID_RE = re.compile(r"^rcj-[0-9a-f]{20}$")
 ATTEMPT_ID_RE = re.compile(r"^rca-[0-9a-f]{20}$")
 
@@ -220,6 +222,123 @@ EXPECTED_EXECUTION = {
     "run_number_maximum": 999999,
     "jobs": EXPECTED_JOBS,
 }
+
+# Historical profiles remain interpretation formats, not executable fallbacks.
+# Keep their commands immutable while current evidence uses system-owned checks.
+PROFILE_WIRE_VERSIONS = {1: 2, 2: 3, 3: 4, 4: 7}
+STORE_JOBS = {
+    "rh_store_focused": (
+        "Run the fixed Mathematical Research Store repair regression suite.",
+        "store_focused", "RH-STORE-FOCUSED", 3600,
+    ),
+    "rh_store_retrieval_scale": (
+        "Run the opt-in native root6 public retrieval scale qualification.",
+        "store_retrieval_scale", "RH-STORE-RETRIEVAL-SCALE", 12600,
+    ),
+    "rh_store_sys_ci": (
+        "Run the canonical Mathematical Research SYS-CI target for the consolidated Store candidate.",
+        "store_sys_ci", "SYS-CI", 7200,
+    ),
+}
+SYSTEM_OPERATIONS = {
+    "rh_sys_ci": "software",
+    "rh_store_sys_ci": "software",
+    "rh_sys_full": "software-and-finite-checks",
+    "rh_store_focused": "store",
+    "rh_store_retrieval_scale": "store-retrieval-scale",
+}
+
+
+def profile_relative_path(version: int) -> str:
+    if type(version) is not int or version not in PROFILE_WIRE_VERSIONS:
+        raise ValueError("unsupported research-verification profile version")
+    return PROFILE_RELATIVE_PATH.replace(".v1.json", f".v{version}.json")
+
+
+def profile_version_for_receipt(receipt: Mapping[str, Any]) -> int:
+    """Select only a supported schema/ref pair, never an arbitrary input path."""
+
+    for version, wire in PROFILE_WIRE_VERSIONS.items():
+        if receipt.get("schema_version") == f"wc.remote_compute_receipt.v{wire}":
+            if receipt.get("research_profile_ref") == profile_relative_path(version):
+                return version
+            break
+    raise ValueError("unsupported or mismatched research receipt schema/profile")
+
+
+def expected_research_profile(version: int) -> dict[str, Any]:
+    """Return the Math-owned fixed interpretation contract for this version."""
+
+    profile_relative_path(version)  # Reject bools and unsupported versions.
+    jobs = deepcopy(EXPECTED_JOBS) if version in (1, 4) else {}
+    selectors = (
+        ("rh_store_focused",) if version == 2 else
+        ("rh_store_retrieval_scale", "rh_store_sys_ci") if version == 3 else
+        tuple(STORE_JOBS) if version == 4 else ()
+    )
+    for selector in selectors:
+        summary, step_id, target, timeout = STORE_JOBS[selector]
+        jobs[selector] = {
+            "summary": summary,
+            "steps": [{
+                "step_id": step_id,
+                "argv": ["{python}", "scripts/tools/run_verification.py",
+                         "--root", ".", "--system", "mathematical_research",
+                         "--target", target],
+                "timeout_seconds": timeout,
+                "semantic_stream": "full_step_output_v1",
+            }],
+            "network_access": "none",
+            "collect_paths": list(COLLECT_PATHS),
+        }
+    hashes = list(EXPECTED_HASH_BINDINGS)
+    outcomes = deepcopy(EXPECTED_OUTCOMES)
+    if version in (2, 3):
+        hashes = hashes[:9]
+        outcomes["failure_classes"].remove("diagnostic_regression")
+    if version == 4:
+        hashes.remove("verification_manifest")
+        hashes[hashes.index("verification_runner")] = "system_checks_runner"
+        index = hashes.index("system_checks_runner") + 1
+        hashes[index:index] = ["bounded_process_runner", "tool_handshake"]
+        for selector, operation in SYSTEM_OPERATIONS.items():
+            jobs[selector]["steps"][0]["argv"] = [
+                "{python}", "systems/mathematical_research/checks/run_system_checks.py",
+                "run", "--operation", operation,
+            ]
+            jobs[selector]["summary"] = (
+                f"Run Mathematical Research system-owned {operation} checks "
+                "as finite verification evidence."
+            )
+    source_binding = deepcopy(EXPECTED_SOURCE_BINDING)
+    source_binding["required_hash_bindings"] = hashes
+    if version == 4:
+        source_binding["allowed_source_modes"] = ["integrated-building", "candidate-qualification"]
+    environment_source = deepcopy(EXPECTED_ENVIRONMENT_SOURCE)
+    if version == 4:
+        environment_source["profile_path"] = environment_source["profile_path"].replace(".v1.json", ".v2.json")
+    wire = PROFILE_WIRE_VERSIONS[version]
+    return {
+        "schema_version": version,
+        "kind": PROFILE_KIND,
+        "profile_id": f"rh.remote_research_verification.v{version}",
+        **{key: value.replace(".v2.schema.json", f".v{wire}.schema.json")
+           for key, value in EXPECTED_SCHEMA_BINDINGS.items()},
+        "authority": deepcopy(EXPECTED_AUTHORITY),
+        "environment_source": environment_source,
+        "source_binding": source_binding,
+        "execution": {**EXPECTED_EXECUTION, "jobs": jobs},
+        "outcomes": outcomes,
+        "state_integrity": deepcopy(EXPECTED_STATE_INTEGRITY),
+        "proof_boundary": deepcopy(EXPECTED_PROOF_BOUNDARY),
+    }
+
+
+def _profile_version(profile: Mapping[str, Any]) -> int:
+    version = profile.get("schema_version")
+    return version if type(version) is int and version in PROFILE_WIRE_VERSIONS else 1
+
+
 PROFILE_TOP_LEVEL_KEYS = {
     "schema_version",
     "kind",
@@ -350,7 +469,7 @@ def _must_equal(
     actual: Any, expected: Any, location: str, findings: list[Finding]
 ) -> None:
     if actual != expected:
-        _error(findings, location, "does not match the immutable v1 contract")
+        _error(findings, location, "does not match the selected immutable contract")
 
 
 def _sha256(value: Any, location: str, findings: list[Finding]) -> str | None:
@@ -382,12 +501,63 @@ def canonical_profile_sha256(raw_bytes: bytes) -> str:
     return hashlib.sha256(raw_bytes).hexdigest()
 
 
-def selected_entry_sha256(selector: str) -> str:
-    """Return the immutable v1 digest for one fixed catalog entry."""
+def _validate_source_authority(
+    authority: Any, source_commit: Any, location: str, findings: list[Finding],
+) -> None:
+    """Interpret the bound source statement without claiming live Git checks."""
 
-    if selector not in EXPECTED_JOBS:
+    if authority == {"mode": "integrated-building"}:
+        return
+    value = _mapping(authority, location, findings)
+    if value is None:
+        return
+    _exact_keys(value, {"mode", "candidate"}, location, findings)
+    _must_equal(value.get("mode"), "candidate-qualification", f"{location}.mode", findings)
+    candidate = _mapping(value.get("candidate"), f"{location}.candidate", findings)
+    if candidate is None:
+        return
+    keys = {"schema", "repository", "binding_id", "owner_id", "generation",
+            "candidate_id", "commit", "tree", "parent", "selected_tree", "remote", "remote_ref"}
+    _exact_keys(candidate, keys, f"{location}.candidate", findings)
+    for key, expected in {
+        "schema": "wc.concurrent_candidate.v1", "remote": "origin",
+        "commit": source_commit,
+        "remote_ref": f"refs/heads/codex/candidates/{candidate.get('binding_id')}",
+    }.items():
+        _must_equal(candidate.get(key), expected, f"{location}.candidate.{key}", findings)
+    binding = candidate.get("binding_id")
+    if not isinstance(binding, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", binding) is None:
+        _error(findings, f"{location}.candidate.binding_id", "invalid binding identity")
+    owner = candidate.get("owner_id")
+    if (not isinstance(owner, str) or not owner or len(owner) > 512
+            or any(ord(character) < 32 for character in owner)):
+        _error(findings, f"{location}.candidate.owner_id", "invalid owner identity")
+    generation = candidate.get("generation")
+    if type(generation) is not int or generation < 1:
+        _error(findings, f"{location}.candidate.generation", "must be a positive integer")
+    for key in ("commit", "tree", "parent", "selected_tree"):
+        value = candidate.get(key)
+        if not isinstance(value, str) or not GIT_OBJECT_RE.fullmatch(value):
+            _error(findings, f"{location}.candidate.{key}", "invalid Git object identity")
+    for key in ("repository", "candidate_id"):
+        _sha256(candidate.get(key), f"{location}.candidate.{key}", findings)
+    try:
+        expected_digest = hashlib.sha256(_canonical_json_bytes(
+            {key: value for key, value in candidate.items() if key != "candidate_id"}
+        )).hexdigest()
+        _must_equal(candidate.get("candidate_id"), expected_digest,
+                    f"{location}.candidate.candidate_id", findings)
+    except (TypeError, ValueError):
+        _error(findings, f"{location}.candidate", "must be a canonical JSON descriptor")
+
+
+def selected_entry_sha256(selector: str, *, profile_version: int = 1) -> str:
+    """Return a fixed catalog entry digest; omitted version preserves v1 use."""
+
+    jobs = expected_research_profile(profile_version)["execution"]["jobs"]
+    if not isinstance(selector, str) or selector not in jobs:
         raise ValueError("unknown RH research-verification selector")
-    return hashlib.sha256(_canonical_json_bytes(EXPECTED_JOBS[selector])).hexdigest()
+    return hashlib.sha256(_canonical_json_bytes(jobs[selector])).hexdigest()
 
 
 def stable_research_identity(
@@ -396,14 +566,21 @@ def stable_research_identity(
     selector: str,
     source_commit: str,
     run_number: int,
+    profile_version: int = 1,
+    source_authority: Mapping[str, Any] | None = None,
 ) -> tuple[str, str]:
-    """Recompute the v2 identity without exposing an execution surface."""
+    """Recompute an evidence identity without exposing an execution surface."""
 
+    jobs = expected_research_profile(profile_version)["execution"]["jobs"]
+    commit_pattern = GIT_SHA1_RE if profile_version == 1 else GIT_OBJECT_RE
     if (
-        not SHA256_RE.fullmatch(research_profile_sha256)
+        not isinstance(research_profile_sha256, str)
+        or not SHA256_RE.fullmatch(research_profile_sha256)
         or research_profile_sha256 == "0" * 64
-        or selector not in EXPECTED_JOBS
-        or not GIT_SHA1_RE.fullmatch(source_commit)
+        or not isinstance(selector, str)
+        or selector not in jobs
+        or not isinstance(source_commit, str)
+        or not commit_pattern.fullmatch(source_commit)
         or isinstance(run_number, bool)
         or not isinstance(run_number, int)
         or not 1 <= run_number <= 999999
@@ -416,6 +593,14 @@ def stable_research_identity(
         "source_commit": source_commit,
         "run_number": run_number,
     }
+    if profile_version == 4:
+        findings: list[Finding] = []
+        _validate_source_authority(source_authority, source_commit, "source_authority", findings)
+        if findings:
+            raise ValueError("invalid source authority")
+        descriptor["source_authority"] = source_authority
+    elif source_authority is not None:
+        raise ValueError("historical research identities do not carry source authority")
     job_id = "rcj-" + hashlib.sha256(_canonical_json_bytes(descriptor)).hexdigest()[:20]
     attempt_id = "rca-" + hashlib.sha256(
         _canonical_json_bytes({"job_id": job_id, "attempt": 1})
@@ -428,28 +613,15 @@ def validate_research_profile(profile: Mapping[str, Any]) -> ValidationResult:
 
     findings: list[Finding] = []
     _exact_keys(profile, PROFILE_TOP_LEVEL_KEYS, "profile", findings)
-    _must_equal(
-        profile.get("schema_version"),
-        PROFILE_SCHEMA_VERSION,
-        "profile.schema_version",
-        findings,
-    )
-    _must_equal(profile.get("kind"), PROFILE_KIND, "profile.kind", findings)
-    _must_equal(profile.get("profile_id"), PROFILE_ID, "profile.profile_id", findings)
-    for key, expected in EXPECTED_SCHEMA_BINDINGS.items():
+    version = profile.get("schema_version")
+    try:
+        expected_profile = expected_research_profile(version)
+    except ValueError:
+        _error(findings, "profile.schema_version", "unsupported profile version")
+        return ValidationResult(tuple(findings), {"selectors": 0})
+    for key, expected in expected_profile.items():
         _must_equal(profile.get(key), expected, f"profile.{key}", findings)
-    sections = {
-        "authority": EXPECTED_AUTHORITY,
-        "environment_source": EXPECTED_ENVIRONMENT_SOURCE,
-        "source_binding": EXPECTED_SOURCE_BINDING,
-        "execution": EXPECTED_EXECUTION,
-        "outcomes": EXPECTED_OUTCOMES,
-        "state_integrity": EXPECTED_STATE_INTEGRITY,
-        "proof_boundary": EXPECTED_PROOF_BOUNDARY,
-    }
-    for key, expected in sections.items():
-        _must_equal(profile.get(key), expected, f"profile.{key}", findings)
-    return ValidationResult(tuple(findings), {"selectors": len(EXPECTED_JOBS)})
+    return ValidationResult(tuple(findings), {"selectors": len(expected_profile["execution"]["jobs"])})
 
 
 def _validate_status_pair(
@@ -457,8 +629,10 @@ def _validate_status_pair(
     transport_status: Any,
     location: str,
     findings: list[Finding],
+    *, profile_version: int = 1,
 ) -> None:
-    if status not in TERMINAL_STATUSES:
+    outcomes = expected_research_profile(profile_version)["outcomes"]
+    if not isinstance(status, str) or status not in {"passed", *outcomes["failure_classes"]}:
         _error(
             findings,
             f"{location}.status",
@@ -480,18 +654,21 @@ def _validate_identity(
     expected_profile_sha256: str,
     location: str,
     findings: list[Finding],
+    *, profile_version: int = 1,
 ) -> None:
     selector = payload.get("job_selector")
     source_commit = payload.get("source_commit")
     run_number = payload.get("run_number")
-    if selector not in EXPECTED_JOBS:
+    jobs = expected_research_profile(profile_version)["execution"]["jobs"]
+    if not isinstance(selector, str) or selector not in jobs:
         _error(findings, f"{location}.job_selector", "is not in the fixed catalog")
         return
-    if not isinstance(source_commit, str) or not GIT_SHA1_RE.fullmatch(source_commit):
+    commit_pattern = GIT_SHA1_RE if profile_version == 1 else GIT_OBJECT_RE
+    if not isinstance(source_commit, str) or not commit_pattern.fullmatch(source_commit):
         _error(
             findings,
             f"{location}.source_commit",
-            "must be a lowercase 40-character pushed Git commit",
+            "must be a lowercase pushed Git commit of the selected contract's length",
         )
         return
     if (
@@ -507,6 +684,8 @@ def _validate_identity(
             selector=selector,
             source_commit=source_commit,
             run_number=run_number,
+            profile_version=profile_version,
+            source_authority=payload.get("source_authority"),
         )
     except ValueError:
         _error(findings, location, "source-bound identity is malformed")
@@ -537,7 +716,8 @@ def _validate_reference(value: Any, location: str, findings: list[Finding]) -> N
 
 
 def _validate_receipt_step(
-    receipt: Mapping[str, Any], selector: str, findings: list[Finding]
+    receipt: Mapping[str, Any], selector: str, findings: list[Finding],
+    *, profile_version: int = 1,
 ) -> None:
     steps = receipt.get("steps")
     if not isinstance(steps, list):
@@ -553,7 +733,7 @@ def _validate_receipt_step(
     step = _mapping(steps[0], "receipt.steps[0]", findings)
     if step is None:
         return
-    expected = EXPECTED_JOBS[selector]["steps"][0]
+    expected = expected_research_profile(profile_version)["execution"]["jobs"][selector]["steps"][0]
     environment = receipt.get("environment")
     python_executable = (
         environment.get("python_executable")
@@ -588,18 +768,23 @@ def validate_research_receipt(
     *,
     expected_research_profile_sha256: str,
 ) -> ValidationResult:
-    """Validate Math-facing semantics of one Workstation v2 receipt."""
+    """Validate Math-facing semantics with an exact supported profile/wire pair."""
 
     findings = list(validate_research_profile(profile).findings)
+    version = _profile_version(profile)
+    expected_profile = expected_research_profile(version)
+    jobs = expected_profile["execution"]["jobs"]
+    hash_bindings = expected_profile["source_binding"]["required_hash_bindings"]
+    extra_keys = {"source_authority"} if version == 4 else set()
     _sha256(
         expected_research_profile_sha256,
         "expected_research_profile_sha256",
         findings,
     )
-    _exact_keys(receipt, RECEIPT_TOP_LEVEL_KEYS, "receipt", findings)
+    _exact_keys(receipt, RECEIPT_TOP_LEVEL_KEYS | extra_keys, "receipt", findings)
     _must_equal(
         receipt.get("schema_version"),
-        RECEIPT_SCHEMA_VERSION,
+        f"wc.remote_compute_receipt.v{PROFILE_WIRE_VERSIONS[version]}",
         "receipt.schema_version",
         findings,
     )
@@ -607,7 +792,7 @@ def validate_research_receipt(
     _must_equal(receipt.get("profile_id"), HOST_PROFILE_ID, "receipt.profile_id", findings)
     _must_equal(
         receipt.get("research_profile_ref"),
-        PROFILE_RELATIVE_PATH,
+        profile_relative_path(version),
         "receipt.research_profile_ref",
         findings,
     )
@@ -618,10 +803,10 @@ def validate_research_receipt(
         findings,
     )
     selector = receipt.get("job_selector")
-    if selector in EXPECTED_JOBS:
+    if isinstance(selector, str) and selector in jobs:
         _must_equal(
             receipt.get("selected_entry_sha256"),
-            selected_entry_sha256(selector),
+            selected_entry_sha256(selector, profile_version=version),
             "receipt.selected_entry_sha256",
             findings,
         )
@@ -658,11 +843,11 @@ def validate_research_receipt(
     if authority_hashes is not None:
         _exact_keys(
             authority_hashes,
-            set(EXPECTED_HASH_BINDINGS),
+            set(hash_bindings),
             "receipt.authority_hashes",
             findings,
         )
-        for key in EXPECTED_HASH_BINDINGS:
+        for key in hash_bindings:
             _sha256(
                 authority_hashes.get(key),
                 f"receipt.authority_hashes.{key}",
@@ -685,10 +870,15 @@ def validate_research_receipt(
         receipt.get("transport_terminal_status"),
         "receipt",
         findings,
+        profile_version=version,
     )
-    _validate_identity(receipt, expected_research_profile_sha256, "receipt", findings)
-    if selector in EXPECTED_JOBS:
-        _validate_receipt_step(receipt, selector, findings)
+    if version == 4:
+        _validate_source_authority(receipt.get("source_authority"), receipt.get("source_commit"),
+                                   "receipt.source_authority", findings)
+    _validate_identity(receipt, expected_research_profile_sha256, "receipt", findings,
+                       profile_version=version)
+    if isinstance(selector, str) and selector in jobs:
+        _validate_receipt_step(receipt, selector, findings, profile_version=version)
     if receipt.get("status") == "passed":
         _must_equal(receipt.get("exit_code"), 0, "receipt.exit_code", findings)
         _must_equal(receipt.get("timed_out"), False, "receipt.timed_out", findings)
@@ -724,10 +914,12 @@ def validate_research_collection(
             expected_research_profile_sha256=expected_research_profile_sha256,
         ).findings
     )
-    _exact_keys(collection, COLLECTION_TOP_LEVEL_KEYS, "collection", findings)
+    version = _profile_version(profile)
+    extra_keys = {"source_authority"} if version == 4 else set()
+    _exact_keys(collection, COLLECTION_TOP_LEVEL_KEYS | extra_keys, "collection", findings)
     _must_equal(
         collection.get("schema_version"),
-        COLLECTION_SCHEMA_VERSION,
+        f"wc.remote_compute_collection_attestation.v{PROFILE_WIRE_VERSIONS[version]}",
         "collection.schema_version",
         findings,
     )
@@ -764,13 +956,20 @@ def validate_research_collection(
         collection.get("transport_terminal_status"),
         "collection",
         findings,
+        profile_version=version,
     )
     _validate_identity(
         collection,
         expected_research_profile_sha256,
         "collection",
         findings,
+        profile_version=version,
     )
+    if version == 4:
+        _validate_source_authority(collection.get("source_authority"), collection.get("source_commit"),
+                                   "collection.source_authority", findings)
+        _must_equal(collection.get("source_authority"), receipt.get("source_authority"),
+                    "collection.source_authority", findings)
     for key in ("profile_sha256", "research_profile_sha256", "selected_entry_sha256"):
         _sha256(collection.get(key), f"collection.{key}", findings)
     for key in (
