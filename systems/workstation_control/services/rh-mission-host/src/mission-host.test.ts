@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import {
   GoalEpochCancelledError,
@@ -238,12 +238,19 @@ function writeDeterministicFormalMissionBridge(scriptPath: string): void {
 }
 
 type PreservedRehearsalDescriptor = Readonly<{
-  schema_version: 'workstation_control.rh_mission_preserved_rehearsal.v1'
+  schema_version: 'workstation_control.rh_mission_preserved_rehearsal.v1' | 'workstation_control.rh_mission_preserved_rehearsal.v2'
   source_backup_root: string
   scratch_parent: string
   python_path: string
   codex_cli_path: string
   release_sha: string
+  harness_release_sha?: string
+  runtime_release_sha?: string
+  runtime_release_root?: string
+  oracle_backup_root?: string
+  oracle_backup_id?: string
+  oracle_manifest_sha256?: string
+  oracle_database_sha256?: string
   project_id: string
   mission_id: string
   backup_manifest_sha256: string
@@ -260,6 +267,7 @@ type PreservedRehearsalDescriptor = Readonly<{
 function readPreservedRehearsalDescriptor(filePath: string): PreservedRehearsalDescriptor {
   assert.equal(path.isAbsolute(filePath), true)
   const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as JsonObject
+  const prepared = parsed.schema_version === 'workstation_control.rh_mission_preserved_rehearsal.v2'
   assert.deepEqual(Object.keys(parsed).sort(), [
     'backup_manifest_sha256',
     'checkpoint_id',
@@ -278,8 +286,19 @@ function readPreservedRehearsalDescriptor(filePath: string): PreservedRehearsalD
     'strategy_handle',
     'strategy_payload_sha256',
     'transition_head_digest',
+    ...(prepared ? ['harness_release_sha', 'runtime_release_sha', 'runtime_release_root',
+      'oracle_backup_root', 'oracle_backup_id', 'oracle_manifest_sha256', 'oracle_database_sha256'] : []),
   ].sort())
-  assert.equal(parsed.schema_version, 'workstation_control.rh_mission_preserved_rehearsal.v1')
+  assert.ok(prepared || parsed.schema_version === 'workstation_control.rh_mission_preserved_rehearsal.v1')
+  if (prepared) {
+    for (const field of ['harness_release_sha', 'runtime_release_sha']) assert.match(String(parsed[field]), /^[0-9a-f]{40}$/)
+    for (const field of ['oracle_manifest_sha256', 'oracle_database_sha256']) assert.match(String(parsed[field]), /^[0-9a-f]{64}$/)
+    for (const field of ['runtime_release_root', 'oracle_backup_root']) assert.equal(path.isAbsolute(String(parsed[field])), true)
+    assert.equal(parsed.release_sha, parsed.runtime_release_sha)
+    assert.equal(path.basename(String(parsed.runtime_release_root)), parsed.runtime_release_sha)
+    assert.equal(path.basename(String(parsed.oracle_backup_root)), parsed.oracle_backup_id)
+    assert.notEqual(parsed.oracle_backup_root, parsed.source_backup_root)
+  }
   for (const field of [
     'source_backup_root', 'scratch_parent', 'python_path', 'codex_cli_path',
   ] as const) {
@@ -303,6 +322,29 @@ function readPreservedRehearsalDescriptor(filePath: string): PreservedRehearsalD
   }
   assert.match(String(parsed.mission_id), /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/)
   return parsed as PreservedRehearsalDescriptor
+}
+
+function runPreservedAcceptanceHelper(
+  descriptor: PreservedRehearsalDescriptor, workspaceRoot: string, oracle?: JsonObject,
+): JsonObject {
+  const code = [
+    'import json,sys', 'from pathlib import Path', 'repo=Path(sys.argv[1])',
+    'core=repo/"systems/mathematical_research/packages/research_core"',
+    'sys.path[:0]=[str(core/"tests"),str(core),str(repo/"systems/workstation_control/packages")]',
+    'from test_mission_observation import prepare_preserved_rehearsal_oracle,verify_preserved_rehearsal_reads',
+    'envelope=json.loads(sys.stdin.read()); request=envelope["request"]',
+    'result=prepare_preserved_rehearsal_oracle(request) if envelope["oracle"] is None else verify_preserved_rehearsal_reads(request,sys.argv[2],envelope["oracle"])',
+    'print(json.dumps(result,sort_keys=True))',
+  ].join('\n')
+  const result = spawnSync(descriptor.python_path, ['-c', code, SOURCE_REPO_ROOT, workspaceRoot], {
+    cwd: SOURCE_REPO_ROOT, encoding: 'utf8', windowsHide: true, maxBuffer: Number.MAX_SAFE_INTEGER,
+    input: JSON.stringify({ request: descriptor, oracle: oracle ?? null }),
+    env: { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8', PYTHONDONTWRITEBYTECODE: '1' },
+  })
+  // The enclosing staging operation owns lifetime/cancellation. No inner
+  // five-minute deadline can turn a healthy large-data acceptance into failure.
+  assert.equal(result.status, 0, 'preserved acceptance helper failed')
+  return JSON.parse(result.stdout) as JsonObject
 }
 
 function runPreservedRehearsalPython(
@@ -329,7 +371,8 @@ function runPreservedRehearsalPython(
         'assert parent.is_dir() and source != parent',
         'assert source not in parent.parents and parent not in source.parents',
         'assert target.parents[3]==parent and not target.exists()',
-        'report=import_portable_backup_to_staging(backup_directory=source,target_root=target,installed_release_root=repo,installed_release_sha=request["release_sha"],mission_id=request["mission_id"],expected_backup_id=source.name,expected_manifest_sha256=request["backup_manifest_sha256"])',
+        'runtime=Path(request.get("runtime_release_root",str(repo)))',
+        'report=import_portable_backup_to_staging(backup_directory=source,target_root=target,installed_release_root=runtime,installed_release_sha=request["release_sha"],mission_id=request["mission_id"],expected_backup_id=source.name,expected_manifest_sha256=request["backup_manifest_sha256"])',
         'assert report.source_manifest_sha256==request["backup_manifest_sha256"]',
         'assert report.source_database_sha256==request["database_sha256"]',
         'assert report.project_id==request["project_id"]',
@@ -350,7 +393,7 @@ function runPreservedRehearsalPython(
         'assert report.writer_owner==owner and report.writer_lifecycle=="quiesced"',
         'lease=store.claim_writer(owner=owner,creation_basis="test-only preserved-research rehearsal",expected_project_commit=int(metadata["current_project_commit"]),expected_root_digest=str(metadata["current_root_digest"]),expected_canonical_authority_digest=str(metadata["canonical_authority_digest"]),expected_current_epoch=None)',
         'store.verify_integrity()',
-        'interface=MissionInterface.open(target,request["project_id"],request["mission_id"],canonical_repo_root=repo)',
+        'interface=MissionInterface.open(target,request["project_id"],request["mission_id"],canonical_repo_root=runtime)',
         'snapshot=interface.host_snapshot()',
         'strategy=snapshot["current_state"]["strategy"]["reference"]',
         'checkpoint=snapshot["current_state"]["checkpoint"]["reference"]',
@@ -372,7 +415,7 @@ function runPreservedRehearsalPython(
         'from research_core.workspace_recovery import verify_portable_backup_set',
         'source=Path(request["source_backup_root"]).resolve(strict=True)',
         'report=verify_portable_backup_set(source)',
-        'interface=MissionInterface.open(target,request["project_id"],request["mission_id"],canonical_repo_root=repo)',
+        'interface=MissionInterface.open(target,request["project_id"],request["mission_id"],canonical_repo_root=Path(request.get("runtime_release_root",str(repo))))',
         'store=interface._store',
         'store.verify_integrity()',
         'snapshot=interface.host_snapshot()',
@@ -389,7 +432,7 @@ function runPreservedRehearsalPython(
       cwd: SOURCE_REPO_ROOT,
       encoding: 'utf8',
       windowsHide: true,
-      timeout: 300_000,
+      ...(descriptor.schema_version.endsWith('.v1') ? { timeout: 300_000 } : {}),
       killSignal: 'SIGTERM',
       env: {
         PATH: '/usr/bin:/bin', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8',
@@ -431,9 +474,9 @@ async function holdPublicCheckpointSourcePreflight(
     ' if not held:',
     '  held=True',
     '  ready.write_text("ready\\n",encoding="utf-8")',
-    '  deadline=time.monotonic()+30',
+    '  deadline=None if sys.argv[7]=="held_operation" else time.monotonic()+30',
     '  while not release.exists():',
-    '   if time.monotonic()>=deadline: raise TimeoutError("checkpoint-source contention release timed out")',
+    '   if deadline is not None and time.monotonic()>=deadline: raise TimeoutError("checkpoint-source contention release timed out")',
     '   time.sleep(0.02)',
     ' return original(connection)',
     'with patch.object(store,"_metadata",side_effect=hold):',
@@ -441,8 +484,8 @@ async function holdPublicCheckpointSourcePreflight(
   ].join('\n')
   const child = spawn(
     descriptor.python_path,
-    ['-c', code, SOURCE_REPO_ROOT, workspaceRoot, descriptor.project_id,
-      descriptor.mission_id, ready, release],
+    ['-c', code, descriptor.runtime_release_root ?? SOURCE_REPO_ROOT, workspaceRoot, descriptor.project_id,
+      descriptor.mission_id, ready, release, descriptor.schema_version.endsWith('.v2') ? 'held_operation' : 'legacy'],
     {
       cwd: SOURCE_REPO_ROOT,
       windowsHide: true,
@@ -583,6 +626,8 @@ type EpochScenario =
       contextId: string
       expectedStrategyHandle: string
       acquireCheckpointSourceContention: () => Promise<() => Promise<void>>
+      acceptanceOracle?: JsonObject
+      measurements?: { label: string; milliseconds: number }[]
     }>
   | Readonly<{
       kind: 'recovery'
@@ -4328,7 +4373,14 @@ class ScriptedBoundary {
       return
     }
     if (this.scenario.kind === 'preserved_checkpoint_rehearsal') {
-      const oriented = await this.requireSuccessfulToolCall(
+      const scenario = this.scenario
+      const measured = async (label: string, call: any): Promise<any> => {
+        const started = performance.now()
+        const result = await this.requireSuccessfulToolCall(call)
+        scenario.measurements?.push({ label, milliseconds: performance.now() - started })
+        return result
+      }
+      const oriented = await measured('host_orient',
         this.toolCall('rh_mission', { operation: 'orient', input: {} }, 'preserved-orient'),
       )
       const orientationEnvelope = JSON.parse(
@@ -4341,7 +4393,7 @@ class ScriptedBoundary {
       const currentStrategyId = this.scenario.expectedStrategyHandle.replace(/@[1-9][0-9]*$/, '')
       assert.notEqual(currentStrategyId, this.scenario.expectedStrategyHandle)
 
-      const retrievedStrategy = await this.requireSuccessfulToolCall(
+      const retrievedStrategy = await measured('host_strategy_read',
         this.toolCall('rh_mission', {
           operation: 'retrieve',
           input: {
@@ -4373,7 +4425,49 @@ class ScriptedBoundary {
         },
       )
 
-      const recorded = await this.requireSuccessfulToolCall(
+      if (scenario.acceptanceOracle) {
+        const search = scenario.acceptanceOracle.search as JsonObject
+        const query = async (label: string, input: JsonObject): Promise<JsonObject> => {
+          const response = await measured(label, this.toolCall('rh_mission', {
+            operation: 'retrieve', input: { mode: 'search', purpose: 'Disposable real-data acceptance of exact indexed discovery.',
+              kinds: ['evidence'], fields: ['id'], page_size: 1, ...input },
+          }, label))
+          return (JSON.parse(response.contentItems[0]?.text ?? '{}') as JsonObject).result as JsonObject
+        }
+        const known = await query('search_known_page', { query: search.known_query })
+        assert.equal(known.state, 'present')
+        assert.deepEqual((known.items as JsonObject[]).map((item) => item.id), search.known_ids)
+        assert.equal(known.next_cursor !== null, search.known_has_more)
+        const absent = await query('search_absent_page', { query: search.absent_query })
+        assert.equal(absent.state, 'none')
+        assert.deepEqual(absent.items, [])
+        assert.equal(absent.next_cursor, null)
+        const content = await query('search_content_known_page', { query: search.content_query, fields: ['content'] })
+        assert.equal(content.state, 'present')
+        assert.deepEqual((content.items as JsonObject[]).map((item) => item.id), search.content_ids)
+        assert.equal(content.next_cursor !== null, search.content_has_more)
+        const absentContent = await query('search_content_absent_page', { query: search.content_absent_query, fields: ['content'] })
+        assert.equal(absentContent.state, 'none')
+        assert.deepEqual(absentContent.items, [])
+        assert.equal(absentContent.next_cursor, null)
+        const first = await query('search_first_page', { query: search.page_query })
+        assert.equal(first.state, 'present')
+        assert.deepEqual((first.items as JsonObject[]).map((item) => item.id), [(search.page_ids as string[])[0]])
+        assert.equal(typeof first.next_cursor, 'string')
+        const second = await query('search_continuation_page', { query: search.page_query, cursor: first.next_cursor })
+        assert.equal(second.state, 'present')
+        assert.deepEqual((second.items as JsonObject[]).map((item) => item.id), [(search.page_ids as string[])[1]])
+        assert.equal(second.next_cursor !== null, (search.page_has_more as boolean[])[1])
+        const historical = scenario.acceptanceOracle.history as JsonObject
+        const response = await measured('host_history_read', this.toolCall('rh_mission', {
+          operation: 'retrieve', input: { mode: 'read', purpose: 'Read the exact source-oracle historical Strategy revision.', ids: [historical.handle] },
+        }, 'preserved-history'))
+        const items = ((JSON.parse(response.contentItems[0]?.text ?? '{}') as JsonObject).result as JsonObject).items as JsonObject[]
+        assert.equal(items[0]?.status, 'readable')
+        assert.equal(items[0]?.id, historical.handle)
+      }
+
+      const recorded = await measured('host_context_create',
         this.toolCall('rh_mission', {
           operation: 'record_context',
           input: {
@@ -4396,7 +4490,7 @@ class ScriptedBoundary {
       const contextRevision = Number((recordedEnvelope.result as JsonObject).revision)
       assert.equal(contextHandle, this.scenario.contextId)
       assert.equal(Number.isSafeInteger(contextRevision) && contextRevision >= 1, true)
-      const retrievedContext = await this.requireSuccessfulToolCall(
+      const retrievedContext = await measured('host_context_read',
         this.toolCall('rh_mission', {
           operation: 'retrieve',
           input: {
@@ -4428,9 +4522,34 @@ class ScriptedBoundary {
         },
       )
 
+      if (scenario.acceptanceOracle) {
+        const revision = await measured('host_context_revise', this.toolCall('rh_mission', {
+          operation: 'record_context', input: {
+            context_id: scenario.contextId,
+            subject: 'Disposable operational rehearsal revision two',
+            question: 'Does an operational Context revision preserve its exact prior revision?',
+            material: [{ id: currentStrategyId, why: 'Preserve the same exact owner-authored Strategy without authoring science.' }],
+            known_omissions: ['Operational test data only; no scientific Context binding or mathematical claim.'],
+            restricted_uses: ['Disposable derivative acceptance only.'],
+            restrictions: ['Mutate only the disposable copied workspace.'], dependencies: [],
+          },
+        }, 'preserved-context-revision'))
+        const revised = (JSON.parse(revision.contentItems[0]?.text ?? '{}') as JsonObject).result as JsonObject
+        assert.equal(revised.revision, contextRevision + 1)
+        const response = await measured('host_context_revision_read', this.toolCall('rh_mission', {
+          operation: 'retrieve', input: { mode: 'read', purpose: 'Read both operational Context revisions without head substitution.',
+            ids: [`${contextHandle}@${contextRevision}`, `${contextHandle}@${contextRevision + 1}`] },
+        }, 'preserved-context-revisions'))
+        const items = ((JSON.parse(response.contentItems[0]?.text ?? '{}') as JsonObject).result as JsonObject).items as JsonObject[]
+        assert.deepEqual(items.map((item) => item.id), [`${contextHandle}@${contextRevision}`, `${contextHandle}@${contextRevision + 1}`])
+        assert.ok(items[0]?.readable_content === retrievedContextItems[0]?.readable_content, 'prior operational Context revision changed')
+        assert.ok(items[1]?.readable_content !== items[0]?.readable_content, 'operational Context revision did not change')
+        assert.ok(String(items[1]?.readable_content).includes('Disposable operational rehearsal revision two'))
+      }
+
       const releaseContention = await this.scenario.acquireCheckpointSourceContention()
       try {
-        await this.requireSuccessfulToolCall(
+        await measured('host_checkpoint',
           this.toolCall('rh_mission', { operation: 'checkpoint', input: {} }, 'checkpoint'),
         )
       } finally {
@@ -8125,14 +8244,23 @@ test(
     const descriptor = readPreservedRehearsalDescriptor(
       PRESERVED_REHEARSAL_DESCRIPTOR_PATH,
     )
-    assert.equal(SOURCE_REPO_ROOT.endsWith(descriptor.release_sha), true)
+    const preparedAcceptance = descriptor.schema_version.endsWith('.v2')
+    assert.equal(SOURCE_REPO_ROOT.endsWith(descriptor.harness_release_sha ?? descriptor.release_sha), true)
+    const runtimeRoot = fs.realpathSync.native(descriptor.runtime_release_root ?? SOURCE_REPO_ROOT)
+    assert.equal(path.basename(runtimeRoot), descriptor.runtime_release_sha ?? descriptor.release_sha)
+    const runtimeDist = path.join(runtimeRoot, 'systems/workstation_control/services/rh-mission-host/dist')
+    // The current test is only an orchestrator. All Host, bridge, state and
+    // observer implementations below come from the preserved runtime release.
+    const runtimeHost: typeof import('./mission-host.js') = await import(pathToFileURL(path.join(runtimeDist, 'mission-host.js')).href)
+    const runtimeBridge: typeof import('./mission-bridge.js') = await import(pathToFileURL(path.join(runtimeDist, 'mission-bridge.js')).href)
+    const runtimeObserver: typeof import('./execution-observer.js') = await import(pathToFileURL(path.join(runtimeDist, 'execution-observer.js')).href)
     const sourceBackupRoot = fs.realpathSync.native(descriptor.source_backup_root)
     const scratchParent = fs.realpathSync.native(descriptor.scratch_parent)
     assert.notEqual(sourceBackupRoot, scratchParent)
     assert.equal(sourceBackupRoot.startsWith(`${scratchParent}${path.sep}`), false)
     assert.equal(scratchParent.startsWith(`${sourceBackupRoot}${path.sep}`), false)
     const releaseRecord = JSON.parse(fs.readFileSync(
-      path.join(SOURCE_REPO_ROOT, '.vector-mosaic-rh-mission-release.json'),
+      path.join(runtimeRoot, '.vector-mosaic-rh-mission-release.json'),
       'utf8',
     )) as JsonObject
     assert.equal(releaseRecord.release_sha, descriptor.release_sha)
@@ -8144,6 +8272,8 @@ test(
     const workspaceRoot = path.join(
       rehearsalRoot, 'research-staging', 'workspaces', descriptor.mission_id,
     )
+    const measurements: { label: string; milliseconds: number }[] = []
+    const acceptanceOracle = preparedAcceptance ? runPreservedAcceptanceHelper(descriptor, workspaceRoot) : undefined
     let prepared: JsonObject | null = null
     let contentionAcquire: (() => Promise<() => Promise<void>>) | null = null
     const harness = await createHarness([
@@ -8151,6 +8281,8 @@ test(
         kind: 'preserved_checkpoint_rehearsal',
         contextId,
         expectedStrategyHandle: descriptor.strategy_handle,
+        acceptanceOracle,
+        measurements,
         acquireCheckpointSourceContention: async () => {
           assert.ok(contentionAcquire)
           return contentionAcquire()
@@ -8189,13 +8321,13 @@ test(
 
       const config: MissionHostConfig = {
         ...harness.config,
-        repoRoot: SOURCE_REPO_ROOT,
+        repoRoot: runtimeRoot,
         releaseSha: descriptor.release_sha,
         missionWorkspaceRoot: workspaceRoot,
         pythonPath: descriptor.python_path,
         codexCliPath: descriptor.codex_cli_path,
-        missionScriptPath: path.join(SOURCE_REPO_ROOT, 'scripts', 'tools', 'rh_mission.py'),
-        modelCatalogPath: path.join(SOURCE_REPO_ROOT, PINNED_MODEL_CATALOG_RELATIVE_PATH),
+        missionScriptPath: path.join(runtimeRoot, 'scripts', 'tools', 'rh_mission.py'),
+        modelCatalogPath: path.join(runtimeRoot, PINNED_MODEL_CATALOG_RELATIVE_PATH),
         projectId: descriptor.project_id,
         missionId: descriptor.mission_id,
       }
@@ -8204,7 +8336,7 @@ test(
         workspaceRoot,
         harness.root,
       )
-      const bridge = new PythonMissionBridge(config)
+      const bridge = new runtimeBridge.PythonMissionBridge(config)
       const checkpointWarnings: CheckpointSourceFailureWarning[] = []
       const executeSemanticOperation = bridge.executeSemanticOperation.bind(bridge)
       bridge.executeSemanticOperation = async (
@@ -8223,11 +8355,11 @@ test(
           return warningObserver?.(warning)
         },
       )
-      observer = new MissionExecutionObserver(config, {
+      observer = new runtimeObserver.MissionExecutionObserver(config, {
         incarnation: 'preserved-checkpoint-contention-rehearsal',
         limits: { diskReserveBytes: 0, flushMilliseconds: 60_000 },
       })
-      const store = new JsonMissionHostStateStore(config)
+      const store = new runtimeHost.JsonMissionHostStateStore(config)
       const beforeReconstruction = await bridge.reconstruct()
       const beforeSnapshot = await bridge.hostSnapshot()
       assert.equal(beforeReconstruction.project_id, descriptor.project_id)
@@ -8250,7 +8382,8 @@ test(
         descriptor.strategy_handle,
       )
 
-      const host = new MissionHost(
+      const readProof = acceptanceOracle ? runPreservedAcceptanceHelper(descriptor, workspaceRoot, acceptanceOracle) : null
+      const host = new runtimeHost.MissionHost(
         config,
         () => bridge,
         harness.boundaryFactory,
@@ -8277,7 +8410,10 @@ test(
       ])
       assert.deepEqual(
         checkpointBoundary.rootToolResultPayloads.map((payload) => payload.operation),
-        ['orient', 'retrieve', 'record_context', 'retrieve', 'checkpoint'],
+        preparedAcceptance
+          ? ['orient', 'retrieve', 'retrieve', 'retrieve', 'retrieve', 'retrieve', 'retrieve', 'retrieve', 'retrieve',
+            'record_context', 'retrieve', 'record_context', 'retrieve', 'checkpoint']
+          : ['orient', 'retrieve', 'record_context', 'retrieve', 'checkpoint'],
       )
       assert.equal(
         checkpointBoundary.rootToolResultPayloads.some(
@@ -8333,6 +8469,33 @@ test(
       )
       assert.equal(readback.source_manifest_sha256, descriptor.backup_manifest_sha256)
       assert.equal(readback.source_database_sha256, descriptor.database_sha256)
+      if (preparedAcceptance) {
+        assert.equal(readProof?.history, true)
+        assert.equal(readProof?.evidence_sources, true)
+        let peakBytes: number | null = null
+        try {
+          const group = fs.readFileSync('/proc/self/cgroup', 'utf8').split('\n').find((line) => line.startsWith('0::'))?.slice(3)
+          assert.ok(group && group.startsWith('/') && !group.split('/').includes('..'))
+          const value = Number(fs.readFileSync(path.join('/sys/fs/cgroup', group, 'memory.peak'), 'utf8').trim())
+          if (Number.isSafeInteger(value) && value >= 0) peakBytes = value
+        } catch { /* Unavailable is not zero or a memory qualification. */ }
+        t.diagnostic('PRESERVED_REHEARSAL_ACCEPTANCE=' + JSON.stringify({
+          schema: 'workstation_control.rh_preserved_acceptance.v1',
+          harness_release_sha: descriptor.harness_release_sha,
+          runtime_release_sha: descriptor.runtime_release_sha,
+          oracle_manifest_sha256: descriptor.oracle_manifest_sha256,
+          target_manifest_sha256: descriptor.backup_manifest_sha256,
+          checks: { search: true, history: true, evidence_sources: true, context_revisions: true },
+          measurements: [...measurements.map(({ label, milliseconds }) => ({
+            label, count: 1, total_milliseconds: milliseconds, max_milliseconds: milliseconds,
+            buckets: { le_2000: Number(milliseconds <= 2000),
+              gt_2000_le_5000: Number(milliseconds > 2000 && milliseconds <= 5000),
+              gt_5000_lt_10000: Number(milliseconds > 5000 && milliseconds < 10000),
+              ge_10000: Number(milliseconds >= 10000) },
+          })), ...(readProof?.measurements as JsonObject[])],
+          memory: { scope: 'operation_cgroup_lifetime', peak_bytes: peakBytes },
+        }))
+      }
       await fs.promises.rm(rehearsalRoot, { recursive: true })
       rehearsalSucceeded = true
     } finally {

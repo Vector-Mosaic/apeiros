@@ -1267,7 +1267,8 @@ class RhMissionCliTests(unittest.TestCase):
 
             if inspect_prepared:
                 from rh_mission_host_control.templates import asr0a_contract as framing
-                selected = {key: first[key] for key in framing.PREPARED_REQUEST_FIELDS}
+                selected = {key: first[key] for key in framing.PREPARED_REQUEST_FIELDS if key != "inspection_release_sha"}
+                selected["inspection_release_sha"] = target_release_sha
                 inspect_path = fixture.root / "prepared-target-inspect.json"
                 inspect_request = {"schema_version": framing.PREPARED_OWNER_REQUEST_SCHEMA, "request": selected}
                 inspect_path.write_text(json.dumps(inspect_request), encoding="utf-8")
@@ -1290,7 +1291,7 @@ class RhMissionCliTests(unittest.TestCase):
                     patch.object(TOOL, "_publish_store_root6_exchange", side_effect=AssertionError("must not publish")),
                 ):
                     inspected = TOOL._run_owner_inspect_prepared_target(SimpleNamespace(request=str(inspect_path)), options)
-                    self.assertEqual(inspected["schema_version"], "mathematical_research.prepared_target_owner.v2")
+                    self.assertEqual(inspected["schema_version"], "mathematical_research.prepared_target_owner.v3")
                     self.assertEqual(inspected, TOOL._run_owner_inspect_prepared_target(SimpleNamespace(request=str(inspect_path)), options))
                     self.assertEqual(inspected["request"], selected)
                     self.assertEqual(inspected["portable"]["manifest_sha256"], first["target_backup_manifest_sha256"])
@@ -1322,7 +1323,7 @@ class RhMissionCliTests(unittest.TestCase):
                     )
                     later_record_bytes = recovery_fixture.canonical_json_bytes(later_record)
                     (later_root / record_name).write_bytes(later_record_bytes)
-                    later_selected = {**selected, "target_release_sha": later_sha}
+                    later_selected = {**selected, "inspection_release_sha": later_sha}
                     with (
                         patch.object(TOOL, "_read_owner_release_commit", return_value=later_sha),
                         patch.object(TOOL, "REPO_ROOT", later_root),
@@ -1332,6 +1333,7 @@ class RhMissionCliTests(unittest.TestCase):
                         inspect_path.write_text(json.dumps({**inspect_request, "request": later_selected}), encoding="utf-8")
                         later_inspected = TOOL._run_owner_inspect_prepared_target(SimpleNamespace(request=str(inspect_path)), options)
                         self.assertEqual(later_inspected["request"], later_selected)
+                        self.assertEqual(later_inspected["request"]["target_release_sha"], target_release_sha)
                         for field in ("source_portable", "portable"):
                             self.assertEqual(later_inspected[field], inspected[field])
                         self.assertEqual(later_inspected["owner"], {

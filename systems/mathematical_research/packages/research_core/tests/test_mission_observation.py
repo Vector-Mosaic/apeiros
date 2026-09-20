@@ -7,6 +7,7 @@ import hashlib
 import inspect
 import json
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -124,6 +125,220 @@ def _retained_source_selection(source_path):
         }
     finally:
         connection.close()
+
+
+def prepare_preserved_rehearsal_oracle(request):
+    """Select checks from the separately authenticated schema10 source, never its index.
+
+    Paths and identities are supplied only by the closed staging controller. The
+    returned selectors stay inside its private rehearsal, not the public receipt.
+    """
+    from research_core.executive_orientation import semantic_owner_document
+    from research_core.json_support import canonical_json_bytes
+    from research_core.workspace_recovery import verify_portable_backup_set
+    from research_core.workspace_schema import open_immutable_snapshot_connection
+
+    source = Path(request["oracle_backup_root"])
+    assert source.is_absolute() and source.resolve(strict=True) == source
+    report = verify_portable_backup_set(source)
+    assert report.backup_id == request["oracle_backup_id"]
+    assert report.manifest_sha256 == request["oracle_manifest_sha256"]
+    assert report.database_sha256 == request["oracle_database_sha256"]
+    assert report.backup_schema_version == 10
+    assert report.project_id == request["project_id"]
+    selected, sources, artifact = _retained_source_selection(source)
+    connection = open_immutable_snapshot_connection(source / "workspace.sqlite3")
+    try:
+        # Identity-field search has an independent, exact SQL oracle: it does
+        # not reuse the migrated lexical index or its source projector.
+        evidence = [f"evidence:{row['evidence_id']}@{row['revision']}" for row in connection.execute(
+            "SELECT h.evidence_id, h.revision, r.subject_json FROM evidence_item_head h "
+            "JOIN evidence_item_revision r ON r.evidence_id=h.evidence_id AND r.revision=h.revision "
+            "ORDER BY h.evidence_id, h.revision")
+            if json.loads(row["subject_json"]).get("mission_id") == request["mission_id"]]
+        assert len(evidence) >= 2, "prepared acceptance needs two real Evidence owners"
+        # Select authored text, not an identifier or JSON key. Independently
+        # enumerate the authenticated source rows; never ask either index for
+        # the query or expected matches. Keep only handles, not all documents.
+        content_rows = (
+            "SELECT r.* FROM evidence_item_head h JOIN evidence_item_revision r "
+            "ON r.evidence_id=h.evidence_id AND r.revision=h.revision "
+            "ORDER BY h.evidence_id,h.revision"
+        )
+        content_query = None
+        for row in connection.execute(content_rows):
+            subject = json.loads(row["subject_json"])
+            if subject.get("mission_id") != request["mission_id"] or row["subtype"] != "evidence_meaning":
+                continue
+            statement = subject.get("statement")
+            if not isinstance(statement, str):
+                continue
+            for fragment in re.split(r'["\\\x00-\x1f]', statement):
+                fragment = fragment.strip()[:96]
+                if (fragment and any(character.isalpha() for character in fragment)
+                        and not any(fragment.casefold() in handle.casefold() for handle in evidence)):
+                    content_query = fragment
+                    break
+            if content_query is not None:
+                break
+        assert content_query is not None, "prepared acceptance needs a real authored Evidence text fragment"
+        content_absent = "prepared-content-absent-" + request["oracle_database_sha256"]
+        content_matches = []
+        for row in connection.execute(content_rows):
+            subject = json.loads(row["subject_json"])
+            if subject.get("mission_id") != request["mission_id"]:
+                continue
+            # This is the ordinary content-field definition, projected directly
+            # from source columns, not the indexed engine or migrated payload.
+            document = {"subtype": row["subtype"], "subject": subject, "rigor": row["rigor"],
+                        **{field: json.loads(row[field + "_json"])
+                           for field in ("exact_scope", "limitations", "non_inferences")}}
+            content = canonical_json_bytes(semantic_owner_document("evidence", document)).decode("utf-8").casefold()
+            assert content_absent.casefold() not in content
+            if content_query.casefold() in content:
+                content_matches.append(f"evidence:{row['evidence_id']}@{row['revision']}")
+        assert content_matches
+        strategy_id = request["strategy_handle"].split(":", 1)[1].rsplit("@", 1)[0]
+        history = [dict(row) for row in connection.execute(
+            "SELECT revision,payload_digest FROM strategy_revision WHERE object_id=? ORDER BY revision",
+            (strategy_id,))]
+        assert len(history) >= 2, "prepared acceptance needs a real historical Strategy revision"
+        history_pages = [
+            {"handle": f"strategy:{row['object_id']}@{row['revision']}", "payload_sha256": row["payload_digest"]}
+            for row in connection.execute(
+                "SELECT object_id,revision,payload_digest,payload_json FROM strategy_revision ORDER BY object_id,revision")
+            if json.loads(row["payload_json"]).get("mission_id") == request["mission_id"]
+        ][:2]
+        assert len(history_pages) == 2
+    finally:
+        connection.close()
+    absent = "prepared-acceptance-absent-" + request["oracle_database_sha256"]
+    assert not any(absent.casefold() in handle.casefold() for handle in evidence)
+    known_query = evidence[0]
+    known_matches = [handle for handle in evidence if known_query.casefold() in handle.casefold()]
+    return {
+        "search": {"known_query": known_query, "known_ids": known_matches[:1],
+                   "known_has_more": len(known_matches) > 1,
+                   "content_query": content_query, "content_ids": content_matches[:1],
+                   "content_has_more": len(content_matches) > 1, "content_absent_query": content_absent,
+                   "page_query": "evidence:", "page_ids": evidence[:2],
+                   "page_has_more": [True, len(evidence) > 2], "absent_query": absent},
+        "history": {"handle": f"strategy:{strategy_id}@{history[0]['revision']}",
+                    "payload_sha256": history[0]["payload_digest"], "pages": history_pages},
+        "selected": selected, "sources": sources, "artifact": artifact,
+    }
+
+
+def verify_preserved_rehearsal_reads(request, workspace_root, oracle):
+    """Exercise the preserved runtime's real private CLI, not current Core readers.
+
+    Every measured page includes process startup, request/response serialization,
+    and the actual runtime owner read. These are not SSH/browser measurements or
+    a cold-cache claim. Raw research and cursor keys never enter the TAP receipt.
+    """
+    import secrets
+    import subprocess
+    from research_core.json_support import canonical_json_bytes, loads_strict_json_bytes
+
+    runtime = Path(request["runtime_release_root"]).resolve(strict=True)
+    assert runtime.name == request["runtime_release_sha"]
+    selected = oracle["selected"]
+    evidence_handle = f"evidence:{selected['evidence_id']}@{selected['evidence_revision']}"
+    artifact_handle = f"capture-artifact:{selected['capture_id']}#{selected['artifact_ordinal']}"
+    key = secrets.token_hex(32)
+    measurements = {}
+    validator = Draft7Validator(json.loads(SCHEMA_PATH.read_text(encoding="utf-8")))
+
+    def observe(selection, label):
+        started = time.perf_counter()
+        with tempfile.TemporaryDirectory(prefix="preserved-read-", dir=Path(workspace_root).parent) as temporary:
+            incoming, outgoing = Path(temporary) / "request.json", Path(temporary) / "response.json"
+            incoming.write_bytes(canonical_json_bytes({
+                "schema_version": "mathematical_research.mission_host_bridge_request.v1",
+                "action": "observe_mission",
+                "binding": {"project_id": request["project_id"], "mission_id": request["mission_id"]},
+                "payload": {"request": selection, "cursor_mac_key": key,
+                            "canonical_source": {"repo_root": str(runtime), "release_sha": request["runtime_release_sha"]}},
+            }))
+            result = subprocess.run([request["python_path"], str(runtime / "scripts/tools/rh_mission.py"),
+                "host-bridge", "--workspace-root", str(workspace_root), "--project-id", request["project_id"],
+                "--mission-id", request["mission_id"], "--request", str(incoming), "--response", str(outgoing),
+                "--format", "json"], cwd=runtime, capture_output=True, check=False)
+            assert result.returncode == 0, "preserved runtime observation process failed"
+            assert result.stdout == result.stderr == b"", "preserved observation emitted unexpected output"
+            envelope = loads_strict_json_bytes(outgoing.read_bytes())
+        assert envelope["status"] == "ok" and envelope["errors"] == []
+        value = envelope["data"]
+        assert validator.is_valid(value) and value["state"] == "present"
+        elapsed = (time.perf_counter() - started) * 1000
+        measurement = measurements.setdefault(label, {"label": label, "count": 0,
+            "total_milliseconds": 0.0, "max_milliseconds": 0.0,
+            "buckets": {"le_2000": 0, "gt_2000_le_5000": 0, "gt_5000_lt_10000": 0, "ge_10000": 0}})
+        measurement["count"] += 1
+        measurement["total_milliseconds"] += elapsed
+        measurement["max_milliseconds"] = max(measurement["max_milliseconds"], elapsed)
+        bucket = "le_2000" if elapsed <= 2000 else "gt_2000_le_5000" if elapsed <= 5000 else "gt_5000_lt_10000" if elapsed < 10000 else "ge_10000"
+        measurement["buckets"][bucket] += 1
+        return value
+
+    current = observe({"operation": "current_decision"}, "observer_current")
+    binding = current["source_binding"]
+    history = observe({"operation": "decision_history", "collection": "strategies", "page_size": 1,
+                       "source_binding": binding}, "history_first_page")
+    assert history["items"][0]["handle"] == oracle["history"]["pages"][0]["handle"]
+    assert history["items"][0]["after"]["payload_sha256"] == oracle["history"]["pages"][0]["payload_sha256"]
+    assert history["next_cursor"] is not None
+    continuation = observe({"operation": "decision_history", "collection": "strategies", "page_size": 1,
+                            "source_binding": binding, "cursor": history["next_cursor"]}, "history_continuation_page")
+    assert continuation["items"][0]["handle"] == oracle["history"]["pages"][1]["handle"]
+    assert continuation["items"][0]["after"]["payload_sha256"] == oracle["history"]["pages"][1]["payload_sha256"]
+
+    def pages(handle, label, relation=None):
+        offset, digest, chunks = 0, hashlib.sha256(), []
+        while offset is not None:
+            value = observe({"operation": "exact_record", "handle": handle, "source_binding": binding,
+                             "offset_bytes": offset, "max_bytes": 65536, **(relation or {})},
+                            label + ("_first_page" if offset == 0 else "_continuation_page"))
+            assert len(value["items"]) == 1
+            page = value["items"][0]
+            raw = base64.b64decode(page["content_base64"], validate=True)
+            assert page["offset_bytes"] == offset and page["returned_bytes"] == len(raw)
+            assert hashlib.sha256(raw).hexdigest() == page["page_sha256"]
+            if relation:
+                assert page["sha256"] == oracle["artifact"]["sha256"]
+                assert page["total_bytes"] == oracle["artifact"]["byte_length"]
+                source = oracle["sources"][selected["source_ordinal"]]
+                assert page["source_relation"]["exact_scope"] == source["exact_scope"]
+                assert page["source_relation"]["source_ordinal"] == selected["source_ordinal"]
+                assert page["source_relation"]["evidence_reference"]["payload_sha256"] == selected["payload_sha256"]
+                assert page["source_relation"]["evidence_reference"]["revision"] == selected["evidence_revision"]
+            else:
+                expected_digest = selected["payload_sha256"] if handle == evidence_handle else oracle["history"]["payload_sha256"]
+                assert page["reference"]["payload_sha256"] == expected_digest
+                assert page["handle"] == handle
+                chunks.append(raw)
+            digest.update(raw)
+            following = page["next_offset_bytes"]
+            assert following is None or following == offset + len(raw) > offset
+            offset = following
+        return b"".join(chunks), digest.hexdigest()
+
+    pages(oracle["history"]["handle"], "historical_record")
+    raw, _digest = pages(evidence_handle, "evidence")
+    document = loads_strict_json_bytes(raw)
+    assert document["source_navigation"] == {
+        "schema_version": "mathematical_research.evidence_source_navigation.v1",
+        "relation": "recorded_capture_scopes",
+        "items": [{"ordinal": item["source_ordinal"],
+                   "handle": f"capture-artifact:{item['capture_id']}#{item['artifact_ordinal']}",
+                   "exact_scope": item["exact_scope"]} for item in oracle["sources"]],
+    }
+    _raw, artifact_digest = pages(artifact_handle, "artifact",
+                                {"source_evidence": evidence_handle, "source_ordinal": selected["source_ordinal"]})
+    assert artifact_digest == oracle["artifact"]["sha256"]
+    closeout = observe({"operation": "current_decision"}, "observer_closeout")
+    assert closeout["source_binding"] == binding, "read-only acceptance changed the derivative cut"
+    return {"history": True, "evidence_sources": True, "measurements": list(measurements.values())}
 
 
 def _retained_setup_error_code(stage, error):
@@ -840,6 +1055,60 @@ def prepare_retained_seed_evidence_source(*, scratch_root, expected, progress=No
 
 
 class RetainedSourceShapeTests(unittest.TestCase):
+    def test_prepared_acceptance_oracle_is_source_bound_and_independent_of_target_index(self):
+        """Inert selection seam; not a real portable/source-custody proof."""
+        import sqlite3
+        from types import SimpleNamespace
+        from research_core import workspace_recovery
+
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary).resolve() / "oracle-backup"
+            source.mkdir()
+            with sqlite3.connect(source / "workspace.sqlite3") as connection:
+                connection.executescript(
+                    "CREATE TABLE evidence_item_head(evidence_id TEXT,revision INTEGER);"
+                    "CREATE TABLE evidence_item_revision(evidence_id TEXT,revision INTEGER,subject_json TEXT,"
+                    "subtype TEXT,exact_scope_json TEXT,rigor TEXT,limitations_json TEXT,non_inferences_json TEXT);"
+                    "CREATE TABLE strategy_revision(object_id TEXT,revision INTEGER,payload_digest TEXT,payload_json TEXT);")
+                for identity, mission in (("evidence.A", "mission.example.rh.fixture6"),
+                                          ("evidence.a", "mission.example.rh.fixture6"),
+                                          ("evidence.b", "mission.example.rh.fixture6"), ("foreign", "mission.other")):
+                    connection.execute("INSERT INTO evidence_item_head VALUES (?,2)", (identity,))
+                    statement = "An authored content-only needle" if identity != "evidence.b" else "Another authored result"
+                    if identity == "evidence.a":
+                        statement = statement.upper()
+                    connection.execute("INSERT INTO evidence_item_revision VALUES (?,2,?,'evidence_meaning','{}','heuristic','[]','[]')",
+                                       (identity, json.dumps({"mission_id": mission, "statement": statement})))
+                for revision in (1, 2):
+                    connection.execute("INSERT INTO strategy_revision VALUES ('strategy.one',?,?,?)",
+                                       (revision, str(revision) * 64, json.dumps({"mission_id": "mission.example.rh.fixture6"})))
+            request = {"oracle_backup_root": str(source), "oracle_backup_id": source.name,
+                       "oracle_manifest_sha256": "a" * 64, "oracle_database_sha256": "b" * 64,
+                       "project_id": "project.fixture", "mission_id": "mission.example.rh.fixture6",
+                       "strategy_handle": "strategy:strategy.one@2"}
+            report = SimpleNamespace(backup_id=source.name, manifest_sha256="a" * 64,
+                                     database_sha256="b" * 64, backup_schema_version=10, project_id="project.fixture")
+            with mock.patch.object(workspace_recovery, "verify_portable_backup_set", return_value=report) as verify, \
+                 mock.patch(__name__ + "._retained_source_selection", return_value=({}, (), {})):
+                oracle = prepare_preserved_rehearsal_oracle(request)
+                verify.assert_called_once_with(source)
+                self.assertEqual(oracle["search"]["known_query"], "evidence:evidence.A@2")
+                self.assertEqual(oracle["search"]["known_ids"], ["evidence:evidence.A@2"])
+                self.assertTrue(oracle["search"]["known_has_more"])
+                self.assertEqual(oracle["search"]["page_ids"], ["evidence:evidence.A@2", "evidence:evidence.a@2"])
+                self.assertEqual(oracle["search"]["page_has_more"], [True, True])
+                self.assertEqual(oracle["search"]["content_query"], "An authored content-only needle")
+                self.assertEqual(oracle["search"]["content_ids"], ["evidence:evidence.A@2"])
+                self.assertTrue(oracle["search"]["content_has_more"])
+                self.assertTrue(oracle["search"]["content_absent_query"].startswith("prepared-content-absent-"))
+                self.assertFalse(any(oracle["search"]["content_query"].casefold() in handle.casefold()
+                                     for handle in oracle["search"]["page_ids"]))
+                self.assertEqual(oracle["history"]["handle"], "strategy:strategy.one@1")
+                self.assertEqual(oracle["history"]["payload_sha256"], "1" * 64)
+                for field in ("oracle_backup_id", "oracle_manifest_sha256", "oracle_database_sha256", "project_id"):
+                    with self.subTest(field=field), self.assertRaises(AssertionError):
+                        prepare_preserved_rehearsal_oracle({**request, field: "changed"})
+
     def test_projection_extents_distinguish_capture_custody_and_occurrences(self):
         from research_core.owner_content_access import SourceProjection
         from research_core.owner_content_projection import PROJECTION_FIELDS

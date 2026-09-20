@@ -1893,6 +1893,8 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             self.release_writer(successor)
 
     def test_staging_import_rebinds_only_physical_and_writer_state(self) -> None:
+        import research_core.workspace_recovery as recovery_module
+
         successor, _checkpoint, _claimed, backup, _report = (
             self.create_claimed_current_backup()
         )
@@ -1917,15 +1919,28 @@ class WorkspaceRecoveryTests(unittest.TestCase):
         )
         assert source_mission is not None
         try:
-            imported = import_portable_backup_to_staging(
-                backup_directory=portable,
-                target_root=target,
-                installed_release_root=release_root,
-                installed_release_sha=release_sha,
-                mission_id=self.mission_id,
-                expected_backup_id=backup.manifest.backup_id,
-                expected_manifest_sha256=backup.manifest.manifest_sha256,
-            )
+            with patch.object(
+                recovery_module, "_verify_recovery_snapshot_semantics",
+                wraps=recovery_module._verify_recovery_snapshot_semantics,
+            ) as source_audit, patch.object(
+                WorkspaceStore, "verify_integrity", autospec=True,
+                side_effect=WorkspaceStore.verify_integrity,
+            ) as store_audit:
+                imported = import_portable_backup_to_staging(
+                    backup_directory=portable,
+                    target_root=target,
+                    installed_release_root=release_root,
+                    installed_release_sha=release_sha,
+                    mission_id=self.mission_id,
+                    expected_backup_id=backup.manifest.backup_id,
+                    expected_manifest_sha256=backup.manifest.manifest_sha256,
+                )
+            # Count the real full verifiers, not helper invocations: one source
+            # audit and one independent audit of the physically rebound copy.
+            source_audit.assert_called_once()
+            self.assertEqual(store_audit.call_count, 2)
+            self.assertEqual(store_audit.call_args_list[-1].args[0].paths.root, target)
+            self.assertNotIn("_connection_override", store_audit.call_args_list[-1].kwargs)
             self.assertIsInstance(imported, StagingPortableImportReport)
             self.assertEqual(imported.status, "staging_imported_quiesced")
             self.assertEqual(imported.mission_id, self.mission_id)
@@ -2006,15 +2021,26 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             self.assertTrue(target_paths.backups.is_dir())
             self.assertTrue(target_paths.recovery.is_dir())
 
-            replay = import_portable_backup_to_staging(
-                backup_directory=portable,
-                target_root=target,
-                installed_release_root=release_root,
-                installed_release_sha=release_sha,
-                mission_id=self.mission_id,
-                expected_backup_id=backup.manifest.backup_id,
-                expected_manifest_sha256=backup.manifest.manifest_sha256,
-            )
+            with patch.object(
+                recovery_module, "_verify_recovery_snapshot_semantics",
+                wraps=recovery_module._verify_recovery_snapshot_semantics,
+            ) as replay_source_audit, patch.object(
+                WorkspaceStore, "verify_integrity", autospec=True,
+                side_effect=WorkspaceStore.verify_integrity,
+            ) as replay_store_audit:
+                replay = import_portable_backup_to_staging(
+                    backup_directory=portable,
+                    target_root=target,
+                    installed_release_root=release_root,
+                    installed_release_sha=release_sha,
+                    mission_id=self.mission_id,
+                    expected_backup_id=backup.manifest.backup_id,
+                    expected_manifest_sha256=backup.manifest.manifest_sha256,
+                )
+            # An earlier invocation/report is never a semantic-verification
+            # cache for another import, even when its exact replay succeeds.
+            replay_source_audit.assert_called_once()
+            self.assertEqual(replay_store_audit.call_count, 2)
             self.assertEqual(replay.to_payload(), imported.to_payload())
             self.assertEqual(
                 {
@@ -2145,6 +2171,8 @@ class WorkspaceRecoveryTests(unittest.TestCase):
         self.assertFalse((staging_parent / self.mission_id).exists())
 
     def test_staging_import_replays_after_committed_completion_failure(self) -> None:
+        import research_core.workspace_recovery as recovery_module
+
         successor, _checkpoint, _claimed, backup, _report = (
             self.create_claimed_current_backup()
         )
@@ -2186,6 +2214,52 @@ class WorkspaceRecoveryTests(unittest.TestCase):
                     WorkspacePaths.from_root(target),
                     expected_project_id=self.project_id,
                 )
+
+            original_files = {
+                name: (portable / name).read_bytes()
+                for name in ("workspace.sqlite3", "manifest.json")
+            }
+            normalize = recovery_module._normalize_staging_database_profile
+            for tamper, expected_codes in (
+                ("database", {"backup_sqlite_corrupt"}),
+                ("protection", {"backup_evidence_mutable", "recovery_tree_mutable", "restore_not_physically_read_only"}),
+                ("rebound_manifest", {"staging_source_changed"}),
+            ):
+                with self.subTest(late_import_source_change=tamper):
+                    def change_after_source_audit(paths):
+                        normalize(paths)
+                        self.unlock_fixture_tree(portable)
+                        database = portable / "workspace.sqlite3"
+                        os.chmod(database, stat.S_IMODE(database.stat().st_mode) | stat.S_IWUSR)
+                        if tamper == "database":
+                            database.write_bytes(original_files["workspace.sqlite3"] + b"changed")
+                        elif tamper == "rebound_manifest":
+                            self.rewrite_manifest(
+                                portable, lambda payload: payload.update(created_at="2026-01-01T00:00:00Z"),
+                            )
+                        if tamper != "protection":
+                            _protect_closed_tree(portable, deny_delete=False)
+
+                    try:
+                        with patch.object(
+                            recovery_module, "_normalize_staging_database_profile",
+                            side_effect=change_after_source_audit,
+                        ), patch.object(
+                            recovery_module, "_verify_recovery_snapshot_semantics",
+                            wraps=recovery_module._verify_recovery_snapshot_semantics,
+                        ) as source_audit:
+                            with self.assertRaises(RecoveryError) as rejected:
+                                import_portable_backup_to_staging(**arguments)
+                        source_audit.assert_called_once()
+                        self.assertIn(rejected.exception.code, expected_codes)
+                        self.assertTrue(marker.is_file())
+                    finally:
+                        self.unlock_fixture_tree(portable)
+                        for name, raw in original_files.items():
+                            path = portable / name
+                            os.chmod(path, stat.S_IMODE(path.stat().st_mode) | stat.S_IWUSR)
+                            path.write_bytes(raw)
+                        _protect_closed_tree(portable, deny_delete=False)
 
             replay = import_portable_backup_to_staging(**arguments)
             self.assertEqual(replay.status, "staging_imported_quiesced")

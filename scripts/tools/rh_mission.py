@@ -2009,8 +2009,8 @@ def _run_owner_inspect_prepared_target(
     if set(request) != {"schema_version", "request"} or request["schema_version"] != framing.PREPARED_OWNER_REQUEST_SCHEMA:
         raise ValueError("Prepared target owner request has the wrong closed shape")
     selected = framing.prepared_request(request["request"])
-    if _read_owner_release_commit() != selected["target_release_sha"]:
-        raise ValueError("Prepared target differs from the executing installed release")
+    if _read_owner_release_commit() != selected["inspection_release_sha"]:
+        raise ValueError("Prepared inspector differs from the executing installed release")
     paths = _store_root6_prerequisite_paths({
         "workspace_root": str(MISSION_STATE_ROOT / "projects" / selected["mission_id"])
     })
@@ -2021,6 +2021,8 @@ def _run_owner_inspect_prepared_target(
                 or target.manifest.manifest_sha256 != selected["target_backup_manifest_sha256"]):
             raise RecoveryError("backup_manifest_mismatch", "Prepared target BackupSet identity differs")
         _validate_store_root6_generations(source, target, target_schema_version=selected["target_schema_version"])
+        if source.manifest.canonical != target.manifest.canonical:
+            raise RecoveryError("canonical_binding_stale", "Prepared source and target canonical bindings differ")
         plan = prepare_offline_migration(
             backup=source, target_schema_version=selected["target_schema_version"],
             lifecycle=RecoveryLifecycle(source.manifest.store.writer_lifecycle),
@@ -2045,7 +2047,7 @@ def _run_owner_inspect_prepared_target(
         if source_logical_sha != migration.pre_logical_sha256:
             raise RecoveryError("migration_source_changed", "Stopped source changed after preparation")
         _binding, bundle_sha, record_sha = _verify_installed_release_canonical_archive(
-            target.manifest.canonical, REPO_ROOT, executing_release_sha=selected["target_release_sha"],
+            target.manifest.canonical, REPO_ROOT, executing_release_sha=selected["inspection_release_sha"],
         )
         if (target.manifest.store.root_digest_version != selected["target_root_digest_version"]
                 or _store_root6_cas_inventory_sha256(source) != _store_root6_cas_inventory_sha256(target)):
@@ -2053,10 +2055,10 @@ def _run_owner_inspect_prepared_target(
     except (MigrationExecutionError, RecoveryError, WorkspaceStoreError, sqlite3.Error) as exc:
         raise MissionInterfaceError(getattr(exc, "code", "prepared_target_invalid"), str(exc)) from exc
     return {
-        "schema_version": "mathematical_research.prepared_target_owner.v2",
+        "schema_version": "mathematical_research.prepared_target_owner.v3",
         "request": selected,
         "owner": {
-            "executing_release_sha": selected["target_release_sha"],
+            "executing_release_sha": selected["inspection_release_sha"],
             "installed_release_record_sha256": record_sha,
             "installed_release_bundle_sha256": bundle_sha,
             "canonical_source_commit": target.manifest.canonical.source_commit,

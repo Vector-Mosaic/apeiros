@@ -7864,15 +7864,38 @@ def _portable_backup_report_from_unchanged_verified(
     """Recheck closeout bytes/protection without repeating earned semantics."""
 
     try:
-        reread = _verify_backup_tree_contents(backup.path, enforce_source_location=False)
+        reread = _revalidate_unchanged_portable_backup(backup)
     except RecoveryError as exc:
         translated = _portable_backup_verification_error(exc)
         if translated is not None:
             raise translated from exc
         raise
+    return _portable_backup_report_from_verified(reread)
+
+
+def _revalidate_unchanged_portable_backup(backup: BackupSet) -> BackupSet:
+    """Recheck the exact bytes and protection of a same-operation verified source."""
+
+    reread = _verify_backup_tree_contents(backup.path, enforce_source_location=False)
     if reread != backup:
         raise RecoveryError("stale_backup", "portable BackupSet changed after semantic verification")
-    return _portable_backup_report_from_verified(reread)
+    return reread
+
+
+def _verify_portable_restore_source(
+    backup: BackupSet,
+    *,
+    verified_source: BackupSet | None,
+) -> BackupSet:
+    # Only the staging import owner passes its lexically retained full-verifier
+    # result. Public restore/verification calls supply None and remain full
+    # trust transitions. No fact survives an import call or authorizes another
+    # source, the changed derivative, or a later public verification.
+    if verified_source is None:
+        return _verify_portable_backup_for_trust_transition(backup)
+    if backup != verified_source:
+        raise RecoveryError("stale_backup", "portable restore source differs from the verified import source")
+    return _revalidate_unchanged_portable_backup(verified_source)
 
 
 def _verify_backup_for_trust_transition(backup: BackupSet) -> BackupSet:
@@ -8299,12 +8322,37 @@ def prepare_portable_fixed_target_restore(
 ) -> RestoredWorkspace:
     """Import a portable BackupSet through one crash-replayable fixed stage."""
 
+    return _prepare_portable_fixed_target_restore(
+        backup_directory=backup_directory,
+        target_root=target_root,
+        installed_release_root=installed_release_root,
+        executing_release_sha=executing_release_sha,
+        expected_transition_head=expected_transition_head,
+        minimum_project_commit_id=minimum_project_commit_id,
+        observer=observer,
+        observation_environment=observation_environment,
+        verified_source=None,
+    )
+
+
+def _prepare_portable_fixed_target_restore(
+    *,
+    backup_directory: Path | str,
+    target_root: Path | str,
+    installed_release_root: Path | str,
+    executing_release_sha: str,
+    expected_transition_head: str | None = None,
+    minimum_project_commit_id: int | None = None,
+    observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
+    observation_environment: ObservationEnvironment = ObservationEnvironment.LOCAL,
+    verified_source: BackupSet | None,
+) -> RestoredWorkspace:
     restored_root, parent, parent_identity = _validated_fixed_target_path(target_root)
     source = _verify_backup_tree_contents(
         backup_directory,
         enforce_source_location=False,
     )
-    verified = _verify_portable_backup_for_trust_transition(source)
+    verified = _verify_portable_restore_source(source, verified_source=verified_source)
     (
         release_binding_sha256,
         release_bundle_sha256,
@@ -8441,6 +8489,7 @@ def prepare_portable_fixed_target_restore(
             restored = _inspect_portable_fixed_target_restore(
                 backup=verified,
                 target_root=restored_root,
+                verified_source=verified_source,
             )
             lease.assert_held()
             _revalidate_fixed_target_parent(
@@ -8468,7 +8517,7 @@ def prepare_portable_fixed_target_restore(
             "status": "verified_read_only_fixed_target",
         },
     )
-    verify_restored_workspace(restored)
+    _verify_restored_workspace(restored, verified_source=verified_source)
     return restored
 
 
@@ -8476,11 +8525,12 @@ def _inspect_portable_fixed_target_restore(
     *,
     backup: BackupSet,
     target_root: Path | str,
+    verified_source: BackupSet | None = None,
 ) -> RestoredWorkspace:
     """Reissue only an exact, still-sealed fixed-target restore object."""
 
     root, parent, _parent_identity = _validated_fixed_target_path(target_root)
-    verified = _verify_portable_backup_for_trust_transition(backup)
+    verified = _verify_portable_restore_source(backup, verified_source=verified_source)
     try:
         root_entry = os.lstat(root)
     except OSError as exc:
@@ -8541,7 +8591,7 @@ def _inspect_portable_fixed_target_restore(
         caller_selected_target=True,
         _fixed_target_token=_RECOVERY_ISSUER_TOKEN,
     )
-    verify_restored_workspace(restored)
+    _verify_restored_workspace(restored, verified_source=verified_source)
     return restored
 
 
@@ -8895,8 +8945,9 @@ def _unseal_staging_import_prestate(
     *,
     restored: RestoredWorkspace,
     paths: WorkspacePaths,
+    verified_source: BackupSet,
 ) -> bytes:
-    verify_restored_workspace(restored)
+    _verify_restored_workspace(restored, verified_source=verified_source)
     manifest = restored.backup.manifest
     expected_raw = _staging_import_seal_raw(manifest)
     seal_name = (
@@ -9150,12 +9201,15 @@ def _complete_staging_import(
             manifest.deletion_directives,
         ):
             cas.verify_record(record)
-        source_reread = _verify_portable_backup_for_trust_transition(source)
-        if source_reread.manifest.manifest_sha256 != manifest.manifest_sha256:
-            raise RecoveryError(
-                "staging_source_changed",
-                "portable source changed during staging import",
-            )
+        try:
+            _revalidate_unchanged_portable_backup(source)
+        except RecoveryError as exc:
+            if exc.code == "stale_backup":
+                raise RecoveryError(
+                    "staging_source_changed",
+                    "portable source changed during staging import",
+                ) from exc
+            raise
         _verify_installed_release_canonical_archive(
             manifest.canonical,
             installed_release_root,
@@ -9408,13 +9462,14 @@ def import_portable_backup_to_staging(
             lease.assert_held()
             _revalidate_fixed_target_parent(target, parent, parent_identity)
             if not target.exists():
-                prepare_portable_fixed_target_restore(
+                _prepare_portable_fixed_target_restore(
                     backup_directory=verified.path,
                     target_root=target,
                     installed_release_root=installed_release_root,
                     executing_release_sha=installed_release_sha,
                     observer=observer,
                     observation_environment=environment,
+                    verified_source=verified,
                 )
             paths = WorkspacePaths.from_root(target)
             if paths.root_identity == manifest.store.root_identity:
@@ -9469,6 +9524,7 @@ def import_portable_backup_to_staging(
                         restored = _inspect_portable_fixed_target_restore(
                             backup=verified,
                             target_root=target,
+                            verified_source=verified,
                         )
                     except RecoveryError:
                         if not exact_abandoned_owner:
@@ -9499,8 +9555,11 @@ def import_portable_backup_to_staging(
                         restored = _inspect_portable_fixed_target_restore(
                             backup=verified,
                             target_root=target,
+                            verified_source=verified,
                         )
-                    _unseal_staging_import_prestate(restored=restored, paths=paths)
+                    _unseal_staging_import_prestate(
+                        restored=restored, paths=paths, verified_source=verified,
+                    )
                     try:
                         writer_epoch = _commit_staging_root_rebind(
                             paths=paths,
@@ -9654,6 +9713,14 @@ def _reconcile_fixed_target_restore_owner_state(
 
 
 def verify_restored_workspace(restored: RestoredWorkspace) -> None:
+    _verify_restored_workspace(restored, verified_source=None)
+
+
+def _verify_restored_workspace(
+    restored: RestoredWorkspace,
+    *,
+    verified_source: BackupSet | None,
+) -> None:
     if restored.caller_selected_target and (
         restored._fixed_target_token is not _RECOVERY_ISSUER_TOKEN
     ):
@@ -9676,7 +9743,7 @@ def verify_restored_workspace(restored: RestoredWorkspace) -> None:
     else:
         restored_root = restored.root.resolve(strict=True)
     verified_backup = (
-        _verify_portable_backup_for_trust_transition(restored.backup)
+        _verify_portable_restore_source(restored.backup, verified_source=verified_source)
         if restored.source_materialization_portable
         else _verify_backup_for_trust_transition(restored.backup)
     )

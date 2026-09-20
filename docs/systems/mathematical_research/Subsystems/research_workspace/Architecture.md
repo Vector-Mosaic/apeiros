@@ -470,13 +470,22 @@ of the same fact from checks protecting different boundaries. Reuse a result
 within a protected operation only while the exact bytes, custody and fact it
 establishes remain valid; two checks reading the same database is not evidence
 of redundancy. The accepted direction is to avoid genuinely duplicated work,
-not to scatter skip-verification switches or weaken complete audit. The exact
-additional reuse scope and invalidation rules remain unresolved. Existing
-connection/transaction-local reuse above and audit-local reuse below are the
-established boundaries; broader reuse is not implemented by this direction.
-The [migration procedure](../../Operations/Migrations.md) retains its source
-revalidation, restore-copy test and publication verification obligations until
-a separately justified owner change preserves their guarantees.
+not to scatter skip-verification switches or weaken complete audit.
+
+The [prepared-staging decision](../../../../adr/20260919_rh_prepared_staging_acceptance.md)
+adds one precise boundary: a portable staging import performs a complete source
+verification once and privately carries that exact verified BackupSet through
+its nested restore, inspection and completion calls. Every reuse rechecks the
+complete physical bytes, manifest equality and read-only custody. Changed
+bytes, rebound identity or lost protection invalidate the fact. The writable
+derivative still receives its own complete Store audit, and completion still
+checks source preservation and installed canonical correspondence. The fact
+does not survive the invocation, authorize another BackupSet, or alter public
+verification/restore defaults. Replays are new invocations and verify again.
+Independent transport-publication and migration-result checks remain separate.
+No persistent cache, caller skip switch or general cross-operation reuse follows.
+The [migration procedure](../../Operations/Migrations.md) retains its other
+source revalidation, restore-copy test and publication verification obligations.
 
 [Private operational or separate-project material omitted.]
 
