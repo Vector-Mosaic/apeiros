@@ -369,11 +369,22 @@ class OwnerContentAccessTests(unittest.TestCase):
             "strategy", "branch", "candidate", "context", "evidence",
             "capture", "capture-annotation", "capture-artifact",
         })
+        capture, root = self._capture()
+        capture["capture_id"] = "capture.unique-capture"
+        capture["artifacts"][0]["logical_name"] = "unique-capture-artifact.txt"
+        root["id"] = "capture:capture.unique-capture"
+        root["title"] = "capture.unique-capture"
+        root["artifacts"][0]["handle"] = "capture-artifact:capture.unique-capture#0"
+        root["artifacts"][0]["logical_name"] = "unique-capture-artifact.txt"
+        # Capture has separate immutable delegated and cut-dependent root
+        # projections; the actual constructor also supplies its exact selectors.
         sources = tuple(self._source(
-            identity=f"fixture.{kind}", kind=kind,
-            revision=0 if kind in {"capture", "capture-artifact"} else 1,
-            content=f"unique-{kind}",
-        ) for kind in sorted(set(ROOT_KINDS) | set(DELEGATED_FAMILY_KINDS.values())))
+            identity=f"fixture.{kind}", kind=kind, content=f"unique-{kind}",
+        ) for kind in sorted(set(ROOT_KINDS) | set(DELEGATED_FAMILY_KINDS.values()))
+          if kind not in {"capture", "capture-artifact"}) + access.capture_source_projections(
+            project_id=PROJECT, capture=capture, origin_commit=1,
+            root_descriptor=root, projection_commit=1,
+        )
         descriptor = self._bootstrap(sources)
         for variant, kinds in (("root_v1", ROOT_KINDS), ("delegated_v1", tuple(DELEGATED_FAMILY_KINDS.values()))):
             with self.subTest(variant=variant):
@@ -424,14 +435,42 @@ class OwnerContentAccessTests(unittest.TestCase):
                         "origin_commit": occurrence, "source_origin_commit": 3,
                         "positions": [], "field_length": None, "metadata": metadata,
                     })]
+                if variant == "root" and scope == "current_at_cut":
+                    expected.append((("capture_epoch_kind", PROJECT, MISSION,
+                        "current_at_cut", "root", "capture", "epoch", "epoch.one", "output"),
+                        ("capture", "capture.fixture", 7), {
+                            "reference": "capture:capture.fixture", "payload_digest": capture_digest,
+                            "origin_commit": 7, "source_origin_commit": 3,
+                            "positions": [], "field_length": None,
+                            "metadata": {"reference": {"kind": "capture", "identity": "capture.fixture",
+                                "revision": 0, "payload_sha256": capture_digest},
+                                "selected_at_commit": None, "retired_at_commit": None},
+                        }))
                 with self.subTest(descriptor_variant=variant, scope=scope):
                     with patch.object(index, "_field_gram_positions", side_effect=AssertionError("lexical work")):
                         self.assertEqual([(directory, posting.key, posting.to_mapping())
                             for directory, posting in access.source_descriptor_entries(source, scope)], expected)
                     ordinary = list(access.source_entries(source, scope))
                     self.assertEqual((ordinary[0][0], ordinary[0][1].key, ordinary[0][1].to_mapping()), expected[0])
-                    self.assertTrue(all(directory[0] == "lexical" for directory, _posting in ordinary[1:]))
+                    lexical = ordinary[1:]
+                    if len(expected) == 2:
+                        self.assertEqual((ordinary[-1][0], ordinary[-1][1].key, ordinary[-1][1].to_mapping()), expected[1])
+                        lexical = lexical[:-1]
+                    self.assertTrue(lexical)
+                    self.assertTrue(all(directory[0] == "lexical" for directory, _posting in lexical))
                     self.assertTrue(all("capture_descriptor" not in posting.metadata for _directory, posting in ordinary[1:]))
+        for invalid in (
+            replace(root_source, document={}),
+            replace(root_source, inventory_metadata={}),
+            replace(root_source, inventory_metadata={
+                "capture_descriptor": {**root, "origin_epoch_id": "epoch.other"},
+            }),
+            replace(root_source, inventory_metadata={
+                "capture_descriptor": {**root, "capture_kind": "assignment"},
+            }),
+        ):
+            with self.subTest(invalid_capture=invalid), self.assertRaises(ValueError):
+                list(access.source_descriptor_entries(invalid, "current_at_cut"))
         descriptor = self._bootstrap(sources)
         result = self._query(descriptor, sources, kinds=("capture",), query="current_pending")
         self.assertEqual(len(result["items"]), 1)

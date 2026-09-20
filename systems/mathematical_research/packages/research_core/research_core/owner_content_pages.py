@@ -1330,6 +1330,7 @@ class OccurrenceIndex(PageTree):
             for identity, selected in removed.keys() | added.keys():
                 affected.setdefault(identity, {})[selected] = added.get((identity, selected))
             old_bindings, targets = {}, {}
+            replayed_sources, replayed_current_owners = set(), set()
             for identity, replacement in sorted(affected.items()):
                 old = self._get(roots["occurrences"], self._scope("occurrences"), identity)
                 old_bindings[identity] = old
@@ -1358,6 +1359,9 @@ class OccurrenceIndex(PageTree):
                         assert_group(removed[key], selected, "occurrence removal preimage")
                     elif key in added and old is not None and old[flag]:
                         assert_group(added[key], selected, "occurrence addition collision")
+                        replayed_sources.add(key)
+                        if selected == "current_at_cut":
+                            replayed_current_owners.add(identity[:2] + identity[3:5])
                     flags[flag] = (replacement[selected] is not None if selected in replacement
                                    else bool(old is not None and old[flag]))
                 incoming = [group for selected, group in replacement.items() if group is not None]
@@ -1375,6 +1379,25 @@ class OccurrenceIndex(PageTree):
                             self._inventory_at(roots, prepared, selected)
                 targets[identity] = chosen, flags
                 del prepared, checked_fields
+            # The source owner above admits an equal existing addition as a
+            # replay. Preserve the ordinary writer's strict insertion rule by
+            # omitting only individually authenticated, equal memberships.
+            # Capture selectors and field-presence rows need their own exact
+            # checks; inventory equality alone does not stand in for them.
+            # New source/scope additions never need these replay lookups.
+            removed_memberships = {(directory, posting.key) for directory, posting in removals}
+            ordinary_additions = []
+            for directory, posting in additions:
+                if directory[0] == "current_field_presence":
+                    replayed = directory[1:3] + posting.key in replayed_current_owners
+                else:
+                    replayed = (self._owner(directory, posting.key) + (posting.key[2],),
+                                directory[3]) in replayed_sources
+                if replayed and (directory, posting.key) not in removed_memberships:
+                    previous = super().posting(roots["ordinary"], directory, posting.key)
+                    if previous is not None and previous._canonical_bytes() == posting._canonical_bytes():
+                        continue
+                ordinary_additions.append((directory, posting))
             # Every supplied preimage and surviving scope agreement is checked
             # before staging replacement bindings. No lexical Posting roundtrip
             # or retained-history scan stands between source and its field map.
@@ -1487,7 +1510,7 @@ class OccurrenceIndex(PageTree):
                     if before != after:
                         event_changes[key] = (before, after)
             updated["events"] = self._edit(roots["events"], self._scope("events"), event_changes)
-            updated["ordinary"] = super().replace_source(roots["ordinary"], removals, additions)
+            updated["ordinary"] = super().replace_source(roots["ordinary"], removals, ordinary_additions)
             delta = {(name,): (roots[name], updated[name]) for name in self._NAMES if roots[name] != updated[name]}
             result = self._edit(root, self._ROOT, delta)
             # Seal the combined graph, including an explicit caller's nested

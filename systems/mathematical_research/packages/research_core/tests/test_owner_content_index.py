@@ -2723,6 +2723,44 @@ class OwnerContentIndexTests(unittest.TestCase):
         self.assertEqual(self._view(descriptor).posting(directory, key).payload_digest, source.payload_digest)
         self._audit(replaced, (("retained_history", changed),))
 
+        # Replay also includes ordinary rows beyond the owner inventory:
+        # current field-presence predicates and Capture's typed selector.
+        candidate = self._source("candidate.replay", "", kind="candidate", document={"gaps": ["remaining"]})
+        capture = self._source("capture.replay", "capture fact", kind="capture", revision=0,
+                               document={"executive_epoch_id": None, "capture_kind": "output"})
+        capture = replace(capture, inventory_metadata={"capture_descriptor": {
+            "id": capture.handle, "origin_epoch_id": None, "capture_kind": "output",
+        }})
+        inventory = (("retained_history", changed), *((scope, item)
+            for scope in ("current_at_cut", "retained_history") for item in (candidate, capture)))
+        with mock.patch.object(pages_module.PageTree, "posting",
+                               side_effect=AssertionError("new sources need no ordinary replay lookup")):
+            replay_root = self._publish(inventory[1:], replaced)
+        replay_rows = self._rows()
+        for delta in (
+            OwnerContentDelta(added_current=(candidate, capture)),
+            OwnerContentDelta(added_retained=(candidate, capture)),
+            OwnerContentDelta(added_current=(candidate, capture), added_retained=(candidate, capture)),
+        ):
+            with self.subTest(replay=delta):
+                self.connection.execute("BEGIN")
+                replay = self._view(replay_root)
+                self.assertEqual(replay.apply_delta(delta), replay_root)
+                self.assertEqual(replay.nodes_written, 0)
+                self.assertEqual(self._rows(), replay_rows)
+                self.connection.rollback()
+        for delta in (
+            OwnerContentDelta(added_current=(replace(capture, payload_digest="e" * 64),)),
+            OwnerContentDelta(added_retained=(replace(candidate, payload_digest="e" * 64),)),
+        ):
+            with self.subTest(collision=delta):
+                self.connection.execute("BEGIN")
+                with self.assertRaises(IndexIntegrityError):
+                    self._view(replay_root).apply_delta(delta)
+                self.assertEqual(self._rows(), replay_rows)
+                self.connection.rollback()
+        self._audit(replay_root, inventory)
+
     def test_five_presence_predicates_preserve_bool_meaning_without_harvesting_prose(self):
         from research_core.owner_content_access import OwnerContentDelta, source_entries
         def source(kind, document, revision=1):
@@ -2862,6 +2900,7 @@ class OwnerContentIndexTests(unittest.TestCase):
     def test_rare_and_absent_query_node_reads_do_not_scan_growing_posting_populations(self):
         descriptor = None
         observations = {"needle": [], "zzq": []}
+        measurements = []
         previous_size = 0
         for size in (96, 384):
             additions = [("retained_history", self._source(f"evidence.ordinary.{ordinal:04}", "ordinary"))
@@ -2885,7 +2924,27 @@ class OwnerContentIndexTests(unittest.TestCase):
                 self.assertTrue(reads)
                 self.assertTrue(all("WHEREnode_digest=" in statement.replace(" ", "") for statement in reads))
                 self.assertEqual(len(reads), view.node_reads)
+            # Inspect only the two relation roots outside the measured query
+            # intervals. Their height/fanout distinguishes compact-page shape
+            # changes without traversing the unrelated posting population.
+            events = self._compact_relation_body(descriptor, "events")
+            occurrences = self._compact_relation_body(descriptor, "occurrences")
+            measurements.append({
+                "population": size,
+                "needle_node_reads": observations["needle"][-1],
+                "zzq_node_reads": observations["zzq"][-1],
+                "event_height": events["height"],
+                "event_root_children": len(events.get("children", ())),
+                "occurrence_height": occurrences["height"],
+                "occurrence_root_children": len(occurrences.get("children", ())),
+            })
             previous_size = size
+        # These fixed numeric observations survive a subsequent scaling
+        # assertion failure; they neither relax the caps nor pass the test.
+        print("MR_COMPACT_QUERY_READS=" + json.dumps({
+            "measurements": measurements,
+            "limits": ["Two synthetic populations; keyed query reads, not retained-corpus performance."],
+        }, sort_keys=True))
         for query, counts in observations.items():
             with self.subTest(query=query, node_reads=counts):
                 self.assertLess(max(counts), 96)

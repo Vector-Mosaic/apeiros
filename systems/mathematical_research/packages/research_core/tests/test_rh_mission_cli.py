@@ -1069,7 +1069,9 @@ class RhMissionCliTests(unittest.TestCase):
 
     def test_store_schema12_prerequisite_owner_runs_real_quiesce_migration_and_replay(self) -> None:
         try:
-            self._assert_store_root6_real_migration_and_runtime(target_schema_version=12)
+            self._assert_store_root6_real_migration_and_runtime(
+                target_schema_version=12, successor_reuse=True,
+            )
         except TOOL.MissionInterfaceError as failure:
             # The closed staging reporter retains only the raised traceback's
             # type/file/line, so expose the original failure, not its CLI wrapper.
@@ -1080,7 +1082,10 @@ class RhMissionCliTests(unittest.TestCase):
     def test_prepared_target_inspection_reuses_real_migration_and_refuses_changed_identity(self) -> None:
         self._assert_store_root6_real_migration_and_runtime(target_schema_version=12, inspect_prepared=True)
 
-    def _assert_store_root6_real_migration_and_runtime(self, *, target_schema_version: int, inspect_prepared: bool = False) -> None:
+    def _assert_store_root6_real_migration_and_runtime(
+        self, *, target_schema_version: int, inspect_prepared: bool = False,
+        successor_reuse: bool = False,
+    ) -> None:
         import test_workspace_recovery as recovery_fixture
         import test_workspace_schema10_migration as schema10_fixture
         import test_workspace_schema12_migration as schema12_fixture
@@ -1429,14 +1434,138 @@ class RhMissionCliTests(unittest.TestCase):
                 / ".store-root6-exchange"
                 / "workspace.sqlite3"
             )
-            exchange_database.parent.mkdir(exist_ok=True)
-            os.replace(fixture.paths.database, exchange_database)
+            runtime_release_sha = target_release_sha
+            if successor_reuse:
+                from research_core import migration_executor, workspace_recovery
+
+                retained_roots = (
+                    source.path, target.path,
+                    fixture.paths.recovery / f"migration-{request['migration_id']}",
+                )
+
+                def retained_identity():
+                    return {
+                        path: (TOOL._sqlite_file_sha256(path), path.stat().st_ino,
+                               path.stat().st_mode & 0o777)
+                        for parent in retained_roots for path in parent.rglob("*")
+                        if path.is_file()
+                    }
+
+                retained_before = retained_identity()
+                live_before = TOOL._sqlite_file_sha256(fixture.paths.database)
+                successor_sha = "d" * 40
+                successor_root = target_release_root.parent / successor_sha
+                successor_canonical = successor_root / target.manifest.canonical.path
+                successor_canonical.parent.mkdir(parents=True)
+                successor_canonical.write_bytes(fixture.canonical_bytes)
+                record_name = ".vector-mosaic-rh-mission-release.json"
+                successor_record = json.loads((target_release_root / record_name).read_bytes())
+                successor_record.update(
+                    release_sha=successor_sha,
+                    bundle_sha256=hashlib.sha256(b"compatible-successor-bundle").hexdigest(),
+                )
+                (successor_root / record_name).write_bytes(
+                    recovery_fixture.canonical_json_bytes(successor_record)
+                )
+                successor_request = {**request, "target_release_sha": successor_sha}
+                successor_path = fixture.root / "root6-prerequisites-successor.json"
+                successor_path.write_text(json.dumps(successor_request), encoding="utf-8")
+                successor_arguments = SimpleNamespace(request=str(successor_path))
+                with (
+                    patch.object(TOOL, "_store_root6_prerequisite_paths", return_value=fixture.paths),
+                    patch.object(TOOL, "_read_owner_release_commit", return_value=successor_sha),
+                    patch.object(TOOL, "REPO_ROOT", successor_root),
+                    patch.object(TOOL, "create_installed_current_backup", side_effect=AssertionError("must reuse source")),
+                    patch.object(migration_executor, "_connect_workspace", side_effect=AssertionError("must not open migration writer")),
+                    patch.object(migration_executor, "_apply_offline_migration_plan", side_effect=AssertionError("must not rebuild index")),
+                    patch.object(migration_executor, "_write_exclusive", side_effect=AssertionError("must not create an Attempt")),
+                    patch.object(shutil, "copyfile", side_effect=AssertionError("must not manufacture a migration copy")),
+                    patch.object(workspace_recovery, "_copy_verified", side_effect=AssertionError("must reuse target bytes")),
+                    patch.object(workspace_recovery, "_publish_bound_backup_stage", side_effect=AssertionError("must not publish another BackupSet")),
+                ):
+                    successor_canonical.write_bytes(fixture.canonical_bytes + b"\n")
+                    with self.assertRaises(TOOL.MissionInterfaceError) as changed_canonical:
+                        TOOL._run_owner_prepare_store_root6_prerequisites(successor_arguments, options)
+                    self.assertEqual(changed_canonical.exception.code, "canonical_binding_stale")
+                    successor_canonical.write_bytes(fixture.canonical_bytes)
+                    with patch.object(
+                        TOOL, "_quiesce_and_seal_store_root6_source",
+                        return_value=(fixture.store, live, "0" * 64),
+                    ):
+                        with self.assertRaisesRegex(TOOL.MissionInterfaceError, "exact stopped live Store"):
+                            TOOL._run_owner_prepare_store_root6_prerequisites(successor_arguments, options)
+                    successor = TOOL._run_owner_prepare_store_root6_prerequisites(successor_arguments, options)
+                self.assertEqual(successor, {**first, "target_release_sha": successor_sha})
+                self.assertEqual(first["target_release_sha"], target_release_sha)
+                self.assertEqual(retained_identity(), retained_before)
+                self.assertEqual(TOOL._sqlite_file_sha256(fixture.paths.database), live_before)
+
+                # The existing transition owner admits the same frozen data
+                # under the successor. Only its normal exchange publication
+                # creates a copy; preparation above could not manufacture one.
+                transition_request = {
+                    **{key: successor[key] for key in (
+                        "mission_id", "workspace_root", "source_release_sha", "target_release_sha",
+                        "source_backup_id", "source_backup_manifest_sha256", "migration_id",
+                        "target_backup_id", "target_backup_manifest_sha256",
+                    )},
+                    "schema_version": TOOL.STORE_ROOT6_TRANSITION_OWNER_REQUEST_SCHEMA_VERSION_V3,
+                    "target_schema_version": 12, "operation": "prepare",
+                    "exchange_database": str(exchange_database),
+                }
+                transition_path = fixture.root / "root6-successor-transition.json"
+                transition_path.write_text(json.dumps(transition_request), encoding="utf-8")
+                with (
+                    patch.object(TOOL, "_store_root6_paths", return_value=(fixture.paths, exchange_database)),
+                    patch.object(TOOL, "_read_owner_release_commit", return_value=successor_sha),
+                    patch.object(TOOL, "REPO_ROOT", successor_root),
+                    patch.object(TOOL, "execute_offline_migration", side_effect=AssertionError("transition only reissues")),
+                    patch.object(TOOL, "rebackup_verified_offline_migration", side_effect=AssertionError("transition must not rebackup")),
+                ):
+                    transition_path.write_text(json.dumps({
+                        **transition_request, "target_backup_manifest_sha256": "0" * 64,
+                    }), encoding="utf-8")
+                    with self.assertRaises(TOOL.MissionInterfaceError) as changed_manifest:
+                        TOOL._run_owner_prepare_store_root6_transition(SimpleNamespace(request=str(transition_path)), options)
+                    self.assertEqual(changed_manifest.exception.code, "backup_manifest_mismatch")
+                    transition_path.write_text(json.dumps(transition_request), encoding="utf-8")
+                    prepared = TOOL._run_owner_prepare_store_root6_transition(SimpleNamespace(request=str(transition_path)), options)
+                for key in ("source_backup_id", "source_backup_manifest_sha256", "migration_id",
+                            "target_backup_id", "target_backup_manifest_sha256", "target_release_sha"):
+                    self.assertEqual(prepared[key], successor[key])
+                self.assertEqual(retained_identity(), retained_before)
+                self.assertEqual(TOOL._sqlite_file_sha256(fixture.paths.database), live_before)
+                self.assertEqual(TOOL._sqlite_file_sha256(exchange_database), (
+                    target.manifest.sqlite_sha256, target.manifest.sqlite_length,
+                ))
+                # Host configuration/rollback coverage remains at its existing
+                # controller tests. Native Linux runs use the actual exchange;
+                # the portable fixture's synthetic swap proves no OS atomicity.
+                if os.name == "posix":
+                    from rh_mission_host_control.templates import remote_dispatcher as remote
+
+                    remote._rename_exchange(
+                        fixture.paths.database, exchange_database,
+                        expected_source=remote._database_identity(fixture.paths.database),
+                        expected_destination=remote._database_identity(exchange_database),
+                    )
+                else:
+                    temporary_source = exchange_database.parent / ".fixture-source"
+                    os.replace(fixture.paths.database, temporary_source)
+                    os.replace(exchange_database, fixture.paths.database)
+                    os.replace(temporary_source, exchange_database)
+                self.assertEqual(TOOL._sqlite_file_sha256(exchange_database), live_before)
+                self.assertEqual(retained_identity(), retained_before)
+                runtime_release_sha = successor_sha
+            else:
+                exchange_database.parent.mkdir(exist_ok=True)
+                os.replace(fixture.paths.database, exchange_database)
+                shutil.copyfile(
+                    target.path / target.manifest.sqlite_relative_path,
+                    fixture.paths.database,
+                )
             target_logical_sha256 = TOOL._read_only_logical_digest(
                 target.path / target.manifest.sqlite_relative_path
-            )
-            shutil.copyfile(
-                target.path / target.manifest.sqlite_relative_path,
-                fixture.paths.database,
             )
             self.assertEqual(
                 TOOL._sqlite_journal_mode(fixture.paths.database), "delete"
@@ -1449,7 +1578,7 @@ class RhMissionCliTests(unittest.TestCase):
                 "mission_id": TOOL.DOT6_MISSION_ID,
                 "workspace_root": str(fixture.paths.root),
                 "exchange_database": str(exchange_database),
-                "target_release_sha": target_release_sha,
+                "target_release_sha": runtime_release_sha,
                 "target_backup_manifest_sha256": (
                     target.manifest.manifest_sha256
                 ),
@@ -1488,7 +1617,7 @@ class RhMissionCliTests(unittest.TestCase):
                 patch.object(
                     TOOL,
                     "_read_owner_release_commit",
-                    return_value=target_release_sha,
+                    return_value=runtime_release_sha,
                 ),
                 patch.object(
                     TOOL,
