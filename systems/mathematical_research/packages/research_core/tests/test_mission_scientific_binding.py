@@ -457,6 +457,126 @@ class MissionScientificInitializationTests(unittest.TestCase):
         self.assertEqual(self.store.paths.database.read_bytes(), database_bytes)
         self.assertEqual(self._tables(), before)
 
+    def test_offline_migrated_target_keeps_original_initialization_principal(self):
+        import test_workspace_recovery as recovery_fixture
+        from test_workspace_schema12_migration import initialize_schema10_fixture
+        from research_core import owner_content_access, workspace_store as store_module
+        from research_core.migration_executor import execute_offline_migration
+        from research_core.workspace_paths import stable_principal_owner_binding
+        from research_core.workspace_recovery import RecoveryLifecycle, prepare_offline_migration
+        from research_core.workspace_schema import _connect_workspace
+
+        # Reuse the real BackupSet closure fixture, then finish its Epoch under
+        # the original principal before running the actual offline migration.
+        source = recovery_fixture.WorkspaceRecoveryTests(methodName="runTest")
+        source.fixture_project_id = "project.rh"
+        source.fixture_mission_id = "mission.1"
+        self.addCleanup(source.doCleanups)
+        with mock.patch.object(store_module.WorkspaceStore, "initialize_direct_mission_workspace",
+                               side_effect=initialize_schema10_fixture):
+            source.setUp()
+        self.interface = fixtures.MissionInterface.open(
+            source.paths.root, expected_project_id=source.project_id,
+            expected_mission_id=source.mission_id, canonical_snapshot=source.snapshot,
+        )
+        self.store = self.interface._store
+        metadata = self.store.read_metadata()
+        owner = stable_principal_owner_binding(attest_current_principal())
+        self.store.claim_writer(
+            owner=owner, creation_basis="scientific initialization migration fixture",
+            expected_project_commit=metadata["current_project_commit"],
+            expected_root_digest=metadata["current_root_digest"],
+            expected_canonical_authority_digest=metadata["canonical_authority_digest"],
+        )
+        self._fail(source.epoch_id)
+        self._quiesce()
+        backup = source.create_backup("scientific-initialization-source10")
+        plan = prepare_offline_migration(
+            backup=backup, target_schema_version=12, lifecycle=RecoveryLifecycle.QUIESCED,
+        )
+        migrated = execute_offline_migration(
+            plan=plan, backup=backup, migration_id="scientific-initialization-10to12",
+            actor="test.scientific-initialization",
+        )
+
+        # Select the real migrated image at this disposable original root.
+        # A staging import would append a principal-rebinding writer and hide
+        # the migration-tail admission defect this regression must exercise.
+        source_uri = f"{migrated.database.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(source_uri, uri=True, isolation_level=None)) as source_connection, \
+                closing(_connect_workspace(source.paths.database)) as target_connection:
+            source_connection.backup(target_connection)
+        self.interface = fixtures.MissionInterface.open(
+            source.paths.root, expected_project_id=source.project_id,
+            expected_mission_id=source.mission_id, canonical_snapshot=source.snapshot,
+        )
+        self.store = self.interface._store
+        self.before_mission = self.store.get_head(self.mission_id)
+        document = deep_thaw(self.document)
+        document["treatments"]["surviving-contour"]["sources"][0]["reference"].update(
+            revision=self.before_mission.reference.revision,
+            payload_sha256=self.before_mission.payload_digest,
+        )
+        self.document = document
+        self.arguments = {
+            "expected_mission_revision": self.before_mission.reference.revision,
+            "expected_mission_payload_sha256": self.before_mission.payload_digest,
+            "expected_canonical_authority_digest": self.store.read_metadata()["canonical_authority_digest"],
+            "expected_store_cut": self._cut(), "context_document": document,
+        }
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            connection.row_factory = sqlite3.Row
+            tail = dict(connection.execute("SELECT * FROM writer_epoch ORDER BY epoch DESC LIMIT 1").fetchone())
+            predecessor = dict(connection.execute("SELECT * FROM writer_epoch WHERE epoch = ?",
+                                                  (tail["predecessor_epoch"],)).fetchone())
+        self.assertEqual(tail["owner"], "workspace_schema.offline_migration")
+        self.assertEqual(tail["lifecycle"], "quiesced")
+        self.assertEqual(predecessor["owner"], owner)
+        self.assertEqual(predecessor["lifecycle"], "quiesced")
+        before = self._tables()
+        with mock.patch("research_core.workspace_store.stable_principal_owner_binding",
+                        return_value="os-principal:someone-else"):
+            for operation in (self._preflight, self._initialize):
+                with self.assertRaises(StaleWriterError):
+                    operation()
+                self.assertEqual(self._tables(), before)
+
+        # A digest-consistent actor label alone must not stand in for the
+        # actual migration transition that links the original principal.
+        changed_tail = {**tail, "creation_basis": "unrelated-migration"}
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            connection.execute("UPDATE writer_epoch SET creation_basis = ?, row_digest = ? WHERE epoch = ?",
+                               (changed_tail["creation_basis"], store_module._writer_digest(changed_tail), tail["epoch"]))
+            connection.commit()
+        try:
+            tampered = self._tables()
+            for operation in (self._preflight, self._initialize):
+                with self.assertRaises((StaleWriterError, WorkspaceIntegrityError)):
+                    operation()
+                self.assertEqual(self._tables(), tampered)
+        finally:
+            with closing(sqlite3.connect(self.store.paths.database)) as connection:
+                connection.execute("UPDATE writer_epoch SET creation_basis = ?, row_digest = ? WHERE epoch = ?",
+                                   (tail["creation_basis"], tail["row_digest"], tail["epoch"]))
+                connection.commit()
+
+        with mock.patch.object(owner_content_access, "verify_owner_content_relation",
+                               side_effect=AssertionError("initialization repeated the complete index audit")):
+            self.assertFalse(self._preflight()["writes"])
+            self.assertEqual(self._tables(), before)
+            first = self._initialize()
+            after = self._tables()
+            replay = self._initialize()
+        self.assertEqual({**replay, "idempotent": False}, first)
+        self.assertTrue(replay["idempotent"])
+        self.assertEqual(len(after["writer_epoch"]), len(before["writer_epoch"]) + 1)
+        self.assertEqual(self._tables(), after)
+        self.assertEqual(deep_thaw(self.store.get_head(self.context_id).payload), document)
+        self.assertEqual(self.store.get_head(self.mission_id).payload["scientific_context_id"], self.context_id.value)
+        self.assertEqual(self.store.read_metadata()["lifecycle"], "quiesced")
+        self.assertIsNone(self.store.read_metadata()["current_writer_epoch"])
+        self.store.verify_integrity()
+
     def test_lost_ack_replays_the_joint_commit_without_a_second_claim(self):
         with mock.patch.object(self.store, "_after_commit", side_effect=RuntimeError("lost initialization acknowledgement")):
             with self.assertRaisesRegex(CommittedCommandAcknowledgementError, "lost initialization acknowledgement"):

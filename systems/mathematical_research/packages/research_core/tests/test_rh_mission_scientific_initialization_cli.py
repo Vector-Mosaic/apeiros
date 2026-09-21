@@ -143,6 +143,9 @@ class ScientificContextInitializationCliTests(unittest.TestCase):
         self.store.verify_integrity.side_effect = AssertionError(
             "unchanged prepared image must not repeat its full integrity audit"
         )
+        order = Mock()
+        order.attach_mock(self.store.validate_scientific_context_initialization, "preflight")
+        order.attach_mock(self.digest, "digest")
         result = self._invoke()
         paths = TOOL.WorkspacePaths(self.root)
         self.standalone.assert_called_once_with(paths.database, location="scientific initialization target")
@@ -150,6 +153,7 @@ class ScientificContextInitializationCliTests(unittest.TestCase):
         self.connection.execute.assert_called_once_with("BEGIN")
         self.store.verify_integrity.assert_not_called()
         self.digest.assert_called_once_with(self.connection)
+        self.assertEqual([item[0] for item in order.mock_calls], ["preflight", "digest"])
         self.store.validate_scientific_context_initialization.assert_called_once_with(
             mission_id=TOOL.DOT6_MISSION_ID,
             expected_head_revision=7,
@@ -174,18 +178,30 @@ class ScientificContextInitializationCliTests(unittest.TestCase):
                 self.digest.return_value = "0" * 64 if field == "logical_digest" else "f" * 64
                 self.store._metadata.return_value = {"current_project_commit": 99 if field == "project_commit" else 12}
                 self.connection.reset_mock()
+                self.digest.reset_mock()
+                self.store.validate_scientific_context_initialization.reset_mock()
                 with self.assertRaisesRegex(ValueError, "differs from its prepared image"):
                     self._invoke()
                 self.connection.close.assert_called_once_with()
-                self.store.validate_scientific_context_initialization.assert_not_called()
+                if field == "project_commit":
+                    self.store.validate_scientific_context_initialization.assert_not_called()
+                    self.digest.assert_not_called()
+                else:
+                    self.store.validate_scientific_context_initialization.assert_called_once()
+                    self.digest.assert_called_once_with(self.connection)
                 self._assert_no_runtime_write()
 
     def test_validation_propagates_core_rejection_without_wal_or_leaked_snapshot(self) -> None:
-        self.store.validate_scientific_context_initialization.side_effect = ValueError("source qualification rejected")
-        with self.assertRaisesRegex(ValueError, "source qualification rejected"):
-            self._invoke()
-        self.connection.close.assert_called_once_with()
-        self._assert_no_runtime_write()
+        for reason in ("source qualification rejected", "same quiesced principal required"):
+            with self.subTest(reason=reason):
+                self.connection.reset_mock()
+                self.store.validate_scientific_context_initialization.side_effect = ValueError(reason)
+                self.digest.side_effect = AssertionError("rejected preflight scanned the whole logical image")
+                with self.assertRaisesRegex(ValueError, reason):
+                    self._invoke()
+                self.digest.assert_not_called()
+                self.connection.close.assert_called_once_with()
+                self._assert_no_runtime_write()
 
     def test_closed_request_rejects_missing_extra_and_unknown_operation_before_core(self) -> None:
         cases = []

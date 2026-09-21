@@ -5357,6 +5357,42 @@ def _validate_scientific_initialization_source(
             raise WorkspaceIntegrityError("scientific initialization lost its exact initial Context")
 
 
+def _scientific_initialization_same_principal_custody(
+    connection: sqlite3.Connection, *, project_id: str,
+    writer: sqlite3.Row | None, owner: str, cut: Mapping[str, Any],
+) -> bool:
+    """Retain principal custody through the exact nonsemantic 10-to-12 step."""
+
+    if (writer is None or writer["project_id"] != project_id
+        or writer["lifecycle"] != "quiesced"
+        or writer["row_digest"] != _writer_digest(writer)):
+        return False
+    if writer["owner"] == owner:
+        return True
+    if writer["owner"] != "workspace_schema.offline_migration":
+        return False
+    # With no execution argument this authenticates the existing migration
+    # transition, not another migration or full projection/index audit.
+    transition = _validated_schema_v12_root_transition(connection)
+    if (transition.writer_epoch != writer["epoch"]
+        or transition.project_commit_no != cut["project_commit"]
+        or transition.root_digest != cut["current_root_digest"]
+        or transition.transition_digest != cut["transition_head_digest"]
+        or transition.canonical_authority_digest != cut["canonical_authority_digest"]):
+        return False
+    predecessor = connection.execute(
+        "SELECT * FROM writer_epoch WHERE epoch = ?", (writer["predecessor_epoch"],),
+    ).fetchone()
+    return (
+        predecessor is not None
+        and predecessor["epoch"] == writer["epoch"] - 1
+        and predecessor["project_id"] == project_id
+        and predecessor["lifecycle"] == "quiesced"
+        and predecessor["owner"] == owner
+        and predecessor["row_digest"] == _writer_digest(predecessor)
+    )
+
+
 def _validate_scientific_initialization_history(
     connection: sqlite3.Connection, *, store: "WorkspaceStore",
     journal: _ValidatedTransitionJournalRow,
@@ -5421,10 +5457,12 @@ def _validate_scientific_initialization_history(
     prior_writer = None if writer is None else connection.execute(
         "SELECT * FROM writer_epoch WHERE epoch = ?", (writer["predecessor_epoch"],),
     ).fetchone()
-    if (writer is None or prior_writer is None or writer["row_digest"] != _writer_digest(writer)
-        or prior_writer["row_digest"] != _writer_digest(prior_writer)
-        or writer["lifecycle"] != "quiesced" or prior_writer["lifecycle"] != "quiesced"
-        or writer["owner"] != receipt["writer_owner"] or prior_writer["owner"] != receipt["writer_owner"]
+    if (writer is None or writer["row_digest"] != _writer_digest(writer)
+        or writer["lifecycle"] != "quiesced" or writer["owner"] != receipt["writer_owner"]
+        or not _scientific_initialization_same_principal_custody(
+            connection, project_id=store.project_id, writer=prior_writer,
+            owner=receipt["writer_owner"], cut=cut,
+        )
         or writer["creation_basis"] != "owner-initialized-scientific-context:" + command_id
         or receipt["writer_creation_basis"] != writer["creation_basis"]):
         raise WorkspaceIntegrityError("scientific initialization lacks its original same-principal closed custody")
@@ -34530,7 +34568,9 @@ class WorkspaceStore:
                 tail = _validated_writer_epoch_tail(connection, project_id=self.project_id)
                 if (int(metadata["schema_version"]) != 12 or int(metadata["root_digest_version"]) != 6
                     or metadata["lifecycle"] != "quiesced" or metadata["current_writer_epoch"] is not None
-                    or tail is None or tail["lifecycle"] != "quiesced" or tail["owner"] != owner):
+                    or not _scientific_initialization_same_principal_custody(
+                        connection, project_id=self.project_id, writer=tail, owner=owner, cut=cut,
+                    )):
                     raise StaleWriterError("initialization preflight requires schema12/root6 and the same quiesced principal")
                 before = connection.execute("SELECT payload_json, payload_digest FROM mission_revision WHERE object_id = ? AND revision = ?",
                                             (mission_id, expected_head_revision)).fetchone()
@@ -35922,8 +35962,10 @@ class WorkspaceStore:
                         semantic = successor_source.semantic_payload
                         if (int(claim_metadata["schema_version"]) != 12
                             or int(claim_metadata["root_digest_version"]) != 6
-                            or tail is None or tail["lifecycle"] != "quiesced"
-                            or tail["owner"] != atomic_writer_claim_owner
+                            or not _scientific_initialization_same_principal_custody(
+                                connection, project_id=self.project_id, writer=tail,
+                                owner=atomic_writer_claim_owner, cut=expected_cut,
+                            )
                             or semantic["writer_owner"] != atomic_writer_claim_owner
                             or semantic["writer_creation_basis"] != atomic_writer_claim_creation_basis):
                             raise StaleWriterError("scientific initialization requires schema12/root6 and the same quiesced principal")

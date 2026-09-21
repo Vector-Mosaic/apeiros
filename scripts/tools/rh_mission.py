@@ -2793,9 +2793,11 @@ def _run_owner_scientific_context_initialization(
         try:
             connection.execute("BEGIN")
             metadata = store._metadata(connection)
-            if (_logical_database_digest(connection) != runtime_request.get("target_logical_sha256")
-                or metadata["current_project_commit"] != cut["project_commit"]):
+            if metadata["current_project_commit"] != cut["project_commit"]:
                 raise ValueError("scientific initialization target differs from its prepared image")
+            # Reject inadmissible writer/request/source qualifications before
+            # scanning the complete logical image. Both checks still use this
+            # exact immutable snapshot, and neither authorizes a write.
             store.validate_scientific_context_initialization(
                 mission_id=mission_id, expected_head_revision=request["expected_mission_revision"],
                 expected_head_payload_digest=request["expected_mission_payload_sha256"],
@@ -2803,6 +2805,8 @@ def _run_owner_scientific_context_initialization(
                 expected_canonical_authority_digest=request["expected_canonical_authority_digest"],
                 principal_attestation=attest_current_principal(), _connection_override=connection,
             )
+            if _logical_database_digest(connection) != runtime_request.get("target_logical_sha256"):
+                raise ValueError("scientific initialization target differs from its prepared image")
         finally:
             connection.close()
         return result
