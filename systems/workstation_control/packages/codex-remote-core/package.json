@@ -15,6 +15,14 @@
       "types": "./dist/rh-controller.d.ts",
       "node": "./dist/rh-controller.js"
     },
+    "./rh-accounts-controller": {
+      "types": "./dist/rh-accounts-controller.d.ts",
+      "node": "./dist/rh-accounts-controller.js"
+    },
+    "./rh-accounts": {
+      "types": "./dist/rh-accounts.d.ts",
+      "default": "./dist/rh-accounts.js"
+    },
     "./rh-observation": {
       "types": "./dist/rh-observation.d.ts",
       "default": "./dist/rh-observation.js"
