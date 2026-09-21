@@ -1868,7 +1868,9 @@ class MissionObservationMigrationTests(unittest.TestCase):
     def test_migrated_root5_decisions_and_exact_evidence_sources_use_authenticated_index(self):
         from contextlib import ExitStack
 
+        from research_core import mission_frontier, mission_retrieval
         from research_core import workspace_store as store_module
+        from research_core.mission_interface import _formal_request_projection
         from research_core.mission_evidence import (
             RawCaptureArtifactInput,
             commit_evidence_meaning,
@@ -1894,6 +1896,16 @@ class MissionObservationMigrationTests(unittest.TestCase):
             store_module.IdentityKind.STRATEGY, "strategy.recovery",
         ))
         self.assertIsNotNone(old_strategy)
+        original_strategy = deep_thaw(source.store.read_strategy_revision(
+            mission_id=source.mission_id, strategy_id="strategy.recovery", revision=1,
+        ))
+        original_typed_strategy = mission_frontier._stored_strategy(original_strategy)
+        expected_strategy_document = mission_retrieval._semantic_document(
+            "strategy", original_typed_strategy.record.document,
+        )
+        expected_strategy_document["formal_requests"] = _formal_request_projection(
+            original_typed_strategy,
+        )
         new_strategy = Schema10MigrationTests._advance_strategy_revision(
             self, source.store, command_id="observation.schema9.strategy",
             marker="retained-observation-decision",
@@ -1953,8 +1965,8 @@ class MissionObservationMigrationTests(unittest.TestCase):
         self.assertEqual(source.store.read_metadata()["schema_version"], 9)
         backup = source.create_backup("observation-retained-root5-source")
         root6 = migration._migrate(backup, target=10, label="observation-root6")
-        indexed = migration._migrate(root6, target=11, label="observation-indexed-root6")
-        self.assertEqual(indexed.manifest.store.schema_version, 11)
+        indexed = migration._migrate(root6, target=12, label="observation-indexed-root6")
+        self.assertEqual(indexed.manifest.store.schema_version, 12)
         self.assertEqual(indexed.manifest.store.root_digest_version, 6)
 
         # Use the existing staging import owner to rebind the sealed BackupSet
@@ -1977,7 +1989,7 @@ class MissionObservationMigrationTests(unittest.TestCase):
             canonical_snapshot=source.snapshot)
         store = interface._store
         before = deep_thaw(store.read_metadata())
-        self.assertEqual(before["schema_version"], 11)
+        self.assertEqual(before["schema_version"], 12)
         self.assertEqual(before["root_digest_version"], 6)
         self.assertIsNone(before["current_writer_epoch"])
         with store.direct_recovery_read_scope():
@@ -2053,6 +2065,38 @@ class MissionObservationMigrationTests(unittest.TestCase):
             old = observe("exact_record", handle="strategy:strategy.recovery@1", source_binding=binding)
             self.assertEqual(json.loads(base64.b64decode(old["items"][0]["content_base64"]))[
                 "integrated_comparison"], old_strategy.payload["integrated_comparison"])
+
+            # Exercise the real root dispatcher without activating the imported
+            # Mission: its independent live Epoch gate is covered by root-query
+            # tests. This interval proves exact historical Strategy projection
+            # uses the same authenticated cut/index as observation, not the
+            # exhaustive legacy-origin reader guarded above.
+            strategy_handle = "strategy:strategy.recovery@1"
+            selection = {"mode": "read", "purpose": "retained Strategy decision",
+                         "ids": [strategy_handle]}
+            with mock.patch.object(interface, "_direct_epoch_authority", return_value=object()), \
+                    mock.patch.object(mission_frontier, "_stored_strategy",
+                        wraps=mission_frontier._stored_strategy) as stored_strategy:
+                exact = mission_retrieval.root_retrieve(interface, selection,
+                    executive_epoch_id=source.epoch_id)["items"][0]
+            self.assertEqual(exact["status"], "readable")
+            self.assertEqual(exact["id"], strategy_handle)
+            self.assertEqual(json.loads(exact["readable_content"]), expected_strategy_document)
+            self.assertEqual(deep_thaw(stored_strategy.call_args.args[0]), original_strategy)
+            with store.direct_recovery_read_scope():
+                cut = int(store.read_root_retrieval_cut()["project_commit"])
+                with mock.patch.object(interface, "_mission_id", "mission.other"):
+                    absent = mission_retrieval._exact_read(interface, strategy_handle,
+                        source_project_commit=cut)
+                self.assertEqual(absent["status"], "not_found")
+                for failure in (store_module.OwnerContentIndexUnavailableError,
+                                store_module.WorkspaceIntegrityError):
+                    with self.subTest(index_failure=failure.__name__), \
+                            mock.patch.object(store, "read_indexed_observation_owner",
+                                side_effect=failure("unavailable or inconsistent index")), \
+                            self.assertRaises(failure):
+                        mission_retrieval._exact_read(interface, strategy_handle,
+                            source_project_commit=cut)
 
             old_handle = "evidence:evidence.observation.retained-root5@1"
             with mock.patch.object(store, "read_raw_capture_artifact_bytes",

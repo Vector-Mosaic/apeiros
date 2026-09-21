@@ -8571,9 +8571,19 @@ def _prepare_portable_fixed_target_restore(
     verified_source: BackupSet | None,
 ) -> RestoredWorkspace:
     restored_root, parent, parent_identity = _validated_fixed_target_path(target_root)
-    source = _verify_backup_tree_contents(
-        backup_directory,
-        enforce_source_location=False,
+    # Staging already admitted this exact completed source against its retained
+    # manifest pin. Recheck its bytes/custody, not SQLite and Evidence history.
+    source = (
+        _verify_backup_tree_contents(
+            backup_directory,
+            enforce_source_location=False,
+        )
+        if verified_source is None
+        else _inspect_backup_tree_contents(
+            backup_directory,
+            enforce_source_location=False,
+            expected_manifest_sha256=verified_source.manifest.manifest_sha256,
+        )
     )
     verified = _verify_portable_restore_source(source, verified_source=verified_source)
     (

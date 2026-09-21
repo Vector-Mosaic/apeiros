@@ -8357,11 +8357,12 @@ test(
         limits: { diskReserveBytes: 0, flushMilliseconds: 60_000 },
       })
       const store = new runtimeHost.JsonMissionHostStateStore(config)
-      const beforeReconstruction = await bridge.reconstruct()
       const beforeSnapshot = await bridge.hostSnapshot()
-      assert.equal(beforeReconstruction.project_id, descriptor.project_id)
-      assert.equal(beforeReconstruction.mission_id, descriptor.mission_id)
-      assert.equal(beforeReconstruction.observed_project_commit, descriptor.project_commit)
+      // These setup identities are current-cut facts, not a history-recovery test.
+      const beforeCurrentState = beforeSnapshot.current_state as JsonObject
+      assert.equal(beforeCurrentState.project_id, descriptor.project_id)
+      assert.equal(beforeCurrentState.mission_id, descriptor.mission_id)
+      assert.equal(beforeCurrentState.observed_project_commit, descriptor.project_commit)
       assert.equal(
         (beforeSnapshot.authorization_cut as JsonObject).current_root_digest,
         descriptor.root_digest,

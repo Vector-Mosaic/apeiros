@@ -141,19 +141,44 @@ def evidence_source_navigation(sources: Any) -> dict[str, Any]:
     }
 
 
-def _exact_read(service: Any, requested: str) -> dict[str, Any]:
+def _exact_read(
+    service: Any, requested: str, *, source_project_commit: int | None = None,
+) -> dict[str, Any]:
     kind, identity, revision = service._parse_retrieval_id(requested)
     try:
         if kind in OWNER_KINDS or kind == "capture-annotation":
             if kind == "strategy":
-                from .mission_frontier import read_strategy_revision
+                from .mission_frontier import _stored_strategy, read_strategy_revision
                 from .mission_interface import _formal_request_projection
-                exact_strategy = read_strategy_revision(
-                    service._store,
-                    mission_id=service._mission_id,
-                    strategy_id=identity,
-                    revision=revision,
-                )
+                if revision is not None and source_project_commit is not None:
+                    # The held schema12 cut authenticates the indexed origin,
+                    # including retained root5 history. Do not rediscover that
+                    # history through the generic Store revision proof or fall
+                    # back to it when this index is absent or inconsistent.
+                    indexed = service._store.read_indexed_observation_owner(
+                        mission_id=service._mission_id, kind=kind,
+                        identity=identity, revision=revision,
+                        source_project_commit=source_project_commit,
+                    )
+                    if indexed is None:
+                        raise StaleCommandError("Strategy is absent from this Mission")
+                    selected = indexed["owner"]
+                    reference = selected["reference"]
+                    exact_strategy = _stored_strategy({
+                        "strategy_id": reference["identity"],
+                        "mission_id": selected["mission_id"],
+                        "revision": reference["revision"],
+                        "payload": selected["document"],
+                        "payload_digest": reference["payload_sha256"],
+                        **selected["revision_provenance"],
+                    })
+                else:
+                    exact_strategy = read_strategy_revision(
+                        service._store,
+                        mission_id=service._mission_id,
+                        strategy_id=identity,
+                        revision=revision,
+                    )
                 owner = {
                     "reference": deep_thaw(exact_strategy.to_reference()),
                     "document": deep_thaw(exact_strategy.record.document),
@@ -1276,7 +1301,12 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
                 raise StaleCommandError("scientific publication result is absent from this Mission")
             return deep_thaw(result)
         if mode == "read":
-            return {"mode": mode, "purpose": selection["purpose"], "scope": {"basis": "exact_selection", "checkpoint_id": None, "selection": deep_thaw(selection)}, "completeness": "exhausted", "state": "present", "items": [_exact_read(service, value) for value in selection["ids"]], "next_cursor": None}
+            indexed_cut = (
+                int(cut_profile["project_commit"])
+                if service._store.read_metadata()["schema_version"] == 12
+                else None
+            )
+            return {"mode": mode, "purpose": selection["purpose"], "scope": {"basis": "exact_selection", "checkpoint_id": None, "selection": deep_thaw(selection)}, "completeness": "exhausted", "state": "present", "items": [_exact_read(service, value, source_project_commit=indexed_cut) for value in selection["ids"]], "next_cursor": None}
         query = _normalized(selection)
         cut = int(cut_profile["project_commit"])
         checkpoint = _checkpoint(service, selection.get("checkpoint_id"))

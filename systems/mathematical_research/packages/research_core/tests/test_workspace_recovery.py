@@ -1925,7 +1925,13 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             ) as source_audit, patch.object(
                 WorkspaceStore, "verify_integrity", autospec=True,
                 side_effect=WorkspaceStore.verify_integrity,
-            ) as store_audit:
+            ) as store_audit, patch.object(
+                recovery_module, "_sqlite_integrity",
+                side_effect=AssertionError("pinned staging copy repeated SQLite integrity"),
+            ) as sqlite_audit, patch.object(
+                recovery_module, "_load_persisted_backup_evidence",
+                side_effect=AssertionError("pinned staging copy repeated persisted Evidence audit"),
+            ) as evidence_audit:
                 imported = import_portable_backup_to_staging(
                     backup_directory=portable,
                     target_root=target,
@@ -1939,6 +1945,8 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             # copying and the bounded writer/root rebind do not change science.
             source_audit.assert_not_called()
             store_audit.assert_not_called()
+            sqlite_audit.assert_not_called()
+            evidence_audit.assert_not_called()
             self.assertIsInstance(imported, StagingPortableImportReport)
             self.assertEqual(imported.status, "staging_imported_quiesced")
             self.assertEqual(imported.mission_id, self.mission_id)
@@ -2025,7 +2033,13 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             ) as replay_source_audit, patch.object(
                 WorkspaceStore, "verify_integrity", autospec=True,
                 side_effect=WorkspaceStore.verify_integrity,
-            ) as replay_store_audit:
+            ) as replay_store_audit, patch.object(
+                recovery_module, "_sqlite_integrity",
+                side_effect=AssertionError("pinned staging replay repeated SQLite integrity"),
+            ) as replay_sqlite_audit, patch.object(
+                recovery_module, "_load_persisted_backup_evidence",
+                side_effect=AssertionError("pinned staging replay repeated persisted Evidence audit"),
+            ) as replay_evidence_audit:
                 replay = import_portable_backup_to_staging(
                     backup_directory=portable,
                     target_root=target,
@@ -2039,6 +2053,8 @@ class WorkspaceRecoveryTests(unittest.TestCase):
             # not the unchanged mathematical history.
             replay_source_audit.assert_not_called()
             replay_store_audit.assert_not_called()
+            replay_sqlite_audit.assert_not_called()
+            replay_evidence_audit.assert_not_called()
             self.assertEqual(replay.to_payload(), imported.to_payload())
             self.assertEqual(
                 {
