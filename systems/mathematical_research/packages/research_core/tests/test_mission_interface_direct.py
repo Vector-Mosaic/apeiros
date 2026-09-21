@@ -6492,7 +6492,8 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertEqual(oriented["status"], "completed", oriented)
         orientation = oriented["result"]["orientation"]
         self.assertTrue(orientation["current_strategy"]["handle"].startswith("strategy:"))
-        self.assertIn("branch", {item["kind"] for item in orientation["strategy_ground"]})
+        self.assertEqual(orientation["schema_version"], "mathematical_research.executive_orientation.v3")
+        self.assertNotIn("strategy_ground", orientation)
         self.assertNotIn("opportunity_portfolio", orientation)
 
         pending_capture_id = self._capture_pending_material(epoch_id)
@@ -7346,11 +7347,12 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             "owner_refs": [{"id": item["candidate_id"]} for item in candidate_inputs],
         }, executive_epoch_id=epoch)
         self.assertEqual(strategy["status"], "completed", strategy)
-        cards = self.interface.executive_orientation()["strategy_ground"]
-        self.assertEqual(len(cards), 4)
-        for card in cards:
-            self.assertEqual(card["kind"], "candidate")
-            self.assertNotIn("argument_edges", card["summary"])
+        orientation = self.interface.executive_orientation()
+        self.assertNotIn("strategy_ground", orientation)
+        self.assertEqual(
+            {reference["id"] for reference in orientation["current_strategy"]["owner_refs"]},
+            {item["candidate_id"] for item in candidate_inputs},
+        )
 
     def test_argument_authority_exception_rejects_nested_owner_facts_and_extra_fields(self):
         epoch = self._authorize()

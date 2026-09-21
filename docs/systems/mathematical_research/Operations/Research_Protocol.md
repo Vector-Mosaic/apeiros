@@ -14,6 +14,11 @@ owns the research constitution, [Contracts](../Contracts.md) owns the exact
 owner/operation contracts, and Workstation Control owns concrete execution
 effects.
 
+The release-owned [RH instruction entrypoint](../Instructions/AGENTS.md) and its
+role/guide routes apply the maintained framework to this scientific protocol.
+They preserve mathematical judgment and the existing owner boundaries, not
+repository engineering workflow or additional mandatory records/checks.
+
 Historical Campaign protocols and receipts preserve what earlier work did.
 They do not impose current lane counts, budgets, waves, predictions,
 qualification gates, or closeout receipts.
@@ -62,7 +67,7 @@ At the beginning of an Epoch, and when a deliberate refresh is useful, use
 - current Mission purpose and proof standard;
 - independent Mission-wide scientific Context: parent questions, surviving
   capability, scoped exclusions/non-exclusions, interfaces and qualifications;
-- the current Strategy and its exact selected one-hop ground;
+- the complete current Strategy and its exact navigable causal references;
 - compact Mission/Strategy-root checkpoint continuity and unresolved-pointer
   attention;
 - OPEN Candidate A1, admitted-result, and selected formal attention; and
@@ -71,6 +76,10 @@ At the beginning of an Epoch, and when a deliberate refresh is useful, use
 
 Scientific exposure is independent of Strategy selection, nonrecursive, and
 qualified by its exact root/deeper Context metadata and selected-source changes.
+A Strategy reference does not automatically load its owner body. Retrieve the
+exact source when its details matter; maintain recognition-critical meaning in
+the scientific Context rather than replacing source detail with titles or
+mechanically expanding every cited record.
 An unbound or locally unavailable view is an explicit awareness limit, not
 permission to infer a Context or reconstruct every retained owner. Successful
 owner-write results already expose the exact changed meaning; a material
@@ -184,6 +193,13 @@ rather than a transcript bundle. A leaf helper cannot spawn; the Mission
 boundary independently contains any depth-three spawn/thread event. Keep
 Mission schema discovery and every `rh_mission` owner operation in the root
 executive; workers do not receive that console.
+An ordinary direct researcher may instead receive the separate read-only
+research grant when autonomous source discovery helps its assignment. It can
+read current or retained sources and selected Context at qualified query cuts,
+but cannot write, use formal work, grant itself authority or enlarge a frozen
+review basis. Its leaf helpers receive relevant source through the researcher,
+not an inherited grant. Historical Scout/Historian and A1/Admission assignments
+retain their distinct scopes.
 
 A collaboration-wait expiry is a polling wakeup, not a deadline. Unfinished
 descendants continue unless a concrete mathematical or Strategy reason makes

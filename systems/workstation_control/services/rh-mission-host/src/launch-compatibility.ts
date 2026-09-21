@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 
-import type { BoundedGoalEpochRequest } from '../../../packages/codex-thread-core/dist/index.js'
+import { resolveGoalEpochInstructions, type BoundedGoalEpochRequest } from '../../../packages/codex-thread-core/dist/index.js'
 import { loadPinnedCodexModelCatalog, type MissionHostConfig } from './config.js'
 
 function measure(text: string) {
@@ -19,23 +19,28 @@ export function measureMissionLaunchCompatibility(
 ) {
   const policy = loadPinnedCodexModelCatalog(config.modelCatalogPath)
   const requestJson = JSON.stringify(request)
+  const instructions = resolveGoalEpochInstructions(request, [config.repoRoot])
+  const resolvedRequestJson = JSON.stringify({ ...request, developerInstructions: instructions.developerInstructions })
   const components = {
     objective: measure(request.objective),
     developer_instructions: measure(request.developerInstructions),
+    initial_context_data: measure(request.initialContextText ?? ''),
     dynamic_tools: measure(JSON.stringify(request.dynamicTools)),
     environments: measure(JSON.stringify(request.environments)),
     selected_capabilities: measure(JSON.stringify(request.selectedCapabilities)),
     request_json: measure(requestJson),
+    resolved_developer_instructions: measure(instructions.developerInstructions),
+    resolved_request_json: measure(resolvedRequestJson),
     resolved_base_instructions: measure(policy.baseInstructions),
   }
   // Byte-level BPE represents each accounted UTF-8 byte with at most one token.
   // Count the whole request JSON (including its quoting/keys) conservatively,
   // plus the resolved catalog template once. Component metrics are not summed.
-  const upperBound = components.request_json.utf8_bytes + components.resolved_base_instructions.utf8_bytes
+  const upperBound = components.resolved_request_json.utf8_bytes + components.resolved_base_instructions.utf8_bytes
   const established = upperBound <= policy.effectiveContextAllowanceTokens
   return {
-    schema_version: 'workstation_control.rh_mission_launch_compatibility.v1',
-    status: established ? 'compatible' as const : 'compatibility_not_established' as const,
+    schema_version: 'workstation_control.rh_mission_launch_compatibility.v2',
+    status: established ? 'compatible' as const : 'inconclusive' as const,
     scope: 'accounted_host_controlled_launch_payload' as const,
     model: config.expectedModel,
     catalog: { path: policy.catalogPath, sha256: policy.catalogSha256 },
@@ -67,21 +72,8 @@ export function measureMissionLaunchCompatibility(
     ],
     provider_wire_equivalence_claimed: false,
     history_erasure_claimed: false,
-  }
-}
-
-export class MissionLaunchCompatibilityError extends Error {
-  readonly code = 'compatibility_not_established'
-  constructor(readonly compatibility: ReturnType<typeof measureMissionLaunchCompatibility>) {
-    super('Accounted Host launch payload compatibility is not established')
-    this.name = 'MissionLaunchCompatibilityError'
-  }
-}
-
-export function requireMissionLaunchCompatibility(
-  compatibility: ReturnType<typeof measureMissionLaunchCompatibility>,
-): void {
-  if (compatibility.status !== 'compatible') {
-    throw new MissionLaunchCompatibilityError(compatibility)
+    // An upper bound above the allowance does not establish actual overflow.
+    // The ordinary native request boundary still enforces supported model limits.
+    admission_effect: 'informational_only' as const,
   }
 }

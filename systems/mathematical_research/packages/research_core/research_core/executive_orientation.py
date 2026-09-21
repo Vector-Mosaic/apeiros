@@ -2,7 +2,7 @@
 
 The ``*_in_snapshot`` functions require the caller's existing Store read scope.
 They do not call reconstruction, recursively expand owners, or parse quoted
-mathematical text. Exact reads and startup cards share the explicit projections.
+mathematical text. Exact reads and source corrections use explicit projections.
 """
 
 from __future__ import annotations
@@ -33,7 +33,6 @@ from .formal_session import (
 )
 from .mission_frontier import (
     PersistedStrategyRevision,
-    StrategyRevision,
     read_strategy_revision,
 )
 from .json_support import canonical_json_bytes
@@ -46,7 +45,7 @@ from .workspace_store import (
 )
 
 
-ORIENTATION_SCHEMA = "mathematical_research.executive_orientation.v2"
+ORIENTATION_SCHEMA = "mathematical_research.executive_orientation.v3"
 HOST_SNAPSHOT_SCHEMA = "mathematical_research.mission_host_snapshot.v4"
 _REF_KEYS = {"kind", "identity", "revision", "payload_sha256"}
 _STRATEGY_FIELDS = (
@@ -117,17 +116,6 @@ _CONTEXT_READ_FIELDS = (
     "untrusted_material_locators",
     "historical_advisory_scope",
 )
-_CONTEXT_STARTUP_FIELDS = (
-    "purpose",
-    "question",
-    "indispensable_ground",
-    "known_omissions",
-    "restricted_uses",
-    "restrictions",
-    "independence_treatment",
-    "invalidation_conditions",
-    "historical_advisory_scope",
-)
 _SCIENTIFIC_CONTEXT_FIELDS = (
     "purpose", "question", "treatments", "exposed_treatments",
     "known_omissions", "restricted_uses", "restrictions", "independence_treatment",
@@ -168,7 +156,7 @@ _CANDIDATE_FIELDS = (
     "smallest_falsifier",
     "full_rh_case",
 )
-_CANDIDATE_STARTUP_FIELDS = tuple(
+_CANDIDATE_QUALIFICATION_FIELDS = tuple(
     field
     for field in _CANDIDATE_FIELDS
     if field not in {"argument_edges", "argument_steps"}
@@ -217,7 +205,7 @@ _RESERVED_EVIDENCE_SUBJECT_FIELDS = {
         "cited_basis",
     ),
 }
-_EVIDENCE_STARTUP_SUBJECT_FIELDS = {
+_EVIDENCE_QUALIFICATION_SUBJECT_FIELDS = {
     "evidence_meaning": ("statement", "semantic_role", "decision_consequence"),
     # The unverified artifact remains in CAS; routing and digest facts are private.
     "purported_complete_route": ("kind", "candidate_id", "claimed_scope"),
@@ -439,27 +427,21 @@ def semantic_owner_document(kind: str, document: Mapping[str, Any]) -> dict[str,
     return projected
 
 
-def strategy_ground_document(kind: str, document: Mapping[str, Any]) -> dict[str, Any]:
-    """Select startup fields before copying excluded exact-readable material."""
+def _non_context_source_qualification_document(
+    kind: str, document: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Project literal source qualifications without expanding referenced owners."""
 
     if kind == "context":
+        raise ValueError("Context source qualifications require an exact selection")
+    if kind == "candidate":
         document = {
             field: document[field]
-            for field in (
-                _SCIENTIFIC_CONTEXT_FIELDS
-                if document.get("schema_version") == 3
-                else _CONTEXT_STARTUP_FIELDS
-            )
-            if field in document
-        }
-    elif kind == "candidate":
-        document = {
-            field: document[field]
-            for field in _CANDIDATE_STARTUP_FIELDS
+            for field in _CANDIDATE_QUALIFICATION_FIELDS
             if field in document
         }
     elif kind == "evidence":
-        fields = _EVIDENCE_STARTUP_SUBJECT_FIELDS.get(str(document.get("subtype")))
+        fields = _EVIDENCE_QUALIFICATION_SUBJECT_FIELDS.get(str(document.get("subtype")))
         subject = document.get("subject")
         if fields is None or not isinstance(subject, Mapping):
             raise WorkspaceIntegrityError(
@@ -996,10 +978,9 @@ def source_qualification_document(
     if selection is not None:
         raise ValueError("only Context sources have treatment selections")
     if kind == "evidence" and document.get("subtype") == "evidence_meaning":
-        # The narrower Strategy startup projection remains unchanged. A source
-        # correction additionally needs these declared scientific qualifiers,
-        # not an Evidence dependency inventory or arbitrary future fields.
-        fields = (*_EVIDENCE_STARTUP_SUBJECT_FIELDS["evidence_meaning"],
+        # Corrections carry the declared scientific qualifiers required for
+        # recognition, not an Evidence dependency inventory or inferred summary.
+        fields = (*_EVIDENCE_QUALIFICATION_SUBJECT_FIELDS["evidence_meaning"],
                   "objects", "hypotheses", "domain", "normalization", "quantifiers",
                   "parent_bet_outcome", "standing")
         return semantic_owner_document(kind, {
@@ -1010,7 +991,7 @@ def source_qualification_document(
             )
             for field in _EVIDENCE_FIELDS if field in document
         })
-    return strategy_ground_document(kind, document)
+    return _non_context_source_qualification_document(kind, document)
 
 
 def _scientific_read_call(reference: Mapping[str, Any]) -> dict[str, Any]:
@@ -1058,9 +1039,6 @@ def _local_scientific_read_failure(service: Any, error: Exception) -> str:
 def scientific_context_in_snapshot(
     service: Any,
     mission_owner: Mapping[str, Any],
-    *,
-    ground_owners: Any = (),
-    strategy_ground: Any = (),
 ) -> dict[str, Any]:
     """Resolve independent scientific membership within the caller's held cut.
 
@@ -1084,19 +1062,7 @@ def scientific_context_in_snapshot(
     result["binding"] = {"context_id": identity}
     contexts: dict[str, tuple[Any, Any, str | None]] = {}
     sources: dict[tuple[str, str, int, str], tuple[Any, str | None]] = {}
-    body_locations: dict[tuple[Any, ...], str] = {}
-    qualification_locations: dict[tuple[str, str, int, str], tuple[str, Any]] = {}
-    for index, owner in enumerate(ground_owners):
-        key = reference_key(owner["reference"])
-        sources[key] = (owner, None)
-        summary = strategy_ground[index]["summary"]
-        qualification_locations[key] = (f"/strategy_ground/{index}/summary", summary)
-        if owner["reference"]["kind"] == "context" and "treatments" in summary:
-            for treatment_id in summary["treatments"]:
-                escaped = treatment_id.replace("~", "~0").replace("/", "~1")
-                body_locations[(*key, treatment_id)] = (
-                    f"/strategy_ground/{index}/summary/treatments/{escaped}"
-                )
+    qualification_locations: dict[tuple[Any, ...], tuple[str, Any]] = {}
 
     def context_unavailable(context_id: str, treatment_id: str | None,
                             reason: str, reference: Any = None) -> None:
@@ -1170,8 +1136,6 @@ def scientific_context_in_snapshot(
 
     uses: dict[tuple[Any, ...], dict[str, Any]] = {}
     for context_reference, treatment_id, treatment in selected:
-        key = (*reference_key(context_reference), treatment_id)
-        location = body_locations.get(key)
         entry = {"context_reference": deep_thaw(context_reference), "treatment_id": treatment_id}
         if reference_key(context_reference) != reference_key(root_reference):
             # Direct membership is itself a source-use path: enclosing deeper
@@ -1182,10 +1146,7 @@ def scientific_context_in_snapshot(
                 field: deep_thaw(selected_context[field])
                 for field in _SCIENTIFIC_CONTEXT_QUALIFICATION_FIELDS
             }
-        if location is None:
-            entry["content"] = deep_thaw(treatment)
-        else:
-            entry["content_ref"] = {"orientation_path": location}
+        entry["content"] = deep_thaw(treatment)
         result["treatments"].append(entry)
         for source in treatment["sources"]:
             # Background-only history remains exact authored content but does
@@ -1288,11 +1249,18 @@ def scientific_context_in_snapshot(
             result["source_changes"].append(change)
             continue
         change["state"] = "advanced_same_identity"
-        existing = qualification_locations.get(reference_key(current_reference))
+        qualification_key = (
+            *reference_key(current_reference), canonical_json_bytes(selection)
+        )
+        existing = qualification_locations.get(qualification_key)
         if existing is not None and canonical_json_bytes(existing[1]) == canonical_json_bytes(qualification):
             change["qualification_ref"] = {"orientation_path": existing[0]}
         else:
             change["qualification"] = qualification
+            qualification_locations[qualification_key] = (
+                f"/scientific_context/source_changes/{len(result['source_changes'])}/qualification",
+                qualification,
+            )
         result["source_changes"].append(change)
     if result["unavailable"]:
         result["state"] = "partial"
@@ -1316,80 +1284,6 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
     strategy = current_strategy_in_snapshot(service, mission)
     strategy_ref = strategy.to_reference()
     proof = proof_attention_in_snapshot(service, canonical_snapshot=canonical_snapshot)
-    open_a1 = {
-        (
-            item["candidate_ref"]["id"],
-            item["candidate_ref"]["revision"],
-            item["candidate_ref"]["payload_sha256"],
-        ): item
-        for item in proof["open_candidate_a1"]
-    }
-    connections = strategy_connections(strategy.record.document)
-    excluded = {reference_key(mission_ref), reference_key(strategy_ref)}
-    ground = []
-    ground_owners = []
-    for key, selected_connections in connections.items():
-        if key in excluded:
-            continue
-        kind, identity, revision, digest = key
-        selected_reference = {
-            "kind": kind,
-            "identity": identity,
-            "revision": revision,
-            "payload_sha256": digest,
-        }
-        owner = service._read_current_strategy_selected_owner(
-            selected_reference
-        )
-        if (
-            owner["mission_id"] != service._mission_id
-            or reference_key(owner["reference"]) != key
-        ):
-            raise WorkspaceIntegrityError(
-                "Strategy ground differs from exact Mission-scoped selected owner"
-            )
-        state = str(owner["selected_revision_state"])
-        current_reference = owner["current_reference"]
-        a1 = open_a1.get((f"{kind}:{identity}", revision, digest))
-        summary = (
-            {
-                "treatment": "see_proof_attention",
-                "claim_disposition": a1["claim_disposition"],
-            }
-            if a1 is not None
-            else strategy_ground_document(kind, owner["document"])
-        )
-        if kind == "strategy":
-            provenance = owner["revision_provenance"]
-            if not isinstance(provenance, Mapping) or set(provenance) != {
-                "predecessor_revision",
-                "created_actor",
-                "created_at",
-            }:
-                raise WorkspaceIntegrityError(
-                    "selected Strategy lacks exact persisted revision provenance"
-                )
-            selected_strategy = PersistedStrategyRevision(
-                StrategyRevision(owner["document"], digest),
-                revision,
-                provenance["predecessor_revision"],
-                provenance["created_actor"],
-                provenance["created_at"],
-            )
-            summary["formal_requests"] = _formal_requests(selected_strategy)
-        ground.append(
-            {
-                "kind": kind,
-                "handle": retrieval_handle(owner["reference"]),
-                "selected_revision_state": state,
-                "current_head_handle": None
-                if current_reference is None
-                else retrieval_handle(current_reference),
-                "strategy_connections": selected_connections,
-                "summary": summary,
-            }
-        )
-        ground_owners.append(owner)
     current_strategy = {
         "handle": retrieval_handle(strategy_ref),
         **semantic_owner_document("strategy", strategy.record.document),
@@ -1507,10 +1401,7 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
             **semantic_owner_document("mission", mission["document"]),
         },
         "current_strategy": current_strategy,
-        "strategy_ground": ground,
-        "scientific_context": scientific_context_in_snapshot(
-            service, mission, ground_owners=ground_owners, strategy_ground=ground
-        ),
+        "scientific_context": scientific_context_in_snapshot(service, mission),
         "continuity": continuity,
         "proof_attention": proof,
         "formal_attention": formal,

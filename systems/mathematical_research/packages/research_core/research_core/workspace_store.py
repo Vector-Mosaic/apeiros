@@ -1025,6 +1025,10 @@ _SUCCESSOR_LOCAL_ROOT_DIGEST_SENTINEL = "0" * 64
 _RAW_CAPTURE_CANONICAL_AUTHORITY_SENTINEL = "0" * 64
 _EVIDENCE_MEANING_COMMAND_KIND = "commit_evidence_meaning_revision"
 _SCIENTIFIC_INITIALIZATION_COMMAND_KIND = "initialize_mission_scientific_context"
+_SCIENTIFIC_REVISION_COMMAND_KIND = "revise_mission_scientific_context"
+_STOPPED_SCIENTIFIC_COMMAND_KINDS = frozenset({
+    _SCIENTIFIC_INITIALIZATION_COMMAND_KIND, _SCIENTIFIC_REVISION_COMMAND_KIND,
+})
 _CANDIDATE_A1_TRIAGE_COMMAND_KIND = "commit_candidate_a1_triage_revision"
 _ADMISSION_CASE_COMMAND_KIND = "commit_complete_claim_admission_case"
 _ADMISSION_REVIEW_COMMAND_KIND = "commit_complete_claim_admission_review"
@@ -1060,6 +1064,7 @@ _SUCCESSOR_STORAGE_COMMAND_KINDS = frozenset(
         "reauthorize_mission_revision",
         "bind_mission_scientific_context",
         _SCIENTIFIC_INITIALIZATION_COMMAND_KIND,
+        _SCIENTIFIC_REVISION_COMMAND_KIND,
         "fence_mission_revision",
         "commit_candidate_revision",
         "commit_branch_revision",
@@ -1393,6 +1398,7 @@ class _SuccessorStorageCommandSource:
             "reauthorize_mission_revision",
             "bind_mission_scientific_context",
             _SCIENTIFIC_INITIALIZATION_COMMAND_KIND,
+            _SCIENTIFIC_REVISION_COMMAND_KIND,
         }:
             if self.executive_epoch_id is not None:
                 raise ValueError(
@@ -2588,7 +2594,7 @@ _FAMILY_COMMAND_KINDS: Mapping[RevisionCommandFamily, frozenset[str]] = (
                     "commit_capture_scope_annotation_revision",
                 }
             ),
-            RevisionCommandFamily.CONTEXT: frozenset({"commit_context_revision", "commit_scientific_context_publication"}),
+            RevisionCommandFamily.CONTEXT: frozenset({"commit_context_revision", "commit_scientific_context_publication", _SCIENTIFIC_REVISION_COMMAND_KIND}),
             RevisionCommandFamily.SESSION: frozenset(
                 {"commit_formal_session_revision"}
             ),
@@ -4927,7 +4933,7 @@ def _validate_scientific_publication_transaction(
     store: "WorkspaceStore", connection: sqlite3.Connection, source: _SuccessorStorageCommandSource,
 ) -> None:
     """Check exact preimages, scoped backing and visibility inside the writer."""
-    if source.command_kind not in {"commit_scientific_context_publication", _SCIENTIFIC_INITIALIZATION_COMMAND_KIND}:
+    if source.command_kind not in {"commit_scientific_context_publication", *_STOPPED_SCIENTIFIC_COMMAND_KINDS}:
         return
     from .context_revision import (
         _validate_first_class_context_document, _exposure_key, context_reference_projection,
@@ -4942,6 +4948,23 @@ def _validate_scientific_publication_transaction(
             "contexts": ({"context_id": document["context_id"], "expected_head": None,
                           "payload": document, "changed_treatment_ids": sorted(document["treatments"]),
                           "removed_treatment_ids": (), "changed": True},),
+        }
+    elif source.command_kind == _SCIENTIFIC_REVISION_COMMAND_KIND:
+        document = semantic["context"]
+        previous, _ = _scientific_exact_source(
+            connection, store=store, mission_id=str(semantic["mission_id"]),
+            reference=semantic["update"]["expected_head"],
+        )
+        semantic = {
+            "mission_id": semantic["mission_id"], "evidence": None,
+            "exposure_required": (), "semantic_noop": False,
+            "contexts": ({"context_id": document["context_id"],
+                          "expected_head": semantic["update"]["expected_head"],
+                          "payload": document,
+                          "changed_treatment_ids": sorted(key for key, value in document["treatments"].items()
+                              if key not in previous["treatments"] or canonical_json_bytes(value) != canonical_json_bytes(previous["treatments"][key])),
+                          "removed_treatment_ids": sorted(set(previous["treatments"]) - set(document["treatments"])),
+                          "changed": True},),
         }
     if set(semantic) != {"mission_id", "contexts", "evidence", "exposure_required", "semantic_noop"}:
         raise WorkspaceIntegrityError("scientific publication has the wrong closed shape")
@@ -5357,6 +5380,84 @@ def _validate_scientific_initialization_source(
             raise WorkspaceIntegrityError("scientific initialization lost its exact initial Context")
 
 
+def _validate_stopped_scientific_revision_source(
+    connection: sqlite3.Connection, *, project_id: str,
+    source: _SuccessorStorageCommandSource, commit_no: int, require_current: bool,
+) -> None:
+    """Authenticate one bound Context successor without inventing an Epoch."""
+    from .context_revision import (
+        PersistedContextRevision, _record_from_document, context_reference_key,
+        prepare_scientific_context_update_for_scope,
+    )
+
+    semantic = source.semantic_payload
+    if set(semantic) != {"mission_id", "mission_reference", "context", "update",
+                         "expected_store_cut", "writer_owner", "writer_creation_basis"}:
+        raise WorkspaceIntegrityError("stopped scientific revision source has the wrong closed shape")
+    mission_id = _require_text(semantic["mission_id"], "mission_id")
+    mission_ref = semantic["mission_reference"]
+    mission_kind, mission_identity, mission_revision, mission_digest = context_reference_key(mission_ref)
+    update = semantic["update"]
+    if not isinstance(update, Mapping) or update.get("create") is not None:
+        raise WorkspaceIntegrityError("stopped scientific revision cannot create a Context")
+    context_kind, context_id, context_revision, context_digest = context_reference_key(update.get("expected_head"))
+    mission_object = TypedWorkspaceId(IdentityKind.MISSION, mission_id)
+    context_object = TypedWorkspaceId(IdentityKind.CONTEXT, context_id)
+    cut = _validated_mission_host_store_cut(semantic["expected_store_cut"])
+    _require_text(semantic["writer_owner"], "scientific revision writer owner")
+    _require_text(semantic["writer_creation_basis"], "scientific revision writer creation basis")
+    if (source.family is not RevisionCommandFamily.CONTEXT or source.executive_epoch_id is not None
+        or mission_kind != "mission" or mission_identity != mission_id or context_kind != "context"
+        or source.target_head_key != context_object.key
+        or source.expected_target_revision != context_revision
+        or source.expected_target_payload_digest != context_digest
+        or cut["project_commit"] + 1 != commit_no):
+        raise WorkspaceIntegrityError("stopped scientific revision has invalid exact owner scope")
+    mission_row = connection.execute(
+        "SELECT * FROM mission_revision WHERE object_id = ? AND revision = ?",
+        (mission_id, mission_revision),
+    ).fetchone()
+    context_row = connection.execute(
+        "SELECT * FROM context_revision WHERE object_id = ? AND revision = ?",
+        (context_id, context_revision),
+    ).fetchone()
+    if (mission_row is None or str(mission_row["payload_digest"]) != mission_digest
+        or context_row is None or str(context_row["payload_digest"]) != context_digest):
+        raise StaleCommandError("stopped scientific revision exact preimage is absent or changed")
+    for identity, row in ((mission_object, mission_row), (context_object, context_row)):
+        if _require_historical_typed_revision_origin(
+            connection, project_id=project_id, object_id=identity, row=row,
+        ) >= commit_no:
+            raise WorkspaceIntegrityError("stopped scientific revision preimage does not precede its effect")
+    mission = loads_strict_json_object(str(mission_row["payload_json"]))
+    if (mission.get("project_id") != project_id or mission.get("mission_id") != mission_id
+        or mission.get("scientific_context_id") != context_id):
+        raise StaleCommandError("stopped scientific revision must retain the exact Mission Context binding")
+    previous = PersistedContextRevision(
+        record=_record_from_document(loads_strict_json_object(str(context_row["payload_json"]))),
+        revision=context_revision, payload_digest=context_digest,
+        predecessor_revision=None if context_row["predecessor_revision"] is None else int(context_row["predecessor_revision"]),
+        created_actor=str(context_row["created_actor"]), created_at=str(context_row["created_at"]),
+        is_current_head=_successor_head_from_connection(connection, context_object.key) == (context_revision, context_digest),
+    )
+    prepared = prepare_scientific_context_update_for_scope(
+        project_id=project_id, mission_id=mission_id, update=update, previous=previous,
+    )
+    dependencies = dict(prepared.dependency_heads)
+    if mission_object.key in dependencies and dependencies[mission_object.key] != (mission_revision, mission_digest):
+        raise WorkspaceIntegrityError("stopped scientific revision conflicts with its Mission preimage")
+    dependencies[mission_object.key] = (mission_revision, mission_digest)
+    if (not prepared.changed or canonical_json_bytes(prepared.record.document) != canonical_json_bytes(semantic["context"])
+        or source.dependency_heads != _normalize_successor_dependency_heads(dependencies)):
+        raise WorkspaceIntegrityError("stopped scientific revision differs from its exact prepared patch")
+    if require_current:
+        if _operation_active_executive_epoch_chains(connection, mission_id):
+            raise StaleCommandError("stopped scientific revision requires no authorized or bound Executive Epoch")
+        if (_successor_head_from_connection(connection, mission_object.key) != (mission_revision, mission_digest)
+            or _successor_head_from_connection(connection, context_object.key) != (context_revision, context_digest)):
+            raise StaleCommandError("stopped scientific revision Mission or Context head is stale")
+
+
 def _scientific_initialization_same_principal_custody(
     connection: sqlite3.Connection, *, project_id: str,
     writer: sqlite3.Row | None, owner: str, cut: Mapping[str, Any],
@@ -5497,6 +5598,213 @@ def _validate_scientific_initialization_history(
         raise WorkspaceIntegrityError("scientific initialization historical source envelope differs")
 
 
+def _validate_stopped_scientific_revision_history(
+    connection: sqlite3.Connection,
+    *,
+    store: "WorkspaceStore",
+    journal: _ValidatedTransitionJournalRow,
+) -> None:
+    """Reconstruct a stopped Context-only revision from its original owners.
+
+    The command receipt retains its explicit authored patch and source binding,
+    not a second complete Context payload. The exact changed Context revision
+    supplies that payload; current heads or later source availability never
+    replace the command's original preimages.
+    """
+    from .context_revision import (
+        _scientific_context_dependency_heads,
+        context_reference_key,
+        context_reference_projection,
+    )
+
+    row = journal.row
+    command_id = str(row["command_id"])
+    commit_no = int(row["project_commit_no"])
+    if row["command_kind"] != _SCIENTIFIC_REVISION_COMMAND_KIND:
+        raise WorkspaceIntegrityError("stopped scientific revision has the wrong command owner")
+    result_row = connection.execute(
+        "SELECT result_json FROM command_result WHERE command_id = ?", (command_id,),
+    ).fetchone()
+    if result_row is None:
+        raise WorkspaceIntegrityError("stopped scientific revision lost its immutable result")
+    result = loads_strict_json_object(str(result_row["result_json"]))["result"]
+    receipt = result.get("scientific_revision")
+    if not isinstance(receipt, Mapping) or set(receipt) != {"origin_root_identity", "source"}:
+        raise WorkspaceIntegrityError("stopped scientific revision result has invalid source bindings")
+    origin_root_identity = _require_text(receipt["origin_root_identity"], "origin_root_identity")
+    retained_source = receipt["source"]
+    if not isinstance(retained_source, Mapping) or set(retained_source) != {
+        "mission_id", "mission_reference", "update", "expected_store_cut",
+        "writer_owner", "writer_creation_basis",
+    }:
+        raise WorkspaceIntegrityError("stopped scientific revision retained source has the wrong closed shape")
+
+    refs = tuple(_parse_journal_revision_reference(key) for key in journal.changed_head_references)
+    if (
+        len(refs) != 1
+        or refs[0].object_id.kind is not IdentityKind.CONTEXT
+        or len(journal.changed_heads) != 1
+        or journal.auxiliary_writes
+        or journal.evidence_head_advances
+    ):
+        raise WorkspaceIntegrityError("stopped scientific revision must have exactly one Context owner")
+    context_ref = refs[0]
+    persisted = connection.execute(
+        "SELECT * FROM context_revision WHERE object_id = ? AND revision = ?",
+        (context_ref.object_id.value, context_ref.revision),
+    ).fetchone()
+    if persisted is None:
+        raise WorkspaceIntegrityError("stopped scientific revision Context is absent")
+    context = loads_strict_json_object(str(persisted["payload_json"]))
+    if (
+        canonical_payload(context).sha256 != str(persisted["payload_digest"])
+        or _require_historical_typed_revision_origin(
+            connection, project_id=store.project_id,
+            object_id=context_ref.object_id, row=persisted,
+        ) != commit_no
+    ):
+        raise WorkspaceIntegrityError("stopped scientific revision Context differs from its original effect")
+
+    update = retained_source["update"]
+    if not isinstance(update, Mapping) or set(update) != {
+        "context_id", "expected_head", "create", "patch",
+    }:
+        raise WorkspaceIntegrityError("stopped scientific revision lost its authored update")
+    expected_head = update["expected_head"]
+    predecessor_kind, predecessor_id, predecessor_revision, predecessor_digest = context_reference_key(expected_head)
+    if (
+        predecessor_kind != "context"
+        or predecessor_id != context_ref.object_id.value
+        or context_ref.revision != predecessor_revision + 1
+        or update["context_id"] != context_ref.object_id.key
+        or update["create"] is not None
+        or not isinstance(update["patch"], Mapping)
+    ):
+        raise WorkspaceIntegrityError("stopped scientific revision is not its contiguous Context successor")
+    predecessor = connection.execute(
+        "SELECT * FROM context_revision WHERE object_id = ? AND revision = ?",
+        (predecessor_id, predecessor_revision),
+    ).fetchone()
+    if predecessor is None or str(predecessor["payload_digest"]) != predecessor_digest:
+        raise WorkspaceIntegrityError("stopped scientific revision lost its exact Context preimage")
+    before = loads_strict_json_object(str(predecessor["payload_json"]))
+    if (
+        canonical_payload(before).sha256 != predecessor_digest
+        or _require_historical_typed_revision_origin(
+            connection, project_id=store.project_id,
+            object_id=context_ref.object_id, row=predecessor,
+        ) >= commit_no
+    ):
+        raise WorkspaceIntegrityError("stopped scientific revision Context preimage has the wrong origin")
+    changed_ids = tuple(sorted(
+        key for key, value in context["treatments"].items()
+        if key not in before["treatments"]
+        or canonical_json_bytes(value) != canonical_json_bytes(before["treatments"][key])
+    ))
+    dependencies = dict(_scientific_context_dependency_heads(context, changed_ids))
+    mission_reference = retained_source["mission_reference"]
+    mission_kind, mission_id, mission_revision, mission_digest = context_reference_key(mission_reference)
+    if mission_kind != "mission" or mission_id != retained_source["mission_id"]:
+        raise WorkspaceIntegrityError("stopped scientific revision has an invalid Mission reference")
+    mission_key = TypedWorkspaceId(IdentityKind.MISSION, mission_id).key
+    mission_head = (mission_revision, mission_digest)
+    if mission_key in dependencies and dependencies[mission_key] != mission_head:
+        raise WorkspaceIntegrityError("stopped scientific revision treatment guard contradicts its Mission binding")
+    dependencies[mission_key] = mission_head
+
+    semantic = {**deep_thaw(retained_source), "context": context}
+    writes = (RevisionWrite(
+        object_id=context_ref.object_id,
+        payload=context,
+        expected_revision=predecessor_revision,
+    ),)
+    request = {"revision": semantic}
+    source = _SuccessorStorageCommandSource(
+        family=RevisionCommandFamily.CONTEXT,
+        command_kind=_SCIENTIFIC_REVISION_COMMAND_KIND,
+        request_digest=canonical_payload(request).sha256,
+        projection_digest=_successor_projection_digest(writes, (), ()),
+        semantic_payload=semantic,
+        executive_epoch_id=None,
+        target_head_key=context_ref.object_id.key,
+        expected_target_revision=predecessor_revision,
+        expected_target_payload_digest=predecessor_digest,
+        dependency_heads=_normalize_successor_dependency_heads(dependencies),
+    )
+    _validate_stopped_scientific_revision_source(
+        connection, project_id=store.project_id, source=source,
+        commit_no=commit_no, require_current=False,
+    )
+
+    cut = _validated_mission_host_store_cut(semantic["expected_store_cut"])
+    before_commit = connection.execute(
+        "SELECT * FROM project_commit WHERE commit_no = ?", (cut["project_commit"],),
+    ).fetchone()
+    if (
+        cut["project_commit"] + 1 != commit_no
+        or before_commit is None
+        or before_commit["root_digest"] != cut["current_root_digest"]
+        or before_commit["transition_head_digest"] != cut["transition_head_digest"]
+        or before_commit["canonical_authority_digest"] != cut["canonical_authority_digest"]
+    ):
+        raise WorkspaceIntegrityError("stopped scientific revision lost its original Store cut")
+    writer = connection.execute(
+        "SELECT * FROM writer_epoch WHERE epoch = ?", (row["writer_epoch"],),
+    ).fetchone()
+    prior_writer = None if writer is None else connection.execute(
+        "SELECT * FROM writer_epoch WHERE epoch = ?", (writer["predecessor_epoch"],),
+    ).fetchone()
+    if (
+        writer is None
+        or writer["row_digest"] != _writer_digest(writer)
+        or writer["lifecycle"] != "quiesced"
+        or writer["owner"] != semantic["writer_owner"]
+        or not _scientific_initialization_same_principal_custody(
+            connection, project_id=store.project_id, writer=prior_writer,
+            owner=semantic["writer_owner"], cut=cut,
+        )
+        or writer["creation_basis"] != "owner-revised-scientific-context:" + command_id
+        or semantic["writer_creation_basis"] != writer["creation_basis"]
+    ):
+        raise WorkspaceIntegrityError("stopped scientific revision lacks its original same-principal closed custody")
+    for edge in context_reference_projection(context, purpose="retention"):
+        backing, origin = _scientific_exact_source(
+            connection, store=store, mission_id=mission_id,
+            reference=edge["reference"], require_ordinary_availability=False,
+        )
+        if origin >= commit_no:
+            raise WorkspaceIntegrityError("scientific source did not precede stopped revision")
+        selection = edge.get("selection")
+        if selection is not None and selection["mode"] == "treatments" and (
+            backing.get("schema_version") != 3
+            or any(key not in backing["treatments"] for key in selection["treatment_ids"])
+        ):
+            raise WorkspaceIntegrityError("stopped scientific revision source selection is absent")
+
+    authority = _issue_successor_command_authority(
+        source=source, project_id=store.project_id, root_identity=origin_root_identity,
+        command_id=command_id, actor=str(row["actor"]), command_kind=_SCIENTIFIC_REVISION_COMMAND_KIND,
+        request=request, writes=writes, result=result, auxiliary_writes=(), evidence_head_advances=(),
+        expected_project_commit=_SUCCESSOR_LOCAL_PROJECT_COMMIT_SENTINEL,
+        expected_root_digest=_SUCCESSOR_LOCAL_ROOT_DIGEST_SENTINEL,
+        expected_canonical_authority_digest=cut["canonical_authority_digest"],
+    )
+    bound = _successor_bound_request_payload(
+        project_id=store.project_id, root_identity=origin_root_identity,
+        command_id=command_id, command_kind=_SCIENTIFIC_REVISION_COMMAND_KIND,
+        actor=str(row["actor"]), request=request,
+        prepared=tuple((write, canonical_payload(write.payload), canonical_payload(write.authorization),
+                        canonical_payload(write.terminal_history)) for write in writes),
+        frozen_auxiliary=(), evidence_head_advances=(), frozen_result=result,
+        command_authority=authority,
+        expected_project_commit=_SUCCESSOR_LOCAL_PROJECT_COMMIT_SENTINEL,
+        expected_root_digest=_SUCCESSOR_LOCAL_ROOT_DIGEST_SENTINEL,
+        expected_canonical_authority_digest=cut["canonical_authority_digest"], canonical_effect="none",
+    )
+    if bound.sha256 != str(row["request_digest"]):
+        raise WorkspaceIntegrityError("stopped scientific revision historical source envelope differs")
+
+
 def _validate_successor_epoch_transaction(
     connection: sqlite3.Connection,
     *,
@@ -5508,6 +5816,15 @@ def _validate_successor_epoch_transaction(
     cas: EvidenceCAS | None = None,
 ) -> None:
     """Gate successor writes on one exact live Epoch inside the sole transaction."""
+
+    if source.command_kind == _SCIENTIFIC_REVISION_COMMAND_KIND:
+        if prepared_auxiliary:
+            raise WorkspaceIntegrityError("stopped scientific revision cannot write auxiliary meaning")
+        _validate_stopped_scientific_revision_source(
+            connection, project_id=project_id, source=source,
+            commit_no=commit_no, require_current=True,
+        )
+        return
 
     if source.command_kind == _SCIENTIFIC_INITIALIZATION_COMMAND_KIND:
         if prepared_auxiliary:
@@ -7378,6 +7695,24 @@ def _require_replayed_successor_effect(
 ) -> None:
     """Authenticate the exact persisted effect selected by replay or no-op."""
 
+    if source.command_kind == _SCIENTIFIC_REVISION_COMMAND_KIND:
+        journal = _validated_commit_envelope(connection, project_id=project_id, commit_no=project_commit)
+        context = source.semantic_payload["context"]
+        identity = TypedWorkspaceId(IdentityKind.CONTEXT, context["context_id"])
+        expected_ref = RevisionRef(identity, source.expected_target_revision + 1)
+        if (journal is None or journal.row["command_kind"] != source.command_kind
+            or journal.changed_head_references != frozenset({expected_ref.key})
+            or len(journal.changed_heads) != 1 or journal.auxiliary_writes or journal.evidence_head_advances):
+            raise WorkspaceIntegrityError("stopped scientific revision replay differs from its Context-only effect")
+        row = connection.execute("SELECT * FROM context_revision WHERE object_id = ? AND revision = ?",
+                                 (identity.value, expected_ref.revision)).fetchone()
+        if (row is None or str(row["payload_digest"]) != canonical_payload(context).sha256
+            or _require_historical_typed_revision_origin(connection, project_id=project_id,
+                object_id=identity, row=row) != project_commit):
+            raise WorkspaceIntegrityError("stopped scientific revision replay lost its exact Context")
+        _validate_stopped_scientific_revision_history(connection, store=store, journal=journal)
+        return
+
     if source.command_kind == _SCIENTIFIC_INITIALIZATION_COMMAND_KIND:
         journal = _validated_commit_envelope(connection, project_id=project_id, commit_no=project_commit)
         mission = source.semantic_payload["mission"]
@@ -7772,6 +8107,7 @@ def _resolve_successor_auxiliary_semantics(
             "reauthorize_mission_revision",
             "bind_mission_scientific_context",
             _SCIENTIFIC_INITIALIZATION_COMMAND_KIND,
+            _SCIENTIFIC_REVISION_COMMAND_KIND,
             "commit_candidate_revision",
             "commit_branch_revision",
             "commit_strategy_revision",
@@ -13859,6 +14195,13 @@ def _validate_family_scope(
             or auxiliary_writes or evidence_head_advances):
             raise ValueError("scientific initialization must bind exactly one Mission and one new Context")
         return
+    if command_kind == _SCIENTIFIC_REVISION_COMMAND_KIND:
+        if (family is not RevisionCommandFamily.CONTEXT or len(writes) != 1
+            or writes[0].object_id.kind is not IdentityKind.CONTEXT or writes[0].expected_revision is None
+            or writes[0].authorization or writes[0].terminal_history or writes[0].created_session_id is not None
+            or writes[0].created_evidence_id is not None or auxiliary_writes or evidence_head_advances):
+            raise ValueError("stopped scientific revision must append only one existing Context successor")
+        return
     forbidden_identities = sorted(
         {
             write.object_id.kind.value
@@ -16249,6 +16592,10 @@ def _validate_source_to_writes(
                 canonical_payload(source.semantic_payload[key]).sha256
                 for write, key in zip(writes, ("mission", "context")))):
             raise ValueError("scientific initialization writes differ from exact owner content")
+    if source.command_kind == _SCIENTIFIC_REVISION_COMMAND_KIND:
+        if (len(writes) != 1 or canonical_payload(writes[0].payload).sha256
+            != canonical_payload(source.semantic_payload.get("context")).sha256):
+            raise ValueError("stopped scientific revision write differs from exact prepared content")
     if source.command_kind == "initialize_direct_mission_genesis":
         projected_heads = source.semantic_payload.get("heads")
         actual_heads = tuple(
@@ -31061,9 +31408,9 @@ class WorkspaceStore:
             raise ValueError(
                 "a successor command requires either one active lease or one complete atomic writer claim"
             )
-        if lease is None and command_kind not in {"authorize_executive_epoch", _SCIENTIFIC_INITIALIZATION_COMMAND_KIND}:
+        if lease is None and command_kind not in {"authorize_executive_epoch", *_STOPPED_SCIENTIFIC_COMMAND_KINDS}:
             raise ValueError(
-                "only direct Epoch authorization or initial scientific Context may atomically claim a writer"
+                "only direct Epoch authorization or stopped scientific Context maintenance may atomically claim a writer"
             )
         source = _SuccessorStorageCommandSource(
             family=family,
@@ -31096,6 +31443,11 @@ class WorkspaceStore:
                                        "payload_sha256": expected_target_payload_digest},
                 "writer_owner": semantic_payload["writer_owner"],
                 "writer_creation_basis": semantic_payload["writer_creation_basis"],
+            }
+        if command_kind == _SCIENTIFIC_REVISION_COMMAND_KIND:
+            result["scientific_revision"] = {
+                "origin_root_identity": self.paths.root_identity,
+                "source": deep_thaw({key: value for key, value in semantic_payload.items() if key != "context"}),
             }
         if scientific_publication_receipt is not None:
             if command_kind != "commit_scientific_context_publication":
@@ -34655,6 +35007,69 @@ class WorkspaceStore:
             atomic_writer_claim_owner=owner, atomic_writer_claim_creation_basis=creation_basis,
         )
 
+    def revise_mission_scientific_context(
+        self, *, mission_id: str, expected_head_revision: int,
+        expected_head_payload_digest: str, update: Mapping[str, Any],
+        expected_store_cut: Mapping[str, Any], expected_canonical_authority_digest: str,
+        principal_attestation: PrincipalAttestation, command_id: str, actor: str,
+    ) -> CommandOutcome:
+        """Revise only the bound scientific Context under stopped owner custody.
+
+        Preparation reads exact retained preimages, never requires their current
+        heads. The sole transaction checks exact replay first, then claims and
+        releases the same quiesced principal atomically with one Context write.
+        Mission binding/revision, Strategy and mathematical records do not change.
+        """
+        from .context_revision import (
+            context_reference_key, prepare_scientific_context_update_for_scope,
+            read_context_revision,
+        )
+
+        owner = stable_principal_owner_binding(principal_attestation)
+        cut = _validated_mission_host_store_cut(expected_store_cut)
+        if cut["canonical_authority_digest"] != expected_canonical_authority_digest:
+            raise ValueError("scientific revision canonical authority differs from expected Store cut")
+        mission_object = TypedWorkspaceId(IdentityKind.MISSION, mission_id)
+        before = self.get_revision(RevisionRef(mission_object, expected_head_revision))
+        if before is None or before.payload_digest != expected_head_payload_digest:
+            raise StaleCommandError("scientific revision Mission preimage is absent or changed")
+        if not isinstance(update, Mapping) or update.get("create") is not None:
+            raise ValueError("stopped scientific revision requires a patch of the bound Context")
+        kind, context_id, revision, digest = context_reference_key(update.get("expected_head"))
+        if (kind != "context" or before.payload.get("scientific_context_id") != context_id
+            or before.payload.get("project_id") != self.project_id or before.payload.get("mission_id") != mission_id):
+            raise ValueError("scientific revision must preserve the exact Mission Context binding")
+        previous = read_context_revision(self, context_id=context_id, revision=revision)
+        prepared = prepare_scientific_context_update_for_scope(
+            project_id=self.project_id, mission_id=mission_id, update=update, previous=previous,
+        )
+        if not prepared.changed:
+            raise ValueError("stopped scientific revision has no semantic change; no writer was claimed")
+        context_object = TypedWorkspaceId(IdentityKind.CONTEXT, context_id)
+        dependencies = dict(prepared.dependency_heads)
+        mission_head = (expected_head_revision, expected_head_payload_digest)
+        if mission_object.key in dependencies and dependencies[mission_object.key] != mission_head:
+            raise ValueError("scientific revision conflicts with its exact Mission preimage")
+        dependencies[mission_object.key] = mission_head
+        creation_basis = "owner-revised-scientific-context:" + _require_text(command_id, "command_id")
+        semantic = {
+            "mission_id": mission_id,
+            "mission_reference": {"kind": "mission", "identity": mission_id,
+                                  "revision": expected_head_revision, "payload_sha256": expected_head_payload_digest},
+            "context": deep_thaw(prepared.record.document), "update": deep_thaw(update),
+            "expected_store_cut": cut, "writer_owner": owner, "writer_creation_basis": creation_basis,
+        }
+        return self._apply_successor_storage_command(
+            family=RevisionCommandFamily.CONTEXT, lease=None, command_id=command_id, actor=actor,
+            command_kind=_SCIENTIFIC_REVISION_COMMAND_KIND, executive_epoch_id=None,
+            request={"revision": semantic}, semantic_payload=semantic,
+            writes=(RevisionWrite(object_id=context_object, payload=prepared.record.document, expected_revision=revision),),
+            target_head_key=context_object.key, expected_target_revision=revision,
+            expected_target_payload_digest=digest, dependency_heads=dependencies,
+            expected_canonical_authority_digest=expected_canonical_authority_digest,
+            atomic_writer_claim_owner=owner, atomic_writer_claim_creation_basis=creation_basis,
+        )
+
     def bind_mission_scientific_context(
         self,
         *,
@@ -35744,7 +36159,7 @@ class WorkspaceStore:
                         source=successor_source,
                         project_commit=replay.project_commit,
                     )
-                    if successor_source.command_kind == _SCIENTIFIC_INITIALIZATION_COMMAND_KIND:
+                    if successor_source.command_kind in _STOPPED_SCIENTIFIC_COMMAND_KINDS:
                         writer = connection.execute("SELECT * FROM writer_epoch WHERE epoch = ?",
                                                     (replay.writer_epoch,)).fetchone()
                         if (writer is None or writer["owner"] != atomic_writer_claim_owner
@@ -35752,7 +36167,7 @@ class WorkspaceStore:
                             or writer["creation_basis"] != atomic_writer_claim_creation_basis
                             or writer["lifecycle"] != "quiesced"
                             or writer["row_digest"] != _writer_digest(writer)):
-                            raise StaleWriterError("scientific initialization replay lacks its original quiesced principal")
+                            raise StaleWriterError("stopped scientific maintenance replay lacks its original quiesced principal")
                     if successor_source.command_kind == "commit_raw_capture":
                         record = successor_source.semantic_payload.get("record")
                         capture_id = (
@@ -35941,7 +36356,7 @@ class WorkspaceStore:
                 if effective_lease is None:
                     if (
                         successor_source.command_kind
-                        not in {"authorize_executive_epoch", _SCIENTIFIC_INITIALIZATION_COMMAND_KIND}
+                        not in {"authorize_executive_epoch", *_STOPPED_SCIENTIFIC_COMMAND_KINDS}
                         or atomic_writer_claim_owner is None
                         or atomic_writer_claim_creation_basis is None
                     ):
@@ -35957,7 +36372,7 @@ class WorkspaceStore:
                         raise StaleWriterError(
                             "explicit epoch authorization can claim only a cleanly quiesced Workspace"
                         )
-                    if successor_source.command_kind == _SCIENTIFIC_INITIALIZATION_COMMAND_KIND:
+                    if successor_source.command_kind in _STOPPED_SCIENTIFIC_COMMAND_KINDS:
                         tail = _validated_writer_epoch_tail(connection, project_id=self.project_id)
                         semantic = successor_source.semantic_payload
                         if (int(claim_metadata["schema_version"]) != 12
@@ -35968,7 +36383,7 @@ class WorkspaceStore:
                             )
                             or semantic["writer_owner"] != atomic_writer_claim_owner
                             or semantic["writer_creation_basis"] != atomic_writer_claim_creation_basis):
-                            raise StaleWriterError("scientific initialization requires schema12/root6 and the same quiesced principal")
+                            raise StaleWriterError("stopped scientific maintenance requires schema12/root6 and the same quiesced principal")
                     effective_lease = self._claim_writer_in_transaction(
                         connection,
                         owner=atomic_writer_claim_owner,
@@ -36818,7 +37233,7 @@ class WorkspaceStore:
                     auxiliary_writes=frozen_auxiliary,
                     evidence_head_advances=evidence_head_advances,
                 )
-                if successor_source.command_kind == _SCIENTIFIC_INITIALIZATION_COMMAND_KIND:
+                if successor_source.command_kind in _STOPPED_SCIENTIFIC_COMMAND_KINDS:
                     self._release_writer_in_transaction(connection, effective_lease, lifecycle="quiesced", now=now)
                 if int(metadata["root_digest_version"]) == 6:
                     self._verify_current_boundary(connection)
@@ -36843,7 +37258,7 @@ class WorkspaceStore:
         )
         try:
             if writer_claimed:
-                writer_status = "quiesced" if command_kind == _SCIENTIFIC_INITIALIZATION_COMMAND_KIND else "active"
+                writer_status = "quiesced" if command_kind in _STOPPED_SCIENTIFIC_COMMAND_KINDS else "active"
                 self._observe_event(
                     EventKind.WRITER_EPOCH_CHANGED,
                     {
@@ -42743,6 +43158,8 @@ class WorkspaceStore:
                     command_kind = str(journal_row["command_kind"])
                     if command_kind == _SCIENTIFIC_INITIALIZATION_COMMAND_KIND:
                         _validate_scientific_initialization_history(connection, store=self, journal=validated_journal)
+                    if command_kind == _SCIENTIFIC_REVISION_COMMAND_KIND:
+                        _validate_stopped_scientific_revision_history(connection, store=self, journal=validated_journal)
                     if command_kind == _ADMITTED_RESULT_REBIND_COMMAND_KIND:
                         rebind_authorization = (
                             _admitted_result_rebind_authorization(

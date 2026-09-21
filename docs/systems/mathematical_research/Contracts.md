@@ -229,8 +229,8 @@ Store/parser grammar and a valid example. Target IDs use the exact owner-kind
 prefix and a Store-safe identity. Ordinary owner selectors are exactly
 `{id, revision?}`: `id` is an unsuffixed `kind:<identity>` selected from current
 Executive orientation, a successful owner-write result, or bounded retrieval
-discovery. Orientation supplies the Mission, current Strategy, direct Strategy
-ground, independent scientific Context, proof attention and formal attention,
+discovery. Orientation supplies the Mission, complete current Strategy and its
+exact references, independent scientific Context, proof attention and formal attention,
 not every owner or Capture.
 Search, inventory, checkpoint, changes, hooks and captures supply additional
 bounded handles/descriptors. A positive adjacent `revision` selects that
@@ -253,7 +253,7 @@ artifacts. None of these operations requires a ceremonial orient refresh.
 The owner contract also closes the Executive orientation, private same-cut
 Host snapshot, and root retrieval variants. Root `orient` is not the
 historical specialist's inventory. Source integration versions these as
-`mathematical_research.executive_orientation.v2`,
+`mathematical_research.executive_orientation.v3`,
 `mathematical_research.mission_host_snapshot.v4` and
 `mathematical_research.mission_host_current_state.v2` together; the snapshot contains exactly
 `schema_version`, `authorization_cut`, bounded
@@ -263,8 +263,11 @@ operation. The closed authorization cut binds the snapshot's exact project
 commit, current-root digest, transition-head digest, and canonical-authority
 digest. Full
 `direct_mission_reconstruction.v4` remains the separate explicit reconstruction
-result and is never a routine snapshot fallback. Historical current-Strategy ground retains exact selected
-revision meaning and reports newer-head facts separately.
+result and is never a routine snapshot fallback. Orientation v3 removes the
+`strategy_ground` body expansion. The complete Strategy keeps its causal meaning
+and exact current/historical references; deliberate reads retain selected revision
+meaning. Independent scientific Context and its source-change qualifications
+remain separately visible.
 Within orientation,
 `continuity.mission_strategy_changes_since_checkpoint` compares only the
 Mission and Strategy roots recorded by the checkpoint. Its `state: none` means
@@ -276,20 +279,19 @@ The closed `mission_host_current_state.v2` fields are schema, project and
 Mission identity, observed commit, Mission and Strategy reference plus summary,
 checkpoint summary, latest compact Epoch, OPEN A1s, admitted result, and
 canonical authority; its Mission summary preserves `scientific_context_id`.
-It contains no complete owner, capture, or failed-interval
-inventory.
+It contains no complete owner, capture, or failed-interval inventory.
 The closed current state's `canonical_authority` contains only the verified
 `source_commit`, `canonical_state_sha256` and
 `canonical_authority_digest`. Stopped inspection requires that fact, binding
 selected-release bytes to persisted Workspace authority rather than treating a
-runtime release SHA as the authority commit. Context startup cards have a
-separate explicit field projection; their three historical/source inventories
-remain complete on the existing exact read route, not in Strategy-ground cards.
-Every Strategy-ground kind has its own closed summary schema. Ordinary Evidence
-startup subject accepts only statement, semantic role and optional decision
-consequence; its remaining exact subject is retained behind deliberate read.
-Reserved Evidence uses explicit subtype-owned allowlists. Cross-kind fields,
-Context inventories and Candidate argument graphs fail startup validation.
+runtime release SHA as the authority commit. The scientific Context projection
+retains root-local and explicitly selected deeper treatments, their enclosing
+qualifications and exact source roles. An identical selected qualification can
+be referenced directly within the same response instead of duplicated; the
+reference must resolve to the exact selected source/selection and does not make
+unrelated content interchangeable. Current/historical owner bodies, Context
+inventories and Candidate argument graphs remain available through deliberate
+reads rather than automatic Strategy-reference expansion.
 
 Collection cursors bind the requested query, page size, Mission, epoch,
 first-page snapshot/checkpoint and transient Host signing generation. Retained
@@ -357,6 +359,34 @@ checkpoint summary/transitive-owner/causal-pointer/pending-capture sections
 remain explicit materialization routes.
 
 [Private operational or separate-project material omitted.]
+
+### Ordinary researcher read projection
+
+The same canonical operation owner declares `research_read_tool`: its grant,
+request and result schemas are generated from `mission_operation_contract.py`.
+The Host exposes `rh_mission_research_read_grant` only to the root and
+`rh_mission_research_read` only for an authorized registered direct-child
+research assignment. It is a distinct read capability, not another semantic
+Mission operation or an expanded historical-advisory grant.
+
+The child request selects `usage` or `retrieve`. Retrieve reuses ordinary
+current `read`/`search`, existing historical inventory/search/read/relationship
+selections and `selected_context` for an exact whole Context or selected
+treatments with enclosing qualifications. A grant binds the actual project,
+Mission, epoch, root, direct parent, child, assignment, admitted source families
+and raw-body policy. It does not require a historical-advisory Context or fix a
+grant-wide cut. Each new query reads one coherent current cut and reports it;
+continuation binds that query, cut and caller/grant while independently checking
+current authority. Exact historical revisions retain their immutable meaning.
+Current reads/search can admit Mission and Session in addition to the existing
+families; historical selections keep their existing eight-family boundary.
+
+No child request selects a writer, full root operation, formal Attempt, grant
+issuance, Strategy change or frozen review authority. Source projections, index
+and exact readers are shared with existing owners rather than duplicated. The
+[workspace access contract](Subsystems/research_workspace/Architecture.md#ordinary-delegated-research-reads)
+owns detailed selection; [Workstation transport](../workstation_control/Contracts.md#ordinary-researcher-read-contract)
+owns native identity, exclusive grant families, result paging and revocation.
 
 ## Authenticated content search
 

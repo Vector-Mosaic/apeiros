@@ -47,14 +47,12 @@ authorize public disclosure. No green check or other surface establishes RH.
 
 ## Store current trust and explicit integrity audit
 
-The cumulative scientific Context change is under source integration against
-the [accepted target](../../adr/20260914_mathematical_research_cumulative_scientific_context.md).
-Context v3, Candidate v4, independent Mission binding, orientation and narrow
-publication source paths are present; the selected schema12/root6 compact
-content-access integration and its complete route proof remain unfinished. These are source
-facts, not passed structural tests, behavioral restoration, migration or
-deployment evidence. [Status](Status.md#cumulative-research-restoration) owns
-that distinction and remaining gates.
+Context v3, Candidate v4, independent Mission binding, orientation, narrow
+publication and schema12/root6 compact content access are the existing cumulative
+research substrate. The RH framework change reuses those stores and qualified
+source routes. [Status](Status.md#cumulative-research-restoration) owns the exact
+completed restoration and installed-release evidence; new source behavior must
+not be mistaken for an already-installed framework release.
 
 The inherited schema10/root6 foundation separates routine current validation from
 full historical audit. `WorkspaceStore.open()` validates one coherent current
@@ -113,8 +111,12 @@ explicit exhaustive route and has no synthetic hook-index binding. Full audit
 independently rederives every native revision-local index once and rejects any
 missing, extra, altered, cross-project, or wrongly bound node.
 
-`verify_integrity()` remains the complete explicit Store audit and remains part
-of backup, restore, and migration. Unrelated unaccessed historical corruption
+`verify_integrity()` remains the complete explicit Store audit. Backup, restore,
+migration and copy operations follow their actual owners: a route that requires
+an initial audit retains it, while an unchanged authenticated prepared result
+does not acquire another audit merely because it is transferred, selected or
+reused. The method's existence is not a mandatory per-operation audit rule.
+Unrelated unaccessed historical corruption
 may be discovered only by exact access or this audit. Historical audit failure
 is an operational finding; it changes no mathematical claim and creates no
 automatic Mission fence or downgrade. Existing authority and consistency
@@ -160,7 +162,7 @@ implementation effects beneath these semantic owners, not additional research
 operations.
 
 Root `orient` and startup use the same owner projection: the complete current
-Mission and Strategy meaning, the Strategy's exact one-hop authored ground,
+Mission and Strategy meaning with exact causal references,
 the Mission's independently bound scientific Context, Context caveats, concise
 continuity facts, every OPEN A1 and separate admitted result, and current
 Strategy-bound formal-work attention. The scientific binding selects a Context
@@ -170,10 +172,11 @@ questions, surviving results, exclusions/non-exclusions, qualifications and
 useful interfaces without recursively expanding their backing history. Root
 omissions/restrictions/independence and the enclosing qualifications of selected
 deeper material must remain visible without requiring a Strategy citation.
-Exact historical
-Mission/Strategy references remain readable; only exact current revisions
-already represented are omitted from duplicate ground cards. No cap drops a
-mandatory member. Full reconstruction remains a private, lossless forensic
+Exact current and historical Strategy references remain readable but no longer
+create automatic ground-body cards. Source correction qualification may reuse
+the identical already-emitted scoped qualification within the same response;
+it does not discard a caveat or substitute a different source selection.
+No cap drops a mandatory member. Full reconstruction remains a private, lossless forensic
 surface, not a second model opening.
 
 For exposed recognition or reliance sources, the same-cut scientific projection
@@ -266,7 +269,13 @@ Purpose-shaped Context preserves the relied-on question and ground; it is
 grouped by question and
 purpose rather than worker count. Mission schema discovery and owner operations
 remain with the root executive because native workers do not receive the
-`rh_mission` console. The pinned V1 boundary captures readable assignments and
+`rh_mission` console. An explicitly granted ordinary direct researcher can use
+the separate caller-bound read-only research alias for current and historical
+discovery, exact reads and selected Context. Each initial query uses a coherent
+current cut; continuation stays at that query's cut. It cannot write, acquire
+another grant, invoke formal work or widen its admitted source/raw-body scope.
+Leaves obtain source through their parent, and the historical advisory and frozen
+review lanes remain distinct. The pinned V1 boundary captures readable assignments and
 attributable returned plaintext output before interpretation. Incidental
 nickname, task-path, notification order, lifecycle event,
 or model-attestation mismatches do not erase attributable mathematical material
@@ -314,6 +323,17 @@ Context evolves through qualified replacement, correction and synthesis; exact
 history remains in its existing owners. Appending every result, a repeated
 whole-history rewrite or passing the same accumulating panorama to a child is
 not this behavior.
+
+The executive and workers receive the release-owned [RH scientific
+instructions](Instructions/AGENTS.md), specialized from the complete framework
+without repository engineering procedures. Stable common/role instructions are
+separate from the root's current orientation and Host-continuity data. Native
+instruction renewal preserves the foundation through compaction; that does not
+claim perfect retention of every scientific body or automatic understanding.
+The executive can deliberately refresh current orientation or retrieve exact
+sources. A fresh child receives its actual assignment and role-shaped exposure,
+not the full executive panorama merely by inheriting developer instructions.
+Final admitted-result closeout retains its narrower, separate instruction path.
 
 An explicitly paired Evidence result and already-authored unfinished scientific
 treatment may use narrow same-transaction publication with necessary automatic

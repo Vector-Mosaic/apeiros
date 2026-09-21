@@ -21,7 +21,7 @@ from research_core.executive_orientation import (
     recovery_facts_in_snapshot,
     scientific_context_in_snapshot,
     semantic_owner_document,
-    strategy_ground_document,
+    source_qualification_document,
 )
 from research_core.context_revision import issue_context_revision_v3, read_context_revision
 from research_core.json_support import canonical_json_bytes
@@ -176,24 +176,24 @@ class ExecutiveOrientationTests(unittest.TestCase):
         self.assertEqual(result["status"], "completed", result)
         return read_context_revision(self.store, context_id=identity)
 
-    def _scientific_projection(self, context_id, **ground):
+    def _scientific_projection(self, context_id):
         # This isolates projection, not owner binding authorization. Every Context,
         # exact source and head comes from the real Store in the same held cut.
         with self.store.direct_recovery_read_scope():
-            return self._scientific_projection_in_snapshot(context_id, **ground)
+            return self._scientific_projection_in_snapshot(context_id)
 
-    def _scientific_projection_in_snapshot(self, context_id, **ground):
+    def _scientific_projection_in_snapshot(self, context_id):
         reference, _ = self.interface._resolve_owner_selector({"id": "mission:mission.1"})
         mission = deep_thaw(self.interface._read_recovery_owner_revision(
             kind="mission", identity="mission.1", revision=reference["revision"],
         ))
         mission["document"]["scientific_context_id"] = context_id
-        return scientific_context_in_snapshot(self.interface, mission, **ground)
+        return scientific_context_in_snapshot(self.interface, mission)
 
     def test_scientific_context_unbound_is_explicit_closed_and_read_only(self):
         before = self._stored_state()
         orientation = self.interface.executive_orientation()
-        self.assertEqual(orientation["schema_version"], "mathematical_research.executive_orientation.v2")
+        self.assertEqual(orientation["schema_version"], "mathematical_research.executive_orientation.v3")
         self.assertEqual(orientation["scientific_context"], {
             "state": "unbound",
             "binding": None,
@@ -236,12 +236,8 @@ class ExecutiveOrientationTests(unittest.TestCase):
         self.assertEqual(science["root_reference"]["revision"], root.revision)
         for field, value in root_metadata.items():
             self.assertEqual(science[field], value)
-        # The root is not selected by Strategy; these qualifications cannot
-        # depend on incidental Strategy-ground duplication.
-        self.assertFalse(any(
-            card["handle"].startswith(("context:context.science.root@", "context:context.science.child@"))
-            for card in self.interface.executive_orientation()["strategy_ground"]
-        ))
+        # Independent scientific exposure does not require a Strategy citation.
+        self.assertNotIn("strategy_ground", self.interface.executive_orientation())
         self.assertEqual({
             (item["context_reference"]["identity"], item["treatment_id"])
             for item in science["treatments"]
@@ -430,50 +426,35 @@ class ExecutiveOrientationTests(unittest.TestCase):
         self.assertEqual(partial["unavailable"][0]["reason_code"], "access_denied")
         self.assertNotIn("private failure detail", json.dumps(partial))
 
-    def test_scientific_exact_strategy_treatment_reuse_is_direct_and_revision_specific(self):
+    def test_scientific_treatment_is_inline_and_current_without_strategy_expansion(self):
         epoch = self._epoch()
-        treatment = self._scientific_treatment("One exact qualified body, shared in this response.")
+        treatment = self._scientific_treatment("One exact qualified body.")
         original = self._scientific_context(epoch, "context.science.root", {"interface/~": treatment})
         pinned, _ = self.interface._resolve_owner_selector({"id": "context:context.science.root"})
-        self._strategy(epoch, owner_refs=[pinned], **{
-            field: [] for field in (
-                "causal_inputs", "serious_opportunities", "selected_bets",
-                "attention_actions", "context_treatment", "creativity_treatment",
-                "reconsideration_conditions", "reversal_conditions", "revival_conditions",
-            )
-        })
+        self._strategy(epoch, owner_refs=[pinned])
         orientation = self.interface.executive_orientation()
-        self.assertEqual(len(orientation["strategy_ground"]), 1)
-        with self.store.direct_recovery_read_scope():
-            owner = self.interface._read_current_strategy_selected_owner(pinned)
-            science = self._scientific_projection_in_snapshot(
-                "context.science.root", ground_owners=[owner],
-                strategy_ground=orientation["strategy_ground"],
-            )
+        self.assertNotIn("strategy_ground", orientation)
+        self.assertIn(
+            {"id": "context:context.science.root", "revision": 1},
+            orientation["current_strategy"]["owner_refs"],
+        )
+        science = self._scientific_projection("context.science.root")
         entry = science["treatments"][0]
-        self.assertNotIn("content", entry)
-        path = entry["content_ref"]["orientation_path"]
-        self.assertEqual(path, "/strategy_ground/0/summary/treatments/interface~1~0")
-        value = orientation
-        for part in path.lstrip("/").split("/"):
-            key = part.replace("~1", "/").replace("~0", "~")
-            value = value[int(key)] if isinstance(value, list) else value[key]
-        self.assertEqual(value, treatment)
+        self.assertEqual(entry["content"], treatment)
         self.assertEqual(entry["context_reference"], pinned)
+        self.assertNotIn("content_ref", entry)
 
         replacement = {**treatment, "qualifications": ["A materially different qualification."]}
         self._scientific_context(epoch, "context.science.root", {"interface/~": replacement}, previous=original)
-        orientation = self.interface.executive_orientation()
-        with self.store.direct_recovery_read_scope():
-            owner = self.interface._read_current_strategy_selected_owner(pinned)
-            science = self._scientific_projection_in_snapshot(
-                "context.science.root", ground_owners=[owner],
-                strategy_ground=orientation["strategy_ground"],
-            )
+        science = self._scientific_projection("context.science.root")
         entry = science["treatments"][0]
         self.assertEqual(entry["content"], replacement)
-        self.assertNotIn("content_ref", entry)
         self.assertEqual(entry["context_reference"]["revision"], 2)
+        # Exposure advancing does not rewrite Strategy's historical exact source.
+        self.assertIn(
+            {"id": "context:context.science.root", "revision": 1},
+            self.interface.executive_orientation()["current_strategy"]["owner_refs"],
+        )
 
     def test_scientific_authored_whole_context_use_preserves_its_full_cost(self):
         epoch = self._epoch()
@@ -577,33 +558,12 @@ class ExecutiveOrientationTests(unittest.TestCase):
         )
         return read_evidence_meaning(self.store, evidence_id=identity)
 
-    @staticmethod
-    def _expected_evidence_startup(document):
-        return {
-            "subtype": document["subtype"],
-            "subject": {
-                key: deep_thaw(document["subject"][key])
-                for key in ("statement", "semantic_role", "decision_consequence")
-                if key in document["subject"]
-            },
-            **{
-                key: deep_thaw(document[key])
-                for key in ("exact_scope", "rigor", "limitations", "non_inferences")
-            },
-        }
 
-    def test_evidence_startup_filters_before_copy_and_preserves_optional_presence(self):
+    def test_evidence_source_qualification_filters_before_copy_and_preserves_qualifiers(self):
         excluded = (
             "authority_basis",
             "dependencies",
             "interpreted_owner_inputs",
-            "objects",
-            "hypotheses",
-            "domain",
-            "normalization",
-            "quantifiers",
-            "parent_bet_outcome",
-            "standing",
             "future_subject_field",
         )
         base = {
@@ -611,6 +571,13 @@ class ExecutiveOrientationTests(unittest.TestCase):
             "subject": {
                 "statement": '  θ {"closure":"literal"}\n  ',
                 "semantic_role": "Exact fixture role.",
+                "objects": ["exact object"],
+                "hypotheses": ["positive domain"],
+                "domain": "finite interval",
+                "normalization": "original normalization",
+                "quantifiers": "each fixed parameter",
+                "parent_bet_outcome": "unresolved",
+                "standing": "conditional",
             },
             "exact_scope": "Only this scoped fixture.",
             "rigor": "conditional",
@@ -634,7 +601,7 @@ class ExecutiveOrientationTests(unittest.TestCase):
                 "private_envelope": _ExcludedBody(),
             }
             with self.subTest(decision_consequence_present=present, value=value):
-                self.assertEqual(strategy_ground_document("evidence", source), expected)
+                self.assertEqual(source_qualification_document("evidence", source), expected)
 
     def test_candidate_argument_bodies_are_excluded_before_copying(self):
         expected = {
@@ -645,7 +612,7 @@ class ExecutiveOrientationTests(unittest.TestCase):
             "non_inferences": ["No complete result."],
         }
         self.assertEqual(
-            strategy_ground_document(
+            source_qualification_document(
                 "candidate",
                 {
                     **expected,
@@ -670,7 +637,6 @@ class ExecutiveOrientationTests(unittest.TestCase):
         ]
         self.assertGreater(len(json.dumps(dependencies)), 8_000_000)
         prior = None
-        startup = None
         first_read = None
         huge_read = None
         for revision, selected in (
@@ -701,18 +667,13 @@ class ExecutiveOrientationTests(unittest.TestCase):
             self._strategy(epoch, owner_refs=[reference])
             before_read = self._stored_state()
             orientation = self.interface.executive_orientation()
-            card = next(
-                item
-                for item in orientation["strategy_ground"]
-                if item["handle"] == f"evidence:evidence.startup@{revision}"
+            self.assertNotIn("strategy_ground", orientation)
+            self.assertIn(
+                {"id": "evidence:evidence.startup", "revision": revision},
+                orientation["current_strategy"]["owner_refs"],
             )
+            self.assertNotIn("fixture_index", json.dumps(deep_thaw(orientation)))
             document = record.evidence.to_payload()
-            expected = self._expected_evidence_startup(document)
-            self.assertEqual(card["summary"], expected)
-            if startup is not None:
-                self.assertEqual(card["summary"], startup)
-            startup = card["summary"]
-            self.assertLess(len(json.dumps(startup)), 1000)
             exact = self._execute(
                 "retrieve",
                 {
@@ -762,7 +723,7 @@ class ExecutiveOrientationTests(unittest.TestCase):
         )
         self.assertEqual(self._stored_state(), before_read)
 
-    def test_disposable_four_evidence_one_context_orientation_is_complete_and_one_hop(
+    def test_strategy_references_remain_complete_without_automatic_owner_bodies(
         self,
     ):
         epoch = self._epoch()
@@ -826,40 +787,15 @@ class ExecutiveOrientationTests(unittest.TestCase):
             snapshot = self.interface.host_snapshot()
         orientation = snapshot["executive_orientation"]
         self.assertNotIn("source_navigation", json.dumps(deep_thaw(orientation)))
-        cards = orientation["strategy_ground"]
+        self.assertNotIn("strategy_ground", orientation)
         self.assertCountEqual(
-            [card["kind"] for card in cards], ["evidence"] * 4 + ["context"]
-        )
-        self.assertTrue(
-            all(card["selected_revision_state"] == "current_head" for card in cards)
+            orientation["current_strategy"]["owner_refs"],
+            [{"id": f"{ref['kind']}:{ref['identity']}", "revision": ref["revision"]}
+             for ref in references],
         )
         for record in records:
-            card = next(
-                card
-                for card in cards
-                if card["handle"] == f"evidence:{record.evidence_id}@1"
-            )
-            self.assertEqual(
-                card["summary"],
-                self._expected_evidence_startup(record.evidence.to_payload()),
-            )
-        context_card = next(card for card in cards if card["kind"] == "context")
-        self.assertNotIn("owner_source_references", context_card["summary"])
-        self.assertNotIn("immutable_historical_references", context_card["summary"])
-        self.assertNotIn("untrusted_material_locators", context_card["summary"])
-        context_owner = self.interface._read_recovery_owner_revision(
-            kind="context",
-            identity="context.five-card-fixture",
-            revision=1,
-        )
-        expected_context = semantic_owner_document("context", context_owner["document"])
-        for field in (
-            "owner_source_references",
-            "immutable_historical_references",
-            "untrusted_material_locators",
-        ):
-            expected_context.pop(field, None)
-        self.assertEqual(context_card["summary"], expected_context)
+            self.assertNotIn(record.evidence.to_payload()["subject"]["statement"],
+                             json.dumps(deep_thaw(orientation)))
         self.assertEqual(orientation["proof_attention"]["open_candidate_a1"], [])
         self.assertEqual(orientation["formal_attention"], [])
         self.assertEqual(
@@ -870,7 +806,7 @@ class ExecutiveOrientationTests(unittest.TestCase):
         self.assertNotIn("host_recovery_facts", snapshot)
         self.assertEqual(self._stored_state(), before)
 
-    def test_reserved_evidence_startup_is_explicit_without_traversing_extra_fields(
+    def test_reserved_evidence_source_qualifications_are_explicit_without_extra_fields(
         self,
     ):
         subjects = {
@@ -950,7 +886,7 @@ class ExecutiveOrientationTests(unittest.TestCase):
         for subtype, subject in subjects.items():
             with self.subTest(subtype=subtype):
                 clean = {"subtype": subtype, "subject": subject, **common}
-                projected = strategy_ground_document(
+                projected = source_qualification_document(
                     "evidence",
                     {
                         **clean,
@@ -968,7 +904,7 @@ class ExecutiveOrientationTests(unittest.TestCase):
             "candidate_id": "candidate.synthetic",
             "claimed_scope": ["claim.rh.complete"],
         }
-        projected = strategy_ground_document(
+        projected = source_qualification_document(
             "evidence",
             {
                 "subtype": "purported_complete_route",
@@ -1007,7 +943,7 @@ class ExecutiveOrientationTests(unittest.TestCase):
         with self.assertRaisesRegex(
             WorkspaceIntegrityError, "evidence_subtype_invalid"
         ):
-            strategy_ground_document(
+            source_qualification_document(
                 "evidence",
                 {
                     "subtype": "future_reserved_subtype",
@@ -1139,7 +1075,7 @@ class ExecutiveOrientationTests(unittest.TestCase):
             orientation["mission"]["purpose"], self.genesis_seed["mission"]["purpose"]
         )
 
-    def test_historical_strategy_is_ground_not_recursive_expansion(self):
+    def test_historical_strategy_reference_remains_exact_and_deliberately_readable(self):
         epoch = self._epoch()
         old = read_mission_strategy_head(
             self.store, mission_id=self.interface.mission_id
@@ -1166,25 +1102,22 @@ class ExecutiveOrientationTests(unittest.TestCase):
             owner_refs=[mission_ref],
         )
         orientation = self.interface.executive_orientation()
-        self.assertEqual(len(orientation["strategy_ground"]), 1)
-        card = orientation["strategy_ground"][0]
-        self.assertEqual(card["handle"], f"strategy:strategy.theta.1@{old.revision}")
+        self.assertNotIn("strategy_ground", orientation)
         self.assertEqual(
-            card["current_head_handle"], f"strategy:strategy.theta.1@{current.revision}"
+            orientation["current_strategy"]["causal_inputs"][0]["source_ref"],
+            {"id": "strategy:strategy.theta.1", "revision": old.revision},
         )
-        self.assertEqual(card["selected_revision_state"], "historical_revision")
-        self.assertEqual(
-            card["summary"]["integrated_comparison"],
-            old.record.document["integrated_comparison"],
-        )
-        self.assertTrue(card["summary"]["owner_refs"])
-        self.assertFalse(
-            any(item["kind"] == "branch" for item in orientation["strategy_ground"])
-        )
-        self.assertEqual(
-            card["strategy_connections"],
-            [{"json_pointer": "/causal_inputs/0/source_ref", "role": "causal_input"}],
-        )
+        exact = self._execute("retrieve", {
+            "mode": "read", "purpose": "Recover the exact earlier comparison.",
+            "ids": [f"strategy:strategy.theta.1@{old.revision}"],
+        }, executive_epoch_id=epoch)
+        self.assertEqual(exact["status"], "completed", exact)
+        readable = json.loads(exact["result"]["items"][0]["readable_content"])
+        self.assertEqual(readable["integrated_comparison"],
+                         old.record.document["integrated_comparison"])
+        self.assertTrue(readable["owner_refs"])
+        self.assertEqual(orientation["current_strategy"]["handle"],
+                         f"strategy:strategy.theta.1@{current.revision}")
 
     def test_unrelated_large_candidate_cannot_change_genesis_orientation(self):
         epoch = self._epoch()
@@ -1202,7 +1135,7 @@ class ExecutiveOrientationTests(unittest.TestCase):
         self.assertEqual(response["status"], "completed", response)
         self.assertEqual(self.interface.executive_orientation(), before)
 
-    def test_selected_caveats_survive_and_unincorporated_evidence_cannot_self_select(
+    def test_exact_caveats_survive_and_unincorporated_evidence_cannot_self_select(
         self,
     ):
         epoch = self._epoch()
@@ -1285,39 +1218,25 @@ class ExecutiveOrientationTests(unittest.TestCase):
         ]
         self._strategy(epoch, owner_refs=references)
         before = self.interface.executive_orientation()
-        cards = {
-            item["kind"]: item
-            for item in before["strategy_ground"]
-            if item["handle"]
-            in {"candidate:candidate.caveats@1", "branch:branch.caveats@1"}
-        }
-        self.assertEqual(set(cards), {"candidate", "branch"})
-        for field in ("limitations", "non_inferences", "gaps", "objections"):
-            self.assertEqual(cards["candidate"]["summary"][field], candidate[field])
-        self.assertNotIn("argument_edges", cards["candidate"]["summary"])
-        for field in (
-            "scoped_failures",
-            "non_exclusions",
-            "retained_residue",
-            "nonclaims",
-        ):
-            self.assertEqual(cards["branch"]["summary"][field], branch[field])
-        exact = self._execute(
-            "retrieve",
-            {
-                "mode": "read",
-                "purpose": "Inspect the exact retained argument.",
-                "ids": [cards["candidate"]["handle"]],
-            },
-            executive_epoch_id=epoch,
+        self.assertNotIn("strategy_ground", before)
+        self.assertCountEqual(
+            before["current_strategy"]["owner_refs"],
+            [{"id": f"{ref['kind']}:{ref['identity']}", "revision": ref["revision"]}
+             for ref in references],
         )
+        exact = self._execute("retrieve", {
+            "mode": "read", "purpose": "Inspect the exact retained argument and caveats.",
+            "ids": ["candidate:candidate.caveats@1", "branch:branch.caveats@1"],
+        }, executive_epoch_id=epoch)
         self.assertEqual(exact["status"], "completed", exact)
-        self.assertEqual(
-            json.loads(exact["result"]["items"][0]["readable_content"])[
-                "argument_edges"
-            ],
-            argument,
-        )
+        candidate_read, branch_read = [
+            json.loads(item["readable_content"]) for item in exact["result"]["items"]
+        ]
+        self.assertEqual(candidate_read["argument_edges"], argument)
+        for field in ("limitations", "non_inferences", "gaps", "objections"):
+            self.assertEqual(candidate_read[field], candidate[field])
+        for field in ("scoped_failures", "non_exclusions", "retained_residue", "nonclaims"):
+            self.assertEqual(branch_read[field], branch[field])
         consequence = (
             "Self-declared consequence cannot select this Evidence into Strategy."
         )
@@ -1428,17 +1347,12 @@ class ExecutiveOrientationTests(unittest.TestCase):
             "payload_sha256": exact["payload_sha256"],
         }
         self._strategy(epoch, owner_refs=[owner_ref])
-        card = next(
-            item
-            for item in self.interface.executive_orientation()["strategy_ground"]
-            if item["handle"] == claims[0]["retrieval_handle"]
-        )
-        self.assertEqual(
-            card["summary"],
-            {
-                "treatment": "see_proof_attention",
-                "claim_disposition": claims[0]["claim_disposition"],
-            },
+        selected_orientation = self.interface.executive_orientation()
+        self.assertNotIn("strategy_ground", selected_orientation)
+        self.assertEqual(selected_orientation["proof_attention"], orientation["proof_attention"])
+        self.assertIn(
+            {"id": exact["id"], "revision": exact["revision"]},
+            selected_orientation["current_strategy"]["owner_refs"],
         )
 
     def test_typed_projection_keeps_mathematical_json_and_context_caveats(self):
@@ -1542,7 +1456,7 @@ class ExecutiveOrientationTests(unittest.TestCase):
             "known_omissions": ["Unselected branches are not covered."],
             "coverage_limits": ["This is not an exhaustive historical judgment."],
         }
-        expected_startup = {
+        expected_semantics = {
             "purpose": "Retain the exact Context caveats, not its historical inventory.",
             "question": "Which local dependency may change this decision?",
             "indispensable_ground": [
@@ -1576,7 +1490,6 @@ class ExecutiveOrientationTests(unittest.TestCase):
         )
         exact_reads = []
         prior = None
-        startup_sizes = []
         for count in (5, 33):
             with self.subTest(inventory_count=count):
                 selected = references[:count]
@@ -1585,20 +1498,20 @@ class ExecutiveOrientationTests(unittest.TestCase):
                     context_id="context.inventory",
                     **{
                         key: value
-                        for key, value in expected_startup.items()
+                        for key, value in expected_semantics.items()
                         if key
                         not in {"indispensable_ground", "invalidation_conditions"}
                     },
                     indispensable_ground=[
                         {
                             "reference": mission_ref,
-                            "why": expected_startup["indispensable_ground"][0]["why"],
+                            "why": expected_semantics["indispensable_ground"][0]["why"],
                         }
                     ],
                     invalidation_conditions=[
                         {
                             "reference": mission_ref,
-                            "condition": expected_startup["invalidation_conditions"][0][
+                            "condition": expected_semantics["invalidation_conditions"][0][
                                 "condition"
                             ],
                         }
@@ -1698,7 +1611,7 @@ class ExecutiveOrientationTests(unittest.TestCase):
                 self.assertEqual(
                     readable,
                     {
-                        **expected_startup,
+                        **expected_semantics,
                         "owner_source_references": expected_source_refs,
                         "immutable_historical_references": expected_historical_refs,
                         "untrusted_material_locators": source[
@@ -1708,18 +1621,10 @@ class ExecutiveOrientationTests(unittest.TestCase):
                 )
                 exact_reads.append(item["readable_content"])
                 orientation = self.interface.executive_orientation()
-                card = next(
-                    card
-                    for card in orientation["strategy_ground"]
-                    if card["kind"] == "context"
-                )
-                startup_sizes.append(
-                    len(json.dumps(card["summary"], ensure_ascii=False).encode("utf-8"))
-                )
-                self.assertEqual(card["summary"], expected_startup)
-                self.assertEqual(
-                    card["strategy_connections"],
-                    [{"json_pointer": "/owner_refs/0", "role": "strategy_owner_ref"}],
+                self.assertNotIn("strategy_ground", orientation)
+                self.assertIn(
+                    {"id": "context:context.inventory", "revision": prior.revision},
+                    orientation["current_strategy"]["owner_refs"],
                 )
                 for field in inventory_fields:
                     self.assertNotIn(field, json.dumps(orientation))
@@ -1730,7 +1635,6 @@ class ExecutiveOrientationTests(unittest.TestCase):
                 ):
                     self.assertNotIn(marker, json.dumps(orientation))
                 self.assertEqual(self._stored_state(), before_reads)
-        self.assertEqual(startup_sizes[0], startup_sizes[1])
         self.assertGreater(len(exact_reads[1]), len(exact_reads[0]) + 75000)
         before_retained_read = self._stored_state()
         retained = self._execute(
@@ -1747,13 +1651,14 @@ class ExecutiveOrientationTests(unittest.TestCase):
         )
         self.assertEqual(self._stored_state(), before_retained_read)
 
-    def test_context_startup_projection_preserves_optional_field_presence(self):
-        from research_core.executive_orientation import strategy_ground_document
-
+    def test_context_exact_and_whole_source_qualification_preserve_optional_fields(self):
         base = {
             "purpose": "One exact purpose",
             "question": "One exact question",
             "indispensable_ground": [],
+            "owner_source_references": [],
+            "immutable_historical_references": [],
+            "untrusted_material_locators": [],
             "known_omissions": [],
             "restricted_uses": [],
             "restrictions": [],
@@ -1765,19 +1670,11 @@ class ExecutiveOrientationTests(unittest.TestCase):
             if historical_scope is not None:
                 source["historical_advisory_scope"] = historical_scope
             with self.subTest(historical_scope=historical_scope):
-                self.assertEqual(strategy_ground_document("context", source), source)
                 self.assertEqual(semantic_owner_document("context", source), source)
+                selection = {"mode": "whole_context"}
                 self.assertEqual(
-                    strategy_ground_document(
-                        "context",
-                        {
-                            **source,
-                            "owner_source_references": object(),
-                            "immutable_historical_references": object(),
-                            "untrusted_material_locators": object(),
-                        },
-                    ),
-                    source,
+                    source_qualification_document("context", source, selection),
+                    {"selection": selection, "context": source},
                 )
 
     def test_failed_interval_preserves_earlier_output_and_redacts_unknown_text(self):
@@ -1955,22 +1852,20 @@ class ExecutiveOrientationTests(unittest.TestCase):
             executive_epoch_id=epoch,
         )
         orientation = self.interface.executive_orientation()
-        card = next(
-            item for item in orientation["strategy_ground"] if item["kind"] == "mission"
+        self.assertNotIn("strategy_ground", orientation)
+        self.assertIn(
+            {"id": "mission:mission.1", "revision": 1},
+            orientation["current_strategy"]["owner_refs"],
         )
-        self.assertEqual(card["handle"], "mission:mission.1@1")
-        self.assertEqual(card["current_head_handle"], "mission:mission.1@2")
-        self.assertEqual(
-            card["summary"]["purpose"], self.genesis_seed["mission"]["purpose"]
-        )
-        self.assertTrue(card["summary"]["effective"])
         self.assertFalse(orientation["mission"]["effective"])
         from research_core.mission_retrieval import _exact_read
 
         with self.store.direct_recovery_read_scope():
             selected = _exact_read(self.interface, "mission:mission.1@1")
         self.assertEqual(selected["status"], "readable")
-        self.assertTrue(json.loads(selected["readable_content"])["effective"])
+        historical = json.loads(selected["readable_content"])
+        self.assertTrue(historical["effective"])
+        self.assertEqual(historical["purpose"], self.genesis_seed["mission"]["purpose"])
         # This is owner-read addressability, not root authorization after fence.
 
     def test_postcut_nonroot_change_is_omitted_until_deliberate_retrieval(self):
@@ -2014,7 +1909,8 @@ class ExecutiveOrientationTests(unittest.TestCase):
             ),
         ):
             orientation = self.interface.host_snapshot()["executive_orientation"]
-        self.assertEqual(orientation["strategy_ground"], before["strategy_ground"])
+        self.assertEqual(orientation["current_strategy"], before["current_strategy"])
+        self.assertEqual(orientation["scientific_context"], before["scientific_context"])
         self.assertEqual(
             orientation["continuity"]["mission_strategy_changes_since_checkpoint"],
             {"state": "none", "counts_by_kind": {}, "retrieve_call": None},
@@ -2250,14 +2146,15 @@ class ExecutiveOrientationTests(unittest.TestCase):
         self._strategy(epoch, owner_refs=[owner["reference"] for owner in exact_owners])
         # Exact retained owners can be authored into Strategy by the existing
         # owner API; no new root write-selector permission is asserted here.
-        ground = {
-            card["kind"]: card
-            for card in self.interface.executive_orientation()["strategy_ground"]
-            if card["kind"] == "session"
-        }
-        self.assertEqual(set(ground), {"session"})
+        selected_orientation = self.interface.executive_orientation()
+        self.assertNotIn("strategy_ground", selected_orientation)
         self.assertEqual(
-            ground["session"]["summary"]["terminal_binding"]["raw_capture_handle"],
+            selected_orientation["current_strategy"]["owner_refs"],
+            [{"id": f"session:{new_session.record.document['session_id']}", "revision": 2}],
+        )
+        terminal_read = json.loads(reads["result"]["items"][1]["readable_content"])
+        self.assertEqual(
+            terminal_read["terminal_binding"]["raw_capture_handle"],
             f"capture:{capture.capture_id}",
         )
 

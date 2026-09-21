@@ -1,9 +1,11 @@
 """Direct first-class Context revision owner.
 
-Context meaning is an exact closed semantic document.  The current direct
-Executive Epoch authorizes issue and commit; immutable content, digest, and
-owner-scoped guards make the value self-validating without a private issuer
-seal. Scientific reference roles remain distinct from publication-time guards.
+Context meaning is an exact closed semantic document. Live publication belongs
+to the current direct Executive Epoch; explicitly authorized stopped maintenance
+belongs to its same-principal Store owner. Pure preparation grants neither role.
+Immutable content, digest and owner-scoped guards make the value self-validating
+without a private issuer seal. Scientific reference roles remain distinct from
+publication-time guards.
 """
 
 from __future__ import annotations
@@ -957,14 +959,32 @@ def prepare_scientific_context_update(
     previous: PersistedContextRevision | None,
     this_evidence_reference: Mapping[str, Any] | None = None,
 ) -> PreparedScientificContextUpdate:
-    """Apply an explicit patch to a frozen preimage; never rebase or write.
+    """Prepare scientific meaning under the current direct Executive Epoch."""
+
+    authority = _require_direct_authority(authority, action="scientific Context update")
+    return prepare_scientific_context_update_for_scope(
+        project_id=authority.project_id, mission_id=authority.mission_id,
+        update=update, previous=previous,
+        this_evidence_reference=this_evidence_reference,
+    )
+
+
+def prepare_scientific_context_update_for_scope(
+    *, project_id: str, mission_id: str, update: Mapping[str, Any],
+    previous: PersistedContextRevision | None,
+    this_evidence_reference: Mapping[str, Any] | None = None,
+) -> PreparedScientificContextUpdate:
+    """Pure semantic preparation; this confers no publication authority.
 
     Unmentioned semantic values survive exactly. Complete affected payloads
     are copied, validated and hashed, so this is O(affected Context size), not
-    delta-local storage. Cross-owner/source/exposure checks remain with Store.
+    delta-local storage. The live-Epoch and stopped-owner commands separately
+    authenticate their own authority, source access and exact preimages inside
+    the Store transaction. Never fabricate an Epoch for stopped maintenance.
     """
 
-    authority = _require_direct_authority(authority, action="scientific Context update")
+    project_id = _require_text(project_id, "project_id")
+    mission_id = _require_text(mission_id, "mission_id")
     if not isinstance(update, Mapping) or set(update) != {"context_id", "expected_head", "create", "patch"}:
         raise ValueError("scientific Context update has the wrong closed shape")
     selector = _require_text(update["context_id"], "context_id")
@@ -1059,8 +1079,8 @@ def prepare_scientific_context_update(
         raise ValueError("scientific creation requires Context v3")
     if (
         record.document["context_id"] != context_id
-        or record.document["project_id"] != authority.project_id
-        or record.document["mission_id"] != authority.mission_id
+        or record.document["project_id"] != project_id
+        or record.document["mission_id"] != mission_id
     ):
         raise ValueError("scientific Context update belongs to another identity or Mission")
     return PreparedScientificContextUpdate(

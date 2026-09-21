@@ -117,11 +117,10 @@ def _orientation_result() -> dict[str, object]:
     from research_core.mission_operation_contract import validate_semantic_result
     seed = json.loads((REPO_ROOT / "systems/mathematical_research/contracts/rh_autonomous_mission_seed.v1.json").read_text(encoding="utf-8"))
     orientation = {
-        "schema_version": "mathematical_research.executive_orientation.v2",
+        "schema_version": "mathematical_research.executive_orientation.v3",
         "target": {"target": "riemann_hypothesis", "statement": "Every nontrivial zero of the Riemann zeta function has real part one half.", "canonical_status": "open"},
         "mission": {"handle": "mission:mission.1@1", **semantic_owner_document("mission", seed["mission"])},
         "current_strategy": {"handle": "strategy:strategy.1@1", **semantic_owner_document("strategy", seed["strategy"]), "formal_requests": []},
-        "strategy_ground": [],
         "scientific_context": {
             "state": "unbound", "binding": None, "root_reference": None,
             "known_omissions": [], "restricted_uses": [], "restrictions": [], "independence_treatment": None,

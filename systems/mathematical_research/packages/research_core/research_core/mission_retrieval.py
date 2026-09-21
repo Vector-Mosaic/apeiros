@@ -1273,6 +1273,149 @@ def _native_hooks(
             "hook_after": None, "strategy": deep_thaw(strategy),
         }
 
+_RESEARCH_KIND_FAMILIES = {
+    **{kind: family for family, kind in _FAMILIES.items()},
+    "mission": "missions", "session": "sessions",
+    "capture": "captures", "capture-artifact": "capture_artifacts",
+}
+
+
+def _research_selected_context(service: Any, selection: Mapping[str, Any], *, cut: int) -> dict[str, Any]:
+    from .context_revision import context_reference_projection, validate_context_source_selection
+    from .executive_orientation import source_qualification_document
+
+    kind, identity, revision = service._parse_retrieval_id(str(selection["id"]))
+    owner = service._store.read_indexed_observation_owner(
+        mission_id=service._mission_id, kind=kind, identity=identity,
+        revision=revision, source_project_commit=cut,
+    )
+    if owner is None or owner["owner"]["mission_id"] != service._mission_id:
+        _error("research_read_material_unavailable", "The selected Context revision is not available in this Mission at the read cut.")
+    document = owner["owner"]["document"]
+    chosen = selection["selection"]
+    try:
+        validate_context_source_selection(owner["owner"]["reference"], chosen)
+        if document.get("schema_version") != 3:
+            raise ValueError("selected scientific Context reads require a v3 Context")
+        # This owner validates the complete Context and every selected key. The
+        # qualification projector may omit missing keys for its partial-view
+        # caller, so it must not be used alone for an exact requested read.
+        context_reference_projection(
+            document, purpose="discovery",
+            treatment_ids=chosen.get("treatment_ids"),
+            whole_context=chosen["mode"] == "whole_context",
+        )
+    except (ValueError, TypeError) as exc:
+        _error("research_read_selection_invalid", str(exc))
+    item = {"requested_id": selection["id"], "status": "readable",
+            "id": _ref_handle(owner["owner"]["reference"]), "kind": "context", "title": identity,
+            "readable_content": canonical_json_bytes(source_qualification_document("context", document, chosen)).decode("utf-8"),
+            "completeness": "complete_declared_semantic_projection", "trust_class": "semantic_owner_projection"}
+    return {"mode": "selected_context", "purpose": selection["purpose"], "items": [item], "next_cursor": None}
+
+
+def research_retrieve(
+    service: Any, selection: Mapping[str, Any], *, grant: Mapping[str, Any],
+    research_query_context: Mapping[str, Any],
+) -> tuple[dict[str, Any], int]:
+    """Read within the caller's held snapshot; never enter the root console.
+
+    The separate public family boundary checks live authority first. Shared
+    readers keep their ordinary custody/index semantics; the private outer MAC
+    binds current-query continuation to this child, grant, assignment and cut.
+    """
+    from .mission_operation_contract import HISTORICAL_RETRIEVE_MODES, HISTORICAL_SOURCE_FAMILIES, RETRIEVE
+
+    if (not isinstance(research_query_context, Mapping)
+        or set(research_query_context) != {"cursor_mac_key"}
+        or not isinstance(research_query_context["cursor_mac_key"], str)
+        or re.fullmatch(r"[0-9a-f]{64}", research_query_context["cursor_mac_key"]) is None):
+        _error("research_read_context_invalid", "Research reads require their private Host signing context.")
+    signing_id = "research-query:" + research_query_context["cursor_mac_key"]
+    current = service._store.read_root_retrieval_cut()
+    cut = int(current["project_commit"])
+    query = {key: deep_thaw(value) for key, value in selection.items() if key != "cursor"}
+    mode = str(query["mode"])
+    families = set(grant["source_families"])
+    if mode == "search":
+        permitted = [kind for kind in (*OWNER_KINDS, "capture", "capture-annotation")
+                     if _RESEARCH_KIND_FAMILIES[kind] in families]
+        query.setdefault("kinds", permitted)
+        if not query["kinds"] or set(query["kinds"]) - set(permitted):
+            _error("research_read_scope_denied", "Search kinds exceed the granted scientific source families.")
+        query = _normalized(query)
+    elif mode in HISTORICAL_RETRIEVE_MODES:
+        permitted = [family for family in HISTORICAL_SOURCE_FAMILIES if family in families]
+        query.setdefault("source_families", permitted)
+        if not query["source_families"] or set(query["source_families"]) - set(permitted):
+            _error("research_read_scope_denied", "Historical selection exceeds the granted source families.")
+    handles = query.get("ids", [query["id"]] if mode == "selected_context" else [])
+    for handle in handles:
+        kind, _, _ = service._parse_retrieval_id(str(handle))
+        if _RESEARCH_KIND_FAMILIES.get(kind) not in families:
+            _error("research_read_scope_denied", "The exact requested owner is outside the granted source families.")
+        if kind == "capture-artifact" and mode == "read" and grant["raw_body_policy"] != "allow_untrusted_material":
+            _error("research_read_raw_body_denied", "This grant authorizes capture metadata only.")
+    scope = {"schema_version": "mathematical_research.research_read_cursor_scope.v1",
+             "grant_id": grant["grant_id"], "assignment_id": grant["assignment_id"],
+             "project_id": grant["project_id"], "mission_id": grant["mission_id"],
+             "executive_epoch_id": grant["executive_epoch_id"],
+             "root_thread_id": grant["root_thread_id"], "child_thread_id": grant["child_thread_id"],
+             "parent_thread_id": grant["parent_thread_id"], "query": query}
+    continuation = None
+    if selection.get("cursor") is not None:
+        try:
+            decoded = json.loads(service._store.read_historical_read_cursor(
+                str(selection["cursor"]), grant_id=signing_id, scope=scope,
+            ))
+            if (not isinstance(decoded, dict) or set(decoded) != {"cut", "cut_binding", "position"}
+                or type(decoded["cut"]) is not int or not 0 <= decoded["cut"] <= cut):
+                raise ValueError("invalid research continuation")
+            cut = decoded["cut"]
+            fixed = service._store.read_root_retrieval_cut(cut_project_commit=cut)
+            if decoded["cut_binding"] != {key: fixed[key] for key in ("root_digest", "transition_head_digest", "canonical_authority_digest")}:
+                raise ValueError("research source cut changed")
+            continuation = decoded["position"]
+        except (ValueError, TypeError, KeyError, UnicodeError) as exc:
+            _error("research_read_cursor_invalid", "Research continuation no longer matches this exact live grant/query/cut.")
+    if mode == "read":
+        indexed_cut = cut if service._store.read_metadata()["schema_version"] == 12 else None
+        result = {"mode": mode, "purpose": query["purpose"],
+                  "scope": {"basis": "exact_selection", "checkpoint_id": None, "selection": query},
+                  "completeness": "exhausted", "state": "present",
+                  "items": [_exact_read(service, handle, source_project_commit=indexed_cut) for handle in query["ids"]],
+                  "next_cursor": None}
+    elif mode == "selected_context":
+        result = _research_selected_context(service, query, cut=cut)
+    elif mode == "search":
+        page, continuation, more = _indexed_search_page(service, query, cut=cut, position=continuation)
+        result = {"mode": mode, "purpose": query["purpose"],
+                  "scope": {"basis": "current_at_first_page", "checkpoint_id": None, "selection": query},
+                  "completeness": "page" if more else "exhausted", "state": "present" if page else "none",
+                  "items": page, "next_cursor": None}
+    else:
+        historical_query = deep_thaw(query)
+        if continuation is not None:
+            historical_query["cursor"] = continuation
+        historical = service._execute_scientific_history_read(
+            {"operation": RETRIEVE, "input": historical_query},
+            validated_grant={**deep_thaw(grant), "source_families": [family for family in HISTORICAL_SOURCE_FAMILIES if family in families],
+                             "project_commit_cut": cut}, ordinary_research=True,
+        )
+        result = deep_thaw(historical["result"])
+        continuation = result["next_cursor"]
+        result["next_cursor"] = None
+    if continuation is not None:
+        fixed = service._store.read_root_retrieval_cut(cut_project_commit=cut)
+        result["next_cursor"] = service._store.issue_historical_read_cursor(
+            grant_id=signing_id, scope=scope,
+            position=canonical_json_bytes({"cut": cut, "cut_binding": {
+                key: fixed[key] for key in ("root_digest", "transition_head_digest", "canonical_authority_digest")
+            }, "position": continuation}).decode("utf-8"),
+        )
+    return result, cut
+
+
 def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch_id: str, root_query_context: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Execute a validated model query under one read snapshot, with live authority."""
     mode = str(selection["mode"])

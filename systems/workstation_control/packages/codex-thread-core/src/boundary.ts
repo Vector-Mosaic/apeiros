@@ -200,10 +200,20 @@ export type GoalEpochCapabilitySelections = Readonly<{
   browser: GoalEpochBrowserSelection | null
 }>
 
+export type GoalEpochNativeAgentRole = Readonly<{
+  name: string
+  description: string
+  /** Release-owned, instruction-only generated TOML within an authorized read-only root. */
+  configFile: string
+}>
+
 export type BoundedGoalEpochRequest = {
   objective: string
   developerInstructions: string
   instructionHierarchy?: GoalEpochInstructionHierarchy
+  nativeAgentRoles?: readonly GoalEpochNativeAgentRole[]
+  /** Root history data, appended before activation; never developer instructions. */
+  initialContextText?: string
   dynamicTools: readonly DynamicToolSpec[]
   environments?: readonly GoalEpochEnvironmentSelection[]
   selectedCapabilities?: GoalEpochCapabilitySelections
@@ -265,6 +275,16 @@ export class GoalEpochStartEffectUnknownError extends Error {
   constructor(readonly reason: unknown, options?: ErrorOptions) {
     super('thread/start ended without one reconcilable root thread identity after cancellation', options)
     this.name = 'GoalEpochStartEffectUnknownError'
+  }
+}
+
+class GoalEpochInitialContextAppendError extends Error {
+  constructor(cause: unknown) {
+    super(
+      cause instanceof Error ? cause.message : 'initial Goal context append was not acknowledged',
+      { cause },
+    )
+    this.name = 'GoalEpochInitialContextAppendError'
   }
 }
 
@@ -515,6 +535,8 @@ type ResolvedInstructionSource = Readonly<{ path: string; content: string }>
 type ValidatedBoundedGoalEpochRequest = {
   objective: string
   developerInstructions: string
+  nativeAgentRoles: readonly GoalEpochNativeAgentRole[]
+  initialContextText: string | null
   readOnlyRoots: readonly string[]
   permissionProfileId: string
   expectedModelProvider: 'openai'
@@ -538,6 +560,10 @@ type DescendantRuntime = {
   activeTurnId: string | null
   status: GoalEpochDescendantStatus
   toolGrant: DescendantToolGrantRuntime | null
+  /** First granted family survives revocation for this registered child's lifetime. */
+  toolGrantFamily: DescendantToolGrantFamily | null
+  /** Undefined until native thread-start source metadata establishes a role or its absence. */
+  nativeAgentRole: string | null | undefined
 }
 
 type DescendantToolGrantRuntime = {
@@ -628,6 +654,14 @@ const DESCENDANT_CANDIDATE_A1_REVIEW_TOOL_NAMES = [
   'rh_mission_a1_review',
   'rh_mission_a1_review_page',
 ] as const
+const DESCENDANT_RESEARCH_READ_TOOL_NAMES = [
+  'rh_mission_research_read',
+  'rh_mission_research_read_page',
+] as const
+const DESCENDANT_ADMISSION_TOOL_NAMES = [
+  'rh_mission_admission',
+  'rh_mission_admission_page',
+] as const
 const DESCENDANT_TOOL_FAMILIES = [
   {
     family: 'historical_read',
@@ -637,8 +671,22 @@ const DESCENDANT_TOOL_FAMILIES = [
     family: 'candidate_a1_review',
     toolNames: DESCENDANT_CANDIDATE_A1_REVIEW_TOOL_NAMES,
   },
+  {
+    family: 'research_read',
+    toolNames: DESCENDANT_RESEARCH_READ_TOOL_NAMES,
+  },
+  {
+    family: 'admission',
+    toolNames: DESCENDANT_ADMISSION_TOOL_NAMES,
+  },
 ] as const
 type DescendantToolGrantFamily = (typeof DESCENDANT_TOOL_FAMILIES)[number]['family']
+const DESCENDANT_TOOL_FAMILY_ROLES: Record<DescendantToolGrantFamily, string> = {
+  historical_read: 'rh_historical',
+  candidate_a1_review: 'rh_restricted_review',
+  research_read: 'rh_researcher',
+  admission: 'rh_restricted_review',
+}
 const DESCENDANT_TOOL_FAMILY_BY_NAME = new Map<string, DescendantToolGrantFamily>(
   DESCENDANT_TOOL_FAMILIES.flatMap(({ family, toolNames }) =>
     toolNames.map((name) => [name, family] as const),
@@ -651,7 +699,7 @@ function normalizeDescendantToolGrantSelection(
 ): Readonly<{ family: DescendantToolGrantFamily; allowedToolNames: readonly string[] }> {
   const invalidSelection = (): never => {
     throw new Error(
-      'descendant tool grant must select a duplicate-free historical read-tool subset or Candidate A1 review-tool subset',
+      'descendant tool grant must select a duplicate-free historical read-tool subset or Candidate A1 review-tool subset or research read-tool subset or Admission tool subset',
     )
   }
   if (input.length === 0 || new Set(input).size !== input.length) {
@@ -673,7 +721,13 @@ function normalizeDescendantToolGrantSelection(
 }
 
 function descendantToolGrantLabel(family: DescendantToolGrantFamily): string {
-  return family === 'historical_read' ? 'historical read' : 'Candidate A1 review'
+  const labels: Record<DescendantToolGrantFamily, string> = {
+    historical_read: 'historical read',
+    candidate_a1_review: 'Candidate A1 review',
+    research_read: 'research read',
+    admission: 'Admission',
+  }
+  return labels[family]
 }
 
 const PERMISSION_PROFILE_ID = /^[A-Za-z0-9_.-]+$/
@@ -827,6 +881,19 @@ function renderInstructions(
     .map((source) => 'Instruction source: ' + source.path + '\n\n' + source.content)
     .join('\n\n')
   return developerInstructions + '\n\nInherited repository instructions:\n\n' + inherited
+}
+
+/** The same resolved instruction text is used for inspection and native delivery. */
+export function resolveGoalEpochInstructions(
+  request: Pick<BoundedGoalEpochRequest, 'developerInstructions' | 'instructionHierarchy'>,
+  readOnlyRoots: readonly string[],
+): Readonly<{ developerInstructions: string; instructionSources: readonly ResolvedInstructionSource[] }> {
+  const developerInstructions = requireNonEmpty(request.developerInstructions, 'developerInstructions')
+  const instructionSources = resolveInstructionHierarchy(request.instructionHierarchy, readOnlyRoots)
+  return {
+    developerInstructions: renderInstructions(developerInstructions, instructionSources),
+    instructionSources,
+  }
 }
 
 function normalizeDynamicTools(values: readonly DynamicToolSpec[]): DynamicToolSpec[] {
@@ -1269,6 +1336,69 @@ function goalCapabilityThreadConfig(
 // workers in advance. Provider and finite host capacity remain the real bounds.
 const CODEX_V1_THREAD_CAPACITY_TOML = '9223372036854775807'
 const GOAL_DELEGATION_MAX_DEPTH = 2
+
+function normalizeNativeAgentRoles(
+  values: readonly GoalEpochNativeAgentRole[] | undefined,
+  readOnlyRoots: readonly string[],
+): GoalEpochNativeAgentRole[] {
+  if (values === undefined) return []
+  if (!Array.isArray(values)) throw new Error('nativeAgentRoles must be an array')
+  if (values.length === 0) return []
+  const roots = canonicalExistingRoots(readOnlyRoots, 'goalPolicy.readOnlyRoots')
+  const normalized = values.map((value, index) => {
+    const field = `nativeAgentRoles[${index}]`
+    const record = requireClosedObject(value, ['name', 'description', 'configFile'], field)
+    const name = requireExactIdentifier(record.name, field + '.name')
+    if (!/^[a-z][a-z0-9_-]*$/.test(name)) {
+      throw new Error(field + '.name must be one lowercase native role identifier')
+    }
+    const description = requireNonEmpty(record.description, field + '.description')
+    const candidate = requireNonEmpty(record.configFile, field + '.configFile')
+    if (!path.isAbsolute(candidate)) {
+      throw new Error(field + '.configFile must be an absolute local path')
+    }
+    const stat = fs.lstatSync(candidate)
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      throw new Error(field + '.configFile must be one regular non-symlink file')
+    }
+    const configFile = fs.realpathSync(candidate)
+    if (!roots.some((root) => pathIsWithin(root, configFile))) {
+      throw new Error(field + '.configFile must remain inside an authorized read-only root')
+    }
+    // The native loader warns and skips bad roles. Reject an invalid generated
+    // file here instead of silently falling back to inherited root instructions.
+    // This closed format cannot override model, provider, effort or permissions.
+    const content = fs.readFileSync(configFile, 'utf8')
+    const assignment = /^developer_instructions = ("[\s\S]*")\n$/.exec(content)
+    let instructions: unknown
+    try {
+      instructions = assignment === null ? null : JSON.parse(assignment[1]!)
+    } catch {
+      instructions = null
+    }
+    if (
+      typeof instructions !== 'string' ||
+      !instructions.trim() ||
+      content !== `developer_instructions = ${JSON.stringify(instructions)}\n`
+    ) {
+      throw new Error(field + '.configFile must contain only the canonical generated developer_instructions assignment')
+    }
+    return { name, description, configFile }
+  })
+  if (new Set(normalized.map(({ name }) => name)).size !== normalized.length) {
+    throw new Error('nativeAgentRoles must not contain duplicate names')
+  }
+  return normalized
+}
+
+function nativeAgentRoleThreadConfig(
+  roles: readonly GoalEpochNativeAgentRole[],
+): Record<string, string> {
+  return Object.fromEntries(roles.flatMap(({ name, description, configFile }) => {
+    const key = 'agents.' + quotedTomlKeySegment(name)
+    return [[key + '.description', description], [key + '.config_file', configFile]]
+  }))
+}
 
 function goalDelegationThreadConfig(): Record<string, boolean | number> {
   return {
@@ -2523,6 +2653,8 @@ export class CodexAppServerBoundary
       activeTurnId: null,
       status: 'pending',
       toolGrant: null,
+      toolGrantFamily: null,
+      nativeAgentRole: undefined,
     }
     parent.runtime.descendants.set(threadId, descendant)
     this.observeWorkerState({ rootThreadId: parent.rootThreadId, runtime: parent.runtime, descendant }, 'registered')
@@ -2546,7 +2678,7 @@ export class CodexAppServerBoundary
       input.allowedToolNames.some((name) => typeof name !== 'string')
     ) {
       throw new Error(
-        'descendant tool grant must select a duplicate-free historical read-tool subset or Candidate A1 review-tool subset',
+        'descendant tool grant must select a duplicate-free historical read-tool subset or Candidate A1 review-tool subset or research read-tool subset or Admission tool subset',
       )
     }
     const { family, allowedToolNames } = normalizeDescendantToolGrantSelection(
@@ -2574,7 +2706,19 @@ export class CodexAppServerBoundary
           `live descendant already has a different ${descendantToolGrantLabel(existing.family)} grant`,
         )
       }
-    } else {
+    }
+    const priorFamily = binding.descendant.toolGrantFamily
+    if (priorFamily !== null && priorFamily !== family) {
+      throw new Error(
+        `descendant remains bound to its ${descendantToolGrantLabel(priorFamily)} family after grant revocation`,
+      )
+    }
+    const requiredRole = DESCENDANT_TOOL_FAMILY_ROLES[family]
+    if (binding.descendant.nativeAgentRole !== requiredRole) {
+      throw new Error(`descendant ${descendantToolGrantLabel(family)} grant requires observed native role ${requiredRole}`)
+    }
+    if (!existing) {
+      binding.descendant.toolGrantFamily = family
       binding.descendant.toolGrant = {
         grantId,
         assignmentId,
@@ -3322,8 +3466,32 @@ export class CodexAppServerBoundary
     }
     if (method === 'thread/started') {
       const thread = message?.params?.thread
-      if (typeof thread?.id === 'string' && typeof thread?.parentThreadId === 'string') {
-        this.registerDescendant(thread.id, thread.parentThreadId)
+      const spawnSource = thread?.source?.subAgent?.thread_spawn
+      const sourceParent = spawnSource?.parent_thread_id
+      const parentThreadId = thread?.parentThreadId ?? sourceParent
+      if (typeof thread?.id === 'string' && typeof parentThreadId === 'string') {
+        if (typeof sourceParent === 'string' && sourceParent !== parentThreadId) {
+          if (this.findBinding(thread.id) || this.findBinding(parentThreadId) || this.findBinding(sourceParent)) {
+            throw new GoalEpochMissionConsistencyError('native child source disagrees with its Goal parent')
+          }
+          return
+        }
+        const binding = this.registerDescendant(thread.id, parentThreadId)
+        if (binding?.descendant && typeof sourceParent === 'string') {
+          const sourceRole = spawnSource.agent_role ?? null
+          const projectedRole = thread.agentRole === undefined ? sourceRole : thread.agentRole
+          if (
+            (sourceRole !== null && (typeof sourceRole !== 'string' || !sourceRole || sourceRole.trim() !== sourceRole)) ||
+            projectedRole !== sourceRole
+          ) {
+            throw new GoalEpochMissionConsistencyError('native child source disagrees with its agent role')
+          }
+          const priorRole = binding.descendant.nativeAgentRole
+          if (priorRole !== undefined && priorRole !== sourceRole) {
+            throw new GoalEpochMissionConsistencyError('native child identity changed its agent role')
+          }
+          binding.descendant.nativeAgentRole = sourceRole
+        }
       }
       return
     }
@@ -3740,15 +3908,16 @@ export class CodexAppServerBoundary
       throw new Error('bounded Goal requires a Mission-fence callback')
     }
     const objective = requireNonEmpty(request.objective, 'objective')
-    const developerInstructions = requireNonEmpty(
-      request.developerInstructions,
-      'developerInstructions',
-    )
+    const instructions = resolveGoalEpochInstructions(request, normalizedPolicy.readOnlyRoots)
     const workspaceRoot = path.resolve(this.workspaceRoot)
-    const instructionSources = resolveInstructionHierarchy(
-      request.instructionHierarchy,
+    const nativeAgentRoles = normalizeNativeAgentRoles(
+      request.nativeAgentRoles,
       normalizedPolicy.readOnlyRoots,
     )
+    if (request.initialContextText !== undefined) {
+      requireNonEmpty(request.initialContextText, 'initialContextText')
+    }
+    const initialContextText = request.initialContextText ?? null
     const dynamicTools = normalizeDynamicTools(request.dynamicTools)
     const environments = normalizeEnvironmentSelections(
       request.environments,
@@ -3785,13 +3954,15 @@ export class CodexAppServerBoundary
     }
     return {
       objective,
-      developerInstructions: renderInstructions(developerInstructions, instructionSources),
+      developerInstructions: instructions.developerInstructions,
       readOnlyRoots: normalizedPolicy.readOnlyRoots,
       permissionProfileId: normalizedPolicy.permissionProfileId,
       expectedModelProvider: normalizedPolicy.expectedModelProvider,
       expectedModel: normalizedPolicy.expectedModel,
       reasoningEffort: normalizedPolicy.reasoningEffort,
       networkAccess: normalizedPolicy.networkAccess,
+      nativeAgentRoles,
+      initialContextText,
       dynamicTools,
       environments,
       selectedCapabilities,
@@ -3879,6 +4050,32 @@ export class CodexAppServerBoundary
       : this.suspendBoundedGoalEpoch(threadId, undefined, 'operator_stop')
   }
 
+  private async injectInitialGoalContext(
+    threadId: string,
+    text: string | null,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    if (text === null) return
+    throwIfCancelled(signal, 'before initial Goal context')
+    // Native 0.153.4 records and flushes these history items without starting a
+    // turn. Drain the mutation reply; do not retry an uncertain append.
+    try {
+      await this.request('thread/inject_items', {
+        threadId,
+        items: [{
+          type: 'message',
+          role: 'assistant',
+          content: [{ type: 'output_text', text }],
+        }],
+      })
+    } catch (error) {
+      // A native rollout flush can fail after history changed. Preserve this
+      // uncertainty separately from cancellation after an acknowledged append.
+      throw new GoalEpochInitialContextAppendError(error)
+    }
+    throwIfCancelled(signal, 'initial Goal context reconciliation')
+  }
+
   async startBoundedGoalEpoch(
     requestInput: BoundedGoalEpochRequest,
     signal?: AbortSignal,
@@ -3913,6 +4110,7 @@ export class CodexAppServerBoundary
             ]),
           ),
           ...goalDelegationThreadConfig(),
+          ...nativeAgentRoleThreadConfig(request.nativeAgentRoles),
           ...goalCapabilityThreadConfig(
             request.selectedCapabilities,
             request.trustedMcpServerIds,
@@ -3982,6 +4180,7 @@ export class CodexAppServerBoundary
         })
       }
       throwIfCancelled(signal, 'materialized Goal identity')
+      await this.injectInitialGoalContext(threadId, request.initialContextText, signal)
       // thread/goal/set is also a mutation. Drain its exact reply before acting on
       // cancellation so a late activation cannot race after local containment.
       const goalResponse = await this.request('thread/goal/set', {
@@ -4032,9 +4231,14 @@ export class CodexAppServerBoundary
       try {
         await (
           signalStopPromise ??
-          (signal?.aborted
+          (signal?.aborted && runtime.goal !== null
             ? this.containCancelledGoal(threadId, signal)
-            : this.stopBoundedGoalEpoch(threadId, 'turn_start_failure'))
+            : this.stopBoundedGoalEpoch(
+                threadId,
+                signal?.aborted && isExplicitForceStop(signal)
+                  ? 'explicit_force_stop'
+                  : 'turn_start_failure',
+              ))
         )
       } catch (stopError) {
         containmentError = stopError
@@ -4098,6 +4302,7 @@ export class CodexAppServerBoundary
             ]),
           ),
           ...goalDelegationThreadConfig(),
+          ...nativeAgentRoleThreadConfig(request.nativeAgentRoles),
           ...goalCapabilityThreadConfig(
             request.selectedCapabilities,
             request.trustedMcpServerIds,
@@ -4182,6 +4387,7 @@ export class CodexAppServerBoundary
     this.observeWorkerState({ rootThreadId: threadId, runtime, descendant: null }, 'registered')
     let signalStopPromise: Promise<GoalEpochStopResult> | null = null
     try {
+      await this.injectInitialGoalContext(threadId, request.initialContextText, signal)
       const activatedResponse = await this.request('thread/goal/set', { threadId, status: 'active' })
       const activated = coerceThreadGoal(extractThreadResult(activatedResponse).goal)
       if (
@@ -4222,13 +4428,21 @@ export class CodexAppServerBoundary
       }
       return { threadId }
     } catch (error) {
+      const uncertainInitialAppend = error instanceof GoalEpochInitialContextAppendError
       let containmentError: unknown = null
-      if (this.activeGoals.get(threadId) === runtime) {
+      if (uncertainInitialAppend || this.activeGoals.get(threadId) === runtime) {
         try {
           await (
-            signal?.aborted
-              ? signalStopPromise ?? this.containCancelledGoal(threadId, signal)
-              : runtime.stopPromise ?? this.stopBoundedGoalEpoch(threadId, 'turn_start_failure')
+            uncertainInitialAppend
+              ? this.stopBoundedGoalEpoch(
+                  threadId,
+                  signal?.aborted && isExplicitForceStop(signal)
+                    ? 'explicit_force_stop'
+                    : 'turn_start_failure',
+                )
+              : signal?.aborted
+                ? signalStopPromise ?? this.containCancelledGoal(threadId, signal)
+                : runtime.stopPromise ?? this.stopBoundedGoalEpoch(threadId, 'turn_start_failure')
           )
         } catch (caught) {
           containmentError = caught
@@ -4240,7 +4454,7 @@ export class CodexAppServerBoundary
           'suspended Goal resume failed and safe containment also failed',
         )
       }
-      if (signal?.aborted) {
+      if (signal?.aborted && !uncertainInitialAppend) {
         throw cancellationError(signal, 'suspended Goal resume')
       }
       throw error

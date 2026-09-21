@@ -96,8 +96,9 @@ interpretations are not rewritten by those new logical forms.
 Executive orientation is likewise an unpersisted read projection, not a new
 owner or index. The source-integrated same-snapshot `mission_host_snapshot.v4` wrapper
 contains a closed four-field Store authorization cut, bounded
-`mission_host_current_state.v2`, and `executive_orientation.v2` with independent
-scientific Context exposure. The cut is the
+`mission_host_current_state.v2`, and `executive_orientation.v3` with independent
+scientific Context exposure and complete Strategy meaning, without automatic
+body expansion of Strategy references. The cut is the
 existing project commit, current-root digest, transition-head digest, and
 canonical-authority digest; it is not a new persisted authority.
 Complete `direct_mission_reconstruction.v4` remains a separate explicit

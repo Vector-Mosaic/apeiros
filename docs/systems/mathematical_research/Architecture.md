@@ -221,9 +221,11 @@ research direction, choose continuation, or declare conclusions.
 
 Each epoch opens with Mission-wide scientific understanding independently of
 current Strategy: the explicitly Mission-bound scientific Context, complete
-current causal Strategy and its selected exact ground, independent proof/formal
+current causal Strategy, independent proof/formal
 attention, compact Epoch/checkpoint anchors, and current capture-recovery
-notices. Scientific awareness does not select work; Strategy still does. Root
+notices. Strategy references remain exact navigable causal inputs; reference
+membership alone does not automatically expand their bodies into the opening.
+Scientific awareness does not select work; Strategy still does. Root
 `orient` does not read every current Branch,
 Context, Evidence, Candidate, objection, or retained revision. A schema-v2
 **Continuation Checkpoint** is an immutable, proof-neutral nine-field cut:
@@ -336,6 +338,28 @@ software-repository workflow, Git procedure, and repository-task instructions
 are not injected into native mathematical cognition. Formal Codex Attempts and
 later Candidate or Admission roles receive only the additional instructions
 that their distinct job actually requires.
+
+The [RH instruction entrypoint](Instructions/AGENTS.md) applies the complete
+maintained framework to scientific work. Its common foundation remains available
+with the actual role: [executive](Instructions/executive/AGENTS.md),
+[researcher](Instructions/Researcher.md), [helper](Instructions/Helper.md), or
+[restricted review](Instructions/Restricted_Review.md). Three guides explain
+grounding/discovery/capabilities, construction/correction/composition, and
+delegation/continuity; they are recoverable working knowledge, not a mandatory
+sequence. The release contains their complete linked owners. They do not import
+repository engineering procedures, add scientific paperwork, or turn framework
+concepts into new records, validators, quotas or services.
+
+An ordinary direct branch researcher may receive the separate read-only research
+grant. It supplies deliberate current and retained-history discovery, exact
+reads and selected Context treatments through the existing Store and retrieval
+owners. A first page reads one current coherent cut; its continuation keeps that
+cut even when unrelated research advances. The grant is bound to the actual
+Mission, epoch, root, direct child, assignment, source families and raw-body
+policy. It neither gives the child the root console nor makes a grant necessary
+for every assignment. A researcher can pass relevant material to its leaf helpers;
+the grant does not propagate. Historical advice and frozen A1/Admission review
+retain their distinct assignment, cut, exposure and authority boundaries.
 
 The formal Workstation Attempt lane is used only when isolation, frozen input,
 exact-source or artifact custody, external effects, alternate environment or
@@ -1010,17 +1034,22 @@ anchoring. No reference-count, token-count, minimum-packet objective, or
 exhaustive per-record partition replaces that judgment.
 
 Each epoch begins with broad scientific Context independently bound from
-Mission, alongside complete current causal Strategy and Mission purpose, exact
-one-hop Strategy-authored ground with its caveats, independent OPEN-A1
+Mission, alongside complete current causal Strategy and Mission purpose,
+independent OPEN-A1
 attention, current selected formal requests, and compact factual continuity.
 The [Research Workspace orientation contract](Subsystems/research_workspace/Architecture.md#executive-orientation-and-deliberate-retrieval)
 defines the closed projection and exact retrieval routes. It does not inject
 the entire current/historical frontier, global hooks, portfolio, capture
-inventory or checkpoint closure. All durable material remains preserved and
+inventory, checkpoint closure or full owner bodies merely because Strategy
+references them. Full Strategy meaning and its exact causal references remain
+visible. Independently authored Context preserves recognition-critical science;
+it is not a title-only replacement, inferred summary or automatic ranking.
+All durable material remains preserved and
 deliberately retrievable, and full selected bodies remain available whenever
 their detail improves judgment. Current relevance bounds membership, not the
-number of research objects or a token quota. Historical Mission/Strategy ground
-is exact and nonrecursive. Paging must make progress through unrelated writes.
+number of research objects or a token quota. Historical Mission/Strategy material
+remains exact and deliberately retrievable. Paging must make progress through
+unrelated writes.
 
 Process identities, hashes, encodings, routine timestamps, retry journals,
 host receipts, and other procedural exhaust remain preserved outside default
@@ -1638,7 +1667,8 @@ executable:
    Evidence meaning, Candidates, Branch genealogy and exact failures, one
    Mission-wide causal Strategy, checkpoints, and optional formal Sessions;
 2. root `orient` projects bounded current Mission/Strategy direction, authored
-   serious opportunities, selected ground and attention; a delegated historical
+   serious opportunities, independent scientific Context and proof/formal
+   attention without expanding Strategy-cited owner bodies; a delegated historical
    `orient` may derive one scoped fixed-cut opportunity portfolio;
 3. the executive chooses deliberately different branch researchers, each of
    which may create and synthesize an adaptive leaf-helper portfolio, without a
@@ -1775,21 +1805,28 @@ another conceptual layer or mathematical proof. [Status](Status.md) owns the
 exact deployed release, Workspace, live-smoke findings, inert-service posture,
 and the repair and recovery-smoke frontier before any long-run start decision.
 
-## Current implementation delta (as-of 2026-09-14)
+## Implementation and runtime boundary
 
 Independent scientific Context binding/exposure, Context v3 and Candidate v4
 selected-use semantics, role-aware basis consumers, narrow paired publication,
 indexed discovery, assignment-shaped historical opening and contribution-based
-instructions are accepted target work. Their presence here is not source,
-structural, behavioral or deployment proof. [Status](Status.md) owns earned
-implementation/runtime claims; [workspace architecture](Subsystems/research_workspace/Architecture.md)
-owns the detailed target. The dynamic root Capture search string retains its
-existing meaning through keyed affected-set maintenance, including an honest
-one-time first-checkpoint fanout and exact historical descriptor bootstrap;
-source and structural cost proof must establish that path rather than merely
-asserting bounded maintenance.
+instructions are implemented substrate for the RH-specific framework integration.
+The latter changes role delivery, ordinary researcher access and routine exposure;
+it does not replace that substrate or require another database/index rebuild.
+[Status](Status.md) owns the exact installed release and earned verification
+claims; [workspace architecture](Subsystems/research_workspace/Architecture.md)
+owns the detailed access and Context contracts. Dynamic root Capture discovery
+retains its keyed affected-set maintenance, including the documented first-
+checkpoint fanout and exact historical descriptor bootstrap; the new delivery
+path does not imply lower storage or maintenance cost.
 
-[Private operational or separate-project material omitted.]
+Focused changed-path checks use the existing authorized remote owner, reusing
+unaffected evidence. Source integration, installation, stopped scientific Context
+maintenance and research start are different effects and retain their own actual
+authority. No full-suite replay, scale campaign, repeat of completed audits or
+model-bearing behavioral comparison follows automatically from this change.
+Structural receiving evidence does not establish better private mathematical
+judgment or a proof of RH.
 
 ## Accepted implementation boundary
 

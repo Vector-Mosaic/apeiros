@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import test from 'node:test'
+import test, { afterEach, beforeEach, mock } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import {
@@ -23,6 +23,26 @@ const PINNED_MODEL_CATALOG_SOURCE = path.resolve(
   `codex-model-catalog.${PINNED_CODEX_CLI_VERSION}.json`,
 )
 const PINNED_MODEL_CATALOG_SHA256 = 'ac33740559c2aa760251c1ca597c16c279236fe61a4476891f0c21b2b98246b1'
+const fixtureOwnerUids = new Map<string, number>()
+const nativeLstatSync = fs.lstatSync
+
+// These fixtures represent installed release assets while compute runs as its
+// unprivileged account. No prefix-wide or platform bypass: only declared exact
+// fixture paths receive a modeled UID, with all other metadata/content intact.
+beforeEach(() => {
+  mock.method(fs, 'lstatSync', ((...args: Parameters<typeof fs.lstatSync>) => {
+    const stat = Reflect.apply(nativeLstatSync, fs, args) as fs.Stats | fs.BigIntStats | undefined
+    const uid = typeof args[0] === 'string' ? fixtureOwnerUids.get(args[0]) : undefined
+    if (!stat || uid === undefined) return stat
+    return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, {
+      uid: typeof stat.uid === 'bigint' ? BigInt(uid) : uid,
+    })
+  }) as typeof fs.lstatSync)
+})
+afterEach(() => {
+  mock.restoreAll()
+  fixtureOwnerUids.clear()
+})
 
 function oneToolProjection(
   tool: string,
@@ -255,6 +275,119 @@ function admissionProjection(): Record<string, unknown> {
   }
 }
 
+function researchReadProjection(): Record<string, unknown> {
+  const text = { type: 'string', minLength: 1 }
+  const historicalFamilies = [
+    'branches', 'candidates', 'strategies', 'contexts', 'evidence',
+    'capture_annotations', 'captures', 'capture_artifacts',
+  ]
+  const sourceFamilies = ownerArraySchema({ type: 'string', enum: historicalFamilies }, 1)
+  const page = {
+    page_size: { type: 'integer', minimum: 1, maximum: 100 },
+    cursor: text,
+  }
+  const fields = ownerArraySchema({ type: 'string', enum: ['id', 'title', 'content', 'relationships'] }, 1)
+  const historicalHandle = {
+    type: 'string',
+    pattern: '^(?:(?:candidate|branch|strategy|context|evidence|capture-annotation):' +
+      '[A-Za-z0-9][A-Za-z0-9._:-]{0,191}(?:@[1-9][0-9]*)?' +
+      '|capture:raw-capture:[0-9a-f]{48}' +
+      '|capture-artifact:raw-capture:[0-9a-f]{48}#(?:0|[1-9][0-9]*))(?![\\s\\S])',
+  }
+  const currentHandle = {
+    ...historicalHandle,
+    pattern: historicalHandle.pattern.replace(
+      'candidate|branch|strategy|context|evidence|capture-annotation',
+      'mission|session|candidate|branch|strategy|context|evidence|capture-annotation',
+    ),
+  }
+  const selection = {
+    oneOf: [
+      closedSchema({ mode: { const: 'read' }, purpose: text, ids: ownerArraySchema(currentHandle, 1) }),
+      closedSchema({
+        mode: { const: 'search' },
+        purpose: text,
+        query: text,
+        kinds: ownerArraySchema({
+          type: 'string',
+          enum: ['mission', 'strategy', 'branch', 'candidate', 'context', 'evidence', 'session', 'capture', 'capture-annotation'],
+        }, 1),
+        fields,
+        ...page,
+      }, ['mode', 'purpose', 'query']),
+      closedSchema({
+        mode: { const: 'history_inventory' },
+        purpose: text,
+        revision_scope: { type: 'string', enum: ['retained_history', 'current_at_cut'] },
+        source_families: sourceFamilies,
+        ...page,
+      }, ['mode', 'purpose']),
+      closedSchema({
+        mode: { const: 'history_search' },
+        purpose: text,
+        revision_scope: { type: 'string', enum: ['retained_history', 'current_at_cut'] },
+        query: text,
+        fields,
+        source_families: sourceFamilies,
+        ...page,
+      }, ['mode', 'purpose', 'query', 'fields']),
+      closedSchema({
+        mode: { const: 'history_read' },
+        purpose: text,
+        ids: ownerArraySchema(historicalHandle, 1),
+        include_raw_bodies: { type: 'boolean' },
+      }),
+      closedSchema({
+        mode: { const: 'history_traverse' },
+        purpose: text,
+        ids: ownerArraySchema(historicalHandle, 1),
+        relationship_kinds: ownerArraySchema({
+          type: 'string',
+          enum: [
+            'revision_predecessor', 'owner_reference', 'branch_genealogy', 'candidate_genealogy',
+            'strategy_hook', 'capture_annotation', 'capture_artifact', 'capture_lineage',
+          ],
+        }, 1),
+        ...page,
+      }, ['mode', 'purpose', 'ids', 'relationship_kinds']),
+      closedSchema({
+        mode: { const: 'selected_context' },
+        purpose: text,
+        id: {
+          type: 'string',
+          pattern: '^context:[A-Za-z0-9][A-Za-z0-9._:-]{0,191}@[1-9][0-9]*(?![\\s\\S])',
+        },
+        selection: {
+          oneOf: [
+            closedSchema({ mode: { const: 'treatments' }, treatment_ids: ownerArraySchema(text, 1) }),
+            closedSchema({ mode: { const: 'whole_context' } }),
+          ],
+        },
+      }),
+    ],
+  }
+  return {
+    name: 'rh_mission_research_read',
+    grant_tool_name: 'rh_mission_research_read_grant',
+    page_tool_name: 'rh_mission_research_read_page',
+    grant_input_schema: closedSchema({
+      child_thread_id: text,
+      assignment: text,
+      source_families: ownerArraySchema({ type: 'string', enum: [...historicalFamilies, 'missions', 'sessions'] }, 1),
+      raw_body_policy: { type: 'string', enum: ['metadata_only', 'allow_untrusted_material'] },
+    }),
+    request_schema: {
+      oneOf: [
+        closedSchema({
+          mode: { const: 'usage' },
+          topics: ownerArraySchema({ type: 'string', enum: ['reads', 'sources', 'continuations', 'authority'] }, 1),
+        }, ['mode']),
+        closedSchema({ mode: { const: 'retrieve' }, selection }),
+      ],
+    },
+  }
+}
+
 function modelProjection(): Record<string, unknown> {
   const rootOperations = [
     'orient',
@@ -336,6 +469,7 @@ function modelProjection(): Record<string, unknown> {
         ],
       },
     },
+    research_read_tool: researchReadProjection(),
     candidate_a1_review_tool: candidateA1ReviewProjection(),
     admission_tool: admissionProjection(),
   }
@@ -398,6 +532,9 @@ function fixture(): Fixture {
   fs.writeFileSync(modelCatalogPath, fs.readFileSync(PINNED_MODEL_CATALOG_SOURCE))
   fs.writeFileSync(pythonPath, '')
   fs.writeFileSync(codexCliPath, '')
+  for (const immutablePath of [repoRoot, missionScriptPath, entrypointPath, missionSeedPath, projectionPath, modelCatalogPath]) {
+    fixtureOwnerUids.set(immutablePath, 0)
+  }
   return {
     root,
     repoRoot,
@@ -460,6 +597,8 @@ test('config owns only fixed transport identity and model launch facts', () => {
   assert.equal(config.historicalReadModelProjection.usageIndex.tool, 'rh_mission_history')
   assert.equal(config.historicalReadModelProjection.usageIndex.semantic_operation_count, 2)
   assert.equal(config.historicalReadGrantInputSchema.additionalProperties, false)
+  assert.deepEqual(config.researchReadGrantInputSchema, researchReadProjection().grant_input_schema)
+  assert.deepEqual(config.researchReadRequestSchema, researchReadProjection().request_schema)
   assert.equal(config.candidateA1ReviewGrantInputSchema.additionalProperties, false)
   assert.deepEqual(
     ((config.candidateA1ReviewRequestSchema.oneOf as Array<Record<string, unknown>>).map(
@@ -488,6 +627,24 @@ test('config owns only fixed transport identity and model launch facts', () => {
   )
   assert.deepEqual(config.trustedMcpServerIds, [])
   assert.deepEqual(config.trustedAppIds, [])
+})
+
+test('config retains foreign-owner and writable-mode rejection with exact fixture ownership doubles', {
+  skip: process.platform === 'win32',
+}, () => {
+  const built = fixture()
+  // Deliberately model the wrong owner: the same production guard must reject it.
+  fixtureOwnerUids.set(built.modelCatalogPath, 12345)
+  assert.throws(() => readMissionHostConfig('mission.rh', built.overrides), /pinned Codex model catalog must be root-owned/)
+  fixtureOwnerUids.set(built.modelCatalogPath, 0)
+  const originalMode = fs.statSync(built.modelCatalogPath).mode & 0o777
+  try {
+    fs.chmodSync(built.modelCatalogPath, originalMode | 0o020)
+    assert.throws(() => readMissionHostConfig('mission.rh', built.overrides), /pinned Codex model catalog must be root-owned and not group\/world writable/)
+  } finally {
+    fs.chmodSync(built.modelCatalogPath, originalMode)
+  }
+  assert.equal(readMissionHostConfig('mission.rh', built.overrides).modelCatalogPath, built.modelCatalogPath)
 })
 
 test('config applies no repository length ceiling to a path-safe Mission identity', () => {
@@ -703,6 +860,163 @@ test('config rejects historical alias or grant-contract drift', () => {
   delete properties.raw_body_policy
   fs.writeFileSync(grantFixture.projectionPath, JSON.stringify(grantProjection))
   assert.throws(() => readMissionHostConfig('mission.rh', grantFixture.overrides), /grant input properties/)
+})
+
+test('config requires the research-read projection and exact tool aliases', () => {
+  const missingFixture = fixture()
+  const missingProjection = modelProjection()
+  delete missingProjection.research_read_tool
+  fs.writeFileSync(missingFixture.projectionPath, JSON.stringify(missingProjection))
+  assert.throws(
+    () => readMissionHostConfig('mission.rh', missingFixture.overrides),
+    /wrong closed shape/,
+  )
+
+  for (const [field, alias] of [
+    ['name', 'rh_mission_history'],
+    ['grant_tool_name', 'rh_mission_a1_review_grant'],
+    ['page_tool_name', 'rh_mission_page'],
+  ]) {
+    const built = fixture()
+    const projection = modelProjection()
+    const tool = projection.research_read_tool as Record<string, unknown>
+    tool[field] = alias
+    fs.writeFileSync(built.projectionPath, JSON.stringify(projection))
+    assert.throws(
+      () => readMissionHostConfig('mission.rh', built.overrides),
+      /tool names differ/,
+      field,
+    )
+  }
+})
+
+test('config rejects research-read grant authority and source-scope drift', () => {
+  const cases: Array<{
+    label: string
+    alter: (schema: Record<string, unknown>, properties: Record<string, Record<string, unknown>>) => void
+    error: RegExp
+  }> = [
+    {
+      label: 'owner assignment identity cannot be model authored',
+      alter: (_schema, properties) => { properties.assignment_id = { type: 'string' } },
+      error: /research-read grant input schema properties.*wrong closed shape/,
+    },
+    {
+      label: 'ordinary research does not reuse a historical Context grant',
+      alter: (_schema, properties) => { properties.context = { type: 'object' } },
+      error: /research-read grant input schema properties.*wrong closed shape/,
+    },
+    {
+      label: 'assignment remains required',
+      alter: (schema) => { schema.required = ['child_thread_id', 'source_families', 'raw_body_policy'] },
+      error: /research-read grant input schema differs/,
+    },
+    {
+      label: 'source family scope is nonempty',
+      alter: (_schema, properties) => { properties.source_families.minItems = 0 },
+      error: /research source-family array/,
+    },
+    {
+      label: 'source family scope is duplicate free',
+      alter: (_schema, properties) => { properties.source_families.uniqueItems = false },
+      error: /research source-family array/,
+    },
+    {
+      label: 'current Mission and Session sources remain available',
+      alter: (_schema, properties) => {
+        const items = properties.source_families.items as Record<string, unknown>
+        items.enum = (items.enum as string[]).filter((family) => family !== 'sessions')
+      },
+      error: /research source families/,
+    },
+    {
+      label: 'raw material exposure requires its exact declared policy',
+      alter: (_schema, properties) => { properties.raw_body_policy.enum = ['metadata_only', 'all'] },
+      error: /research raw-body policy/,
+    },
+  ]
+  for (const item of cases) {
+    const built = fixture()
+    const projection = modelProjection()
+    const tool = projection.research_read_tool as Record<string, unknown>
+    const schema = tool.grant_input_schema as Record<string, unknown>
+    item.alter(schema, schema.properties as Record<string, Record<string, unknown>>)
+    fs.writeFileSync(built.projectionPath, JSON.stringify(projection))
+    assert.throws(() => readMissionHostConfig('mission.rh', built.overrides), item.error, item.label)
+  }
+})
+
+test('config rejects research-read request and selection authority drift', () => {
+  const cases: Array<{
+    label: string
+    alter: (branches: Array<Record<string, unknown>>) => void
+    error: RegExp
+  }> = [
+    {
+      label: 'write mode cannot join the research-read interface',
+      alter: (branches) => { branches.push(closedSchema({ mode: { const: 'submit' } })) },
+      error: /research-read modes differ/,
+    },
+    {
+      label: 'private cursor custody cannot be model authored',
+      alter: (branches) => {
+        const properties = branches[1].properties as Record<string, unknown>
+        properties.research_query_context = { type: 'object' }
+      },
+      error: /research-read retrieval request properties.*wrong closed shape/,
+    },
+    {
+      label: 'retrieval selection remains required',
+      alter: (branches) => { branches[1].required = ['mode'] },
+      error: /research-read retrieval request differs/,
+    },
+    {
+      label: 'usage topics preserve the declared discovery surface',
+      alter: (branches) => {
+        const properties = branches[0].properties as Record<string, Record<string, unknown>>
+        const items = properties.topics.items as Record<string, unknown>
+        items.enum = ['reads', 'sources']
+      },
+      error: /research-read usage topics/,
+    },
+    {
+      label: 'selected Context reading cannot disappear from ordinary research',
+      alter: (branches) => {
+        const properties = branches[1].properties as Record<string, Record<string, unknown>>
+        const selections = properties.selection.oneOf as Array<Record<string, unknown>>
+        selections.pop()
+      },
+      error: /research-read selection modes differ/,
+    },
+    {
+      label: 'root-only checkpoint discovery cannot enter a research selection',
+      alter: (branches) => {
+        const properties = branches[1].properties as Record<string, Record<string, unknown>>
+        const selections = properties.selection.oneOf as Array<Record<string, unknown>>
+        const readProperties = selections[0].properties as Record<string, Record<string, unknown>>
+        readProperties.mode.const = 'checkpoint'
+      },
+      error: /research-read selection modes differ/,
+    },
+    {
+      label: 'owner selection branches remain closed',
+      alter: (branches) => {
+        const properties = branches[1].properties as Record<string, Record<string, unknown>>
+        const selections = properties.selection.oneOf as Array<Record<string, unknown>>
+        selections[0].additionalProperties = true
+      },
+      error: /research-read selection must retain closed/,
+    },
+  ]
+  for (const item of cases) {
+    const built = fixture()
+    const projection = modelProjection()
+    const tool = projection.research_read_tool as Record<string, unknown>
+    const schema = tool.request_schema as Record<string, unknown>
+    item.alter(schema.oneOf as Array<Record<string, unknown>>)
+    fs.writeFileSync(built.projectionPath, JSON.stringify(projection))
+    assert.throws(() => readMissionHostConfig('mission.rh', built.overrides), item.error, item.label)
+  }
 })
 
 test('config rejects Candidate A1 review tool or owner schema drift', () => {

@@ -100,10 +100,10 @@ def _scientific_context_input() -> dict[str, object]:
     }
 
 
-def _orientation_with_ground(kind: str, summary: dict[str, object]) -> dict[str, object]:
+def _orientation() -> dict[str, object]:
     """Disposable contract input, never a production mathematical body."""
     return {
-        "schema_version": "mathematical_research.executive_orientation.v2",
+        "schema_version": "mathematical_research.executive_orientation.v3",
         "target": {
             "target": "riemann_hypothesis",
             "statement": "Every nontrivial zero of the Riemann zeta function has real part one half.",
@@ -127,13 +127,6 @@ def _orientation_with_ground(kind: str, summary: dict[str, object]) -> dict[str,
             "reconsideration_conditions": [], "reversal_conditions": [],
             "revival_conditions": [], "owner_refs": [], "formal_requests": [],
         },
-        "strategy_ground": [{
-            "kind": kind, "handle": f"{kind}:fixture@1",
-            "selected_revision_state": "current_head",
-            "current_head_handle": f"{kind}:fixture@1",
-            "strategy_connections": [{"json_pointer": "/causal_inputs/0", "role": "causal_input"}],
-            "summary": summary,
-        }],
         "scientific_context": {
             "state": "unbound", "binding": None, "root_reference": None,
             "known_omissions": [], "restricted_uses": [], "restrictions": [], "independence_treatment": None,
@@ -152,6 +145,46 @@ def _orientation_with_ground(kind: str, summary: dict[str, object]) -> dict[str,
                       "available_modes": ["read", "search", "inventory", "checkpoint", "changes_since_checkpoint", "hooks", "captures", "proof_attention"],
                       "recommended_calls": []},
     }
+
+
+def _orientation_with_source_qualification(
+    kind: str, qualification: dict[str, object],
+) -> dict[str, object]:
+    orientation = _orientation()
+    document = _scientific_context_input()["updates"][0]["create"]
+    root = {"kind": "context", "identity": "mission-science", "revision": 4,
+            "payload_sha256": "c" * 64}
+    cited = {"kind": kind, "identity": "fixture", "revision": 1,
+             "payload_sha256": "a" * 64}
+    current = {**cited, "revision": 2, "payload_sha256": "b" * 64}
+    selection = qualification.get("selection") if kind == "context" else None
+    source = {"reference": cited, "selection": selection, "roles": ["reliance"],
+              "why": "Preserve this exact authored source use.", "dependency": None}
+    treatment = {**document["treatments"]["endpoint-to-consumer"], "sources": [source]}
+    orientation["mission"]["scientific_context_id"] = root["identity"]
+    orientation["scientific_context"] = {
+        "state": "available", "binding": {"context_id": root["identity"]},
+        "root_reference": root,
+        **{field: deep_thaw(document[field]) for field in (
+            "purpose", "question", "known_omissions", "restricted_uses",
+            "restrictions", "independence_treatment",
+        )},
+        "treatments": [{"context_reference": root, "treatment_id": "endpoint-to-consumer",
+                        "content": treatment}],
+        "source_changes": [{
+            "cited_reference": cited, "current_reference": current,
+            "selection": selection, "state": "advanced_same_identity",
+            "affected": [{"context_reference": root, "treatment_id": "endpoint-to-consumer",
+                          "roles": ["reliance"]}],
+            "qualification": deep_thaw(qualification), "qualification_ref": None,
+            "read_call": {"operation": "retrieve", "input": {
+                "mode": "read", "purpose": "Read the exact changed source.",
+                "ids": [f"{kind}:fixture@2"],
+            }},
+        }],
+        "unavailable": [],
+    }
+    return orientation
 
 
 class MissionOperationContractTests(unittest.TestCase):
@@ -332,8 +365,7 @@ class MissionOperationContractTests(unittest.TestCase):
                     validate_historical_read_request(invalid)
 
     def test_scientific_orientation_preserves_root_and_selected_source_qualifications(self) -> None:
-        orientation = _orientation_with_ground("branch", {"question": "Fixture", "revival_conditions": [], "nonclaims": []})
-        orientation["strategy_ground"] = []
+        orientation = _orientation()
         document = _scientific_context_input()["updates"][0]["create"]
         treatment = document["treatments"]["endpoint-to-consumer"]
         source = treatment["sources"][0]
@@ -389,7 +421,7 @@ class MissionOperationContractTests(unittest.TestCase):
             validate_executive_orientation(omitted)
 
         # Direct deeper membership needs its enclosing qualifications even
-        # without Strategy ground or a changed-source exposure for that owner.
+        # without a changed-source exposure for that owner.
         deeper = {"context_reference": {**root, "identity": "consumer", "revision": 2,
                                         "payload_sha256": "d" * 64},
                   "treatment_id": "unfinished-consumer",
@@ -398,59 +430,47 @@ class MissionOperationContractTests(unittest.TestCase):
                                              "restrictions": ["DEEPER_RESTRICTION: fixed-order only."]}}
         orientation["scientific_context"]["treatments"].append(deeper)
         self.assertEqual(deep_thaw(validate_executive_orientation(orientation)), orientation)
-        self.assertEqual(orientation["strategy_ground"], [])
-        for body_mode in ("content", "content_ref"):
-            valid = deep_thaw(orientation)
-            if body_mode == "content_ref":
-                entry = valid["scientific_context"]["treatments"][1]
-                ground = _orientation_with_ground("context", {
-                    "treatments": {entry["treatment_id"]: entry.pop("content")},
-                })["strategy_ground"][0]
-                ground["handle"] = ground["current_head_handle"] = "context:consumer@2"
-                valid["strategy_ground"] = [ground]
-                entry["content_ref"] = {
-                    "orientation_path": "/strategy_ground/0/summary/treatments/unfinished-consumer",
-                }
-            self.assertEqual(deep_thaw(validate_executive_orientation(valid)), valid)
-            for field in (None, *root_qualifications):
-                omitted = deep_thaw(valid)
-                entry = omitted["scientific_context"]["treatments"][1]
-                if field is None:
-                    del entry["context_qualifications"]
-                else:
-                    del entry["context_qualifications"][field]
-                with self.subTest(body_mode=body_mode, omitted=field), self.assertRaises(MissionOperationContractError):
-                    validate_executive_orientation(omitted)
-            for invalid_metadata in (
-                {**deeper["context_qualifications"], "unrelated_treatments": {}},
-                {**deeper["context_qualifications"], "restrictions": "not an array"},
-                {**deeper["context_qualifications"], "independence_treatment": {}},
-            ):
-                malformed = deep_thaw(valid)
-                malformed["scientific_context"]["treatments"][1]["context_qualifications"] = invalid_metadata
-                with self.subTest(body_mode=body_mode, invalid_metadata=invalid_metadata), self.assertRaises(MissionOperationContractError):
+        for field in (None, *root_qualifications):
+            omitted = deep_thaw(orientation)
+            entry = omitted["scientific_context"]["treatments"][1]
+            if field is None:
+                del entry["context_qualifications"]
+            else:
+                del entry["context_qualifications"][field]
+            with self.subTest(omitted=field), self.assertRaises(MissionOperationContractError):
+                validate_executive_orientation(omitted)
+        for invalid_metadata in (
+            {**deeper["context_qualifications"], "unrelated_treatments": {}},
+            {**deeper["context_qualifications"], "restrictions": "not an array"},
+            {**deeper["context_qualifications"], "independence_treatment": {}},
+        ):
+            malformed = deep_thaw(orientation)
+            malformed["scientific_context"]["treatments"][1]["context_qualifications"] = invalid_metadata
+            with self.subTest(invalid_metadata=invalid_metadata), self.assertRaises(MissionOperationContractError):
+                validate_executive_orientation(malformed)
+        duplicate = deep_thaw(orientation)
+        duplicate["scientific_context"]["treatments"][0]["context_qualifications"] = root_qualifications
+        with self.assertRaises(MissionOperationContractError):
+            validate_executive_orientation(duplicate)
+        drifted = deep_thaw(orientation)
+        drifted["scientific_context"]["treatments"][0]["context_reference"]["payload_sha256"] = "e" * 64
+        with self.assertRaises(MissionOperationContractError):
+            validate_executive_orientation(drifted)
+        for path in (
+            "/strategy_ground/0/summary/treatments/unfinished-consumer",
+            "/scientific_context/treatments/0/content",
+        ):
+            for keep_content in (False, True):
+                malformed = deep_thaw(orientation)
+                entry = malformed["scientific_context"]["treatments"][1]
+                if not keep_content:
+                    del entry["content"]
+                entry["content_ref"] = {"orientation_path": path}
+                with self.subTest(path=path, keep_content=keep_content), self.assertRaises(MissionOperationContractError):
                     validate_executive_orientation(malformed)
-            duplicate = deep_thaw(valid)
-            duplicate["scientific_context"]["treatments"][0]["context_qualifications"] = root_qualifications
-            with self.assertRaises(MissionOperationContractError):
-                validate_executive_orientation(duplicate)
-            drifted = deep_thaw(valid)
-            drifted["scientific_context"]["treatments"][0]["context_reference"]["payload_sha256"] = "e" * 64
-            with self.assertRaises(MissionOperationContractError):
-                validate_executive_orientation(drifted)
-            both = deep_thaw(valid)
-            both["scientific_context"]["treatments"][1].update(
-                content=deeper["content"],
-                content_ref={"orientation_path": "/strategy_ground/0/summary/treatments/unfinished-consumer"},
-            )
-            with self.assertRaises(MissionOperationContractError):
-                validate_executive_orientation(both)
 
     def test_continuity_change_summary_is_closed_to_mission_and_strategy_roots(self) -> None:
-        orientation = _orientation_with_ground(
-            "branch",
-            {"question": "Fixture branch question", "revival_conditions": [], "nonclaims": []},
-        )
+        orientation = _orientation()
         orientation["continuity"]["mission_strategy_changes_since_checkpoint"] = {
             "state": "present",
             "counts_by_kind": {
@@ -475,12 +495,23 @@ class MissionOperationContractTests(unittest.TestCase):
         with self.assertRaises(MissionOperationContractError):
             validate_executive_orientation(overbroad_count)
 
-    def test_ground_summary_schema_accepts_known_session_and_annotation_projection_fields(self) -> None:
-        from research_core.executive_orientation import semantic_owner_document
-        from research_core.validator import _schema_violations
+    def test_orientation_v3_rejects_retired_ground_and_version(self) -> None:
+        orientation = _orientation()
+        self.assertEqual(deep_thaw(validate_executive_orientation(orientation)), orientation)
+        self.assertEqual(executive_orientation_schema()["properties"]["schema_version"]["const"],
+                         "mathematical_research.executive_orientation.v3")
+        self.assertNotIn("strategy_ground", orientation)
+        retired_version = deep_thaw(orientation)
+        retired_version["schema_version"] = "mathematical_research.executive_orientation.v2"
+        retired_ground = deep_thaw(orientation)
+        retired_ground["strategy_ground"] = []
+        for malformed in (retired_version, retired_ground):
+            with self.subTest(malformed=malformed), self.assertRaises(MissionOperationContractError):
+                validate_executive_orientation(malformed)
 
-        schema = deep_thaw(executive_orientation_schema())
-        card_schema = schema["properties"]["strategy_ground"]["items"]
+    def test_source_qualification_accepts_known_session_and_annotation_projection_fields(self) -> None:
+        from research_core.executive_orientation import source_qualification_document
+
         reference = lambda kind: {"kind": kind, "identity": f"{kind}.1", "revision": 1, "payload_sha256": "a" * 64}
         documents = {
             "session": {
@@ -500,31 +531,23 @@ class MissionOperationContractTests(unittest.TestCase):
         }
         for kind, document in documents.items():
             with self.subTest(kind=kind):
-                projected = semantic_owner_document(kind, document)
+                projected = source_qualification_document(kind, document)
                 self.assertEqual(set(projected), set(document))
-                orientation = _orientation_with_ground(kind, projected)
+                orientation = _orientation_with_source_qualification(kind, projected)
                 self.assertEqual(deep_thaw(validate_executive_orientation(orientation)), orientation)
-                card = orientation["strategy_ground"][0]
-                self.assertEqual(_schema_violations(card, card_schema, schema, "$.card"), [])
-                self.assertTrue(_schema_violations(
-                    {**card, "summary": {**projected, "undeclared_owner_machinery": "must reject"}},
-                    card_schema, schema, "$.card",
-                ))
+                malformed = _orientation_with_source_qualification(
+                    kind, {**projected, "undeclared_owner_machinery": "must reject"},
+                )
+                with self.assertRaises(MissionOperationContractError):
+                    validate_executive_orientation(malformed)
 
-    def test_ground_schema_is_closed_and_discriminated_by_exact_kind(self) -> None:
-        from research_core.executive_orientation import strategy_ground_document
+    def test_source_qualification_is_closed_and_discriminated_by_exact_kind(self) -> None:
+        from research_core.executive_orientation import source_qualification_document
 
-        schema = deep_thaw(executive_orientation_schema())
-        variants = schema["properties"]["strategy_ground"]["items"]["oneOf"]
-        self.assertEqual(
-            {item["properties"]["kind"]["const"] for item in variants},
-            {"mission", "strategy", "branch", "context", "candidate", "evidence", "session", "capture-annotation"},
-        )
         documents_and_cross_kind_fields = {
             "mission": ({"lifecycle": "active", "effective": True, "autonomous": True, "purpose": {"literal": "Mission purpose"}}, "selected_bets"),
             "strategy": ({"mission_continuation": "continue", "integrated_comparison": "Exact comparison", "owner_refs": []}, "question"),
             "branch": ({"question": "Fixture branch question", "revival_conditions": [], "nonclaims": ["Not a theorem"]}, "purpose"),
-            "context": ({"purpose": "Fixture context", "question": "Fixture question", "known_omissions": ["One boundary"]}, "objects"),
             "candidate": ({"exact_statement": "Fixture Candidate", "limitations": ["Conditional"]}, "known_omissions"),
             "evidence": ({"subtype": "evidence_meaning", "subject": {"statement": "Fixture result", "semantic_role": "conditional_result"}, "exact_scope": "Fixture scope", "rigor": "conditional_theorem", "limitations": ["Conditional"], "non_inferences": ["Not RH"]}, "standing"),
             "session": ({"lifecycle": "open", "selected_bet": {"literal": "Fixture bet"}}, "exact_statement"),
@@ -532,56 +555,155 @@ class MissionOperationContractTests(unittest.TestCase):
         }
         for kind, (document, foreign_field) in documents_and_cross_kind_fields.items():
             with self.subTest(kind=kind):
-                summary = strategy_ground_document(kind, document)
-                orientation = _orientation_with_ground(kind, summary)
+                qualification = source_qualification_document(kind, document)
+                orientation = _orientation_with_source_qualification(kind, qualification)
                 self.assertEqual(deep_thaw(validate_executive_orientation(orientation)), orientation)
                 for field in (foreign_field, "arbitrary_future_field"):
-                    faulty = _orientation_with_ground(kind, {**summary, field: []})
+                    faulty = _orientation_with_source_qualification(kind, {**qualification, field: []})
                     with self.assertRaises(MissionOperationContractError) as caught:
                         validate_executive_orientation(faulty)
                     self.assertEqual(caught.exception.code, "executive_orientation_invalid")
         with self.assertRaises(MissionOperationContractError):
-            validate_executive_orientation(_orientation_with_ground("capture", {}))
+            validate_executive_orientation(_orientation_with_source_qualification("capture", {}))
+        # This body passes the outer qualification union as a Candidate, but
+        # cannot qualify a Branch source with the same exact reference fields.
+        with self.assertRaises(MissionOperationContractError):
+            validate_executive_orientation(_orientation_with_source_qualification(
+                "branch", {"exact_statement": "A Candidate qualification is not a Branch account."},
+            ))
 
-    def test_faulty_context_projector_cannot_inject_startup_inventories(self) -> None:
-        summary = {"purpose": "Fixture purpose", "question": "Fixture question"}
-        validate_executive_orientation(_orientation_with_ground("context", summary))
+    def test_scientific_orientation_rejects_unselected_inventory_fields(self) -> None:
+        orientation = _orientation_with_source_qualification("branch", {"question": "Fixture question"})
         for field in ("owner_source_references", "immutable_historical_references", "untrusted_material_locators"):
+            malformed = deep_thaw(orientation)
+            malformed["scientific_context"][field] = []
             with self.subTest(field=field), self.assertRaises(MissionOperationContractError) as caught:
-                validate_executive_orientation(_orientation_with_ground("context", {**summary, field: []}))
+                validate_executive_orientation(malformed)
             self.assertEqual(caught.exception.code, "executive_orientation_invalid")
 
-    def test_ordinary_evidence_subject_schema_rejects_nonstartup_and_future_fields(self) -> None:
-        summary = {"subtype": "evidence_meaning", "subject": {
+    def test_evidence_source_qualification_preserves_declared_science_and_rejects_future_fields(self) -> None:
+        qualification = {"subtype": "evidence_meaning", "subject": {
             "statement": "Keep this exact statement.", "semantic_role": "conditional_result",
         }, "exact_scope": "Exact scope", "rigor": "conditional_theorem",
             "limitations": ["Required hypothesis"], "non_inferences": ["No complete claim"]}
         for consequence in (None, "This exact decision consequence remains optional."):
-            subject = dict(summary["subject"])
+            subject = dict(qualification["subject"])
             if consequence is not None:
                 subject["decision_consequence"] = consequence
-            orientation = _orientation_with_ground("evidence", {**summary, "subject": subject})
+            subject.update(objects=["Exact object"], hypotheses=["Required hypothesis"],
+                           domain="Real x >= 1", normalization="Divide by the exact scale.",
+                           quantifiers="For every x in the stated domain.",
+                           parent_bet_outcome="The parent restriction remains.", standing="conditional")
+            orientation = _orientation_with_source_qualification("evidence", {**qualification, "subject": subject})
             self.assertEqual(deep_thaw(validate_executive_orientation(orientation)), orientation)
-        for field in ("authority_basis", "dependencies", "interpreted_owner_inputs", "objects", "hypotheses", "domain", "normalization", "quantifiers", "parent_bet_outcome", "standing", "future_subject_field"):
+        for field in ("authority_basis", "dependencies", "interpreted_owner_inputs", "future_subject_field"):
             with self.subTest(field=field), self.assertRaises(MissionOperationContractError):
-                validate_executive_orientation(_orientation_with_ground("evidence", {
-                    **summary, "subject": {**summary["subject"], field: []},
+                validate_executive_orientation(_orientation_with_source_qualification("evidence", {
+                    **qualification, "subject": {**qualification["subject"], field: []},
                 }))
 
-    def test_candidate_ground_excludes_graph_and_keeps_exact_open_a1_exception(self) -> None:
+    def test_candidate_source_qualification_excludes_graph_and_proof_attention_alias(self) -> None:
         ordinary = {"exact_statement": "Fixture statement", "complete_target_claim": {"disposition": "proof"}}
-        validate_executive_orientation(_orientation_with_ground("candidate", ordinary))
+        validate_executive_orientation(_orientation_with_source_qualification("candidate", ordinary))
         for field in ("argument_edges", "argument_steps", "proof_body"):
             with self.subTest(field=field), self.assertRaises(MissionOperationContractError):
-                validate_executive_orientation(_orientation_with_ground("candidate", {**ordinary, field: []}))
+                validate_executive_orientation(_orientation_with_source_qualification("candidate", {**ordinary, field: []}))
         for disposition in ("proof", "disproof", "legacy_unspecified"):
             metadata = {"treatment": "see_proof_attention", "claim_disposition": disposition}
-            self.assertEqual(
-                deep_thaw(validate_executive_orientation(_orientation_with_ground("candidate", metadata)))["strategy_ground"][0]["summary"],
-                metadata,
-            )
-            with self.assertRaises(MissionOperationContractError):
-                validate_executive_orientation(_orientation_with_ground("candidate", {**metadata, "exact_statement": "Must not duplicate proof attention"}))
+            with self.subTest(disposition=disposition), self.assertRaises(MissionOperationContractError):
+                validate_executive_orientation(_orientation_with_source_qualification("candidate", metadata))
+
+    def test_source_qualification_reuse_requires_direct_exact_inline_target(self) -> None:
+        document = _scientific_context_input()["updates"][0]["create"]
+        selection = {"mode": "treatments", "treatment_ids": ["physical-gap"]}
+        qualification = {
+            "selection": selection,
+            "context_qualifications": {field: deep_thaw(document[field]) for field in (
+                "known_omissions", "restricted_uses", "restrictions", "independence_treatment",
+            )},
+            "treatments": {"physical-gap": {
+                "question": "Which domain supports the corrected gap normalization?",
+                "account": "The estimate applies to real x >= 1, not all complex x.",
+                "qualifications": ["No upper mismatch estimate follows."], "sources": [],
+            }},
+        }
+        orientation = _orientation_with_source_qualification("context", qualification)
+        science = orientation["scientific_context"]
+        first = science["source_changes"][0]
+        first["current_reference"].update(revision=3, payload_sha256="d" * 64)
+        first["read_call"]["input"]["ids"] = ["context:fixture@3"]
+        second = deep_thaw(first)
+        second["cited_reference"].update(revision=2, payload_sha256="e" * 64)
+        second["qualification"] = None
+        second["qualification_ref"] = {"orientation_path": "/scientific_context/source_changes/0/qualification"}
+        science["source_changes"].append(second)
+        source = deep_thaw(science["treatments"][0]["content"]["sources"][0])
+        source["reference"] = deep_thaw(second["cited_reference"])
+        science["treatments"][0]["content"]["sources"].append(source)
+        self.assertEqual(deep_thaw(validate_executive_orientation(orientation)), orientation)
+
+        for path in (
+            "/strategy_ground/0/summary",
+            "/scientific_context/treatments/0/content",
+            "scientific_context/source_changes/0/qualification",
+            "/scientific_context/source_changes/0/qualifi~2cation",
+            "/scientific_context/source_changes/01/qualification",
+            "/scientific_context/source_changes/-1/qualification",
+            "/scientific_context/source_changes/999/qualification",
+            "/scientific_context/source_changes/0/qualification_ref",
+            "/scientific_context/source_changes/0/qualification/treatments",
+            "/scientific_context/source_changes/0/qualification/",
+            "/scientific_context/source_changes/1/qualification",
+        ):
+            malformed = deep_thaw(orientation)
+            malformed["scientific_context"]["source_changes"][1]["qualification_ref"]["orientation_path"] = path
+            with self.subTest(path=path), self.assertRaises(MissionOperationContractError):
+                validate_executive_orientation(malformed)
+        for representation in ("both", "neither"):
+            malformed = deep_thaw(orientation)
+            changes = malformed["scientific_context"]["source_changes"]
+            if representation == "both":
+                changes[1]["qualification"] = deep_thaw(qualification)
+            else:
+                changes[1]["qualification_ref"] = None
+            with self.subTest(representation=representation), self.assertRaises(MissionOperationContractError):
+                validate_executive_orientation(malformed)
+        chained = deep_thaw(orientation)
+        chain_science = chained["scientific_context"]
+        for change in chain_science["source_changes"]:
+            change["current_reference"].update(revision=4, payload_sha256="f" * 64)
+            change["read_call"]["input"]["ids"] = ["context:fixture@4"]
+        third = deep_thaw(chain_science["source_changes"][1])
+        third["cited_reference"].update(revision=3, payload_sha256="d" * 64)
+        chain_science["source_changes"].append(third)
+        third_source = deep_thaw(chain_science["treatments"][0]["content"]["sources"][1])
+        third_source["reference"] = deep_thaw(third["cited_reference"])
+        chain_science["treatments"][0]["content"]["sources"].append(third_source)
+        self.assertEqual(deep_thaw(validate_executive_orientation(chained)), chained)
+        # A remains inline and B points directly to A; C must not reach A via B.
+        third["qualification_ref"]["orientation_path"] = "/scientific_context/source_changes/1/qualification"
+        with self.assertRaises(MissionOperationContractError):
+            validate_executive_orientation(chained)
+        for field, replacement in (("revision", 4), ("payload_sha256", "f" * 64)):
+            malformed = deep_thaw(orientation)
+            malformed["scientific_context"]["source_changes"][1]["current_reference"][field] = replacement
+            with self.subTest(field=field), self.assertRaises(MissionOperationContractError):
+                validate_executive_orientation(malformed)
+        different_selection = deep_thaw(orientation)
+        changes = different_selection["scientific_context"]["source_changes"]
+        changes[1]["selection"] = {"mode": "treatments", "treatment_ids": ["other-gap"]}
+        different_selection["scientific_context"]["treatments"][0]["content"]["sources"][1]["selection"] = deep_thaw(changes[1]["selection"])
+        # The second authored selection is valid when it has its own body.
+        independent = deep_thaw(different_selection)
+        independent_change = independent["scientific_context"]["source_changes"][1]
+        independent_change["qualification_ref"] = None
+        independent_change["qualification"] = {
+            **deep_thaw(qualification), "selection": deep_thaw(independent_change["selection"]),
+            "treatments": {"other-gap": deep_thaw(qualification["treatments"]["physical-gap"])},
+        }
+        self.assertEqual(deep_thaw(validate_executive_orientation(independent)), independent)
+        with self.assertRaises(MissionOperationContractError):
+            validate_executive_orientation(different_selection)
 
     def test_complete_claim_admission_plane_is_closed_and_not_a_tenth_operation(self) -> None:
         candidate_ref = {

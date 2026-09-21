@@ -46,10 +46,16 @@ for its decision.
 
 Scientific exposure includes the root's qualifications, root-local and
 explicitly selected deeper treatments with their enclosing qualifications,
-and exact scoped source-change notices. It does not recursively expose history
-or replace a cited theorem with its current head. The full contract is in
+and exact scoped source-change notices. The v3 orientation preserves complete
+current causal Strategy and its exact selectors, but has no `strategy_ground`
+field and does not automatically load owner bodies merely because Strategy
+cites them. Treatment bodies are inline, with no `content_ref` alternative.
+Repeated current-source
+qualifications may reuse an earlier inline qualification only for identical
+current reference, source selection and bytes. It does not recursively expose
+history, rank sources or replace a cited theorem with its current head. The full contract is in
 [Architecture](Architecture.md#context); [Status](Status.md) distinguishes
-this source behavior from deployment and the still-unrun structural tests.
+source behavior, relevant verification and actual deployment.
 
 ## Semantic operation behavior
 
@@ -72,6 +78,37 @@ readable semantic input and route it to the exact owner. There is no aggregate
 Campaign transaction or hidden tenth lifecycle operation. Host bridge actions
 for Epoch binding, raw capture, reconstruction, failure recording, formal
 execution, and Mission fencing are nonsemantic owner plumbing.
+
+## Ordinary researcher source access
+
+The executive may grant an exact registered direct-child researcher the
+separate read-only `rh_mission_research_read` interface for its scientific
+assignment. It requires no historical-advisory Context and does not make the
+researcher a semantic writer. Its `usage` and `retrieve` modes support granted
+current exact reads/search, historical inventory/search/exact reads/one-hop
+traversal, and an explicit selected-Context read. Exact Evidence retrieval keeps
+its source-artifact navigation. Raw bodies are available only when the grant's
+raw-body policy allows untrusted material; metadata-only grants do not acquire
+raw access through another selector.
+
+A fresh query reads one coherent current cut. Its continuation remains fixed
+to that cut and exact query/caller/grant while current authority is rechecked.
+A later fresh query can observe subsequent research. An exact historical
+revision remains exact, and selected Context treatments retain complete bodies
+and enclosing qualifications without recursively expanding sources or other
+treatments. Missing selected treatment keys reject the selection rather than
+returning a silently incomplete account.
+
+The grant is limited to the active epoch and exact direct child. It is separate
+from fixed-cut Historical Opportunity Scout/Lifecycle Historian access and
+frozen A1/Admission review. Read access never adds write, formal-execution,
+checkpoint, provider, canonical or public authority. A researcher may supply
+useful source material to its leaf helpers; the helpers do not inherit the
+grant. The parent remains responsible for synthesis and reporting, and the
+executive remains responsible for adopting consequential findings through the
+existing owners. [Architecture](Architecture.md#ordinary-delegated-research-reads)
+owns this boundary and its current-source contract; installation and runtime
+use remain separately evidenced in [system Status](../../Status.md).
 
 ## Capture and Evidence behavior
 

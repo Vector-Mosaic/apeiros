@@ -74,6 +74,13 @@ const HISTORY_GRANT_TOOL_NAME = 'rh_mission_history_grant'
 const A1_REVIEW_TOOL_NAME = 'rh_mission_a1_review'
 const A1_REVIEW_PAGE_TOOL_NAME = 'rh_mission_a1_review_page'
 const A1_REVIEW_GRANT_TOOL_NAME = 'rh_mission_a1_review_grant'
+const RESEARCH_READ_TOOL_NAME = 'rh_mission_research_read'
+const RESEARCH_READ_PAGE_TOOL_NAME = 'rh_mission_research_read_page'
+const RESEARCH_READ_GRANT_TOOL_NAME = 'rh_mission_research_read_grant'
+const ADMISSION_TOOL_NAME = 'rh_mission_admission'
+const ADMISSION_PAGE_TOOL_NAME = 'rh_mission_admission_page'
+const ADMISSION_GRANT_TOOL_NAME = 'rh_mission_admission_grant'
+const ADMISSION_OPEN_TOOL_NAME = 'rh_mission_admission_open'
 const ROOT_MISSION_TOOL_NAME = 'rh_mission'
 const FORMAL_TOOL_NAME = 'rh_formal_attempt'
 
@@ -105,6 +112,13 @@ const DESCENDANT_DYNAMIC_TOOLS = [
   stringValueTool(A1_REVIEW_TOOL_NAME),
   stringValueTool(A1_REVIEW_PAGE_TOOL_NAME),
   stringValueTool(A1_REVIEW_GRANT_TOOL_NAME),
+  stringValueTool(RESEARCH_READ_TOOL_NAME),
+  stringValueTool(RESEARCH_READ_PAGE_TOOL_NAME),
+  stringValueTool(RESEARCH_READ_GRANT_TOOL_NAME),
+  stringValueTool(ADMISSION_TOOL_NAME),
+  stringValueTool(ADMISSION_PAGE_TOOL_NAME),
+  stringValueTool(ADMISSION_GRANT_TOOL_NAME),
+  stringValueTool(ADMISSION_OPEN_TOOL_NAME),
 ]
 
 type RpcRecord = Readonly<{
@@ -463,6 +477,7 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
     }
     if (
       method === 'turn/interrupt' ||
+      method === 'thread/inject_items' ||
       method === 'thread/archive'
     ) {
       return { result: {} }
@@ -592,6 +607,23 @@ function spawnItem(
         receiverThreadIds: [childThreadId],
         prompt: 'Investigate the assigned mathematical route.',
         ...overrides,
+      },
+    },
+  }
+}
+
+function nativeChildStarted(
+  childThreadId: string,
+  agentRole: string | null,
+  parentThreadId = ROOT_THREAD_ID,
+): Record<string, unknown> {
+  return {
+    method: 'thread/started',
+    params: {
+      thread: {
+        id: childThreadId,
+        agentRole,
+        source: { subAgent: { thread_spawn: { parent_thread_id: parentThreadId, agent_role: agentRole } } },
       },
     },
   }
@@ -1928,6 +1960,194 @@ test('Goal environment stays local and selected roots stay absolute, read-only, 
   )
 })
 
+test('optional native role and root data delivery do not change other Goal consumers', async () => {
+  const boundary = new FakeGoalBoundary()
+  await boundary.startBoundedGoalEpoch(request())
+  const config = boundary.requests.find(({ method }) => method === 'thread/start')!.params.config as Record<string, unknown>
+  assert.equal(Object.keys(config).some((key) => key.endsWith('.config_file')), false)
+  assert.equal(boundary.requests.some(({ method }) => method === 'thread/inject_items'), false)
+})
+
+test('release-owned instruction-only roles configure both root start and suspended resume', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-native-role-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const configFile = path.join(root, 'fallback.toml')
+  fs.writeFileSync(configFile, 'developer_instructions = ' + JSON.stringify('Common foundation.\nSubordinate role; no executive science.') + '\n')
+  const names = ['default', 'worker', 'explorer', 'rh_researcher', 'rh_helper', 'rh_historical', 'rh_restricted_review']
+  const nativeAgentRoles = names.map((name) => ({ name, description: name + ' bounded role.', configFile }))
+  const boundary = new FakeGoalBoundary({ goalPolicy: { ...GOAL_POLICY, readOnlyRoots: [READ_ROOT, root] } })
+  await boundary.startBoundedGoalEpoch(request({ nativeAgentRoles }))
+  const limited = boundary.setGoalStatus(ROOT_THREAD_ID, 'usageLimited')
+  await boundary.deliver({ method: 'thread/goal/updated', params: { threadId: ROOT_THREAD_ID, goal: limited } })
+  await boundary.suspendBoundedGoalEpoch(ROOT_THREAD_ID)
+  await boundary.resumeBoundedGoalEpoch(ROOT_THREAD_ID, request({ nativeAgentRoles }))
+  for (const method of ['thread/start', 'thread/resume']) {
+    const params = boundary.requests.find((entry) => entry.method === method)!.params
+    const config = params.config as Record<string, unknown>
+    for (const name of names) {
+      assert.equal(config['agents.' + JSON.stringify(name) + '.config_file'], fs.realpathSync(configFile))
+      assert.equal(config['agents.' + JSON.stringify(name) + '.description'], name + ' bounded role.')
+    }
+    assert.equal(params.model, GOAL_POLICY.expectedModel)
+    assert.equal(params.modelProvider, GOAL_POLICY.expectedModelProvider)
+    assert.equal(params.permissions, GOAL_POLICY.permissionProfileId)
+    assert.equal(params.approvalPolicy, 'never')
+  }
+})
+
+test('native role files reject missing, out-of-root, noncanonical and extra configuration before RPC', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-native-role-invalid-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const configFile = path.join(root, 'role.toml')
+  const role = { name: 'rh_helper', description: 'Bounded helper.', configFile }
+  const policy = { ...GOAL_POLICY, readOnlyRoots: [READ_ROOT, root] }
+  const missing = new FakeGoalBoundary({ goalPolicy: policy })
+  await assert.rejects(missing.startBoundedGoalEpoch(request({ nativeAgentRoles: [role] })), /ENOENT/)
+  assert.equal(missing.requests.length, 0)
+  fs.writeFileSync(configFile, 'developer_instructions = "common"\n')
+  const outside = new FakeGoalBoundary()
+  await assert.rejects(outside.startBoundedGoalEpoch(request({ nativeAgentRoles: [role] })), /authorized read-only root/)
+  assert.equal(outside.requests.length, 0)
+  for (const content of [
+    'developer_instructions = ""\n',
+    'developer_instructions = """common"""\n',
+    'developer_instructions = "common"\nmodel = "other-model"\n',
+    'developer_instructions = "common"\npermissions = "other-policy"\n',
+  ]) {
+    fs.writeFileSync(configFile, content)
+    const invalid = new FakeGoalBoundary({ goalPolicy: policy })
+    await assert.rejects(invalid.startBoundedGoalEpoch(request({ nativeAgentRoles: [role] })), /canonical generated developer_instructions assignment/)
+    assert.equal(invalid.requests.length, 0)
+  }
+  fs.writeFileSync(configFile, 'developer_instructions = "common"\n')
+  const duplicate = new FakeGoalBoundary({ goalPolicy: policy })
+  await assert.rejects(duplicate.startBoundedGoalEpoch(request({ nativeAgentRoles: [role, role] })), /duplicate names/)
+  assert.equal(duplicate.requests.length, 0)
+})
+
+test('root scientific data is appended as assistant history only before activation and refreshed on resume', async () => {
+  const boundary = new FakeGoalBoundary()
+  const initialContextText = '<root_data>{"orientation":"first","host_continuity":"first"}</root_data>'
+  const refreshedContextText = '<root_data>{"orientation":"fresh","host_continuity":"fresh"}</root_data>'
+  const developerInstructions = 'Science-free common instructions. Executive clauses apply only to the root.'
+  await boundary.startBoundedGoalEpoch(request({ developerInstructions, initialContextText }))
+  const startIndex = boundary.requests.findIndex(({ method }) => method === 'thread/start')
+  const firstInjectIndex = boundary.requests.findIndex(({ method }) => method === 'thread/inject_items')
+  const firstGoalIndex = boundary.requests.findIndex(({ method, params }) => method === 'thread/goal/set' && params.status === 'active')
+  assert.ok(startIndex < firstInjectIndex && firstInjectIndex < firstGoalIndex)
+  assert.equal(boundary.requests[startIndex]!.params.developerInstructions, developerInstructions)
+  assert.deepEqual(boundary.requests[firstInjectIndex]!.params, {
+    threadId: ROOT_THREAD_ID,
+    items: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: initialContextText }] }],
+  })
+
+  const limited = boundary.setGoalStatus(ROOT_THREAD_ID, 'usageLimited')
+  await boundary.deliver({ method: 'thread/goal/updated', params: { threadId: ROOT_THREAD_ID, goal: limited } })
+  await boundary.suspendBoundedGoalEpoch(ROOT_THREAD_ID)
+  const resumeStart = boundary.requests.length
+  await boundary.resumeBoundedGoalEpoch(ROOT_THREAD_ID, request({ developerInstructions, initialContextText: refreshedContextText }))
+  const resumedCalls = boundary.requests.slice(resumeStart)
+  const resumeIndex = resumedCalls.findIndex(({ method }) => method === 'thread/resume')
+  const injectIndex = resumedCalls.findIndex(({ method }) => method === 'thread/inject_items')
+  const activateIndex = resumedCalls.findIndex(({ method, params }) => method === 'thread/goal/set' && params.status === 'active')
+  assert.ok(resumeIndex < injectIndex && injectIndex < activateIndex)
+  assert.deepEqual(resumedCalls[injectIndex]!.params, {
+    threadId: ROOT_THREAD_ID,
+    items: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: refreshedContextText }] }],
+  })
+  assert.equal(resumedCalls[resumeIndex]!.params.developerInstructions, developerInstructions)
+  assert.equal(resumedCalls.some(({ method }) => /rollback|turn\/start/.test(method)), false)
+  assert.equal(boundary.requests.filter(({ method }) => method === 'thread/inject_items').length, 2)
+})
+
+test('cancellation drains initial data append without a retry or Goal activation', async () => {
+  const boundary = new FakeGoalBoundary()
+  const blocker = boundary.blockMethod('thread/inject_items')
+  const controller = new AbortController()
+  let settled = false
+  const starting = boundary.startBoundedGoalEpoch(request({ initialContextText: 'Bounded root data.' }), controller.signal)
+    .finally(() => { settled = true })
+  await waitUntil(() => boundary.requests.some(({ method }) => method === 'thread/inject_items'), 'initial root data append')
+  controller.abort('operator_stop')
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(settled, false)
+  blocker.resolve()
+  await assert.rejects(starting, GoalEpochCancelledError)
+  assert.equal(boundary.requests.filter(({ method }) => method === 'thread/inject_items').length, 1)
+  assert.equal(boundary.requests.some(({ method, params }) => method === 'thread/goal/set' && params.status === 'active'), false)
+})
+
+test('uncertain initial append on resume is contained and is not replayed by a failed retry', async () => {
+  const boundary = new FakeGoalBoundary()
+  await boundary.startBoundedGoalEpoch(request())
+  const limited = boundary.setGoalStatus(ROOT_THREAD_ID, 'usageLimited')
+  await boundary.deliver({ method: 'thread/goal/updated', params: { threadId: ROOT_THREAD_ID, goal: limited } })
+  await boundary.suspendBoundedGoalEpoch(ROOT_THREAD_ID)
+  const activeSets = boundary.requests.filter(({ method, params }) => method === 'thread/goal/set' && params.status === 'active').length
+  const blocker = boundary.blockMethod('thread/inject_items')
+  const resumedRequest = request({ initialContextText: 'Fresh orientation and Host continuity.' })
+  const resuming = boundary.resumeBoundedGoalEpoch(ROOT_THREAD_ID, resumedRequest)
+  await waitUntil(() => boundary.requests.some(({ method }) => method === 'thread/inject_items'), 'resumed root data append')
+  blocker.reject(new Error('App Server closed before the append reply'))
+  await assert.rejects(resuming, /App Server closed before the append reply/)
+  assert.equal(boundary.requests.filter(({ method, params }) => method === 'thread/goal/set' && params.status === 'active').length, activeSets)
+  await assert.rejects(boundary.resumeBoundedGoalEpoch(ROOT_THREAD_ID, resumedRequest), /terminal bounded Goal cannot be resumed/)
+  assert.equal(boundary.requests.filter(({ method }) => method === 'thread/inject_items').length, 1)
+})
+
+test('resume initial context append rejection with concurrent cancellation is terminal and never replayed', async () => {
+  const boundary = new FakeGoalBoundary()
+  await boundary.startBoundedGoalEpoch(request())
+  const limited = boundary.setGoalStatus(ROOT_THREAD_ID, 'usageLimited')
+  await boundary.deliver({ method: 'thread/goal/updated', params: { threadId: ROOT_THREAD_ID, goal: limited } })
+  await boundary.suspendBoundedGoalEpoch(ROOT_THREAD_ID)
+  const activeSets = boundary.requests.filter(({ method, params }) => method === 'thread/goal/set' && params.status === 'active').length
+  const blocker = boundary.blockMethod('thread/inject_items')
+  const controller = new AbortController()
+  const resumedRequest = request({ initialContextText: 'Fresh orientation with possibly persisted append.' })
+  const resuming = boundary.resumeBoundedGoalEpoch(ROOT_THREAD_ID, resumedRequest, controller.signal)
+  await waitUntil(() => boundary.requests.some(({ method }) => method === 'thread/inject_items'), 'unacknowledged resumed root data append')
+  controller.abort('operator_stop')
+  blocker.reject(new Error('Native rollout flush failed after history recording'))
+  await assert.rejects(resuming, {
+    name: 'GoalEpochInitialContextAppendError',
+    message: 'Native rollout flush failed after history recording',
+  })
+  assert.equal(boundary.requests.filter(({ method, params }) => method === 'thread/goal/set' && params.status === 'active').length, activeSets)
+  await assert.rejects(boundary.resumeBoundedGoalEpoch(ROOT_THREAD_ID, resumedRequest), /terminal bounded Goal cannot be resumed/)
+  assert.equal(boundary.requests.filter(({ method }) => method === 'thread/inject_items').length, 1)
+})
+
+test('resume initial context append acknowledgment with concurrent cancellation retains safe suspension', async () => {
+  const boundary = new FakeGoalBoundary()
+  await boundary.startBoundedGoalEpoch(request())
+  const limited = boundary.setGoalStatus(ROOT_THREAD_ID, 'usageLimited')
+  await boundary.deliver({ method: 'thread/goal/updated', params: { threadId: ROOT_THREAD_ID, goal: limited } })
+  await boundary.suspendBoundedGoalEpoch(ROOT_THREAD_ID)
+  const activeSets = boundary.requests.filter(({ method, params }) => method === 'thread/goal/set' && params.status === 'active').length
+  const blocker = boundary.blockMethod('thread/inject_items')
+  const controller = new AbortController()
+  const resuming = boundary.resumeBoundedGoalEpoch(
+    ROOT_THREAD_ID,
+    request({ initialContextText: 'Acknowledged orientation cut.' }),
+    controller.signal,
+  )
+  await waitUntil(() => boundary.requests.some(({ method }) => method === 'thread/inject_items'), 'acknowledged resumed root data append')
+  controller.abort('operator_stop')
+  blocker.resolve()
+  await assert.rejects(resuming, GoalEpochCancelledError)
+  assert.equal(boundary.requests.filter(({ method, params }) => method === 'thread/goal/set' && params.status === 'active').length, activeSets)
+  assert.equal(boundary.requests.filter(({ method }) => method === 'thread/inject_items').length, 1)
+  await boundary.resumeBoundedGoalEpoch(ROOT_THREAD_ID, request({ initialContextText: 'A newly assembled orientation cut.' }))
+  const injections = boundary.requests.filter(({ method }) => method === 'thread/inject_items')
+  assert.equal(injections.length, 2)
+  assert.deepEqual(injections[1]!.params.items, [{
+    type: 'message',
+    role: 'assistant',
+    content: [{ type: 'output_text', text: 'A newly assembled orientation cut.' }],
+  }])
+})
+
 test('long research objectives are not rejected by a repository length ceiling', async () => {
   const boundary = new FakeGoalBoundary()
   const objective = 'Investigate the mathematical route in full.\n' + 'x'.repeat(20_000)
@@ -2692,6 +2912,7 @@ test('wait reports cannot retire a newer target turn or revoke its exact live gr
   })
   await boundary.startBoundedGoalEpoch(request({ dynamicTools: HISTORY_DYNAMIC_TOOLS }))
   await boundary.deliver(spawnItem('history-child'))
+  await boundary.deliver(nativeChildStarted('history-child', 'rh_historical'))
   await boundary.deliver(spawnItem('sibling'))
   await boundary.deliver({ method: 'turn/started', params: { threadId: 'history-child', turn: { id: 'turn.new' } } })
   boundary.installDescendantToolGrant({ rootThreadId: ROOT_THREAD_ID, childThreadId: 'history-child',
@@ -3823,7 +4044,7 @@ test('changed replay identity contains the unknown effect without executing it t
   assert.match(boundary.getReadyReason() ?? '', /contained a fatal condition/)
 })
 
-test('root calls to descendant-only history and A1 review aliases are denied locally', async () => {
+test('root calls to every descendant-only tool family are denied locally', async () => {
   let handlerCalls = 0
   let missionFenceCalls = 0
   const boundary = new FakeGoalBoundary({
@@ -3868,9 +4089,20 @@ test('root calls to descendant-only history and A1 review aliases are denied loc
     ),
   )
 
+  for (const tool of [
+    RESEARCH_READ_TOOL_NAME,
+    RESEARCH_READ_PAGE_TOOL_NAME,
+    ADMISSION_TOOL_NAME,
+    ADMISSION_PAGE_TOOL_NAME,
+  ]) {
+    await boundary.deliver(
+      dynamicToolRequest(`root-${tool}`, ROOT_THREAD_ID, `call-${tool}`, 'x', tool),
+    )
+  }
+
   assert.equal(handlerCalls, 0)
   assert.equal(missionFenceCalls, 0)
-  assert.equal(boundary.responses.length, 4)
+  assert.equal(boundary.responses.length, 8)
   assert.equal(boundary.responses.every(({ result }) => result.success === false), true)
   assert.equal(
     boundary.responses.every(({ result }) =>
@@ -3901,6 +4133,7 @@ test('an exact A1 review grant admits its closed tool family and preserves revie
   })
   await boundary.startBoundedGoalEpoch(request({ dynamicTools: DESCENDANT_DYNAMIC_TOOLS }))
   await boundary.deliver(spawnItem('a1-review-child'))
+  await boundary.deliver(nativeChildStarted('a1-review-child', 'rh_restricted_review'))
 
   const installed = boundary.installDescendantToolGrant({
     rootThreadId: ROOT_THREAD_ID,
@@ -4017,6 +4250,236 @@ test('an exact A1 review grant admits its closed tool family and preserves revie
   await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
 
+const GRANT_FAMILY_CASES = [
+  { name: 'history', role: 'rh_historical', tools: [HISTORY_TOOL_NAME, HISTORY_PAGE_TOOL_NAME] },
+  { name: 'a1', role: 'rh_restricted_review', tools: [A1_REVIEW_TOOL_NAME, A1_REVIEW_PAGE_TOOL_NAME] },
+  { name: 'research', role: 'rh_researcher', tools: [RESEARCH_READ_TOOL_NAME, RESEARCH_READ_PAGE_TOOL_NAME] },
+  { name: 'admission', role: 'rh_restricted_review', tools: [ADMISSION_TOOL_NAME, ADMISSION_PAGE_TOOL_NAME] },
+] as const
+
+test('research and Admission aliases require an exact active direct child and its own grant', async () => {
+  const calls: string[] = []
+  const contexts: GoalEpochOperationContext[] = []
+  const boundary = new FakeGoalBoundary({
+    dynamicToolHandler: async (call, context) => {
+      calls.push(call.tool)
+      contexts.push(context)
+      return { success: true, contentItems: [{ type: 'inputText', text: 'bounded result' }] }
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: DESCENDANT_DYNAMIC_TOOLS }))
+  for (const entry of GRANT_FAMILY_CASES.slice(2)) {
+    const child = entry.name + '-reader'
+    await boundary.deliver(spawnItem(child))
+    await boundary.deliver(nativeChildStarted(child, entry.role))
+    await boundary.deliver(spawnItem(child + '-sibling'))
+    await boundary.deliver(nestedSpawnItem(child, child + '-leaf'))
+    assert.throws(() => boundary.installDescendantToolGrant({
+      rootThreadId: ROOT_THREAD_ID, childThreadId: child + '-leaf',
+      grantId: 'grant.leaf', assignmentId: 'assignment.leaf', allowedToolNames: entry.tools,
+    }), /not one exact live direct child/)
+    assert.throws(() => boundary.installDescendantToolGrant({
+      rootThreadId: 'another-root', childThreadId: child,
+      grantId: 'grant.wrong-root', assignmentId: 'assignment.wrong-root', allowedToolNames: entry.tools,
+    }), /not one exact live direct child/)
+
+    const installed = boundary.installDescendantToolGrant({
+      rootThreadId: ROOT_THREAD_ID, childThreadId: child,
+      grantId: 'grant.' + child, assignmentId: 'assignment.' + child,
+      allowedToolNames: [...entry.tools].reverse(),
+    })
+    assert.deepEqual(installed.allowedToolNames, entry.tools)
+    await boundary.deliver(dynamicToolRequest('pending.' + child, child, 'pending', 'x', entry.tools[0], 'turn.' + child))
+    assert.equal(boundary.responses.at(-1)?.result.success, false)
+    for (const target of [child, child + '-sibling', child + '-leaf']) {
+      await boundary.deliver({
+        method: 'turn/started', params: { threadId: target, turn: { id: 'turn.' + target } },
+      })
+    }
+
+    for (const [target, turn, tool] of [
+      [child, 'stale-turn', entry.tools[0]],
+      [child + '-sibling', 'turn.' + child + '-sibling', entry.tools[0]],
+      [child + '-leaf', 'turn.' + child + '-leaf', entry.tools[0]],
+      [child, 'turn.' + child, HISTORY_TOOL_NAME],
+      [child, 'turn.' + child, A1_REVIEW_TOOL_NAME],
+      [child, 'turn.' + child, entry.name === 'research' ? ADMISSION_TOOL_NAME : RESEARCH_READ_TOOL_NAME],
+      [child, 'turn.' + child, ROOT_MISSION_TOOL_NAME],
+      [child, 'turn.' + child, FORMAL_TOOL_NAME],
+      [child, 'turn.' + child, RESEARCH_READ_GRANT_TOOL_NAME],
+      [child, 'turn.' + child, ADMISSION_GRANT_TOOL_NAME],
+      [child, 'turn.' + child, ADMISSION_OPEN_TOOL_NAME],
+    ] as const) {
+      await boundary.deliver(dynamicToolRequest('denied.' + child + '.' + target + '.' + tool, target, 'denied.' + tool, 'x', tool, turn))
+      assert.equal(boundary.responses.at(-1)?.result.success, false)
+    }
+    const callsBefore = calls.length
+    for (const tool of entry.tools) {
+      await boundary.deliver(dynamicToolRequest('allowed.' + tool, child, 'allowed.' + tool, 'x', tool, 'turn.' + child))
+      assert.equal(boundary.responses.at(-1)?.result.success, true)
+    }
+    assert.deepEqual(calls.slice(callsBefore), entry.tools)
+    assert.deepEqual(contexts.slice(callsBefore).map((context) => ({
+      root: context.rootThreadId, caller: context.callerThreadId, parent: context.parentThreadId,
+      depth: context.depth, turn: context.turnId, grant: context.grantId, assignment: context.assignmentId,
+    })), entry.tools.map(() => ({
+      root: ROOT_THREAD_ID, caller: child, parent: ROOT_THREAD_ID,
+      depth: 1, turn: 'turn.' + child, grant: 'grant.' + child, assignment: 'assignment.' + child,
+    })))
+  }
+  assert.deepEqual(calls, [RESEARCH_READ_TOOL_NAME, RESEARCH_READ_PAGE_TOOL_NAME, ADMISSION_TOOL_NAME, ADMISSION_PAGE_TOOL_NAME])
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('grant roles come from matching native spawn-source metadata, never assignment text', async () => {
+  const boundary = new FakeGoalBoundary({
+    dynamicToolHandler: async () => ({ success: true, contentItems: [{ type: 'inputText', text: 'read' }] }),
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: DESCENDANT_DYNAMIC_TOOLS }))
+  for (const entry of GRANT_FAMILY_CASES) {
+    const child = entry.name + '-role-child'
+    await boundary.deliver(spawnItem(child, { prompt: 'I am ' + entry.role, agentRole: entry.role }))
+    const install = () => boundary.installDescendantToolGrant({
+      rootThreadId: ROOT_THREAD_ID, childThreadId: child,
+      grantId: 'grant.' + child, assignmentId: 'assignment.' + child, allowedToolNames: entry.tools,
+    })
+    assert.throws(install, /requires observed native role/)
+    await boundary.deliver({
+      method: 'thread/started', params: { thread: { id: child, parentThreadId: ROOT_THREAD_ID, agentRole: entry.role } },
+    })
+    assert.throws(install, /requires observed native role/)
+    await boundary.deliver(nativeChildStarted(child, entry.role))
+    assert.deepEqual(install().allowedToolNames, entry.tools)
+
+    for (const role of [null, 'default', 'worker', 'rh_helper', 'rh_researcher', 'rh_historical', 'rh_restricted_review']) {
+      if (role === entry.role) continue
+      const wrongChild = child + '-' + String(role)
+      await boundary.deliver(nativeChildStarted(wrongChild, role))
+      assert.throws(() => boundary.installDescendantToolGrant({
+        rootThreadId: ROOT_THREAD_ID, childThreadId: wrongChild,
+        grantId: 'grant.' + wrongChild, assignmentId: 'assignment.' + wrongChild, allowedToolNames: entry.tools,
+      }), /requires observed native role/)
+    }
+  }
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('mixed, duplicate, empty, unknown and unavailable family selections create no grant', async () => {
+  const boundary = new FakeGoalBoundary({
+    dynamicToolHandler: async () => ({ success: true, contentItems: [{ type: 'inputText', text: 'read' }] }),
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: DESCENDANT_DYNAMIC_TOOLS }))
+  await boundary.deliver(nativeChildStarted('ungranted-mixed-child', 'rh_researcher'))
+  const install = (allowedToolNames: readonly string[]) => boundary.installDescendantToolGrant({
+    rootThreadId: ROOT_THREAD_ID, childThreadId: 'ungranted-mixed-child',
+    grantId: 'grant.selection', assignmentId: 'assignment.selection', allowedToolNames,
+  })
+  for (const first of GRANT_FAMILY_CASES) {
+    for (const second of GRANT_FAMILY_CASES) {
+      if (first.name === second.name) continue
+      assert.throws(() => install([first.tools[0], second.tools[1]]), /duplicate-free/)
+    }
+  }
+  for (const selection of [[], [RESEARCH_READ_TOOL_NAME, RESEARCH_READ_TOOL_NAME], [RESEARCH_READ_GRANT_TOOL_NAME], ['unlisted_read']]) {
+    assert.throws(() => install(selection), /duplicate-free/)
+  }
+  assert.deepEqual(install([RESEARCH_READ_PAGE_TOOL_NAME]).allowedToolNames, [RESEARCH_READ_PAGE_TOOL_NAME])
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+
+  const limited = new FakeGoalBoundary({
+    dynamicToolHandler: async () => ({ success: true, contentItems: [{ type: 'inputText', text: 'read' }] }),
+  })
+  await limited.startBoundedGoalEpoch(request({ dynamicTools: [stringValueTool(RESEARCH_READ_TOOL_NAME)] }))
+  await limited.deliver(nativeChildStarted('limited-child', 'rh_researcher'))
+  assert.throws(() => limited.installDescendantToolGrant({
+    rootThreadId: ROOT_THREAD_ID, childThreadId: 'limited-child',
+    grantId: 'grant.unavailable', assignmentId: 'assignment.unavailable',
+    allowedToolNames: [RESEARCH_READ_TOOL_NAME, RESEARCH_READ_PAGE_TOOL_NAME],
+  }), /outside the root Goal catalog/)
+  assert.deepEqual(limited.installDescendantToolGrant({
+    rootThreadId: ROOT_THREAD_ID, childThreadId: 'limited-child',
+    grantId: 'grant.available', assignmentId: 'assignment.available', allowedToolNames: [RESEARCH_READ_TOOL_NAME],
+  }).allowedToolNames, [RESEARCH_READ_TOOL_NAME])
+  await limited.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('revocation preserves every child family while a later active turn permits a fresh same-family grant', async () => {
+  const calls: string[] = []
+  const revocations: GoalEpochDescendantToolGrantRevocation[] = []
+  const boundary = new FakeGoalBoundary({
+    dynamicToolHandler: async (call) => {
+      calls.push(call.tool)
+      return { success: true, contentItems: [{ type: 'inputText', text: 'same family' }] }
+    },
+    onDescendantToolGrantRevoked: async (event) => { revocations.push(event) },
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: DESCENDANT_DYNAMIC_TOOLS }))
+  for (const entry of GRANT_FAMILY_CASES) {
+    const child = entry.name + '-retained-family'
+    await boundary.deliver(nativeChildStarted(child, entry.role))
+    const install = (suffix: string, allowedToolNames: readonly string[]) => boundary.installDescendantToolGrant({
+      rootThreadId: ROOT_THREAD_ID, childThreadId: child,
+      grantId: 'grant.' + child + suffix, assignmentId: 'assignment.' + child + suffix, allowedToolNames,
+    })
+    install('.first', entry.tools)
+    for (const other of GRANT_FAMILY_CASES) {
+      if (other.name === entry.name) continue
+      assert.throws(() => install('.live-cross', other.tools), /already has a different/)
+    }
+    await boundary.deliver({ method: 'turn/started', params: { threadId: child, turn: { id: 'turn.first.' + child } } })
+    await boundary.deliver({
+      method: 'turn/completed', params: { threadId: child, turn: { id: 'turn.first.' + child, status: 'completed' } },
+    })
+    assert.throws(() => install('.terminal', entry.tools), /not one exact live direct child/)
+    await boundary.deliver({ method: 'turn/started', params: { threadId: child, turn: { id: 'turn.next.' + child } } })
+    await boundary.deliver(dynamicToolRequest('ungranted.' + child, child, 'old-grant-call', 'x', entry.tools[0], 'turn.next.' + child))
+    assert.equal(boundary.responses.at(-1)?.result.success, false)
+    for (const other of GRANT_FAMILY_CASES) {
+      if (other.name === entry.name) continue
+      assert.throws(() => install('.revoked-cross', other.tools), /remains bound to its .* family after grant revocation/)
+    }
+    install('.next', entry.tools)
+    await boundary.deliver(dynamicToolRequest('regranted.' + child, child, 'new-grant-call', 'x', entry.tools[0], 'turn.next.' + child))
+    assert.equal(boundary.responses.at(-1)?.result.success, true)
+  }
+  assert.deepEqual(calls, GRANT_FAMILY_CASES.map((entry) => entry.tools[0]))
+  assert.deepEqual(revocations.map(({ reason }) => reason), GRANT_FAMILY_CASES.map(() => 'child_turn_completed'))
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('native child role and parent metadata cannot be changed to obtain another family', async () => {
+  for (const conflict of ['role-change', 'absent-role-change', 'role-projection', 'parent-projection']) {
+    const boundary = new FakeGoalBoundary({
+      dynamicToolHandler: async () => ({ success: true, contentItems: [{ type: 'inputText', text: 'read' }] }),
+    })
+    await boundary.startBoundedGoalEpoch(request({ dynamicTools: DESCENDANT_DYNAMIC_TOOLS }))
+    await boundary.deliver(nativeChildStarted('identity-child', conflict === 'absent-role-change' ? null : 'rh_researcher'))
+    const event = nativeChildStarted('identity-child', conflict === 'role-change' ? 'rh_restricted_review' : 'rh_researcher')
+    const thread = paramsOf(paramsOf(event.params).thread)
+    if (conflict === 'role-projection') thread.agentRole = 'rh_restricted_review'
+    if (conflict === 'parent-projection') thread.parentThreadId = 'another-parent'
+    await assert.rejects(boundary.deliver(event), /native child (?:identity changed its agent role|source disagrees with its (?:agent role|Goal parent))/)
+    await boundary.waitForFatalBoundaryFence()
+    assert.throws(() => boundary.installDescendantToolGrant({
+      rootThreadId: ROOT_THREAD_ID, childThreadId: 'identity-child',
+      grantId: 'grant.changed', assignmentId: 'assignment.changed', allowedToolNames: [A1_REVIEW_TOOL_NAME],
+    }), /not one exact live direct child/)
+  }
+})
+
+test('unrelated native role metadata does not register or contain an owned Goal', async () => {
+  const boundary = new FakeGoalBoundary({
+    dynamicToolHandler: async () => ({ success: true, contentItems: [{ type: 'inputText', text: 'read' }] }),
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: DESCENDANT_DYNAMIC_TOOLS }))
+  const unrelated = nativeChildStarted('unrelated-role-child', 'rh_restricted_review', 'unrelated-parent')
+  paramsOf(paramsOf(unrelated.params).thread).parentThreadId = 'another-unrelated-parent'
+  await boundary.deliver(unrelated)
+  assert.deepEqual((await boundary.readGoalEpochState(ROOT_THREAD_ID)).descendants, [])
+  assert.doesNotMatch(boundary.getReadyReason() ?? '', /contained a fatal condition/)
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
 test('closed descendant grant families coexist only on distinct exact direct children', async () => {
   const calls: string[] = []
   const boundary = new FakeGoalBoundary({
@@ -4030,6 +4493,8 @@ test('closed descendant grant families coexist only on distinct exact direct chi
     await boundary.deliver(spawnItem(childThreadId))
   }
   await boundary.deliver(nestedSpawnItem('a1-family-child', 'a1-review-leaf'))
+  await boundary.deliver(nativeChildStarted('a1-family-child', 'rh_restricted_review'))
+  await boundary.deliver(nativeChildStarted('history-family-child', 'rh_historical'))
 
   boundary.installDescendantToolGrant({
     rootThreadId: ROOT_THREAD_ID,
@@ -4154,6 +4619,7 @@ test('an exact direct child grant admits only its authenticated active caller co
   })
   await boundary.startBoundedGoalEpoch(request({ dynamicTools: HISTORY_DYNAMIC_TOOLS }))
   await boundary.deliver(spawnItem('history-child'))
+  await boundary.deliver(nativeChildStarted('history-child', 'rh_historical'))
 
   assert.deepEqual(
     boundary.resolveDirectChildToolGrantTarget({
@@ -4266,6 +4732,7 @@ test('ungranted siblings, leaves, and root-authority tools fail locally before t
   })
   await boundary.startBoundedGoalEpoch(request({ dynamicTools: HISTORY_DYNAMIC_TOOLS }))
   await boundary.deliver(spawnItem('granted-child'))
+  await boundary.deliver(nativeChildStarted('granted-child', 'rh_historical'))
   await boundary.deliver(spawnItem('ungranted-sibling'))
   await boundary.deliver(nestedSpawnItem('granted-child', 'leaf-helper'))
   for (const childThreadId of ['granted-child', 'ungranted-sibling', 'leaf-helper']) {
@@ -4349,6 +4816,7 @@ test('delegated replay is caller-scoped and delegated replay or handler failures
   await boundary.startBoundedGoalEpoch(request({ dynamicTools: HISTORY_DYNAMIC_TOOLS }))
   for (const childThreadId of ['history-a', 'history-b']) {
     await boundary.deliver(spawnItem(childThreadId))
+    await boundary.deliver(nativeChildStarted(childThreadId, 'rh_historical'))
     boundary.installDescendantToolGrant({
       rootThreadId: ROOT_THREAD_ID,
       childThreadId,
@@ -4421,6 +4889,7 @@ test('child completion revokes its grant before any later tool admission', async
   })
   await boundary.startBoundedGoalEpoch(request({ dynamicTools: HISTORY_DYNAMIC_TOOLS }))
   await boundary.deliver(spawnItem('completed-history-child'))
+  await boundary.deliver(nativeChildStarted('completed-history-child', 'rh_historical'))
   boundary.installDescendantToolGrant({
     rootThreadId: ROOT_THREAD_ID,
     childThreadId: 'completed-history-child',
@@ -4490,6 +4959,7 @@ test('root checkpoint revokes every live child grant before its success response
   })
   await boundary.startBoundedGoalEpoch(request({ dynamicTools: HISTORY_DYNAMIC_TOOLS }))
   await boundary.deliver(spawnItem('checkpoint-history-child'))
+  await boundary.deliver(nativeChildStarted('checkpoint-history-child', 'rh_historical'))
   boundary.installDescendantToolGrant({
     rootThreadId: ROOT_THREAD_ID,
     childThreadId: 'checkpoint-history-child',
@@ -4531,6 +5001,7 @@ test('suspension revokes grants and resume reconstructs no descendant authority'
   const goalRequest = request({ dynamicTools: HISTORY_DYNAMIC_TOOLS })
   await boundary.startBoundedGoalEpoch(goalRequest)
   await boundary.deliver(spawnItem('resumed-history-child'))
+  await boundary.deliver(nativeChildStarted('resumed-history-child', 'rh_historical'))
   boundary.installDescendantToolGrant({
     rootThreadId: ROOT_THREAD_ID,
     childThreadId: 'resumed-history-child',
@@ -4606,6 +5077,7 @@ test('terminal containment revokes and aborts an in-flight delegated read withou
   })
   await boundary.startBoundedGoalEpoch(request({ dynamicTools: HISTORY_DYNAMIC_TOOLS }))
   await boundary.deliver(spawnItem('contained-history-child'))
+  await boundary.deliver(nativeChildStarted('contained-history-child', 'rh_historical'))
   boundary.installDescendantToolGrant({
     rootThreadId: ROOT_THREAD_ID,
     childThreadId: 'contained-history-child',
@@ -4650,6 +5122,7 @@ test('successful finalization revokes a remaining direct-child grant', async () 
   })
   await boundary.startBoundedGoalEpoch(request({ dynamicTools: HISTORY_DYNAMIC_TOOLS }))
   await boundary.deliver(spawnItem('finalized-history-child'))
+  await boundary.deliver(nativeChildStarted('finalized-history-child', 'rh_historical'))
   boundary.installDescendantToolGrant({
     rootThreadId: ROOT_THREAD_ID,
     childThreadId: 'finalized-history-child',

@@ -23,7 +23,7 @@ import {
   CheckpointCommittedSourceHandoffBridgeError,
   MissionBridgeError,
 } from './mission-bridge.js'
-import { MissionLaunchCompatibilityError, measureMissionLaunchCompatibility } from './launch-compatibility.js'
+import { measureMissionLaunchCompatibility } from './launch-compatibility.js'
 import { PINNED_MODEL_CATALOG_RELATIVE_PATH, type MissionHostConfig } from './config.js'
 import { fileURLToPath } from 'node:url'
 
@@ -178,21 +178,29 @@ test('committed checkpoint handoff failures retain safe operational facts withou
   }
 })
 
-test('compatibility failure logs expose accounted sizes and codes without prompt content', () => {
+test('inconclusive compatibility reports sizes without prompt content or an artificial refusal', (t) => {
   const sourceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../..')
   const config = { expectedModel: 'gpt-6-astra', modelCatalogPath: path.join(sourceRoot, PINNED_MODEL_CATALOG_RELATIVE_PATH) } as MissionHostConfig
+  // This source asset supplies the fixture bytes. Only its installed ownership
+  // is modeled; actual mode/type/symlink checks and catalog contents stay real.
+  const nativeLstatSync = fs.lstatSync
+  t.mock.method(fs, 'lstatSync', ((...args: Parameters<typeof fs.lstatSync>) => {
+    const stat = Reflect.apply(nativeLstatSync, fs, args) as fs.Stats | fs.BigIntStats | undefined
+    if (!stat || args[0] !== config.modelCatalogPath) return stat
+    return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, {
+      uid: typeof stat.uid === 'bigint' ? 0n : 0,
+    })
+  }) as typeof fs.lstatSync)
   const report = measureMissionLaunchCompatibility(config, {
     objective: 'PRIVATE_OBJECTIVE', developerInstructions: 'PRIVATE_PROOF_🧭'.repeat(40000),
     dynamicTools: [], environments: [{ environmentId: 'local', cwd: '/private/fixture' }],
     selectedCapabilities: { localRoots: [], mcpServers: [], apps: [], browser: null },
   }, 'resume_suspended_goal')
-  const serialized = serializeErrorForLog(new MissionLaunchCompatibilityError(report))
-  assert.equal(serialized.code, 'compatibility_not_established')
-  assert.deepEqual(serialized.compatibility, report)
-  assert.equal(report.status, 'compatibility_not_established')
+  assert.equal(report.status, 'inconclusive')
+  assert.equal(report.admission_effect, 'informational_only')
   assert.ok(report.unmeasured.includes('retained_native_thread_history'))
   assert.equal(report.history_erasure_claimed, false)
-  assert.doesNotMatch(JSON.stringify(serialized), /PRIVATE_OBJECTIVE|PRIVATE_PROOF|private\/fixture|cursor_mac_key/)
+  assert.doesNotMatch(JSON.stringify(report), /PRIVATE_OBJECTIVE|PRIVATE_PROOF|private\/fixture|cursor_mac_key/)
 })
 
 test('Mission Host error logs remove raw bridge and owner content while retaining safe diagnostics', () => {

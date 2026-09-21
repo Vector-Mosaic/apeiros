@@ -154,6 +154,39 @@ originate Strategy, define worker meaning,
 interpret Evidence, author continuation, or construct a mathematical successor
 prompt.
 
+### Ordinary delegated research reads
+
+An ordinary branch researcher can investigate its assignment through the
+read-only `rh_mission_research_read` surface. The root issues the separate
+`rh_mission_research_read_grant` to one registered direct child, with a readable
+assignment, authorized source families and raw-body policy. This is access for
+ongoing scientific work, not historical-advisory authoring, a frozen review
+basis, another semantic Mission operation or a writer role. The researcher
+returns proposals and findings; the executive still authors durable meaning.
+
+`mission_operation_contract.py` owns the generated `research_read_tool`
+projection and its closed grant, request and result schemas. A grant binds the
+project, Mission, Executive Epoch, root, direct parent, exact child and
+assignment. It requires no historical-advisory Context and has no frozen
+project cut. The child may call `usage` or `retrieve` only. Retrieval reuses
+ordinary current `read` and `search`, the four existing `history_*` selections,
+and `selected_context` for an exact Context revision and an explicit whole-
+Context or treatment selection. Selected treatments retain their complete
+mathematical content and enclosing qualifications; a missing selected treatment
+is not silently omitted. Exact Evidence reads retain source-artifact navigation.
+
+Each new query selects one coherent current project cut; its result exposes
+that cut. A continuation remains pinned to its originating cut, normalized
+query, caller, assignment, epoch and grant, while current authority is checked
+on every call. A later fresh query may see new commits without reissuing the
+grant. Exact historical revisions keep their immutable identity. Current
+`read`/`search` admit the granted Mission and Session families as well as the
+existing mathematical and capture families; historical selections keep their
+existing eight-family boundary. Search defaults are intersected with the
+grant, and no query silently exceeds that authority.
+
+[Private operational or separate-project material omitted.]
+
 ### Delegated historical-read and Candidate A1 triage ownership
 
 The deployed Historical Opportunity Scout and Lifecycle Historian remain ordinary
@@ -631,6 +664,8 @@ The complete route boundary is:
 | Route | Families and defaults | Fields and scope |
 |---|---|---|
 | Root `search` | `mission`, `strategy`, `branch`, `candidate`, `context`, `evidence`, `session`, `capture`, `capture-annotation`; omitted kinds selects all nine. | Omitted fields selects `content`,`id`,`title`; explicit `relationships` also supported. Casefolded substring OR semantics; page default 25; nonretired current heads at a fixed first-page cut. |
+| Ordinary researcher `search` | The granted subset of the root families; Mission and Session are available only through ordinary current reads/search, not the historical family projection. | Reuses root semantics and index; a new query selects a coherent current cut and continuation retains it. |
+| Ordinary researcher `history_*` | The granted subset of the existing eight historical families. | Reuses exact historical inventory, search, read and relationship semantics at the query cut; unlike historical advice, the grant itself does not freeze that cut. |
 | Delegated `history_search` | `branches`, `candidates`, `strategies`, `contexts`, `evidence`, `capture_annotations`, `captures`, `capture_artifacts`; omitted families selects all granted families. | Fields required from `id`,`title`,`content`,`relationships`, canonical enum ordering; page default 50; retained revisions/origins through exact grant cut, including retired/headless history. |
 | Legacy delegated `search` | Same granted eight-family boundary; no Mission/Session family added. | Existing default `title`,`content`; same historical grant-cut semantics and authenticated access, not hidden scan fallback. |
 | Explicit delegated `history_inventory` with `revision_scope:"current_at_cut"` | Same grant bounds, descriptor-first pages and selected exact reads. | Deliberately selected current-at-cut scope, distinct from retained-history search/default inventory. |
@@ -642,8 +677,9 @@ omits another supported family. Mixed-family search cannot label a partial
 result exhausted. Null continuation proves only its exact query boundary,
 not absence of scientifically useful history.
 
-Root semantic text comes from `executive_orientation.semantic_owner_document`.
-Delegated text comes from `MissionInterface._direct_readable_item` and its
+Root and ordinary researcher current semantic text comes from
+`executive_orientation.semantic_owner_document`. Historical read text comes
+from `MissionInterface._direct_readable_item` and its
 existing `_readable_content` scrub, including internal/provenance/closure/
 lifecycle/digest-key and `ctxh1` treatment, and the existing Strategy formal
 request addition. Index the actual authorized projection, not raw persisted
@@ -1261,9 +1297,11 @@ an automatic fifth attention state. `active`, `available`, `dormant`, and
 `superseded` are attention judgments, never truth, quality, allocation, or
 Branch lifecycle.
 
-Root `orient` is a bounded current projection over Mission, current Strategy
-meaning—including its authored serious opportunities—and selected
-ground/attention. It does not derive or scan a general opportunity portfolio.
+Root `orient` is a bounded current projection over Mission, complete current
+Strategy meaning—including its authored serious opportunities—independent
+scientific Context and required proof/formal attention. Strategy citations
+remain exact selectors, not instructions to expand the cited owners into the
+opening view. It does not derive or scan a general opportunity portfolio.
 An authorized delegated historical `orient` may project one scoped fixed-cut
 portfolio for its exact assignment, while deliberate wider discovery uses the
 existing retrieval modes. Neither route may invent relevance, orthogonality,
@@ -1379,8 +1417,8 @@ sequence:
 
 1. The coordinating Codex begins from the decision-shaped Executive orientation
    defined below: independently bound Mission-wide scientific Context, Mission
-   purpose, complete current causal Strategy, exact
-   directly authored ground, mandatory proof attention, current formal requests
+   purpose, complete current causal Strategy with exact source selectors,
+   mandatory proof attention, current formal requests
    and compact continuity. It may deliberately retrieve complete authorized
    current or historical material; the global private recovery view is not its
    opening payload.
@@ -1687,8 +1725,8 @@ observed commit, Mission (including `scientific_context_id`) and Strategy refere
 summary, latest compact Epoch, OPEN A1s, admitted result, and canonical
 authority. It contains no complete owner, capture, or failed-interval panorama.
 
-The closed target `mathematical_research.executive_orientation.v2` contains only
-`schema_version`, `target`, `mission`, `current_strategy`, `strategy_ground`,
+The closed target `mathematical_research.executive_orientation.v3` contains only
+`schema_version`, `target`, `mission`, `current_strategy`,
 `scientific_context`, `continuity`, `proof_attention`, `formal_attention` and `retrieval`. Root orient
 returns exactly `{ "orientation": ... }` inside the semantic envelope and uses
 this same owner projection without building the complete panorama. Host
@@ -1710,55 +1748,31 @@ pointers. Ordinary references become exact digestless `{id, revision}` read
 selectors, not write authority. Formal requests retain their owner-issued
 selected-bet digest required by the existing Attempt tool.
 
-Ground membership is the unique exact reference set directly authored in those
-Strategy fields, including selected formal Contexts. Exclude only the exact
-current Mission/current Strategy revisions already represented. Historical
-revisions of those same identities remain included. Every card retains its
-exact handle, factual current/historical/verified-retired state, distinct current
-head handle, all authored Strategy connection pointers/roles and semantic
-content. Missing heads do not prove retirement. Never substitute a later head,
-select by recency or self-declared importance, or recursively expand references.
+Version 3 removes `strategy_ground` entirely, including its startup card
+schemas and Strategy-backed body-reference paths. Complete current Strategy
+still carries its authored causal reasoning, references and formal requests.
+A citation does not automatically expose another owner body, rank it or make it
+scientific Context. Exact current and historical owners remain deliberately
+retrievable with their original meaning. This changes automatic exposure only;
+it neither deletes mathematics nor rewrites Strategy, Context, Candidate basis
+or the authenticated content index.
 
-Ground-card schemas are discriminated by exact owner kind, with a closed field
-set for each kind rather than a cross-kind union. Ordinary `evidence_meaning`
-cards contain only `subtype`, `subject`, `exact_scope`, `rigor`, `limitations`
-and `non_inferences`; their subject contains exactly `statement`,
-`semantic_role`, and `decision_consequence` when present. Dependencies,
-authority basis, interpreted inputs, objects/hypotheses/domain/normalization,
-quantifiers, parent-bet outcome, standing and future undeclared subject fields
-stay behind the unchanged exact Evidence read. Excluded values are selected out
-before recursive copying, not materialized and discarded afterward. Candidate
-A1 triage and the three Admission Evidence subtypes retain their explicit
-subtype-owned semantic field sets. Historical `purported_complete_route`
-startup subject retains only `kind`, `candidate_id` and `claimed_scope`, not
-its routing/digest facts or separate proof artifact. An unrecognized Evidence
-subtype has no implicit startup fallback. None of this modifies Evidence or its
-exact current/historical reads, and reserved cards do not duplicate proof bodies.
+The independent scientific account carries recognition-critical mathematical
+understanding and qualifications. Before changing exposure, preserve any
+indispensable content that was available only in the removed cards in its
+proper scientific Context treatment, not in a replacement hidden card list.
+The renderer must not infer or summarize that meaning. Proof/formal attention
+and scoped source-change qualifications below retain their separate jobs.
 
-Historical v1/v2 Context startup cards retain exactly
-`purpose`, `question`, `indispensable_ground` with exact digestless selectors and
-reasons, `known_omissions`, `restricted_uses`, `restrictions`,
-`independence_treatment`, `invalidation_conditions`, and
-`historical_advisory_scope` when present. They exclude
-`owner_source_references`, `immutable_historical_references` and
-`untrusted_material_locators`; those inventories retain their complete existing
-exact-readable projection behind deliberate `retrieve(mode="read")`. Scientific
-v3 cards preserve purpose/question, selected complete treatments and source
-roles, known omissions, restrictions and independence meaning, using exact
-same-response body reuse where they overlap the independent science projection.
-This is field selection, not truncation, and changes no durable Context. Branch cards retain questions,
-leverage, target hooks, genealogy, scoped failures/non-exclusions, residue,
-composition/recombination/revival conditions, nonclaims and selectors. Ordinary
-Candidate cards preserve semantic hypotheses, domain/quantifiers/normalization,
-mechanism/reach, support, obligations/gaps/objections, circularity/falsifiers,
-limitations, genealogy and complete-target markers; full argument/proof bodies
-remain exact-retrievable and are excluded before recursive startup copying.
-The metadata-only OPEN-A1 Candidate exception is closed separately and cannot
-carry an argument graph or duplicate the claim body. Historical Mission cards preserve the selected
-revision's full semantic Mission projection; historical Strategy cards preserve
-its full semantic Strategy without recursively expanding that Strategy's ground.
-Absent optional facts remain absent. Mathematical strings are never recursively
-parsed and scrubbed because they contain an internal-sounding word.
+Source-change qualifications are literal owner-kind projections, not renewed
+Strategy expansion. Ordinary Evidence exposes its statement, semantic role,
+decision consequence, exact scope, rigor, limitations and non-inferences;
+reserved Evidence retains its explicit subtype-owned fields. Candidate
+qualifications preserve the semantic claim, scope, support, obligations,
+objections, limitations and genealogy without automatically copying full proof
+bodies. Context sources use the exact selection described below. Missing
+optional facts remain absent, and unrecognized Evidence subtypes have no
+implicit fallback. Full exact owner reads retain their broader content.
 
 The independent `scientific_context` projection has exactly `state`, `binding`,
 `root_reference`, `purpose`, `question`, `known_omissions`, `restricted_uses`,
@@ -1776,21 +1790,19 @@ arrays and null independence treatment, but claims no readable root body.
 Shared Store/canonical-integrity failure retains its existing operation-level
 boundary; it is not hidden as a harmless local science omission.
 
-Each root-local treatment entry is `{context_reference,treatment_id,content}`
-or uses `content_ref:{orientation_path}` instead of content; its enclosing
+Each root-local treatment entry is `{context_reference,treatment_id,content}`;
+its enclosing
 qualifications are the four root fields already exposed above. Each directly
 exposed deeper entry adds `context_qualifications`, exactly the same four-field
 metadata projection from that entry's exact Context revision. It stays visible
 even when that Context has no changed source or separate Strategy citation.
 The deeper metadata is inline per entry, with its real repeated cost included
 in initial-request measurement; there is no new metadata-reference grammar.
-No unrelated treatment bodies or exposure descendants are added. The content
-reference's direct path terminates
-at the identical exact Context revision/treatment body in this same completed
-response; no chains, cycles, cross-response locators or second tool call are
-required to reconstruct automatically supplied content. Similar prose,
-different revisions and stronger Strategy ground are not deduplicated. Preserve
-the existing special OPEN-A1 body-reuse rule separately.
+No unrelated treatment bodies or exposure descendants are added. Treatment
+bodies are inline; `content_ref` is not part of the v3 entry shape. Membership
+already contains each exact Context/treatment pair once. Similar prose and
+different revisions are not deduplicated, and no second tool call is needed
+to recover automatically supplied treatment content.
 
 For recognition/reliance sources in exposed treatments, compare the cited exact
 reference and current same-identity head in the same cut. Each `source_changes`
@@ -1800,7 +1812,11 @@ entry has `cited_reference`, `selection`, nullable `current_reference`, `state`,
 mathematical invalidity. Affected uses name exact Context/treatment/roles;
 deduplication includes exact cited reference and source selection. A readable
 advanced source supplies either its owner qualification projection or a direct
-same-response reference, not both. Missing sources/selected treatments retain
+same-response reference, not both. Reuse requires the identical current exact
+reference, source selection and qualification bytes and points directly to an
+earlier inline `/scientific_context/source_changes/N/qualification`. It cannot
+reuse another selection, a reference-only entry or removed Strategy ground.
+Missing sources/selected treatments retain
 local unavailable meaning and exact read routes where authenticated.
 
 A selected deeper Context source qualification is
@@ -1849,8 +1865,8 @@ references and one factual stage: awaiting A1 review, Admission Case, Admission
 Review, Admission Decision, or external canonical rebind. Persisted rejection or
 invalidation resolves its exact A1; an authorizing Decision alone is not
 canonical. The matching canonically admitted result is separate, with exact
-target/direction/claim/Candidate/Decision. A cited OPEN A1 ground card points to
-proof attention instead of duplicating the proof. No projection grants a role,
+target/direction/claim/Candidate/Decision. Independent proof attention remains
+present whether or not Strategy cites the Candidate. No projection grants a role,
 opens a Case, or requires unrelated OPEN claims to disappear.
 
 Formal attention derives only current Strategy requests using the existing exact
@@ -1874,7 +1890,7 @@ for discovering changed identities across authorized owner kinds. Host
 continuity v2 is separate and contains only launch mode,
 no-mathematical-effect, optional resumed Goal, and current capture-recovery
 notices. There is no numerical cap
-on required Strategy, selected ground or OPEN A1; physical incompatibility is an
+on required Strategy, scientific Context or OPEN A1; physical incompatibility is an
 operational outcome, not permission to truncate or weaken mathematics.
 
 The same nine semantic operations remain in the same order. Retrieve retains old
@@ -2255,6 +2271,9 @@ The direct successor's current source route has:
   attributable returned plaintext exposed by the pinned runtime;
 - bounded root current orientation, deliberate exact retrieval, synthesis and
   Strategy, compact checkpoint v2, and separate explicit reconstruction;
+- ordinary direct-child research reads with fresh-query cuts, fixed-cut
+  continuations and selected Context access, separately from frozen review
+  and historical-advisory grants;
 - Candidate A1 preservation for purported complete RH proof/disproof material;
 - the deployed exact-child Historical Opportunity Scout/Lifecycle Historian
   fixed-cut read path without changing the nine-operation root console;

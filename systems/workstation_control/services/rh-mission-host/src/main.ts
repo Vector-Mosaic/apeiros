@@ -15,7 +15,6 @@ import {
   MissionBridgeError,
   PythonMissionBridge,
 } from './mission-bridge.js'
-import { MissionLaunchCompatibilityError } from './launch-compatibility.js'
 import { MissionExecutionObserver, observeMissionProcessSource } from './execution-observer.js'
 import { createLogger } from '../../../packages/codex-thread-core/dist/logger.js'
 import {
@@ -212,9 +211,6 @@ export function serializeErrorForLog(error: unknown): Record<string, unknown> {
       owner_error_codes: ownerErrorCodes,
       ...checkpointSourceHandoffLogFields(error),
     }
-  }
-  if (error instanceof MissionLaunchCompatibilityError) {
-    return { type: 'MissionLaunchCompatibilityError', code: error.code, compatibility: error.compatibility }
   }
   return {
     type: error instanceof Error ? 'Error' : 'UnknownError',

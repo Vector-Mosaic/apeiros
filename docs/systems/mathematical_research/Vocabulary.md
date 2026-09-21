@@ -864,9 +864,12 @@ summary the Mission's brain.
 
 Each epoch begins from an Executive orientation with automatically supplied
 Mission-wide scientific Context independent of Strategy, complete current
-causal Strategy and Mission purpose, directly authored exact ground with its
-caveats, independent OPEN-A1 attention, current selected formal requests, and
-compact factual continuity. Complete current and historical owner material
+causal Strategy and Mission purpose, recognition-critical scientific
+qualifications and scoped current-source notices, independent OPEN-A1 attention,
+current selected formal requests, and compact factual continuity. Strategy's
+exact references remain selectors; citation alone does not automatically expose
+the referenced owner's body or make it maintained scientific understanding.
+Complete current and historical owner material
 remains losslessly addressable through deliberate retrieval; the global private
 reconstruction is not the startup payload. Orientation is a regenerable read
 projection, not a new owner, a numerical research quota or a replacement summary.

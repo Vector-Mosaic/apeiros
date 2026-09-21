@@ -101,6 +101,9 @@ HISTORICAL_RELATIONSHIP_KINDS = (
     "capture_artifact",
     "capture_lineage",
 )
+RESEARCH_READ_MODES = ("usage", "retrieve")
+RESEARCH_SOURCE_FAMILIES = (*HISTORICAL_SOURCE_FAMILIES, "missions", "sessions")
+RESEARCH_READ_USAGE_TOPICS = ("reads", "sources", "continuations", "authority")
 CANDIDATE_A1_REVIEW_MODES = ("usage", "retrieve", "submit")
 CANDIDATE_A1_REVIEW_DISPOSITIONS = ("invalidated", "admission_ready")
 ADMISSION_REVIEW_MODES = ("usage", "retrieve", "submit")
@@ -1375,10 +1378,10 @@ _COUNTS = _closed({key: {"type": "integer", "minimum": 0} for key in ("new", "ad
 _PURPOSE_READ = _closed({"objective": _TEXT, "proof_standard": _TEXT, "non_goals": _TEXTS,
     "closeout_conditions": _closed({"strategy_mission_continuation": _TEXT, "semantic_effect": _TEXT})})
 _STRATEGY_READ_FIELDS = ("mission_continuation", "integrated_comparison", "causal_inputs", "serious_opportunities", "selected_bets", "attention_actions", "context_treatment", "creativity_treatment", "reconsideration_conditions", "reversal_conditions", "revival_conditions", "owner_refs")
-# Startup and exact read have different jobs. Each startup kind owns its closed
-# field set; an exact-read field or a field from another kind cannot expand it.
-# Authored mathematics inside a declared field remains literal, not scrubbed.
-_EVIDENCE_STARTUP_SUBJECTS = {
+# Source-change qualifications and exact read have different jobs. Each owner
+# keeps its declared qualification fields; arbitrary exact-read fields do not
+# expand this projection. Authored mathematics remains literal, not scrubbed.
+_EVIDENCE_QUALIFICATION_SUBJECTS = {
     "evidence_meaning": _closed(
         {"statement": _TEXT, "semantic_role": _TEXT, "decision_consequence": _TEXT},
         required=("statement", "semantic_role"),
@@ -1404,7 +1407,7 @@ _EVIDENCE_STARTUP_SUBJECTS = {
         "kind", "candidate_id", "claimed_scope",
     )}, required=()),
 }
-_GROUND_SUMMARY_SCHEMAS = {
+_SOURCE_OWNER_QUALIFICATION_SCHEMAS = {
     "mission": _closed({field: {} for field in (
         "lifecycle", "effective", "autonomous", "purpose", "scientific_context_id",
     )}, required=()),
@@ -1418,30 +1421,15 @@ _GROUND_SUMMARY_SCHEMAS = {
         "composition_interfaces", "recombination_interfaces",
         "revival_conditions", "nonclaims", "owner_refs",
     )}, required=()),
-    "context": _closed({field: {} for field in (
-        "purpose", "question", "indispensable_ground", "known_omissions",
-        "restricted_uses", "restrictions", "independence_treatment",
-        "invalidation_conditions", "historical_advisory_scope", "treatments", "exposed_treatments",
+    "candidate": _closed({field: {} for field in (
+        "proposal_kind", "exact_statement", "standing", "mechanism",
+        "scope_and_reach", "complete_target_claim", "objects", "hypotheses",
+        "domain", "quantifiers", "normalization", "supporting_refs",
+        "obligations", "gaps", "objections", "circularity_risks", "falsifiers",
+        "discriminators", "limitations", "non_inferences", "genealogy",
+        "lifecycle", "claimed_scope", "normalizations", "dependencies",
+        "component_evidence_refs", "smallest_falsifier", "full_rh_case",
     )}, required=()),
-    "candidate": {"oneOf": [
-        _closed({field: {} for field in (
-            "proposal_kind", "exact_statement", "standing", "mechanism",
-            "scope_and_reach", "complete_target_claim", "objects", "hypotheses",
-            "domain", "quantifiers", "normalization", "supporting_refs",
-            "obligations", "gaps", "objections", "circularity_risks", "falsifiers",
-            "discriminators", "limitations", "non_inferences", "genealogy",
-            "lifecycle", "claimed_scope", "normalizations", "dependencies",
-            "component_evidence_refs", "smallest_falsifier", "full_rh_case",
-        )}, required=()),
-        _closed({"treatment": {"const": "see_proof_attention"},
-                 "claim_disposition": _enum("proof", "disproof", "legacy_unspecified")}),
-    ]},
-    "evidence": {"oneOf": [
-        _closed({"subtype": {"const": subtype}, "subject": subject,
-                 "exact_scope": {}, "rigor": {}, "limitations": {},
-                 "non_inferences": {}})
-        for subtype, subject in _EVIDENCE_STARTUP_SUBJECTS.items()
-    ]},
     "session": _closed({field: {} for field in (
         "lifecycle", "mission_ref", "strategy_ref", "selected_bet_sha256",
         "selected_bet", "context_ref", "terminal_binding",
@@ -1450,13 +1438,6 @@ _GROUND_SUMMARY_SCHEMAS = {
         "annotation_id", "capture_id", "exact_scope", "lifecycle", "annotation_kind",
     )}, required=()),
 }
-_STRATEGY_GROUND_CARD = {"oneOf": [
-    _closed({"kind": {"const": kind}, "handle": _TEXT,
-             "selected_revision_state": _enum("current_head", "historical_revision", "retired_revision"),
-             "current_head_handle": _nullable(_TEXT),
-             "strategy_connections": _array(_STRATEGY_CONNECTION), "summary": summary})
-    for kind, summary in _GROUND_SUMMARY_SCHEMAS.items()
-]}
 _ORIENTATION_CONTENT_REF = _closed({"orientation_path": _TEXT})
 _SCIENTIFIC_CONTEXT_VIEW = _closed({
     **_SCIENTIFIC_METADATA,
@@ -1484,7 +1465,7 @@ _SOURCE_EVIDENCE_QUALIFICATION = {"oneOf": [
         )}}, required=subject["required"])
         if subtype == "evidence_meaning" else subject),
         "exact_scope": {}, "rigor": {}, "limitations": {}, "non_inferences": {}})
-    for subtype, subject in _EVIDENCE_STARTUP_SUBJECTS.items()
+    for subtype, subject in _EVIDENCE_QUALIFICATION_SUBJECTS.items()
 ]}
 _SOURCE_QUALIFICATION = {"anyOf": [
     _closed({"selection": _closed({"mode": {"const": "treatments"},
@@ -1497,7 +1478,7 @@ _SOURCE_QUALIFICATION = {"anyOf": [
     # Non-Context projections retain their owning semantic qualification fields;
     # their kind and exact identity are supplied by current_reference.
     _SOURCE_EVIDENCE_QUALIFICATION,
-    *[_GROUND_SUMMARY_SCHEMAS[kind] for kind in _GROUND_SUMMARY_SCHEMAS if kind not in {"context", "evidence"}],
+    *_SOURCE_OWNER_QUALIFICATION_SCHEMAS.values(),
 ]}
 _SCIENTIFIC_READ_CALL = _closed({
     "operation": {"const": "retrieve"},
@@ -1520,16 +1501,12 @@ _SCIENTIFIC_CONTEXT = _closed({
     "purpose": _nullable(_TEXT), "question": _nullable(_TEXT),
     "known_omissions": _TEXTS, "restricted_uses": _TEXTS, "restrictions": _TEXTS,
     "independence_treatment": _nullable(_SCIENTIFIC_METADATA["independence_treatment"]),
-    "treatments": _array({"oneOf": [
-        _closed({"context_reference": _EXACT_CONTEXT_REFERENCE, "treatment_id": _TEXT,
-                 "content": _SCIENTIFIC_TREATMENT,
-                 "context_qualifications": _SCIENTIFIC_QUALIFICATION_METADATA},
-                required=("context_reference", "treatment_id", "content")),
-        _closed({"context_reference": _EXACT_CONTEXT_REFERENCE, "treatment_id": _TEXT,
-                 "content_ref": _ORIENTATION_CONTENT_REF,
-                 "context_qualifications": _SCIENTIFIC_QUALIFICATION_METADATA},
-                required=("context_reference", "treatment_id", "content_ref")),
-    ]}),
+    "treatments": _array(_closed({
+        "context_reference": _EXACT_CONTEXT_REFERENCE,
+        "treatment_id": _TEXT,
+        "content": _SCIENTIFIC_TREATMENT,
+        "context_qualifications": _SCIENTIFIC_QUALIFICATION_METADATA,
+    }, required=("context_reference", "treatment_id", "content"))),
     "source_changes": _array(_closed({
         "cited_reference": _EXACT_OWNER_REFERENCE,
         "current_reference": _nullable(_EXACT_OWNER_REFERENCE),
@@ -1545,11 +1522,10 @@ _SCIENTIFIC_CONTEXT = _closed({
     "unavailable": _array(_SCIENTIFIC_UNAVAILABLE),
 })
 _EXECUTIVE_ORIENTATION = _closed({
-    "schema_version": {"const": "mathematical_research.executive_orientation.v2"},
+    "schema_version": {"const": "mathematical_research.executive_orientation.v3"},
     "target": _closed({"target": {"const": "riemann_hypothesis"}, "statement": {"const": "Every nontrivial zero of the Riemann zeta function has real part one half."}, "canonical_status": _enum("open", "proved", "disproved")}),
     "mission": _closed({"handle": _TEXT, "lifecycle": _TEXT, "effective": {"type": "boolean"}, "autonomous": {"type": "boolean"}, "purpose": _PURPOSE_READ, "scientific_context_id": _nullable(_TEXT)}),
     "current_strategy": _closed({"handle": _TEXT, **{field: {} for field in _STRATEGY_READ_FIELDS}, "formal_requests": _array(_FORMAL_REQUEST)}),
-    "strategy_ground": _array(_STRATEGY_GROUND_CARD),
     "scientific_context": _SCIENTIFIC_CONTEXT,
     "continuity": _closed({"checkpoint": _nullable(_CHECKPOINT_SUMMARY),
         "mission_relation_to_checkpoint": _enum("no_checkpoint", "same_revision", "advanced_same_identity", "different_lineage"),
@@ -1721,9 +1697,9 @@ def validate_executive_orientation(value: Mapping[str, Any]) -> Mapping[str, Any
 def _validate_scientific_orientation_relationships(value: Mapping[str, Any]) -> None:
     """Validate closed projection relationships, without judging the science.
 
-    Ground cards retain their existing handle-only identity. Exact digest-keyed
-    deduplication is the producer's responsibility; this boundary checks direct
-    same-response location, exact kind/identity/revision, and selected treatment.
+    Treatment bodies are inline. Qualification reuse checks a direct same-response
+    location, the full exact current source reference and its authored selection.
+    The producer additionally requires identical complete qualification content.
     It never resolves a reference using a second owner read or follows chains.
     """
     science = value["scientific_context"]
@@ -1743,9 +1719,6 @@ def _validate_scientific_orientation_relationships(value: Mapping[str, Any]) -> 
             raise ValueError("unavailable scientific root has inconsistent content")
     elif root is None or science["purpose"] is None or science["question"] is None or science["independence_treatment"] is None or ((science["state"] == "available") != (not science["unavailable"])):
         raise ValueError("scientific Context availability differs from its content")
-
-    def handle(reference: Mapping[str, Any]) -> str:
-        return f"{reference['kind']}:{reference['identity']}@{reference['revision']}"
 
     def pointer(reference: Mapping[str, Any]) -> list[str]:
         text = reference["orientation_path"]
@@ -1769,21 +1742,7 @@ def _validate_scientific_orientation_relationships(value: Mapping[str, Any]) -> 
         key = (*context_reference_key(entry["context_reference"]), entry["treatment_id"])
         if key in treatments:
             raise ValueError("scientific exposure repeats an exact treatment")
-        content = entry.get("content")
-        if "content_ref" in entry:
-            path = pointer(entry["content_ref"])
-            if len(path) == 5 and path[0] == "strategy_ground" and path[2:4] == ["summary", "treatments"] and path[4] == entry["treatment_id"]:
-                ground = value["strategy_ground"][index(path[1])]
-                if ground["kind"] != "context" or ground["handle"] != handle(entry["context_reference"]):
-                    raise ValueError("treatment reference differs from exact Strategy ground")
-                content = ground["summary"]["treatments"][path[4]]
-            elif len(path) == 4 and path[:2] == ["scientific_context", "treatments"] and path[3] == "content":
-                other = science["treatments"][index(path[2])]
-                if "content" not in other or other["context_reference"] != entry["context_reference"] or other["treatment_id"] != entry["treatment_id"]:
-                    raise ValueError("treatment reference is chained or changes exact identity")
-                content = other["content"]
-            else:
-                raise ValueError("treatment reference must name one direct exact treatment body")
+        content = entry["content"]
         _validate_scientific_treatment(content, "scientific treatment")
         treatments[key] = content
     seen: set[tuple[Any, ...]] = set()
@@ -1813,12 +1772,7 @@ def _validate_scientific_orientation_relationships(value: Mapping[str, Any]) -> 
         qualification = change["qualification"]
         if change["qualification_ref"] is not None:
             path = pointer(change["qualification_ref"])
-            if len(path) == 3 and path[0] == "strategy_ground" and path[2] == "summary":
-                ground = value["strategy_ground"][index(path[1])]
-                if current["kind"] == "context" or ground["kind"] != current["kind"] or ground["handle"] != handle(current):
-                    raise ValueError("qualification reference differs from its exact source selection")
-                qualification = ground["summary"]
-            elif len(path) == 4 and path[:2] == ["scientific_context", "source_changes"] and path[3] == "qualification":
+            if len(path) == 4 and path[:2] == ["scientific_context", "source_changes"] and path[3] == "qualification":
                 other = science["source_changes"][index(path[2])]
                 if other["qualification"] is None or other["qualification_ref"] is not None or other["current_reference"] != current or other["selection"] != selection:
                     raise ValueError("qualification reference is chained or changes source selection")
@@ -1843,7 +1797,7 @@ def _validate_scientific_orientation_relationships(value: Mapping[str, Any]) -> 
             selected_schema = deep_thaw(
                 _SOURCE_EVIDENCE_QUALIFICATION
                 if current["kind"] == "evidence"
-                else _GROUND_SUMMARY_SCHEMAS[current["kind"]]
+                else _SOURCE_OWNER_QUALIFICATION_SCHEMAS[current["kind"]]
             )
             if not isinstance(qualification, Mapping) or not qualification or _schema_violations(
                 qualification, selected_schema, selected_schema, "$.qualification",
@@ -2391,6 +2345,87 @@ def historical_read_grant_input_schema() -> Mapping[str, Any]:
             }
         )
     )
+
+
+def research_read_grant_input_schema() -> Mapping[str, Any]:
+    """Bind an ordinary scientific assignment, separately from frozen advice/review."""
+    return deep_freeze(_closed({
+        "child_thread_id": _TEXT,
+        "assignment": _TEXT,
+        "source_families": _array(_enum(*RESEARCH_SOURCE_FAMILIES), nonempty=True),
+        "raw_body_policy": _enum(*HISTORICAL_RAW_BODY_POLICIES),
+    }))
+
+
+def research_read_selection_schema() -> Mapping[str, Any]:
+    return deep_freeze({"oneOf": [
+        *[deep_thaw(item) for item in _ROOT_RETRIEVE_INPUT_SCHEMA["oneOf"]
+          if item["properties"]["mode"]["const"] in {"read", "search"}],
+        *[deep_thaw(item) for item in _HISTORICAL_RETRIEVE_INPUT_SCHEMA["oneOf"]
+          if item["properties"]["mode"]["const"] in HISTORICAL_RETRIEVE_MODES],
+        _closed({"mode": {"const": "selected_context"}, "purpose": _TEXT,
+                 "id": {"type": "string", "pattern": r"^context:[A-Za-z0-9][A-Za-z0-9._:-]{0,191}@[1-9][0-9]*(?![\s\S])"},
+                 "selection": _CONTEXT_SOURCE_SELECTION}),
+    ]})
+
+
+def research_read_request_schema() -> Mapping[str, Any]:
+    return deep_freeze({"oneOf": [
+        _closed({"mode": {"const": "usage"},
+                 "topics": _array(_enum(*RESEARCH_READ_USAGE_TOPICS), nonempty=True)},
+                required=("mode",)),
+        _closed({"mode": {"const": "retrieve"},
+                 "selection": research_read_selection_schema()}),
+    ]})
+
+
+def _validate_research_read_value(
+    value: Mapping[str, Any], schema: Mapping[str, Any], *, code: str,
+) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise MissionOperationContractError(code, "$", "Research read input must be one object.")
+    document = deep_thaw(schema)
+    violations = _schema_violations(value, document, document, "$")
+    if violations:
+        location, message = violations[0]
+        raise MissionOperationContractError(code, location, message)
+    return deep_freeze(deep_thaw(value))
+
+
+def validate_research_read_grant_request(value: Mapping[str, Any]) -> Mapping[str, Any]:
+    return _validate_research_read_value(value, research_read_grant_input_schema(),
+                                         code="research_read_grant_request_invalid")
+
+
+def validate_research_read_request(value: Mapping[str, Any]) -> Mapping[str, Any]:
+    return _validate_research_read_value(value, research_read_request_schema(),
+                                         code="research_read_request_invalid")
+
+
+def research_read_result_schema() -> Mapping[str, Any]:
+    envelope = {"schema_version": {"const": "mathematical_research.research_read_result.v1"},
+                "grant_id": _LOWER_SHA256, "assignment_id": _TEXT,
+                "project_commit_cut": {"type": "integer", "minimum": 0}}
+    return deep_freeze({"oneOf": [
+        _closed({**envelope, "mode": {"const": "usage"}, "result": _closed({
+            "topics": _closed({topic: _TEXT for topic in RESEARCH_READ_USAGE_TOPICS}, required=()),
+            "selection_schema": {"type": "object"},
+            "source_families": _array(_enum(*RESEARCH_SOURCE_FAMILIES), nonempty=True),
+            "raw_body_policy": _enum(*HISTORICAL_RAW_BODY_POLICIES),
+        })}),
+        _closed({**envelope, "mode": {"const": "retrieve"}, "result": {"oneOf": [
+            *[deep_thaw(item) for item in _ROOT_RETRIEVAL_RESULT["oneOf"]
+              if item["properties"]["mode"]["const"] in {"read", "search"}],
+            _HISTORICAL_READ_RESULT,
+            _closed({"mode": {"const": "selected_context"}, "purpose": _TEXT,
+                     "items": _array(_ROOT_READ_OUTCOME), "next_cursor": {"type": "null"}}),
+        ]}}),
+    ]})
+
+
+def validate_research_read_result(value: Mapping[str, Any]) -> Mapping[str, Any]:
+    return _validate_research_read_value(value, research_read_result_schema(),
+                                         code="research_read_result_invalid")
 
 
 def validate_historical_read_grant_request(
@@ -3186,6 +3221,13 @@ def project_mission_host_model_projection() -> Mapping[str, Any]:
                     historical_read_grant_input_schema()
                 ),
             },
+            "research_read_tool": {
+                "name": "rh_mission_research_read",
+                "grant_tool_name": "rh_mission_research_read_grant",
+                "page_tool_name": "rh_mission_research_read_page",
+                "grant_input_schema": deep_thaw(research_read_grant_input_schema()),
+                "request_schema": deep_thaw(research_read_request_schema()),
+            },
             "candidate_a1_review_tool": {
                 "name": "rh_mission_a1_review",
                 "grant_tool_name": "rh_mission_a1_review_grant",
@@ -3679,6 +3721,9 @@ __all__ = [
     "RECORD_CONTEXT",
     "RECORD_STRATEGY",
     "RETRIEVE",
+    "RESEARCH_READ_MODES",
+    "RESEARCH_SOURCE_FAMILIES",
+    "RESEARCH_READ_USAGE_TOPICS",
     "SYNTHESIZE",
     "mission_operation",
     "mission_operation_contract",
@@ -3700,6 +3745,13 @@ __all__ = [
     "candidate_a1_review_grant_input_schema",
     "candidate_a1_review_request_schema",
     "historical_read_grant_input_schema",
+    "research_read_grant_input_schema",
+    "research_read_selection_schema",
+    "research_read_request_schema",
+    "research_read_result_schema",
+    "validate_research_read_grant_request",
+    "validate_research_read_request",
+    "validate_research_read_result",
     "validate_candidate_a1_review_grant_request",
     "validate_candidate_a1_review_request",
     "validate_admission_case_request",

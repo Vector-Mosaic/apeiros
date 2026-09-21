@@ -4,7 +4,7 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "build": "tsc -b --force ../../packages/codex-remote-core/tsconfig.json ../../packages/codex-thread-core/tsconfig.json tsconfig.json",
+    "build": "tsc -b --force ../../packages/codex-remote-core/tsconfig.json ../../packages/codex-thread-core/tsconfig.json tsconfig.json && node scripts/generate-agent-roles.mjs",
     "typecheck": "pnpm run build",
     "test": "pnpm run build && node ../../ops/run_node_tests.mjs run dist",
     "start": "node dist/main.js",

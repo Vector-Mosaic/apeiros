@@ -124,6 +124,12 @@ export interface HistoricalReadGrantBinding extends ExecutiveEpochBinding {
   depth: number
 }
 
+export interface ResearchReadGrantBinding extends ExecutiveEpochBinding {
+  childThreadId: string
+  parentThreadId: string
+  depth: number
+}
+
 export interface CandidateA1ReviewGrantBinding extends ExecutiveEpochBinding {
   childThreadId: string
   parentThreadId: string
@@ -136,6 +142,10 @@ export interface DelegatedReadBinding extends ExecutiveEpochBinding {
   depth: number
   turnId: string
   grantId: string
+}
+
+export interface ResearchReadBinding extends DelegatedReadBinding {
+  assignmentId: string
 }
 
 export interface CandidateA1ReviewBinding extends ExecutiveEpochBinding {
@@ -250,6 +260,18 @@ export interface MissionOwnerBridge {
     request: unknown,
     binding: HistoricalReadGrantBinding,
     signal?: AbortSignal,
+  ): Promise<JsonObject>
+  issueResearchReadGrant(
+    request: unknown,
+    binding: ResearchReadGrantBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject>
+  executeResearchRead(
+    request: unknown,
+    grant: JsonObject,
+    binding: ResearchReadBinding,
+    signal: AbortSignal | undefined,
+    researchQueryContext: Readonly<{ cursor_mac_key: string }>,
   ): Promise<JsonObject>
   issueCandidateA1ReviewGrant(
     request: unknown,
@@ -1205,6 +1227,47 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         childThreadId: binding.childThreadId,
         parentThreadId: binding.parentThreadId,
         depth: binding.depth,
+      },
+    }, signal)
+  }
+
+  issueResearchReadGrant(
+    request: unknown,
+    binding: ResearchReadGrantBinding,
+    signal?: AbortSignal,
+  ): Promise<JsonObject> {
+    return this.invoke('issue_research_read_grant', {
+      request,
+      binding: {
+        rootThreadId: binding.rootThreadId,
+        executiveEpochId: binding.executiveEpochId,
+        childThreadId: binding.childThreadId,
+        parentThreadId: binding.parentThreadId,
+        depth: binding.depth,
+      },
+    }, signal)
+  }
+
+  executeResearchRead(
+    request: unknown,
+    grant: JsonObject,
+    binding: ResearchReadBinding,
+    signal: AbortSignal | undefined,
+    researchQueryContext: Readonly<{ cursor_mac_key: string }>,
+  ): Promise<JsonObject> {
+    return this.invoke('execute_research_read', {
+      request,
+      grant,
+      research_query_context: { cursor_mac_key: researchQueryContext.cursor_mac_key },
+      binding: {
+        rootThreadId: binding.rootThreadId,
+        executiveEpochId: binding.executiveEpochId,
+        callerThreadId: binding.callerThreadId,
+        parentThreadId: binding.parentThreadId,
+        depth: binding.depth,
+        turnId: binding.turnId,
+        grantId: binding.grantId,
+        assignmentId: binding.assignmentId,
       },
     }, signal)
   }

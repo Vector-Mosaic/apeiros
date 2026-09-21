@@ -56,6 +56,13 @@ const HISTORICAL_RAW_BODY_POLICIES = [
   'metadata_only',
   'allow_untrusted_material',
 ] as const
+const RESEARCH_SOURCE_FAMILIES = [...HISTORICAL_SOURCE_FAMILIES, 'missions', 'sessions'] as const
+const RESEARCH_READ_MODES = ['usage', 'retrieve'] as const
+const RESEARCH_READ_USAGE_TOPICS = ['reads', 'sources', 'continuations', 'authority'] as const
+const RESEARCH_READ_SELECTION_MODES = [
+  'read', 'search', 'history_inventory', 'history_search', 'history_read', 'history_traverse',
+  'selected_context',
+] as const
 const CANDIDATE_A1_REVIEW_MODES = ['usage', 'retrieve', 'submit'] as const
 const CANDIDATE_A1_REVIEW_DISPOSITIONS = ['invalidated', 'admission_ready'] as const
 const ADMISSION_GRANT_ROLES = ['reviewer', 'admitter'] as const
@@ -106,6 +113,8 @@ export interface MissionHostConfig {
   closeoutMissionModelProjection: MissionModelProjection
   historicalReadModelProjection: MissionModelProjection
   historicalReadGrantInputSchema: Record<string, unknown>
+  researchReadGrantInputSchema: Record<string, unknown>
+  researchReadRequestSchema: Record<string, unknown>
   candidateA1ReviewGrantInputSchema: Record<string, unknown>
   candidateA1ReviewRequestSchema: Record<string, unknown>
   admissionCaseInputSchema: Record<string, unknown>
@@ -448,6 +457,75 @@ function requireTextSchema(value: unknown, label: string): void {
   if (!isRecord(value) || value.type !== 'string' || value.minLength !== 1) {
     throw new Error(`${label} differs from the pinned owner contract`)
   }
+}
+
+function validateResearchReadGrantInputSchema(value: unknown): Record<string, unknown> {
+  const properties = requireClosedObjectSchema(
+    value,
+    ['assignment', 'child_thread_id', 'raw_body_policy', 'source_families'],
+    ['child_thread_id', 'assignment', 'source_families', 'raw_body_policy'],
+    'RH Mission research-read grant input schema',
+  )
+  requireTextSchema(properties.child_thread_id, 'research-read child_thread_id schema')
+  requireTextSchema(properties.assignment, 'research-read assignment schema')
+  requireEnumSchema(properties.raw_body_policy, HISTORICAL_RAW_BODY_POLICIES, 'research raw-body policy')
+  requireEnumSchema(
+    requireOwnerArraySchema(properties.source_families, 1, 'research source-family array'),
+    RESEARCH_SOURCE_FAMILIES,
+    'research source families',
+  )
+  return value as Record<string, unknown>
+}
+
+function validateResearchReadRequestSchema(value: unknown): Record<string, unknown> {
+  if (!isRecord(value)) {
+    throw new Error('RH Mission research-read request schema must be an object')
+  }
+  requireExactKeys(value, ['oneOf'], 'RH Mission research-read request schema')
+  if (!Array.isArray(value.oneOf) || value.oneOf.length !== RESEARCH_READ_MODES.length) {
+    throw new Error('RH Mission research-read modes differ from the pinned owner contract')
+  }
+  const [usage, retrieve] = value.oneOf
+  const usageProperties = requireClosedObjectSchema(
+    usage, ['mode', 'topics'], ['mode'], 'research-read usage request',
+  )
+  const retrieveProperties = requireClosedObjectSchema(
+    retrieve, ['mode', 'selection'], ['mode', 'selection'], 'research-read retrieval request',
+  )
+  if (
+    !isRecord(usageProperties.mode) || canonicalJson(usageProperties.mode) !== '{"const":"usage"}' ||
+    !isRecord(retrieveProperties.mode) || canonicalJson(retrieveProperties.mode) !== '{"const":"retrieve"}'
+  ) {
+    throw new Error('RH Mission research-read modes differ from the pinned owner contract')
+  }
+  requireEnumSchema(
+    requireOwnerArraySchema(usageProperties.topics, 1, 'research-read usage topics'),
+    RESEARCH_READ_USAGE_TOPICS,
+    'research-read usage topics',
+  )
+  const selection = retrieveProperties.selection
+  if (!isRecord(selection)) {
+    throw new Error('research-read selection schema must be an object')
+  }
+  requireExactKeys(selection, ['oneOf'], 'research-read selection schema')
+  if (!Array.isArray(selection.oneOf)) {
+    throw new Error('research-read selection modes are absent')
+  }
+  const modes = selection.oneOf.map((branch) => {
+    if (
+      !isRecord(branch) || branch.type !== 'object' || branch.additionalProperties !== false ||
+      !isRecord(branch.properties) || !isRecord(branch.properties.mode) ||
+      !Array.isArray(branch.required) || !branch.required.includes('mode') ||
+      typeof branch.properties.mode.const !== 'string'
+    ) {
+      throw new Error('research-read selection must retain closed owner-projected modes')
+    }
+    return branch.properties.mode.const
+  })
+  if (canonicalJson([...modes].sort()) !== canonicalJson([...RESEARCH_READ_SELECTION_MODES].sort())) {
+    throw new Error('research-read selection modes differ from the pinned owner contract')
+  }
+  return value
 }
 
 function requireClosedObjectSchema(
@@ -866,6 +944,8 @@ function loadMissionModelProjection(projectionPath: string): Readonly<{
   closeoutRoot: MissionModelProjection
   historicalRead: MissionModelProjection
   historicalReadGrantInputSchema: Record<string, unknown>
+  researchReadGrantInputSchema: Record<string, unknown>
+  researchReadRequestSchema: Record<string, unknown>
   candidateA1ReviewGrantInputSchema: Record<string, unknown>
   candidateA1ReviewRequestSchema: Record<string, unknown>
   admissionCaseInputSchema: Record<string, unknown>
@@ -884,6 +964,7 @@ function loadMissionModelProjection(projectionPath: string): Readonly<{
       'candidate_a1_review_tool',
       'closeout_root_tool',
       'historical_read_tool',
+      'research_read_tool',
       'root_tool',
       'schema_version',
     ],
@@ -892,6 +973,7 @@ function loadMissionModelProjection(projectionPath: string): Readonly<{
   const rootTool = value.root_tool
   const closeoutRootTool = value.closeout_root_tool
   const historicalReadTool = value.historical_read_tool
+  const researchReadTool = value.research_read_tool
   const candidateA1ReviewTool = value.candidate_a1_review_tool
   const admissionTool = value.admission_tool
   if (
@@ -899,6 +981,7 @@ function loadMissionModelProjection(projectionPath: string): Readonly<{
     !isRecord(rootTool) ||
     !isRecord(closeoutRootTool) ||
     !isRecord(historicalReadTool) ||
+    !isRecord(researchReadTool) ||
     !isRecord(candidateA1ReviewTool) ||
     !isRecord(admissionTool)
   ) {
@@ -921,6 +1004,11 @@ function loadMissionModelProjection(projectionPath: string): Readonly<{
     'RH Mission Candidate A1 review-tool projection',
   )
   requireExactKeys(
+    researchReadTool,
+    ['grant_input_schema', 'grant_tool_name', 'name', 'page_tool_name', 'request_schema'],
+    'RH Mission research-read-tool projection',
+  )
+  requireExactKeys(
     admissionTool,
     [
       'case_input_schema',
@@ -937,6 +1025,9 @@ function loadMissionModelProjection(projectionPath: string): Readonly<{
     rootTool.name !== 'rh_mission' ||
     closeoutRootTool.name !== 'rh_mission' ||
     historicalReadTool.name !== 'rh_mission_history' ||
+    researchReadTool.name !== 'rh_mission_research_read' ||
+    researchReadTool.grant_tool_name !== 'rh_mission_research_read_grant' ||
+    researchReadTool.page_tool_name !== 'rh_mission_research_read_page' ||
     candidateA1ReviewTool.name !== 'rh_mission_a1_review' ||
     candidateA1ReviewTool.grant_tool_name !== 'rh_mission_a1_review_grant' ||
     candidateA1ReviewTool.page_tool_name !== 'rh_mission_a1_review_page' ||
@@ -972,6 +1063,8 @@ function loadMissionModelProjection(projectionPath: string): Readonly<{
     historicalReadGrantInputSchema: validateHistoricalReadGrantInputSchema(
       historicalReadTool.grant_input_schema,
     ),
+    researchReadGrantInputSchema: validateResearchReadGrantInputSchema(researchReadTool.grant_input_schema),
+    researchReadRequestSchema: validateResearchReadRequestSchema(researchReadTool.request_schema),
     candidateA1ReviewGrantInputSchema: validateCandidateA1ReviewGrantInputSchema(
       candidateA1ReviewTool.grant_input_schema,
     ),
@@ -1158,6 +1251,8 @@ export function readMissionHostConfig(
     closeoutMissionModelProjection: modelProjections.closeoutRoot,
     historicalReadModelProjection: modelProjections.historicalRead,
     historicalReadGrantInputSchema: modelProjections.historicalReadGrantInputSchema,
+    researchReadGrantInputSchema: modelProjections.researchReadGrantInputSchema,
+    researchReadRequestSchema: modelProjections.researchReadRequestSchema,
     candidateA1ReviewGrantInputSchema: modelProjections.candidateA1ReviewGrantInputSchema,
     candidateA1ReviewRequestSchema: modelProjections.candidateA1ReviewRequestSchema,
     admissionCaseInputSchema: modelProjections.admissionCaseInputSchema,

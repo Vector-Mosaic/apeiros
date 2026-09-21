@@ -73,6 +73,9 @@ from research_core.mission_operation_contract import (  # noqa: E402
     validate_candidate_a1_review_request,
     validate_historical_read_grant_request,
     validate_historical_read_request,
+    validate_research_read_grant_request,
+    validate_research_read_request,
+    validate_research_read_result,
     validate_semantic_request,
     validate_semantic_result,
 )
@@ -282,6 +285,16 @@ _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
             "executiveEpochId",
         },
     },
+    "issue_research_read_grant": {
+        "owner_method": "issue_research_read_grant",
+        "payload_keys": {"request", "binding"},
+        "binding_keys": {"rootThreadId", "executiveEpochId", "childThreadId", "parentThreadId", "depth"},
+    },
+    "execute_research_read": {
+        "owner_method": "execute_research_read",
+        "payload_keys": {"request", "grant", "binding", "research_query_context"},
+        "binding_keys": {"rootThreadId", "executiveEpochId", "callerThreadId", "parentThreadId", "depth", "turnId", "grantId", "assignmentId"},
+    },
     "issue_historical_read_grant": {
         "owner_method": "issue_historical_read_grant",
         "payload_keys": {"request", "binding"},
@@ -489,6 +502,10 @@ def _usage_contract() -> dict[str, Any]:
             {
                 "name": "owner-initialize-scientific-context",
                 "side_effects": "validate without writes, or atomically create initial Context and Mission binding after Host rollback closure; no provider or service start",
+            },
+            {
+                "name": "owner-revise-scientific-context",
+                "side_effects": "append only an exact patch to the already-bound scientific Context under stopped owner authority; no Mission binding, Strategy, canonical, Epoch, provider or service effect",
             },
             {
                 "name": "owner-reauthorize-mission",
@@ -787,6 +804,8 @@ def _parser() -> argparse.ArgumentParser:
     scientific_binding.add_argument("--request", required=True)
     scientific_initialization = subparsers.add_parser("owner-initialize-scientific-context")
     scientific_initialization.add_argument("--request", required=True)
+    scientific_revision = subparsers.add_parser("owner-revise-scientific-context")
+    scientific_revision.add_argument("--request", required=True)
     reauthorization = subparsers.add_parser("owner-reauthorize-mission")
     reauthorization.add_argument("--request", required=True)
     prepare_backup = subparsers.add_parser("owner-prepare-dot6-backup")
@@ -2839,6 +2858,49 @@ def _run_owner_scientific_context_initialization(
     return result
 
 
+def _run_owner_scientific_context_revision(
+    arguments: argparse.Namespace, options: Mapping[str, str | None],
+) -> Mapping[str, Any]:
+    workspace_root, project_id, mission_id = _require_workspace_options(options)
+    request = _read_request(arguments.request)
+    if set(request) != {
+        "schema_version", "project_id", "mission_id", "workspace_root", "target_release_sha",
+        "expected_mission_revision", "expected_mission_payload_sha256",
+        "expected_canonical_authority_digest", "expected_store_cut", "update",
+    } or request["schema_version"] != "mathematical_research.mission_scientific_context_revision_request.v1":
+        raise ValueError("stopped scientific revision request has the wrong closed shape")
+    root = Path(workspace_root)
+    requested_root = Path(_require_exact_text(request["workspace_root"], location="request.workspace_root"))
+    release = _require_exact_text(request["target_release_sha"], location="request.target_release_sha")
+    if (request["project_id"] != project_id or project_id != DOT6_PROJECT_ID
+        or request["mission_id"] != mission_id or mission_id != DOT6_MISSION_ID
+        or not root.is_absolute() or not requested_root.is_absolute()
+        or requested_root.resolve(strict=True) != root.resolve(strict=True)
+        or _FULL_GIT_COMMIT.fullmatch(release) is None or _read_owner_release_commit() != release):
+        raise ValueError("stopped scientific revision differs from its selected owner")
+    revision = request["expected_mission_revision"]
+    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
+        raise ValueError("stopped scientific revision requires a positive exact Mission revision")
+    for name in ("expected_mission_payload_sha256", "expected_canonical_authority_digest"):
+        if not isinstance(request[name], str) or re.fullmatch(r"[0-9a-f]{64}", request[name]) is None:
+            raise ValueError(f"request.{name} must be one lowercase SHA-256")
+    update = request["update"]
+    if (not isinstance(update, dict) or set(update) != {"context_id", "expected_head", "create", "patch"}
+        or update["create"] is not None or not isinstance(update["expected_head"], dict)
+        or not isinstance(update["patch"], dict)):
+        raise ValueError("stopped scientific revision requires an exact existing Context patch")
+    # The current Store owner performs CAS, reference and quiescent-custody
+    # checks atomically. Do not fabricate an Epoch, reopen a prepared image,
+    # run an audit or inspect newer heads before immutable replay selection.
+    interface = MissionInterface.open(root, expected_project_id=project_id, expected_mission_id=mission_id)
+    return interface.revise_scientific_context_from_owner(
+        expected_mission_revision=revision,
+        expected_mission_payload_sha256=request["expected_mission_payload_sha256"],
+        expected_canonical_authority_digest=request["expected_canonical_authority_digest"],
+        expected_store_cut=request["expected_store_cut"], update=update,
+    )
+
+
 def _run_owner_scientific_context_binding(
     arguments: argparse.Namespace,
     options: Mapping[str, str | None],
@@ -3450,6 +3512,7 @@ def _validate_host_binding(
             _require_host_text(value[key], location=f"payload.binding.{key}")
     elif action in {
         "issue_historical_read_grant",
+        "issue_research_read_grant",
         "issue_candidate_a1_review_grant",
         "issue_admission_review_grant",
         "issue_admission_decision_grant",
@@ -3468,6 +3531,7 @@ def _validate_host_binding(
             )
     elif action in {
         "execute_delegated_read",
+        "execute_research_read",
         "execute_candidate_a1_review",
         "execute_admission_review",
         "execute_admission_decision",
@@ -3480,10 +3544,12 @@ def _validate_host_binding(
             "turnId",
         ):
             _require_host_text(value[key], location=f"payload.binding.{key}")
-        if action == "execute_delegated_read":
+        if action in {"execute_delegated_read", "execute_research_read"}:
             _require_host_text(
                 value["grantId"], location="payload.binding.grantId"
             )
+        if action == "execute_research_read":
+            _require_host_text(value["assignmentId"], location="payload.binding.assignmentId")
         if value["depth"] != 1:
             raise MissionInterfaceError(
                 "mission_host_bridge_binding_mismatch",
@@ -3826,20 +3892,22 @@ def _parse_host_bridge_request(
             validate_admission_case_request(payload["request"])
         )
         payload["binding"] = deep_thaw(causal)
-    elif action == "issue_historical_read_grant":
+    elif action in {"issue_historical_read_grant", "issue_research_read_grant"}:
         causal = _validate_host_binding(payload["binding"], action=action)
+        validator = (validate_research_read_grant_request if action == "issue_research_read_grant"
+                     else validate_historical_read_grant_request)
         payload["request"] = deep_thaw(
-            validate_historical_read_grant_request(payload["request"])
+            validator(payload["request"])
         )
         if payload["request"]["child_thread_id"] != causal["childThreadId"]:
             raise MissionInterfaceError(
                 "mission_host_bridge_binding_mismatch",
-                "Historical-read grant target differs from the authenticated direct child.",
+                "Read grant target differs from the authenticated direct child.",
             )
         if causal["parentThreadId"] != causal["rootThreadId"]:
             raise MissionInterfaceError(
                 "mission_host_bridge_binding_mismatch",
-                "Historical-read grant target is not a direct child of the root executive.",
+                "Read grant target is not a direct child of the root executive.",
             )
         payload["binding"] = deep_thaw(causal)
     elif action == "issue_candidate_a1_review_grant":
@@ -3880,15 +3948,17 @@ def _parse_host_bridge_request(
                 "Admission actor is not a direct child of the root executive.",
             )
         payload["binding"] = deep_thaw(causal)
-    elif action == "execute_delegated_read":
+    elif action in {"execute_delegated_read", "execute_research_read"}:
         causal = _validate_host_binding(payload["binding"], action=action)
         if causal["parentThreadId"] != causal["rootThreadId"]:
             raise MissionInterfaceError(
                 "mission_host_bridge_binding_mismatch",
-                "Historical-read caller is not a direct child of the root executive.",
+                "Read caller is not a direct child of the root executive.",
             )
+        validator = (validate_research_read_request if action == "execute_research_read"
+                     else validate_historical_read_request)
         payload["request"] = deep_thaw(
-            validate_historical_read_request(payload["request"])
+            validator(payload["request"])
         )
         if not isinstance(payload["grant"], Mapping):
             raise MissionInterfaceError(
@@ -3897,6 +3967,14 @@ def _parse_host_bridge_request(
             )
         payload["grant"] = deep_thaw(payload["grant"])
         payload["binding"] = deep_thaw(causal)
+        if action == "execute_research_read":
+            query_context = payload["research_query_context"]
+            if (not isinstance(query_context, Mapping)
+                or set(query_context) != {"cursor_mac_key"}
+                or not isinstance(query_context["cursor_mac_key"], str)
+                or _SHA256.fullmatch(query_context["cursor_mac_key"]) is None):
+                raise MissionInterfaceError("mission_host_bridge_request_invalid", "Private research query context has an invalid closed shape.")
+            payload["research_query_context"] = deep_thaw(query_context)
     elif action == "execute_candidate_a1_review":
         causal = _validate_host_binding(payload["binding"], action=action)
         if causal["parentThreadId"] != causal["rootThreadId"]:
@@ -4152,7 +4230,7 @@ def _dispatch_host_bridge_attempt(
             attempt_payload["request"],
             executive_epoch_id=binding["executiveEpochId"],
         )
-    elif action == "issue_historical_read_grant":
+    elif action in {"issue_historical_read_grant", "issue_research_read_grant"}:
         owner_binding = {
             "project_id": project_id,
             "mission_id": mission_id,
@@ -4197,7 +4275,7 @@ def _dispatch_host_bridge_attempt(
             attempt_payload["request"],
             binding=owner_binding,
         )
-    elif action == "execute_delegated_read":
+    elif action in {"execute_delegated_read", "execute_research_read"}:
         owner_binding = {
             "project_id": project_id,
             "mission_id": mission_id,
@@ -4208,10 +4286,15 @@ def _dispatch_host_bridge_attempt(
             "actual_depth": binding["depth"],
             "expected_grant_id": binding["grantId"],
         }
+        options = {}
+        if action == "execute_research_read":
+            owner_binding["expected_assignment_id"] = binding["assignmentId"]
+            options["research_query_context"] = attempt_payload["research_query_context"]
         result = method(
             attempt_payload["request"],
             grant=attempt_payload["grant"],
             binding=owner_binding,
+            **options,
         )
     elif action == "execute_candidate_a1_review":
         owner_binding = {
@@ -4285,6 +4368,8 @@ def _dispatch_host_bridge_attempt(
         return deep_thaw(
             validate_semantic_result(attempt_payload["request"]["operation"], result)
         )
+    if action == "execute_research_read":
+        return deep_thaw(validate_research_read_result(result))
     return deep_thaw(result)
 
 
@@ -4483,6 +4568,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             data = _run_owner_model_migration(arguments, options)
         elif verb == "owner-initialize-scientific-context":
             data = _run_owner_scientific_context_initialization(arguments, options)
+        elif verb == "owner-revise-scientific-context":
+            data = _run_owner_scientific_context_revision(arguments, options)
         elif verb == "owner-bind-scientific-context":
             data = _run_owner_scientific_context_binding(arguments, options)
         elif verb == "owner-reauthorize-mission":
