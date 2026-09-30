@@ -884,7 +884,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
         self.assertEqual(backup.manifest.integrity_result, "checkpoint_copy_verified")
         self.assertEqual(backup.manifest.restore_test.sqlite_integrity, "not_run")
         self.assertEqual(backup.manifest.sqlite_sha256, claimed.database_sha256)
-        self.assertEqual(backup.manifest.sqlite_length, claimed.database_length)
+        self.assertEqual(backup.manifest.sqlite_length, claimed.byte_length)
         self.assertFalse(portable.structural_verification_passed)
         self.assertFalse(portable.semantic_verification_passed)
         self.assertTrue(portable.read_only_tree_verified)

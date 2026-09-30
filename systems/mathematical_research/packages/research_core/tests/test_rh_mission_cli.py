@@ -513,7 +513,9 @@ class RhMissionCliTests(unittest.TestCase):
                 with self.subTest(request=invalid), self.assertRaises(ValueError):
                     TOOL._run_owner_create_asr0a_backup(arguments, options, inspect_existing=inspecting)
             request_path.write_text(json.dumps({**base, "expected_manifest_sha256": "1" * 64}), encoding="utf-8")
-            store = SimpleNamespace(paths=TOOL.WorkspacePaths.from_root(Path(temporary) / "workspace"))
+            workspace = Path(temporary) / "workspace"
+            workspace.mkdir()
+            store = SimpleNamespace(paths=TOOL.WorkspacePaths.from_root(workspace))
             backup = SimpleNamespace(path=Path(temporary) / "backup")
             with (
                 patch.object(TOOL, "_asr0a_store", return_value=store),
