@@ -216,13 +216,19 @@ release is a skipped snapshot only after one zero-wait SQLite writer-exclusion
 transaction proves the original writer and checkpoint cut remain current while
 exact marker checks reject incomplete takeover; that handoff retains the
 original lease and creates, replaces, or deletes no source. A concurrent source
-operation remains authoritative. Full audit, CAS traversal, BackupSet
-construction, transfer, encryption, and portable verification occur later
+operation remains authoritative. CAS traversal, BackupSet construction,
+transfer, encryption, and portable copy verification occur later
 outside the handoff. The bounded source state is one
 replaceable newest unclaimed copy plus one immutable claimed copy bound to the
 existing ASR pending transaction. The installed current-schema owner selects
 the checkpoint and qualifying closure only from the claimed copied database and
-emits the existing ordinary BackupSet. Portable verification of a moved
+emits the existing ordinary BackupSet. For claimed schema12/root6 sources this
+uses exact coherent database bytes, committed-CAS hash/extent, manifest identity
+and tree protection rather than a complete history/index audit. Its immutable
+manifest records `checkpoint_copy_verified`, SQLite audit `not_run`, and false
+full structural/semantic-audit flags. Explicit recovery retains complete
+verification before reissuing trust; legacy and prepared-migration audits keep
+their actual meaning. Portable verification of a moved
 read-only copy preserves the original source-root identity as provenance and
 returns no store, lease, takeover, or mutation capability. Unsafe ownership
 remains an operational error without relabeling the committed checkpoint.

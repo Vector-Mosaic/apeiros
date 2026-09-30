@@ -1854,7 +1854,7 @@ _STAGING_PORTABLE_MIGRATION_SCOPE: ContextVar[
 
 @dataclass(frozen=True, slots=True)
 class PortableBackupVerificationReport:
-    """Closed facts retaining a BackupSet's passed audit, with current byte/custody binding."""
+    """Exact byte/custody facts; full-audit flags describe evidence actually earned."""
 
     schema_version: str
     backup_schema_version: int
@@ -1932,12 +1932,13 @@ class StagingPortableImportReport:
             or self.mission_revision < 1
             or isinstance(self.writer_epoch, bool)
             or self.writer_epoch < 1
+            or type(self.structural_verification_passed) is not bool
+            or type(self.semantic_verification_passed) is not bool
+            or self.structural_verification_passed != self.semantic_verification_passed
             or any(
                 value is not True
                 for value in (
                     self.portable_verification_passed,
-                    self.structural_verification_passed,
-                    self.semantic_verification_passed,
                     self.cas_verification_passed,
                     self.source_material_unchanged,
                 )
@@ -4981,7 +4982,11 @@ def _store_binding_from_verified_export(
 def _store_binding_from_retained_snapshot(
     store: WorkspaceStore, backup_database: Path,
 ) -> StoreBinding:
-    """Project metadata/counts only after the caller binds an already audited image."""
+    """Project metadata/counts from an exact caller-bound immutable image.
+
+    This projection is not an integrity audit. The manifest separately records
+    whether its source was audited or is an owner-committed checkpoint copy.
+    """
 
     connection = open_snapshot_connection(backup_database)
     try:
@@ -5141,6 +5146,7 @@ def _execute_restore_copy(
     tombstones: Sequence[EvidenceTombstone],
     takeover_pending: bool = False,
     publishable_stage: bool = False,
+    source_sqlite_integrity: str = "passed",
 ) -> RestoreVerification:
     target_root.mkdir(mode=0o700, parents=True, exist_ok=False)
     try:
@@ -5173,8 +5179,8 @@ def _execute_restore_copy(
         )
         _write_exclusive(target_root / "deletion_fence.json", fence_raw, read_only=True)
         relative_files.append("deletion_fence.json")
-        # The copy above verifies the exact audited source bytes. Reopening
-        # that identical image for another SQLite scan establishes no new fact.
+        # The copy verifies exact source bytes, not new SQLite/Store semantics.
+        # Retain a passed audit only when the source actually earned one.
         for digest in deleted_blobs:
             if (target_root / cas_relative_path(digest)).exists():
                 raise RecoveryError(
@@ -5191,7 +5197,7 @@ def _execute_restore_copy(
             restored_root_sha256=restored_root_sha256,
             deletion_fence_sha256=_digest(fence_raw),
             read_only_seal_sha256=read_only_seal_sha256,
-            sqlite_integrity="passed",
+            sqlite_integrity=source_sqlite_integrity,
             evidence_count=len(restorable_inventory),
             verified_at=_now(),
         )
@@ -5233,11 +5239,17 @@ def _publish_bound_backup_stage(
     sqlite_length: int,
     fault_hook: Any | None,
     checkpoint_source: CheckpointSourceBinding | None = None,
+    checkpoint_copy_only: bool = False,
 ) -> BackupSet:
     """Restore-test, seal, and publish the sole bound-backup representation."""
 
     closure = persisted.closure
     inventory = persisted.inventory
+    if checkpoint_copy_only and (
+        checkpoint_source is None or store_binding.schema_version != 12
+        or store_binding.root_digest_version != 6
+    ):
+        raise RecoveryError("checkpoint_source_binding_invalid", "checkpoint-copy custody requires schema12/root6 owner source")
     restore_verification = _execute_restore_copy(
         source_root=stage,
         target_root=restore_test_root,
@@ -5247,6 +5259,7 @@ def _publish_bound_backup_stage(
         inventory=inventory,
         directives=persisted.deletion_directives,
         tombstones=persisted.tombstones,
+        source_sqlite_integrity="not_run" if checkpoint_copy_only else "passed",
     )
     restore_test = _restore_test_record(restore_verification)
     _remove_tree(restore_test_root, owned_parent=recovery_root)
@@ -5268,7 +5281,7 @@ def _publish_bound_backup_stage(
         evidence_metadata_sha256=persisted.metadata_sha256,
         deletion_directives=persisted.deletion_directives,
         tombstones=persisted.tombstones,
-        integrity_result="passed",
+        integrity_result="checkpoint_copy_verified" if checkpoint_copy_only else "passed",
         restore_test=restore_test,
         complete=True,
         manifest_sha256="0" * 64,
@@ -5979,8 +5992,17 @@ def create_installed_current_backup(
                 "backup_closure_invalid",
                 "selected closure changed within the immutable copied snapshot",
             )
+        checkpoint_copy_only = (
+            checkpoint_source_binding is not None
+            and int(metadata["schema_version"]) == 12
+            and int(metadata["root_digest_version"]) == 6
+        )
         store_binding = (
-            _store_binding_from_verified_export(store, backup_report, database)
+            _require_exported_store_binding(
+                backup_report, _store_binding_from_retained_snapshot(store, database),
+            )
+            if checkpoint_copy_only
+            else _store_binding_from_verified_export(store, backup_report, database)
             if checkpoint_source is None
             else _store_binding(store, backup_report, database)
         )
@@ -6017,6 +6039,7 @@ def create_installed_current_backup(
             sqlite_length=sqlite_length,
             fault_hook=fault_hook,
             checkpoint_source=checkpoint_source_binding,
+            checkpoint_copy_only=checkpoint_copy_only,
         )
         post_bundle_sha256, post_record_sha256 = authenticate_release()
         if (post_bundle_sha256, post_record_sha256) != (
@@ -7129,15 +7152,21 @@ def _require_pinned_completed_backup_manifest(
     if (
         not manifest.complete
         or manifest.canonical_effect != "none"
-        or manifest.integrity_result != "passed"
+        or manifest.integrity_result not in {"passed", "checkpoint_copy_verified"}
     ):
         raise RecoveryError("backup_incomplete", "backup is incomplete or not proof-neutral")
     if _digest(canonical_json_bytes(manifest.body_payload())) != manifest.manifest_sha256:
         raise RecoveryError("backup_manifest_corrupt", "backup manifest digest mismatch")
     restore = manifest.restore_test
+    checkpoint_copy = manifest.integrity_result == "checkpoint_copy_verified"
+    if checkpoint_copy and (
+        manifest.checkpoint_source is None or manifest.store.schema_version != 12
+        or manifest.store.root_digest_version != 6
+    ):
+        raise RecoveryError("backup_manifest_invalid", "checkpoint-copy receipt lacks its exact owner source")
     if (
         restore.status != "passed"
-        or restore.sqlite_integrity != "passed"
+        or restore.sqlite_integrity != ("not_run" if checkpoint_copy else "passed")
         or _digest(canonical_json_bytes(restore.body_payload())) != restore.receipt_sha256
     ):
         raise RecoveryError("backup_not_restore_tested", "backup lacks its passed restore-test receipt")
@@ -8017,16 +8046,19 @@ def _verify_portable_backup_set(
             "backup_store_binding_invalid",
             "full Store integrity report differs from the portable BackupSet binding",
         )
-    return _portable_backup_report_from_verified(reread)
+    return _portable_backup_report_from_verified(reread, full_audit_verified=True)
 
 
-def _portable_backup_report_from_verified(backup: BackupSet) -> PortableBackupVerificationReport:
+def _portable_backup_report_from_verified(
+    backup: BackupSet, *, full_audit_verified: bool = False,
+) -> PortableBackupVerificationReport:
     """Describe earned semantics plus current exact byte/custody binding; no write authority."""
 
     checkpoint = _latest_checkpoint_identity_from_snapshot(
         backup.path / backup.manifest.sqlite_relative_path,
     )
     manifest = backup.manifest
+    audited = full_audit_verified or manifest.integrity_result == "passed"
     return PortableBackupVerificationReport(
         schema_version="mathematical_research.portable_backup_verification.v1",
         backup_schema_version=manifest.store.schema_version,
@@ -8049,8 +8081,8 @@ def _portable_backup_report_from_verified(backup: BackupSet) -> PortableBackupVe
         checkpoint_id=checkpoint[0] if checkpoint is not None else None,
         checkpoint_sha256=checkpoint[1] if checkpoint is not None else None,
         checkpoint_project_commit=(checkpoint[2] if checkpoint is not None else None),
-        structural_verification_passed=True,
-        semantic_verification_passed=True,
+        structural_verification_passed=audited,
+        semantic_verification_passed=audited,
         read_only_tree_verified=True,
         capability_bearing_values_returned=False,
     )
@@ -8065,7 +8097,7 @@ def inspect_portable_backup_set(
 
     The pin must come from the accepted preparation or transfer request, not
     from the candidate manifest being inspected. Its completed manifest and
-    restore receipt retain the original semantic result; this operation checks
+    restore receipt retain only their actual verification basis; this operation checks
     that the exact database and CAS bytes remain protected and unchanged. It
     creates no new proof record and grants no write capability. Use the full
     portable verifier when there is no independently retained completed pin.
@@ -9429,7 +9461,8 @@ def _complete_staging_import(
         paths.revalidate_physical(require_root=True, require_database=True)
         _reject_staging_credential_material(paths.root)
         store = WorkspaceStore(paths, _RH_STAGING_PROJECT_ID)
-        # The protected exact copy has already earned its semantic result.
+        # The protected exact copy retains its actual verification basis;
+        # physical/writer rebinding does not promote it to a full-audit result.
         # The only writer operation is the transaction in
         # _commit_staging_root_rebind (one writer row and physical metadata),
         # followed by SQLite's journal-mode change. Read back that exact
@@ -9507,8 +9540,8 @@ def _complete_staging_import(
             writer_epoch=writer_epoch,
             writer_lifecycle=RecoveryLifecycle.QUIESCED.value,
             portable_verification_passed=True,
-            structural_verification_passed=True,
-            semantic_verification_passed=True,
+            structural_verification_passed=manifest.integrity_result == "passed",
+            semantic_verification_passed=manifest.integrity_result == "passed",
             cas_verification_passed=True,
             source_material_unchanged=True,
             mission_mutations=0,

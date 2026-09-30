@@ -792,8 +792,12 @@ Historical root6 verification selects the schema contract at the authenticated
 commit boundary, separately from today's physical schema check. Schema10/root6
 remains a retained supported generation after schema12. Preserve old root5 and
 root6 transition interpretation; entering schema12 does not repeat root5-to-root6
-bootstrap. Backup/restore/migration/full-audit routes validate the new index
-and its relation to exact source projections through existing owners.
+bootstrap. Explicit restore/recovery, migration and full-audit routes validate
+the new index and its relation to exact source projections through existing
+owners. Routine claimed schema12/root6 checkpoint backups preserve the coherent
+index-bearing database and committed CAS through exact byte/identity/package
+checks; they do not rederive the whole index/history on each backup and record
+false full-audit flags instead of claiming that rederivation occurred.
 
 [Private operational or separate-project material omitted.]
 

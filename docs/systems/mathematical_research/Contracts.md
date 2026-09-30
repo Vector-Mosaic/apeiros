@@ -163,7 +163,12 @@ authority it consumes. `verify_integrity()` remains a separate complete audit
 of retained history and SQLite/schema integrity. Backup/restore/migration reuse
 established semantic results for exact authenticated unchanged content through
 the recovery owner; unpinned or materially changed content receives the checks
-needed to establish its actual state. Root6 is an incremental transition commitment and stale
+needed to establish its actual state. A routine claimed schema12 checkpoint
+backup instead reports its coherent-copy, byte, CAS, identity and protection
+basis with false full-audit flags; it neither repeats the complete audit nor
+pretends an earlier audit covered newly written content. Explicit recovery
+verification and operational writer exclusion retain their own trust boundary.
+Root6 is an incremental transition commitment and stale
 state token; it is not a claim that unaccessed historical rows were just
 reaudited. [Data](Data.md#successor-mission-store) owns the fixed commitment and
 historical-generation compatibility; the [Store trust architecture](Subsystems/research_workspace/Architecture.md#store-current-trust-and-complete-audit)

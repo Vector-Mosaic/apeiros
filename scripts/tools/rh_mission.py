@@ -1158,7 +1158,14 @@ def _run_owner_create_asr0a_backup(
     _require_private_asr0a_invocation(options, verb=verb)
     request = _read_request(arguments.request)
     existing_source = request.get("existing_source")
+    completed_manifest_pin = request.get("expected_manifest_sha256")
     expected_keys = {"schema_version", "mission_id", "generation_id"}
+    if "expected_manifest_sha256" in request:
+        expected_keys.add("expected_manifest_sha256")
+        if (not inspect_existing or existing_source is not None
+                or not isinstance(completed_manifest_pin, str)
+                or _SHA256.fullmatch(completed_manifest_pin) is None):
+            raise ValueError("ASR completed manifest pin is an inspection-only exact binding")
     if "existing_source" in request:
         expected_keys.add("existing_source")
         if not inspect_existing or not isinstance(existing_source, dict) or set(existing_source) != {
@@ -1205,6 +1212,8 @@ def _run_owner_create_asr0a_backup(
             project_id=DOT6_PROJECT_ID,
             installed_release_root=REPO_ROOT,
             executing_release_sha=release_sha,
+            **({"expected_manifest_sha256": completed_manifest_pin}
+               if completed_manifest_pin is not None else {}),
             **({
                 "require_quiesced_current": True,
                 "expected_manifest_sha256": existing_source["source_backup_manifest_sha256"],

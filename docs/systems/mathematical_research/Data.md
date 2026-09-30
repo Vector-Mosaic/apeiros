@@ -702,9 +702,10 @@ The accepted ASR-0A checkpoint-source owner acts only after the Continuation
 Checkpoint has committed. It first attempts the existing source-operation lease
 nonblockingly. On the acquired path, it quiesces the writer, durably copies only
 `workspace.sqlite3`, publishes the newest unclaimed source, and uses the
-ordinary successor claim path to reacquire writer authority. Full Store audit,
-CAS traversal, BackupSet creation, transfer, encryption, and portable
-verification occur later against the frozen copy. That acquired handoff costs
+ordinary successor claim path to reacquire writer authority. CAS traversal,
+BackupSet creation, transfer, encryption, and exact copy/identity/protection
+verification occur later against the frozen copy; routine claimed schema12
+backup does not rederive the complete semantic/history/index audit. That acquired handoff costs
 work proportional to database bytes, not constant work.
 
 After release, the copy requires exact `TRUNCATE` WAL checkpoint completion at
@@ -753,6 +754,17 @@ operational fence that binds and affirmatively excludes the source writer
 incarnation; mere unreachability is insufficient, and checkpoint creation does
 not manufacture mathematical Evidence for that later operational act.
 
+A new claimed schema12 image records `integrity_result=checkpoint_copy_verified`
+and `restore.sqlite_integrity=not_run`. Its binding projection authenticates
+metadata, checkpoint and closure identities and counts; its digest is not a
+claim that all retained semantics or indices were independently audited. Image
+digest/extent, complete committed CAS, read-only tree and successful exact copy
+receipt remain required. An independently pinned inspection returns both full
+audit flags false for this basis. Legacy `integrity_result=passed` generations
+retain their actual audited meaning. The explicit full portable verifier may
+establish a new full-audit result for an operation; it does not rewrite an
+immutable copy receipt or create an automatic recurring audit requirement.
+
 `inspect_installed_current_backup` verifies an existing exact source-bound cut
 without creation, overwrite, or a writer claim. Its source/release facts do not
 establish the Workstation pending transaction by themselves. The private
@@ -780,7 +792,7 @@ vanished source paths. This process-local primitive does not decrypt an ASR
 readback, issue a source-incarnation fence, or authorize takeover.
 
 `import_portable_backup_to_staging` is the narrower disposable-staging trust
-transition. It accepts only a completely portably verified direct Mission
+transition. It accepts only an exactly authenticated direct Mission
 generation at schema9/root5, schema10/root6 or the selected schema12/root6 target,
 an independent physical target
 of the form `research-staging/workspaces/<Mission>`, and an installed source release
@@ -790,7 +802,10 @@ The operation copies the BackupSet, rebinds only its physical root identity,
 appends one staging-principal writer epoch, and ends quiesced. Mission revisions,
 project commit/root, canonical authority, checkpoint, CAS, and all mathematical
 meaning remain exact; the source is reverified unchanged. The scalar report
-grants no writer capability. This import is not schema migration, takeover,
+retains the selected source's actual full-audit flags rather than promoting a
+checkpoint-copy receipt to an audited one, and grants no writer capability.
+Prepared migration source/target admission still requires audited receipts;
+ordinary external staging import remains schema9/10 only. This import is not schema migration, takeover,
 selection, start, source-writer exclusion, or production effect.
 
 The initial accepted remote staging materialization used generation

@@ -494,6 +494,37 @@ class RhMissionCliTests(unittest.TestCase):
                 self.assertEqual(wrong_source.exception.code, "checkpoint_source_binding_invalid")
                 store.finalize_claimed_checkpoint_source.assert_not_called()
 
+    def test_asr0a_completed_manifest_pin_is_inspection_only(self) -> None:
+        base = {
+            "schema_version": TOOL.ASR0A_BACKUP_OWNER_REQUEST_SCHEMA_VERSION,
+            "mission_id": TOOL.DOT6_MISSION_ID, "generation_id": "fixture-generation",
+        }
+        options = {"workspace_root": None, "project_id": None, "mission_id": None}
+        with tempfile.TemporaryDirectory() as temporary:
+            request_path = Path(temporary) / "request.json"
+            arguments = SimpleNamespace(request=str(request_path))
+            for invalid, inspecting in (
+                ({**base, "expected_manifest_sha256": "1" * 64}, False),
+                ({**base, "expected_manifest_sha256": "wrong"}, True),
+                ({**base, "expected_manifest_sha256": None}, True),
+                ({**base, "expected_manifest_sha256": "1" * 64, "existing_source": {}}, True),
+            ):
+                request_path.write_text(json.dumps(invalid), encoding="utf-8")
+                with self.subTest(request=invalid), self.assertRaises(ValueError):
+                    TOOL._run_owner_create_asr0a_backup(arguments, options, inspect_existing=inspecting)
+            request_path.write_text(json.dumps({**base, "expected_manifest_sha256": "1" * 64}), encoding="utf-8")
+            store = SimpleNamespace(paths=TOOL.WorkspacePaths.from_root(Path(temporary) / "workspace"))
+            backup = SimpleNamespace(path=Path(temporary) / "backup")
+            with (
+                patch.object(TOOL, "_asr0a_store", return_value=store),
+                patch.object(TOOL, "_read_owner_release_commit", return_value="a" * 40),
+                patch.object(TOOL, "inspect_installed_current_backup", return_value=(backup, object())) as inspect,
+                patch.object(TOOL, "_portable_backup_report_from_verified", return_value=object()),
+                patch.object(TOOL, "asdict", return_value={}),
+            ):
+                TOOL._run_owner_create_asr0a_backup(arguments, options, inspect_existing=True)
+            self.assertEqual(inspect.call_args.kwargs["expected_manifest_sha256"], "1" * 64)
+
     def test_asr0a_owner_rejects_caller_paths_and_open_request_fields(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             request_path = Path(temporary) / "request.json"
