@@ -911,6 +911,7 @@ class WorkspaceRecoveryTests(unittest.TestCase):
 
         self.unlock_fixture_tree(moved)
         database = moved / "workspace.sqlite3"
+        os.chmod(database, stat.S_IMODE(database.stat().st_mode) | stat.S_IWUSR)
         with database.open("r+b") as stream:
             stream.seek(-1, 2)
             changed = bytes([stream.read(1)[0] ^ 1])
