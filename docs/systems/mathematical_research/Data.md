@@ -373,6 +373,53 @@ errors, not empty query results. Ordinary inventory and checkpoint field
 presence stay derived access, not a second FTS database, relevance service,
 raw-body index, scientific status table or query-session authority.
 
+Within an occurrence's owner-local field map, the writer may use the existing
+delta/run-length form for a short repetitive vector as well as an oversized
+one, but only when its complete encoded value is smaller. Tiny and irregular
+vectors retain exact positions. An unchanged existing map value is reused in
+its original encoding; ordinary updates do not compact or rewrite historical
+pages merely because a cheaper representation is now available. The ordinary
+posting path keeps its existing inline-versus-external-vector boundary. This
+writer choice changes neither the digest-bound profile nor the reader grammar,
+Unicode offsets, search matches, retained cuts or source qualifications. It
+reduces eligible new material, not the size of already retained pages; measured
+costs and deployment state belong in Testing and Status.
+
+Physical storage is independent of those authenticated logical page bytes.
+`owner_content_storage.py` can store a page as canonical UTF-8 TEXT or as a
+versioned `VMRHOCI\x01` BLOB with an eight-byte big-endian uncompressed length
+and a zlib stream. The writer uses level 1 only for pages of at least 256 bytes
+whose complete frame is smaller than the plaintext. The reader rejects an
+incomplete, extra or length-mismatched stream, then applies the unchanged
+canonical-JSON, digest, profile and domain checks to the recovered bytes.
+Digests, historical roots, source qualifications and matching are unaffected;
+cache accounting charges the uncompressed canonical representation.
+
+The existing `workspace_metadata.application_version` is the compatibility
+boundary: `research-workspace-mission-runtime-v2` admits mixed plaintext and
+compressed pages, while retained v1 Stores remain readable and continue
+plaintext writes. New Stores use v2. Merely opening a retained v1 Store does not
+convert it, and an equal existing object is not rewritten on collision.
+Software without v2 support refuses its application marker rather than reading
+a BLOB as text. This changes neither schema12, root6, the projection profile,
+the journal nor the registered SQL migration files.
+
+`WorkspaceStore.maintain_owner_content_storage` is the explicit physical
+conversion owner for an exact quiesced schema12/root6 cut. Under the existing
+checkpoint-source lease it replaces eligible plaintext page values in bounded
+transactions and admits v2 with the first committed physical batch. A resumed
+invocation skips already compressed rows. Canonical page bytes and digests,
+scientific rows, journal entries, source qualifications, CAS and retained roots
+do not change. Optional final SQLite `VACUUM` reclaims file space; conversion
+alone does not imply that the file has shrunk. Protected BackupSets are not
+conversion targets. Partial conversion remains readable by v2 software and must
+not be relabeled v1. The typed result distinguishes committed physical effects,
+conversion, compaction, a preserved logical cut and an unknown outcome.
+The [stopped Host operation](../workstation_control/Operations/remote-host_RH_Mission_Host.md#stopped-owner-content-storage-maintenance)
+owns production selection and process containment. Opening or installing software
+does not perform this operation; it is not a logical index rebuild or semantic
+audit. Actual size and runtime evidence retain their measured scope.
+
 Bootstrap consumes authenticated `SourceProjection` streams directly, with
 private file-backed SQLite ordering scratch and bounded page-construction tails;
 it does not first construct an expanded all-history Posting relation. Ordinary

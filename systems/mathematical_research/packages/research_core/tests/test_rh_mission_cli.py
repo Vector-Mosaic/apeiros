@@ -5417,5 +5417,84 @@ class RhMissionCliTests(unittest.TestCase):
         )
 
 
+class OwnerContentStorageMaintenanceAdapterTests(unittest.TestCase):
+    """Private adapter checks with a fake Store; no database conversion."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.release = "a" * 40
+        self.request = {
+            "schema_version": "mathematical_research.owner_content_storage_maintenance_request.v1",
+            "project_id": TOOL.DOT6_PROJECT_ID, "mission_id": TOOL.DOT6_MISSION_ID,
+            "workspace_root": str(self.root), "target_release_sha": self.release,
+            "expected_project_commit": 7, "expected_root_digest": "b" * 64,
+            "expected_canonical_authority_digest": "c" * 64, "compact": True,
+        }
+        self.report = {"phase": "complete", "converted_rows": 9, "committed_batches": 1}
+        self.store = Mock()
+        self.store.maintain_owner_content_storage.return_value.to_mapping.return_value = self.report
+        self.constructor = self.enterContext(patch.object(TOOL, "WorkspaceStore", return_value=self.store))
+        self.enterContext(patch.object(TOOL, "_read_request", side_effect=lambda _: dict(self.request)))
+        self.enterContext(patch.object(TOOL, "_read_owner_release_commit", return_value=self.release))
+        self.enterContext(patch.object(TOOL.MissionInterface, "open", side_effect=AssertionError("must not open the Mission")))
+
+    def invoke(self):
+        output, error = io.StringIO(), io.StringIO()
+        with redirect_stdout(output), redirect_stderr(error):
+            exit_code = TOOL.main([
+                "owner-maintain-owner-content-storage", "--request", str(self.root / "private-request.json"),
+                "--workspace-root", str(self.root), "--project-id", TOOL.DOT6_PROJECT_ID,
+                "--mission-id", TOOL.DOT6_MISSION_ID, "--format", "json",
+            ])
+        self.assertEqual(error.getvalue(), "")
+        return exit_code, json.loads(output.getvalue())
+
+    def test_exact_selected_owner_forwards_only_store_maintenance_arguments(self):
+        exit_code, result = self.invoke()
+        self.assertEqual((exit_code, result["status"], result["data"]), (0, "ok", self.report))
+        self.constructor.assert_called_once()
+        self.assertEqual(self.constructor.call_args.args[1], TOOL.DOT6_PROJECT_ID)
+        self.store.maintain_owner_content_storage.assert_called_once_with(
+            expected_project_commit=7, expected_root_digest="b" * 64,
+            expected_canonical_authority_digest="c" * 64, compact=True,
+        )
+        self.assertNotIn("owner-maintain-owner-content-storage", TOOL._HOST_BRIDGE_ACTIONS)
+        self.assertNotIn("owner-maintain-owner-content-storage", [item["verb"] for item in TOOL._CLI_PROJECTION["verbs"]])
+
+    def test_changed_selected_release_or_nonclosed_request_never_constructs_store(self):
+        for field, value in (("target_release_sha", "d" * 40), ("expected_project_commit", True),
+                             ("expected_root_digest", "B" * 64), ("compact", "true"), ("unowned", 1)):
+            with self.subTest(field=field):
+                original = dict(self.request)
+                self.request[field] = value
+                exit_code, result = self.invoke()
+                self.assertEqual((exit_code, result["status"]), (2, "error"))
+                self.constructor.assert_not_called()
+                self.request = original
+
+    def test_partial_failure_preserves_safe_progress_and_never_prints_original_exception(self):
+        from research_core.workspace_store import OwnerContentStorageMaintenanceReport
+
+        report = OwnerContentStorageMaintenanceReport(
+            project_id=TOOL.DOT6_PROJECT_ID, root_identity="d" * 64, project_commit=7,
+            root_digest="b" * 64, canonical_authority_digest="c" * 64,
+            phase="conversion", converted_rows=256, committed_batches=1,
+            database_bytes_before=1048576, database_bytes_after=1048576,
+        )
+        failure = TOOL.OwnerContentStorageMaintenanceError(
+            report=report, cause=RuntimeError("PRIVATE SQLite node body must never appear"),
+        )
+        self.store.maintain_owner_content_storage.side_effect = failure
+        exit_code, result = self.invoke()
+        self.assertEqual((exit_code, result["status"]), (1, "error"))
+        self.assertEqual(result["data"]["converted_rows"], 256)
+        self.assertEqual(result["data"]["committed_batches"], 1)
+        self.assertEqual(result["errors"][0]["code"], failure.code)
+        self.assertNotIn("PRIVATE", json.dumps(result))
+        self.store.maintain_owner_content_storage.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

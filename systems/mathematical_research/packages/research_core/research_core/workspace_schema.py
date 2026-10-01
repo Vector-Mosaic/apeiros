@@ -22,7 +22,11 @@ from .json_support import canonical_json_bytes, loads_strict_json_object
 LEGACY_MISSION_RUNTIME_APPLICATION_VERSION = (
     "research-workspace-mission-runtime-v1"
 )
-APPLICATION_VERSION = LEGACY_MISSION_RUNTIME_APPLICATION_VERSION
+# Application admission is independent of the registered schema and logical
+# root/index profiles. Version 2 admits the reversible physical page codec;
+# retained version-1 Stores remain readable and keep plaintext writes until an
+# explicit storage conversion changes their application marker.
+APPLICATION_VERSION = "research-workspace-mission-runtime-v2"
 SCHEMA_VERSION = 12
 ROOT_DIGEST_VERSION = 6
 ACTIVE_BUSY_RETRY_POLICY = "surface_immediately_for_owner_operation_replay"
@@ -32,6 +36,27 @@ UNMANAGED_BUSY_RETRY_POLICY = "unmanaged"
 
 class WorkspaceSchemaError(RuntimeError):
     """Raised when migration or schema verification cannot be trusted."""
+
+
+def is_supported_application_version(value: str) -> bool:
+    """Admit current storage capability and retained plaintext generations."""
+
+    return type(value) is str and value in {
+        LEGACY_MISSION_RUNTIME_APPLICATION_VERSION, APPLICATION_VERSION,
+    }
+
+
+def owner_content_compressed_storage(application_version: str) -> bool:
+    """Select writes from an explicit admitted Store application marker.
+
+    This does not convert a Store, change a schema/profile, or derive permission
+    from finding an index table. Historical plaintext and compressed objects
+    retain the same uncompressed logical bytes and authenticated identities.
+    """
+
+    if not is_supported_application_version(application_version):
+        raise WorkspaceSchemaError("unsupported workspace application version")
+    return application_version == APPLICATION_VERSION
 
 
 def is_current_store_generation(

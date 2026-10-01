@@ -398,13 +398,13 @@ def entries_for_presence(
             yield directory, posting
 
 
-def _page_engine(connection, profile_digest, integrity_error):
+def _page_engine(connection, profile_digest, integrity_error, *, compressed_storage=False):
     # Lazy import: the physical codec shares this module's logical primitives.
     from .owner_content_pages import OccurrenceIndex, PageObjectStore
     store = PageObjectStore(connection, profile_sha256=profile_digest,
         integrity_error=integrity_error, table="owner_content_index_node",
         digest_column="node_digest", kind_column="node_kind", body_column="node_json",
-        domain=_DOMAIN)
+        domain=_DOMAIN, compressed_storage=compressed_storage)
     return OccurrenceIndex(store, page_bytes=4096, compact_page_keys=True,
                            cache_items_limit=1024, cache_bytes_limit=8 * 1024 * 1024)
 
@@ -449,10 +449,12 @@ class OwnerContentIndex:
         self, connection: sqlite3.Connection, profile_digest: str,
         descriptor: Mapping[str, Any] | None = None,
         *, integrity_error: Callable[[str], Exception] = ValueError,
+        compressed_storage: bool = False,
     ) -> None:
         self.connection = connection
         self.profile_digest, self.integrity_error = profile_digest, integrity_error
-        self._engine = _page_engine(connection, profile_digest, integrity_error)
+        self._engine = _page_engine(connection, profile_digest, integrity_error,
+                                    compressed_storage=compressed_storage)
         self._root = None
         if descriptor is not None:
             try:

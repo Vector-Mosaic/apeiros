@@ -744,6 +744,16 @@ relative offsets, followed by exact candidate-body substring verification.
 No stemming, Unicode equivalence rewrite, ranking or semantic similarity is
 introduced. Common queries may legitimately traverse many postings.
 
+The physical page-byte codec can losslessly compress those objects without
+changing their canonical identities or historical roots. The existing Store
+application marker admits this capability separately from schema12/root6 and
+the projection profile; retained plaintext Stores are not converted on open.
+The [data owner](../../Data.md#schema12-compact-content-index-integration)
+specifies the mixed-row compatibility and smaller-only writer rule. Neither
+compression nor an inline occurrence-position encoding choice removes source
+content, reduces searchable fields or replaces exact search with approximate
+matching. Reduced bytes do not by themselves establish better runtime latency.
+
 Logical posting identities still bind exact owner/revision/payload digest,
 authenticated origin commit and positions. Pages authenticate domain/profile,
 scope, key/value, child summaries, fences, height, counts and actual used bytes;

@@ -115,11 +115,21 @@ class SourceProjection:
         object.__setattr__(self, "inventory_metadata", deep_freeze(self.inventory_metadata))
 
 
-def _index(connection: sqlite3.Connection, descriptor: Mapping[str, Any] | None = None):
+def _index(connection: sqlite3.Connection, descriptor: Mapping[str, Any] | None = None,
+           *, compressed_storage: bool | None = None):
     from .owner_content_index import OwnerContentIndex
+    from .workspace_schema import owner_content_compressed_storage
     from .workspace_store import WorkspaceIntegrityError
+    if compressed_storage is None:
+        metadata = connection.execute(
+            "SELECT application_version FROM workspace_metadata WHERE singleton = 1"
+        ).fetchone()
+        if metadata is None:
+            _integrity("owner-content storage lacks its Store generation")
+        compressed_storage = owner_content_compressed_storage(str(metadata[0]))
     return OwnerContentIndex(connection, PROFILE_DIGEST, descriptor,
-                             integrity_error=WorkspaceIntegrityError)
+                             integrity_error=WorkspaceIntegrityError,
+                             compressed_storage=compressed_storage)
 
 
 def _source_common(source: SourceProjection, revision_scope: str) -> dict[str, Any]:
@@ -218,11 +228,12 @@ def apply_owner_content_delta(
 def bootstrap_owner_content_index(
     connection: sqlite3.Connection, *, project_id: str, source_project_commit: int,
     retained_sources: Iterable[SourceProjection], current_sources: Iterable[SourceProjection],
+    compressed_storage: bool | None = None,
 ) -> Mapping[str, Any]:
     """Explicit migration-only full derivation; ordinary queries never call it."""
     if not connection.in_transaction:
         _integrity("owner-content bootstrap requires the migration transaction")
-    index = _index(connection)
+    index = _index(connection, compressed_storage=compressed_storage)
 
     def inventory():
         for scope, sources in (("retained_history", retained_sources), ("current_at_cut", current_sources)):
@@ -237,6 +248,7 @@ def bootstrap_owner_content_index(
 def verify_owner_content_relation(
     connection: sqlite3.Connection, *, descriptor: Mapping[str, Any],
     retained_sources: Iterable[SourceProjection], current_sources: Iterable[SourceProjection],
+    compressed_storage: bool | None = None,
 ) -> None:
     """Explicit complete audit independently rederives owner/index membership.
 
@@ -245,7 +257,7 @@ def verify_owner_content_relation(
     """
     if not isinstance(descriptor, Mapping):
         _integrity("owner-content audit has no authenticated descriptor")
-    actual = _index(connection, descriptor)
+    actual = _index(connection, descriptor, compressed_storage=compressed_storage)
     # Expected facts come only from independently authenticated source owners.
     # The single audit checks complete graph/inverses AND source equality;
     # do not expand the same lexical corpus into Postings first or traverse it twice.

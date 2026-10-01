@@ -22,6 +22,7 @@ from research_core.owner_content_projection import (  # noqa: E402
     DELEGATED_FAMILY_KINDS, PROFILE_DIGEST, PROJECTION_FIELDS, ROOT_KINDS,
 )
 from research_core.workspace_store import WorkspaceIntegrityError  # noqa: E402
+from research_core.workspace_schema import LEGACY_MISSION_RUNTIME_APPLICATION_VERSION  # noqa: E402
 
 
 PROJECT = "project.rh"
@@ -43,6 +44,12 @@ class OwnerContentAccessTests(unittest.TestCase):
             "CREATE TABLE owner_content_index_node ("
             "node_digest TEXT PRIMARY KEY, node_kind TEXT, node_json TEXT)"
         )
+        self.connection.execute(
+            "CREATE TABLE workspace_metadata (singleton INTEGER PRIMARY KEY, application_version TEXT)"
+        )
+        self.connection.execute("INSERT INTO workspace_metadata VALUES (1, ?)",
+                                (LEGACY_MISSION_RUNTIME_APPLICATION_VERSION,))
+        self.connection.commit()
 
     def _source(
         self, identity="evidence.first", *, kind="evidence", revision=1,
@@ -910,10 +917,12 @@ class LegacyBranchMissionScopeTests(unittest.TestCase):
             )
         self.connection.execute(
             "CREATE TABLE workspace_metadata (singleton INTEGER PRIMARY KEY, project_id TEXT, "
-            "schema_version INTEGER, root_digest_version INTEGER, current_project_commit INTEGER)"
+            "schema_version INTEGER, root_digest_version INTEGER, current_project_commit INTEGER, "
+            "application_version TEXT)"
         )
         self.connection.execute(
-            "INSERT INTO workspace_metadata VALUES (1, ?, 12, 6, 8)", (PROJECT,),
+            "INSERT INTO workspace_metadata VALUES (1, ?, 12, 6, 8, ?)",
+            (PROJECT, LEGACY_MISSION_RUNTIME_APPLICATION_VERSION),
         )
         self.connection.execute(
             "CREATE TABLE owner_content_index_node ("

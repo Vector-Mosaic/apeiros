@@ -136,6 +136,7 @@ from research_core.workspace_store import (  # noqa: E402
     CommandConflictError,
     MISSION_FENCE_DIAGNOSTIC_STAGES,
     MissionFenceStaleCommandError,
+    OwnerContentStorageMaintenanceError,
     StaleCommandError,
     StaleWriterError,
     WorkspaceIntegrityError,  # noqa: F401 - exported through this loaded tool module in tests
@@ -508,6 +509,10 @@ def _usage_contract() -> dict[str, Any]:
                 "side_effects": "append only an exact patch to the already-bound scientific Context under stopped owner authority; no Mission binding, Strategy, canonical, Epoch, provider or service effect",
             },
             {
+                "name": "owner-maintain-owner-content-storage",
+                "side_effects": "convert retained schema12/root6 index pages to lossless physical storage in resumable batches and optionally compact SQLite under exact stopped owner custody; preserves scientific records and logical cuts; no service or provider effect",
+            },
+            {
                 "name": "owner-reauthorize-mission",
                 "side_effects": (
                     "append one explicit new Mission grant after its exact fatal "
@@ -806,6 +811,8 @@ def _parser() -> argparse.ArgumentParser:
     scientific_initialization.add_argument("--request", required=True)
     scientific_revision = subparsers.add_parser("owner-revise-scientific-context")
     scientific_revision.add_argument("--request", required=True)
+    content_storage = subparsers.add_parser("owner-maintain-owner-content-storage")
+    content_storage.add_argument("--request", required=True)
     reauthorization = subparsers.add_parser("owner-reauthorize-mission")
     reauthorization.add_argument("--request", required=True)
     prepare_backup = subparsers.add_parser("owner-prepare-dot6-backup")
@@ -2867,6 +2874,43 @@ def _run_owner_scientific_context_initialization(
     return result
 
 
+def _run_owner_content_storage_maintenance(
+    arguments: argparse.Namespace, options: Mapping[str, str | None],
+) -> Mapping[str, Any]:
+    workspace_root, project_id, mission_id = _require_workspace_options(options)
+    request = _read_request(arguments.request)
+    if set(request) != {
+        "schema_version", "project_id", "mission_id", "workspace_root", "target_release_sha",
+        "expected_project_commit", "expected_root_digest", "expected_canonical_authority_digest", "compact",
+    } or request["schema_version"] != "mathematical_research.owner_content_storage_maintenance_request.v1":
+        raise ValueError("owner content storage maintenance request has the wrong closed shape")
+    root = Path(workspace_root)
+    requested_root = Path(_require_exact_text(request["workspace_root"], location="request.workspace_root"))
+    release = _require_exact_text(request["target_release_sha"], location="request.target_release_sha")
+    if (request["project_id"] != project_id or project_id != DOT6_PROJECT_ID
+        or request["mission_id"] != mission_id or mission_id != DOT6_MISSION_ID
+        or not root.is_absolute() or not requested_root.is_absolute()
+        or requested_root.resolve(strict=True) != root.resolve(strict=True)
+        or _FULL_GIT_COMMIT.fullmatch(release) is None or _read_owner_release_commit() != release):
+        raise ValueError("owner content storage maintenance differs from its selected owner")
+    commit = request["expected_project_commit"]
+    if type(commit) is not int or commit < 1 or type(request["compact"]) is not bool:
+        raise ValueError("owner content storage maintenance requires an exact positive project commit and Boolean compaction selector")
+    for name in ("expected_root_digest", "expected_canonical_authority_digest"):
+        if not isinstance(request[name], str) or re.fullmatch(r"[0-9a-f]{64}", request[name]) is None:
+            raise ValueError(f"request.{name} must be one lowercase SHA-256")
+    # The Store owns the checkpoint-source lock, no-writer check, exact logical
+    # cut and resumable physical batches. Opening a Mission or claiming a writer
+    # here would change that maintenance boundary.
+    store = WorkspaceStore(WorkspacePaths.from_root(root), project_id)
+    return store.maintain_owner_content_storage(
+        expected_project_commit=commit,
+        expected_root_digest=request["expected_root_digest"],
+        expected_canonical_authority_digest=request["expected_canonical_authority_digest"],
+        compact=request["compact"],
+    ).to_mapping()
+
+
 def _run_owner_scientific_context_revision(
     arguments: argparse.Namespace, options: Mapping[str, str | None],
 ) -> Mapping[str, Any]:
@@ -4579,6 +4623,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             data = _run_owner_scientific_context_initialization(arguments, options)
         elif verb == "owner-revise-scientific-context":
             data = _run_owner_scientific_context_revision(arguments, options)
+        elif verb == "owner-maintain-owner-content-storage":
+            data = _run_owner_content_storage_maintenance(arguments, options)
         elif verb == "owner-bind-scientific-context":
             data = _run_owner_scientific_context_binding(arguments, options)
         elif verb == "owner-reauthorize-mission":
@@ -4630,6 +4676,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         emit(payload)
         return 0
+    except OwnerContentStorageMaintenanceError as exc:
+        # Only the typed physical progress is public. The original exception
+        # may contain private SQLite data and is never serialized or printed.
+        emit(_result(
+            status="error", verb=verb,
+            summary="Owner content storage maintenance did not complete; committed physical batches may remain.",
+            data=exc.report.to_mapping(),
+            errors=[{"code": exc.code, "message": "Inspect the exact physical progress before a same-cut resume; no automatic retry occurred."}],
+        ))
+        return 1
     except CheckpointCommittedSourceHandoffError as exc:
         checkpoint = deep_thaw(exc.checkpoint)
         payload = _result(

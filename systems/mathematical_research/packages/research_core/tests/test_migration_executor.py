@@ -3712,7 +3712,7 @@ class OfflineMigrationExecutorTests(unittest.TestCase):
             ).fetchone()
         self.assertEqual(after_rows, before_rows)
         self.assertIn("resolution_requirement", after_sql)
-        self.assertEqual(tuple(metadata), (3, APPLICATION_VERSION))
+        self.assertEqual(tuple(metadata), (3, LEGACY_MISSION_RUNTIME_APPLICATION_VERSION))
         self.assertEqual((backup.path / "workspace.sqlite3").read_bytes(), source_before)
         self._assert_no_effect_state(result.artifact)
 

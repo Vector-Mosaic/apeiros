@@ -23,6 +23,7 @@ from types import MappingProxyType, SimpleNamespace
 from . import owner_content_index as index_module
 from .json_support import canonical_json_bytes
 from .observability import report_preparation_progress
+from .owner_content_storage import decode_page_bytes, encode_page_bytes
 
 _SOURCE_FIELDS = ("reference", "payload_digest", "origin_commit", "source_origin_commit", "metadata")
 
@@ -56,7 +57,7 @@ class PageObjectStore:
     """Connection-bound immutable object persistence; schema remains caller-owned."""
 
     def __init__(self, connection, *, profile_sha256, integrity_error, table,
-                 digest_column, kind_column, body_column, domain):
+                 digest_column, kind_column, body_column, domain, compressed_storage=False):
         names = (table, digest_column, kind_column, body_column)
         if any(type(name) is not str or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is None for name in names):
             raise ValueError("invalid owner content object SQL identifier")
@@ -64,7 +65,10 @@ class PageObjectStore:
             raise ValueError("invalid owner content object profile/domain")
         if not callable(integrity_error):
             raise TypeError("integrity_error must be callable")
+        if type(compressed_storage) is not bool:
+            raise TypeError("compressed_storage must be boolean")
         self.connection = connection
+        self.compressed_storage = compressed_storage
         self.profile_sha256, self.integrity_error, self._DOMAIN = profile_sha256, integrity_error, domain
         self.node_reads = self.nodes_written = 0
         self._insert_sql = f"INSERT INTO {table} ({digest_column},{kind_column},{body_column}) VALUES (?,?,?) ON CONFLICT DO NOTHING"
@@ -73,12 +77,21 @@ class PageObjectStore:
     def _persist(self, digest, kind, raw):
         if self.connection is None:
             raise self.integrity_error("owner content pages: persistence requires a connection")
-        inserted = self.connection.execute(self._insert_sql, (digest, kind, raw.decode("utf-8"))).rowcount
+        stored = encode_page_bytes(raw, compressed=self.compressed_storage)
+        inserted = self.connection.execute(self._insert_sql, (digest, kind, stored)).rowcount
         self.nodes_written += int(bool(inserted))
         if not inserted:
             previous = self.connection.execute(self._select_sql, (digest,)).fetchone()
-            if previous is None or tuple(previous) != (kind, raw.decode("utf-8")):
+            if previous is None or previous[0] != kind or self._stored_bytes(previous[1]) != raw:
                 raise self.integrity_error("owner content pages: persisted object collision")
+
+    def _stored_bytes(self, value):
+        try:
+            if not self.compressed_storage and type(value) is not str:
+                raise ValueError("compressed object requires its admitted storage generation")
+            return decode_page_bytes(value)
+        except (TypeError, ValueError, UnicodeError) as exc:
+            raise self.integrity_error("owner content pages: invalid object storage") from exc
 
     def _store(self, kind, **payload):
         body = {"domain": self._DOMAIN, "profile": self.profile_sha256, "kind": kind, **payload}
@@ -97,13 +110,15 @@ class PageObjectStore:
         row = self.connection.execute(self._select_sql, (digest,)).fetchone()
         if row is None:
             raise self.integrity_error("owner content pages: referenced object is absent")
+        stored_raw = self._stored_bytes(row[1])
         try:
-            body = index_module.loads_strict_json_object(row[1])
+            text = row[1] if type(row[1]) is str else stored_raw.decode("utf-8")
+            body = index_module.loads_strict_json_object(text)
             raw = _native_json_bytes(body)
         except (ValueError, TypeError, UnicodeError) as exc:
             raise self.integrity_error("owner content pages: invalid object JSON") from exc
         if (row[0] != kind or body.get("kind") != kind or body.get("domain") != self._DOMAIN
-                or body.get("profile") != self.profile_sha256 or raw.decode("utf-8") != row[1]
+                or body.get("profile") != self.profile_sha256 or raw != stored_raw
                 or hashlib.sha256(raw).hexdigest() != digest):
             raise self.integrity_error("owner content pages: object authentication failed")
         return body, len(raw)
@@ -115,8 +130,8 @@ class PageTree:
 
     The caller owns schema, transaction, profile and source authorization.
     Bootstrap spills whole-history ordering; individual sources/maps/vectors
-    and explicit deltas can still materialize. Cache charges are encoded
-    physical plus expanded views, not a bound on transient Python RSS.
+    and explicit deltas can still materialize. Cache charges are uncompressed
+    canonical plus expanded views, not a bound on transient Python RSS.
     """
 
     _OVERFLOW = ("overflow",)
@@ -732,6 +747,11 @@ class PageTree:
         raw = canonical_json_bytes(exact)
         if len(raw) <= self.page_bytes // 3:
             return None
+        compact = self._run_length_position_payload(positions, raw)
+        return (exact, raw) if compact is None else compact
+
+    @staticmethod
+    def _run_length_position_payload(positions, exact_raw, *, serialize=canonical_json_bytes):
         if positions:
             runs = []
             for previous, position in pairwise(positions):
@@ -741,18 +761,20 @@ class PageTree:
                 else:
                     runs.append([gap, 1])
             compact = {"first": positions[0], "count": len(positions), "gaps": runs}
-            encoded = canonical_json_bytes(compact)
+            encoded = serialize(compact)
             # This compares complete vector payloads, not envelopes, graph
             # shape or total storage. Equality deliberately retains exact.
-            if len(encoded) < len(raw):
+            if len(encoded) < len(exact_raw):
                 return compact, encoded
-        return exact, raw
+        return None
 
     @staticmethod
     def _expand_position_runs(first, runs):
         positions = [first]
         for gap, count in runs:
-            positions.extend(first + gap * ordinal for ordinal in range(1, count + 1))
+            # The sole reader caller has checked positive integer gaps/counts
+            # and the complete field extent before materializing positions.
+            positions.extend(range(first + gap, first + gap * (count + 1), gap))
             first += gap * count
         return positions
 
@@ -932,6 +954,40 @@ class OccurrenceIndex(PageTree):
 
     def _scope(self, name):
         return () if name == "ordinary" else self._ROOT + (name,)
+
+    def _occurrence_position_payload(self, positions, *, previous=None,
+                                     directory=None, field_length=None):
+        """Choose the existing inline codec without rewriting equal old facts.
+
+        Ordinary Posting factoring keeps its oversized-vector threshold. An
+        occurrence map can already hold either exact or run-length positions
+        inline, so only newly added/changed facts need the smaller payload.
+        """
+        exact = {"positions": positions}
+        if previous is not None and _same_json(previous, exact):
+            return previous
+        candidate = exact
+        # Tiny vectors cannot justify deriving/serializing runs on the common
+        # singleton path. Their existing compact interpretation still survives.
+        if len(positions) >= 8:
+            # Both payloads contain only this derivation's native int lists;
+            # general domain-container normalization would repeat that work.
+            compact = self._run_length_position_payload(positions, _native_json_bytes(exact),
+                                                        serialize=_native_json_bytes)
+            if compact is not None:
+                candidate = compact[0]
+        if candidate is not exact and previous is not None and _same_json(previous, candidate):
+            return previous
+        if (candidate is exact and isinstance(previous, dict)
+                and set(previous) == {"first", "count", "gaps"}
+                and type(previous["count"]) is int and previous["count"] == len(positions)
+                and positions and type(previous["first"]) is int and previous["first"] == positions[0]):
+            # Only a differently represented candidate with matching count and
+            # first offset needs expansion; ordinary unchanged maps do not.
+            decoded = self._vector_positions(previous, directory, field_length)
+            if _same_json(decoded, positions):
+                return previous
+        return candidate
 
     def _value_references(self, scope, key, value):
         if scope == self._ROOT:
@@ -1208,9 +1264,8 @@ class OccurrenceIndex(PageTree):
                             for gram, absolute in grams.items():
                                 index_module._validate_directory_key(("lexical", owner[0], owner[1],
                                     "current_at_cut" if current else "retained_history", owner[2], owner[3], field, gram))
-                                payload = self._position_payload(absolute)
-                                facts[(field, gram)] = {"positions": absolute} if payload is None else payload[0]
-                            absolute = payload = None
+                                facts[(field, gram)] = self._occurrence_position_payload(absolute)
+                            absolute = None
                             del grams
                         count = (len(facts) + 1) * (current + retained)
                         self.bootstrap_buffers["source_groups"] += 1
@@ -1237,7 +1292,7 @@ class OccurrenceIndex(PageTree):
                                 role_counts["events"] += self._bootstrap_row("events", self._scope("events"),
                                     owner[:4] + (field, gram, owner[4], identity[-1]), {"present": (field, gram) in facts})
                             prior_presence = set(facts)
-                        del source_value, fields, lengths, facts, absolute, payload, binding
+                        del source_value, fields, lengths, facts, absolute, binding
                         report_preparation_progress("index_occurrence_build", self.bootstrap_buffers["source_groups"], source_groups)
                     # Ordinary inventory/presence uses the same physical
                     # directory/posting codec, exact keys and source factoring.
@@ -1412,16 +1467,6 @@ class OccurrenceIndex(PageTree):
                     source_digest = self._factor({**chosen.source, "positions": [], "field_length": None})["source"]
                     facts, lengths = {}, {}
                     owner = identity[:-1]
-                    for field, length, grams in index_module._field_gram_positions(chosen.fields):
-                        if grams:
-                            lengths[field] = length
-                        for gram, absolute in grams.items():
-                            index_module._validate_directory_key(("lexical", owner[0], owner[1],
-                                "current_at_cut" if flags["current"] else "retained_history", owner[2], owner[3], field, gram))
-                            payload = self._position_payload(absolute)
-                            facts[(field, gram)] = {"positions": absolute} if payload is None else payload[0]
-                        absolute = payload = None
-                        del grams
                     previous = self._map_values(old, owner)
                     # Reuse an adjacent actual occurrence's owner-local map for
                     # a new revision. No revision-number arithmetic or free map.
@@ -1435,6 +1480,17 @@ class OccurrenceIndex(PageTree):
                             anchor = neighbor[1]
                             self._binding(anchor, neighbor[0])
                             previous = self._map_values(anchor, owner)
+                    for field, length, grams in index_module._field_gram_positions(chosen.fields):
+                        if grams:
+                            lengths[field] = length
+                        for gram, absolute in grams.items():
+                            directory = ("lexical", owner[0], owner[1],
+                                "current_at_cut" if flags["current"] else "retained_history", owner[2], owner[3], field, gram)
+                            index_module._validate_directory_key(directory)
+                            facts[(field, gram)] = self._occurrence_position_payload(absolute,
+                                previous=previous.get((field, gram)), directory=directory, field_length=length)
+                        absolute = None
+                        del grams
                     map_root = self._tree(self._map_scope(owner), []) if anchor is None else anchor["map"]
                     delta = {key: (previous.get(key), facts.get(key)) for key in previous.keys() | facts.keys()
                              if previous.get(key) != facts.get(key)}

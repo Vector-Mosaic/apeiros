@@ -56,8 +56,8 @@ from .observability import (
 )
 from .research_model import deep_freeze, deep_thaw
 from .workspace_schema import (
-    APPLICATION_VERSION,
     is_direct_mission_generation,
+    is_supported_application_version,
     load_migrations,
     open_immutable_snapshot_connection,
     open_snapshot_connection,
@@ -2178,7 +2178,7 @@ class InstalledCurrentBackupReport:
 def _is_current_takeover_contract(manifest: BackupManifest) -> bool:
     store = manifest.store
     return (
-        store.application_version == APPLICATION_VERSION
+        is_supported_application_version(store.application_version)
         and is_direct_mission_generation(
             store.schema_version, store.root_digest_version, store.operating_mode,
         )
@@ -11832,7 +11832,7 @@ def _unseal_restored_for_takeover(
             metadata is None
             or int(connection.execute("PRAGMA user_version").fetchone()[0])
             != int(metadata["schema_version"])
-            or str(metadata["application_version"]) != APPLICATION_VERSION
+            or not is_supported_application_version(str(metadata["application_version"]))
             or not is_direct_mission_generation(
                 int(metadata["schema_version"]), int(metadata["root_digest_version"]),
                 str(metadata["operating_mode"]),

@@ -32,14 +32,17 @@ from research_core.workspace_recovery import (  # noqa: E402
 )
 from research_core.workspace_schema import (  # noqa: E402
     APPLICATION_VERSION,
+    LEGACY_MISSION_RUNTIME_APPLICATION_VERSION,
     WorkspaceSchemaError,
     _connect_workspace,
     _iter_statements,
     canonical_payload,
     is_current_store_generation,
     is_direct_mission_generation,
+    is_supported_application_version,
     load_migrations,
     open_snapshot_connection,
+    owner_content_compressed_storage,
     registered_schema_contract,
     verify_schema,
     verify_schema_contract,
@@ -47,8 +50,10 @@ from research_core.workspace_schema import (  # noqa: E402
 from research_core import workspace_store as store_module  # noqa: E402
 from research_core import migration_executor as migration_executor_module  # noqa: E402
 from research_core import owner_content_access as content_access_module  # noqa: E402
+from research_core import owner_content_storage as content_storage_module  # noqa: E402
 from research_core.workspace_store import WorkspaceStore  # noqa: E402
 import test_workspace_recovery as recovery_fixture  # noqa: E402
+import test_workspace_store_successor_writes as successor_fixture  # noqa: E402
 from test_workspace_schema10_migration import initialize_schema9_fixture  # noqa: E402
 
 
@@ -109,12 +114,163 @@ def initialize_schema10_fixture(paths, *, project_id, canonical_snapshot, actor,
 
 class Schema12ContractTests(unittest.TestCase):
     def test_generation_selection_keeps_exact_retained_contracts(self):
+        self.assertEqual(APPLICATION_VERSION, "research-workspace-mission-runtime-v2")
+        self.assertTrue(is_supported_application_version(APPLICATION_VERSION))
+        self.assertTrue(owner_content_compressed_storage(APPLICATION_VERSION))
+        self.assertTrue(
+            is_supported_application_version(LEGACY_MISSION_RUNTIME_APPLICATION_VERSION)
+        )
+        self.assertFalse(
+            owner_content_compressed_storage(LEGACY_MISSION_RUNTIME_APPLICATION_VERSION)
+        )
+        for unsupported in ("", "research-workspace-mission-runtime-v3"):
+            with self.subTest(application_version=unsupported):
+                self.assertFalse(is_supported_application_version(unsupported))
+                with self.assertRaises(WorkspaceSchemaError):
+                    owner_content_compressed_storage(unsupported)
         self.assertTrue(is_current_store_generation(12, 6, "mission_runtime"))
         for schema, root in ((9, 5), (10, 6)):
             self.assertFalse(is_current_store_generation(schema, root, "mission_runtime"))
             self.assertTrue(is_direct_mission_generation(schema, root, "mission_runtime"))
         for schema, root in ((9, 6), (10, 5), (11, 6), (12, 5), (13, 6)):
             self.assertFalse(is_direct_mission_generation(schema, root, "mission_runtime"))
+
+        # Use the real small writer fixture to retain old and current roots.
+        # Physical storage admission must not become a semantic reindex.
+        fixture = successor_fixture.SuccessorWorkspaceWriterTests(methodName="runTest")
+        self.addCleanup(fixture.doCleanups)
+        with patch.object(store_module, "APPLICATION_VERSION", LEGACY_MISSION_RUNTIME_APPLICATION_VERSION):
+            fixture.setUp()
+        fixture._commit_context(
+            context_id="context.storage", payload={"purpose": "old-storage-phrase"},
+            command_id="storage.create", expected_revision=None, expected_digest=None,
+        )
+        first_head = fixture.store.read_context_revision("context.storage")
+        old_cut = int(fixture.store.read_metadata()["current_project_commit"])
+        fixture._commit_context(
+            context_id="context.storage", payload={"purpose": "new-storage-phrase"},
+            command_id="storage.update", expected_revision=int(first_head["revision"]),
+            expected_digest=str(first_head["payload_digest"]),
+        )
+        metadata = fixture.store.read_metadata()
+        request = {
+            "expected_project_commit": int(metadata["current_project_commit"]),
+            "expected_root_digest": str(metadata["current_root_digest"]),
+            "expected_canonical_authority_digest": str(metadata["canonical_authority_digest"]),
+        }
+        with self.assertRaises(store_module.OwnerContentStorageMaintenanceError) as active:
+            fixture.store.maintain_owner_content_storage(**request, compact=False)
+        self.assertEqual(active.exception.report.phase, "admission")
+        self.assertFalse(active.exception.report.cut_preserved)
+        self.assertEqual(active.exception.report.converted_rows, 0)
+        self.assertEqual(fixture.store.read_metadata(), metadata)
+        fixture.store.release_writer(fixture.lease, **request, lifecycle="quiesced")
+        baseline_metadata = fixture.store.read_metadata()
+
+        def logical_state(store):
+            with store.snapshot_connection() as connection:
+                pages = {
+                    (row[0], row[1]): content_storage_module.decode_page_bytes(row[2])
+                    for row in connection.execute(
+                        "SELECT node_digest,node_kind,node_json FROM owner_content_index_node"
+                    )
+                }
+                commits = tuple(tuple(row) for row in connection.execute(
+                    "SELECT * FROM project_commit ORDER BY commit_no"
+                ))
+                journals = tuple(tuple(row) for row in connection.execute(
+                    "SELECT project_commit_no,digest_sha256,owner_content_index_json "
+                    "FROM transition_journal ORDER BY sequence_no"
+                ))
+                contexts = tuple(tuple(row) for row in connection.execute(
+                    "SELECT * FROM context_revision ORDER BY object_id,revision"
+                ))
+            return pages, commits, journals, contexts
+
+        def queries(store):
+            with store.direct_recovery_read_scope():
+                return tuple(store.read_owner_content_search_page(
+                    mission_id=fixture.mission_id, projection_variant="root",
+                    kinds=("context",), fields=("content",), query=phrase,
+                    source_project_commit=cut, revision_scope=scope,
+                ) for cut, scope, phrase in (
+                    (old_cut, "current_at_cut", "old-storage-phrase"),
+                    (request["expected_project_commit"], "current_at_cut", "old-storage-phrase"),
+                    (request["expected_project_commit"], "current_at_cut", "new-storage-phrase"),
+                    (request["expected_project_commit"], "retained_history", "old-storage-phrase"),
+                ))
+
+        before_state, before_queries = logical_state(fixture.store), queries(fixture.store)
+        self.assertEqual(
+            tuple(tuple(item["reference"]["revision"] for item in page["items"])
+                  for page in before_queries), ((1,), (), (2,), (1,)),
+        )
+        real_encode = content_storage_module.encode_page_bytes
+        compressed_once = False
+
+        def interrupt_after_acknowledged_page(raw, *, compressed):
+            nonlocal compressed_once
+            if compressed_once:
+                raise RuntimeError("fixture interrupted physical conversion")
+            encoded = real_encode(raw, compressed=compressed)
+            compressed_once = type(encoded) is bytes
+            return encoded
+
+        # One real compressed row commits, then the next batch rolls back.
+        # A mixed v2 Store must remain truthful and ordinarily readable.
+        with patch.object(content_storage_module, "encode_page_bytes", interrupt_after_acknowledged_page), \
+                patch.object(fixture.store, "_verify_current_boundary", side_effect=AssertionError("no delta audit")), \
+                patch.object(fixture.store, "_verify_native_root6_retrieval_boundary",
+                             wraps=fixture.store._verify_native_root6_retrieval_boundary) as boundary:
+            with self.assertRaises(store_module.OwnerContentStorageMaintenanceError) as partial:
+                fixture.store.maintain_owner_content_storage(**request, compact=False, batch_rows=1)
+        self.assertEqual(boundary.call_count, 1)
+        partial_report = partial.exception.report
+        self.assertEqual(partial_report.phase, "conversion")
+        self.assertEqual(partial_report.effect_state, "known")
+        self.assertFalse(partial_report.conversion_complete)
+        self.assertTrue(partial_report.cut_preserved)
+        self.assertEqual(partial_report.converted_rows, 1)
+        self.assertGreaterEqual(partial_report.committed_batches, 1)
+        self.assertGreater(partial_report.source_bytes, partial_report.stored_bytes)
+        self.assertEqual(fixture.store.read_metadata()["application_version"], APPLICATION_VERSION)
+        with fixture.store.snapshot_connection() as connection:
+            self.assertIsNotNone(connection.execute(
+                "SELECT 1 FROM owner_content_index_node WHERE typeof(node_json)='text' LIMIT 1"
+            ).fetchone())
+            self.assertIsNotNone(connection.execute(
+                "SELECT 1 FROM owner_content_index_node WHERE typeof(node_json)='blob' LIMIT 1"
+            ).fetchone())
+        self.assertEqual(logical_state(fixture.store), before_state)
+        self.assertEqual(queries(fixture.store), before_queries)
+
+        with patch.object(fixture.store, "_verify_current_boundary", side_effect=AssertionError("no delta audit")), \
+                patch.object(content_access_module, "verify_owner_content_relation", side_effect=AssertionError("no source audit")), \
+                patch.object(fixture.store, "_verify_native_root6_retrieval_boundary",
+                             wraps=fixture.store._verify_native_root6_retrieval_boundary) as boundary:
+            complete = fixture.store.maintain_owner_content_storage(**request, compact=True, batch_rows=64)
+        self.assertEqual(boundary.call_count, 1)
+        self.assertEqual(complete.phase, "complete")
+        self.assertTrue(complete.conversion_complete)
+        self.assertTrue(complete.cut_preserved)
+        self.assertEqual(complete.effect_state, "known")
+        self.assertEqual(complete.compaction_status, "complete")
+        self.assertEqual(complete.current_application_version, APPLICATION_VERSION)
+        self.assertGreater(complete.converted_rows, 0)
+        self.assertGreater(complete.source_bytes, complete.stored_bytes)
+        self.assertGreater(complete.database_bytes_before, 0)
+        self.assertGreater(complete.database_bytes_after, 0)
+        after_metadata = fixture.store.read_metadata()
+        self.assertEqual(
+            {key: value for key, value in after_metadata.items() if key != "application_version"},
+            {key: value for key, value in baseline_metadata.items() if key != "application_version"},
+        )
+        reopened = WorkspaceStore.open(fixture.store.paths, expected_project_id=fixture.store.project_id)
+        self.assertEqual(logical_state(reopened), before_state)
+        self.assertEqual(queries(reopened), before_queries)
+        repeated = reopened.maintain_owner_content_storage(**request, compact=False)
+        self.assertEqual((repeated.converted_rows, repeated.source_bytes, repeated.stored_bytes), (0, 0, 0))
+        self.assertEqual(repeated.compaction_status, "not_requested")
 
     def test_schema10_migration_bytes_and_contract_remain_distinct(self):
         self.assertEqual(

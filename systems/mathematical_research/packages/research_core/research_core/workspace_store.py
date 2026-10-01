@@ -17,7 +17,7 @@ import sqlite3
 import stat
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -128,8 +128,10 @@ from .workspace_schema import (
     connection_profile,
     is_direct_mission_generation,
     is_current_store_generation,
+    is_supported_application_version,
     load_migrations,
     migration_set_digest,
+    owner_content_compressed_storage,
     open_snapshot_connection,
     schema_object_digest,
     verify_schema_contract,
@@ -240,6 +242,16 @@ class WorkspaceIntegrityError(WorkspaceStoreError):
 
 class OwnerContentIndexUnavailableError(WorkspaceStoreError):
     """Indexed discovery requires an explicitly introduced, authenticated index."""
+
+
+class OwnerContentStorageMaintenanceError(WorkspaceStoreError):
+    """Physical maintenance failed; earlier acknowledged batches may remain."""
+
+    def __init__(self, *, report: "OwnerContentStorageMaintenanceReport", cause: Exception) -> None:
+        super().__init__("owner-content storage maintenance did not complete")
+        self.code = "owner_content_storage_maintenance_failed"
+        self.report = report
+        self.original_error = cause
 
 
 class CommittedCommandAcknowledgementError(WorkspaceStoreError):
@@ -1713,6 +1725,44 @@ class WorkspaceBackupReport:
     backup_sha256: str
     byte_length: int
     created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class OwnerContentStorageMaintenanceReport:
+    """Request-bound cut and this invocation's acknowledged physical effects.
+
+    A null/false cut_preserved does not authenticate the echoed requested cut.
+    Counts exclude rolled-back or unacknowledged batches. An unknown effect
+    requires reconciliation, not an automatic retry or a claim of no effects.
+    """
+
+    project_id: str
+    root_identity: str
+    project_commit: int
+    root_digest: str
+    canonical_authority_digest: str
+    transition_head_digest: str | None = None
+    source_application_version: str | None = None
+    current_application_version: str | None = None
+    max_node_rowid: int | None = None
+    inspected_text_rows: int = 0
+    converted_rows: int = 0
+    committed_batches: int = 0
+    source_bytes: int = 0
+    stored_bytes: int = 0
+    conversion_complete: bool = False
+    compaction_status: str = "not_requested"
+    phase: str = "admission"
+    effect_state: str = "known"
+    database_bytes_before: int | None = None
+    database_bytes_after: int | None = None
+    cut_preserved: bool | None = None
+
+    def to_mapping(self) -> Mapping[str, Any]:
+        return MappingProxyType({
+            "schema_version": "mathematical_research.owner_content_storage_maintenance.v1",
+            **asdict(self),
+        })
 
 
 @dataclass(frozen=True, slots=True)
@@ -4239,6 +4289,7 @@ def _current_mission_unresolved_owner_facts_from_connection(
         index = OwnerContentIndex(
             connection, PROFILE_SHA256, binding["owner_content_index"],
             integrity_error=WorkspaceIntegrityError,
+            compressed_storage=owner_content_compressed_storage(str(metadata["application_version"])),
         )
         selected: dict[tuple[str, str], tuple[Any, set[str]]] = {}
         for kind, fields in _DIRECT_CHECKPOINT_UNRESOLVED_FIELDS.items():
@@ -9253,6 +9304,7 @@ def _schema12_typed_source_inventory(
     index = OwnerContentIndex(
         connection, PROFILE_SHA256, bindings.owner_content_index,
         integrity_error=WorkspaceIntegrityError,
+        compressed_storage=owner_content_compressed_storage(str(metadata["application_version"])),
     )
     return index, inventory_directory_key(
         project_id, mission_id, "retained_history", "root", object_id.kind.value,
@@ -19540,7 +19592,7 @@ def _apply_schema_root_transition(
         "transition_head_digest = ?, root_digest_version = ?, updated_at = ? "
         "WHERE singleton = 1",
         (
-            APPLICATION_VERSION,
+            APPLICATION_VERSION if target_schema >= 9 else LEGACY_MISSION_RUNTIME_APPLICATION_VERSION,
             target_schema,
             commit_no,
             root_digest,
@@ -27173,6 +27225,7 @@ class WorkspaceStore:
                     empty_index = OwnerContentIndex(
                         connection, PROFILE_SHA256,
                         integrity_error=WorkspaceIntegrityError,
+                        compressed_storage=owner_content_compressed_storage(APPLICATION_VERSION),
                     ).bootstrap(())
                     if empty_index != _empty_owner_content_descriptor():
                         raise WorkspaceIntegrityError(
@@ -27347,7 +27400,7 @@ class WorkspaceStore:
                 int(metadata["schema_version"]) not in {10, 12}
                 or int(metadata["root_digest_version"]) != 6
                 or str(metadata["operating_mode"]) != "mission_runtime"
-                or str(metadata["application_version"]) != APPLICATION_VERSION
+                or not is_supported_application_version(str(metadata["application_version"]))
                 or str(metadata["project_id"]) != self.project_id
                 or str(metadata["root_identity"]) != self.paths.root_identity
                 or str(metadata["lifecycle"]) not in {
@@ -28144,7 +28197,7 @@ class WorkspaceStore:
                 or int(metadata["schema_version"]) != schema.schema_version
                 or int(metadata["root_digest_version"]) != 6
                 or str(metadata["operating_mode"]) != "mission_runtime"
-                or str(metadata["application_version"]) != APPLICATION_VERSION
+                or not is_supported_application_version(str(metadata["application_version"]))
                 or str(metadata["project_id"]) != self.project_id
                 or str(metadata["root_identity"]) != self.paths.root_identity
                 or str(metadata["lifecycle"])
@@ -30352,6 +30405,196 @@ class WorkspaceStore:
                 else "checkpoint_source_lock_unsafe"
             )
             raise CheckpointSourceError(code, str(exc)) from exc
+
+    def maintain_owner_content_storage(
+        self,
+        *,
+        expected_project_commit: int,
+        expected_root_digest: str,
+        expected_canonical_authority_digest: str,
+        compact: bool = True,
+        batch_rows: int = 256,
+    ) -> OwnerContentStorageMaintenanceReport:
+        """Losslessly encode existing pages at one stopped schema12/root6 cut.
+
+        The caller owns Host/process containment and recovery protection. This
+        method owns Store exclusion, exact-cut admission and physical effects.
+        It changes only the app capability marker and existing page bodies;
+        it never claims a writer, rebuilds an index or changes a logical root.
+
+        A successful first batch commits v2 with its writes. Later failures
+        retain that truthful marker and earlier batches; replay visits remaining
+        plaintext rows, including harmless incompressible ones. Compaction is a
+        separate optional phase. Counts describe this invocation, not history.
+        """
+        from .owner_content_storage import decode_page_bytes, encode_page_bytes
+
+        if (type(expected_project_commit) is not int or expected_project_commit < 0
+                or any(type(value) is not str or re.fullmatch(r"[0-9a-f]{64}", value) is None
+                       for value in (expected_root_digest, expected_canonical_authority_digest))
+                or type(compact) is not bool
+                or type(batch_rows) is not int or not 1 <= batch_rows <= 4096):
+            raise ValueError("invalid owner-content storage maintenance request")
+        report = OwnerContentStorageMaintenanceReport(
+            project_id=self.project_id, root_identity=self.paths.root_identity,
+            project_commit=expected_project_commit, root_digest=expected_root_digest,
+            canonical_authority_digest=expected_canonical_authority_digest,
+            compaction_status="pending" if compact else "not_requested",
+        )
+        baseline: dict[str, Any] | None = None
+
+        def require_stopped_cut(connection: sqlite3.Connection) -> sqlite3.Row:
+            nonlocal report
+            metadata = self._metadata(connection)
+            try:
+                _expected_state(
+                    metadata, expected_project_commit=expected_project_commit,
+                    expected_root_digest=expected_root_digest,
+                    expected_canonical_authority_digest=expected_canonical_authority_digest,
+                )
+                if (int(metadata["schema_version"]) != 12
+                        or int(metadata["root_digest_version"]) != 6
+                        or str(metadata["operating_mode"]) != "mission_runtime"
+                        or str(metadata["project_id"]) != self.project_id
+                        or str(metadata["root_identity"]) != self.paths.root_identity
+                        or metadata["current_writer_epoch"] is not None
+                        or str(metadata["lifecycle"]) not in {"offline", "quiesced"}
+                        or not is_supported_application_version(str(metadata["application_version"]))
+                        or connection.execute(
+                            "SELECT 1 FROM writer_epoch WHERE project_id=? "
+                            "AND lifecycle IN ('active','draining') LIMIT 1", (self.project_id,),
+                        ).fetchone() is not None):
+                    raise WorkspaceIntegrityError("storage maintenance requires a stopped current Store")
+                if baseline is not None and (
+                    any(metadata[key] != value for key, value in baseline.items()
+                        if key != "application_version")
+                    or str(metadata["application_version"]) != report.current_application_version
+                ):
+                    raise WorkspaceIntegrityError("storage maintenance cut changed under exclusion")
+            except Exception:
+                report = replace(report, cut_preserved=False)
+                raise
+            return metadata
+
+        def rollback_batch(connection: sqlite3.Connection) -> None:
+            nonlocal report
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+                report = replace(report, effect_state="known")
+            elif report.effect_state == "unknown":
+                report = replace(report, current_application_version=None, cut_preserved=None)
+
+        try:
+            if (self._checkpoint_write_connection.get() is not None
+                    or self._direct_recovery_read_connection.get() is not None):
+                raise WorkspaceIntegrityError("storage maintenance cannot overlap a held Store scope")
+            if os.path.lexists(self.paths.root / "manifest.json"):
+                raise WorkspaceIntegrityError("storage maintenance cannot rewrite a receipted BackupSet")
+            with self._checkpoint_source_operation():
+                database_stat = self.paths.database.lstat()
+                if not stat.S_ISREG(database_stat.st_mode) or database_stat.st_nlink != 1:
+                    raise WorkspaceIntegrityError("storage maintenance requires one unaliased regular database")
+                report = replace(report, database_bytes_before=database_stat.st_size)
+                with self._connection() as connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    try:
+                        metadata = require_stopped_cut(connection)
+                        # Authenticate the current envelope once, without replaying
+                        # its potentially large delta for every physical batch.
+                        self._verify_native_root6_retrieval_boundary(connection, metadata)
+                        baseline = dict(metadata)
+                        report = replace(
+                            report, cut_preserved=True,
+                            transition_head_digest=metadata["transition_head_digest"],
+                            source_application_version=str(metadata["application_version"]),
+                            current_application_version=str(metadata["application_version"]),
+                            max_node_rowid=int(connection.execute(
+                                "SELECT COALESCE(MAX(rowid),0) FROM owner_content_index_node"
+                            ).fetchone()[0]),
+                        )
+                        connection.execute("ROLLBACK")
+                    except Exception:
+                        rollback_batch(connection)
+                        raise
+                    report = replace(report, phase="conversion")
+                    cursor = 0
+                    while True:
+                        connection.execute("BEGIN IMMEDIATE")
+                        try:
+                            require_stopped_cut(connection)
+                            rows = connection.execute(
+                                "SELECT rowid,node_digest,node_json FROM owner_content_index_node "
+                                "WHERE rowid>? AND rowid<=? AND typeof(node_json)='text' "
+                                "ORDER BY rowid LIMIT ?", (cursor, report.max_node_rowid, batch_rows),
+                            ).fetchall()
+                            if not rows and report.current_application_version == APPLICATION_VERSION:
+                                connection.execute("ROLLBACK")
+                                break
+                            converted = source_bytes = stored_bytes = 0
+                            for row in rows:
+                                raw = row["node_json"].encode("utf-8")
+                                if hashlib.sha256(raw).hexdigest() != row["node_digest"]:
+                                    raise WorkspaceIntegrityError("storage page preimage differs from its digest")
+                                packed = encode_page_bytes(raw, compressed=True)
+                                if decode_page_bytes(packed) != raw:
+                                    raise WorkspaceIntegrityError("storage codec did not preserve exact page bytes")
+                                if type(packed) is bytes:
+                                    changed = connection.execute(
+                                        "UPDATE owner_content_index_node SET node_json=? "
+                                        "WHERE rowid=? AND node_digest=? AND typeof(node_json)='text'",
+                                        (packed, row["rowid"], row["node_digest"]),
+                                    ).rowcount
+                                    if changed != 1:
+                                        raise WorkspaceIntegrityError("storage page preimage changed during conversion")
+                                    converted += 1
+                                    source_bytes += len(raw)
+                                    stored_bytes += len(packed)
+                            connection.execute(
+                                "UPDATE workspace_metadata SET application_version=? WHERE singleton=1",
+                                (APPLICATION_VERSION,),
+                            )
+                            report = replace(report, effect_state="unknown")
+                            connection.execute("COMMIT")
+                            report = replace(
+                                report, effect_state="known", current_application_version=APPLICATION_VERSION,
+                                inspected_text_rows=report.inspected_text_rows + len(rows),
+                                converted_rows=report.converted_rows + converted,
+                                committed_batches=report.committed_batches + 1,
+                                source_bytes=report.source_bytes + source_bytes,
+                                stored_bytes=report.stored_bytes + stored_bytes,
+                            )
+                            if not rows:
+                                break
+                            cursor = int(rows[-1]["rowid"])
+                        except Exception:
+                            rollback_batch(connection)
+                            raise
+                    require_stopped_cut(connection)
+                    report = replace(report, conversion_complete=True)
+                    if compact:
+                        report = replace(report, phase="compaction")
+                        # Keep the source/writer exclusion through SQLite's own
+                        # physical transaction. WAL completion is not an audit.
+                        checkpoint = tuple(connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone())
+                        if checkpoint != (0, 0, 0):
+                            raise WorkspaceIntegrityError("storage compaction could not drain the WAL")
+                        report = replace(report, effect_state="unknown")
+                        connection.execute("VACUUM")
+                        report = replace(report, effect_state="known")
+                        checkpoint = tuple(connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone())
+                        if checkpoint != (0, 0, 0):
+                            raise WorkspaceIntegrityError("storage compaction WAL completion is unverified")
+                        require_stopped_cut(connection)
+                        report = replace(report, compaction_status="complete")
+                    self.paths.revalidate_physical(require_root=True, require_database=True)
+                    report = replace(
+                        report, phase="complete", database_bytes_after=self.paths.database.stat().st_size,
+                    )
+            return report
+        except Exception as exc:
+            if report.phase == "compaction":
+                report = replace(report, compaction_status="failed")
+            raise OwnerContentStorageMaintenanceError(report=report, cause=exc) from exc
 
     def _claim_writer_without_checkpoint_source_lock(
         self,
@@ -42160,12 +42403,13 @@ class WorkspaceStore:
                     raise WorkspaceIntegrityError(
                         "canonical authority binding digest mismatch"
                     )
-                expected_application_version = (
-                    LEGACY_MISSION_RUNTIME_APPLICATION_VERSION
-                    if historical_schema6 or historical_schema7 or historical_schema8
-                    else APPLICATION_VERSION
+                historical_application = historical_schema6 or historical_schema7 or historical_schema8
+                application_supported = (
+                    metadata["application_version"] == LEGACY_MISSION_RUNTIME_APPLICATION_VERSION
+                    if historical_application else
+                    is_supported_application_version(metadata["application_version"])
                 )
-                if metadata["application_version"] != expected_application_version:
+                if not application_supported:
                     raise WorkspaceIntegrityError(
                         "workspace application version mismatch"
                     )

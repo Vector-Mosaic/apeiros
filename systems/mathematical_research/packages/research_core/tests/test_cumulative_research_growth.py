@@ -370,6 +370,111 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 progress(owner + 1)
         return records
 
+    def _paired_storage_reads(self, scratch, descriptor, cut, fields, with_sources, epoch):
+        """Small same-process representation comparison, not a release gate.
+
+        Reuse the real authenticated bulk sources. Only the legacy chooser needs
+        another build; the plaintext RLE treatment is an exact decoded copy.
+        The minimal metadata below declares private index storage capability;
+        these are not Stores and no Mission root binding is manufactured.
+        """
+        from research_core.owner_content_pages import OccurrenceIndex
+        from research_core.owner_content_storage import decode_page_bytes
+        from research_core.workspace_schema import APPLICATION_VERSION, LEGACY_MISSION_RUNTIME_APPLICATION_VERSION
+
+        plain = scratch.with_name("paired-rle-plain.sqlite3")
+        legacy = scratch.with_name("paired-legacy-plain.sqlite3")
+        with closing(sqlite3.connect(scratch)) as source, closing(sqlite3.connect(plain)) as target:
+            source.backup(target)
+            with target:
+                rows = target.execute("SELECT node_digest,node_json FROM owner_content_index_node").fetchall()
+                target.executemany("UPDATE owner_content_index_node SET node_json=? WHERE node_digest=?",
+                    ((decode_page_bytes(body).decode("utf-8"), digest) for digest, body in rows))
+            target.execute("VACUUM")
+
+        def legacy_payload(engine, positions, **_unused):
+            chosen = engine._position_payload(positions)
+            return {"positions": positions} if chosen is None else chosen[0]
+
+        with closing(sqlite3.connect(legacy)) as target, target:
+            target.row_factory = sqlite3.Row
+            target.execute("CREATE TABLE owner_content_index_node (node_digest TEXT PRIMARY KEY NOT NULL, node_kind TEXT NOT NULL, node_json TEXT NOT NULL)")
+            target.execute("BEGIN")
+            with mock.patch.object(OccurrenceIndex, "_occurrence_position_payload", legacy_payload):
+                legacy_descriptor = with_sources(lambda retained, current: access_module.bootstrap_owner_content_index(
+                    target, project_id="project.rh", source_project_commit=cut,
+                    retained_sources=retained, current_sources=current, compressed_storage=False))
+        treatments = {
+            "legacy_plain": (legacy, legacy_descriptor, LEGACY_MISSION_RUNTIME_APPLICATION_VERSION),
+            "rle_plain": (plain, descriptor, APPLICATION_VERSION),
+            "rle_compressed": (scratch, descriptor, APPLICATION_VERSION),
+        }
+        for database, _descriptor, version in treatments.values():
+            with closing(sqlite3.connect(database)) as target, target:
+                target.execute("CREATE TABLE workspace_metadata (singleton INTEGER PRIMARY KEY, application_version TEXT NOT NULL)")
+                target.execute("INSERT INTO workspace_metadata VALUES (1,?)", (version,))
+
+        cases = (("literal", "finite interface"), ("short_casefold", "ß"),
+                 ("rare", "only-owner-07"), ("broad", "controlcase"),
+                 ("absent", "absent-control-query-987654321"))
+
+        def search(treatment, query):
+            database, selected, _version = treatments[treatment]
+            with self.store.direct_recovery_read_scope():
+                source = self.store._direct_recovery_read_connection.get()
+                def authenticated(item):
+                    return access_module.read_authenticated_source(source, project_id="project.rh",
+                        reference=item["reference"], indexed_origin_commit=item["source_origin_project_commit"])
+                with closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)) as target:
+                    target.row_factory = sqlite3.Row
+                    items, cursor, seen = [], None, set()
+                    while True:
+                        page = access_module.query_index_candidates(target,
+                            project_id="project.rh", mission_id="mission.1", descriptor=selected,
+                            projection_variant="root", kinds=("context",), fields=("content",),
+                            query=query, source_project_commit=cut, revision_scope="current_at_cut",
+                            after=cursor, page_size=3, authenticated_source=authenticated)
+                        items.extend(page["items"])
+                        cursor = page["next_after"]
+                        if cursor is None:
+                            break
+                        self.assertNotIn(tuple(cursor), seen)
+                        seen.add(tuple(cursor))
+                    return items
+
+        names = tuple(treatments)
+        expected_items = {}
+        # Warm each treatment once and compare full ordered qualified results,
+        # not merely count equality or the index's own expected memberships.
+        for name, query in cases:
+            expected = {f"context:{identity}@1" for identity, projected in fields.items()
+                        if query.casefold() in projected["content"].casefold()}
+            for treatment in names:
+                items = search(treatment, query)
+                self.assertEqual({item["handle"] for item in items}, expected)
+                self.assertEqual(len(items), len(expected))
+                if name not in expected_items:
+                    expected_items[name] = items
+                self.assertEqual(items, expected_items[name])
+        read_old = lambda: self._query(epoch, "read", ids=["context:context.index-control.00@1"])
+        expected_old = read_old()
+        samples = {treatment: {name: [] for name, _ in cases} for treatment in names}
+        exact_reads = []
+        for sweep in range(3):
+            order = names[sweep:] + names[:sweep]
+            for name, query in cases:
+                for treatment in order:
+                    items, cost = self._phase(lambda: search(treatment, query))
+                    self.assertEqual(items, expected_items[name])
+                    self.assertEqual(cost["counts"].get("write_sql_statements", 0), 0)
+                    samples[treatment][name].append(cost)
+            old, cost = self._phase(read_old)
+            self.assertEqual(old, expected_old)
+            exact_reads.append(cost)
+        return {"sweeps": 3, "serving_queries": samples,
+                "shared_exact_read_control": exact_reads,
+                "extents": {name: self._extent(values[0]) for name, values in treatments.items()}}
+
     def test_small_current_codec_build_query_update_and_independent_audit(self):
         epoch = self._start()
         phases = {}
@@ -417,7 +522,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 target.execute("BEGIN")
                 return with_sources(lambda retained, current: access_module.bootstrap_owner_content_index(
                     target, project_id="project.rh", source_project_commit=cut,
-                    retained_sources=retained, current_sources=current))
+                    retained_sources=retained, current_sources=current, compressed_storage=True))
 
         descriptor, phases["bulk_authenticate_sort_build_commit"] = self._phase(bulk_build)
         extents["bulk_target"] = self._extent(scratch)
@@ -427,7 +532,8 @@ class IndexDevelopmentControlTests(unittest.TestCase):
             with closing(sqlite3.connect(f"{scratch.as_uri()}?mode=ro", uri=True)) as target:
                 target.row_factory = sqlite3.Row
                 return with_sources(lambda retained, current: access_module.verify_owner_content_relation(
-                    target, descriptor=descriptor, retained_sources=retained, current_sources=current))
+                    target, descriptor=descriptor, retained_sources=retained, current_sources=current,
+                    compressed_storage=True))
 
         _, phases["independent_bulk_source_audit"] = self._phase(audit_bulk, routine=False)
         queries = {}
@@ -442,6 +548,8 @@ class IndexDevelopmentControlTests(unittest.TestCase):
             self.assertEqual(work["counts"].get("write_sql_statements", 0), 0)
             queries[name] = {"source_cut": cut, "returned_items": len(expected), **pages, **work}
 
+        # All three representations consume the same still-current source cut.
+        paired = self._paired_storage_reads(scratch, descriptor, cut, fields, with_sources, epoch)
         before = records["context.index-control.00"]
         replacement = deep_thaw(before.record.document["treatments"]["part0"])
         replacement["account"] += " local-delta-control"
@@ -464,7 +572,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
             "initial_current_plus_retained_field_membership_bytes": 2 * sum(projected_bytes.values()),
             "bulk_index_node_rows_including_genesis": extents["bulk_target"]["index_node_rows"],
             "small_patch_request_bytes": len(canonical_json_bytes(request)),
-            "phases": phases, "queries": queries, "extents": extents,
+            "phases": phases, "queries": queries, "extents": extents, "paired_reader": paired,
             }],
             "limits": [
                 "Synthetic ~256 KiB authorized-field development rung; no production source-shape or scale qualification.",
@@ -472,8 +580,10 @@ class IndexDevelopmentControlTests(unittest.TestCase):
                 "Bulk scope includes small genesis owners; its node-row count measures physical stored rows, not logical memberships or the five-role manifest count. Reported Context payload/field bytes describe only the eight added Contexts.",
                 "Instrumented timings include counters and source authentication; cache state is uncontrolled and phases share one process.",
                 "Peak RSS is process-lifetime high water after each phase, not phase allocation. Block counters are OS blocks; Linux IO counters are process observations, not corpus size.",
-                "Extent inspection is outside phase timing/resource deltas; database/node totals include retained historical roots and exclude temporary sort peak storage.",
+                "Extent inspection is outside phase timing/resource deltas; database/node totals include retained historical roots and exclude temporary sort peak storage. stored_node_json_bytes counts the actual TEXT/BLOB bodies, including compression frames, not decoded JSON size.",
                 "This control establishes only its exercised Store/index properties, not a performance threshold, provider experiment or production preparation.",
+                "Paired serving-reader samples use one process, identical sources/cut, one warmup and three rotated treatment orders. They exercise query_index_candidates, paging and exact source authentication, not the entire outer Mission call. Legacy/plain uses the old occurrence chooser with the final reader, not the old release binary.",
+                "The paired exact revision read is a shared ordinary Mission/Store control before the delta, not a separately rebound private-index treatment. The original post-delta historical read remains separate. No new Store audit is added for the paired comparison.",
             ],
         }, sort_keys=True), flush=True)
 

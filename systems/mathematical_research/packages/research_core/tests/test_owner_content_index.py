@@ -691,6 +691,72 @@ class OwnerContentIndexTests(unittest.TestCase):
         self._native_json_guards()
         self._compact_page_guards()
         self._production_page_owner_guards()
+        self._physical_storage_codec_guards()
+
+    def _physical_storage_codec_guards(self):
+        from research_core.owner_content_storage import decode_page_bytes, encode_page_bytes
+
+        arguments = dict(profile_sha256=PROFILE, integrity_error=IndexIntegrityError,
+            table="storage_fixture", digest_column="digest", kind_column="kind",
+            body_column="body", domain="storage-fixture")
+        body = {"domain": "storage-fixture", "profile": PROFILE, "kind": "range-source",
+                "value": {"qualification": "Straße: finite result only; " * 100}}
+        raw = canonical_json_bytes(body)
+        digest = hashlib.sha256(raw).hexdigest()
+        packed = encode_page_bytes(raw, compressed=True)
+        self.assertIsInstance(packed, bytes)
+        self.assertLess(len(packed), len(raw))
+        self.assertEqual(decode_page_bytes(packed), raw)
+        self.assertEqual(decode_page_bytes(raw.decode("utf-8")), raw)
+        self.assertEqual(encode_page_bytes(b"{}", compressed=True), "{}")
+        with closing(sqlite3.connect(":memory:")) as connection:
+            connection.execute("CREATE TABLE storage_fixture (digest TEXT PRIMARY KEY, kind TEXT, body TEXT)")
+            legacy = pages_module.PageObjectStore(connection, **arguments)
+            compressed = pages_module.PageObjectStore(connection, **arguments, compressed_storage=True)
+            legacy._persist(digest, "range-source", raw)
+            # An identical plaintext object remains shared rather than being
+            # rewritten merely because the new writer can compress it.
+            compressed._persist(digest, "range-source", raw)
+            self.assertEqual(compressed.nodes_written, 0)
+            self.assertEqual(compressed._load_record(digest, "range-source"), (body, len(raw)))
+            self.assertEqual(connection.execute("SELECT typeof(body) FROM storage_fixture").fetchone()[0], "text")
+            connection.execute("UPDATE storage_fixture SET body=?", (packed,))
+            compressed._persist(digest, "range-source", raw)
+            self.assertEqual(compressed.nodes_written, 0)
+            self.assertEqual(compressed._load_record(digest, "range-source"), (body, len(raw)))
+            with self.assertRaisesRegex(IndexIntegrityError, "invalid object storage"):
+                legacy._load_record(digest, "range-source")
+            # Authentication and cache accounting still use the uncompressed
+            # canonical bytes, never the shorter storage frame.
+            engine = pages_module.OccurrenceIndex(compressed)
+            with engine.operation():
+                self.assertEqual(engine._load(digest, "range-source"), body)
+                self.assertGreaterEqual(engine._cache_bytes, len(raw))
+            self.assertEqual(engine._cache_bytes, 0)
+            header, stream = packed[:8], packed[16:]
+            for malformed in (b"unknown", b"X" + packed[1:], packed[:-1], packed + b"tail",
+                              header + (len(raw) - 1).to_bytes(8, "big") + stream,
+                              header + (len(raw) + 1).to_bytes(8, "big") + stream,
+                              header + bytes(8) + stream):
+                connection.execute("UPDATE storage_fixture SET body=?", (malformed,))
+                with self.assertRaisesRegex(IndexIntegrityError, "invalid object storage"):
+                    compressed._load_record(digest, "range-source")
+            noncanonical = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            connection.execute("UPDATE storage_fixture SET body=?",
+                               (encode_page_bytes(noncanonical, compressed=True),))
+            with self.assertRaisesRegex(IndexIntegrityError, "authentication failed"):
+                compressed._load_record(digest, "range-source")
+            connection.execute("DELETE FROM storage_fixture")
+            with connection:
+                plain_root = pages_module.OccurrenceIndex(legacy).empty_root(persist=True)
+            rows = connection.execute("SELECT digest,kind,body FROM storage_fixture ORDER BY digest").fetchall()
+            connection.execute("DELETE FROM storage_fixture")
+            with connection:
+                compressed_root = pages_module.OccurrenceIndex(compressed).empty_root(persist=True)
+            self.assertEqual(plain_root, compressed_root)
+            self.assertEqual([(d, k, decode_page_bytes(v)) for d, k, v in rows],
+                             [(d, k, decode_page_bytes(v)) for d, k, v in connection.execute(
+                                 "SELECT digest,kind,body FROM storage_fixture ORDER BY digest")])
 
     def _production_page_owner_guards(self):
         """The extracted owner receives schema/profile/error; it creates none."""
@@ -1546,7 +1612,141 @@ class OwnerContentIndexTests(unittest.TestCase):
         )
         return digest
 
+    def _inline_occurrence_position_runs_preserve_legacy_roots(self):
+        from research_core.owner_content_access import OwnerContentDelta
+
+        with closing(sqlite3.connect(":memory:")) as connection:
+            connection.execute("CREATE TABLE owner_content_index_node ("
+                               "node_digest TEXT PRIMARY KEY, node_kind TEXT, node_json TEXT)")
+            with mock.patch.object(self, "connection", connection):
+                original = self._source("evidence.inline-runs", "a" * 300 + "needle",
+                                        variant=("root", "delegated"))
+                irregular = self._source("evidence.inline-irregular",
+                    "".join("z" + "q" * gap for gap in range(1, 14)), variant=("root", "delegated"))
+                initial = tuple((scope, source) for scope in ("current_at_cut", "retained_history")
+                                for source in (original, irregular))
+
+                def legacy_payload(engine, positions, **_options):
+                    value = engine._position_payload(positions)
+                    return {"positions": positions} if value is None else value[0]
+
+                # Use the former real writer's threshold, not fabricated roots,
+                # to retain absolute vectors alongside newly compact revisions.
+                with mock.patch.object(pages_module.OccurrenceIndex, "_occurrence_position_payload",
+                                       new=legacy_payload):
+                    old = self._publish(initial)
+                old_rows = self._rows()
+
+                def payload(descriptor, source, gram, variant="root"):
+                    view = self._view(descriptor)
+                    engine = view._engine
+                    owner = (PROJECT, MISSION, variant, "evidence", source.identity)
+                    with view.operation():
+                        roots = engine._roots(descriptor["root"])
+                        binding = engine._get(roots["occurrences"], engine._scope("occurrences"),
+                                              owner + (source.revision,))
+                        return engine._get(binding["map"], engine._map_scope(owner), ("content", gram))
+
+                self.assertEqual(payload(old, original, "a"), {"positions": list(range(300))})
+                engine = self._view(old)._engine
+                self.assertIsNone(engine._position_payload(list(range(300))))
+                compact = engine._occurrence_position_payload(list(range(300)))
+                self.assertEqual(compact, {"first": 0, "count": 300, "gaps": [[1, 299]]})
+                self.assertLess(len(canonical_json_bytes(compact)),
+                                len(canonical_json_bytes({"positions": list(range(300))})))
+                # Native serialization skips only normalization of values the
+                # lexical derivation already creates as strict integer lists.
+                for positions in ([], [0], [9, 10], list(range(8)), list(range(95, 115)),
+                                  list(range(990, 1110, 3)), [0, 1, 3, 6, 10, 15, 21, 28],
+                                  [10 ** 20 + ordinal * 101 for ordinal in range(12)]):
+                    exact = {"positions": positions}
+                    raw = canonical_json_bytes(exact)
+                    self.assertEqual(pages_module._native_json_bytes(exact), raw)
+                    self.assertEqual(engine._run_length_position_payload(positions, raw),
+                        engine._run_length_position_payload(positions, raw,
+                                                           serialize=pages_module._native_json_bytes))
+                for first, runs in ((0, []), (9, [[1, 3]]),
+                                    (99, [[1, 2], [10, 3], [101, 4]])):
+                    expected, cursor = [first], first
+                    for gap, count in runs:
+                        expected.extend(cursor + gap * ordinal for ordinal in range(1, count + 1))
+                        cursor += gap * count
+                    encoded = {"first": first, "count": len(expected), "gaps": runs}
+                    self.assertEqual(engine._expand_position_runs(first, runs), expected)
+                    self.assertEqual(engine._vector_positions(encoded,
+                        self._prefix() + ("a",), expected[-1] + 1), expected)
+                # Invalid/ill-typed runs are refused before the range path.
+                with mock.patch.object(engine, "_expand_position_runs",
+                                       side_effect=AssertionError("invalid run reached expansion")):
+                    for runs in ([[0, 1]], [[-1, 1]], [[True, 1]], [[1.0, 1]],
+                                 [[1, True]], [[1, 0]], [[1, 1], [1, 1]]):
+                        with self.assertRaises(IndexIntegrityError):
+                            engine._vector_positions({"first": 0, "count": 2, "gaps": runs},
+                                                     self._prefix() + ("a",), 100)
+                with mock.patch.object(engine, "_run_length_position_payload",
+                                       side_effect=AssertionError("tiny vector derived runs")):
+                    self.assertEqual(engine._occurrence_position_payload([1, 4]), {"positions": [1, 4]})
+                with mock.patch.object(pages_module, "_same_json", wraps=pages_module._same_json) as same:
+                    previous = {"positions": [1, 5]}
+                    self.assertEqual(engine._occurrence_position_payload([1, 4], previous=previous),
+                                     {"positions": [1, 4]})
+                    self.assertEqual(same.call_args_list.count(mock.call(previous, {"positions": [1, 4]})), 1)
+                ill_typed = {"positions": [True, 4]}
+                self.assertIsNot(engine._occurrence_position_payload([1, 4], previous=ill_typed), ill_typed)
+                tiny_old = {"first": 1, "count": 2, "gaps": [[3, 1]]}
+                self.assertIs(engine._occurrence_position_payload([1, 4], previous=tiny_old,
+                    directory=self._prefix() + ("a",), field_length=5), tiny_old)
+                self.assertEqual(engine._occurrence_position_payload([0, 1, 3, 6, 10, 15, 21, 28]),
+                                 {"positions": [0, 1, 3, 6, 10, 15, 21, 28]})
+
+                # First touch must not opportunistically reencode equal old
+                # maps: an exact replay retains its root and adds no objects.
+                connection.execute("BEGIN")
+                replay = self._view(old)
+                self.assertEqual(replay.apply_delta(OwnerContentDelta(
+                    added_current=(original, irregular), added_retained=(original, irregular))), old)
+                self.assertEqual(replay.nodes_written, 0)
+                self.assertEqual(self._rows(), old_rows)
+                connection.commit()
+
+                shifted = self._source(original.identity, "x" + original.fields["root"]["content"],
+                                       revision=2, variant=("root", "delegated"))
+                connection.execute("BEGIN")
+                new = self._view(old).apply_delta(OwnerContentDelta(
+                    removed_current=(original,), added_current=(shifted,), added_retained=(shifted,)))
+                connection.commit()
+                for variant in ("root", "delegated"):
+                    self.assertEqual(payload(old, original, "a", variant), {"positions": list(range(300))})
+                    self.assertEqual(payload(new, shifted, "a", variant),
+                                     {"first": 1, "count": 300, "gaps": [[1, 299]]})
+                    self.assertIn("positions", payload(new, irregular, "z", variant))
+                    for descriptor, retained, current in (
+                        (old, (original, irregular), (original, irregular)),
+                        (new, (original, irregular, shifted), (irregular, shifted)),
+                    ):
+                        for scope, sources in (("retained_history", retained), ("current_at_cut", current)):
+                            for query in ("a", "aaa", "xaaa", "needle", "zqq", "not-present"):
+                                expected = tuple(sorted(("evidence", source.identity, source.revision)
+                                    for source in sources if query.casefold() in source.fields[variant]["content"].casefold()))
+                                self.assertEqual(self._keys(descriptor, query, scope=scope, variant=variant), expected)
+                self.assertTrue(all(self._rows()[digest] == row for digest, row in old_rows.items()))
+                self._audit(old, initial)
+                self._audit(new, tuple(("retained_history", source) for source in (original, irregular, shifted))
+                            + tuple(("current_at_cut", source) for source in (irregular, shifted)))
+
+        # Exercise the bootstrap chooser too; an isolated fresh index already
+        # supports this representation without reencoding any retained pages.
+        with closing(sqlite3.connect(":memory:")) as fresh_connection:
+            fresh_connection.execute("CREATE TABLE owner_content_index_node ("
+                                     "node_digest TEXT PRIMARY KEY, node_kind TEXT, node_json TEXT)")
+            with mock.patch.object(self, "connection", fresh_connection):
+                fresh = self._publish(initial)
+                self.assertEqual(payload(fresh, original, "a"),
+                                 {"first": 0, "count": 300, "gaps": [[1, 299]]})
+                self._audit(fresh, initial)
+
     def test_current_replacement_preserves_retained_memberships_and_every_old_root(self):
+        self._inline_occurrence_position_runs_preserve_legacy_roots()
         from research_core.owner_content_access import OwnerContentDelta
         identities = ("evidence.program", "evidence.sibling", "evidence.retired", "evidence.history")
         old = tuple(self._source(identity, "old lemma", variant=("root", "delegated"))
