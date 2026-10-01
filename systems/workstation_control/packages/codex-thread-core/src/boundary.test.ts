@@ -1984,9 +1984,19 @@ test('release-owned instruction-only roles configure both root start and suspend
   for (const method of ['thread/start', 'thread/resume']) {
     const params = boundary.requests.find((entry) => entry.method === method)!.params
     const config = params.config as Record<string, unknown>
+    // Codex 0.153.4 splits override keys on dots and retains each segment
+    // literally. Check the names its registry receives, not just our key shape.
+    const loadedRoles = Object.fromEntries(Object.entries(config)
+      .filter(([key]) => key.startsWith('agents.') && key.endsWith('.config_file'))
+      .map(([key, value]) => {
+        const segments = key.split('.')
+        assert.equal(segments.length, 3)
+        return [segments[1], value]
+      }))
+    assert.deepEqual(Object.keys(loadedRoles).sort(), [...names].sort())
     for (const name of names) {
-      assert.equal(config['agents.' + JSON.stringify(name) + '.config_file'], fs.realpathSync(configFile))
-      assert.equal(config['agents.' + JSON.stringify(name) + '.description'], name + ' bounded role.')
+      assert.equal(loadedRoles[name], fs.realpathSync(configFile))
+      assert.equal(config['agents.' + name + '.description'], name + ' bounded role.')
     }
     assert.equal(params.model, GOAL_POLICY.expectedModel)
     assert.equal(params.modelProvider, GOAL_POLICY.expectedModelProvider)

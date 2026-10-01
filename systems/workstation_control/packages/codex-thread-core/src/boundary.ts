@@ -1395,7 +1395,9 @@ function nativeAgentRoleThreadConfig(
   roles: readonly GoalEpochNativeAgentRole[],
 ): Record<string, string> {
   return Object.fromEntries(roles.flatMap(({ name, description, configFile }) => {
-    const key = 'agents.' + quotedTomlKeySegment(name)
+    // App Server overrides are literal dotted paths, not TOML source keys.
+    // Normalization already restricts role names to one unquoted segment.
+    const key = 'agents.' + name
     return [[key + '.description', description], [key + '.config_file', configFile]]
   }))
 }
