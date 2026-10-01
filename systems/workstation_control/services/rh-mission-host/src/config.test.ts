@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url'
 import {
   PINNED_CODEX_CLI_VERSION,
   PINNED_MODEL_CATALOG_RELATIVE_PATH,
+  RELEASE_CODEX_CLI_RELATIVE_PATH,
   acquireRuntimeLock,
   readMissionHostConfig,
   readMissionHostConfigFromEnvironment,
@@ -368,14 +369,7 @@ function researchReadProjection(): Record<string, unknown> {
   }
   return {
     name: 'rh_mission_research_read',
-    grant_tool_name: 'rh_mission_research_read_grant',
     page_tool_name: 'rh_mission_research_read_page',
-    grant_input_schema: closedSchema({
-      child_thread_id: text,
-      assignment: text,
-      source_families: ownerArraySchema({ type: 'string', enum: [...historicalFamilies, 'missions', 'sessions'] }, 1),
-      raw_body_policy: { type: 'string', enum: ['metadata_only', 'allow_untrusted_material'] },
-    }),
     request_schema: {
       oneOf: [
         closedSchema({
@@ -413,61 +407,6 @@ function modelProjection(): Record<string, unknown> {
         ['record_strategy', 'checkpoint'],
         'closeout',
       ),
-    },
-    historical_read_tool: {
-      name: 'rh_mission_history',
-      model_projection: oneToolProjection('rh_mission_history', ['orient', 'retrieve']),
-      grant_input_schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          child_thread_id: { type: 'string', minLength: 1 },
-          assignment_mode: {
-            type: 'string',
-            enum: ['historical_opportunity_scout', 'lifecycle_historian'],
-          },
-          assignment: { type: 'string', minLength: 1 },
-          context: {
-            type: 'object',
-            additionalProperties: false,
-            properties: {
-              id: { type: 'string', pattern: '^context:' },
-              revision: { type: 'integer', minimum: 1 },
-            },
-            required: ['id', 'revision'],
-          },
-          source_families: {
-            type: 'array',
-            items: {
-              type: 'string',
-              enum: [
-                'branches',
-                'candidates',
-                'strategies',
-                'contexts',
-                'evidence',
-                'capture_annotations',
-                'captures',
-                'capture_artifacts',
-              ],
-            },
-            minItems: 1,
-            uniqueItems: true,
-          },
-          raw_body_policy: {
-            type: 'string',
-            enum: ['metadata_only', 'allow_untrusted_material'],
-          },
-        },
-        required: [
-          'child_thread_id',
-          'assignment_mode',
-          'assignment',
-          'context',
-          'source_families',
-          'raw_body_policy',
-        ],
-      },
     },
     research_read_tool: researchReadProjection(),
     candidate_a1_review_tool: candidateA1ReviewProjection(),
@@ -553,6 +492,87 @@ function fixture(): Fixture {
   }
 }
 
+function releaseNativeFixture(built: Fixture): Readonly<{
+  executable: string
+  companion: string
+  receipt: string
+}> {
+  const executable = path.join(built.repoRoot, ...RELEASE_CODEX_CLI_RELATIVE_PATH.split('/'))
+  const companion = path.join(path.dirname(executable), 'codex-code-mode-host')
+  const receipt = path.join(path.dirname(executable), 'runtime-identity.json')
+  const patch = path.join(built.repoRoot, 'systems', 'workstation_control', 'ops', 'native_codex', 'inherit_dynamic_tools.patch')
+  for (const file of [executable, companion, receipt, patch]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fixtureOwnerUids.set(file, 0)
+  }
+  fs.writeFileSync(executable, 'fixture native CLI\n', { mode: 0o755 })
+  fs.writeFileSync(companion, 'fixture code-mode companion\n', { mode: 0o755 })
+  fs.writeFileSync(patch, 'fixture admitted native patch\n')
+  fs.writeFileSync(receipt, JSON.stringify({
+    schema: 'rh-native-codex-build.v1', status: 'passed', build_passed: true,
+    source_ref: RELEASE_SHA, upstream_version: PINNED_CODEX_CLI_VERSION,
+    version_output: `codex-cli ${PINNED_CODEX_CLI_VERSION}`,
+    patch_sha256: createHash('sha256').update(fs.readFileSync(patch)).digest('hex'),
+    binary_names: ['codex', 'codex-code-mode-host'],
+    binaries: Object.fromEntries([executable, companion].map((file) => [path.basename(file), {
+      sha256: createHash('sha256').update(fs.readFileSync(file)).digest('hex'),
+      size_bytes: fs.statSync(file).size,
+    }])),
+    regression: { passed: 1, failed: 0, ignored: 0 },
+  }))
+  return { executable, companion, receipt }
+}
+
+test('config selects the release-local patched Codex closure without a global fallback', () => {
+  const built = fixture()
+  const runtime = releaseNativeFixture(built)
+  const config = readMissionHostConfig('mission.rh', { ...built.overrides, codexCliPath: undefined })
+  assert.equal(config.codexCliPath, runtime.executable)
+  assert.equal(config.expectedCliVersion, PINNED_CODEX_CLI_VERSION)
+  assert.equal(config.expectedModel, 'gpt-6-astra')
+  assert.equal(config.codexHome, built.overrides.codexHome)
+  fs.unlinkSync(runtime.executable)
+  assert.throws(() => readMissionHostConfig('mission.rh', { ...built.overrides, codexCliPath: undefined }), /Codex executable does not exist/)
+  // Explicit fixture injection remains available; production does not use it.
+  assert.equal(readMissionHostConfig('mission.rh', built.overrides).codexCliPath, built.overrides.codexCliPath)
+})
+
+test('production launch binds Codex to its selected release instead of a supplied global executable', () => {
+  const built = fixture()
+  const runtime = releaseNativeFixture(built)
+  const env: NodeJS.ProcessEnv = {
+    RH_MISSION_HOST_MISSION_ID: 'mission.rh', RH_MISSION_HOST_RELEASE_COMMIT: RELEASE_SHA,
+    RH_MISSION_HOST_REPO_ROOT: built.repoRoot,
+    RH_MISSION_HOST_WORKSPACE_ROOT: built.overrides.missionWorkspaceRoot,
+    RH_MISSION_HOST_RUNTIME_DIR: built.overrides.runtimeDir,
+    CODEX_HOME: built.overrides.codexHome, RH_MISSION_RUNTIME_LOCK: built.overrides.lockPath,
+    RH_MISSION_HOST_PYTHON_PATH: built.overrides.pythonPath,
+    RH_MISSION_HOST_CODEX_CLI_PATH: runtime.executable,
+  }
+  const fixtureLaunchPaths = { pythonPath: built.overrides.pythonPath, codexHome: built.overrides.codexHome }
+  assert.equal(readMissionHostConfigFromEnvironment(env, fixtureLaunchPaths).codexCliPath, runtime.executable)
+  assert.throws(() => readMissionHostConfigFromEnvironment({
+    ...env, RH_MISSION_HOST_CODEX_CLI_PATH: '/usr/bin/codex',
+  }, fixtureLaunchPaths), /RH_MISSION_HOST_CODEX_CLI_PATH differs from the path derived/)
+})
+
+test('config rejects incomplete or mismatched release-local native identity without reading another binary', () => {
+  for (const defect of ['receipt', 'patch', 'companion'] as const) {
+    const built = fixture()
+    const runtime = releaseNativeFixture(built)
+    if (defect === 'companion') {
+      fs.unlinkSync(runtime.companion)
+    } else {
+      const receipt = JSON.parse(fs.readFileSync(runtime.receipt, 'utf8'))
+      if (defect === 'receipt') receipt.status = 'running'
+      if (defect === 'patch') receipt.patch_sha256 = '0'.repeat(64)
+      fs.writeFileSync(runtime.receipt, JSON.stringify(receipt))
+    }
+    assert.throws(() => readMissionHostConfig('mission.rh', { ...built.overrides, codexCliPath: undefined }),
+      /RH release-native/)
+  }
+})
+
 test('config owns only fixed transport identity and model launch facts', () => {
   const built = fixture()
   const config = readMissionHostConfig('mission.rh', built.overrides)
@@ -593,11 +613,6 @@ test('config owns only fixed transport identity and model launch facts', () => {
     .record_strategy.input_schema as Record<string, unknown>
   const closeoutStrategyProperties = closeoutStrategyInput.properties as Record<string, Record<string, unknown>>
   assert.deepEqual(closeoutStrategyProperties.mission_continuation.enum, ['closeout'])
-  assert.deepEqual(Object.keys(config.historicalReadModelProjection.operationGuides), ['orient', 'retrieve'])
-  assert.equal(config.historicalReadModelProjection.usageIndex.tool, 'rh_mission_history')
-  assert.equal(config.historicalReadModelProjection.usageIndex.semantic_operation_count, 2)
-  assert.equal(config.historicalReadGrantInputSchema.additionalProperties, false)
-  assert.deepEqual(config.researchReadGrantInputSchema, researchReadProjection().grant_input_schema)
   assert.deepEqual(config.researchReadRequestSchema, researchReadProjection().request_schema)
   assert.equal(config.candidateA1ReviewGrantInputSchema.additionalProperties, false)
   assert.deepEqual(
@@ -844,22 +859,12 @@ test('config rejects the obsolete six-operation model projection', () => {
   assert.throws(() => readMissionHostConfig('mission.rh', built.overrides), /pinned owner contract/)
 })
 
-test('config rejects historical alias or grant-contract drift', () => {
-  const aliasFixture = fixture()
-  const aliasProjection = modelProjection()
-  const historicalTool = aliasProjection.historical_read_tool as Record<string, unknown>
-  historicalTool.name = 'rh_mission'
-  fs.writeFileSync(aliasFixture.projectionPath, JSON.stringify(aliasProjection))
-  assert.throws(() => readMissionHostConfig('mission.rh', aliasFixture.overrides), /tool names differ/)
-
-  const grantFixture = fixture()
-  const grantProjection = modelProjection()
-  const grantTool = grantProjection.historical_read_tool as Record<string, unknown>
-  const grantSchema = grantTool.grant_input_schema as Record<string, unknown>
-  const properties = grantSchema.properties as Record<string, unknown>
-  delete properties.raw_body_policy
-  fs.writeFileSync(grantFixture.projectionPath, JSON.stringify(grantProjection))
-  assert.throws(() => readMissionHostConfig('mission.rh', grantFixture.overrides), /grant input properties/)
+test('config rejects the retired separate historical-read projection', () => {
+  const built = fixture()
+  const projection = modelProjection()
+  projection.historical_read_tool = { name: 'rh_mission_history' }
+  fs.writeFileSync(built.projectionPath, JSON.stringify(projection))
+  assert.throws(() => readMissionHostConfig('mission.rh', built.overrides), /wrong closed shape/)
 })
 
 test('config requires the research-read projection and exact tool aliases', () => {
@@ -874,7 +879,6 @@ test('config requires the research-read projection and exact tool aliases', () =
 
   for (const [field, alias] of [
     ['name', 'rh_mission_history'],
-    ['grant_tool_name', 'rh_mission_a1_review_grant'],
     ['page_tool_name', 'rh_mission_page'],
   ]) {
     const built = fixture()
@@ -890,59 +894,21 @@ test('config requires the research-read projection and exact tool aliases', () =
   }
 })
 
-test('config rejects research-read grant authority and source-scope drift', () => {
-  const cases: Array<{
-    label: string
-    alter: (schema: Record<string, unknown>, properties: Record<string, Record<string, unknown>>) => void
-    error: RegExp
-  }> = [
-    {
-      label: 'owner assignment identity cannot be model authored',
-      alter: (_schema, properties) => { properties.assignment_id = { type: 'string' } },
-      error: /research-read grant input schema properties.*wrong closed shape/,
-    },
-    {
-      label: 'ordinary research does not reuse a historical Context grant',
-      alter: (_schema, properties) => { properties.context = { type: 'object' } },
-      error: /research-read grant input schema properties.*wrong closed shape/,
-    },
-    {
-      label: 'assignment remains required',
-      alter: (schema) => { schema.required = ['child_thread_id', 'source_families', 'raw_body_policy'] },
-      error: /research-read grant input schema differs/,
-    },
-    {
-      label: 'source family scope is nonempty',
-      alter: (_schema, properties) => { properties.source_families.minItems = 0 },
-      error: /research source-family array/,
-    },
-    {
-      label: 'source family scope is duplicate free',
-      alter: (_schema, properties) => { properties.source_families.uniqueItems = false },
-      error: /research source-family array/,
-    },
-    {
-      label: 'current Mission and Session sources remain available',
-      alter: (_schema, properties) => {
-        const items = properties.source_families.items as Record<string, unknown>
-        items.enum = (items.enum as string[]).filter((family) => family !== 'sessions')
-      },
-      error: /research source families/,
-    },
-    {
-      label: 'raw material exposure requires its exact declared policy',
-      alter: (_schema, properties) => { properties.raw_body_policy.enum = ['metadata_only', 'all'] },
-      error: /research raw-body policy/,
-    },
-  ]
-  for (const item of cases) {
+test('config rejects read-grant fields in the default shared-research projection', () => {
+  for (const [field, value] of [
+    ['grant_tool_name', 'rh_mission_research_read_grant'],
+    ['grant_input_schema', closedSchema({ child_thread_id: { type: 'string', minLength: 1 } })],
+  ] as const) {
     const built = fixture()
     const projection = modelProjection()
     const tool = projection.research_read_tool as Record<string, unknown>
-    const schema = tool.grant_input_schema as Record<string, unknown>
-    item.alter(schema, schema.properties as Record<string, Record<string, unknown>>)
+    tool[field] = value
     fs.writeFileSync(built.projectionPath, JSON.stringify(projection))
-    assert.throws(() => readMissionHostConfig('mission.rh', built.overrides), item.error, item.label)
+    assert.throws(
+      () => readMissionHostConfig('mission.rh', built.overrides),
+      /research-read-tool projection has the wrong closed shape/,
+      field,
+    )
   }
 })
 
@@ -980,7 +946,7 @@ test('config rejects research-read request and selection authority drift', () =>
       error: /research-read usage topics/,
     },
     {
-      label: 'selected Context reading cannot disappear from ordinary research',
+      label: 'selected Context reading cannot disappear from shared research',
       alter: (branches) => {
         const properties = branches[1].properties as Record<string, Record<string, unknown>>
         const selections = properties.selection.oneOf as Array<Record<string, unknown>>

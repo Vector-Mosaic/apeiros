@@ -13573,33 +13573,74 @@ def _validate_candidate_a1_triage_inputs(
             "Candidate A1 triage reviewer submission is security-disposed"
         ) from exc
 
-    if triage.cited_basis:
-        candidate_closure = _candidate_admission_source_closure_from_connection(
+    for reference in triage.cited_basis:
+        if reference.mission_id != candidate_ref.mission_id:
+            raise StaleCommandError("Candidate A1 triage cites a different Mission")
+        _require_review_cited_owner_from_connection(
             connection,
+            reference=AdmissionOwnerRevisionRef(
+                kind="evidence",
+                identity=reference.evidence_id,
+                revision=reference.revision,
+                payload_sha256=reference.digest_sha256,
+            ),
             mission_id=candidate_ref.mission_id,
-            candidate_ref=candidate_ref,
             cas=cas,
             journal_index=journal_index,
         )
-        authorized_citations = {
-            (item.identity, item.revision, item.payload_sha256)
-            for item in candidate_closure
-            if item.kind == "evidence"
-        }
-        for reference in triage.cited_basis:
-            if (
-                reference.mission_id != candidate_ref.mission_id
-                or (
-                    reference.evidence_id,
-                    reference.revision,
-                    reference.digest_sha256,
-                )
-                not in authorized_citations
-            ):
-                raise StaleCommandError(
-                    "Candidate A1 triage cites Evidence outside the exact "
-                    "Candidate-authored closure"
-                )
+
+
+def _require_review_cited_owner_from_connection(
+    connection: sqlite3.Connection,
+    *,
+    reference: AdmissionOwnerRevisionRef,
+    mission_id: str,
+    cas: EvidenceCAS | None = None,
+    journal_index: _ValidatedJournalIndex | None = None,
+) -> None:
+    """Keep citations exact without restricting them to a target's source packet."""
+
+    if reference.kind != "evidence":
+        from .mission_executive import OwnerRevisionRef
+
+        _resolve_direct_checkpoint_owner_from_connection(
+            connection,
+            OwnerRevisionRef(
+                reference.kind,
+                reference.identity,
+                reference.revision,
+                reference.payload_sha256,
+            ),
+            mission_id=mission_id,
+            cas=cas,
+            include_outgoing=False,
+        )
+        return
+
+    metadata = connection.execute(
+        "SELECT project_id, root_digest_version FROM workspace_metadata "
+        "WHERE singleton = 1"
+    ).fetchone()
+    if metadata is None:
+        raise WorkspaceIntegrityError("Review citation has no workspace metadata")
+    selected = _require_exact_ordinary_evidence_dependency(
+        connection,
+        project_id=str(metadata["project_id"]),
+        root_digest_version=int(metadata["root_digest_version"]),
+        evidence_id=reference.identity,
+        revision=reference.revision,
+        payload_digest=reference.payload_sha256,
+        label=f"Review cited Evidence {reference.identity}@{reference.revision}",
+        cas=cas,
+        journal_index=journal_index,
+    )
+    record = selected["record"]
+    if (
+        canonical_payload({**record, "revision": reference.revision}).sha256
+        != reference.payload_sha256
+        or record.get("subject", {}).get("mission_id") != mission_id
+    ):
+        raise StaleCommandError("Review cited Evidence is stale or cross-Mission")
 
 
 def _admission_evidence_from_connection(
@@ -13836,15 +13877,6 @@ def _admission_lineage_authority_violation(
         review.evidence.revision,
         review.payload_digest,
     )
-    authorized_basis = {
-        *case.source_closure,
-        AdmissionOwnerRevisionRef(
-            kind="candidate",
-            identity=candidate_ref.candidate_id,
-            revision=candidate_ref.revision,
-            payload_sha256=candidate_ref.digest_sha256,
-        ),
-    }
     if case.candidate_ref != candidate_ref:
         return "Case Candidate differs"
     if review.candidate_ref != candidate_ref or review.case_ref != case_ref:
@@ -13855,10 +13887,6 @@ def _admission_lineage_authority_violation(
         or decision.review_ref != review_ref
     ):
         return "Decision lineage differs"
-    if any(item not in authorized_basis for item in review.cited_basis):
-        return "Review cited basis leaves the exact Case"
-    if any(item not in authorized_basis for item in decision.cited_basis):
-        return "Decision cited basis leaves the exact Case"
     candidate_author_thread_id = case.candidate_author_thread_id
     if (
         case.triage_reviewer_thread_id == candidate_author_thread_id
@@ -14149,20 +14177,17 @@ def _validate_complete_claim_admission_inputs(
         case.triage_reviewer_thread_id,
         record.reviewer.root_thread_id if isinstance(record, AdmissionReviewRecord) else record.admitter.root_thread_id,
     }
-    authorized_basis = {
-        *case.source_closure,
-        AdmissionOwnerRevisionRef(
-            kind="candidate",
-            identity=case.candidate_ref.candidate_id,
-            revision=case.candidate_ref.revision,
-            payload_sha256=case.candidate_ref.digest_sha256,
-        ),
-    }
+    for reference in record.cited_basis:
+        _require_review_cited_owner_from_connection(
+            connection,
+            reference=reference,
+            mission_id=candidate_ref.mission_id,
+            cas=cas,
+            journal_index=journal_index,
+        )
     if isinstance(record, AdmissionReviewRecord):
         if record.reviewer.thread_id in forbidden_threads:
             raise StaleCommandError("Admission reviewer has a conflicting prior role")
-        if any(item not in authorized_basis for item in record.cited_basis):
-            raise StaleCommandError("Admission Review cites material outside the exact Case")
         _admission_capture_matches_actor(
             connection,
             source_rows=prepared_auxiliary,

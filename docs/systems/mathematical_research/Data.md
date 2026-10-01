@@ -509,16 +509,12 @@ is claimed.
 
 ## Historical advisory Context and fixed-cut reads
 
-The bounded direct-child historical-read data path carried forward by the
-[historical advisory materiality ADR](../../adr/20260831_mathematical_research_historical_advisory_materiality_obligation.md)
-is implemented in repository source, was first deployed in exact release
-`0000000000000000000000000000000000000000`, and is present in current
-selected/bound release `0000000000000000000000000000000000000000` through
-ancestor `0000000000000000000000000000000000000000`.
-That deployed source expresses the ADR's stronger positive-materiality action
-obligation in the Mission Host developer contract. The semantic correction
-uses this existing data path and adds no relevance record, no-trigger receipt,
-checkpoint field, queue, or mutable owner.
+Historical research uses the same shared worker reader and existing Store as
+current research. The historical-only alias and read-grant envelope are retired;
+no replacement permission table or automatic grant is stored. The [historical
+materiality decision](../../adr/20260831_mathematical_research_historical_advisory_materiality_obligation.md)
+retains its scientific decision-local action obligation, without creating a
+relevance record, no-trigger receipt, checkpoint field, queue or mutable owner.
 
 Historical-advisory Context retains its version-dispatched logical v2 contract
 beside scientific Context v3; historical v1 remains readable. The advisory v2
@@ -527,19 +523,18 @@ form distinguishes:
 - current head-sensitive dependencies;
 - immutable exact historical owner references;
 - untrusted capture and source locators;
-- semantic discovery scope and authorized source families; and
+- semantic discovery lens and source families of interest, not permissions; and
 - known omissions and coverage limits.
 
-Only current dependencies become mutable Store dependency-head guards. After
-the Context revision commits, Mathematical Research derives a delegated
-Context/grant envelope containing the exact project-commit read cut. Keeping
-the cut in that derived envelope avoids requiring Context to contain the commit
-that creates itself.
+Only current dependencies become mutable Store dependency-head guards. Each
+new query derives its own coherent project-commit cut after the Context exists;
+Context need not contain the commit that creates itself. Query continuation
+retains that cut independently of later writes.
 
 The implementation reuses the existing Store, immutable revisions, CAS facts,
 owner references, and authoritative journal origins. Each delegated read opens
 a short verified Store snapshot and exposes only records whose authenticated
-origin is at or before the grant cut. The inherited native root6 inventory and
+origin is at or before the query cut. The inherited native root6 inventory and
 search implementation uses v2
 retained-key seek continuation with a shared examination quantum `Q=256`.
 One response consumes at most 256 candidate positions and may pull one
@@ -554,16 +549,17 @@ one-hop target set before slicing pages and emits its native v1 integer
 continuation. Revisionless selectors, schema9/root5, migrated root5 historical
 rows, and explicit legacy compatibility routes retain exhaustive fallback; an
 integer cursor by itself does not select that fallback.
-Later executive writes remain invisible to the grant. Results carry exact handles, trust and match/edge
+Later executive writes remain invisible to that continuation but are visible
+to a later fresh query. Results carry exact handles, trust and match/edge
 provenance, cut and scope, continuation, omissions, and bounded coverage
 meaning.
 
 The fixed-cut result is not persisted as another Mathematical Research owner,
 but any model-visible tool result becomes part of the specialist's protected
-Codex/App Server thread history under Workstation Control custody. Grant
-revocation removes future read authority, not that existing conversation
-history. Raw-body authorization therefore accepts the current thread-retention
-boundary as well as the grant's source and egress boundaries.
+Codex/App Server thread history under Workstation Control custody. Ending a
+caller/Epoch stops its live reads, not existing conversation history. All workers
+may request source bodies; protected thread retention and no-public-disclosure
+handling remain unchanged.
 
 Migration `0010` adds ordinary indexes for these existing authoritative rows;
 they are not another historical witness or query-state owner. The implementation
@@ -659,8 +655,9 @@ deterministically identified reserved triage Evidence revision. The Evidence
 binds the frozen Candidate identity, revision, and digest; reviewer and grant
 provenance; disposition; finding; exact concrete defects when invalidated;
 optional exact cited Evidence; limitations; and non-inferences. Optional cited
-Evidence must already occur in the Candidate-authored transitive mathematical
-closure. A newly discovered concrete defect does not need a preexisting
+Evidence must be a valid exact reference but need not occur in the Candidate-
+authored transitive mathematical closure. Other sources actually used may be
+identified in the existing finding prose. A newly discovered concrete defect does not need a preexisting
 Evidence object because the captured review submission itself supplies the
 source for the reserved Evidence.
 
@@ -690,7 +687,8 @@ Review may be `material_objection` only with one or more concrete preserved
 material mathematical objections, or `no_material_objection`. A Decision may be
 `reject` after either Review disposition, but it must carry the admitter's own
 one or more concrete preserved objections sufficient to defeat the exact frozen
-claim and exact cited basis bounded by the Case. A Decision may be
+claim and exact cited sources actually used, including sources outside the
+Candidate-authored Case basis. A Decision may be
 `authorize_exact_delta` only from exact `no_material_objection` and with no
 Decision objections. Generic uncertainty, incomplete review, or operational
 readiness produces neither a rejecting Decision nor an A1 resolution. The
@@ -701,7 +699,7 @@ create no canonical, Strategy, Mission, or public effect.
 Committing a valid `reject` atomically appends the independently invalidated
 resolution for only that exact A1. The earlier `admission_ready` triage Evidence
 and its disposition remain immutable and exact-readable alongside the rejecting
-Decision, Decision-authored objections, Case-bounded cited basis, Candidate, and
+Decision, Decision-authored objections, exact cited source basis, Candidate, and
 prior OPEN history. The resolution
 is not a canonical RH result and grants no public effect. Case, Review, and an
 authorizing Decision do not resolve A1.

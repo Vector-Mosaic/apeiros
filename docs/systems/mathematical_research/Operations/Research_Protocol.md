@@ -114,8 +114,8 @@ owns exact release, runtime, activation, and use truth. The roles are ordinary t
 assignments, not persisted entities, coordinators, writers, proof authorities,
 monitors, queues, or standing workers. The executive remains the sole
 integrator and keeps the full nine-operation Mission console; the target
-specialists receive only zero-effect `usage` plus read-only `orient` and
-`retrieve` through the owner-generated historical projection.
+specialists use the same default full shared-research reader as other Mission
+workers. Their advisory Context and assignment focus the work, not source access.
 
 The executive performs a lightweight historical-relevance evaluation at every
 ordinary successor orientation and reevaluates after a relevant representation,
@@ -193,13 +193,12 @@ rather than a transcript bundle. A leaf helper cannot spawn; the Mission
 boundary independently contains any depth-three spawn/thread event. Keep
 Mission schema discovery and every `rh_mission` owner operation in the root
 executive; workers do not receive that console.
-An ordinary direct researcher may instead receive the separate read-only
-research grant when autonomous source discovery helps its assignment. It can
-read current or retained sources and selected Context at qualified query cuts,
-but cannot write, use formal work, grant itself authority or enlarge a frozen
-review basis. Its leaf helpers receive relevant source through the researcher,
-not an inherited grant. Historical Scout/Historian and A1/Admission assignments
-retain their distinct scopes.
+Every Mission worker, including nested helpers, Scouts, Historians and
+A1/Admission participants, can read/search the full shared research, selected
+Context and source bodies at coherent query cuts without a read grant.
+Assignments preserve distinct roles and questions, not separate readable
+universes. Shared access does not supply executive writes, formal work or
+another role's submission/decision authority.
 
 A collaboration-wait expiry is a polling wakeup, not a deadline. Unfinished
 descendants continue unless a concrete mathematical or Strategy reason makes
@@ -491,11 +490,13 @@ Candidate actually relies on, including its explicit selected Context use.
 Frozen Context containers remain available for integrity and review without
 asserting every recognition/background reference as a premise. Historical
 Candidate and Context versions retain their original interpretation.
-The reviewer may use only `usage`, `retrieve`, and
-`submit`. Treat the exact captured submission as the source for the reserved
-triage Evidence; optional cited Evidence must already be inside that frozen
-closure. Do not expand the review or any later Admission case merely because
-related Workspace material exists.
+The formal reviewer interface supplies `usage`, target-packet `retrieve`, and
+`submit`; the same worker also has full shared research reads and may consult
+additional sources. Treat the exact captured submission as the source for the
+reserved triage Evidence. Optional structured `cited_basis` remains exact
+Evidence references but is not restricted to the authored closure; other
+source use can be preserved in finding prose. Additional reading does not
+silently change the exact reviewed claim or any later Admission delta.
 
 The reviewer may submit only:
 
@@ -536,7 +537,8 @@ The admitter may discover a fatal defect the reviewer missed, including after
 `no_material_objection`. `reject` may therefore follow either Review
 disposition, but its Decision must itself preserve one or more concrete
 material mathematical objections sufficient to defeat the exact frozen claim
-and exact cited basis bounded by the Case. It atomically resolves only that
+and exact cited sources actually used, including sources outside the authored
+Case basis. It atomically resolves only that
 exact A1 as independently invalidated, preserves the earlier immutable
 `admission_ready` triage and all prior history, and changes no canonical truth
 or public state. `authorize_exact_delta` still requires exact

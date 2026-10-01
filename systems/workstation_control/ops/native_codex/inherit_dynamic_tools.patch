@@ -1,0 +1,48 @@
+diff --git a/codex-rs/core/src/session/mod.rs b/codex-rs/core/src/session/mod.rs
+index 91300365bb..e263944c17 100644
+--- a/codex-rs/core/src/session/mod.rs
++++ b/codex-rs/core/src/session/mod.rs
+@@ -1793,6 +1793,15 @@ impl Session {
+             .thread_config_snapshot(self.services.turn_environments.selections())
+     }
+ 
++    pub(crate) async fn dynamic_tools(&self) -> Vec<DynamicToolSpec> {
++        self.state
++            .lock()
++            .await
++            .session_configuration
++            .dynamic_tools
++            .clone()
++    }
++
+     pub(crate) async fn thread_settings_snapshot(&self) -> ThreadSettingsSnapshot {
+         let state = self.state.lock().await;
+         state
+diff --git a/codex-rs/core/src/thread_manager.rs b/codex-rs/core/src/thread_manager.rs
+index cfa619697f..18e2409b32 100644
+--- a/codex-rs/core/src/thread_manager.rs
++++ b/codex-rs/core/src/thread_manager.rs
+@@ -1745,10 +1745,23 @@ impl ThreadManagerState {
+         environments: Option<Vec<TurnEnvironmentSelection>>,
+     ) -> CodexResult<NewThread> {
+         let client_mcp_extensions = self.client_mcp_extensions_for_child(parent_thread_id).await;
++        // The client tool catalog belongs to the agent tree, independently of
++        // whether a child inherits conversation history or selects a custom role.
++        let dynamic_tools = if let SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
++            parent_thread_id,
++            ..
++        }) = &session_source
++            && let Ok(parent) = self.get_thread(*parent_thread_id).await
++        {
++            parent.session.dynamic_tools().await
++        } else {
++            Vec::new()
++        };
+         let options = StartThreadOptions {
+             history_mode,
+             session_source: Some(session_source),
+             thread_source,
++            dynamic_tools,
+             metrics_service_name,
+             environments,
+             client_mcp_extensions,

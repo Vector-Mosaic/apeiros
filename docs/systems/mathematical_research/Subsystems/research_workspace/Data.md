@@ -141,7 +141,8 @@ Current source can bind one exact OPEN A1 to one direct-child reviewer and one
 Candidate-authored transitive mathematical closure. The review submission is
 captured through the existing Raw Capture/CAS owner and is the sole source for
 the deterministic reserved triage Evidence. Optional cited Evidence must
-already be in that closure; a newly discovered concrete defect requires no
+be a valid exact Evidence reference, not necessarily in that closure; a newly
+discovered concrete defect requires no
 preexisting Evidence because the captured submission supplies its source.
 `invalidated` appends one immutable resolution for only that exact A1, while
 `admission_ready` leaves it OPEN. No new triage table, ledger, or Mission
@@ -158,7 +159,7 @@ is `reject` or `authorize_exact_delta`. A material-objection Review must carry
 one or more concrete preserved material mathematical objections. A rejecting
 Decision may follow either Review disposition, but must carry the admitter's
 own concrete objections sufficient to defeat the exact frozen claim and exact
-Case-bounded cited basis. Its commit atomically appends the independently
+cited sources actually used, including sources outside the authored Case basis. Its commit atomically appends the independently
 invalidated resolution for only the bound A1. The earlier `admission_ready`
 triage remains immutable and exact-readable. Generic uncertainty, incomplete
 review, confidence, or operational readiness creates neither reject nor

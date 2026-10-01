@@ -11,7 +11,7 @@ const commonSource = `${instructionRoot}AGENTS.md`
 
 // Keep these five paths in the built-product generated asset hash inventory.
 // default, worker and explorer share fallback.toml.
-// Role names, descriptions, capabilities and caller grants are bound by Host/Core.
+// Role names, descriptions, shared reads and formal submission powers are bound by Host/Core.
 const roles = [
   ['rh_researcher', [commonSource, `${instructionRoot}Researcher.md`]],
   ['rh_helper', [commonSource, `${instructionRoot}Helper.md`]],

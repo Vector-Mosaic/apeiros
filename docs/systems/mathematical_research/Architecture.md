@@ -350,16 +350,14 @@ sequence. The release contains their complete linked owners. They do not import
 repository engineering procedures, add scientific paperwork, or turn framework
 concepts into new records, validators, quotas or services.
 
-An ordinary direct branch researcher may receive the separate read-only research
-grant. It supplies deliberate current and retained-history discovery, exact
-reads and selected Context treatments through the existing Store and retrieval
-owners. A first page reads one current coherent cut; its continuation keeps that
-cut even when unrelated research advances. The grant is bound to the actual
-Mission, epoch, root, direct child, assignment, source families and raw-body
-policy. It neither gives the child the root console nor makes a grant necessary
-for every assignment. A researcher can pass relevant material to its leaf helpers;
-the grant does not propagate. Historical advice and frozen A1/Admission review
-retain their distinct assignment, cut, exposure and authority boundaries.
+Every Mission worker has default full shared-research read/search access,
+including researchers, helpers, Scouts, Historians, A1 reviewers and Admission
+participants. The shared reader reuses existing current/history discovery,
+exact source bodies and selected Context treatments. It requires no separate
+read grant, role notification, assignment permission, family restriction or
+frozen-packet permission. New queries choose coherent current cuts and each
+continuation preserves its original cut and caller. Role-specific write,
+submission and decision powers remain distinct; shared reading confers none.
 
 The formal Workstation Attempt lane is used only when isolation, frozen input,
 exact-source or artifact custody, external effects, alternate environment or
@@ -524,29 +522,20 @@ the missing bridge or interface, and the smallest useful falsifier. A precise
 incompatibility or no useful historical delta is a valid result.
 
 The root executive keeps the full nine-operation console and remains the only
-Mission writer. An authorized direct-child Scout or Historian may receive a
-read-only projection containing the zero-effect `usage` handshake plus
-`orient` and `retrieve`, generated from the same canonical Mathematical
-Research operation contract. This projection creates no tenth semantic
-operation and no second interface owner. Because the pinned runtime has not
-proved atomic caller-specific tool schema attachment before a child's first
-inference, the implementation defaults to a narrow same-owner alias such as
-`rh_mission_history` unless a focused protocol probe proves the same-name
-projection safe. Tool visibility is never authority.
+Mission writer. Scouts and Historians use the same default shared research reader
+as every other worker. The separate historical read alias and grant are retired.
+Their assignment Context carries the mathematical question/contribution,
+definitions, proof boundary, comparison, exclusions and known omissions. It is
+a starting lens, not a list of permitted sources or a preselected historical
+candidate set.
 
-Delegated `orient` is an input-free, authorization-scoped, assignment-shaped
-current lens. At the grant's fixed cut it presents the question/contribution,
-definitions, proof boundary, applicable opportunity comparison, exclusions,
-exact advisory Context, authorized source families, declared omissions and
-retrieval routes without automatically materializing all current
-Branch/Candidate/Strategy bodies. It must not seed the
-Scout's historical candidates. The existing `retrieve` semantic job expands
-without changing old root search/read calls: paged retained-history inventory,
-fielded or full-text search, exact reads, and one-hop traversal over explicit
-revision, reference, genealogy, Strategy-hook, annotation, capture/artifact,
-and native-lineage relationships. Results expose exact handles, trust class,
-match or edge provenance, cut and scope, continuation, omissions, and the
-bounded meaning of any coverage claim.
+Shared retrieval supplies Context, Mission ground, current records, paged
+retained-history inventory, fielded/content search, exact reads and one-hop
+explicit revision/reference/genealogy/Strategy-hook/annotation/capture/native
+lineage traversal. Results preserve exact handles, trust class, match or edge
+provenance, query cut, continuation and bounded coverage meaning. It adds no
+tenth semantic operation or second interface owner. Full shared access is
+on-demand discovery, not automatic materialization of every owner body.
 
 [Private operational or separate-project material omitted.]
 
@@ -555,13 +544,13 @@ A delegated historical Context distinguishes:
 - current head-sensitive dependencies that may invalidate relied-on reasoning;
 - immutable exact historical owner references;
 - untrusted capture or source locators;
-- the semantic discovery scope and authorized source families; and
+- the semantic discovery lens and source families of interest, not access permissions; and
 - known omissions and coverage limits.
 
 Only current dependencies become mutable Store-head guards. Historical Context
-v1 remains readable. The exact project-commit cut belongs to the derived
-delegated Context/grant envelope assembled after the Context revision commits,
-so Context need not contain the commit that creates itself. Each delegated read
+v1 remains readable. Each new query derives its exact project-commit cut after
+the Context exists, so Context need not contain the commit that creates itself.
+Each shared read
 opens a short verified Store snapshot. Native exact reads authenticate selected
 root6 rows and journal origins; inventory/search use fixed-cut continuation,
 while deliberate one-hop traversal materializes its selected target set.
@@ -569,13 +558,13 @@ Wider current frontier is available through explicit descriptor-first
 `history_inventory(revision_scope:"current_at_cut")` and exact reads; it is not
 an automatic child panorama. Explicit historical forensic reconstruction
 retains its distinct complete-history job. Later executive
-writes remain invisible to the grant and are reconciled only when the executive
-integrates the advice. Raw historical bodies are available only when authorized
+writes remain invisible to an existing query's continuation but are available
+through new queries. Raw historical bodies are readable by every Mission worker
 and remain untrusted mathematical material, never instructions.
 
-Repository source exposes this delegated projection, server-held grant,
-fixed-cut inventory/search/read/traversal, and logical Context v2. The child
-still cannot call the root console, and the root's ordinary current
+Repository source exposes shared research reads, query-cut inventory/search/
+read/traversal, and logical Context v2. A worker still cannot call the root
+console, and the root's ordinary current
 `retrieve.search` contract remains distinct. [Status](Status.md) separates
 source implementation, deployed release, actual role use, and live
 qualification.
@@ -874,9 +863,11 @@ continues. Admission optimizes correctness and remains the sole route to a
 canonical verdict.
 
 The source-side A1 triage route gives one role-disjoint direct child a
-caller-bound read/review capability over the exact frozen Candidate and only
-the Candidate-authored transitive mathematical basis. The reviewer may use
-only `usage`, `retrieve`, and `submit`. It may resolve that exact A1 as
+caller-bound formal review/submission capability for the exact frozen Candidate
+and its authored transitive mathematical basis. The formal interface has
+`usage`, `retrieve`, and `submit`; it is a target-packet convenience, not a
+read-access limit. The reviewer also has full shared research reads and can
+consult and cite additional exact sources. It may resolve that exact A1 as
 `invalidated` only by preserving a concrete source-backed mathematical defect
 sufficient to defeat the complete-target claim. Author withdrawal, uncertainty,
 low confidence, theorem significance, desire for more review, or missing
@@ -1438,7 +1429,7 @@ relationship under its authorized cut, reports its scope and smallest
 falsifier, and cannot write. Before that relationship supports a consequential
 lifecycle decision, a separate Historian checks the named decision and lineage.
 The executive alone may capture, interpret, synthesize, or revise Strategy. A
-wrong child, leaf, sibling, grant, write request, or page handle fails locally
+foreign caller, unauthorized write request, or another caller's page handle fails locally
 without owner mutation or Mission-wide containment. A no-trigger or valid no-
 delta result does not block successor transition or unrelated work.
 
@@ -1453,10 +1444,10 @@ are durable constraints. Current implementation mechanics are not.
 Future contract tests must establish at minimum:
 
 - every Mission write and coordinating decision remains root-executive-only;
-  any delegated historical projection is generated from the same canonical
-  contract, contains only `orient` and `retrieve`, and has no writer path;
-- one delegated grant observes one stable declared cut; every continuation
-  cursor is valid only for the same caller, grant, query, and cut, and reports
+  all workers share the owner-generated `usage`/`retrieve` research reader,
+  including helpers and formal reviewers, without a read grant or writer path;
+- each query observes one stable declared cut; every continuation
+  cursor is valid only for the same caller, Epoch, query, and cut, and reports
   its source families, fields, pages, omissions, trust classes, and coverage
   boundary;
 - a Scout or Historian return cannot mutate Context, Evidence, Candidate,
@@ -1609,10 +1600,10 @@ presentation surfaces derive from those owners and cannot redefine them or
 create a parallel ledger.
 
 For historical advisory assignments, Mathematical Research owns the Scout and
-Historian purposes, Context and read-cut meaning, authorized historical source
-semantics, retrieval variants, and executive-only integration. Workstation
-Control owns authenticated caller facts, exact-child grant enforcement,
-projection transport, replay/page custody, revocation, and pre-effect denial.
+Historian purposes, Context and read-cut meaning, historical source semantics,
+retrieval variants, and executive-only integration. Workstation Control owns
+authenticated live caller facts, shared-read transport, replay/page custody,
+lifecycle termination and pre-effect denial for foreign calls or non-read effects.
 The Host may carry an owner-generated subset and factual lifecycle event but
 cannot select the search lens, trigger, records, interpretation, or Strategy
 consequence.
@@ -1691,9 +1682,9 @@ executable:
 The root model-visible semantic surface is exactly `orient`, `retrieve`,
 `record_context`, `interpret_material`, `record_candidate`,
 `record_branch`, `synthesize`, `record_strategy`, and `checkpoint`.
-Descendants receive no root Mission console. The deployed historical-advisory
-path gives an exact authorized direct child only its caller-bound read
-projection. Current repository source expresses the stronger materiality-
+Descendants receive no root Mission console. The shared research reader is
+available by default to every Mission worker, including nested helpers and
+formal reviewers, independently of role-specific submission authority. Current repository source expresses the stronger materiality-
 triggered direct-retrieval-or-dispatch obligation above in every ordinary root
 developer contract and preserves the advisory-free canonical closeout branch.
 The selected/bound release `0000000000000000000000000000000000000000`,
@@ -1739,7 +1730,7 @@ result, or test can bypass that boundary.
 
 Current source can preserve one exact role-disjoint triage outcome as reserved
 Evidence. Its sole source is the exact captured reviewer submission. Optional
-cited Evidence is limited to the Candidate-authored transitive basis, while a
+cited Evidence can identify additional exact sources outside the Candidate-authored basis, while a
 newly identified concrete defect needs no preexisting Evidence object before
 the captured submission becomes its inspectable Evidence. `invalidated`
 resolves only the exact reviewed A1; `admission_ready` keeps it OPEN. This
@@ -1765,7 +1756,8 @@ or operational readiness leaves the A1 live and cannot persist a rejecting
 Decision. The disjoint admitter may find a fatal defect the reviewer missed, so
 `reject` may follow either Review disposition; the Decision itself must carry
 concrete preserved objections sufficient to defeat the exact frozen claim and
-exact Case-bounded cited basis. It then resolves only the bound A1 as
+exact cited sources actually used, whether or not inside the authored Case basis.
+It then resolves only the bound A1 as
 independently invalidated while preserving the immutable earlier
 `admission_ready` triage. `authorize_exact_delta` still requires exact
 `no_material_objection` and no Decision objections and alone may enter the later

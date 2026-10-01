@@ -4,11 +4,17 @@
 
 ## Scope
 
+### Read-access supersession — 2026-10-01
+
+[Private operational or separate-project material omitted.]
+
+
 The [September 14 cumulative scientific Context decision](20260914_mathematical_research_cumulative_scientific_context.md)
 adds contribution-centered consideration/discovery before a particular
 historical counterpart or pending decision is recognized. It does not replace
 the three-predicate affected-decision obligation, separate Historian lifecycle
-safeguard, exact-child grants or executive-only integration below. This record
+safeguard or executive-only integration below. Its read-grant mechanics are
+superseded by the October 1 access decision above. This record
 retains the rationale and unaffected authority of the August 31 decision.
 
 This decision controls what the Mathematical Research Mission executive must do

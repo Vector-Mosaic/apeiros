@@ -327,16 +327,11 @@ current Goal binding. Host lifecycle, raw-capture, reconstruction, failure,
 and formal-execution actions are operational plumbing and are not additional
 semantic operations.
 
-The repository implementation also projects a same-owner read-only alias,
-`rh_mission_history`, for an exact granted direct child, plus the root-only
-operational `rh_mission_history_grant` action. The [historical advisory
-materiality ADR](../../adr/20260831_mathematical_research_historical_advisory_materiality_obligation.md)
-preserves this access contract and separately owns the stronger decision-local
-action target. The alias exposes only `usage`, `orient`, and `retrieve`; its
-fixed-cut historical inventory, search, exact read, and explicit relationship
-traversal do not replace or widen the root `retrieve` contract. Tool visibility
-is not authority: Core and the Host bind the alias to the authenticated caller
-and a server-held grant. The semantic operation ID set remains exactly nine.
+The shared Mission worker reader below replaces the historical-only alias and
+read-grant action. The [historical advisory materiality ADR](../../adr/20260831_mathematical_research_historical_advisory_materiality_obligation.md)
+retains its decision-local historical obligation, not its superseded access
+gates. Current/history reads reuse the same canonical semantic and Store owners;
+Core and Host supply the actual live Mission caller without a grant envelope. The semantic operation ID set remains exactly nine.
 Native root6 exact versioned reads authenticate selected rows/origins only;
 inventory, search, changes, hooks, and Captures share examination quantum
 `Q=256`. A response consumes at most 256 candidate positions and may pull one
@@ -359,39 +354,44 @@ integer continuation. Bare selectors, schema9/root5, migrated root5 rows, and
 explicit legacy compatibility routes retain exhaustive fallback. Root exact
 `read`, native root6 discovery/changes/hooks/captures, schema-v1 checkpoint
 sections, schema-v2 checkpoint `unresolved_pointers`, and `proof_attention`
-bypass complete recovery facts. Delegated historical orientation and schema-v2
-checkpoint summary/transitive-owner/causal-pointer/pending-capture sections
-remain explicit materialization routes.
+bypass complete recovery facts. Schema-v2 checkpoint summary/transitive-owner/causal-pointer/pending-capture
+sections remain explicit materialization routes. Historical assignment Context
+is available through the shared exact/selected Context reader.
 
-[Private operational or separate-project material omitted.]
+The historical alias/grant implementation is superseded by shared worker reads.
+Its old deployment evidence remains history; [Status](Status.md) owns current
+installed behavior. The unchanged positive-materiality historical obligation
+is not evidence of actual advisory use or universal executive compliance.
 
-### Ordinary researcher read projection
+### Shared Mission worker read projection
 
-The same canonical operation owner declares `research_read_tool`: its grant,
-request and result schemas are generated from `mission_operation_contract.py`.
-The Host exposes `rh_mission_research_read_grant` only to the root and
-`rh_mission_research_read` only for an authorized registered direct-child
-research assignment. It is a distinct read capability, not another semantic
-Mission operation or an expanded historical-advisory grant.
+The canonical operation owner declares `research_read_tool`; its request and
+result schemas are generated from `mission_operation_contract.py`.
+`rh_mission_research_read` and its result-page alias are available by default
+to every active Mission worker, including branch researchers, helper leaves,
+Scouts, Historians, A1 reviewers, Admission reviewers and admitters. There is no
+read-grant action or permission envelope, and no role, assignment, source-family
+or frozen-packet read restriction. The historical read-only alias and grant are
+retired; historical questions use this same owner-generated reader.
 
-The child request selects `usage` or `retrieve`. Retrieve reuses ordinary
-current `read`/`search`, existing historical inventory/search/read/relationship
-selections and `selected_context` for an exact whole Context or selected
-treatments with enclosing qualifications. A grant binds the actual project,
-Mission, epoch, root, direct parent, child, assignment, admitted source families
-and raw-body policy. It does not require a historical-advisory Context or fix a
-grant-wide cut. Each new query reads one coherent current cut and reports it;
-continuation binds that query, cut and caller/grant while independently checking
-current authority. Exact historical revisions retain their immutable meaning.
-Current reads/search can admit Mission and Session in addition to the existing
-families; historical selections keep their existing eight-family boundary.
+The request selects `usage` or `retrieve`. Retrieval reuses current
+`read`/`search`, historical inventory/search/read/relationship selections,
+and `selected_context` for an exact whole Context or selected treatments with
+their enclosing qualifications. Exact source/capture bodies are readable;
+their trust and disclosure handling is unchanged. Each new query selects one
+coherent current cut. Continuation keeps its query, cut and actual caller/Epoch;
+an exact historical revision retains its immutable meaning. Current reads
+include Mission and Session; historical selections retain their eight-family
+data model, not a permission-selected subset.
 
-No child request selects a writer, full root operation, formal Attempt, grant
-issuance, Strategy change or frozen review authority. Source projections, index
-and exact readers are shared with existing owners rather than duplicated. The
-[workspace access contract](Subsystems/research_workspace/Architecture.md#ordinary-delegated-research-reads)
-owns detailed selection; [Workstation transport](../workstation_control/Contracts.md#ordinary-researcher-read-contract)
-owns native identity, exclusive grant families, result paging and revocation.
+The reader has no writer lease, root semantic-operation dispatch, formal
+Attempt, Strategy or formal-review submission route. A1 and Admission keep
+their exact target and role-specific non-read assignment powers independently
+of shared reads. Existing source projections, index and exact readers remain
+the owners; no duplicate index or automatic grant is created.
+[Workspace access](Subsystems/research_workspace/Architecture.md#shared-mission-worker-research-reads)
+owns selection; [Workstation transport](../workstation_control/Contracts.md#shared-mission-worker-read-contract)
+owns native caller facts, lifecycle and result-page custody.
 
 ## Authenticated content search
 
@@ -401,17 +401,17 @@ Store/retrieval integration and structural parity are separate evidence gates.
 | Surface | Complete kinds/families | Defaults and scope |
 |---|---|---|
 | Root `retrieve.search` | `mission`, `strategy`, `branch`, `candidate`, `context`, `evidence`, `session`, `capture`, `capture-annotation` | Omitted kinds select all nine; omitted fields select `content`, `id`, `title`; page size 25; current heads at the first-page cut. |
-| Delegated `history_search` | `branches`, `candidates`, `strategies`, `contexts`, `evidence`, `capture_annotations`, `captures`, `capture_artifacts` | Omitted families select all exact granted families; fields required; page size 50; retained revisions/immutable origins at the grant cut. |
-| Delegated legacy `search` | The same eight granted families | The same historical route, with default fields `title`, `content` and page size 50. |
+| Delegated `history_search` | `branches`, `candidates`, `strategies`, `contexts`, `evidence`, `capture_annotations`, `captures`, `capture_artifacts` | Omitted families select all eight families; fields required; page size 50; retained revisions/immutable origins at the query cut. |
 
 Each route supports `id`, `title`, `content`, `relationships` and preserves
 nonempty Unicode-casefold substring OR matching, including short strings and
 matches crossing serialized JSON boundaries. Root semantic owner content and
 delegated readable/scrubbed content remain different projections, not a new
-universal document. Mission and Session are root-only; Capture artifacts are
+universal document. Mission and Session are also readable/searchable through shared current reads;
+Capture artifacts are
 delegated metadata search entries and exact-readable root artifacts, not a
 tenth root search kind. Capture/artifact search never indexes raw captured
-bodies, including under a raw-enabled delegated grant.
+bodies; on-demand exact body reading is a separate capability.
 
 Root Capture content includes the existing dynamic same-cut descriptor, not
 only immutable Capture metadata. Its coverage, checkpoint and epoch changes
@@ -631,8 +631,10 @@ Candidate A1 triage is a separate role-scoped plane and does not enlarge the
 exact nine root Mission operations. One grant binds one registered direct-child
 reviewer to one exact OPEN Candidate identity, revision, payload digest,
 Context, assignment, and Candidate-authored transitive mathematical owner
-closure. The child has only `usage`, `retrieve`, and `submit`; sibling, leaf,
-successor, cross-grant, root-console, and unrelated-workspace access is denied.
+closure. Its formal interface has `usage`, target-packet `retrieve`, and
+`submit`; other actors cannot reuse this formal submission authority. The same
+reviewer can read/search all shared research independently of that grant,
+including sources outside the packet. No worker receives the root console.
 
 The only accepted dispositions are `invalidated` and `admission_ready`.
 `invalidated` requires at least one concrete mathematical defect whose exact
@@ -647,8 +649,9 @@ One `submit` request is captured exactly once through the existing Raw
 Capture/CAS owner and is the sole source material for the deterministic
 reserved triage Evidence revision. That captured submission is the preserved,
 inspectable support for a newly identified defect; preexisting Evidence is not
-required. Optional `cited_basis` references may name only exact Evidence already
-inside the frozen Candidate-authored closure. `invalidated` resolves only that
+required. Optional `cited_basis` retains exact Evidence references but may cite
+valid Evidence outside the Candidate-authored closure. Other source use is
+preserved in the existing finding prose. `invalidated` resolves only that
 exact A1 revision. Neither disposition mutates the Candidate bytes or Strategy,
 and neither creates canonical, Admission, Mission-lifecycle, or public effect.
 The private root6 OPEN-A1 projection and exact Candidate A1 readback expose any committed
@@ -814,7 +817,9 @@ revisions that the claim actually relies upon, resolved through existing owner
 references. It is not all current heads, all related Evidence, a workspace
 snapshot, a semantic-closure dossier, or a coverage/completeness assertion.
 Additional related Workspace material does not enlarge the Case or create a
-readiness obligation.
+readiness obligation. It also does not limit which shared sources reviewers
+may consult: exact cited Evidence/Context/Branch/Candidate references may be
+outside the authored Case basis while the reviewed target and delta stay fixed.
 
 Case, Review, and Decision are durable across Executive Epochs. The reviewer
 and admitter may act in different epochs under different roots. Each actor is
@@ -840,7 +845,8 @@ and relied review and preserves `reject` or `authorize_exact_delta` plus its
 basis. `reject` may follow either Review disposition because the admitter can
 identify a fatal defect the reviewer missed, but it must itself carry one or
 more concrete preserved Decision objections sufficient to defeat the exact
-frozen claim plus exact cited basis bounded by the Case. It atomically resolves
+frozen claim plus exact cited sources actually used, including sources outside
+the Candidate-authored Case basis. It atomically resolves
 only that exact A1 as independently invalidated while preserving the earlier
 immutable `admission_ready` triage and all prior Candidate/A1 history.
 Authorization requires the relied review to carry exact
@@ -872,9 +878,10 @@ Mathematical-Research-owned plane, not a tenth operation.
 The Host names that plane explicitly. Active-root-only
 `rh_mission_admission_open` freezes the Case, and active-root-only
 `rh_mission_admission_grant` binds one of its
-existing direct children and role, the granted child receives only
-`rh_mission_admission` (`usage`, `retrieve`, `submit`), and
-`rh_mission_admission_page` continues only that caller's large result. The
+existing direct children and role. The assigned child receives
+`rh_mission_admission` (`usage`, `retrieve`, `submit`) alongside the default
+shared research reader; `rh_mission_admission_page` continues only that caller's
+large formal result. The
 closeout successor omits all four Admission aliases and receives only the root
 `rh_mission` projection for `record_strategy` and `checkpoint` plus its bound
 page continuation.

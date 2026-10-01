@@ -179,8 +179,9 @@ transaction must still succeed. Case preparation, simulation, shadow replay,
 review evidence, worker votes, Mission authorization, green tests, qualification,
 or post-commit rebind cannot decide mathematical truth. A rejected case changes
 no canonical mathematics. A valid `reject` exists only when concrete preserved
-Decision objections defeat that exact frozen claim and their cited basis stays
-inside the Case; it may follow either Review disposition when the admitter finds
+Decision objections defeat that exact frozen claim and preserve their exact
+cited sources, including sources outside the Candidate-authored Case basis;
+it may follow either Review disposition when the admitter finds
 a fatal defect the reviewer missed. It resolves only that exact A1 as
 independently invalidated while retaining the immutable `admission_ready`
 triage and Admission Evidence. Generic uncertainty or operational readiness
@@ -211,7 +212,9 @@ noncanonical storage and recovery boundaries; [Behavior](Behavior.md) and
 **Current implementation boundary.** Admission Case, review, and Decision are
 immutable reserved Evidence meanings in the existing Store/Evidence/CAS owner,
 not writes to the retained legacy Admission tables. Exact direct-child reviewer
-and admitter grants provide closed retrieval and one captured submission each.
+and admitter assignments provide the exact target packet and one captured
+submission each. Every role also has full shared research reads; the formal
+packet fixes the reviewed claim, not the readable universe.
 The controller-owned canonical writer can apply only the exact symmetric
 `proved` or `disproved` project delta authorized by a persisted Decision, after
 which an inactive retained Workspace can be rebound to the exact selected
@@ -522,8 +525,9 @@ revision made the claim is immutable, while a later revision may explicitly
 correct or demote current reach without erasing the earlier revision or A1.
 
 One role-disjoint direct-child **Candidate A1 triage reviewer** may inspect the
-exact frozen Candidate revision and only the transitive mathematical owner
-revisions that Candidate actually cites. Its closed work is `usage`,
+exact frozen Candidate revision and the transitive mathematical owner revisions
+that Candidate actually cites, while remaining free to read/search additional
+shared research and preserve the exact sources it uses. Its formal work is `usage`,
 `retrieve`, and `submit`, and its only dispositions are `invalidated` and
 `admission_ready`. `invalidated` requires a concrete preserved mathematical
 defect sufficient to defeat that exact complete-target claim. Generic
@@ -601,11 +605,11 @@ authored Candidate references and actual objections retain their meaning.
 For a delegated historical advisory assignment, Context distinguishes current
 head-sensitive dependencies, immutable exact historical owner references,
 untrusted source or capture locators, the semantic discovery scope and
-authorized source families, and known omissions and coverage limits. Only the
-current dependencies participate in mutable-head invalidation. A fixed
-project-commit read cut is derived in the assignment grant after the Context
-revision exists; it is not self-authored inside the revision that creates that
-commit.
+source families of interest, and known omissions and coverage limits. These
+focus the question, not read permissions. Only current dependencies participate
+in mutable-head invalidation. Each new shared read derives a project-commit
+cut after the Context exists; it is not self-authored inside the revision that
+creates that commit.
 
 **Truth and non-claim boundary.** Material that is available, active in
 attention, actually inspected, or genuinely depended upon occupies four
@@ -656,7 +660,7 @@ which historical records contain the opportunity.
 **Definition and scope.** A Historical Opportunity Scout is an ordinary,
 temporary advisory assignment. Given one current bottleneck, target object,
 missing property, materially changed capability, representation, or other bounded mathematical lens, it
-independently searches its authorized historical scope for an overlooked
+independently searches shared Mission history for an overlooked
 combination, transfer, application, complementary residue, or newly satisfied
 revival condition. The executive supplies current definitions, hypotheses,
 normalization, domain, proof-strength boundary, portfolio, and known exclusions
@@ -691,7 +695,8 @@ then goes to ordinary proof workers and a separate hostile checker.
 **Applying owners.** [Architecture](Architecture.md) owns the advisory role,
 historical-read semantics, and executive integration boundary. The
 [historical advisory materiality ADR](../../adr/20260831_mathematical_research_historical_advisory_materiality_obligation.md)
-owns the decision-local action rule and cross-system access decision.
+owns the decision-local action rule; the current shared worker-read contract
+supersedes its former read-access grants.
 [Status](Status.md) owns whether that action rule and access exist in current
 code or deployment.
 
@@ -738,7 +743,8 @@ decision-local obligation is not an automatic spawn or standing review service.
 **Applying owners.** [Architecture](Architecture.md) owns lifecycle relevance,
 advisory flow, and executive judgment. The [historical advisory materiality
 ADR](../../adr/20260831_mathematical_research_historical_advisory_materiality_obligation.md)
-owns the decision-local action rule and cross-system access decision.
+owns the decision-local action rule; the current shared worker-read contract
+supersedes its former read-access grants.
 [Status](Status.md) owns current implementation and activation truth.
 
 **Intentionally deferred.** This term creates no persisted Historian entity,
@@ -960,8 +966,8 @@ Research raw-capture path before destructive cleanup. Formal Attempt artifacts,
 effects, journals, and telemetry remain Workstation Control-owned. The Host
 cannot author or repair capture interpretation or checkpoint meaning. It does
 not enforce repository research budgets or stop useful work on a hidden
-deadline. It may mechanically enforce an owner-generated exact-direct-child
-historical-read grant and expose its read projection, but it cannot decide that
+deadline. It exposes the shared research reader to every active Mission worker
+using actual caller/Epoch facts, without read grants, but it cannot decide that
 a historical advisory trigger fired, select the search lens or records, spawn
 the role automatically, or interpret the return.
 

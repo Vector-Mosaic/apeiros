@@ -559,6 +559,8 @@ type DescendantRuntime = {
   depth: number
   activeTurnId: string | null
   status: GoalEpochDescendantStatus
+  /** Cancels work when this caller's actual native turn ends; grants do not own reads. */
+  dynamicOperationController: AbortController
   toolGrant: DescendantToolGrantRuntime | null
   /** First granted family survives revocation for this registered child's lifetime. */
   toolGrantFamily: DescendantToolGrantFamily | null
@@ -646,34 +648,23 @@ type CodexCliInvocation = {
 
 const REMOTE_CONTROL_DISABLED_ENV_VAR = 'CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED'
 const DYNAMIC_TOOL_NAME = /^[A-Za-z0-9_-]+$/
-const DESCENDANT_HISTORY_TOOL_NAMES = [
-  'rh_mission_history',
-  'rh_mission_history_page',
-] as const
 const DESCENDANT_CANDIDATE_A1_REVIEW_TOOL_NAMES = [
   'rh_mission_a1_review',
   'rh_mission_a1_review_page',
 ] as const
-const DESCENDANT_RESEARCH_READ_TOOL_NAMES = [
+const SHARED_RESEARCH_READ_TOOL_NAMES = [
   'rh_mission_research_read',
   'rh_mission_research_read_page',
 ] as const
+const SHARED_RESEARCH_READ_TOOL_NAME_SET: ReadonlySet<string> = new Set(SHARED_RESEARCH_READ_TOOL_NAMES)
 const DESCENDANT_ADMISSION_TOOL_NAMES = [
   'rh_mission_admission',
   'rh_mission_admission_page',
 ] as const
 const DESCENDANT_TOOL_FAMILIES = [
   {
-    family: 'historical_read',
-    toolNames: DESCENDANT_HISTORY_TOOL_NAMES,
-  },
-  {
     family: 'candidate_a1_review',
     toolNames: DESCENDANT_CANDIDATE_A1_REVIEW_TOOL_NAMES,
-  },
-  {
-    family: 'research_read',
-    toolNames: DESCENDANT_RESEARCH_READ_TOOL_NAMES,
   },
   {
     family: 'admission',
@@ -682,9 +673,7 @@ const DESCENDANT_TOOL_FAMILIES = [
 ] as const
 type DescendantToolGrantFamily = (typeof DESCENDANT_TOOL_FAMILIES)[number]['family']
 const DESCENDANT_TOOL_FAMILY_ROLES: Record<DescendantToolGrantFamily, string> = {
-  historical_read: 'rh_historical',
   candidate_a1_review: 'rh_restricted_review',
-  research_read: 'rh_researcher',
   admission: 'rh_restricted_review',
 }
 const DESCENDANT_TOOL_FAMILY_BY_NAME = new Map<string, DescendantToolGrantFamily>(
@@ -692,14 +681,17 @@ const DESCENDANT_TOOL_FAMILY_BY_NAME = new Map<string, DescendantToolGrantFamily
     toolNames.map((name) => [name, family] as const),
   ),
 )
-const DESCENDANT_TOOL_NAME_SET = new Set<string>(DESCENDANT_TOOL_FAMILY_BY_NAME.keys())
+const DESCENDANT_TOOL_NAME_SET = new Set<string>([
+  ...SHARED_RESEARCH_READ_TOOL_NAMES,
+  ...DESCENDANT_TOOL_FAMILY_BY_NAME.keys(),
+])
 
 function normalizeDescendantToolGrantSelection(
   input: readonly string[],
 ): Readonly<{ family: DescendantToolGrantFamily; allowedToolNames: readonly string[] }> {
   const invalidSelection = (): never => {
     throw new Error(
-      'descendant tool grant must select a duplicate-free historical read-tool subset or Candidate A1 review-tool subset or research read-tool subset or Admission tool subset',
+      'descendant tool grant must select a duplicate-free Candidate A1 review-tool subset or Admission tool subset',
     )
   }
   if (input.length === 0 || new Set(input).size !== input.length) {
@@ -722,9 +714,7 @@ function normalizeDescendantToolGrantSelection(
 
 function descendantToolGrantLabel(family: DescendantToolGrantFamily): string {
   const labels: Record<DescendantToolGrantFamily, string> = {
-    historical_read: 'historical read',
     candidate_a1_review: 'Candidate A1 review',
-    research_read: 'research read',
     admission: 'Admission',
   }
   return labels[family]
@@ -2249,6 +2239,23 @@ export class CodexAppServerBoundary
   }
 
   protected enqueueRuntimeMessage(message: any): Promise<void> {
+    // A cancelled child cannot wait behind its own pending read for the normal
+    // serialized lifecycle handler. Only native terminal identity ends this
+    // operation lifetime here; state/custody handling stays in the queue.
+    const terminalThreadId = message?.params?.threadId
+    const terminalChild = typeof terminalThreadId === 'string'
+      ? this.findBinding(terminalThreadId)?.descendant : null
+    if (terminalChild) {
+      const status = typeof message?.params?.status === 'string'
+        ? message.params.status : message?.params?.status?.type
+      const endedTurn = message?.method === 'turn/completed' &&
+        extractTurnId(message.params) === terminalChild.activeTurnId
+      const endedThread = message?.method === 'thread/archived' ||
+        (message?.method === 'thread/status/changed' && ['archived', 'failed', 'interrupted'].includes(status))
+      if (endedTurn || endedThread) {
+        terminalChild.dynamicOperationController.abort(new Error('native descendant terminated'))
+      }
+    }
     const observation = this.receiveRuntimeObservation(message)
     const next = this.messageQueue.then(async () => {
       this.projectRuntimeObservation(observation)
@@ -2654,6 +2661,7 @@ export class CodexAppServerBoundary
       depth,
       activeTurnId: null,
       status: 'pending',
+      dynamicOperationController: new AbortController(),
       toolGrant: null,
       toolGrantFamily: null,
       nativeAgentRole: undefined,
@@ -2661,6 +2669,86 @@ export class CodexAppServerBoundary
     parent.runtime.descendants.set(threadId, descendant)
     this.observeWorkerState({ rootThreadId: parent.rootThreadId, runtime: parent.runtime, descendant }, 'registered')
     return { rootThreadId: parent.rootThreadId, runtime: parent.runtime, descendant }
+  }
+
+  private registerNativeDescendant(thread: any): ThreadBinding | null {
+    const spawnSource = thread?.source?.subAgent?.thread_spawn
+    const sourceParent = spawnSource?.parent_thread_id
+    const parentThreadId = thread?.parentThreadId ?? sourceParent
+    if (typeof thread?.id !== 'string' || typeof parentThreadId !== 'string') return null
+    if (typeof sourceParent === 'string' && sourceParent !== parentThreadId) {
+      if (this.findBinding(thread.id) || this.findBinding(parentThreadId) || this.findBinding(sourceParent)) {
+        throw new GoalEpochMissionConsistencyError('native child source disagrees with its Goal parent')
+      }
+      return null
+    }
+    const binding = this.registerDescendant(thread.id, parentThreadId)
+    if (binding?.descendant && typeof sourceParent === 'string') {
+      const sourceRole = spawnSource.agent_role ?? null
+      const projectedRole = thread.agentRole === undefined ? sourceRole : thread.agentRole
+      if (
+        (sourceRole !== null && (typeof sourceRole !== 'string' || !sourceRole || sourceRole.trim() !== sourceRole)) ||
+        projectedRole !== sourceRole
+      ) {
+        throw new GoalEpochMissionConsistencyError('native child source disagrees with its agent role')
+      }
+      const priorRole = binding.descendant.nativeAgentRole
+      if (priorRole !== undefined && priorRole !== sourceRole) {
+        throw new GoalEpochMissionConsistencyError('native child identity changed its agent role')
+      }
+      binding.descendant.nativeAgentRole = sourceRole
+    }
+    return binding
+  }
+
+  private async reconcileNativeDescendant(
+    threadId: string,
+    includeActiveTurn = false,
+  ): Promise<ThreadBinding | null> {
+    // Native child attachment need not emit thread/started, and its first turn
+    // can precede the parent's completed-spawn item. Recover lineage from the
+    // same App Server, never from the model's tool arguments or role label.
+    const threads: any[] = []
+    const seen = new Set<string>()
+    let cursor = threadId
+    let anchor: ThreadBinding | null = null
+    for (let depth = 0; depth < GOAL_DELEGATION_MAX_DEPTH; depth += 1) {
+      if (seen.has(cursor)) return null
+      seen.add(cursor)
+      let response: any
+      try {
+        response = await this.request('thread/read', {
+          threadId: cursor,
+          includeTurns: includeActiveTurn && cursor === threadId,
+        })
+      } catch {
+        return null
+      }
+      const thread = extractThreadResult(response)?.thread
+      if (thread?.id !== cursor) return null
+      const sourceParent = thread?.source?.subAgent?.thread_spawn?.parent_thread_id
+      const parentThreadId = thread?.parentThreadId ?? sourceParent
+      if (typeof parentThreadId !== 'string' || !parentThreadId || parentThreadId === cursor) return null
+      threads.push(thread)
+      anchor = this.findBinding(parentThreadId)
+      if (anchor) break
+      cursor = parentThreadId
+    }
+    if (!anchor || anchor.runtime.stopping) return null
+    for (const thread of [...threads].reverse()) {
+      const registered = this.registerNativeDescendant(thread)
+      if (!registered || registered.rootThreadId !== anchor.rootThreadId) return null
+    }
+    const binding = this.findBinding(threadId)
+    if (includeActiveTurn && binding?.descendant) {
+      const activeTurnId = latestActiveTurnId(threads[0])
+      if (activeTurnId && binding.descendant.status === 'pending') {
+        binding.descendant.activeTurnId = activeTurnId
+        binding.descendant.status = 'active'
+        this.observeWorkerState(binding, 'status', 'active')
+      }
+    }
+    return binding
   }
 
   installDescendantToolGrant(
@@ -2680,7 +2768,7 @@ export class CodexAppServerBoundary
       input.allowedToolNames.some((name) => typeof name !== 'string')
     ) {
       throw new Error(
-        'descendant tool grant must select a duplicate-free historical read-tool subset or Candidate A1 review-tool subset or research read-tool subset or Admission tool subset',
+        'descendant tool grant must select a duplicate-free Candidate A1 review-tool subset or Admission tool subset',
       )
     }
     const { family, allowedToolNames } = normalizeDescendantToolGrantSelection(
@@ -2777,9 +2865,10 @@ export class CodexAppServerBoundary
     binding: ThreadBinding,
     turnId: string | null,
     signal: AbortSignal,
+    includeToolGrant = true,
   ): GoalEpochOperationContext {
     const descendant = binding.descendant
-    const grant = descendant?.toolGrant ?? null
+    const grant = includeToolGrant ? descendant?.toolGrant ?? null : null
     return {
       signal,
       rootThreadId: binding.rootThreadId,
@@ -2793,12 +2882,15 @@ export class CodexAppServerBoundary
     }
   }
 
-  private async revokeDescendantToolGrant(
+  private async retireDescendantOperations(
     binding: ThreadBinding,
     reason: GoalEpochDescendantToolGrantRevocationReason,
   ): Promise<void> {
     const descendant = binding.descendant
     const grant = descendant?.toolGrant
+    if (descendant && !descendant.dynamicOperationController.signal.aborted) {
+      descendant.dynamicOperationController.abort(new Error(`descendant turn ended: ${reason}`))
+    }
     if (!descendant || !grant) {
       return
     }
@@ -2827,13 +2919,13 @@ export class CodexAppServerBoundary
     }
   }
 
-  private async revokeAllDescendantToolGrants(
+  private async retireAllDescendantOperations(
     runtime: GoalRuntime,
     reason: GoalEpochDescendantToolGrantRevocationReason,
   ): Promise<void> {
     await Promise.all(
       [...runtime.descendants.values()].map((descendant) =>
-        this.revokeDescendantToolGrant(
+        this.retireDescendantOperations(
           { rootThreadId: runtime.threadId, runtime, descendant },
           reason,
         ),
@@ -3040,6 +3132,9 @@ export class CodexAppServerBoundary
     if (!child?.descendant || child.rootThreadId !== binding.rootThreadId) {
       return true
     }
+    if (item.kind === 'started' && child.descendant.nativeAgentRole === undefined) {
+      await this.reconcileNativeDescendant(child.descendant.threadId)
+    }
     const parent = this.findBinding(child.descendant.parentThreadId)
     const parentAgentPath = parent?.descendant === null
       ? '/root'
@@ -3057,7 +3152,7 @@ export class CodexAppServerBoundary
     if (item.kind === 'interrupted') {
       child.descendant.status = 'interrupted'
       child.descendant.activeTurnId = null
-      await this.revokeDescendantToolGrant(child, 'child_turn_interrupted')
+      await this.retireDescendantOperations(child, 'child_turn_interrupted')
     }
     await this.drainPendingNativeAgentMessages(binding.runtime)
     return true
@@ -3157,6 +3252,9 @@ export class CodexAppServerBoundary
       const child = this.registerDescendant(receiverThreadIds[0], senderThreadId)
       if (!child?.descendant) {
         return
+      }
+      if (child.descendant.nativeAgentRole === undefined) {
+        await this.reconcileNativeDescendant(child.descendant.threadId)
       }
       await this.observeMaterial(binding.runtime, {
         materialKind: 'assignment',
@@ -3467,34 +3565,7 @@ export class CodexAppServerBoundary
       return
     }
     if (method === 'thread/started') {
-      const thread = message?.params?.thread
-      const spawnSource = thread?.source?.subAgent?.thread_spawn
-      const sourceParent = spawnSource?.parent_thread_id
-      const parentThreadId = thread?.parentThreadId ?? sourceParent
-      if (typeof thread?.id === 'string' && typeof parentThreadId === 'string') {
-        if (typeof sourceParent === 'string' && sourceParent !== parentThreadId) {
-          if (this.findBinding(thread.id) || this.findBinding(parentThreadId) || this.findBinding(sourceParent)) {
-            throw new GoalEpochMissionConsistencyError('native child source disagrees with its Goal parent')
-          }
-          return
-        }
-        const binding = this.registerDescendant(thread.id, parentThreadId)
-        if (binding?.descendant && typeof sourceParent === 'string') {
-          const sourceRole = spawnSource.agent_role ?? null
-          const projectedRole = thread.agentRole === undefined ? sourceRole : thread.agentRole
-          if (
-            (sourceRole !== null && (typeof sourceRole !== 'string' || !sourceRole || sourceRole.trim() !== sourceRole)) ||
-            projectedRole !== sourceRole
-          ) {
-            throw new GoalEpochMissionConsistencyError('native child source disagrees with its agent role')
-          }
-          const priorRole = binding.descendant.nativeAgentRole
-          if (priorRole !== undefined && priorRole !== sourceRole) {
-            throw new GoalEpochMissionConsistencyError('native child identity changed its agent role')
-          }
-          binding.descendant.nativeAgentRole = sourceRole
-        }
-      }
+      this.registerNativeDescendant(message?.params?.thread)
       return
     }
     if (method === 'turn/started') {
@@ -3503,11 +3574,18 @@ export class CodexAppServerBoundary
       if (typeof threadId !== 'string' || !turnId) {
         return
       }
-      const binding = this.findBinding(threadId)
+      let binding = this.findBinding(threadId)
+      if (!binding || (binding.descendant && binding.descendant.nativeAgentRole === undefined)) {
+        binding = await this.reconcileNativeDescendant(threadId) ?? binding
+      }
       if (!binding) {
         return
       }
       if (binding.descendant) {
+        if (binding.descendant.activeTurnId !== turnId) {
+          binding.descendant.dynamicOperationController.abort(new Error('descendant native turn changed'))
+          binding.descendant.dynamicOperationController = new AbortController()
+        }
         binding.descendant.activeTurnId = turnId
         binding.descendant.status = 'active'
       } else {
@@ -3538,7 +3616,7 @@ export class CodexAppServerBoundary
             : status === 'interrupted'
               ? 'interrupted'
               : 'complete'
-        await this.revokeDescendantToolGrant(
+        await this.retireDescendantOperations(
           binding,
           binding.descendant.status === 'failed'
             ? 'child_turn_failed'
@@ -3612,7 +3690,7 @@ export class CodexAppServerBoundary
         if (method === 'thread/archived') {
           binding.descendant.status = 'archived'
           binding.descendant.activeTurnId = null
-          await this.revokeDescendantToolGrant(binding, 'child_archived')
+          await this.retireDescendantOperations(binding, 'child_archived')
         } else if (
           message?.params?.status === 'active' ||
           message?.params?.status?.type === 'active'
@@ -3626,15 +3704,15 @@ export class CodexAppServerBoundary
           if (statusType === 'archived') {
             binding.descendant.status = 'archived'
             binding.descendant.activeTurnId = null
-            await this.revokeDescendantToolGrant(binding, 'child_archived')
+            await this.retireDescendantOperations(binding, 'child_archived')
           } else if (statusType === 'failed') {
             binding.descendant.status = 'failed'
             binding.descendant.activeTurnId = null
-            await this.revokeDescendantToolGrant(binding, 'child_turn_failed')
+            await this.retireDescendantOperations(binding, 'child_turn_failed')
           } else if (statusType === 'interrupted') {
             binding.descendant.status = 'interrupted'
             binding.descendant.activeTurnId = null
-            await this.revokeDescendantToolGrant(binding, 'child_turn_interrupted')
+            await this.retireDescendantOperations(binding, 'child_turn_interrupted')
           }
         }
       } else {
@@ -3671,10 +3749,16 @@ export class CodexAppServerBoundary
       })
       return
     }
-    const binding = this.findBinding(call.threadId)
+    let binding = this.findBinding(call.threadId)
+    if (!binding || (binding.descendant?.status === 'pending' && binding.descendant.activeTurnId === null)) {
+      binding = await this.reconcileNativeDescendant(call.threadId, true) ?? binding
+    }
     const dynamicToolHandler = this.options.dynamicToolHandler
     const descendant = binding?.descendant ?? null
-    const delegatedGrant = descendant?.toolGrant ?? null
+    const sharedResearchRead = SHARED_RESEARCH_READ_TOOL_NAME_SET.has(call.tool)
+    // Shared research is a worker capability, not an assignment permission.
+    // A specialist's independent submission grant must not bind or revoke reads.
+    const delegatedGrant = sharedResearchRead ? null : descendant?.toolGrant ?? null
     const rootAuthorized = Boolean(
       binding &&
       !descendant &&
@@ -3687,14 +3771,20 @@ export class CodexAppServerBoundary
     const descendantAuthorized = Boolean(
       binding &&
       descendant &&
-      delegatedGrant &&
       !binding.runtime.stopping &&
-      descendant.depth === 1 &&
-      descendant.parentThreadId === binding.rootThreadId &&
+      descendant.depth >= 1 &&
+      descendant.depth <= GOAL_DELEGATION_MAX_DEPTH &&
       descendant.status === 'active' &&
       descendant.activeTurnId === call.turnId &&
-      DESCENDANT_TOOL_NAME_SET.has(call.tool) &&
-      delegatedGrant.allowedToolNames.has(call.tool) &&
+      (
+        sharedResearchRead ||
+        (
+          delegatedGrant &&
+          descendant.depth === 1 &&
+          descendant.parentThreadId === binding.rootThreadId &&
+          delegatedGrant.allowedToolNames.has(call.tool)
+        )
+      ) &&
       binding.runtime.toolNames.has(call.tool) &&
       dynamicToolHandler,
     )
@@ -3735,13 +3825,17 @@ export class CodexAppServerBoundary
       })
       return
     }
-    const operationSignal =
-      delegatedGrant?.controller.signal ?? binding.runtime.dynamicOperationController.signal
+    const operationSignal = sharedResearchRead && descendant
+      ? AbortSignal.any([
+          descendant.dynamicOperationController.signal,
+          binding.runtime.dynamicOperationController.signal,
+        ])
+      : delegatedGrant?.controller.signal ?? binding.runtime.dynamicOperationController.signal
     const resultPromise: Promise<DynamicToolCallResult> =
       cached?.result ??
       dynamicToolHandler!(
           call,
-          this.operationContext(binding, call.turnId, operationSignal),
+          this.operationContext(binding, call.turnId, operationSignal, !sharedResearchRead),
         )
         .then(coerceDynamicToolResult)
         .catch((error): DynamicToolCallResult => {
@@ -3766,7 +3860,8 @@ export class CodexAppServerBoundary
     if (
       descendant &&
       (
-        descendant.toolGrant !== delegatedGrant ||
+        (!sharedResearchRead && descendant.toolGrant !== delegatedGrant) ||
+        operationSignal.aborted ||
         descendant.status !== 'active' ||
         descendant.activeTurnId !== call.turnId ||
         binding.runtime.stopping
@@ -3776,7 +3871,9 @@ export class CodexAppServerBoundary
         success: false,
         contentItems: [{
           type: 'inputText',
-          text: `descendant ${descendantToolGrantLabel(delegatedGrant!.family)} grant is no longer active`,
+          text: sharedResearchRead
+            ? 'descendant shared research read caller is no longer active'
+            : `descendant ${descendantToolGrantLabel(delegatedGrant!.family)} grant is no longer active`,
         }],
       }
     }
@@ -5178,7 +5275,7 @@ export class CodexAppServerBoundary
     }
     runtime.stopping = true
     runtime.acceptingTools = false
-    await this.revokeAllDescendantToolGrants(runtime, 'goal_stopped')
+    await this.retireAllDescendantOperations(runtime, 'goal_stopped')
     runtime.rejectFirstTurn(new Error('bounded Goal stopped before its first turn: ' + reason))
     const ownerCheckpoint = reason === 'owner_checkpoint'
     const explicitForceStop = reason === 'explicit_force_stop'
@@ -5293,7 +5390,7 @@ export class CodexAppServerBoundary
     }
     runtime.acceptingTools = false
     runtime.stopping = true
-    await this.revokeAllDescendantToolGrants(runtime, 'goal_finalized')
+    await this.retireAllDescendantOperations(runtime, 'goal_finalized')
     await this.messageQueue
     if (runtime.stopPromise || this.activeGoals.get(threadId) !== runtime) {
       throw new Error('bounded Goal entered containment during successful finalization')
@@ -5340,7 +5437,7 @@ export class CodexAppServerBoundary
   ): Promise<void> {
     runtime.acceptingTools = false
     runtime.stopping = true
-    await this.revokeAllDescendantToolGrants(runtime, reason)
+    await this.retireAllDescendantOperations(runtime, reason)
   }
 
   private async drainRuntimeMessagesAndMaterials(runtime: GoalRuntime): Promise<void> {
@@ -5372,7 +5469,7 @@ export class CodexAppServerBoundary
     if (runtime) {
       runtime.acceptingTools = false
       runtime.stopping = true
-      await this.revokeAllDescendantToolGrants(runtime, 'runtime_removed')
+      await this.retireAllDescendantOperations(runtime, 'runtime_removed')
       this.observeWorkerState({ rootThreadId: threadId, runtime, descendant: null }, 'status', 'removed')
       for (const descendant of runtime.descendants.values()) {
         this.observeWorkerState({ rootThreadId: threadId, runtime, descendant }, 'status', 'removed')

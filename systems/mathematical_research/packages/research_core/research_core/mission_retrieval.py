@@ -1273,13 +1273,6 @@ def _native_hooks(
             "hook_after": None, "strategy": deep_thaw(strategy),
         }
 
-_RESEARCH_KIND_FAMILIES = {
-    **{kind: family for family, kind in _FAMILIES.items()},
-    "mission": "missions", "session": "sessions",
-    "capture": "captures", "capture-artifact": "capture_artifacts",
-}
-
-
 def _research_selected_context(service: Any, selection: Mapping[str, Any], *, cut: int) -> dict[str, Any]:
     from .context_revision import context_reference_projection, validate_context_source_selection
     from .executive_orientation import source_qualification_document
@@ -1315,14 +1308,14 @@ def _research_selected_context(service: Any, selection: Mapping[str, Any], *, cu
 
 
 def research_retrieve(
-    service: Any, selection: Mapping[str, Any], *, grant: Mapping[str, Any],
+    service: Any, selection: Mapping[str, Any], *, caller: Mapping[str, Any],
     research_query_context: Mapping[str, Any],
 ) -> tuple[dict[str, Any], int]:
     """Read within the caller's held snapshot; never enter the root console.
 
     The separate public family boundary checks live authority first. Shared
     readers keep their ordinary custody/index semantics; the private outer MAC
-    binds current-query continuation to this child, grant, assignment and cut.
+    binds current-query continuation to this child, Executive Epoch and cut.
     """
     from .mission_operation_contract import HISTORICAL_RETRIEVE_MODES, HISTORICAL_SOURCE_FAMILIES, RETRIEVE
 
@@ -1336,32 +1329,12 @@ def research_retrieve(
     cut = int(current["project_commit"])
     query = {key: deep_thaw(value) for key, value in selection.items() if key != "cursor"}
     mode = str(query["mode"])
-    families = set(grant["source_families"])
     if mode == "search":
-        permitted = [kind for kind in (*OWNER_KINDS, "capture", "capture-annotation")
-                     if _RESEARCH_KIND_FAMILIES[kind] in families]
-        query.setdefault("kinds", permitted)
-        if not query["kinds"] or set(query["kinds"]) - set(permitted):
-            _error("research_read_scope_denied", "Search kinds exceed the granted scientific source families.")
         query = _normalized(query)
     elif mode in HISTORICAL_RETRIEVE_MODES:
-        permitted = [family for family in HISTORICAL_SOURCE_FAMILIES if family in families]
-        query.setdefault("source_families", permitted)
-        if not query["source_families"] or set(query["source_families"]) - set(permitted):
-            _error("research_read_scope_denied", "Historical selection exceeds the granted source families.")
-    handles = query.get("ids", [query["id"]] if mode == "selected_context" else [])
-    for handle in handles:
-        kind, _, _ = service._parse_retrieval_id(str(handle))
-        if _RESEARCH_KIND_FAMILIES.get(kind) not in families:
-            _error("research_read_scope_denied", "The exact requested owner is outside the granted source families.")
-        if kind == "capture-artifact" and mode == "read" and grant["raw_body_policy"] != "allow_untrusted_material":
-            _error("research_read_raw_body_denied", "This grant authorizes capture metadata only.")
-    scope = {"schema_version": "mathematical_research.research_read_cursor_scope.v1",
-             "grant_id": grant["grant_id"], "assignment_id": grant["assignment_id"],
-             "project_id": grant["project_id"], "mission_id": grant["mission_id"],
-             "executive_epoch_id": grant["executive_epoch_id"],
-             "root_thread_id": grant["root_thread_id"], "child_thread_id": grant["child_thread_id"],
-             "parent_thread_id": grant["parent_thread_id"], "query": query}
+        query.setdefault("source_families", list(HISTORICAL_SOURCE_FAMILIES))
+    scope = {"schema_version": "mathematical_research.research_read_cursor_scope.v2",
+             **deep_thaw(caller), "query": query}
     continuation = None
     if selection.get("cursor") is not None:
         try:
@@ -1377,7 +1350,7 @@ def research_retrieve(
                 raise ValueError("research source cut changed")
             continuation = decoded["position"]
         except (ValueError, TypeError, KeyError, UnicodeError) as exc:
-            _error("research_read_cursor_invalid", "Research continuation no longer matches this exact live grant/query/cut.")
+            _error("research_read_cursor_invalid", "Research continuation no longer matches this exact caller/Epoch/query/cut.")
     if mode == "read":
         indexed_cut = cut if service._store.read_metadata()["schema_version"] == 12 else None
         result = {"mode": mode, "purpose": query["purpose"],
@@ -1398,9 +1371,8 @@ def research_retrieve(
         if continuation is not None:
             historical_query["cursor"] = continuation
         historical = service._execute_scientific_history_read(
-            {"operation": RETRIEVE, "input": historical_query},
-            validated_grant={**deep_thaw(grant), "source_families": [family for family in HISTORICAL_SOURCE_FAMILIES if family in families],
-                             "project_commit_cut": cut}, ordinary_research=True,
+            historical_query, project_commit_cut=cut,
+            cursor_mac_key=research_query_context["cursor_mac_key"],
         )
         result = deep_thaw(historical["result"])
         continuation = result["next_cursor"]

@@ -118,34 +118,16 @@ export type CheckpointSourceFailureWarningObserver = (
   warning: CheckpointSourceFailureWarning,
 ) => unknown
 
-export interface HistoricalReadGrantBinding extends ExecutiveEpochBinding {
-  childThreadId: string
-  parentThreadId: string
-  depth: number
-}
-
-export interface ResearchReadGrantBinding extends ExecutiveEpochBinding {
-  childThreadId: string
-  parentThreadId: string
-  depth: number
-}
-
 export interface CandidateA1ReviewGrantBinding extends ExecutiveEpochBinding {
   childThreadId: string
   parentThreadId: string
   depth: number
 }
 
-export interface DelegatedReadBinding extends ExecutiveEpochBinding {
+export interface ResearchReadBinding extends ExecutiveEpochBinding {
   callerThreadId: string
   parentThreadId: string
   depth: number
-  turnId: string
-  grantId: string
-}
-
-export interface ResearchReadBinding extends DelegatedReadBinding {
-  assignmentId: string
 }
 
 export interface CandidateA1ReviewBinding extends ExecutiveEpochBinding {
@@ -256,19 +238,8 @@ export interface MissionOwnerBridge {
     rootQueryContext?: Readonly<{ cursor_mac_key: string }>,
     warningObserver?: CheckpointSourceFailureWarningObserver,
   ): Promise<JsonObject>
-  issueHistoricalReadGrant(
-    request: unknown,
-    binding: HistoricalReadGrantBinding,
-    signal?: AbortSignal,
-  ): Promise<JsonObject>
-  issueResearchReadGrant(
-    request: unknown,
-    binding: ResearchReadGrantBinding,
-    signal?: AbortSignal,
-  ): Promise<JsonObject>
   executeResearchRead(
     request: unknown,
-    grant: JsonObject,
     binding: ResearchReadBinding,
     signal: AbortSignal | undefined,
     researchQueryContext: Readonly<{ cursor_mac_key: string }>,
@@ -276,12 +247,6 @@ export interface MissionOwnerBridge {
   issueCandidateA1ReviewGrant(
     request: unknown,
     binding: CandidateA1ReviewGrantBinding,
-    signal?: AbortSignal,
-  ): Promise<JsonObject>
-  executeDelegatedRead(
-    request: unknown,
-    grant: JsonObject,
-    binding: DelegatedReadBinding,
     signal?: AbortSignal,
   ): Promise<JsonObject>
   executeCandidateA1Review(
@@ -1197,23 +1162,6 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     }, signal, warningObserver)
   }
 
-  issueHistoricalReadGrant(
-    request: unknown,
-    binding: HistoricalReadGrantBinding,
-    signal?: AbortSignal,
-  ): Promise<JsonObject> {
-    return this.invoke('issue_historical_read_grant', {
-      request,
-      binding: {
-        rootThreadId: binding.rootThreadId,
-        executiveEpochId: binding.executiveEpochId,
-        childThreadId: binding.childThreadId,
-        parentThreadId: binding.parentThreadId,
-        depth: binding.depth,
-      },
-    }, signal)
-  }
-
   issueCandidateA1ReviewGrant(
     request: unknown,
     binding: CandidateA1ReviewGrantBinding,
@@ -1231,33 +1179,14 @@ export class PythonMissionBridge implements MissionOwnerBridge {
     }, signal)
   }
 
-  issueResearchReadGrant(
-    request: unknown,
-    binding: ResearchReadGrantBinding,
-    signal?: AbortSignal,
-  ): Promise<JsonObject> {
-    return this.invoke('issue_research_read_grant', {
-      request,
-      binding: {
-        rootThreadId: binding.rootThreadId,
-        executiveEpochId: binding.executiveEpochId,
-        childThreadId: binding.childThreadId,
-        parentThreadId: binding.parentThreadId,
-        depth: binding.depth,
-      },
-    }, signal)
-  }
-
   executeResearchRead(
     request: unknown,
-    grant: JsonObject,
     binding: ResearchReadBinding,
     signal: AbortSignal | undefined,
     researchQueryContext: Readonly<{ cursor_mac_key: string }>,
   ): Promise<JsonObject> {
     return this.invoke('execute_research_read', {
       request,
-      grant,
       research_query_context: { cursor_mac_key: researchQueryContext.cursor_mac_key },
       binding: {
         rootThreadId: binding.rootThreadId,
@@ -1265,30 +1194,6 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         callerThreadId: binding.callerThreadId,
         parentThreadId: binding.parentThreadId,
         depth: binding.depth,
-        turnId: binding.turnId,
-        grantId: binding.grantId,
-        assignmentId: binding.assignmentId,
-      },
-    }, signal)
-  }
-
-  executeDelegatedRead(
-    request: unknown,
-    grant: JsonObject,
-    binding: DelegatedReadBinding,
-    signal?: AbortSignal,
-  ): Promise<JsonObject> {
-    return this.invoke('execute_delegated_read', {
-      request,
-      grant,
-      binding: {
-        rootThreadId: binding.rootThreadId,
-        executiveEpochId: binding.executiveEpochId,
-        callerThreadId: binding.callerThreadId,
-        parentThreadId: binding.parentThreadId,
-        depth: binding.depth,
-        turnId: binding.turnId,
-        grantId: binding.grantId,
       },
     }, signal)
   }

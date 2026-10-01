@@ -182,9 +182,9 @@ test('real owner snapshot and generated projection pass the compiled stopped ins
     assert.match(missionTool.description, /search, inventory, checkpoint, changes_since_checkpoint, hooks, captures, and proof_attention/)
     assert.match(missionTool.description, /read consumes an exact selected handle/)
     assert.deepEqual(emitted.request.dynamicTools!.map(({ name }) => name), [
-      'rh_mission', 'rh_mission_history_grant', 'rh_mission_history', 'rh_mission_a1_review_grant',
+      'rh_mission', 'rh_mission_research_read', 'rh_mission_a1_review_grant',
       'rh_mission_a1_review', 'rh_mission_admission_open', 'rh_mission_admission_grant', 'rh_mission_admission',
-      'rh_formal_attempt', 'rh_mission_page', 'rh_mission_history_page', 'rh_mission_a1_review_page', 'rh_mission_admission_page',
+      'rh_formal_attempt', 'rh_mission_page', 'rh_mission_research_read_page', 'rh_mission_a1_review_page', 'rh_mission_admission_page',
     ])
     const operationNames = ['orient', 'retrieve', 'record_context', 'interpret_material', 'record_candidate',
       'record_branch', 'synthesize', 'record_strategy', 'checkpoint']

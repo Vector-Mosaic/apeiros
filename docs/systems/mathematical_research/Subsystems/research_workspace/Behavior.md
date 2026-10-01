@@ -79,36 +79,30 @@ Campaign transaction or hidden tenth lifecycle operation. Host bridge actions
 for Epoch binding, raw capture, reconstruction, failure recording, formal
 execution, and Mission fencing are nonsemantic owner plumbing.
 
-## Ordinary researcher source access
+## Shared Mission worker source access
 
-The executive may grant an exact registered direct-child researcher the
-separate read-only `rh_mission_research_read` interface for its scientific
-assignment. It requires no historical-advisory Context and does not make the
-researcher a semantic writer. Its `usage` and `retrieve` modes support granted
-current exact reads/search, historical inventory/search/exact reads/one-hop
-traversal, and an explicit selected-Context read. Exact Evidence retrieval keeps
-its source-artifact navigation. Raw bodies are available only when the grant's
-raw-body policy allows untrusted material; metadata-only grants do not acquire
-raw access through another selector.
+Every active Mission worker has the same read-only `rh_mission_research_read`
+interface by default, including helper leaves, historical specialists, A1
+reviewers and Admission participants. No read grant, assignment permission,
+role notification, family restriction or frozen-packet permission is needed.
+`usage` and `retrieve` support full current records, historical inventory/
+search/exact reads/one-hop traversal, selected Context and exact source/capture
+bodies. Existing trust labels and disclosure handling remain.
 
-A fresh query reads one coherent current cut. Its continuation remains fixed
-to that cut and exact query/caller/grant while current authority is rechecked.
-A later fresh query can observe subsequent research. An exact historical
-revision remains exact, and selected Context treatments retain complete bodies
-and enclosing qualifications without recursively expanding sources or other
-treatments. Missing selected treatment keys reject the selection rather than
-returning a silently incomplete account.
+A fresh query reads one coherent current cut. Its continuation preserves the
+query/cut/caller/Epoch, and later new queries can observe subsequent research.
+Exact revisions remain exact; selected Context treatments preserve their complete
+bodies and enclosing qualifications without recursively expanding every source.
+A missing selected treatment is rejected rather than silently omitted.
 
-The grant is limited to the active epoch and exact direct child. It is separate
-from fixed-cut Historical Opportunity Scout/Lifecycle Historian access and
-frozen A1/Admission review. Read access never adds write, formal-execution,
-checkpoint, provider, canonical or public authority. A researcher may supply
-useful source material to its leaf helpers; the helpers do not inherit the
-grant. The parent remains responsible for synthesis and reporting, and the
-executive remains responsible for adopting consequential findings through the
-existing owners. [Architecture](Architecture.md#ordinary-delegated-research-reads)
-owns this boundary and its current-source contract; installation and runtime
-use remain separately evidenced in [system Status](../../Status.md).
+Workers obtain needed source directly while remaining responsible for their
+assigned role. Shared reading does not add executive writes, formal execution,
+checkpoint, provider, canonical or public authority. A1/Admission assignments
+still bind their exact reviewed claim and formal submission/decision powers,
+not the sources they can consult. Parents synthesize and the executive adopts
+consequential findings through existing scientific owners.
+[Architecture](Architecture.md#shared-mission-worker-research-reads) owns this
+boundary; installation and runtime use are evidenced in [Status](../../Status.md).
 
 ## Capture and Evidence behavior
 
@@ -213,8 +207,10 @@ The separate Admission plane may freeze only one exact OPEN
 the transitive mathematical owner revisions that Candidate actually relies on.
 The active root freezes it with `rh_mission_admission_open`, binds one of its
 existing direct children and role through `rh_mission_admission_grant`, and
-gives that child only `rh_mission_admission` (`usage`, `retrieve`, `submit`)
-plus caller-bound `rh_mission_admission_page` continuation.
+gives that child `rh_mission_admission` (`usage`, `retrieve`, `submit`)
+plus caller-bound `rh_mission_admission_page` continuation. These formal tools
+coexist with default full shared research reads; their packet fixes the claim,
+not the sources that role may consult.
 One author- and triage-disjoint direct child independently reviews the frozen
 Case; a different direct child makes the Admission Decision. Each role is
 authenticated under its own active root, including fresh grants over retained
@@ -229,7 +225,7 @@ threshold, mandatory round, or all-Workspace readiness condition.
 objections. The admitter may identify a fatal defect the reviewer missed, so
 `reject` may follow either Review disposition; its Decision must preserve its
 own concrete objections sufficient to defeat the exact frozen claim and exact
-Case-bounded cited basis. It atomically resolves only the bound A1 as
+cited sources actually used, including sources outside the authored Case basis. It atomically resolves only the bound A1 as
 independently invalidated while preserving the immutable earlier
 `admission_ready` triage. Generic uncertainty, incomplete review, confidence,
 or operational readiness persists no reject and leaves A1 live.

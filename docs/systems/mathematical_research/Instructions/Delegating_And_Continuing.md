@@ -22,9 +22,9 @@ Do not resend the whole scientific panorama or every prior response on each turn
 
 ### Parent/worker transfer
 
-Transfer the question, consumer requirements, and meaningful source basis, not the whole parent transcript. An ordinary branch worker may discover relevant material the parent did not predict through its actual read grant. Return inspectable mathematics, precise conditions, useful unexpected findings, and exact source support. A compressed conclusion or a claim of completion is insufficient when the consumer needs its derivation. The parent integrates rather than automatically accepts the result, and can retain a valid lemma while rejecting its proposed extension.
+Transfer the question, consumer requirements, and meaningful source basis, not the whole parent transcript. Every Mission worker, including helpers and reviewers, may discover relevant shared research the parent did not predict through the default shared reader. Return inspectable mathematics, precise conditions, useful unexpected findings, and exact source support. A compressed conclusion or a claim of completion is insufficient when the consumer needs its derivation. The parent integrates rather than automatically accepts the result, and can retain a valid lemma while rejecting its proposed extension.
 
-Send a decision-changing correction to affected active workers so they do not continue relying on the superseded premise; unrelated writes do not require global synchronization. Helpers keep their parent-supplied source boundary and restricted reviewers receive only their frozen basis. The transfer does not copy authority or imply inherited access.
+Send a decision-changing correction to affected active workers so they do not continue relying on the superseded premise; unrelated writes do not require global synchronization. Helpers can retrieve sources themselves. Reviewers retain the exact reviewed claim while consulting any shared research they need and recording their actual sources. Shared reading does not transfer another worker's write, submission or decision powers.
 
 ### Fresh executive succession
 

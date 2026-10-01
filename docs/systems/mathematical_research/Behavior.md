@@ -269,13 +269,13 @@ Purpose-shaped Context preserves the relied-on question and ground; it is
 grouped by question and
 purpose rather than worker count. Mission schema discovery and owner operations
 remain with the root executive because native workers do not receive the
-`rh_mission` console. An explicitly granted ordinary direct researcher can use
-the separate caller-bound read-only research alias for current and historical
-discovery, exact reads and selected Context. Each initial query uses a coherent
-current cut; continuation stays at that query's cut. It cannot write, acquire
-another grant, invoke formal work or widen its admitted source/raw-body scope.
-Leaves obtain source through their parent, and the historical advisory and frozen
-review lanes remain distinct. The pinned V1 boundary captures readable assignments and
+`rh_mission` console. Every Mission worker, including helper leaves, historical
+specialists and A1/Admission participants, uses the shared read-only research
+alias for full current/historical discovery, exact source bodies and selected
+Context, without a grant. Each initial query uses a coherent current cut and
+continuation stays at that query's cut. Read access neither supplies executive
+writes nor changes existing role-specific submission, decision or delegation
+powers. Exact review packets define the claim, not the readable sources. The pinned V1 boundary captures readable assignments and
 attributable returned plaintext output before interpretation. Incidental
 nickname, task-path, notification order, lifecycle event,
 or model-attestation mismatches do not erase attributable mathematical material
@@ -422,7 +422,9 @@ and the transitive mathematical owner revisions the Candidate itself cites.
 Related Workspace material does not expand this review basis. The exact
 submission is captured once as Raw Capture source material and deterministically
 becomes the reserved triage Evidence; optional `cited_basis` entries may name
-only Evidence already inside that frozen closure.
+any valid exact Evidence reference, including outside the authored closure.
+The reviewer can consult all shared research through the default reader and
+record other exact sources in its finding prose.
 
 The reviewer submits only `invalidated` or `admission_ready`. `invalidated`
 must identify a concrete mathematical defect and why it defeats the exact
@@ -452,11 +454,11 @@ do not join the Case unless the Candidate's exact relied basis names them.
 
 The active root uses `rh_mission_admission_open` to freeze that Case and
 `rh_mission_admission_grant` to bind one of its exact already-created direct
-children in role `reviewer` or `admitter`. The granted child receives only
+children in role `reviewer` or `admitter`. The assigned child receives
 `rh_mission_admission` with modes `usage`, `retrieve`, and `submit`, plus
 caller-bound `rh_mission_admission_page` continuation for a large result.
-These aliases are separate Host tools; ordinary `rh_mission` remains exactly
-nine semantic operations.
+These aliases are separate Host tools and coexist with every worker's shared
+research reader; ordinary `rh_mission` remains exactly nine semantic operations.
 
 The reviewer and admitter may be assigned in different Executive Epochs using
 fresh grants from their own active roots. Their actual thread identities retain
@@ -471,7 +473,7 @@ the A1 live and cannot produce a rejecting Decision. The admitter may record
 `reject` after either Review disposition, including when it independently finds
 a fatal defect the reviewer missed, but the Decision must itself preserve
 concrete objections sufficient to defeat the exact frozen claim and exact
-Case-bounded cited basis. It records `authorize_exact_delta` only from exact
+cited sources actually used, which may be outside the authored Case basis. It records `authorize_exact_delta` only from exact
 `no_material_objection` and with no Decision objections.
 Case, review, and Decision are immutable reserved Evidence meanings in the
 existing Store/CAS path. A valid reject atomically resolves only the bound A1 as

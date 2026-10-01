@@ -1,8 +1,4 @@
-"""Focused ordinary research-read checks for the isolated RH test owner.
-
-This draft has not been executed. It reuses the real small Store fixture and
-does not authorize local suite execution, Mission start or production writes.
-"""
+"""Small-fixture shared Mission research-read regressions for the RH test owner."""
 from __future__ import annotations
 
 import json
@@ -13,6 +9,7 @@ from systems.mathematical_research.packages.research_core.tests import test_miss
 from research_core.mission_interface import MissionInterfaceError
 from research_core.mission_operation_contract import RECORD_CANDIDATE, RECORD_CONTEXT, RECORD_STRATEGY
 from research_core.research_model import deep_thaw
+from research_core.workspace_store import StaleCommandError
 
 
 class ResearchReadTests(unittest.TestCase):
@@ -24,7 +21,7 @@ class ResearchReadTests(unittest.TestCase):
     _bind = fixtures.DirectMissionInterfaceTests._bind
     key = {"cursor_mac_key": "de" * 32}
 
-    def _start(self, families=("branches", "candidates", "contexts", "evidence", "strategies")):
+    def _start(self):
         self.epoch = self._authorize()
         self._bind(self.epoch)
         self.binding = {
@@ -32,17 +29,11 @@ class ResearchReadTests(unittest.TestCase):
             "root_thread_id": self.goal_thread_id, "actual_child_thread_id": "child:research",
             "actual_parent_thread_id": self.goal_thread_id, "actual_depth": 1,
         }
-        self.grant = self.interface.issue_research_read_grant({
-            "child_thread_id": "child:research", "assignment": "Resolve one finite normalization question and seek relevant retained sources.",
-            "source_families": list(families), "raw_body_policy": "metadata_only",
-        }, binding=self.binding)
-        self.execution = {**self.binding, "expected_grant_id": self.grant["grant_id"],
-                          "expected_assignment_id": self.grant["assignment_id"]}
 
-    def _read(self, mode, *, key=None, **selection):
+    def _read(self, mode, *, key=None, binding=None, **selection):
         return deep_thaw(self.interface.execute_research_read({
             "mode": "retrieve", "selection": {"mode": mode, "purpose": "Resolve the assigned question.", **selection},
-        }, grant=self.grant, binding=self.execution, research_query_context=key or self.key))
+        }, binding=binding or self.binding, research_query_context=key or self.key))
 
     def _candidate(self, identity):
         result = self._execute(RECORD_CANDIDATE, {
@@ -52,24 +43,37 @@ class ResearchReadTests(unittest.TestCase):
         }, executive_epoch_id=self.epoch)
         self.assertEqual(result["status"], "completed", result)
 
-    def test_ordinary_assignment_needs_no_advisory_context_and_reads_without_writers(self):
+    def test_all_workers_and_helpers_read_without_grants_or_writers(self):
         self._start()
-        self.assertNotIn("context", self.grant)
-        self.assertNotIn("project_commit_cut", self.grant)
         before = deep_thaw(self.store.read_metadata())
         with mock.patch.object(self.interface, "_writer_lease", side_effect=AssertionError("research read acquired writer")), \
              mock.patch.object(self.interface, "execute_semantic_operation", side_effect=AssertionError("researcher impersonated root")):
             usage = self.interface.execute_research_read({"mode": "usage", "topics": ["sources"]},
-                grant=self.grant, binding=self.execution, research_query_context=self.key)
+                binding=self.binding, research_query_context=self.key)
             self.assertEqual(set(usage["result"]["topics"]), {"sources"})
-            result = self._read("read", ids=["strategy:strategy.theta.1"])
-            self.assertEqual(result["result"]["items"][0]["status"], "readable")
+            self.assertNotIn("raw_body_policy", usage)
+            self.assertNotIn("raw_body_policy", usage["result"])
+            for worker, depth in (("researcher", 1), ("helper", 2), ("scout", 1),
+                                  ("historian", 1), ("a1-reviewer", 1),
+                                  ("admission-reviewer", 1)):
+                binding = {**self.binding, "actual_child_thread_id": "child:" + worker,
+                           "actual_parent_thread_id": self.goal_thread_id if depth == 1 else "child:researcher",
+                           "actual_depth": depth}
+                with self.subTest(worker=worker):
+                    result = self._read("read", binding=binding, ids=["strategy:strategy.theta.1"])
+                    self.assertEqual(result["result"]["items"][0]["status"], "readable")
+                    self.assertEqual(result["child_thread_id"], binding["actual_child_thread_id"])
+                    self.assertEqual(result["project_id"], "project.rh")
+                    self.assertEqual(result["mission_id"], "mission.1")
+                    self.assertEqual(result["executive_epoch_id"], self.epoch)
+                    self.assertNotIn("grant_id", result)
+                    self.assertNotIn("assignment_id", result)
             history = self._read("history_inventory", source_families=["branches"], page_size=1)
             self.assertEqual(history["result"]["project_commit_cut"], history["project_commit_cut"])
         self.assertEqual(before, deep_thaw(self.store.read_metadata()))
 
     def test_new_queries_advance_but_search_continuation_keeps_original_cut(self):
-        self._start(("candidates",))
+        self._start()
         self._candidate("read-a")
         self._candidate("read-b")
         first = self._read("search", query="research-read-page-marker", page_size=1)
@@ -88,6 +92,11 @@ class ResearchReadTests(unittest.TestCase):
                        key={"cursor_mac_key": "ab" * 32})
         with self.assertRaises(MissionInterfaceError):
             self._read("search", query="different question", page_size=1, cursor=cursor)
+        for changes, error in (({"actual_child_thread_id": "child:sibling"}, MissionInterfaceError),
+                               ({"executive_epoch_id": "epoch:another"}, StaleCommandError)):
+            with self.subTest(cursor_binding=changes), self.assertRaises(error):
+                self._read("search", query="research-read-page-marker", page_size=1, cursor=cursor,
+                           binding={**self.binding, **changes})
 
     def test_exact_historical_revision_does_not_float_with_new_strategy(self):
         self._start()
@@ -103,30 +112,24 @@ class ResearchReadTests(unittest.TestCase):
         current = self._read("read", ids=["strategy:strategy.theta.1"])
         self.assertNotEqual(current["result"]["items"][0]["id"], later["result"]["items"][0]["id"])
 
-    def test_wrong_family_child_assignment_writer_and_inactive_epoch_are_rejected(self):
-        self._start(("branches", "capture_artifacts"))
+    def test_shared_reads_do_not_add_write_power_or_accept_wrong_mission_binding(self):
+        self._start()
         for request in ({"mode": "record_strategy"}, {"operation": "record_strategy", "input": {}},
-                        {"mode": "retrieve", "selection": {"mode": "proof_attention", "purpose": "not granted"}}):
+                        {"mode": "retrieve", "selection": {"mode": "proof_attention", "purpose": "not a shared read"}}):
             with self.subTest(request=request), self.assertRaises(MissionInterfaceError):
-                self.interface.execute_research_read(request, grant=self.grant, binding=self.execution, research_query_context=self.key)
-        for changes in ({"actual_child_thread_id": "child:sibling"}, {"actual_depth": 2},
-                        {"expected_assignment_id": "another-assignment"}, {"expected_grant_id": "00" * 32}):
+                self.interface.execute_research_read(request, binding=self.binding, research_query_context=self.key)
+        for changes in ({"project_id": "project.other"}, {"mission_id": "mission.other"},
+                        {"root_thread_id": "thread:other-root"}, {"actual_depth": 0},
+                        {"actual_child_thread_id": self.goal_thread_id},
+                        {"actual_parent_thread_id": "thread:other-parent"}):
             with self.subTest(changes=changes), self.assertRaises(MissionInterfaceError):
-                self.interface.execute_research_read({"mode": "usage"}, grant=self.grant,
-                    binding={**self.execution, **changes}, research_query_context=self.key)
-        with self.assertRaises(MissionInterfaceError):
-            self._read("read", ids=["strategy:strategy.theta.1"])
-        with self.assertRaises(MissionInterfaceError):
-            self._read("read", ids=["capture-artifact:raw-capture:" + "a" * 48 + "#0"])
-        historical = {**deep_thaw(self.grant), "schema_version": "mathematical_research.historical_read_grant.v1"}
-        with self.assertRaises(MissionInterfaceError):
-            self.interface.execute_research_read({"mode": "usage"}, grant=historical,
-                binding=self.execution, research_query_context=self.key)
+                self.interface.execute_research_read({"mode": "usage"},
+                    binding={**self.binding, **changes}, research_query_context=self.key)
         with mock.patch.object(self.interface, "_direct_epoch_authority", return_value=None), self.assertRaises(MissionInterfaceError):
             self._read("history_inventory", source_families=["branches"])
 
     def test_selected_context_preserves_qualifications_and_rejects_missing_treatment(self):
-        self._start(("contexts",))
+        self._start()
         def treatment(account):
             return {"question": "Does this finite interface transfer?", "account": account,
                     "qualifications": ["Finite scope only."], "sources": []}
