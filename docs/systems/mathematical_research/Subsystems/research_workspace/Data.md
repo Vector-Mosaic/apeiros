@@ -51,6 +51,16 @@ schema11 sources and its obsolete AVL content engine are not retained as a
 compatibility lane. Its `owner_content_index_node` table and closed v2
 journal-bound descriptor are derived access, not another semantic owner or
 raw-body index. The root summary counts five manifest roles, not postings.
+The application-v3 physical generation keeps only content-index objects
+reachable from the current descriptor. That graph preserves exact logical
+history for older-cut searches; prior journal descriptors remain immutable
+metadata, not retained physical-root obligations. Explicit stopped adoption
+prunes obsolete objects and initializes page lifetime accounting; subsequent
+writes reclaim newly unreachable objects transactionally. SQLite `VACUUM`
+returns freed pages to disk without rewriting scientific history. This does
+not reclaim the separate dependency, Capture-coverage or revision-local hook
+indexes described below. The system Data owner specifies the exact physical
+compatibility and stopped-operation boundary.
 Existing root/delegated
 search projections, fixed cuts and full dynamic Capture metadata remain
 distinct; historical bootstrap, audit and actual maintenance cost are explicit.

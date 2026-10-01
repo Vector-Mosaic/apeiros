@@ -345,9 +345,14 @@ existing offline transaction, but builds only the final index. `0011` and
 earlier migration bytes/digests remain unchanged. The resulting
 `owner_content_index_node` table carries immutable authenticated page/source/
 position-vector objects; `transition_journal.owner_content_index_json` binds
-their descriptor to the existing root6 chain. Pre-introduction journals retain
-null and their original meaning. Source schema11 is refused rather than opened
-with a fallback or relabeled as schema10.
+their descriptor to the existing root6 chain. Immutable object identity does
+not require permanent physical retention of superseded index graphs. In the
+application-v3 storage generation, only objects reachable from the current
+content-index descriptor remain necessary; retained research history is held
+within that current index. Old journal descriptors remain immutable commitment
+metadata, not promises that their former physical graphs remain traversable.
+Pre-introduction journals retain null and their original meaning. Source
+schema11 is refused rather than opened with a fallback or relabeled as schema10.
 
 `owner_content_projection.py` owns the digest-bound profile v2 for unchanged
 root/delegated strings and exact matching, plus the selected index codec and
@@ -368,9 +373,11 @@ overflow and position-vector objects preserve large qualified values. Position
 vectors retain exact positions or JSON delta/run-length data
 `{first,count,gaps:[[gap,repetitions]]}`; this is not a binary varint codec. Digests,
 canonical bytes, profile/domain, scope, ordering, fences, counts, child summaries
-and exact positions remain checked. Missing or corrupt objects are integrity
-errors, not empty query results. Ordinary inventory and checkpoint field
-presence stay derived access, not a second FTS database, relevance service,
+and exact positions remain checked. Missing or corrupt objects reachable from
+the serving descriptor are integrity errors, not empty query results. Absence
+of an obsolete graph named only by an older journal descriptor is not such an
+error. Ordinary inventory and checkpoint field presence stay derived access,
+not a second FTS database, relevance service,
 raw-body index, scientific status table or query-session authority.
 
 Within an occurrence's owner-local field map, the writer may use the existing
@@ -378,8 +385,9 @@ delta/run-length form for a short repetitive vector as well as an oversized
 one, but only when its complete encoded value is smaller. Tiny and irregular
 vectors retain exact positions. An unchanged existing map value is reused in
 its original encoding; ordinary updates do not compact or rewrite historical
-pages merely because a cheaper representation is now available. The ordinary
-posting path keeps its existing inline-versus-external-vector boundary. This
+pages merely because a cheaper representation is now available. This encoding
+rule does not require keeping physical pages made unreachable by replacement.
+The ordinary posting path keeps its existing inline-versus-external-vector boundary. This
 writer choice changes neither the digest-bound profile nor the reader grammar,
 Unicode offsets, search matches, retained cuts or source qualifications. It
 reduces eligible new material, not the size of already retained pages; measured
@@ -392,34 +400,49 @@ and a zlib stream. The writer uses level 1 only for pages of at least 256 bytes
 whose complete frame is smaller than the plaintext. The reader rejects an
 incomplete, extra or length-mismatched stream, then applies the unchanged
 canonical-JSON, digest, profile and domain checks to the recovered bytes.
-Digests, historical roots, source qualifications and matching are unaffected;
-cache accounting charges the uncompressed canonical representation.
+Digests, historical journal descriptors, source qualifications and matching are
+unaffected; cache accounting charges the uncompressed canonical representation.
 
 The existing `workspace_metadata.application_version` is the compatibility
-boundary: `research-workspace-mission-runtime-v2` admits mixed plaintext and
-compressed pages, while retained v1 Stores remain readable and continue
-plaintext writes. New Stores use v2. Merely opening a retained v1 Store does not
-convert it, and an equal existing object is not rewritten on collision.
-Software without v2 support refuses its application marker rather than reading
-a BLOB as text. This changes neither schema12, root6, the projection profile,
-the journal nor the registered SQL migration files.
+boundary. `research-workspace-mission-runtime-v2` introduced mixed plaintext and
+compressed pages. `research-workspace-mission-runtime-v3` additionally admits
+physical lifetime metadata and reclamation of obsolete content-index objects.
+New Stores use v3; retained v1/v2 Stores remain readable for their required
+backup and explicit conversion paths. Opening a retained Store does not convert
+it. Canonical schema12 command writes require v3 lifetime accounting and refuse
+v1/v2 until explicit stopped conversion; they do not continue accumulating
+obsolete roots in a legacy write mode. Genesis and offline migration initialize
+that accounting before admitting v3. A root rebind that leaves the index
+unchanged does not allocate or release index objects. Software without the
+selected application-version support must refuse that marker, not interpret it
+as the older physical layout or assume every historical
+descriptor is still materialized. This changes neither schema12, root6, the
+projection profile, journal entries nor the registered SQL migration files.
 
 `WorkspaceStore.maintain_owner_content_storage` is the explicit physical
-conversion owner for an exact stopped schema12/root6 cut. It accepts either
-offline/quiesced custody with no active writer or an explicitly authenticated
+conversion and reclamation owner for an exact stopped schema12/root6 cut. It
+accepts either offline/quiesced custody with no active writer or an explicitly authenticated
 same-principal active writer lease whose executing processes the Host has
 excluded. The latter preserves a paused Goal's writer epoch and full writer row;
 it does not release, replace or claim ownership. Ordinary same-Epoch resume must
 remain usable. Without an authenticated lease, active writer custody is refused.
-Under the existing checkpoint-source lease it replaces eligible plaintext page values in bounded
-transactions and admits v2 with the first committed physical batch. A resumed
-invocation skips already compressed rows. Canonical page bytes and digests,
-scientific rows, journal entries, source qualifications, CAS and retained roots
-do not change. Optional final SQLite `VACUUM` reclaims file space; conversion
-alone does not imply that the file has shrunk. Protected BackupSets are not
-conversion targets. Partial conversion remains readable by v2 software and must
-not be relabeled v1. The typed result distinguishes committed physical effects,
-conversion, compaction, a preserved logical cut and an unknown outcome.
+Under the existing checkpoint-source lease, initial v3 adoption traces the
+current descriptor once, removes objects not reachable from it and initializes
+physical incoming-reference counts for its graph. The physical framing,
+reachability prune, reference initialization and v3 marker commit atomically;
+SQLite compaction is a separate subsequent operation. This stopped operation is
+where the previously accumulated obsolete blocks are permanently deleted. It
+also retains the lossless page-conversion behavior. Canonical bytes and digests
+of retained objects, scientific rows, journal entries, source qualifications,
+CAS, logical historical cuts and the paused writer identity do not change.
+Final SQLite `VACUUM` returns freed database pages to the file system; deleting
+rows alone does not imply that the file has shrunk. Protected BackupSets are
+not reclamation targets. A partially completed physical operation must keep its
+truthful application marker and be reconciled through this owner, not relabeled
+as an older generation. The typed result distinguishes committed physical
+effects, conversion, reclamation, compaction, a preserved logical cut and an
+unknown outcome, including retained/deleted node counts and whether lifetime
+accounting was initialized.
 The [stopped Host operation](../workstation_control/Operations/remote-host_RH_Mission_Host.md#stopped-owner-content-storage-maintenance)
 owns production selection and process containment. Opening or installing software
 does not perform this operation; it is not a logical index rebuild or semantic
@@ -430,8 +453,16 @@ private file-backed SQLite ordering scratch and bounded page-construction tails;
 it does not first construct an expanded all-history Posting relation. Ordinary
 updates consume `OwnerContentDelta`, check exact old source/field preimages and
 maintain affected pages under the existing writer transaction and caller
-rollback. Independent complete audit freshly derives sources and field grams,
-then checks the full graph, ordinary inventories, occurrences, current heads and
+rollback. In v3, that same transaction activates the new content-index graph
+before releasing the prior active root. Incoming-reference counts reclaim
+objects only after their last reachable reference is released, including
+temporary copy-on-write objects that do not survive the update. Shared objects
+still reachable from the new graph remain. Rollback restores the prior graph
+and its lifetime accounting together with the logical writer operation. Ordinary
+writes do not repeat the whole-graph initial sweep, keep each historical physical
+root alive, or create a separate garbage-collection service. Independent complete
+audit freshly derives sources and field grams, then checks the full graph,
+ordinary inventories, occurrences, current heads and
 presence events. The actual index never supplies its own expected source oracle.
 Scratch is separately connected, not attached to the Store or kept as another
 query database, and closes on success/failure.
@@ -453,9 +484,13 @@ Candidate `obligations`, `gaps`, `objections`, `circularity_risks` and Context
 `known_omissions`, with the exact existing truthiness predicate.
 
 If B is the verified source cut, the single introduction commit M=B+1 binds the
-final bootstrap. Older cuts C<=B may use that authenticated bootstrap with exact
-historical origin/head selection and dynamic Capture occurrences; they never
-claim that an index existed at C. Cuts C>=M use their own sealed descriptor.
+final bootstrap. In v3, the current authenticated index serves both current and
+older logical cuts through its retained source origins, head-selection/retirement
+events and dynamic Capture occurrences. A requested cut C filters those exact
+facts; it does not require the old physical graph whose descriptor was sealed at
+C. Cuts C<=B retain truthful introduction/origin disclosure and never claim an
+index existed at C. Historical journal descriptors remain available as unchanged
+metadata, while only the current serving graph must remain physically reachable.
 Existing root5/root6 and schema9/10 verification formulas remain unchanged.
 
 The registered lexical contract preserves 1/2/3-character grams and ordered

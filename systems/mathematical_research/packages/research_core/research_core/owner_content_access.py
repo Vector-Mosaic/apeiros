@@ -116,20 +116,25 @@ class SourceProjection:
 
 
 def _index(connection: sqlite3.Connection, descriptor: Mapping[str, Any] | None = None,
-           *, compressed_storage: bool | None = None):
+           *, compressed_storage: bool | None = None,
+           current_root_storage: bool | None = None):
     from .owner_content_index import OwnerContentIndex
-    from .workspace_schema import owner_content_compressed_storage
+    from .workspace_schema import owner_content_compressed_storage, owner_content_current_root_storage
     from .workspace_store import WorkspaceIntegrityError
-    if compressed_storage is None:
+    if compressed_storage is None or current_root_storage is None:
         metadata = connection.execute(
             "SELECT application_version FROM workspace_metadata WHERE singleton = 1"
         ).fetchone()
         if metadata is None:
             _integrity("owner-content storage lacks its Store generation")
-        compressed_storage = owner_content_compressed_storage(str(metadata[0]))
+        if compressed_storage is None:
+            compressed_storage = owner_content_compressed_storage(str(metadata[0]))
+        if current_root_storage is None:
+            current_root_storage = owner_content_current_root_storage(str(metadata[0]))
     return OwnerContentIndex(connection, PROFILE_DIGEST, descriptor,
                              integrity_error=WorkspaceIntegrityError,
-                             compressed_storage=compressed_storage)
+                             compressed_storage=compressed_storage,
+                             current_root_storage=current_root_storage)
 
 
 def _source_common(source: SourceProjection, revision_scope: str) -> dict[str, Any]:
@@ -214,6 +219,7 @@ class OwnerContentDelta:
 def apply_owner_content_delta(
     connection: sqlite3.Connection, *, descriptor: Mapping[str, Any],
     delta: OwnerContentDelta,
+    update_lifetime: bool = True,
 ) -> Mapping[str, Any]:
     if not connection.in_transaction:
         _integrity("owner-content maintenance requires the Store writer transaction")
@@ -222,18 +228,20 @@ def apply_owner_content_delta(
     if delta.pending_capture_projection:
         _integrity("owner-content transaction has not completed its root Capture projection")
     index = _index(connection, descriptor)
-    return index.apply_delta(delta)
+    return index.apply_delta(delta, update_lifetime=update_lifetime)
 
 
 def bootstrap_owner_content_index(
     connection: sqlite3.Connection, *, project_id: str, source_project_commit: int,
     retained_sources: Iterable[SourceProjection], current_sources: Iterable[SourceProjection],
     compressed_storage: bool | None = None,
+    current_root_storage: bool | None = None,
 ) -> Mapping[str, Any]:
     """Explicit migration-only full derivation; ordinary queries never call it."""
     if not connection.in_transaction:
         _integrity("owner-content bootstrap requires the migration transaction")
-    index = _index(connection, compressed_storage=compressed_storage)
+    index = _index(connection, compressed_storage=compressed_storage,
+                   current_root_storage=current_root_storage)
 
     def inventory():
         for scope, sources in (("retained_history", retained_sources), ("current_at_cut", current_sources)):
@@ -249,6 +257,7 @@ def verify_owner_content_relation(
     connection: sqlite3.Connection, *, descriptor: Mapping[str, Any],
     retained_sources: Iterable[SourceProjection], current_sources: Iterable[SourceProjection],
     compressed_storage: bool | None = None,
+    current_root_storage: bool | None = None,
 ) -> None:
     """Explicit complete audit independently rederives owner/index membership.
 
@@ -257,7 +266,8 @@ def verify_owner_content_relation(
     """
     if not isinstance(descriptor, Mapping):
         _integrity("owner-content audit has no authenticated descriptor")
-    actual = _index(connection, descriptor, compressed_storage=compressed_storage)
+    actual = _index(connection, descriptor, compressed_storage=compressed_storage,
+                    current_root_storage=current_root_storage)
     # Expected facts come only from independently authenticated source owners.
     # The single audit checks complete graph/inverses AND source equality;
     # do not expand the same lexical corpus into Postings first or traverse it twice.
@@ -273,14 +283,14 @@ def query_index_candidates(
     revision_scope: str, after: Sequence[Any] | None = None, page_size: int = 25,
     authenticated_source: Callable[[Mapping[str, Any]], SourceProjection] | None = None,
     head_at_cut: Callable[[Mapping[str, Any], int], bool] | None = None,
-    prebootstrap_current: bool = False,
+    historical_current: bool = False,
     root_capture_projection: Callable[[Mapping[str, Any], int, int], Mapping[str, Any]] | None = None,
 ) -> Mapping[str, Any]:
     """Merge authenticated positional streams without materializing all matches.
 
     The descriptor authenticates completeness of candidates, never the source's
     mathematical validity. Re-read/authenticate only matched sources and verify
-    actual substring before returning. A bootstrap historical-current query also
+    actual substring before returning. A historical-current query also
     requires exact head-at-cut selection; current postings never substitute for
     that earlier state. Every cursor resumes from the last *returned* owner key.
     """
@@ -300,14 +310,14 @@ def query_index_candidates(
         raise ValueError("search source cut must be nonnegative")
     if revision_scope not in {"retained_history", "current_at_cut"}:
         raise ValueError("search revision scope is unsupported")
-    if prebootstrap_current and (revision_scope != "current_at_cut" or head_at_cut is None):
-        raise ValueError("pre-bootstrap current search requires exact historical head selection")
+    if historical_current and (revision_scope != "current_at_cut" or head_at_cut is None):
+        raise ValueError("historical current search requires exact historical head selection")
     after_key = None if after is None else tuple(after)
     if after_key is not None and (len(after_key) != 3 or not all(isinstance(x, str) for x in after_key[:2]) or type(after_key[2]) is not int):
         raise ValueError("search continuation must be one exact ordered posting key")
     index = _index(connection, descriptor)
     with index.operation(), ExitStack() as operations:
-        scope = "retained_history" if prebootstrap_current else revision_scope
+        scope = "retained_history" if historical_current else revision_scope
         heap: list[Any] = []
         streams: list[Iterator[Any]] = []
         for kind in selected_kinds:
@@ -359,7 +369,7 @@ def query_index_candidates(
             expected_handle = f"{key[0]}:{key[1]}" + ("" if key[0] in {"capture", "capture-artifact"} else f"@{key[2]}")
             if posting.reference != expected_handle:
                 _integrity("owner-content posting handle differs from its exact source key")
-            if prebootstrap_current:
+            if historical_current:
                 if variant == "root" and reference["kind"] == "capture":
                     # A Capture has one immutable custody identity but several
                     # historical root-metadata occurrences. Select its last exact
@@ -864,13 +874,44 @@ def with_capture_projection_changes(
         delta.removed_retained, False)
 
 
+def current_inventory_posting_at_cut(
+    index: Any, *, project_id: str, mission_id: str, kind: str,
+    identity: str, cut: int,
+) -> Any:
+    """Seek one owner's selected historical occurrence in the serving graph.
+
+    Capture projection revisions are their exact change commits. Other owner
+    revisions have separate creation/selection commits (especially Evidence),
+    so walk backwards only within this owner's indexed revisions until its
+    selected head at the requested cut is found. No source bodies are loaded.
+    """
+    from .owner_content_index import inventory_directory_key
+
+    directory = inventory_directory_key(project_id, mission_id, "retained_history", "root", kind)
+    bound = cut if kind == "capture" else (1 << 63) - 1
+    while bound >= 0:
+        posting = index.posting_at_or_before(directory, (kind, identity, bound))
+        if posting is None or tuple(posting.key[:2]) != (kind, identity):
+            return None
+        if kind == "capture":
+            if posting.key[2] != posting.origin_commit or posting.origin_commit > cut:
+                _integrity("historical Capture occurrence differs from its projection cut")
+            return posting
+        selected = posting.metadata.get("selected_at_commit")
+        if posting.origin_commit <= cut and selected is not None and selected <= cut:
+            retired = posting.metadata.get("retired_at_commit")
+            return None if retired is not None and retired <= cut else posting
+        bound = posting.key[2] - 1
+    return None
+
+
 def source_is_current_at_cut(
     connection: sqlite3.Connection, *, project_id: str, mission_id: str,
     reference: Mapping[str, Any], cut: int, descriptor: Mapping[str, Any],
 ) -> bool:
-    """Select historical heads using bootstrap-authenticated selection facts.
+    """Select historical heads using retained authenticated selection facts.
 
-    Historical source creation is not Evidence selection. Bootstrap metadata
+    Historical source creation is not Evidence selection. Retained metadata
     records the latter from the existing exact journal; no query reconstructs
     all-owner history. A next exact owner revision is sought through an
     authenticated path, not inferred absent from a SQL candidate list.
@@ -882,7 +923,7 @@ def source_is_current_at_cut(
     index = _index(connection, descriptor)
     posting = index.posting(directory, (kind, identity, revision))
     if posting is None or dict(posting.metadata.get("reference", {})) != dict(reference):
-        _integrity("historical current selection lost its exact bootstrap source")
+        _integrity("historical current selection lost its exact retained source")
     if posting.origin_commit > cut:
         return False
     if kind in {"capture", "capture-artifact"}:

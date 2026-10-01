@@ -23,10 +23,11 @@ LEGACY_MISSION_RUNTIME_APPLICATION_VERSION = (
     "research-workspace-mission-runtime-v1"
 )
 # Application admission is independent of the registered schema and logical
-# root/index profiles. Version 2 admits the reversible physical page codec;
-# retained version-1 Stores remain readable and keep plaintext writes until an
-# explicit storage conversion changes their application marker.
-APPLICATION_VERSION = "research-workspace-mission-runtime-v2"
+# root/index profiles. Version 3 admits current-root-only index storage with
+# transactional physical reference counts. Older stores require explicit stopped
+# conversion; opening them does not delete anything or change their marker.
+PREVIOUS_MISSION_RUNTIME_APPLICATION_VERSION = "research-workspace-mission-runtime-v2"
+APPLICATION_VERSION = "research-workspace-mission-runtime-v3"
 SCHEMA_VERSION = 12
 ROOT_DIGEST_VERSION = 6
 ACTIVE_BUSY_RETRY_POLICY = "surface_immediately_for_owner_operation_replay"
@@ -42,7 +43,8 @@ def is_supported_application_version(value: str) -> bool:
     """Admit current storage capability and retained plaintext generations."""
 
     return type(value) is str and value in {
-        LEGACY_MISSION_RUNTIME_APPLICATION_VERSION, APPLICATION_VERSION,
+        LEGACY_MISSION_RUNTIME_APPLICATION_VERSION,
+        PREVIOUS_MISSION_RUNTIME_APPLICATION_VERSION, APPLICATION_VERSION,
     }
 
 
@@ -54,6 +56,13 @@ def owner_content_compressed_storage(application_version: str) -> bool:
     retain the same uncompressed logical bytes and authenticated identities.
     """
 
+    if not is_supported_application_version(application_version):
+        raise WorkspaceSchemaError("unsupported workspace application version")
+    return application_version in {PREVIOUS_MISSION_RUNTIME_APPLICATION_VERSION, APPLICATION_VERSION}
+
+
+def owner_content_current_root_storage(application_version: str) -> bool:
+    """Whether obsolete index objects are reclaimed by the sole writer."""
     if not is_supported_application_version(application_version):
         raise WorkspaceSchemaError("unsupported workspace application version")
     return application_version == APPLICATION_VERSION

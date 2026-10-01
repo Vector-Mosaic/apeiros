@@ -699,30 +699,44 @@ No stemming, Unicode equivalence rewrite, ranking or semantic similarity is
 introduced. Common queries may legitimately traverse many postings.
 
 The physical page-byte codec can losslessly compress those objects without
-changing their canonical identities or historical roots. The existing Store
-application marker admits this capability separately from schema12/root6 and
-the projection profile; retained plaintext Stores are not converted on open.
+changing their canonical identities or historical journal descriptors. The
+application-v3 generation also releases obsolete physical index graphs: the
+current graph retains the history needed to serve earlier logical cuts, so old
+graphs are not a second required archive. The existing Store application marker
+admits physical capabilities separately from schema12/root6 and the projection
+profile; retained Stores are not converted on open.
 The [data owner](../../Data.md#schema12-compact-content-index-integration)
-specifies the mixed-row compatibility and smaller-only writer rule. Neither
-compression nor an inline occurrence-position encoding choice removes source
-content, reduces searchable fields or replaces exact search with approximate
+specifies compatibility, explicit stopped adoption/reclamation and the
+smaller-only writer rule. Neither reclamation, compression nor an inline
+occurrence-position encoding choice removes source content, reduces searchable
+fields or replaces exact search with approximate
 matching. Reduced bytes do not by themselves establish better runtime latency.
 
 Logical posting identities still bind exact owner/revision/payload digest,
 authenticated origin commit and positions. Pages authenticate domain/profile,
 scope, key/value, child summaries, fences, height, counts and actual used bytes;
 compact decoding preserves all typed-key and position checks. Negative
-membership requires an authenticated seek boundary; missing/corrupt referenced
-pages or invalid counts/order/positions are access errors, not zero matches.
-Deterministic lower-bound/successor traversal pages without materializing and
-sorting the whole result set.
+membership requires an authenticated seek boundary; missing/corrupt pages
+referenced by the current serving graph or invalid counts/order/positions are
+access errors, not zero matches. An obsolete historical physical graph need
+not remain present merely because its immutable descriptor remains in the
+journal. Deterministic lower-bound/successor traversal returns pages without
+materializing and sorting the whole result set.
 
 `retained_history` keeps every eligible revision. `current_at_cut` replaces or
 removes memberships on head advancement/retirement in the same authoritative
 transaction; current queries do not traverse all matching retired revisions.
 Typed owner and Evidence auxiliary writes derive affected projection changes
-under the sole writer. Unrelated commits reuse the prior root. Construction
-correctness additionally requires independent relation-to-source rederivation
+under the sole writer. Unrelated commits reuse the prior root. In v3 the writer
+activates a changed graph before releasing the old active root, reclaiming its
+now-unreachable objects within the same transaction. Physical incoming-reference
+counts preserve objects still shared with the new graph; rollback restores
+both logical state and page lifetime accounting. This avoids a whole-graph
+scan on every write. One explicit stopped initial prune initializes that
+accounting and removes accumulated obsolete objects; final `VACUUM` can return
+the freed pages to disk. This is not a rebuild of source projections or a
+deletion of research history. Construction correctness additionally requires
+independent relation-to-source rederivation
 in existing complete audit; hashes alone cannot establish missing-source
 coverage. No asynchronous service, lazy per-query build or all-owner fallback
 is added.
@@ -746,11 +760,14 @@ real required schema11 artifact would require explicit reassessment. Preserve
 the root6 dependency/coverage roots, WAL-opening behavior and staging schema10
 portable-import compatibility. If B is the verified schema10 source cut, M=B+1
 authenticates the one-time index bootstrap of eligible retained source
-projections/origins through B. An older query C<=B may use that M-authenticated
-bootstrap with exact origin/head-at-cut filtering, disclosing extra historical
-posting work; it never claims an index existed at C. Source cuts C>=M use their
-own sealed descriptor. Cut-dependent metadata requires its actual historical
-projection, not bootstrap-current values.
+projections/origins through B. Application-v3 reads authenticate the current
+descriptor in their Store snapshot and serve a requested older logical cut from
+its retained history, including exact origin/head-at-cut filtering and dynamic
+Capture occurrences. They do not reopen the obsolete physical root formerly
+sealed at that cut. Queries C<=B retain the introduction/origin distinction and
+never claim an index existed at C. Cut-dependent metadata requires its actual
+historical projection, not bootstrap-current values. Old descriptors remain
+immutable journal metadata; none of this rewrites root6 history.
 
 Historical root6 verification selects the schema contract at the authenticated
 commit boundary, separately from today's physical schema check. Schema10/root6
@@ -763,7 +780,15 @@ index-bearing database and committed CAS through exact byte/identity/package
 checks; they do not rederive the whole index/history on each backup and record
 false full-audit flags instead of claiming that rederivation occurred.
 
-[Private operational or separate-project material omitted.]
+Cursors bind actual Mission/Epoch/root-thread/caller/parent/depth, selected query
+families/fields, page size, fixed logical source cut, projection profile and
+deterministic stream positions through the existing authenticated caller
+binding. A v3 continuation is not pinned to an obsolete physical index root:
+each read snapshot authenticates its current serving descriptor and applies the
+same logical cut and continuation. Later writes cannot alter the query's
+historical results or make newly created sources visible at that cut. Index
+unavailability is an explicit route error while authorized exact reads remain usable; never
+silently backfill or announce exhausted results.
 
 The same index has a separate `current_field_presence` namespace solely for
 the existing checkpoint predicate: Candidate `obligations`, `gaps`,

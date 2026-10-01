@@ -478,7 +478,7 @@ def _usage_contract() -> dict[str, Any]:
             },
             {
                 "name": "owner-maintain-owner-content-storage",
-                "side_effects": "convert retained schema12/root6 index pages to lossless physical storage in resumable batches and optionally compact SQLite under exact stopped owner custody; preserves scientific records and logical cuts; no service or provider effect",
+                "side_effects": "initialize current-index reference lifetime and delete obsolete schema12/root6 index blocks atomically, then optionally compact SQLite under exact stopped owner custody; preserves scientific records and logical cuts; no service or provider effect",
             },
             {
                 "name": "owner-reauthorize-mission",
@@ -4599,7 +4599,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # may contain private SQLite data and is never serialized or printed.
         emit(_result(
             status="error", verb=verb,
-            summary="Owner content storage maintenance did not complete; committed physical batches may remain.",
+            summary="Owner content storage maintenance did not complete; inspect whether reclamation committed before compaction failed.",
             data=exc.report.to_mapping(),
             errors=[{"code": exc.code, "message": "Inspect the exact physical progress before a same-cut resume; no automatic retry occurred."}],
         ))

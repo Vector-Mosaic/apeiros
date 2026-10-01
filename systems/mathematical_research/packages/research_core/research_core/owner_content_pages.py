@@ -1,7 +1,7 @@
 """Store-internal authenticated compact owner-content pages.
 
-No table creation, source authorization, profile selection or transaction
-commit occurs here. The owning Store supplies those boundaries. The index
+No protected-Store schema creation, source authorization, profile selection or
+transaction commit occurs here. The owning Store supplies those boundaries. The index
 facade imports this module lazily because shared logical primitives remain in
 owner_content_index.
 """
@@ -23,7 +23,9 @@ from types import MappingProxyType, SimpleNamespace
 from . import owner_content_index as index_module
 from .json_support import canonical_json_bytes
 from .observability import report_preparation_progress
-from .owner_content_storage import decode_page_bytes, encode_page_bytes
+from .owner_content_storage import (
+    decode_page_bytes, encode_page_bytes, frame_page_lifetime, page_reference_count,
+)
 
 _SOURCE_FIELDS = ("reference", "payload_digest", "origin_commit", "source_origin_commit", "metadata")
 
@@ -57,7 +59,8 @@ class PageObjectStore:
     """Connection-bound immutable object persistence; schema remains caller-owned."""
 
     def __init__(self, connection, *, profile_sha256, integrity_error, table,
-                 digest_column, kind_column, body_column, domain, compressed_storage=False):
+                 digest_column, kind_column, body_column, domain, compressed_storage=False,
+                 current_root_storage=False):
         names = (table, digest_column, kind_column, body_column)
         if any(type(name) is not str or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name) is None for name in names):
             raise ValueError("invalid owner content object SQL identifier")
@@ -65,19 +68,25 @@ class PageObjectStore:
             raise ValueError("invalid owner content object profile/domain")
         if not callable(integrity_error):
             raise TypeError("integrity_error must be callable")
-        if type(compressed_storage) is not bool:
-            raise TypeError("compressed_storage must be boolean")
+        if type(compressed_storage) is not bool or type(current_root_storage) is not bool:
+            raise TypeError("storage capabilities must be boolean")
         self.connection = connection
         self.compressed_storage = compressed_storage
+        self.current_root_storage = current_root_storage
+        self.table, self.digest_column, self.body_column = table, digest_column, body_column
         self.profile_sha256, self.integrity_error, self._DOMAIN = profile_sha256, integrity_error, domain
         self.node_reads = self.nodes_written = 0
         self._insert_sql = f"INSERT INTO {table} ({digest_column},{kind_column},{body_column}) VALUES (?,?,?) ON CONFLICT DO NOTHING"
         self._select_sql = f"SELECT {kind_column},{body_column} FROM {table} WHERE {digest_column}=?"
+        self._update_sql = f"UPDATE {table} SET {body_column}=? WHERE {digest_column}=? AND {body_column}=?"
+        self._delete_sql = f"DELETE FROM {table} WHERE {digest_column}=?"
 
     def _persist(self, digest, kind, raw):
         if self.connection is None:
             raise self.integrity_error("owner content pages: persistence requires a connection")
         stored = encode_page_bytes(raw, compressed=self.compressed_storage)
+        if self.current_root_storage:
+            stored = frame_page_lifetime(stored, 0)
         inserted = self.connection.execute(self._insert_sql, (digest, kind, stored)).rowcount
         self.nodes_written += int(bool(inserted))
         if not inserted:
@@ -87,6 +96,8 @@ class PageObjectStore:
 
     def _stored_bytes(self, value):
         try:
+            if (page_reference_count(value) is not None) != self.current_root_storage:
+                raise ValueError("page lifetime frame differs from its admitted generation")
             if not self.compressed_storage and type(value) is not str:
                 raise ValueError("compressed object requires its admitted storage generation")
             return decode_page_bytes(value)
@@ -122,6 +133,20 @@ class PageObjectStore:
                 or hashlib.sha256(raw).hexdigest() != digest):
             raise self.integrity_error("owner content pages: object authentication failed")
         return body, len(raw)
+
+    def _lifetime_row(self, digest):
+        row = self.connection.execute(self._select_sql, (digest,)).fetchone()
+        if row is None:
+            raise self.integrity_error("owner content pages: lifetime reference is absent")
+        return row
+
+    def _set_references(self, digest, previous, count):
+        try:
+            framed = frame_page_lifetime(previous, count)
+        except (TypeError, ValueError) as exc:
+            raise self.integrity_error("owner content pages: invalid lifetime count") from exc
+        if self.connection.execute(self._update_sql, (framed, digest, previous)).rowcount != 1:
+            raise self.integrity_error("owner content pages: lifetime preimage changed")
 
 
 
@@ -251,6 +276,130 @@ class PageTree:
 
         visit(root["digest"])
         return root
+
+    def _object_references(self, digest, kind):
+        """Actual codec edges, including shared sources/maps and overflow trees."""
+        body = self._load(digest, kind)
+        if kind in {"range-source", "range-position-vector"}:
+            if set(body) != {"domain", "profile", "kind", "value"}:
+                raise self.integrity_error("owner content pages: invalid lifetime object")
+            encoded = body["value"]
+            self._decode(encoded)
+            return () if "inline" in encoded else (encoded["overflow"]["digest"],)
+        if kind not in {"range-cell", "range-branch"}:
+            raise self.integrity_error("owner content pages: unknown lifetime object")
+        summary = {name: digest if name == "digest" else body[name] for name in self._SUMMARY}
+        scope = tuple(body["scope"])
+        node = self._node(summary, scope, children=False)
+        if kind == "range-branch":
+            return tuple(child["digest"] for child in node["children"])
+        references = []
+        for item in node["entries"]:
+            encoded = item["value"]
+            if "overflow" in encoded:
+                references.append(encoded["overflow"]["digest"])
+            references.extend(self._value_references(scope, tuple(item["key"]), self._decode(encoded)))
+        return tuple(references)
+
+    def replace_live_root(self, old_root, new_root):
+        """Change the sole serving root in the caller's SQLite transaction.
+
+        Activate new edges before releasing old edges. Only transitions through
+        zero visit descendants, so unchanged shared subtrees are not traversed.
+        Rollback restores pages, counts and both root/journal updates together.
+        """
+        if not self.packed.current_root_storage:
+            return
+        if not self.packed.connection.in_transaction:
+            raise self.integrity_error("owner content lifetime requires the writer transaction")
+        if old_root is not None and old_root["digest"] == new_root["digest"]:
+            return
+        with self.operation():
+            for initial, change in ((new_root["digest"], 1),
+                                    (None if old_root is None else old_root["digest"], -1)):
+                pending = [] if initial is None else [initial]
+                while pending:
+                    digest = pending.pop()
+                    kind, stored = self.packed._lifetime_row(digest)
+                    count = page_reference_count(stored)
+                    if count is None or (change < 0 and count == 0):
+                        raise self.integrity_error("owner content pages: invalid live reference preimage")
+                    if change > 0:
+                        self.packed._set_references(digest, stored, count + 1)
+                        if count == 0:
+                            pending.extend(self._object_references(digest, kind))
+                    elif count == 1:
+                        pending.extend(self._object_references(digest, kind))
+                        if self.packed.connection.execute(self.packed._delete_sql, (digest,)).rowcount != 1:
+                            raise self.integrity_error("owner content pages: retired object disappeared")
+                    else:
+                        self.packed._set_references(digest, stored, count - 1)
+
+    def initialize_live_root(self, root):
+        """One stopped conversion: mark current reachability, frame and sweep.
+
+        The work table uses the existing private file-backed scratch owner,
+        never the protected Store schema. This walks index objects only, not
+        research source bodies, and neither rederives postings nor changes
+        canonical roots or journals.
+        All destructive effects belong to the caller's single transaction.
+        """
+        connection = self.packed.connection
+        if connection is None or not connection.in_transaction:
+            raise self.integrity_error("owner content lifetime initialization requires a transaction")
+        table = "owner_content_lifetime_work"
+        converted = source_bytes = stored_bytes = retained = deleted = inspected_text = 0
+        with index_module._SortedEntries((), integrity_error=self.integrity_error) as work:
+            scratch = work._database()
+            scratch.execute(f"CREATE TABLE {table} (digest TEXT PRIMARY KEY, refs INTEGER NOT NULL, visited INTEGER NOT NULL) WITHOUT ROWID")
+            scratch.execute(f"CREATE INDEX owner_content_lifetime_pending ON {table}(visited,digest)")
+            scratch.execute(f"INSERT INTO {table} VALUES (?,1,0)", (root["digest"],))
+            with self.operation():
+                while True:
+                    rows = scratch.execute(f"SELECT digest FROM {table} WHERE visited=0 LIMIT 128").fetchall()
+                    if not rows:
+                        break
+                    for (digest,) in rows:
+                        kind, _stored = self.packed._lifetime_row(digest)
+                        references = self._object_references(digest, kind)
+                        scratch.execute(f"UPDATE {table} SET visited=1 WHERE digest=?", (digest,))
+                        scratch.executemany(f"INSERT INTO {table} VALUES (?,1,0) ON CONFLICT(digest) DO UPDATE SET refs=refs+1",
+                                               ((reference,) for reference in references))
+                        retained += 1
+            # Marking finishes before any object is removed; missing references
+            # fail without a partially pruned graph. Counts count edges, not paths.
+            cursor = ""
+            while True:
+                batch = connection.execute(
+                    f"SELECT {self.packed.digest_column} FROM {self.packed.table} "
+                    f"WHERE {self.packed.digest_column}>? ORDER BY {self.packed.digest_column} LIMIT 256",
+                    (cursor,),
+                ).fetchall()
+                if not batch:
+                    break
+                for (digest,) in batch:
+                    count = scratch.execute(f"SELECT refs FROM {table} WHERE digest=?", (digest,)).fetchone()
+                    if count is None:
+                        deleted += connection.execute(self.packed._delete_sql, (digest,)).rowcount
+                        continue
+                    _kind, stored = self.packed._lifetime_row(digest)
+                    # The graph walk authenticated these bytes already. Retain
+                    # existing compression rather than repeating its CPU cost.
+                    encoded = (encode_page_bytes(stored.encode("utf-8"), compressed=True)
+                               if type(stored) is str else stored)
+                    framed = frame_page_lifetime(encoded, int(count[0]))
+                    if connection.execute(self.packed._update_sql, (framed, digest, stored)).rowcount != 1:
+                        raise self.integrity_error("owner content lifetime initialization preimage changed")
+                    converted += int(stored != framed)
+                    inspected_text += int(type(stored) is str)
+                    source_bytes += len(stored.encode("utf-8") if type(stored) is str else stored)
+                    stored_bytes += len(framed)
+                cursor = str(batch[-1][0])
+            self.packed.current_root_storage = True
+            self.packed.compressed_storage = True
+            return {"retained_nodes": retained, "deleted_nodes": deleted,
+                    "inspected_text_rows": inspected_text, "converted_rows": converted,
+                    "source_bytes": source_bytes, "stored_bytes": stored_bytes}
 
     def _encode(self, value):
         raw = canonical_json_bytes(value)

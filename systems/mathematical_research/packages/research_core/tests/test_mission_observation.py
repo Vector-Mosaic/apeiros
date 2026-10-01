@@ -28,7 +28,7 @@ import test_mission_retrieval as retrieval_fixtures
 from research_core import mission_observation, workspace_store
 from research_core.evidence_store import DeletionDirective
 from research_core.mission_evidence import CaptureScope
-from research_core.mission_operation_contract import CHECKPOINT, RECORD_STRATEGY
+from research_core.mission_operation_contract import CHECKPOINT, INTERPRET_MATERIAL, RECORD_STRATEGY
 from research_core.research_model import deep_thaw
 from research_core.workspace_store import RawCaptureArtifactUnavailableError, StaleCommandError, WorkspaceIntegrityError
 
@@ -1420,6 +1420,24 @@ class MissionObservationTests(unittest.TestCase):
         self.assertEqual([first["items"][0]["after"]["revision"], second["items"][0]["after"]["revision"]], [1, 2])
         self.assertEqual(second["items"][0]["before"], first["items"][0]["after"])
         self.assertEqual(second["items"][0]["temporal_status"], "current_at_cut")
+        with self.store.direct_recovery_read_scope():
+            historical_head = self.store.read_indexed_observation_owner(
+                mission_id="mission.1", kind="strategy", identity="strategy.theta.1",
+                source_project_commit=first["source_binding"]["project_commit"],
+            )
+            self.assertIsNotNone(historical_head)
+            self.assertEqual(historical_head["revision"], 2)
+            self.assertEqual(deep_thaw(historical_head["owner"]["reference"]),
+                             second["items"][0]["after"])
+            self.assertIsNone(self.store.read_indexed_observation_owner(
+                mission_id="mission.1", kind="strategy", identity="strategy.theta.1", revision=3,
+                source_project_commit=first["source_binding"]["project_commit"],
+            ))
+            latest_head = self.store.read_indexed_observation_owner(
+                mission_id="mission.1", kind="strategy", identity="strategy.theta.1",
+                source_project_commit=before["current_project_commit"],
+            )
+            self.assertEqual(latest_head["revision"], 3)
         exact = self._observe("exact_record", handle="strategy:strategy.theta.1@2", source_binding=first["source_binding"])
         self.assertEqual(json.loads(base64.b64decode(exact["items"][0]["content_base64"]))["integrated_comparison"], "Second authored decision.")
         later = self._observe("exact_record", handle="strategy:strategy.theta.1@3", source_binding=first["source_binding"])
@@ -1815,6 +1833,25 @@ class MissionObservationTests(unittest.TestCase):
             self.assertEqual(pages.call_args.kwargs["origin_epoch_id"], epoch)
             self.assertIsNotNone(first["next_cursor"])
             fixed = first["source_binding"]
+            with self.store.direct_recovery_read_scope():
+                original_projections = deep_thaw(self.store.read_observation_capture_page(
+                    mission_id="mission.1", source_project_commit=fixed["project_commit"],
+                    origin_epoch_id=epoch, capture_kind="output", page_size=25,
+                ))
+
+            # This output shares the selected Epoch/kind but did not exist at
+            # the cursor's cut. Membership in today's directory is not enough.
+            future_output = retrieval_fixtures.RootRetrievalTests._capture(
+                self, epoch, "observation-same-epoch-after-cut")
+            for number, capture_handle in enumerate(expected_outputs):
+                covered = self._execute(INTERPRET_MATERIAL, {
+                    "judgment": "reviewed_no_current_semantic_delta",
+                    "annotation_id": f"capture-annotation:observation-after-cut-{number}",
+                    "captured_material_id": capture_handle, "artifact_ordinal": 0,
+                    "exact_scope": "The exact complete artifact.",
+                    "coverage": "complete_artifact", "lifecycle": "active",
+                }, executive_epoch_id=epoch)
+                self.assertEqual(covered["status"], "completed", covered)
 
             # A genuine successor changes both the latest Epoch and the old
             # Captures' current descriptors, but cannot splice into this cursor.
@@ -1838,8 +1875,17 @@ class MissionObservationTests(unittest.TestCase):
                 rows.extend(page["items"])
             self.assertIsNone(page["next_cursor"])
             self.assertEqual([row["value"]["handle"] for row in rows], expected_outputs)
+            self.assertNotIn(future_output, [row["value"]["handle"] for row in rows])
             self.assertTrue(all(row["value"]["executive_epoch_id"] == epoch and
                                 row["value"]["capture_kind"] == "output" for row in rows))
+            # Preserve the whole old-cut projection, not merely capture IDs:
+            # coverage and Epoch transitions have since changed both records.
+            with self.store.direct_recovery_read_scope():
+                historical_projections = deep_thaw(self.store.read_observation_capture_page(
+                    mission_id="mission.1", source_project_commit=fixed["project_commit"],
+                    origin_epoch_id=epoch, capture_kind="output", page_size=25,
+                ))
+            self.assertEqual(historical_projections, original_projections)
 
             calls_before = pages.call_count
             stale_first = self._observe("catalog", collection="latest_outputs", page_size=1, source_binding=fixed)

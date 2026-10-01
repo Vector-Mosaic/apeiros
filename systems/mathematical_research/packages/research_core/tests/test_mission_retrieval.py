@@ -53,7 +53,7 @@ from research_core.mission_operation_contract import (
     CHECKPOINT, INTERPRET_MATERIAL, ORIENT, RECORD_BRANCH, RECORD_CANDIDATE,
     RECORD_CONTEXT,
     RECORD_STRATEGY, RETRIEVE, ROOT_RETRIEVE_MODES,
-    MissionOperationContractError, project_model_usage, validate_historical_read_request,
+    MissionOperationContractError, project_model_usage, validate_research_read_request,
     validate_semantic_request, validate_semantic_result,
 )
 from research_core.research_model import deep_thaw
@@ -828,28 +828,84 @@ class RootRetrievalTests(unittest.TestCase):
         self.assertEqual(result["completeness"], "exhausted")
         self.assertEqual(owners.call_count, 0)
 
-    def test_indexed_cursor_binds_serving_descriptor_not_only_old_source_cut(self):
+    def test_indexed_cursor_preserves_source_cut_while_serving_root_advances(self):
         epoch = self._start()
         selection = {"query": "theta", "kinds": ["branch", "strategy"], "page_size": 1}
-        first = self._query(epoch, "search", **selection)
-        self.assertIsNotNone(first["next_cursor"])
+        expected = self._query(epoch, "search", **{**selection, "page_size": 25})["items"]
         original = self.store.read_owner_content_search_page
+        batches = []
 
-        def changed_descriptor(**kwargs):
+        def observed_batch(**kwargs):
             batch = deep_thaw(original(**kwargs))
-            root = batch["owner_content_index"]["root"]
-            digest = root["digest"]
-            root["digest"] = ("0" if digest[0] != "0" else "1") + digest[1:]
+            batches.append(batch)
             return batch
 
-        with mock.patch.object(self.store, "read_owner_content_search_page", side_effect=changed_descriptor):
-            rejected = self.interface.execute_semantic_operation(
-                self._request(RETRIEVE, {"mode": "search", "purpose": "Deliberate test selection.",
-                                         **selection, "cursor": first["next_cursor"]}),
-                executive_epoch_id=epoch, root_query_context=self.key,
+        with mock.patch.object(self.store, "read_owner_content_search_page", side_effect=observed_batch):
+            first = self._query(epoch, "search", **selection)
+            self.assertIsNotNone(first["next_cursor"])
+            # Issue the prior authenticated position shape through the real
+            # outer cursor owner, as an in-flight pre-conversion caller would.
+            with mock.patch.object(retrieval_module, "_index_binding", side_effect=lambda batch: {
+                "descriptor_authentication_commit": batch["descriptor_authentication_commit"],
+                "owner_content_index": deep_thaw(batch["owner_content_index"]),
+            }):
+                legacy_first = self._query(epoch, "search", **selection)
+            self.assertIsNotNone(legacy_first["next_cursor"])
+            changed = self._execute(
+                RECORD_STRATEGY,
+                {"mission_continuation": "continue",
+                 "integrated_comparison": "Later Strategy must not replace the cursor's exact revision.",
+                 "reconsideration_conditions": [{"condition": "Only later exact evidence changes this decision."}]},
+                executive_epoch_id=epoch,
             )
-        self.assertEqual(rejected["status"], "rejected", rejected)
-        self.assertEqual(rejected["error"]["code"], "mission_retrieval_cursor_invalid")
+            self.assertEqual(changed["status"], "completed", changed)
+            future = self._execute(
+                RECORD_BRANCH,
+                {"branch_id": "branch:branch.theta.after-cut",
+                 "question": "theta source created after the first page",
+                 "leverage_fingerprint": "theta-after-cursor-cut",
+                 "target_hook": "Must not splice into a fixed historical search."},
+                executive_epoch_id=epoch,
+            )
+            self.assertEqual(future["status"], "completed", future)
+            with closing(sqlite3.connect(self.store.paths.database)) as connection:
+                self.assertIsNone(connection.execute(
+                    "SELECT 1 FROM owner_content_index_node WHERE node_digest = ?",
+                    (batches[0]["owner_content_index"]["root"]["digest"],),
+                ).fetchone(), "the old physical serving root must actually be reclaimed")
+            for first_page in (first, legacy_first):
+                observed = list(first_page["items"])
+                page = first_page
+                while page["next_cursor"] is not None:
+                    page = self._query(epoch, "search", **selection, cursor=page["next_cursor"])
+                    observed.extend(page["items"])
+                self.assertEqual(observed, expected)
+
+        self.assertEqual(batches[0]["source_project_commit"], batches[-1]["source_project_commit"])
+        self.assertGreater(batches[-1]["descriptor_authentication_commit"],
+                           batches[0]["descriptor_authentication_commit"])
+        self.assertNotEqual(batches[-1]["owner_content_index"]["root"],
+                            batches[0]["owner_content_index"]["root"])
+        # The caller/query MAC still matters, and logical index interpretation
+        # remains fixed even though no obsolete physical graph is retained.
+        for changed_field in ("source_project_commit", "projection_profile_digest"):
+            def changed_binding(**kwargs):
+                batch = deep_thaw(original(**kwargs))
+                if changed_field == "source_project_commit":
+                    batch[changed_field] += 1
+                else:
+                    batch["owner_content_index"][changed_field] = "0" * 64
+                return batch
+
+            with self.subTest(binding=changed_field), mock.patch.object(
+                    self.store, "read_owner_content_search_page", side_effect=changed_binding):
+                rejected = self.interface.execute_semantic_operation(
+                    self._request(RETRIEVE, {"mode": "search", "purpose": "Deliberate test selection.",
+                                             **selection, "cursor": first["next_cursor"]}),
+                    executive_epoch_id=epoch, root_query_context=self.key,
+                )
+            self.assertEqual(rejected["status"], "rejected", rejected)
+            self.assertEqual(rejected["error"]["code"], "mission_retrieval_cursor_invalid")
 
     def test_exact_read_outcomes_preserve_order_and_local_unavailability(self):
         epoch, _, _, capture = self._prepare_exact_retrieval_fixture()
@@ -4076,7 +4132,7 @@ class RootRetrievalContractTests(unittest.TestCase):
             self.assertEqual(change_descriptors_in_snapshot(object(), facts, baseline=1, cut=4), [])
             self.assertEqual(list(_owners(object(), facts, 3, {"branch"})), [])
 
-    def test_all_usage_examples_validate_and_specialist_request_modes_do_not_expand(self):
+    def test_all_usage_examples_validate_and_shared_read_keeps_its_own_request_shape(self):
         guide = deep_thaw(project_model_usage(for_operation=RETRIEVE))
         modes = {item["properties"]["mode"]["const"] for item in guide["input_schema"]["oneOf"]}
         self.assertEqual(modes, set(ROOT_RETRIEVE_MODES))
@@ -4085,6 +4141,16 @@ class RootRetrievalContractTests(unittest.TestCase):
         for example in guide["examples"]:
             call = example["call"]
             validate_semantic_request(fixtures.DirectMissionInterfaceTests._request(call["operation"], call["input"]))
+        # All workers use the shared read contract, without a historical grant
+        # or executive semantic-operation envelope. Root discovery modes still
+        # belong to the root interface; shared reads have their own selections.
+        for selection in (
+            {"mode": "read", "purpose": "Read shared research.", "ids": ["branch:branch.theta.1@1"]},
+            {"mode": "search", "purpose": "Search shared research.", "query": "theta"},
+            {"mode": "history_search", "purpose": "Search retained research.", "query": "theta", "fields": ["content"]},
+        ):
+            request = {"mode": "retrieve", "selection": selection}
+            self.assertEqual(deep_thaw(validate_research_read_request(request)), request)
         for mode in set(ROOT_RETRIEVE_MODES) - {"read", "search"}:
             selection = {"mode": mode, "purpose": "Root-only bounded discovery."}
             if mode == "checkpoint":
@@ -4092,7 +4158,7 @@ class RootRetrievalContractTests(unittest.TestCase):
             elif mode == "publication_result":
                 selection = {"mode": mode, "command_id": "scientific-publication.exact"}
             with self.assertRaises(MissionOperationContractError):
-                validate_historical_read_request(fixtures.DirectMissionInterfaceTests._request(RETRIEVE, selection))
+                validate_research_read_request({"mode": "retrieve", "selection": selection})
 
 
 if __name__ == "__main__":

@@ -402,19 +402,35 @@ def _indexed_position(value: int | str | None) -> Any:
 
 
 def _index_binding(batch: Mapping[str, Any]) -> dict[str, Any]:
-    return {"descriptor_authentication_commit": batch["descriptor_authentication_commit"],
-            "owner_content_index": deep_thaw(batch["owner_content_index"])}
+    return {"source_project_commit": batch["source_project_commit"],
+            "projection_profile_digest": batch["owner_content_index"]["projection_profile_digest"]}
 
 
 def _validate_indexed_binding(position: int | str | None, batch: Mapping[str, Any]) -> None:
     if position is not None and position != 0:
-        # The outer root/delegated MAC already bound this exact position to its
-        # caller and source cut. Bootstrap search additionally binds the later
-        # descriptor-authentication cut; it never pretends that index existed
-        # at the historical source cut.
+        # The outer root/delegated MAC binds caller, query and scientific cut.
+        # Serving pages can change or be reclaimed without changing that cut's
+        # results. Bind their semantic projection, not an obsolete physical root.
         _indexed_position(position)
-        if json.loads(position)["index_binding"] != _index_binding(batch):
-            _error("mission_retrieval_cursor_invalid", "Indexed search descriptor binding changed.")
+        retained = json.loads(position)["index_binding"]
+        if retained == _index_binding(batch):
+            return
+        # Accept an already issued, MAC-authenticated pre-conversion cursor.
+        # Validate its descriptor metadata without trying to load deleted pages;
+        # the next continuation is emitted in the logical-cut format above.
+        if isinstance(retained, Mapping) and set(retained) == {"descriptor_authentication_commit", "owner_content_index"}:
+            from .owner_content_index import validate_descriptor
+            authentication_commit = retained["descriptor_authentication_commit"]
+            if (type(authentication_commit) is int
+                    and batch["source_project_commit"] <= authentication_commit <= batch["descriptor_authentication_commit"]):
+                try:
+                    validate_descriptor(retained["owner_content_index"],
+                                        batch["owner_content_index"]["projection_profile_digest"])
+                except (TypeError, ValueError):
+                    pass
+                else:
+                    return
+        _error("mission_retrieval_cursor_invalid", "Indexed search logical cut or projection binding changed.")
 
 
 def _seal_indexed_position(batch: Mapping[str, Any]) -> str:

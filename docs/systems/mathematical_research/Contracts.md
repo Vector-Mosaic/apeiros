@@ -430,7 +430,17 @@ The internal descriptor is closed v2: `contract_version:2`,
 roles, never total directories/postings. Profile v2 binds compact page encoding
 as well as unchanged authorized text and lexical semantics. Source10-to12
 migration is direct; schema11 descriptors/sources are not a fallback. Existing
-source-cut/caller/grant/cursor bindings still apply.
+source-cut/caller/Epoch/query bindings still apply. In the explicit application-v3
+physical generation, the current authenticated index retains the origins,
+head-selection events and occurrences needed to serve older logical cuts.
+Search continuations preserve that logical cut and query, not an obligation to
+retain each previous physical index graph. Obsolete content-index objects are
+reclaimed under the same writer transaction; initial stopped adoption removes
+the old accumulation. Historical journal descriptors remain unchanged metadata.
+This changes neither exact research revisions and source access nor search
+matching, historical membership or root6 commitment meaning. The separate
+current-dependency, Capture-coverage and revision-local hook indexes keep their
+own retention contracts.
 
 The additional internal `capture_epoch_kind` namespace binds exact project,
 Mission, current-at-cut root Capture, nullable Epoch and `assignment`/`output`
