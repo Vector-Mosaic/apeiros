@@ -2899,15 +2899,22 @@ def _run_owner_content_storage_maintenance(
     for name in ("expected_root_digest", "expected_canonical_authority_digest"):
         if not isinstance(request[name], str) or re.fullmatch(r"[0-9a-f]{64}", request[name]) is None:
             raise ValueError(f"request.{name} must be one lowercase SHA-256")
-    # The Store owns the checkpoint-source lock, no-writer check, exact logical
-    # cut and resumable physical batches. Opening a Mission or claiming a writer
-    # here would change that maintenance boundary.
+    # The stopped Host retains a suspended Goal's active Store writer. Reissue
+    # only that same OS principal's existing capability; do not release/reclaim
+    # it or open a Mission. The Store preserves custody and the exact logical
+    # cut under its checkpoint-source lock throughout physical maintenance.
     store = WorkspaceStore(WorkspacePaths.from_root(root), project_id)
+    metadata = store.read_metadata()
+    retained_writer_lease = (
+        store.reissue_writer_lease(attest_current_principal())
+        if metadata["current_writer_epoch"] is not None else None
+    )
     return store.maintain_owner_content_storage(
         expected_project_commit=commit,
         expected_root_digest=request["expected_root_digest"],
         expected_canonical_authority_digest=request["expected_canonical_authority_digest"],
         compact=request["compact"],
+        retained_writer_lease=retained_writer_lease,
     ).to_mapping()
 
 

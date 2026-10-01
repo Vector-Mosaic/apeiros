@@ -30414,13 +30414,17 @@ class WorkspaceStore:
         expected_canonical_authority_digest: str,
         compact: bool = True,
         batch_rows: int = 256,
+        retained_writer_lease: WriterLease | None = None,
     ) -> OwnerContentStorageMaintenanceReport:
         """Losslessly encode existing pages at one stopped schema12/root6 cut.
 
         The caller owns Host/process containment and recovery protection. This
         method owns Store exclusion, exact-cut admission and physical effects.
         It changes only the app capability marker and existing page bodies;
-        it never claims a writer, rebuilds an index or changes a logical root.
+        it never claims/releases a writer, rebuilds an index or changes a logical
+        root. A stopped Host may retain an active Store writer for a suspended
+        Goal. Its exact issued lease admits maintenance without changing that
+        custody; an active writer without the lease remains inadmissible.
 
         A successful first batch commits v2 with its writes. Later failures
         retain that truthful marker and earlier batches; replay visits remaining
@@ -30442,9 +30446,10 @@ class WorkspaceStore:
             compaction_status="pending" if compact else "not_requested",
         )
         baseline: dict[str, Any] | None = None
+        writer_baseline: dict[str, Any] | None = None
 
         def require_stopped_cut(connection: sqlite3.Connection) -> sqlite3.Row:
-            nonlocal report
+            nonlocal report, writer_baseline
             metadata = self._metadata(connection)
             try:
                 _expected_state(
@@ -30457,14 +30462,38 @@ class WorkspaceStore:
                         or str(metadata["operating_mode"]) != "mission_runtime"
                         or str(metadata["project_id"]) != self.project_id
                         or str(metadata["root_identity"]) != self.paths.root_identity
-                        or metadata["current_writer_epoch"] is not None
-                        or str(metadata["lifecycle"]) not in {"offline", "quiesced"}
-                        or not is_supported_application_version(str(metadata["application_version"]))
-                        or connection.execute(
-                            "SELECT 1 FROM writer_epoch WHERE project_id=? "
-                            "AND lifecycle IN ('active','draining') LIMIT 1", (self.project_id,),
-                        ).fetchone() is not None):
+                        or not is_supported_application_version(str(metadata["application_version"]))):
                     raise WorkspaceIntegrityError("storage maintenance requires a stopped current Store")
+                if retained_writer_lease is None:
+                    if (metadata["current_writer_epoch"] is not None
+                            or str(metadata["lifecycle"]) not in {"offline", "quiesced"}
+                            or connection.execute(
+                                "SELECT 1 FROM writer_epoch WHERE project_id=? "
+                                "AND lifecycle IN ('active','draining') LIMIT 1", (self.project_id,),
+                            ).fetchone() is not None):
+                        raise WorkspaceIntegrityError("storage maintenance requires a stopped current Store")
+                else:
+                    if writer_baseline is None:
+                        # Authenticate the issued capability and durable writer
+                        # once. Replaying the latest scientific delta for every
+                        # physical batch would not add protection under this cut.
+                        self._assert_writer(connection, retained_writer_lease)
+                    writer = connection.execute(
+                        "SELECT * FROM writer_epoch WHERE epoch=?",
+                        (retained_writer_lease.epoch,),
+                    ).fetchone()
+                    if (str(metadata["lifecycle"]) != "active"
+                            or metadata["current_writer_epoch"] != retained_writer_lease.epoch
+                            or writer is None
+                            or (writer_baseline is not None and dict(writer) != writer_baseline)
+                            or connection.execute(
+                                "SELECT 1 FROM writer_epoch WHERE project_id=? "
+                                "AND lifecycle IN ('active','draining') AND epoch<>? LIMIT 1",
+                                (self.project_id, retained_writer_lease.epoch),
+                            ).fetchone() is not None):
+                        raise StaleWriterError("storage maintenance retained writer custody changed")
+                    if writer_baseline is None:
+                        writer_baseline = dict(writer)
                 if baseline is not None and (
                     any(metadata[key] != value for key, value in baseline.items()
                         if key != "application_version")

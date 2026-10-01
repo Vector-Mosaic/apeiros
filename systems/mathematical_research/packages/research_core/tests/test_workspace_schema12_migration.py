@@ -164,8 +164,34 @@ class Schema12ContractTests(unittest.TestCase):
         self.assertFalse(active.exception.report.cut_preserved)
         self.assertEqual(active.exception.report.converted_rows, 0)
         self.assertEqual(fixture.store.read_metadata(), metadata)
-        fixture.store.release_writer(fixture.lease, **request, lifecycle="quiesced")
+        for rejected_lease in (
+            store_module._issue_writer_lease(
+                project_id=fixture.store.project_id, epoch=fixture.lease.epoch,
+                owner="another-principal",
+            ),
+            store_module._issue_writer_lease(
+                project_id=fixture.store.project_id, epoch=fixture.lease.epoch + 1,
+                owner=fixture.lease.owner,
+            ),
+        ):
+            with self.subTest(lease=rejected_lease):
+                with self.assertRaises(store_module.OwnerContentStorageMaintenanceError) as rejected:
+                    fixture.store.maintain_owner_content_storage(
+                        **request, compact=False, retained_writer_lease=rejected_lease,
+                    )
+                self.assertEqual(rejected.exception.report.phase, "admission")
+                self.assertEqual(rejected.exception.report.converted_rows, 0)
+                self.assertEqual(fixture.store.read_metadata(), metadata)
         baseline_metadata = fixture.store.read_metadata()
+        active_epoch = fixture.store.read_active_executive_epoch(fixture.mission_id)
+
+        def writer_rows():
+            with fixture.store.snapshot_connection() as connection:
+                return tuple(tuple(row) for row in connection.execute(
+                    "SELECT * FROM writer_epoch ORDER BY epoch"
+                ))
+
+        writers_before = writer_rows()
 
         def logical_state(store):
             with store.snapshot_connection() as connection:
@@ -219,11 +245,14 @@ class Schema12ContractTests(unittest.TestCase):
         # One real compressed row commits, then the next batch rolls back.
         # A mixed v2 Store must remain truthful and ordinarily readable.
         with patch.object(content_storage_module, "encode_page_bytes", interrupt_after_acknowledged_page), \
-                patch.object(fixture.store, "_verify_current_boundary", side_effect=AssertionError("no delta audit")), \
+                patch.object(fixture.store, "_assert_writer", wraps=fixture.store._assert_writer) as authenticated, \
                 patch.object(fixture.store, "_verify_native_root6_retrieval_boundary",
                              wraps=fixture.store._verify_native_root6_retrieval_boundary) as boundary:
             with self.assertRaises(store_module.OwnerContentStorageMaintenanceError) as partial:
-                fixture.store.maintain_owner_content_storage(**request, compact=False, batch_rows=1)
+                fixture.store.maintain_owner_content_storage(
+                    **request, compact=False, batch_rows=1, retained_writer_lease=fixture.lease,
+                )
+        self.assertEqual(authenticated.call_count, 1)
         self.assertEqual(boundary.call_count, 1)
         partial_report = partial.exception.report
         self.assertEqual(partial_report.phase, "conversion")
@@ -243,12 +272,17 @@ class Schema12ContractTests(unittest.TestCase):
             ).fetchone())
         self.assertEqual(logical_state(fixture.store), before_state)
         self.assertEqual(queries(fixture.store), before_queries)
+        self.assertEqual(writer_rows(), writers_before)
+        self.assertEqual(fixture.store.read_active_executive_epoch(fixture.mission_id), active_epoch)
 
-        with patch.object(fixture.store, "_verify_current_boundary", side_effect=AssertionError("no delta audit")), \
+        with patch.object(fixture.store, "_assert_writer", wraps=fixture.store._assert_writer) as authenticated, \
                 patch.object(content_access_module, "verify_owner_content_relation", side_effect=AssertionError("no source audit")), \
                 patch.object(fixture.store, "_verify_native_root6_retrieval_boundary",
                              wraps=fixture.store._verify_native_root6_retrieval_boundary) as boundary:
-            complete = fixture.store.maintain_owner_content_storage(**request, compact=True, batch_rows=64)
+            complete = fixture.store.maintain_owner_content_storage(
+                **request, compact=True, batch_rows=64, retained_writer_lease=fixture.lease,
+            )
+        self.assertEqual(authenticated.call_count, 1)
         self.assertEqual(boundary.call_count, 1)
         self.assertEqual(complete.phase, "complete")
         self.assertTrue(complete.conversion_complete)
@@ -257,6 +291,7 @@ class Schema12ContractTests(unittest.TestCase):
         self.assertEqual(complete.compaction_status, "complete")
         self.assertEqual(complete.current_application_version, APPLICATION_VERSION)
         self.assertGreater(complete.converted_rows, 0)
+        self.assertGreater(complete.committed_batches, 1)
         self.assertGreater(complete.source_bytes, complete.stored_bytes)
         self.assertGreater(complete.database_bytes_before, 0)
         self.assertGreater(complete.database_bytes_after, 0)
@@ -268,9 +303,48 @@ class Schema12ContractTests(unittest.TestCase):
         reopened = WorkspaceStore.open(fixture.store.paths, expected_project_id=fixture.store.project_id)
         self.assertEqual(logical_state(reopened), before_state)
         self.assertEqual(queries(reopened), before_queries)
-        repeated = reopened.maintain_owner_content_storage(**request, compact=False)
+        repeated = reopened.maintain_owner_content_storage(
+            **request, compact=False, retained_writer_lease=fixture.lease,
+        )
         self.assertEqual((repeated.converted_rows, repeated.source_bytes, repeated.stored_bytes), (0, 0, 0))
         self.assertEqual(repeated.compaction_status, "not_requested")
+
+        # A stopped/suspended Host intentionally retains its active writer and
+        # bound native Epoch. Physical maintenance must preserve both so the
+        # same Goal can continue an ordinary semantic write after resume.
+        self.assertEqual(fixture.store.read_active_executive_epoch(fixture.mission_id), active_epoch)
+        self.assertEqual(writer_rows(), writers_before)
+        self.assertEqual(logical_state(fixture.store), before_state)
+        self.assertEqual(queries(fixture.store), before_queries)
+        fixture._commit_context(
+            context_id="context.storage.continued", payload={"purpose": "same-goal-after-storage"},
+            command_id="storage.continued", expected_revision=None, expected_digest=None,
+        )
+        self.assertEqual(
+            fixture.store.read_metadata()["current_project_commit"],
+            baseline_metadata["current_project_commit"] + 1,
+        )
+        self.assertEqual(fixture.store.read_metadata()["current_writer_epoch"], fixture.lease.epoch)
+        self.assertEqual(fixture.store.read_active_executive_epoch(fixture.mission_id), active_epoch)
+
+        # The original already-quiesced route remains supported without a lease.
+        continued = fixture.store.read_metadata()
+        quiesced_request = {
+            "expected_project_commit": int(continued["current_project_commit"]),
+            "expected_root_digest": str(continued["current_root_digest"]),
+            "expected_canonical_authority_digest": str(continued["canonical_authority_digest"]),
+        }
+        fixture.store.release_writer(fixture.lease, **quiesced_request, lifecycle="quiesced")
+        quiesced_metadata = fixture.store.read_metadata()
+        quiesced_state = logical_state(fixture.store)
+        with patch.object(fixture.store, "_verify_current_boundary", side_effect=AssertionError("no delta audit")):
+            quiesced = fixture.store.maintain_owner_content_storage(**quiesced_request, compact=False)
+        self.assertEqual((quiesced.converted_rows, quiesced.source_bytes, quiesced.stored_bytes), (0, 0, 0))
+        self.assertEqual(quiesced.compaction_status, "not_requested")
+        self.assertTrue(quiesced.cut_preserved)
+        self.assertEqual(fixture.store.read_metadata(), quiesced_metadata)
+        self.assertEqual(logical_state(fixture.store), quiesced_state)
+        self.assertEqual(fixture.store.read_active_executive_epoch(fixture.mission_id), active_epoch)
 
     def test_schema10_migration_bytes_and_contract_remain_distinct(self):
         self.assertEqual(

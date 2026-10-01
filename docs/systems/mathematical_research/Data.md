@@ -405,8 +405,13 @@ a BLOB as text. This changes neither schema12, root6, the projection profile,
 the journal nor the registered SQL migration files.
 
 `WorkspaceStore.maintain_owner_content_storage` is the explicit physical
-conversion owner for an exact quiesced schema12/root6 cut. Under the existing
-checkpoint-source lease it replaces eligible plaintext page values in bounded
+conversion owner for an exact stopped schema12/root6 cut. It accepts either
+offline/quiesced custody with no active writer or an explicitly authenticated
+same-principal active writer lease whose executing processes the Host has
+excluded. The latter preserves a paused Goal's writer epoch and full writer row;
+it does not release, replace or claim ownership. Ordinary same-Epoch resume must
+remain usable. Without an authenticated lease, active writer custody is refused.
+Under the existing checkpoint-source lease it replaces eligible plaintext page values in bounded
 transactions and admits v2 with the first committed physical batch. A resumed
 invocation skips already compressed rows. Canonical page bytes and digests,
 scientific rows, journal entries, source qualifications, CAS and retained roots

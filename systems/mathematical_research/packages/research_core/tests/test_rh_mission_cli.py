@@ -5434,11 +5434,14 @@ class OwnerContentStorageMaintenanceAdapterTests(unittest.TestCase):
         }
         self.report = {"phase": "complete", "converted_rows": 9, "committed_batches": 1}
         self.store = Mock()
+        self.store.read_metadata.return_value = {"current_writer_epoch": None}
         self.store.maintain_owner_content_storage.return_value.to_mapping.return_value = self.report
         self.constructor = self.enterContext(patch.object(TOOL, "WorkspaceStore", return_value=self.store))
         self.enterContext(patch.object(TOOL, "_read_request", side_effect=lambda _: dict(self.request)))
         self.enterContext(patch.object(TOOL, "_read_owner_release_commit", return_value=self.release))
         self.enterContext(patch.object(TOOL.MissionInterface, "open", side_effect=AssertionError("must not open the Mission")))
+        self.principal = object()
+        self.attest = self.enterContext(patch.object(TOOL, "attest_current_principal", return_value=self.principal))
 
     def invoke(self):
         output, error = io.StringIO(), io.StringIO()
@@ -5458,10 +5461,26 @@ class OwnerContentStorageMaintenanceAdapterTests(unittest.TestCase):
         self.assertEqual(self.constructor.call_args.args[1], TOOL.DOT6_PROJECT_ID)
         self.store.maintain_owner_content_storage.assert_called_once_with(
             expected_project_commit=7, expected_root_digest="b" * 64,
-            expected_canonical_authority_digest="c" * 64, compact=True,
+            expected_canonical_authority_digest="c" * 64, compact=True, retained_writer_lease=None,
         )
+        self.attest.assert_not_called()
+        self.store.reissue_writer_lease.assert_not_called()
         self.assertNotIn("owner-maintain-owner-content-storage", TOOL._HOST_BRIDGE_ACTIONS)
         self.assertNotIn("owner-maintain-owner-content-storage", [item["verb"] for item in TOOL._CLI_PROJECTION["verbs"]])
+
+    def test_stopped_owner_reissues_only_same_principal_retained_writer(self):
+        self.store.read_metadata.return_value = {"current_writer_epoch": 197}
+        lease = self.store.reissue_writer_lease.return_value
+        exit_code, result = self.invoke()
+        self.assertEqual((exit_code, result["status"]), (0, "ok"))
+        self.attest.assert_called_once_with()
+        self.store.reissue_writer_lease.assert_called_once_with(self.principal)
+        self.store.maintain_owner_content_storage.assert_called_once_with(
+            expected_project_commit=7, expected_root_digest="b" * 64,
+            expected_canonical_authority_digest="c" * 64, compact=True, retained_writer_lease=lease,
+        )
+        self.store.claim_writer.assert_not_called()
+        self.store.release_writer.assert_not_called()
 
     def test_changed_selected_release_or_nonclosed_request_never_constructs_store(self):
         for field, value in (("target_release_sha", "d" * 40), ("expected_project_commit", True),
