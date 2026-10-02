@@ -355,12 +355,22 @@ class MissionOperationContractTests(unittest.TestCase):
                 request = {"mode": "retrieve", "selection": input_value}
                 with self.subTest(mode=mode, scope=scope):
                     self.assertEqual(deep_thaw(validate_research_read_request(request)), request)
-                    with self.assertRaises(MissionOperationContractError):
-                        validate_semantic_request(_request(RETRIEVE, input_value))
+                    root_request = _request(RETRIEVE, input_value)
+                    self.assertEqual(deep_thaw(validate_semantic_request(root_request)), root_request)
                 invalid = deep_thaw(request)
                 invalid["selection"]["revision_scope"] = "latest_live_state"
                 with self.assertRaises(MissionOperationContractError):
                     validate_research_read_request(invalid)
+                with self.assertRaises(MissionOperationContractError):
+                    validate_semantic_request(_request(RETRIEVE, invalid["selection"]))
+        for selection in (
+            {"mode": "history_read", "purpose": "Read the exact retained decision.",
+             "ids": ["strategy:mission-wide@2"], "include_raw_bodies": False},
+            {"mode": "history_traverse", "purpose": "Follow the authored lineage.",
+             "ids": ["strategy:mission-wide@3"], "relationship_kinds": ["revision_predecessor"]},
+        ):
+            self.assertEqual(deep_thaw(validate_semantic_request(_request(RETRIEVE, selection)))["input"], selection)
+            self.assertEqual(deep_thaw(validate_research_read_request({"mode": "retrieve", "selection": selection}))["selection"], selection)
 
     def test_scientific_orientation_preserves_root_and_selected_source_qualifications(self) -> None:
         orientation = _orientation()

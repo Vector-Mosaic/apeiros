@@ -255,6 +255,25 @@ Selecting several Capture descriptors uses bounded `retrieve(mode="captures")`
 with exact thread filters and paging, followed by reads of only selected
 artifacts. None of these operations requires a ceremonial orient refresh.
 
+The executive's same `retrieve` operation also exposes `history_inventory`,
+`history_search`, `history_read` and `history_traverse`, reusing the existing
+retained-history selections and owner implementation. Ordinary search/inventory
+remain current-head views; they must not be presented as the full progression.
+Historical inventory/search retain their explicit current-at-cut or retained-
+history scope, exact revision handles, query cut and continuation. Traversal
+follows explicit predecessor/reference/hook relationships, not an inferred
+scientific dependency or an automatic classification of work under Strategy.
+The root uses its own console and actual Executive Epoch authority; it does not
+impersonate a worker or require a historical read grant. No new Store, migration,
+semantic operation, initial archive expansion or history-review receipt is added.
+
+An explicit older `checkpoint_id` on `changes_since_checkpoint` can recover
+owner changes committed before the latest checkpoint, including work completed
+without revising Strategy. That comparison is a before/current owner view,
+not an enumeration of every intermediate revision. The executive combines it
+with deliberate exact/history retrieval under the
+[fresh-executive grounding requirement](Operations/Research_Protocol.md#orient-and-derive-opportunities).
+
 The owner contract also closes the Executive orientation, private same-cut
 Host snapshot, and root retrieval variants. Root `orient` is not the
 historical specialist's inventory. Source integration versions these as

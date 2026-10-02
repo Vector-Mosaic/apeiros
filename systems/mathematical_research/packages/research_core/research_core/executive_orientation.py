@@ -36,6 +36,7 @@ from .mission_frontier import (
     read_strategy_revision,
 )
 from .json_support import canonical_json_bytes
+from .mission_operation_contract import ROOT_RETRIEVE_MODES
 from .research_model import deep_thaw
 from .workspace_schema import IdentityKind, TypedWorkspaceId
 from .workspace_store import (
@@ -223,15 +224,10 @@ _ROLES = {
     "revival_conditions": "revival_ground",
     "owner_refs": "strategy_owner_ref",
 }
-ROOT_RETRIEVAL_MODES = (
-    "read",
-    "search",
-    "inventory",
-    "checkpoint",
-    "changes_since_checkpoint",
-    "hooks",
-    "captures",
-    "proof_attention",
+# Preserve the orientation's discovery subset; committed command lookup remains
+# the existing explicit reconciliation route.
+ROOT_RETRIEVAL_MODES = tuple(
+    mode for mode in ROOT_RETRIEVE_MODES if mode != "publication_result"
 )
 
 

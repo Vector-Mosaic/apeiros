@@ -60,8 +60,10 @@ gate. The loop follows mathematical decision relevance.
 
 ## Orient and derive opportunities
 
-At the beginning of an Epoch, and when a deliberate refresh is useful, use
-`orient` to view:
+At the beginning of each fresh ordinary Executive Epoch, first ground in the
+Mission, complete current Strategy, and independent Mission-wide scientific
+Context. The supplied orientation, or `orient` when a deliberate refresh is
+useful, exposes:
 
 - the canonical RH target;
 - current Mission purpose and proof standard;
@@ -73,6 +75,52 @@ At the beginning of an Epoch, and when a deliberate refresh is useful, use
 - OPEN Candidate A1, admitted-result, and selected formal attention; and
 - deliberate retrieval calls for any wider owner, Branch, Evidence, Context,
   capture, historical, hook, or portfolio material actually needed.
+
+Then review the **full scientific progression and work under Strategy** while
+forming an independent research plan and useful worker assignments. Recover how
+the research reached its present position: prior approaches and decisions,
+completed and unfinished work, failed or abandoned branches and their reasons,
+corrections, surviving results and restrictions, and their consequences. Include
+work whose significance has not yet reached the current Strategy or Context;
+neither their latest heads nor current selected references exhaust this history.
+Use the review to understand and judge the direction, not merely execute the
+last next-step instruction. The executive may challenge or revise Strategy on
+the resulting scientific grounds.
+
+Grounding and review precede committing to substantive research direction or
+dispatching those assignments. Form and improve the plan throughout the review,
+not as paperwork after it, but do not substitute speed to dispatch for the
+upstream scientific understanding on which the work depends. This is the
+executive's judgment obligation, not a new tool-enforced opening gate.
+
+Read this progression in manageable pieces through the existing root history,
+source and continuity interfaces. Take the time and retrieval needed; do not
+replace the full review with a headline scan, selected sample, or artificial
+time, token or record-count allowance. Inventory and relationship descriptors
+are navigation, not the substantive review. Read the scientific accounts and
+the source detail necessary to understand their arguments, qualifications,
+changes and consequences. This is not reproof of every retained result, review
+of unrelated operational logs, or a complete-history first prompt. It adds no
+coverage ledger, review receipt, automatic mathematical classifier, or Host
+permission gate. Mathematical understanding and its use remain the executive's
+responsibility, not a mechanical count of records opened.
+
+The [grounding guide](../Instructions/Grounding_Discovery_And_Capabilities.md#fresh-executive-scientific-progression-review)
+owns the usable root route: `retrieve` history inventory/search/read/traversal
+reuse the existing history owner, and explicit older-checkpoint change queries
+recover work from before the latest cut, including intervals with unchanged
+Strategy. No mandatory walk through every checkpoint closure is introduced.
+An exact-source or relationship gap remains an explicit local limitation, not
+evidence that the corresponding work did not happen or permission to invent its
+meaning. A fresh executive must not silently call a partial review complete.
+
+This startup review belongs to the coordinating executive regardless of whether
+a specialist assignment is useful. The conditional Scout/Historian rules below
+retain their different jobs; they neither replace nor limit the executive's own
+review. Same-thread compaction and genuinely resumed Goals recover missing
+grounding and continue their existing review and work, rather than automatically
+restarting it. The canonical closeout-only successor remains outside ordinary
+research and cannot reopen it.
 
 Scientific exposure is independent of Strategy selection, nonrecursive, and
 qualified by its exact root/deeper Context metadata and selected-source changes.
@@ -117,14 +165,13 @@ integrator and keeps the full nine-operation Mission console; the target
 specialists use the same default full shared-research reader as other Mission
 workers. Their advisory Context and assignment focus the work, not source access.
 
-The executive performs a lightweight historical-relevance evaluation at every
-ordinary successor orientation and reevaluates after a relevant representation,
-normalization, or target-object change; a new lemma; repeated obstruction; a
-serious route's first exact obstruction; consequential abandonment or
-supersession; affected closeout; or checkpoint continuity. The Host exposes
-factual lifecycle events, and this protocol requires the executive to perform
-the relevance evaluation; the Host never decides that a trigger fired or
-spawns either role.
+In addition to its own fresh-epoch progression review above, the executive
+reevaluates historical relevance after a relevant representation, normalization,
+or target-object change; a new lemma; repeated obstruction; a serious route's
+first exact obstruction; consequential abandonment or supersession; affected
+closeout; or checkpoint continuity. The Host exposes factual lifecycle events,
+and this protocol requires the executive to exercise that scientific judgment;
+the Host never decides that a trigger fired or spawns either role.
 
 Separately, consider what a material theorem, representation, normalization
 correction or scoped failure changes for its parent program and elsewhere in
@@ -154,11 +201,13 @@ consequential decision and lineage.
 These three predicates preserve the decision-local action obligation; they do
 not restrict earlier contribution-driven inquiry or require a standing agent.
 
-This is neither an automatic schedule, successor-opening gate, nor worker-
-completion ritual. A successor boundary, elapsed time, worker completion,
-ordinary assignment ending, or abstract possibility that history might help is
-insufficient by itself. Only the affected decision waits for the direct answer
-or valid advisory return; unrelated research and successor operation continue.
+This specialist inquiry is neither an automatic schedule, successor-opening
+gate, nor worker-completion ritual. A successor boundary, elapsed time, worker
+completion, ordinary assignment ending, or abstract possibility that history
+might help is insufficient by itself to require an advisory assignment. This
+does not exempt the executive from its own full startup review. Only the
+affected decision waits for the direct answer or valid advisory return;
+unrelated research and successor operation continue.
 A failed read stays local and may be retried or reframed. An absent trigger or
 truthful no-delta result creates no coverage claim, quota, or delay to unrelated
 work.
@@ -453,8 +502,9 @@ transcript, receipt set, hash inventory, worker census, or completed-epoch
 attestation. Scientific treatments do not become another unresolved-pointer
 registry or checkpoint prerequisite; the index optimizes only the same five
 authored-field predicates. A fresh Executive Epoch resolves its enduring
-scientific Context afresh, begins undecided from qualified same-cut orientation
-and retrieves additional exact facts only as needed. A reopened historical
+scientific Context afresh, begins undecided from qualified same-cut orientation,
+and follows the full scientific-progression review above through deliberate
+retrieval while forming its plan. A reopened historical
 `pause` or unsolved `closeout` must first record an ordinary current `continue`;
 an admitted result instead requires the exact closeout-only Strategy reaction
 before terminal checkpoint.

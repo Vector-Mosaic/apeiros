@@ -50,7 +50,7 @@ from research_core.mission_evidence import (
 )
 from research_core.mission_interface import MissionInterface
 from research_core.mission_operation_contract import (
-    CHECKPOINT, INTERPRET_MATERIAL, ORIENT, RECORD_BRANCH, RECORD_CANDIDATE,
+    CHECKPOINT, HISTORICAL_RETRIEVE_MODES, INTERPRET_MATERIAL, ORIENT, RECORD_BRANCH, RECORD_CANDIDATE,
     RECORD_CONTEXT,
     RECORD_STRATEGY, RETRIEVE, ROOT_RETRIEVE_MODES,
     MissionOperationContractError, project_model_usage, validate_research_read_request,
@@ -4133,9 +4133,12 @@ class RootRetrievalContractTests(unittest.TestCase):
             self.assertEqual(list(_owners(object(), facts, 3, {"branch"})), [])
 
     def test_all_usage_examples_validate_and_shared_read_keeps_its_own_request_shape(self):
+        from research_core.executive_orientation import ROOT_RETRIEVAL_MODES
+
         guide = deep_thaw(project_model_usage(for_operation=RETRIEVE))
         modes = {item["properties"]["mode"]["const"] for item in guide["input_schema"]["oneOf"]}
         self.assertEqual(modes, set(ROOT_RETRIEVE_MODES))
+        self.assertEqual(set(ROOT_RETRIEVAL_MODES), modes - {"publication_result"})
         # Existing owner projects validated call examples; validate them again
         # here through the actual model request parser, not JSON-schema alone.
         for example in guide["examples"]:
@@ -4151,7 +4154,7 @@ class RootRetrievalContractTests(unittest.TestCase):
         ):
             request = {"mode": "retrieve", "selection": selection}
             self.assertEqual(deep_thaw(validate_research_read_request(request)), request)
-        for mode in set(ROOT_RETRIEVE_MODES) - {"read", "search"}:
+        for mode in set(ROOT_RETRIEVE_MODES) - {"read", "search", *HISTORICAL_RETRIEVE_MODES}:
             selection = {"mode": mode, "purpose": "Root-only bounded discovery."}
             if mode == "checkpoint":
                 selection["section"] = "summary"

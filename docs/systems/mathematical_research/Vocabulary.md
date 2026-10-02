@@ -882,16 +882,34 @@ projection, not a new owner, a numerical research quota or a replacement summary
 The [Research Workspace contract](Subsystems/research_workspace/Architecture.md#executive-orientation-and-deliberate-retrieval)
 owns its fields and exact-reference boundaries.
 
-At every ordinary successor orientation the executive performs a lightweight
-historical-relevance evaluation. A successor boundary alone creates no
-assignment. When one named pending decision, one plausible relevant retained-
-history relationship/result/residue/source family, and one potentially
+Every fresh ordinary executive first grounds itself in Mission, complete current
+Strategy and independent Mission-wide scientific Context, then reviews the full
+scientific progression and work under Strategy in manageable pieces while
+forming its own research plan and useful worker assignments, before committing
+to substantive direction or dispatching that work. This includes
+prior approaches and decisions, failed or abandoned branches and their reasons,
+corrections, completed and unfinished work, surviving results and restrictions,
+and their consequences. Compact automatic delivery is not a limit on that
+deliberate review. Current next-step wording or selected references cannot stand
+in for the progression. There is no artificial review allowance, reproof duty,
+whole-history startup payload, coverage ledger or Host permission gate. The
+executive may challenge or revise Strategy through the resulting understanding.
+The [Research Protocol](Operations/Research_Protocol.md#orient-and-derive-opportunities)
+owns the opening conduct and its source-navigation route.
+
+That executive duty is distinct from conditional historical specialist work.
+A successor boundary alone creates no specialist assignment. When one named
+pending decision, one plausible relevant retained-history
+relationship/result/residue/source family, and one potentially
 decision-changing outcome are all present, the executive must directly retrieve
 already-known exact material or dispatch the appropriate Historical Opportunity
 Scout or Lifecycle Historian before resolving only that affected decision. This
 is not an opening disposition gate, Host trigger, or automatic schedule. An
-absent trigger or valid no-delta return cannot block successor operation or
-unrelated research.
+absent specialist trigger or valid no-delta return cannot block successor
+operation or unrelated research, and does not waive the executive's own review.
+Same-thread compaction or genuine Goal resume continues existing work after
+recovering missing grounding rather than automatically repeating a fresh-epoch
+review. The separate canonical closeout-only root retains its narrower purpose.
 
 A Continuation Checkpoint is an immutable proof-neutral handoff cut. Schema v2
 persists exactly `schema_version`, `kind`, `checkpoint_id`, `mission_root`,

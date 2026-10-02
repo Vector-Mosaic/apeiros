@@ -15,6 +15,7 @@ from collections.abc import Iterator, Mapping
 from typing import Any
 
 from .json_support import canonical_json_bytes
+from .mission_operation_contract import HISTORICAL_RETRIEVE_MODES
 from .research_model import deep_thaw
 from .workspace_schema import IdentityKind, TypedWorkspaceId
 from .workspace_store import (
@@ -360,6 +361,10 @@ def _captures(service: Any, facts: Mapping[str, Any], cut: int, checkpoint: Mapp
 
 def _normalized(selection: Mapping[str, Any]) -> dict[str, Any]:
     result = {key: deep_thaw(value) for key, value in selection.items() if key != "cursor"}
+    if result["mode"] in HISTORICAL_RETRIEVE_MODES:
+        # Reuse historical query defaults and exact selection semantics. Root
+        # authority and the outer cursor still belong to root_retrieve.
+        return result
     result.setdefault("page_size", 25)
     for key in _ARRAY_FILTERS & result.keys():
         result[key] = sorted(result[key])
@@ -1438,6 +1443,8 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
                 else None
             )
             return {"mode": mode, "purpose": selection["purpose"], "scope": {"basis": "exact_selection", "checkpoint_id": None, "selection": deep_thaw(selection)}, "completeness": "exhausted", "state": "present", "items": [_exact_read(service, value, source_project_commit=indexed_cut) for value in selection["ids"]], "next_cursor": None}
+        if mode in HISTORICAL_RETRIEVE_MODES and key is None:
+            _error("mission_retrieval_context_required", "Root history retrieval requires its private Host signing context.")
         query = _normalized(selection)
         cut = int(cut_profile["project_commit"])
         checkpoint = _checkpoint(service, selection.get("checkpoint_id"))
@@ -1473,6 +1480,8 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
         store_route = str(cut_profile["route"])
         if mode == "search":
             cursor_route = "authenticated_owner_content_index"
+        elif mode in HISTORICAL_RETRIEVE_MODES:
+            cursor_route = "retained_scientific_history"
         elif mode == "checkpoint":
             cursor_route = (
                 "checkpoint_compact_direct"
@@ -1508,7 +1517,20 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
         page: list[dict[str, Any]] = []
         more = False
         next_position: int | str | None = None
-        if mode == "search":
+        historical_result = None
+        if mode in HISTORICAL_RETRIEVE_MODES:
+            historical_query = deep_thaw(query)
+            if position is not None:
+                if not isinstance(position, str):
+                    _error("mission_retrieval_cursor_invalid", "The root history cursor has an invalid continuation.")
+                historical_query["cursor"] = position
+            historical = service._execute_scientific_history_read(
+                historical_query, project_commit_cut=cut, cursor_mac_key=key,
+            )
+            historical_result = deep_thaw(historical["result"])
+            next_position = historical_result["next_cursor"]
+            more = next_position is not None
+        elif mode == "search":
             page, next_position, more = _indexed_search_page(
                 service, query, cut=cut, position=position,
             )
@@ -1664,6 +1686,11 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
                 )
             sealed = service._store.issue_historical_read_cursor(grant_id="root-query:" + key, scope=scope, position=next_position)
             next_cursor = base64.urlsafe_b64encode(canonical_json_bytes({"cut": cut, "checkpoint_id": checkpoint_id, "token": sealed})).decode("ascii").rstrip("=")
+        if historical_result is not None:
+            # Never expose the inner history cursor without the root's live
+            # Epoch/query/cut binding, including after a fresh facade opens.
+            historical_result["next_cursor"] = next_cursor
+            return historical_result
         result = {"mode": mode, "purpose": query["purpose"], "scope": {"basis": basis, "checkpoint_id": checkpoint_id, "selection": query},
                   "completeness": "page" if more else "exhausted", "state": "no_checkpoint" if checkpoint is None and mode in {"checkpoint", "changes_since_checkpoint"} else "present" if page else "none",
                   "items": page, "next_cursor": next_cursor}

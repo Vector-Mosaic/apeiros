@@ -4,6 +4,29 @@
 
 ## Scope
 
+### Fresh-executive grounding supersession — 2026-10-02
+
+[Private operational or separate-project material omitted.]
+
+The [Research Protocol](../systems/mathematical_research/Operations/Research_Protocol.md#orient-and-derive-opportunities)
+owns this opening conduct, and the
+[grounding guide](../systems/mathematical_research/Instructions/Grounding_Discovery_And_Capabilities.md#fresh-executive-scientific-progression-review)
+owns its root retrieval route. This is deliberate scientific reading and
+judgment, not reproof of every result, an unrelated operational-log audit, a
+whole-history initial prompt, an automatic classifier, a coverage ledger or a
+Host permission gate. It includes work before the latest checkpoint even when
+Strategy is unchanged, using retained history and explicit older checkpoint
+anchors as needed rather than a mandatory all-checkpoint closure walk.
+
+This supersession is limited to the ordinary executive's startup obligation.
+The three-predicate affected-decision rule, separate Historian lifecycle role,
+and executive-only integration below remain. They govern conditional advisory
+inquiry, not whether the executive must understand its scientific progression.
+Neither a Scout nor a Historian is mandatory at every opening. Same-thread
+compaction and genuine Goal resume recover missing grounding and continue
+existing review and work; the canonical closeout-only root remains narrow.
+Worker roles, checkpoint mechanics, proof and effect authority are unchanged.
+
 ### Read-access supersession — 2026-10-01
 
 [Private operational or separate-project material omitted.]
@@ -32,8 +55,9 @@ historical decision memory and is no longer current target authority.
 
 ## Context
 
-The deployed contract requires lightweight private relevance evaluation at
-successor orientation and named lifecycle events. It then says to
+At the time of the August 31 decision, the deployed contract required
+lightweight private relevance evaluation at successor orientation and named
+lifecycle events. It then said to
 "conditionally" create and grant a specialist. Source tests verify that prose
 and the read/grant mechanics, but no executable trigger connects a positive
 materiality judgment to actual historical assistance.
@@ -48,15 +72,17 @@ standing bureaucracy.
 
 ## Decision
 
-Every ordinary successor orientation performs a lightweight historical-
-relevance evaluation as private executive cognition. The executive also
-reevaluates after a material representation, normalization, target-object, or
-lemma change; complementary residue or repeated obstruction; a serious route's
+Every fresh ordinary executive performs the full scientific-progression review
+described in the October 2 scoped supersession above, not merely a lightweight
+historical-relevance evaluation. Beyond that opening duty, the executive
+reevaluates historical relevance after a material representation, normalization,
+target-object, or lemma change; complementary residue or repeated obstruction; a serious route's
 first exact obstruction before abandonment; a possibly satisfied revival
 condition; a consequential abandonment, supersession, or affected closeout
 decision; and checkpoint continuity that exposes such a relationship.
 
-Historical action is required only when all three materiality predicates hold:
+The separate decision-relative historical action obligation applies when all
+three materiality predicates hold:
 
 1. one named current decision is pending;
 2. one plausible retained-history relationship, result, residue, or source
@@ -78,8 +104,10 @@ faithful action:
 
 A successor boundary, elapsed time, worker completion, ordinary assignment
 ending, end-of-epoch timing, or abstract possibility that history might help is
-insufficient by itself. A valid no-trigger judgment creates no record or
-assignment. The rule is not a mandatory specialist at every epoch.
+insufficient by itself to require an advisory assignment. A valid no-trigger
+judgment creates no historical advisory record or assignment; it does not waive
+the executive's own opening review. The rule is not a mandatory specialist at
+every epoch.
 
 The Scout receives one bounded current mathematical lens, its definitions,
 hypotheses, normalization, domain, proof-strength boundary, current portfolio,
@@ -157,12 +185,14 @@ mutation, disclosure, and public-effect boundaries remain unchanged.
 
 ## Consequences
 
-- The accepted target now distinguishes mandatory evaluation from conditional
-  materiality and mandatory action after all three predicates hold.
+- The accepted target distinguishes the fresh executive's full progression
+  review from conditional advisory materiality and mandatory affected-decision
+  action after all three predicates hold.
 - The executive can answer from selected exact history without unnecessary
   delegation; otherwise it must use the role matched to the unresolved job.
-- Only the affected decision waits, so historical protection cannot become a
-  global successor or research gate.
+- Only the decision affected by the advisory inquiry waits, so that inquiry
+  cannot become a global successor or research gate or replace the executive's
+  own startup grounding.
 - The Mission Host developer contract and focused tests must be updated before
   source can claim implementation of this decision.
 - Provider-free qualification must exercise known-exact direct retrieval,

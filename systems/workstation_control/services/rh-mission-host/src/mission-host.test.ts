@@ -756,7 +756,8 @@ function assertHistoricalAdvisoryMaterialityContract(instructions: string): void
   assert.match(guide, /What that history says could change the decision, not merely add background or confidence/)
   assert.match(guide, /Only the affected decision waits for a valid answer/)
   assert.match(guide, /A failed assignment is not an answer/)
-  assert.match(guide, /Do not turn this trigger into a general opening gate or checkpoint prerequisite/)
+  assert.match(guide, /Do not turn this specialist trigger into a general opening gate or checkpoint prerequisite/)
+  assert.match(guide, /neither exempts nor replaces the executive's own startup progression review/)
 }
 
 function rootGoalOperationContext(
@@ -5454,6 +5455,13 @@ for (const openingKind of ['initial', 'failed_recovery', 'historical_pause', 'hi
       if (openingKind !== 'canonical_closeout') {
         assert.match(resolved.developerInstructions, /Ordinary research may write only `continue`/)
         assert.match(resolved.developerInstructions, /research request does not authorize it to repair source, test, publish, install, or administer runtime/)
+        assert.match(resolved.developerInstructions, /full scientific (?:history|progression)/)
+        assert.match(resolved.developerInstructions, /manageable pieces/)
+        assert.match(resolved.developerInstructions, /genuinely resumed Goal/)
+        assert.match(inspection.request.dynamicTools!.find(({ name }) => name === 'rh_mission')!.description,
+          /history_inventory, history_search, history_read and history_traverse/)
+      } else {
+        assert.doesNotMatch(resolved.developerInstructions, /full scientific (?:history|progression)/)
       }
       const result = await createHost(harness).run()
       assert.equal(result.status, 'stopped_semantically')
@@ -5696,6 +5704,12 @@ test('the initial request preserves independent science, Strategy, scoped correc
     const inspected = inspectMissionGoalLaunch(harness.config, raw, workspace)
     const requestJson = JSON.stringify(constructed.request)
     assert.deepEqual(inspected.request, constructed.request)
+    const resolved = resolveGoalEpochInstructions(constructed.request, [harness.config.repoRoot])
+    assert.match(resolved.developerInstructions, /full scientific (?:history|progression)/)
+    assert.match(resolved.developerInstructions, /manageable pieces/)
+    assert.match(resolved.developerInstructions, /genuinely resumed Goal/)
+    assert.match(constructed.request.dynamicTools.find(({ name }) => name === 'rh_mission')!.description,
+      /history_inventory, history_search, history_read and history_traverse/)
     const initial = instructionJson(String(constructed.request.initialContextText), 'executive_orientation')
     assert.deepEqual(initial, expectedOrientation)
     assert.deepEqual(initial.current_strategy, expectedOrientation.current_strategy)
@@ -5791,6 +5805,10 @@ test('ordinary successor requests retain the independent scientific projection w
       assert.deepEqual(orientation.scientific_context, expected)
       assert.equal(Object.hasOwn(orientation, 'strategy_ground'), false)
       assert.equal((orientation.mission as JsonObject).scientific_context_id, 'mission-science')
+      const instructions = resolvedInstructionsForTest(request)
+      assert.match(instructions, /full scientific (?:history|progression)/)
+      assert.match(instructions, /manageable pieces/)
+      assert.doesNotMatch(String(request.initialContextText), /full scientific (?:history|progression)/)
     }
     assert.deepEqual(harness.bridge.authorizations, ['epoch.0', 'epoch.1'])
   } finally { await cleanup(harness) }

@@ -261,6 +261,8 @@ new authority, opens undecided, and uses bounded Executive orientation plus
 deliberate lossless retrieval without initially importing the predecessor
 transcript. It may continue, revise, collide, synthesize, or stop through
 ordinary owner operations; no mandatory opening disposition gates research.
+This compact delivery does not replace the fresh ordinary executive's own
+full scientific-progression review described below.
 
 The Host may expose factual liveness, integrity, provider-capacity, resource,
 containment, cancellation, and uncertain-effect state. It cannot infer semantic
@@ -444,6 +446,39 @@ derived from the one canonical operation contract. Semantic failures preserve
 their exact location and return the smallest operation-specific corrective
 call instead of forcing schema guessing.
 
+### Fresh executive scientific grounding
+
+Each fresh ordinary coordinating executive first grounds itself in Mission,
+complete current Strategy, and independent Mission-wide scientific Context,
+then reviews the full scientific progression and work under Strategy in
+manageable pieces while forming its own plan and useful assignments, before
+committing to substantive direction or dispatching that work. Prior
+approaches and decisions, completed and unfinished work, failures and abandoned
+branches with their reasons, corrections, surviving results and restrictions,
+and their consequences belong to that progression. Current next-step wording
+and Strategy citations are not substitutes for it. The executive may challenge
+or revise Strategy on its scientific understanding.
+
+The initial orientation stays compact and nonrecursive; the review deliberately
+uses current and retained-history inventory, search, exact reads, explicit
+relationships and checkpoint anchors through the existing retrieval owner.
+Work before the latest checkpoint remains part of the progression even if
+Strategy did not change. Explicit older-checkpoint change queries and retained
+history make that work discoverable without an all-checkpoint closure walk or
+an automatic mathematical classifier. The
+[Research Protocol](Operations/Research_Protocol.md#orient-and-derive-opportunities)
+owns the complete opening conduct and routes to executable retrieval guidance.
+
+This is the executive's own scientific work, with no artificial review
+allowance. It is not a headline scan, reproof of every result, review of
+unrelated operational logs, whole-history initial prompt, coverage ledger or
+Host permission gate. It does not require historical specialists at every
+opening. Same-thread compaction
+and genuinely resumed Goals recover missing grounding and continue their
+existing review and work; the canonical closeout-only root keeps its narrow
+purpose. Worker roles, delegation, checkpoint and admission mechanics do not
+change.
+
 ### Historical advisory discovery and decision protection
 
 The Mission executive considers a material theorem, representation,
@@ -468,8 +503,8 @@ historical advisory jobs when independent historical work is useful:
 [Private operational or separate-project material omitted.]
 
 Lifecycle evaluation is private executive cognition, not a Host decision or
-timer. At every ordinary successor orientation the executive performs a
-lightweight historical-relevance evaluation. It reevaluates after a material
+timer. Beyond its own fresh-epoch progression review, the executive reevaluates
+decision-relative historical relevance after a material
 representation, normalization, target-object, or lemma change; when distinct
 branches leave complementary residue or repeatedly meet the same obstruction;
 at a serious route's first exact obstruction before abandonment; when an
@@ -494,8 +529,10 @@ relationship or records are not already selected. A Scout searches an unseeded
 historical scope under the current lens; a Historian challenges one named
 consequential decision and its lineage. A successor boundary, elapsed time,
 worker completion, ordinary assignment ending, or abstract possibility that
-history might help is insufficient by itself. This is not an automatic schedule,
-Host trigger, opening disposition gate, or mandatory specialist at every epoch.
+history might help is insufficient by itself to require an advisory assignment.
+This specialist rule is not an automatic schedule, Host trigger, opening
+disposition gate, or mandatory specialist at every epoch; it does not waive the
+executive's own full opening review.
 Only the affected decision waits for the direct answer or valid advisory return;
 unrelated research and successor operation continue. A failed read remains
 local and may be retried or reframed without manufacturing a result. An absent
@@ -536,6 +573,9 @@ lineage traversal. Results preserve exact handles, trust class, match or edge
 provenance, query cut, continuation and bounded coverage meaning. It adds no
 tenth semantic operation or second interface owner. Full shared access is
 on-demand discovery, not automatic materialization of every owner body.
+The executive's existing `retrieve` operation exposes the same history
+inventory/search/read/traversal semantics through the root console, without
+requiring delegation or another historical interface owner.
 
 [Private operational or separate-project material omitted.]
 
@@ -1157,7 +1197,9 @@ and is followed by full-context collision. A fresh successor excludes the
 predecessor transcript from its bounded current orientation. It receives compact
 checkpoint/Epoch anchors and deliberate exact retrieval/reconstruction access
 to the complete durable semantic frontier and underlying Evidence. This is not
-a first-call gate; authorized research material remains retrievable when useful.
+a first-call gate or whole-history prompt. The ordinary executive uses those
+routes for its full piecewise scientific-progression review while developing
+its own plan; bounded automatic exposure is not a cap on that review.
 
 Definitions, normalizations, candidate hypotheses, program structure,
 dependency verdicts, applicable counterexamples, source corrections, or
@@ -1399,9 +1441,11 @@ transitive owner, causal-pointer, and pending-capture sections are explicit
 cut-scoped retrieval views. Crashes after capture, after one sibling
 interpretation, after Strategy commit, and after checkpoint commit reconcile
 without duplicate or invented semantics. A fresh successor receives bounded
-undecided orientation, can deliberately retrieve exact current and historical
-revisions, and can use or challenge the state without the predecessor
-transcript.
+undecided orientation, grounds in Mission, complete current Strategy and
+independent Context, then reviews the full scientific progression through exact
+current and historical retrieval while forming its plan. Work before the latest
+checkpoint with unchanged Strategy is not absent. It can use or challenge the
+state without inheriting the predecessor transcript or re-proving every result.
 
 ### P. Targeted historical recovery and recursive learning
 
@@ -1420,10 +1464,10 @@ research bet.
 
 ### Q. Unseeded historical advisory discovery
 
-At successor orientation the executive performs the lightweight relevance
-evaluation without an opening disposition gate. When the three materiality
-predicates hold and the relevant relationship or records are not selected, it
-gives a Scout one bounded current lens but no historical candidate before
+The fresh executive's own full progression review does not require a specialist
+or an opening disposition gate. When the three materiality predicates hold and
+the relevant relationship or records are not selected, it gives a Scout one
+bounded current lens but no historical candidate before
 resolving the affected decision. The Scout discovers an exact retained
 relationship under its authorized cut, reports its scope and smallest
 falsifier, and cannot write. Before that relationship supports a consequential
@@ -1675,9 +1719,9 @@ executable:
 7. `record_strategy` updates both the mathematical frontier decision and the
    search policy, including creativity treatment and serious alternatives; and
 8. a fresh successor starts from bounded current orientation and compact
-   checkpoint/Epoch anchors, using explicit reconstruction or retrieval only
-   when needed rather than inheriting a transcript or repeating the previous
-   prompt.
+   checkpoint/Epoch anchors, then deliberately reviews the full scientific
+   progression and work under Strategy in pieces while forming its plan,
+   rather than inheriting a transcript or repeating the previous prompt.
 
 The root model-visible semantic surface is exactly `orient`, `retrieve`,
 `record_context`, `interpret_material`, `record_candidate`,

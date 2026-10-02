@@ -205,19 +205,25 @@ scoped-failure change for consequences across the Mission before a particular
 historical counterpart is known. Known relationships support direct reasoning;
 unrecognized applications may require direct investigation or a temporary
 Scout beyond current Strategy, Context and authored edges. This adds no
-automatic child, per-output obligation or integration receipt. Every ordinary
-successor orientation also privately evaluates historical relevance.
+automatic child, per-output obligation or integration receipt. Separately,
+every fresh ordinary executive grounds in Mission, complete current Strategy
+and independent Mission-wide Context, then reviews the full scientific
+progression and work under Strategy while forming its own plan and useful
+assignments. The [Research Protocol](../../Operations/Research_Protocol.md#orient-and-derive-opportunities)
+owns that full piecewise review; it is not conditional on a specialist trigger.
 When one named pending decision, one plausible relevant retained-history
 relationship/result/residue/source family, and one potentially decision-changing
 outcome are all present, the executive must answer from already-known exact
 history through the root retrieval path or, when the relationship or records are
 not selected, complete the appropriate exact-child Scout or Historian route
 below before resolving only that affected decision. Timing alone creates no
-assignment, the Host performs no trigger judgment or auto-spawn, and unrelated
-research and successor operation continue.
+specialist assignment, the Host performs no trigger judgment or auto-spawn,
+and unrelated research and successor operation continue.
 
-The same `mission_operation_contract.py` and shared reader own historical
-inventory, fielded/content search, exact reads and one-hop explicit traversal.
+The same `mission_operation_contract.py` and history owner serve historical
+inventory, fielded/content search, exact reads and one-hop explicit traversal
+for both the root console's `retrieve` history modes and the shared worker
+reader. Root history access needs no child or new semantic operation.
 The historical-only `rh_mission_history` alias and its root grant action are
 retired. An assignment supplies its exact advisory Context as ground, and the
 worker retrieves that Context, Mission purpose, current records, history and
@@ -1663,13 +1669,36 @@ exact retrieval. It inherits no predecessor authority, transcript, hidden
 reasoning, disposition, or summary treated as Mission truth. Consequential
 mathematics found only in a transcript must enter normal capture and
 interpretation before decision use. Existing heads are facts that the successor
-may immediately use or challenge through ordinary owner operations; there is no
-adopt/revise/redirect/stop opening gate. Under an already-authorized running
+may use or challenge through ordinary owner operations. First it grounds in
+Mission, complete current Strategy and independent Context, then studies the
+full scientific progression and work under Strategy in manageable pieces while
+forming its plan, before committing to substantive direction or dispatching
+that work. This includes failures, corrections, surviving results and
+unfinished consequences, not just currently cited sources or the latest next
+step. There is no artificial review allowance, reproof duty, coverage ledger or
+adopt/revise/redirect/stop opening gate. Genuine resume and same-thread
+compaction recover missing grounding without automatically restarting the
+review; canonical closeout remains separate. Under an already-authorized running
 Host, current Mission and control state may mechanically permit rollover after
 reconciliation. If the Host process is down, only an explicit operator start
 launches it; recovery itself never dispatches.
 
 ### Executive orientation and deliberate retrieval
+
+The fresh executive's full scientific-progression review is deliberate model
+work, not automatic orientation expansion. Root `retrieve` exposes
+`history_inventory`, `history_search`, `history_read` and `history_traverse`
+through the same retained-history owner and cut/cursor semantics as worker
+reads. Retained revisions and immutable origins, exact bodies and authored
+relationships support reading the progression in pieces; `current_at_cut`
+inventory alone does not expose every earlier revision. Existing `checkpoint`
+and `changes_since_checkpoint` modes accept an explicit older `checkpoint_id`
+when the scientific interval predates the latest checkpoint. That matters for
+Evidence, Context, Branch, Candidate or captured work even when Strategy did not
+change. These routes do not infer mathematical relevance, require every
+checkpoint's transitive closure, or mechanically certify completed review. The
+[grounding guide](../../Instructions/Grounding_Discovery_And_Capabilities.md#fresh-executive-scientific-progression-review)
+owns model-facing navigation; the protocol owns the executive obligation.
 
 Ordinary exact Evidence reads use the private `include_evidence_sources`
 recovery-read sidecar only for deliberate retrieval. It carries the already

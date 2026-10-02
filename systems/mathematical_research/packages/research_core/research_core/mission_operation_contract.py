@@ -811,6 +811,7 @@ _LEGACY_RETRIEVE_INPUT_SCHEMA = {
 ROOT_RETRIEVE_MODES = (
     "read", "search", "inventory", "checkpoint", "changes_since_checkpoint",
     "hooks", "captures", "proof_attention", "publication_result",
+    *HISTORICAL_RETRIEVE_MODES,
 )
 ROOT_RETRIEVAL_KINDS = (
     "mission", "strategy", "branch", "candidate", "context", "evidence",
@@ -931,6 +932,11 @@ _HISTORICAL_RETRIEVE_INPUT_SCHEMA = {
         ),
     ]
 }
+_ROOT_RETRIEVE_INPUT_SCHEMA["oneOf"].extend(
+    deep_thaw(schema)
+    for schema in _HISTORICAL_RETRIEVE_INPUT_SCHEMA["oneOf"]
+    if schema["properties"]["mode"]["const"] in HISTORICAL_RETRIEVE_MODES
+)
 _INPUT_SCHEMAS: Mapping[str, Mapping[str, Any]] = {
     ORIENT: _closed({}),
     RETRIEVE: _ROOT_RETRIEVE_INPUT_SCHEMA,
@@ -1067,6 +1073,10 @@ _MODEL_INPUT_EXAMPLES: Mapping[str, Sequence[Mapping[str, Any]]] = {
         {"label": "Discover authored hooks outside current Strategy selection", "input": {"mode": "hooks", "purpose": "Inspect authored alternative research hooks.", "strategy_relation": "not_directly_referenced", "page_size": 25}},
         {"label": "Inspect retained failed-interval and late output descriptors", "input": {"mode": "captures", "purpose": "Inspect retained output relevant to failed-epoch continuity.", "view": "failed_interval_or_late_output", "page_size": 25}},
         {"label": "Refresh exact OPEN A1 attention without specialist authority", "input": {"mode": "proof_attention", "purpose": "Select exact unverified complete-claim attention.", "page_size": 25}},
+        {"label": "Discover retained Strategy revisions in pieces", "input": {"mode": "history_inventory", "purpose": "Recover the retained progression behind the current Strategy.", "source_families": ["strategies"], "page_size": 10}},
+        {"label": "Find retained Evidence for a scientific question", "input": {"mode": "history_search", "purpose": "Recover relevant work, including results saved before the latest checkpoint.", "query": "endpoint obstruction", "fields": ["content"], "source_families": ["evidence"], "page_size": 10}},
+        {"label": "Read one exact retained Strategy revision", "input": {"mode": "history_read", "purpose": "Understand the exact earlier decision and its qualifications.", "ids": ["strategy:mission-wide@2"], "include_raw_bodies": False}},
+        {"label": "Follow one Strategy revision to its predecessor and authored sources", "input": {"mode": "history_traverse", "purpose": "Trace the selected decision lineage without scanning the archive.", "ids": ["strategy:mission-wide@3"], "relationship_kinds": ["revision_predecessor", "owner_reference", "strategy_hook"], "page_size": 10}},
     ),
     RECORD_CONTEXT: (
         {
@@ -1521,7 +1531,8 @@ _ROOT_RETRIEVAL_RESULT = {"oneOf": [
         "completeness": _enum("page", "exhausted"), "state": _enum("no_checkpoint", "none", "present"),
         "items": _array(_ROOT_QUERY_ITEMS[mode]), "next_cursor": _nullable(_TEXT),
         **({"admitted_result": _nullable(_ADMITTED_RESULT)} if mode == "proof_attention" else {})})
-    for mode in ROOT_RETRIEVE_MODES if mode != "publication_result"
+    for mode in ROOT_RETRIEVE_MODES
+    if mode != "publication_result" and mode not in HISTORICAL_RETRIEVE_MODES
 ]}
 _HOST_OWNER_REFERENCE = _closed({
     "kind": _enum("mission", "strategy", "branch", "candidate", "context", "evidence", "session", "capture-annotation"),
@@ -2018,6 +2029,11 @@ _OPERATIONS = (
             "native result to capture:<id> and its artifact handle. For the root console, "
             "bounded inventory, checkpoint, changes_since_checkpoint, hooks and captures "
             "provide additional handles and descriptors; proof_attention selects proof attention. "
+            "The root also has history_inventory, history_search, history_read and history_traverse "
+            "for retained revisions and explicit predecessor/source relationships, using the "
+            "same historical selections as shared research reads. History is not limited to "
+            "changes after the latest checkpoint. Follow returned cursors at the same query "
+            "and fixed cut; one-hop relationships do not establish complete scientific coverage. "
             "Search defaults preserve all declared kinds and fields; contribution-centered "
             "mathematical inquiries explicitly select applicable mathematical kinds. "
             "Capture search is metadata-only. Exact publication_result lookup authenticates "
@@ -2738,7 +2754,7 @@ def _semantic_request_schema(
 
 
 def semantic_request_schema(operation: str) -> Mapping[str, Any]:
-    """Return the root-console request schema with legacy retrieve modes only."""
+    """Return the root-console request schema, including retained-history reads."""
 
     return _semantic_request_schema(operation, historical_read=False)
 
@@ -3459,7 +3475,7 @@ def validate_semantic_request(
     *,
     allowed_operations: Iterable[str] | None = None,
 ) -> Mapping[str, Any]:
-    """Validate one root-console request; history modes require the alias grant."""
+    """Validate one root-console request, including retained-history selections."""
 
     return _validate_semantic_request(
         value,

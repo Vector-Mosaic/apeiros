@@ -3187,7 +3187,10 @@ export function constructMissionGoalRequest(
         + 'Strategy references remain exact handles, not automatic owner-body expansion or an all-owner inventory. '
         + 'Successful owner-write results supply newly written identities. Bounded retrieve modes '
         + 'search, inventory, checkpoint, changes_since_checkpoint, hooks, captures, and proof_attention '
-        + 'supply selected handles and descriptors; read consumes an exact selected handle.'
+        + 'supply selected handles and descriptors; read consumes an exact selected handle. '
+        + 'Current search/inventory do not enumerate prior revisions. history_inventory, history_search, '
+        + 'history_read and history_traverse reuse retained-history discovery and exact revision relationships '
+        + 'for the executive through this same console.'
       ),
       inputSchema: config.missionModelProjection.inputSchema,
     },
@@ -3456,7 +3459,7 @@ export function constructMissionGoalRequest(
     'Create ordinary branch researchers with agent_type=rh_researcher, helper leaves with rh_helper, historical specialists with rh_historical, and fresh frozen-review children with rh_restricted_review. Use a fresh role-specific child, not full-history forking, for a granted specialist. The actual role, lineage, prior exposure and live grant matter; a label does not establish independence.',
     'All worker roles, including helper leaves, historical specialists, A1 reviewers and Admission participants, can read and search full shared Mission research without grants, family restrictions or review-packet blinders. A1 assignments expose rh_mission_a1_review and rh_mission_a1_review_page; Admission role assignments expose rh_mission_admission and rh_mission_admission_page. Those assignments retain exact review targets and submission powers, not read permissions.',
     'Use each alias zero-effect usage for exact available syntax. Owner and formal-assignment calls execute immediately. Private JSON page continuation is bound to its caller and Executive Epoch; consume exact next_offset through the corresponding alias until complete, never share handles.',
-    'A fresh or resumed root receives complete current Strategy, independent authored scientific Context, proof/formal attention and qualified source changes. Merely referenced owners are deliberately not expanded automatically. Exact source and history retrieval remains available when the mathematics needs it.',
+    'A fresh or resumed root receives complete current Strategy, independent authored scientific Context, proof/formal attention and qualified source changes. Merely referenced owners are deliberately not expanded automatically. Follow executive/AGENTS.md for fresh-epoch scientific grounding and progressive Strategy-history review, and its distinct same-Goal resume behavior; use the root console for exact source and retained-history retrieval.',
   ].join('\n')
   return {
     closeoutOnly, dataParts,

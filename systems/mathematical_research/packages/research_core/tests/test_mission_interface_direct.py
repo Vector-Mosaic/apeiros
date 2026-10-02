@@ -109,6 +109,7 @@ from research_core.mission_operation_contract import (  # noqa: E402
     RECORD_STRATEGY,
     RETRIEVE,
     SYNTHESIZE,
+    validate_semantic_result,
 )
 from research_core.workspace_paths import (  # noqa: E402
     _issue_principal_attestation,
@@ -7536,6 +7537,129 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             {item.revision for item in mixed_evidence.interpreted_inputs},
             {1, 2},
         )
+
+        # The executive uses its own console to recover Strategy progression
+        # and work saved under an unchanged Strategy before the latest cut.
+        root_context = {"cursor_mac_key": "cd" * 32}
+
+        def root_read(selection, *, service=None, epoch=None, context=None):
+            response = (service or self.interface).execute_semantic_operation(
+                self._request(RETRIEVE, {"purpose": "Recover the retained scientific progression.", **selection}),
+                executive_epoch_id=epoch or epoch_id,
+                root_query_context=context or root_context,
+            )
+            validate_semantic_result(RETRIEVE, response)
+            return deep_thaw(response)
+
+        def completed_read(selection, **kwargs):
+            response = root_read(selection, **kwargs)
+            self.assertEqual(response["status"], "completed", response)
+            return response["result"]
+
+        strategy_input = {
+            "mission_continuation": "continue",
+            "integrated_comparison": "root-history-first-decision preserves the bounded non-exclusion.",
+            "reconsideration_conditions": [{"condition": "Reconsider when the exact retained comparison changes."}],
+            "owner_refs": [{"id": "evidence:evidence.direct-local-consequence", "revision": 1}],
+        }
+        first_strategy = self._execute(RECORD_STRATEGY, strategy_input, executive_epoch_id=epoch_id)
+        self.assertEqual(first_strategy["status"], "completed", first_strategy)
+        second_strategy = self._execute(RECORD_STRATEGY, {
+            **strategy_input,
+            "integrated_comparison": "root-history-second-decision compares the two exact revisions.",
+            "owner_refs": [{"id": "evidence:evidence.direct-mixed-revisions", "revision": 1}],
+        }, executive_epoch_id=epoch_id)
+        self.assertEqual(second_strategy["status"], "completed", second_strategy)
+        first_handle = f"{first_strategy['result']['record_id']}@{first_strategy['result']['revision']}"
+        second_handle = f"{second_strategy['result']['record_id']}@{second_strategy['result']['revision']}"
+        self.assertEqual(second_strategy["result"]["revision"], first_strategy["result"]["revision"] + 1)
+        previous = self._execute(CHECKPOINT, {}, executive_epoch_id=epoch_id)
+        self.assertEqual(previous["status"], "completed", previous)
+
+        def next_epoch(label):
+            self.goal_thread_id = f"goal-thread:{label}"
+            self.goal_workspace = Path(self.temporary.name) / "goal-workspaces" / label
+            self.goal_workspace.mkdir(parents=True)
+            epoch = self._authorize()
+            self._bind(epoch)
+            return epoch
+
+        epoch_id = next_epoch("root-history-between-checkpoints")
+        evidence_input = {
+            "evidence_id": "evidence:root-history-between-checkpoints",
+            "capture_scopes": [{
+                "adopted_root_material": {"channel": "reasoning", "content": "A bounded clarification under the unchanged Strategy."},
+                "exact_scope": "The selected finite clarification only.", "coverage": "complete_artifact",
+            }],
+            "interpretation": "The between-checkpoint result narrows the open question without changing Strategy.",
+            "scope": "The bounded fixture only.", "strength": "heuristic",
+            "limitations": ["No stronger mathematical claim is established."],
+            "significance": "Preserve useful work even though the Strategy head is unchanged.",
+        }
+        between = self._execute(INTERPRET_MATERIAL, evidence_input, executive_epoch_id=epoch_id)
+        self.assertEqual(between["status"], "completed", between)
+        old_query = {"mode": "history_inventory", "source_families": ["strategies"], "page_size": 1}
+        old_page = completed_read(old_query)
+        self.assertIsInstance(old_page["next_cursor"], str)
+        latest = self._execute(CHECKPOINT, {}, executive_epoch_id=epoch_id)
+        self.assertEqual(latest["status"], "completed", latest)
+        previous_checkpoint = self.store.read_continuation_checkpoint(checkpoint_id=previous["result"]["checkpoint_id"])
+        latest_checkpoint = self.store.read_continuation_checkpoint(checkpoint_id=latest["result"]["checkpoint_id"])
+        self.assertEqual(previous_checkpoint["document"]["strategy_root"], latest_checkpoint["document"]["strategy_root"])
+        self.assertEqual(latest_checkpoint["document"]["predecessor_checkpoint"]["checkpoint_id"], previous["result"]["checkpoint_id"])
+        epoch_id = next_epoch("root-history-reader")
+
+        # A last-cut delta is not the scientific progression: this result is
+        # already inside the latest checkpoint and remains independently readable.
+        self.assertEqual(completed_read({"mode": "changes_since_checkpoint", "kinds": ["evidence"]})["items"], [])
+        between_changes = completed_read({"mode": "changes_since_checkpoint", "checkpoint_id": previous["result"]["checkpoint_id"], "kinds": ["evidence"]})
+        self.assertIn("evidence:root-history-between-checkpoints@1", [item["current_handle"] for item in between_changes["items"]])
+        exact = completed_read({"mode": "history_read", "ids": [first_handle, second_handle], "include_raw_bodies": False})
+        self.assertEqual([item["id"] for item in exact["items"]], [first_handle, second_handle])
+        self.assertIn("root-history-first-decision", exact["items"][0]["readable_content"])
+        self.assertNotIn("root-history-second-decision", exact["items"][0]["readable_content"])
+        predecessor = completed_read({"mode": "history_traverse", "ids": [second_handle], "relationship_kinds": ["revision_predecessor"]})
+        self.assertEqual([item["id"] for item in predecessor["items"]], [first_handle])
+        self.assertEqual(predecessor["items"][0]["edge_provenance"], [{
+            "relationship_kind": "revision_predecessor", "source_id": second_handle,
+            "target_id": first_handle, "source_path": "/revision/predecessor",
+        }])
+        related = completed_read({"mode": "history_traverse", "ids": [second_handle], "relationship_kinds": ["owner_reference"]})
+        related_evidence = next(item for item in related["items"] if item["id"] == "evidence:evidence.direct-mixed-revisions@1")
+        self.assertIn("Candidate A revision two differs from exact revision one", related_evidence["readable_content"])
+        searched = completed_read({"mode": "history_search", "query": "root-history-first-decision", "fields": ["content"], "source_families": ["strategies"]})
+        self.assertEqual([item["id"] for item in searched["items"]], [first_handle])
+        saved = completed_read({"mode": "history_search", "query": "root-history-between-checkpoints", "fields": ["id"], "source_families": ["evidence"]})
+        self.assertEqual([item["id"] for item in saved["items"]], ["evidence:root-history-between-checkpoints@1"])
+        wrong_epoch = root_read({**old_query, "cursor": old_page["next_cursor"]})
+        self.assertEqual(wrong_epoch["error"]["code"], "mission_retrieval_cursor_invalid")
+
+        # Keep the root's fixed cut and caller MAC around the inner history
+        # continuation, including across facade reopening and intervening writes.
+        inventory = {"mode": "history_inventory", "source_families": ["evidence"], "page_size": 1}
+        before_reads = deep_thaw(self.store.read_metadata())
+        first_page = completed_read(inventory)
+        self.assertIsInstance(first_page["next_cursor"], str)
+        self.assertEqual(before_reads, deep_thaw(self.store.read_metadata()))
+        wrong_key = root_read({**inventory, "cursor": first_page["next_cursor"]}, context={"cursor_mac_key": "ef" * 32})
+        self.assertEqual(wrong_key["error"]["code"], "mission_retrieval_cursor_invalid")
+        wrong_query = root_read({**inventory, "page_size": 2, "cursor": first_page["next_cursor"]})
+        self.assertEqual(wrong_query["error"]["code"], "mission_retrieval_cursor_invalid")
+        future = self._execute(INTERPRET_MATERIAL, {
+            **evidence_input, "evidence_id": "evidence:root-history-after-query-cut",
+            "interpretation": "This later result is outside the already opened historical query.",
+        }, executive_epoch_id=epoch_id)
+        self.assertEqual(future["status"], "completed", future)
+        reopened = MissionInterface.open(self.store.paths.root, "project.rh", "mission.1", canonical_snapshot=self.canonical)
+        page = first_page
+        retained_ids = [item["id"] for item in page["items"]]
+        while page["next_cursor"] is not None:
+            page = completed_read({**inventory, "cursor": page["next_cursor"]}, service=reopened)
+            self.assertEqual(page["project_commit_cut"], first_page["project_commit_cut"])
+            retained_ids.extend(item["id"] for item in page["items"])
+        self.assertEqual(len(retained_ids), len(set(retained_ids)))
+        self.assertIn("evidence:root-history-between-checkpoints@1", retained_ids)
+        self.assertNotIn("evidence:root-history-after-query-cut@1", retained_ids)
 
     def test_record_candidate_result_surfaces_exact_open_a1_state(self) -> None:
         epoch_id = self._authorize()

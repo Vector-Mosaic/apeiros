@@ -335,6 +335,19 @@ sources. A fresh child receives its actual assignment and role-shaped exposure,
 not the full executive panorama merely by inheriting developer instructions.
 Final admitted-result closeout retains its narrower, separate instruction path.
 
+The fresh ordinary executive's first scientific job is now specified in its
+release-owned instructions: ground in Mission, complete current Strategy and
+independent scientific Context, then work through the full scientific progression
+of that Strategy and its research in manageable pieces while forming its plan.
+The root console exposes the existing retained-history discovery and traversal
+routes for this purpose, in addition to current-head discovery and exact reads.
+This changes neither the bounded initial scientific payload nor other worker
+roles. Same-Goal resume and compaction recover retained grounding, not a new
+opening review by themselves. These are source mechanisms and instructed
+behavior; focused tests establish delivery/retrieval, not actual comprehension
+or improved live scientific decisions. Installation and observed behavior remain
+distinct in [Status](Status.md).
+
 An explicitly paired Evidence result and already-authored unfinished scientific
 treatment may use narrow same-transaction publication with necessary automatic
 exposure. This is not atomic publication of a whole synthesis: independent
