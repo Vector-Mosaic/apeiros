@@ -788,7 +788,7 @@ Checkpoint has committed. It first attempts the existing source-operation lease
 nonblockingly. On the acquired path, it quiesces the writer, durably copies only
 `workspace.sqlite3`, publishes the newest unclaimed source, and uses the
 ordinary successor claim path to reacquire writer authority. CAS traversal,
-BackupSet creation, transfer, encryption, and exact copy/identity/protection
+BackupSet creation, transfer, compression, and exact copy/identity/protection
 verification occur later against the frozen copy; routine claimed schema12
 backup does not rederive the complete semantic/history/index audit. That acquired handoff costs
 work proportional to database bytes, not constant work.
@@ -941,9 +941,10 @@ retained-data run; [Testing](Testing.md) records that result separately.
 [Private operational or separate-project material omitted.]
 
 The ordinary Workstation recovery transaction selects one exact retained ASR
-generation, authenticates its complete receipt/ciphertext/decrypted package
-before effect, then streams a second GnuPG pass directly into the fixed Host
-command. If the source-nested BackupSet remains, the Host validates the stream
+generation, authenticates its complete receipt, payload and decoded package
+before effect, then streams a second read directly into the fixed Host command.
+The receipt selects gzip for v2 or GPG for an actually retained encrypted v1
+generation. If the source-nested BackupSet remains, the Host validates the stream
 without duplication and root-protects the old source. If that BackupSet or the
 entire source tree is absent, the Host publishes only one fixed transient
 import, authenticates the absent source path through root-owned ancestors, and
@@ -956,22 +957,7 @@ preserves Host selection/binding, provider, service-start, canonical state, the
 retained local generation, and any present source. Installed readback, actual
 fence issuance, and exact-source qualification remain separate evidence.
 
-`protect_portable_backup_materialization` validates one plain independent
-direct-child tree before setting its read-only protection. On Windows this
-explicitly denies writes on each extracted entry because private-directory
-explicit grants can precede inherited denies. The portable verifier remains
-observation-only. `dispose_portable_backup_materialization` relaxes protection
-only inside the exact owned disposable child during cleanup. These seams grant
-no takeover authority. Core remains the sole BackupSet content and verification
-owner. Workstation Control's separate private exact finalization may delete only
-the corresponding ASR-0A staging BackupSet and fixed pending journal after its
-independently encrypted local copy has been verified and atomically published;
-the protection/disposal seams do not grant generic source deletion. Successful
-finalization retains no completed source BackupSet or source journal. The
-[operational custody ADR](../../adr/20260906_rh_asr0a_operational_backup.md)
-and Workstation Control runbook own encryption, publication, bounded
-whole-generation retention, automatic exact cleanup retries and the
-separate production qualification boundary.
+[Private operational or separate-project material omitted.]
 
 Restore is side-by-side and read-only until an explicit takeover. It never
 auto-starts a Host, relaunches an Attempt, fabricates a checkpoint, or changes
