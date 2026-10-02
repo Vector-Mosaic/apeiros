@@ -1,0 +1,291 @@
+"""Focused ordinary-save diagnosis on disposable RH staging state.
+
+Real facade, Store, CAS and index paths; no production data, provider, checkpoint,
+full audit or growth population. Timings diagnose this fixture, not production's
+historical latency. Importing helper modules does not discover their test suites.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from contextlib import ExitStack, contextmanager
+import functools
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import time
+import unittest
+from unittest import mock
+
+
+PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+TEST_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parents[5]
+for location in (PACKAGE_ROOT, TEST_ROOT):
+    if str(location) not in sys.path:
+        sys.path.insert(0, str(location))
+
+import test_mission_interface_direct as direct_fixture
+import test_mission_retrieval as retrieval_fixture
+import test_scientific_publication as publication_fixture
+from research_core import context_revision, evidence_store, mission_interface
+from research_core import owner_content_access, owner_content_capture, owner_content_index
+from research_core import workspace_store
+from research_core.json_support import canonical_json_bytes
+from research_core.mission_evidence import read_evidence_meaning, read_raw_capture_artifact
+from research_core.observability import CaptureWorkspaceObserver, MetricKind
+
+
+class _Spans:
+    """Test-only nesting: exclusive time subtracts immediate measured children."""
+
+    def __init__(self):
+        self.rows = defaultdict(lambda: {
+            "calls": 0, "wall_inclusive_seconds": 0.0, "wall_exclusive_seconds": 0.0,
+            "cpu_inclusive_seconds": 0.0, "cpu_exclusive_seconds": 0.0,
+        })
+        self.stack = []
+
+    @contextmanager
+    def span(self, label):
+        row = self.rows[label]
+        frame = [0.0, 0.0]
+        self.stack.append(frame)
+        wall, cpu = time.perf_counter(), time.process_time()
+        try:
+            yield
+        finally:
+            elapsed_wall = time.perf_counter() - wall
+            elapsed_cpu = time.process_time() - cpu
+            self.stack.pop()
+            row["calls"] += 1
+            row["wall_inclusive_seconds"] += elapsed_wall
+            row["cpu_inclusive_seconds"] += elapsed_cpu
+            row["wall_exclusive_seconds"] += max(0.0, elapsed_wall - frame[0])
+            row["cpu_exclusive_seconds"] += max(0.0, elapsed_cpu - frame[1])
+            if self.stack:
+                self.stack[-1][0] += elapsed_wall
+                self.stack[-1][1] += elapsed_cpu
+
+    def wrap(self, label, original):
+        @functools.wraps(original)
+        def observed(*args, **kwargs):
+            with self.span(label):
+                return original(*args, **kwargs)
+        return observed
+
+    @contextmanager
+    def installed(self):
+        boundaries = (
+            (evidence_store.EvidenceCAS, "ingest_bytes", "cas_ingest"),
+            (evidence_store.EvidenceCAS, "verify_record", "cas_verify"),
+            (evidence_store.EvidenceCAS, "_read_verified_record_bytes", "cas_read"),
+            (workspace_store.WorkspaceStore, "_apply_successor_storage_transaction_authoritative", "transaction"),
+            (workspace_store.WorkspaceStore, "_verify_current_boundary", "current_boundary"),
+            (workspace_store, "_validate_scientific_publication_transaction", "publication_validation"),
+            (workspace_store, "_validate_interpreted_evidence_inputs", "evidence_validation"),
+            (workspace_store, "_scientific_exact_source", "exact_scientific_source"),
+            (context_revision, "prepare_scientific_context_update_for_scope", "context_preparation"),
+            (owner_content_access, "prepare_owner_content_delta", "index_projection"),
+            (owner_content_capture, "capture_projection_changes", "capture_projection"),
+            (owner_content_access, "apply_owner_content_delta", "index_update"),
+            (owner_content_index.OwnerContentIndex, "retire_previous_root", "index_retirement"),
+            (workspace_store.WorkspaceStore, "read_scientific_publication_result", "publication_readback"),
+            (workspace_store.WorkspaceStore, "read_raw_capture", "capture_readback"),
+            (workspace_store.WorkspaceStore, "read_verified_evidence_revision", "evidence_readback"),
+        )
+        with ExitStack() as patches:
+            facade = mission_interface.MissionInterface
+            original_open = facade.__dict__["open"].__func__
+            patches.enter_context(mock.patch.object(
+                facade, "open", classmethod(self.wrap("facade_open", original_open)),
+            ))
+            for owner, method, label in boundaries:
+                patches.enter_context(mock.patch.object(owner, method, self.wrap(label, getattr(owner, method))))
+            patches.enter_context(mock.patch.object(
+                workspace_store.WorkspaceStore, "verify_integrity",
+                side_effect=AssertionError("ordinary save unexpectedly invoked full Store audit"),
+            ))
+            yield
+        assert not self.stack
+
+    def summary(self):
+        return {label: {key: round(value, 9) if isinstance(value, float) else value
+                        for key, value in row.items()}
+                for label, row in sorted(self.rows.items())}
+
+
+class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
+    # Borrow helpers, never inherit or load another class's tests.
+    setUpClass = classmethod(direct_fixture.DirectMissionInterfaceTests.setUpClass.__func__)
+    setUp = direct_fixture.DirectMissionInterfaceTests.setUp
+    _request = staticmethod(direct_fixture.DirectMissionInterfaceTests._request)
+    _execute = direct_fixture.DirectMissionInterfaceTests._execute
+    _authorize = direct_fixture.DirectMissionInterfaceTests._authorize
+    _bind = direct_fixture.DirectMissionInterfaceTests._bind
+    _start = retrieval_fixture.RootRetrievalTests._start
+    _fail = retrieval_fixture.RootRetrievalTests._fail
+    _successor = retrieval_fixture.RootRetrievalTests._successor
+    _document = staticmethod(publication_fixture.ScientificPublicationTests._document)
+    _treatment = staticmethod(publication_fixture.ScientificPublicationTests._treatment)
+    _reference = publication_fixture.ScientificPublicationTests._reference
+    _create = publication_fixture.ScientificPublicationTests._create
+    _patch = publication_fixture.ScientificPublicationTests._patch
+    _context = publication_fixture.ScientificPublicationTests._context
+
+    @staticmethod
+    def _text(label, byte_length):
+        unit = f"{label}: finite synthetic source, assumptions and limitations remain explicit. "
+        return (unit * (byte_length // len(unit) + 1))[:byte_length]
+
+    def _capture_payload(self, name, kind, content):
+        return {"binding": {"rootThreadId": self.goal_thread_id, "executiveEpochId": self.epoch},
+                "observation": {"observationId": f"ordinary-save-cost:{name}", "materialKind": kind,
+                    "content": content, "rootThreadId": self.goal_thread_id,
+                    "parentThreadId": self.goal_thread_id, "childThreadId": "child:ordinary-save-cost"}}
+
+    def _interpretation(self, identity, material):
+        return {"evidence_id": f"evidence:{identity}", "capture_scopes": [{
+                    "captured_material_id": material, "artifact_ordinal": 0,
+                    "exact_scope": "Complete synthetic source; no research conclusion.",
+                    "coverage": "complete_artifact"}],
+                "interpretation": "The finite synthetic source preserves its stated qualifications.",
+                "scope": "This diagnostic fixture only.", "strength": "source",
+                "limitations": ["No mathematical proof or production performance claim."],
+                "significance": "Retain the qualified source for the next synthetic step."}
+
+    def _semantic_payload(self, semantic_input):
+        return {"binding": {"rootThreadId": self.goal_thread_id, "executiveEpochId": self.epoch},
+                "request": self._request("interpret_material", semantic_input)}
+
+    def _measured(self, bridge, action, payload, scale):
+        spans = _Spans()
+        observer = CaptureWorkspaceObserver()
+        with spans.installed(), spans.span("owner_dispatch"):
+            result = bridge._dispatch_host_bridge_attempt(
+                workspace_root=str(self.store.paths.root), project_id="project.rh",
+                mission_id="mission.1", action=action, payload=payload, observer=observer,
+            )
+        self.assertEqual(spans.rows["facade_open"]["calls"], 1)
+        samples = [sample.value for sample in observer.metrics
+                   if sample.kind is MetricKind.TRANSACTION_LATENCY_SECONDS]
+        self.assertGreater(len(samples), 0)
+        self.assertEqual(len(samples), spans.rows["transaction"]["calls"])
+        # Every measured interval belongs to exactly one exclusive span, including
+        # unclassified dispatch time. Inclusive spans are deliberately overlapping.
+        for clock in ("wall", "cpu"):
+            total = spans.rows["owner_dispatch"][f"{clock}_inclusive_seconds"]
+            exclusive = sum(row[f"{clock}_exclusive_seconds"] for row in spans.rows.values())
+            self.assertAlmostEqual(total, exclusive, places=6)
+        return result, {"fixture": scale, "spans": spans.summary(),
+                        "store_transaction_metric_seconds": samples,
+                        "request_utf8_bytes": len(canonical_json_bytes(payload))}
+
+    def test_fresh_bridge_ordinary_save_stage_costs(self):
+        specification = importlib.util.spec_from_file_location(
+            "rh_ordinary_save_cost_bridge", REPO_ROOT / "scripts/tools/rh_mission.py",
+        )
+        assert specification is not None and specification.loader is not None
+        bridge = importlib.util.module_from_spec(specification)
+        with mock.patch.dict(sys.modules, {specification.name: bridge}):
+            specification.loader.exec_module(bridge)
+
+        self.epoch = self._start()
+        source_references = []
+        for ordinal in range(4):
+            capture = self.interface.capture_native_material_observation(
+                self._capture_payload(f"source-{ordinal}", "output", self._text(f"source {ordinal}", 2048))["observation"],
+                executive_epoch_id=self.epoch,
+            )
+            identity = f"ordinary-save-source-{ordinal}"
+            result = self._execute("interpret_material", self._interpretation(identity, capture["material_id"]),
+                                   executive_epoch_id=self.epoch)
+            self.assertEqual(result["status"], "completed", result)
+            evidence = read_evidence_meaning(self.store, evidence_id=identity)
+            source_references.append({"kind": "evidence", "identity": identity,
+                                      "revision": evidence.revision, "payload_sha256": evidence.payload_digest})
+        treatments = {f"treatment_{ordinal}": self._treatment(
+            self._text(f"treatment {ordinal}", 1024), sources=[{
+                "reference": source_references[ordinal % 4], "selection": None,
+                "roles": ["reliance"], "why": "Retain this exact qualified synthetic source.", "dependency": None,
+            }]) for ordinal in range(8)}
+        self._context([self._create("ordinary-save-science", self._document("ordinary-save-science", treatments))])
+        original_context = context_revision.read_context_revision(self.store, context_id="ordinary-save-science")
+        # Existing stopped scientific binding owner; no checkpoint/source snapshot.
+        self._fail(self.epoch)
+        mission, _ = self.interface._resolve_owner_selector({"id": "mission:mission.1"})
+        self.interface.bind_scientific_context_from_owner(
+            expected_mission_revision=mission["revision"], expected_mission_payload_sha256=mission["payload_sha256"],
+            expected_canonical_authority_digest=self.store.read_metadata()["canonical_authority_digest"],
+            context_id="ordinary-save-science", expected_context_revision=original_context.revision,
+            expected_context_payload_sha256=original_context.payload_digest,
+        )
+        self.epoch = self._successor("ordinary-save-cost-measured")
+        scale = {"setup_output_captures": 4, "setup_evidence_owners": 4,
+                 "context_owners": 1, "context_treatments": 8, "context_source_edges": 8,
+                 "distinct_context_source_references": 4, "setup_source_utf8_bytes": 8192,
+                 "context_treatment_account_utf8_bytes_before": 8192}
+        records = []
+        measured_captures = {}
+        for label, kind, size in (("assignment_capture", "assignment", 2048), ("output_capture", "output", 4096)):
+            content = self._text(label, size)
+            result, measurement = self._measured(bridge, "capture_native_material_observation",
+                                                self._capture_payload(label, kind, content),
+                                                {**scale, "new_capture_utf8_bytes": size})
+            self.assertEqual(result["custody_status"], "store_cas_verified", result)
+            measured_captures[kind] = result["material_id"]
+            artifact = read_raw_capture_artifact(
+                self.store, cas=self.cas, mission_id="mission.1",
+                capture_id=result["material_id"].partition(":")[2], artifact_ordinal=0,
+            )
+            self.assertEqual(artifact.content_bytes, content.encode("utf-8"))
+            records.append({label: measurement})
+
+        ordinary = self._interpretation("ordinary-save-measured-evidence", measured_captures["output"])
+        result, measurement = self._measured(bridge, "execute_semantic_operation",
+                                            self._semantic_payload(ordinary), scale)
+        self.assertEqual(result["status"], "completed", result)
+        ordinary_evidence = read_evidence_meaning(self.store, evidence_id="ordinary-save-measured-evidence")
+        self.assertEqual(ordinary_evidence.revision, 1)
+        self.assertEqual(ordinary_evidence.evidence.subject["statement"], ordinary["interpretation"])
+        self.assertEqual(ordinary_evidence.evidence.exact_scope, ordinary["scope"])
+        self.assertEqual(ordinary_evidence.evidence.limitations, tuple(ordinary["limitations"]))
+        records.append({"evidence_only": measurement})
+
+        paired = self._interpretation("ordinary-save-paired-evidence", measured_captures["output"])
+        paired["expected_head"] = None
+        paired["scientific_continuation"] = {"updates": [self._patch("ordinary-save-science", replace={
+            "treatment_0": self._treatment("The new synthetic Evidence refines only this treatment.", sources=[{
+                "reference": {"source": "this_evidence"}, "selection": None, "roles": ["recognition"],
+                "why": "This exact Evidence supports the qualified continuation.", "dependency": None,
+            }]),
+        })], "exposure_required": [{"context_id": "ordinary-save-science", "treatment_id": "treatment_0"}]}
+        result, measurement = self._measured(bridge, "execute_semantic_operation", self._semantic_payload(paired),
+                                            {**scale, "changed_treatments": 1, "unchanged_treatments": 7})
+        self.assertEqual(result["status"], "completed", result)
+        updated = context_revision.read_context_revision(self.store, context_id="ordinary-save-science")
+        self.assertEqual(updated.revision, original_context.revision + 1)
+        for identity in treatments:
+            if identity != "treatment_0":
+                self.assertEqual(updated.record.document["treatments"][identity], original_context.record.document["treatments"][identity])
+        evidence = read_evidence_meaning(self.store, evidence_id="ordinary-save-paired-evidence")
+        self.assertEqual(evidence.revision, 1)
+        self.assertEqual(evidence.evidence.subject["statement"], paired["interpretation"])
+        self.assertEqual(evidence.evidence.exact_scope, paired["scope"])
+        self.assertEqual(evidence.evidence.limitations, tuple(paired["limitations"]))
+        self.assertEqual(updated.record.document["treatments"]["treatment_0"]["sources"][0]["reference"],
+                         {"kind": "evidence", "identity": evidence.evidence_id,
+                          "revision": evidence.revision, "payload_sha256": evidence.payload_digest})
+        measurement["fixture"]["context_treatment_account_utf8_bytes_after"] = (
+            7 * 1024 + len(updated.record.document["treatments"]["treatment_0"]["account"].encode("utf-8"))
+        )
+        records.append({"paired_evidence_context": measurement})
+        print("RH_ORDINARY_SAVE_COST=" + json.dumps({"measurements": records, "limits": [
+            "Disposable synthetic fixture, not a replica or causal attribution of production latency.",
+            "Fresh facade per dispatch; Python process startup, imports, Host queue and transport are excluded.",
+            "Stage times include timing-wrapper overhead; inclusive stages overlap and must not be summed.",
+            "Exclusive stages subtract immediate measured children; owner_dispatch exclusive is otherwise unclassified work.",
+            "Store transaction metrics overlap transaction spans and include owner work, not only SQLite COMMIT.",
+            "Setup and post-save semantic readback assertions are outside the measured dispatches; four dispatches run once each.",
+            "No elapsed-time assertion, benchmark threshold, full audit, checkpoint, index rebuild or production mutation.",
+        ]}, sort_keys=True), flush=True)
