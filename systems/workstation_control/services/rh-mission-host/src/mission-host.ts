@@ -156,6 +156,7 @@ export interface CodexEpochBoundary {
 export interface CodexEpochBoundaryCallbacks {
   onGoalEpochDiagnostic(event: GoalEpochDiagnosticEvent): void
   onExecutionObservation(event: CodexExecutionObservation): RhObservationPosition | void
+  isIndependentDynamicToolRead(call: DynamicToolCall, context: GoalEpochOperationContext): boolean
   onDynamicToolCall(
     call: DynamicToolCall,
     context: GoalEpochOperationContext,
@@ -1049,6 +1050,49 @@ function modelMissionCall(value: unknown): Readonly<{ operation: string; input: 
     throw new Error('rh_mission call must have the exact compact operation/input shape')
   }
   return { operation: value.operation, input: value.input }
+}
+
+const INDEPENDENT_ROOT_RETRIEVE_MODES = new Set([
+  'read', 'search', 'inventory', 'checkpoint', 'changes_since_checkpoint',
+  'hooks', 'proof_attention', 'history_inventory', 'history_search',
+  'history_read', 'history_traverse',
+])
+
+/** Scheduling only: normal caller, owner validation and result custody still apply. */
+export function isIndependentMissionRead(
+  call: DynamicToolCall,
+  context: GoalEpochOperationContext,
+  projection: MissionHostConfig['missionModelProjection'],
+): boolean {
+  if (context.status !== 'root' || context.callerThreadId !== context.rootThreadId ||
+    call.threadId !== context.rootThreadId || call.turnId !== context.turnId ||
+    context.parentThreadId !== null || context.depth !== 0 ||
+    context.grantId !== null || context.assignmentId !== null || context.signal.aborted) return false
+  if (call.tool === MISSION_PAGE_TOOL_NAME) {
+    return isRecord(call.arguments) && exactKeys(call.arguments, ['handle', 'offset']) &&
+      typeof call.arguments.handle === 'string' && call.arguments.handle.trim().length > 0 &&
+      Number.isSafeInteger(call.arguments.offset) && Number(call.arguments.offset) >= 0
+  }
+  if (call.tool !== MISSION_TOOL_NAME) return false
+  let request: ReturnType<typeof modelMissionCall>
+  try { request = modelMissionCall(call.arguments) } catch { return false }
+  if (request.operation === MISSION_USAGE_OPERATION) {
+    return exactKeys(request.input, []) ||
+      (exactKeys(request.input, ['for_operation']) && typeof request.input.for_operation === 'string' &&
+        Object.hasOwn(projection.operationGuides, request.input.for_operation))
+  }
+  if (!Object.hasOwn(projection.operationGuides, request.operation)) return false
+  if (request.operation === 'orient') return exactKeys(request.input, [])
+  if (request.operation !== 'retrieve' || !INDEPENDENT_ROOT_RETRIEVE_MODES.has(String(request.input.mode))) {
+    // Captures and publication_result may depend on an earlier uncommitted
+    // custody/publication effect. Keep those lookups, mutations and unknown
+    // operations on the ordered lane. A retrieve/checkpoint is only a read;
+    // the checkpoint operation itself must remain ordered.
+    return false
+  }
+  // Selector validity remains with the scientific owner. None of these modes
+  // can become a write through an invalid selector; scheduling is not admission.
+  return true
 }
 
 function researchReadRequest(value: unknown, schema: Record<string, unknown>): JsonObject {
@@ -5003,6 +5047,10 @@ export class MissionHost {
         return this.executionObserver.observe(event, epoch)
       },
       onDynamicToolCall: (call, context) => this.onDynamicToolCall(call, context),
+      isIndependentDynamicToolRead: (call, context) => isIndependentMissionRead(
+        call, context, this.closeoutOnly
+          ? this.config.closeoutMissionModelProjection : this.config.missionModelProjection,
+      ),
       onNativeMaterialObserved: (observation, context) =>
         this.onNativeMaterialObserved(observation, context),
       onGoalTermination: (context) => this.onGoalTermination(context),

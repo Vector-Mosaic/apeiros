@@ -334,6 +334,7 @@ export async function runMissionHostProcess(env: NodeJS.ProcessEnv = process.env
         trustedMcpServerIds: config.trustedMcpServerIds,
         trustedAppIds: config.trustedAppIds,
         dynamicToolHandler: callbacks.onDynamicToolCall,
+        isIndependentDynamicToolRead: callbacks.isIndependentDynamicToolRead,
         onGoalEpochDiagnostic: callbacks.onGoalEpochDiagnostic,
         onExecutionObservation: callbacks.onExecutionObservation,
         onNativeMaterialObserved: callbacks.onNativeMaterialObserved,

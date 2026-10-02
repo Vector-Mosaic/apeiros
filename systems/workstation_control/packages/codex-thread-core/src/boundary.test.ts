@@ -271,6 +271,7 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
   startResultOverrides: Record<string, unknown> = {}
   threadListPageOverride: ((params: Record<string, unknown>) => unknown) | null = null
   suppressAutomaticTurnStart = false
+  useNativeReadiness = false
   afterServerResponse:
     ((requestId: string | number, result: DynamicToolCallResult) => void) | null = null
 
@@ -285,6 +286,7 @@ class FakeGoalBoundary extends CodexAppServerBoundary {
   }
 
   protected override async ensureReady(): Promise<void> {
+    if (this.useNativeReadiness) return super.ensureReady()
     return
   }
 
@@ -2794,6 +2796,69 @@ test('a researcher may create a leaf helper and receives its output without root
   await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
 
+test('stable completed worker answers preserve exact custody once across duplicate native carriers', async () => {
+  const materials: GoalEpochNativeMaterialObservation[] = []
+  const boundary = new FakeGoalBoundary({ onNativeMaterialObserved: async (material) => { materials.push(material) } })
+  await boundary.startBoundedGoalEpoch(request())
+  await boundary.deliver(spawnItem('researcher'))
+  await boundary.deliver(nestedSpawnItem('researcher', 'helper'))
+  for (const [child, parent] of [['researcher', ROOT_THREAD_ID], ['helper', 'researcher']]) {
+    const text = `  Exact ${child} argument.\nUnicode: α ≠ β\n`
+    const final = { method: 'item/completed', params: { threadId: child, turnId: 'final-turn',
+      item: { type: 'agentMessage', id: child + '-final', phase: 'final_answer', text } } }
+    await boundary.deliver(final)
+    assert.equal(materials.filter((item) => item.materialKind === 'output' && item.childThreadId === child).length, 1)
+    await boundary.deliver(final)
+    await boundary.deliver({ method: 'rawResponseItem/completed', params: { threadId: child, turnId: 'final-turn',
+      item: { type: 'message', role: 'assistant', phase: 'final_answer', content: [{ type: 'output_text', text }] } } })
+    await boundary.deliver(waitItem(child, text, parent))
+    assert.deepEqual(materials.filter((item) => item.materialKind === 'output' && item.childThreadId === child)
+      .map((item) => [item.content, item.rootThreadId, item.parentThreadId]), [[text, ROOT_THREAD_ID, parent]])
+  }
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('stable answer capture excludes incomplete and foreign messages but retains late admitted finals', async () => {
+  const materials: GoalEpochNativeMaterialObservation[] = []
+  const boundary = new FakeGoalBoundary({ onNativeMaterialObserved: async (material) => { materials.push(material) } })
+  await boundary.startBoundedGoalEpoch(request())
+  await boundary.deliver(spawnItem('researcher'))
+  const final = (threadId: string, phase: unknown, text: unknown, method = 'item/completed') => ({
+    method, params: { threadId, turnId: 'final-turn', item: { type: 'agentMessage', id: 'final', phase, text } },
+  })
+  for (const message of [final(ROOT_THREAD_ID, 'final_answer', 'root body'), final('foreign', 'final_answer', 'foreign body'),
+    final('researcher', 'commentary', 'progress'), final('researcher', null, 'unspecified'),
+    final('researcher', 'final_answer', ''), final('researcher', 'final_answer', undefined),
+    final('researcher', 'final_answer', 'not complete', 'item/started')]) await boundary.deliver(message)
+  assert.equal(materials.filter((item) => item.materialKind === 'output').length, 0)
+  await boundary.deliver({ method: 'turn/started', params: { threadId: 'researcher', turn: { id: 'final-turn' } } })
+  await boundary.deliver({ method: 'turn/completed', params: { threadId: 'researcher', turn: { id: 'final-turn', status: 'completed' } } })
+  await boundary.deliver(final('researcher', 'final_answer', 'Late completed answer.'))
+  await boundary.deliver({ method: 'thread/archived', params: { threadId: 'researcher' } })
+  await boundary.deliver(final('researcher', 'final_answer', 'Final arriving after archive.'))
+  assert.deepEqual(materials.filter((item) => item.materialKind === 'output').map((item) => item.content),
+    ['Late completed answer.', 'Final arriving after archive.'])
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('resumed native sessions capture stable completed worker answers without raw events', async () => {
+  const materials: GoalEpochNativeMaterialObservation[] = []
+  const boundary = new FakeGoalBoundary({ onNativeMaterialObserved: async (material) => { materials.push(material) } })
+  const goalRequest = request()
+  await boundary.startBoundedGoalEpoch(goalRequest)
+  await boundary.pauseAndInterruptGoalEpoch(ROOT_THREAD_ID)
+  await boundary.resumeBoundedGoalEpoch(ROOT_THREAD_ID, goalRequest)
+  await boundary.deliver(spawnItem('resumed-worker'))
+  await boundary.deliver({ method: 'item/completed', params: { threadId: 'resumed-worker', turnId: 'resumed-turn',
+    item: { type: 'agentMessage', id: 'resumed-final', phase: 'final_answer', text: 'Preserved after native resume.' } } })
+  assert.deepEqual(materials.filter((item) => item.materialKind === 'output').map((item) => ({
+    text: item.content, parent: item.parentThreadId, child: item.childThreadId,
+  })), [{ text: 'Preserved after native resume.', parent: ROOT_THREAD_ID, child: 'resumed-worker' }])
+  assert.equal(boundary.requests.filter((item) => item.method === 'thread/resume')
+    .every((item) => !Object.hasOwn(item.params, 'experimentalRawEvents')), true)
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
 test('a leaf helper spawn request triggers exact Mission containment before registering depth three', async () => {
   const stopContexts: GoalEpochStopContext[] = []
   const boundary = new FakeGoalBoundary({
@@ -4473,6 +4538,242 @@ test('shared research reads preserve active turn, known lineage and root catalog
   await limited.deliver(dynamicToolRequest('missing-page', 'limited-reader', 'page', 'query', RESEARCH_READ_PAGE_TOOL_NAME, 'turn.limited'))
   assert.equal(limited.responses.at(-1)?.result.success, false)
   await limited.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('independent research reads bypass pending custody and writes without reordering owner effects', async () => {
+  for (const blocker of ['assignment', 'output', 'root-write']) {
+    let release!: () => void
+    const held = new Promise<void>((resolve) => { release = resolve })
+    let blocked = false
+    const effects: string[] = []
+    const boundary = new FakeGoalBoundary({
+      isIndependentDynamicToolRead: (call, context) => context.status === 'root' &&
+        call.tool === ROOT_MISSION_TOOL_NAME && paramsOf(call.arguments).value === 'existing-record',
+      onNativeMaterialObserved: async (material) => {
+        effects.push(material.content)
+        if (material.content === 'held-' + blocker) { blocked = true; await held }
+      },
+      dynamicToolHandler: async (call) => {
+        const value = String(paramsOf(call.arguments).value)
+        if (call.tool === DYNAMIC_TOOL.name) {
+          effects.push(value)
+          if (value === 'held-root-write') { blocked = true; await held }
+        }
+        return { success: true, contentItems: [{ type: 'inputText', text: value }] }
+      },
+    })
+    await boundary.startBoundedGoalEpoch(request({ dynamicTools: DESCENDANT_DYNAMIC_TOOLS }))
+    await boundary.deliver(spawnItem('reader'))
+    await boundary.deliver({ method: 'turn/started', params: { threadId: 'reader', turn: { id: 'read-turn' } } })
+    effects.length = 0
+    const pending = boundary.deliver(blocker === 'root-write'
+      ? dynamicToolRequest('held', ROOT_THREAD_ID, 'held', 'held-root-write')
+      : blocker === 'assignment' ? sendInputItem('reader', 'held-assignment')
+        : waitItem('reader', 'held-output'))
+    await waitUntil(() => blocked, 'held owner ' + blocker)
+    const laterWrite = boundary.deliver(dynamicToolRequest('later-write', ROOT_THREAD_ID, 'later-write', 'later-write'))
+    // Lifecycle and admission for a new child are also independent of that save.
+    boundary.nativeThreadReads.set('new-reader', paramsOf(paramsOf(nativeChildStarted('new-reader', 'rh_researcher').params).thread))
+    await boundary.deliver({ method: 'turn/started', params: { threadId: 'new-reader', turn: { id: 'new-turn' } } })
+    await boundary.deliver({ method: 'turn/completed', params: { threadId: 'new-reader', turn: { id: 'older-turn', status: 'completed' } } })
+    await Promise.all([
+      boundary.deliver(dynamicToolRequest('read', 'reader', 'read', 'query', RESEARCH_READ_TOOL_NAME, 'read-turn')),
+      boundary.deliver(dynamicToolRequest('page', 'reader', 'page', 'cursor', RESEARCH_READ_PAGE_TOOL_NAME, 'read-turn')),
+      boundary.deliver(dynamicToolRequest('new-read', 'new-reader', 'new-read', 'query', RESEARCH_READ_TOOL_NAME, 'new-turn')),
+      boundary.deliver(dynamicToolRequest('root-read', ROOT_THREAD_ID, 'root-read', 'existing-record', ROOT_MISSION_TOOL_NAME)),
+    ])
+    assert.deepEqual(effects, ['held-' + blocker], blocker)
+    for (const id of ['read', 'page', 'new-read', 'root-read']) {
+      assert.equal(boundary.responses.find((entry) => entry.id === id)?.result.success, true, blocker + ':' + id)
+    }
+    assert.equal(boundary.responses.some((entry) => entry.id === 'later-write'), false)
+    release()
+    await Promise.all([pending, laterWrite])
+    assert.deepEqual(effects, ['held-' + blocker, 'later-write'])
+    await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+  }
+})
+
+test('fatal custody outcomes close admission before queued owner effects while local failures stay local', async () => {
+  for (const failure of ['wrong-identity', 'shared-authority-loss', 'local']) {
+    let release!: () => void
+    const held = new Promise<void>((resolve) => { release = resolve })
+    let capturing = false
+    const writes: string[] = []
+    const fences: GoalEpochStopContext[] = []
+    const boundary = new FakeGoalBoundary({
+      onNativeMaterialObserved: async () => {
+        capturing = true
+        await held
+        if (failure === 'local') throw new Error('local capture failed')
+        if (failure === 'shared-authority-loss') throw new GoalEpochSharedAuthorityLossError('custody unavailable')
+        return { status: 'captured', observationId: 'wrong-observation',
+          captureRef: { materialId: 'wrong-capture', revision: 1 } }
+      },
+      onMissionFence: async (context) => { fences.push(context) },
+      dynamicToolHandler: async (call) => {
+        writes.push(call.callId)
+        return { success: true, contentItems: [{ type: 'inputText', text: 'saved' }] }
+      },
+    })
+    boundary.useNativeReadiness = true
+    ;(boundary as unknown as { ready: boolean }).ready = true
+    await boundary.startBoundedGoalEpoch(request({ dynamicTools: DESCENDANT_DYNAMIC_TOOLS }))
+    const capture = boundary.deliver(spawnItem('worker'))
+    const rejectedCapture = assert.rejects(capture, { name: failure === 'wrong-identity'
+      ? 'GoalEpochMissionConsistencyError' : failure === 'shared-authority-loss'
+        ? 'GoalEpochSharedAuthorityLossError' : 'Error' })
+    await waitUntil(() => capturing, 'held custody')
+    const write = boundary.deliver(dynamicToolRequest('queued-write', ROOT_THREAD_ID, 'queued-write', 'write'))
+    // Pass ordered admission without waiting for the capture or queued write.
+    await boundary.deliver({ method: 'item/agentMessage/delta', params: { threadId: ROOT_THREAD_ID, delta: 'active' } })
+    assert.deepEqual(writes, [])
+    release()
+    await Promise.all([rejectedCapture, write])
+    await boundary.waitForFatalBoundaryFence()
+    assert.deepEqual(writes, failure === 'local' ? ['queued-write'] : [])
+    assert.equal(boundary.responses.find((entry) => entry.id === 'queued-write')?.result.success, failure === 'local')
+    assert.deepEqual(fences.map((context) => context.reason), failure === 'local' ? [] :
+      [failure === 'wrong-identity' ? 'mission_consistency_failure' : 'shared_authority_loss'])
+    if (failure === 'local') await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+  }
+})
+
+test('semantic-owner independent root reads preserve lifetimes and ordered classification fallback', async () => {
+  let releaseCapture!: () => void
+  const captureHeld = new Promise<void>((resolve) => { releaseCapture = resolve })
+  let releaseRead!: () => void
+  const readHeld = new Promise<void>((resolve) => { releaseRead = resolve })
+  let capturing = false
+  let reading = false
+  const calls: string[] = []
+  const fences: GoalEpochStopContext[] = []
+  const boundary = new FakeGoalBoundary({
+    isIndependentDynamicToolRead: (call) => {
+      const value = String(paramsOf(call.arguments).value)
+      if (value === 'classification-failed') throw new Error('unclassified request')
+      return value.startsWith('read-')
+    },
+    onNativeMaterialObserved: async () => { capturing = true; await captureHeld },
+    onMissionFence: async (context) => { fences.push(context) },
+    dynamicToolHandler: async (call) => {
+      const value = String(paramsOf(call.arguments).value)
+      calls.push(value)
+      if (value === 'read-failed') throw new Error('independent read failed')
+      if (value === 'read-held') { reading = true; await readHeld }
+      return { success: true, contentItems: [{ type: 'inputText', text: value }] }
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: DESCENDANT_DYNAMIC_TOOLS }))
+  const capture = boundary.deliver(spawnItem('worker'))
+  await waitUntil(() => capturing, 'held capture')
+  const fallback = boundary.deliver(dynamicToolRequest('fallback', ROOT_THREAD_ID, 'fallback', 'classification-failed', ROOT_MISSION_TOOL_NAME))
+  await boundary.deliver(dynamicToolRequest('read-now', ROOT_THREAD_ID, 'read-now', 'read-now', ROOT_MISSION_TOOL_NAME))
+  assert.deepEqual(calls, ['read-now'])
+  releaseCapture()
+  await Promise.all([capture, fallback])
+  assert.deepEqual(calls, ['read-now', 'classification-failed'])
+  await boundary.deliver(dynamicToolRequest('read-failed', ROOT_THREAD_ID, 'read-failed', 'read-failed', ROOT_MISSION_TOOL_NAME))
+  assert.equal(boundary.responses.at(-1)?.result.success, false)
+  const pending = boundary.deliver(dynamicToolRequest('read-held', ROOT_THREAD_ID, 'read-held', 'read-held', ROOT_MISSION_TOOL_NAME))
+  await waitUntil(() => reading, 'held root read')
+  await boundary.deliver({ method: 'turn/completed', params: { threadId: ROOT_THREAD_ID, turn: { id: ROOT_TURN_ID, status: 'completed' } } })
+  releaseRead()
+  await pending
+  assert.equal(boundary.responses.at(-1)?.result.success, false)
+  assert.deepEqual(fences, [])
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+  for (const failure of [
+    { error: new GoalEpochSharedAuthorityLossError('proven shared read loss'), reason: 'shared_authority_loss' },
+    { error: new GoalEpochMissionConsistencyError('proven inconsistent read'), reason: 'mission_consistency_failure' },
+  ]) {
+    const typedFences: GoalEpochStopContext[] = []
+    const typedBoundary = new FakeGoalBoundary({
+      isIndependentDynamicToolRead: () => true,
+      dynamicToolHandler: async () => { throw failure.error },
+      onMissionFence: async (context) => { typedFences.push(context) },
+    })
+    typedBoundary.useNativeReadiness = true
+    ;(typedBoundary as unknown as { ready: boolean }).ready = true
+    await typedBoundary.startBoundedGoalEpoch(request({ dynamicTools: DESCENDANT_DYNAMIC_TOOLS }))
+    await typedBoundary.deliver(dynamicToolRequest('typed-read', ROOT_THREAD_ID, 'typed-read', 'query', ROOT_MISSION_TOOL_NAME))
+    await typedBoundary.waitForFatalBoundaryFence()
+    assert.equal(typedBoundary.responses.at(-1)?.result.success, false)
+    assert.deepEqual(typedFences.map((context) => context.reason), [failure.reason])
+  }
+})
+
+test('concurrent duplicate research reads share one pending owner result', async () => {
+  let release!: () => void
+  const held = new Promise<void>((resolve) => { release = resolve })
+  let calls = 0
+  const boundary = new FakeGoalBoundary({ dynamicToolHandler: async () => {
+    calls += 1
+    await held
+    return { success: true, contentItems: [{ type: 'inputText', text: 'one result' }] }
+  } })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: DESCENDANT_DYNAMIC_TOOLS }))
+  await boundary.deliver(spawnItem('reader'))
+  await boundary.deliver({ method: 'turn/started', params: { threadId: 'reader', turn: { id: 'read-turn' } } })
+  const first = boundary.deliver(dynamicToolRequest('first', 'reader', 'same', 'query', RESEARCH_READ_TOOL_NAME, 'read-turn'))
+  await waitUntil(() => calls === 1, 'first read started')
+  const duplicate = boundary.deliver(dynamicToolRequest('duplicate', 'reader', 'same', 'query', RESEARCH_READ_TOOL_NAME, 'read-turn'))
+  await boundary.deliver({ method: 'item/agentMessage/delta', params: { threadId: 'reader', delta: 'still active' } })
+  assert.equal(calls, 1)
+  assert.equal(boundary.responses.length, 0)
+  release()
+  await Promise.all([first, duplicate])
+  assert.equal(calls, 1)
+  assert.deepEqual(boundary.responses.map((entry) => entry.result.success), [true, true])
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('independent read cancellation leaves custody alive and suspension drains its completion', async () => {
+  let release!: () => void
+  const held = new Promise<void>((resolve) => { release = resolve })
+  let saving = false
+  let reading = false
+  let captureSignal: AbortSignal | undefined
+  const stops: string[] = []
+  const boundary = new FakeGoalBoundary({
+    onGoalTermination: async (context) => { stops.push(context.reason) },
+    onNativeMaterialObserved: async (material, context) => {
+      if (material.materialKind === 'output') {
+        captureSignal = context.signal
+        saving = true
+        await held
+      }
+    },
+    dynamicToolHandler: async (_call, context) => {
+      reading = true
+      return new Promise<DynamicToolCallResult>((_resolve, reject) => {
+        const abort = () => reject(new Error('reader ended'))
+        if (context.signal.aborted) abort()
+        else context.signal.addEventListener('abort', abort, { once: true })
+      })
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: DESCENDANT_DYNAMIC_TOOLS }))
+  await boundary.deliver(spawnItem('reader'))
+  await boundary.deliver({ method: 'turn/started', params: { threadId: 'reader', turn: { id: 'read-turn' } } })
+  const capture = boundary.deliver(waitItem('reader', 'completed scientific contribution'))
+  await waitUntil(() => saving, 'custody started')
+  const read = boundary.deliver(dynamicToolRequest('read', 'reader', 'read', 'query', RESEARCH_READ_TOOL_NAME, 'read-turn'))
+  await waitUntil(() => reading, 'concurrent read started')
+  await boundary.deliver({ method: 'turn/completed', params: { threadId: 'reader', turn: { id: 'read-turn', status: 'completed' } } })
+  await read
+  assert.equal(boundary.responses.at(-1)?.result.success, false)
+  assert.equal(captureSignal?.aborted, false)
+  let suspended = false
+  const suspension = boundary.pauseAndInterruptGoalEpoch(ROOT_THREAD_ID).then(() => { suspended = true })
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.equal(suspended, false)
+  assert.deepEqual(stops, [])
+  release()
+  await Promise.all([capture, suspension])
+  assert.equal(captureSignal?.aborted, false)
+  assert.deepEqual(stops, ['operator_stop'])
+  await boundary.stop()
 })
 
 test('shared research read replay and in-flight paging are independent of specialist grants', async () => {
@@ -6406,10 +6707,10 @@ test('execution observation publishes source-supplied output while native materi
   } }).then(() => { outputHandled = true })
   assert.equal(outputHandled, false)
   assert.equal(events.some((event) => event.kind === 'command' && event.contents.some((part) => part.text === 'first line\n')), true)
-  release()
-  await assignment
   await output
   assert.equal(outputHandled, true)
+  release()
+  await assignment
   await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
 

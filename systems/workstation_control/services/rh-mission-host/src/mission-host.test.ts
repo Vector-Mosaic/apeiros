@@ -14,6 +14,7 @@ import {
   resolveGoalEpochInstructions,
   type BoundedGoalEpochRequest,
   type CodexExecutionObservation,
+  type DynamicToolCall,
   type GoalEpochDescendantToolGrantBinding,
   type GoalEpochDescendantToolGrantInput,
   type GoalEpochDiagnosticEvent,
@@ -54,6 +55,7 @@ import {
 import {
   HOST_STATE_SCHEMA_VERSION,
   inspectMissionGoalLaunch,
+  isIndependentMissionRead,
   constructHostContinuity,
   constructMissionGoalRequest,
   requireMissionHostSnapshot,
@@ -82,6 +84,103 @@ const PRESERVED_REHEARSAL_DESCRIPTOR_PATH =
   process.env.RH_MISSION_PRESERVED_REHEARSAL_DESCRIPTOR?.trim() ?? ''
 const RH_INSTRUCTION_RELATIVE_PATH = path.join('docs', 'systems', 'mathematical_research', 'Instructions')
 const immutableCatalogFixtures = new Set<string>()
+
+test('RH read scheduling keeps root science queries independent and custody effects ordered', () => {
+  const selections: JsonObject[] = [
+    { mode: 'read', purpose: 'Read an existing result.', ids: ['evidence:existing@1'] },
+    { mode: 'search', purpose: 'Find relevant research.', query: 'covering' },
+    { mode: 'inventory', purpose: 'Discover retained research.', kinds: ['strategy'] },
+    { mode: 'checkpoint', purpose: 'Read the previous checkpoint.', section: 'summary' },
+    { mode: 'changes_since_checkpoint', purpose: 'Find newly committed work.', page_size: 25 },
+    { mode: 'hooks', purpose: 'Follow unresolved questions.', hook_classes: ['unresolved'] },
+    { mode: 'proof_attention', purpose: 'Read current proof status.' },
+    { mode: 'history_inventory', purpose: 'Review the scientific progression.', revision_scope: 'retained_history' },
+    { mode: 'history_search', purpose: 'Find prior failures.', query: 'covering', fields: ['content'] },
+    { mode: 'history_read', purpose: 'Read the prior argument.', ids: ['evidence:existing@1'], include_raw_bodies: true },
+    { mode: 'history_traverse', purpose: 'Follow prior argument sources.', ids: ['evidence:existing@1'], relationship_kinds: ['owner_reference'] },
+  ]
+  const projection: MissionHostConfig['missionModelProjection'] = {
+    inputSchema: {}, semanticRequestSchemaVersion: 'mathematical_research.mission_semantic_request.v1',
+    usageIndex: {}, operationGuides: { orient: {}, checkpoint: {}, record_context: {}, retrieve: {} },
+  }
+  const context = rootGoalOperationContext('root', new AbortController().signal)
+  const call = (argumentsValue: unknown, tool = 'rh_mission'): DynamicToolCall => ({
+    threadId: 'root', turnId: context.turnId!, callId: 'call', tool, namespace: null, arguments: argumentsValue,
+  })
+  const classify = (argumentsValue: unknown, tool = 'rh_mission') =>
+    isIndependentMissionRead(call(argumentsValue, tool), context, projection)
+  assert.equal(classify({ operation: 'usage', input: {} }), true)
+  assert.equal(classify({ operation: 'usage', input: { for_operation: 'record_context' } }), true)
+  assert.equal(classify({ operation: 'orient', input: {} }), true)
+  for (const input of selections) assert.equal(classify({ operation: 'retrieve', input }), true, String(input.mode))
+  assert.equal(classify({ handle: 'result.existing', offset: 0 }, 'rh_mission_page'), true)
+  for (const argumentsValue of [
+    { operation: 'retrieve', input: { mode: 'captures', purpose: 'Find the just-completed worker output.' } },
+    { operation: 'retrieve', input: { mode: 'publication_result', command_id: 'pending-publication' } },
+    { operation: 'checkpoint', input: {} }, { operation: 'record_context', input: {} },
+    { operation: 'new_operation', input: {} }, { operation: 'orient', input: { extra: true } },
+    { operation: 'usage', input: { for_operation: 'unknown' } },
+    { operation: 'usage', input: {}, caller_authored_authority: true },
+    { operation: 'retrieve', input: { mode: 'unknown', purpose: 'Not an admitted mode.' } },
+    null,
+  ]) assert.equal(classify(argumentsValue), false, JSON.stringify(argumentsValue))
+  // A malformed selector still invokes the ordinary read owner, which owns its
+  // rejection; classifying it must not create a second validation engine.
+  assert.equal(classify({ operation: 'retrieve', input: { mode: 'read', ids: [] } }), true)
+  for (const tool of ['rh_formal_attempt', 'rh_mission_admission_grant', 'rh_mission_a1_review_grant',
+    'rh_mission_research_read', 'unknown']) assert.equal(classify({ operation: 'usage', input: {} }, tool), false)
+  assert.equal(classify({ handle: 'result.existing', offset: -1 }, 'rh_mission_page'), false)
+  assert.equal(classify({ handle: 'result.existing', offset: 0, extra: true }, 'rh_mission_page'), false)
+  assert.equal(isIndependentMissionRead(call({ operation: 'usage', input: {} }),
+    { ...context, status: 'active', callerThreadId: 'child', parentThreadId: 'root', depth: 1 }, projection), false)
+  assert.equal(isIndependentMissionRead({ ...call({ operation: 'usage', input: {} }), threadId: 'foreign' }, context, projection), false)
+  assert.equal(isIndependentMissionRead(call({ operation: 'retrieve', input: selections[0] }), context,
+    { ...projection, operationGuides: { checkpoint: {}, record_strategy: {} } }), false)
+  const cancelled = new AbortController(); cancelled.abort()
+  assert.equal(isIndependentMissionRead(call({ operation: 'usage', input: {} }),
+    { ...context, signal: cancelled.signal }, projection), false)
+})
+
+test('Mission Host wires independent read scheduling without changing owner dispatch', async () => {
+  const harness = await createHarness([{ kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' }, { kind: 'semantic_stop' }])
+  const classifications: { operation: unknown; independent: boolean }[] = []
+  let readDispatched = false
+  const originalCreate = harness.boundaryFactory.create.bind(harness.boundaryFactory)
+  harness.boundaryFactory.create = (workspace, callbacks) => {
+    const invoke = callbacks.onDynamicToolCall
+    callbacks.onDynamicToolCall = async (call, context) => {
+      classifications.push({ operation: (call.arguments as JsonObject).operation,
+        independent: callbacks.isIndependentDynamicToolRead(call, context) })
+      const result = await invoke(call, context)
+      if (!readDispatched && (call.arguments as JsonObject).operation === 'usage') {
+        // The checkpoint scenario requests retrieval usage, but does not itself
+        // retrieve a record. Exercise the actual read callback before its writes.
+        readDispatched = true
+        const read = await callbacks.onDynamicToolCall({ ...call, callId: `${call.callId}.read`,
+          arguments: { operation: 'retrieve', input: {
+            mode: 'read', purpose: 'Exercise ordinary existing-record dispatch.', ids: ['strategy:strategy.current@1'],
+          } },
+        }, context)
+        assert.equal(read.success, true)
+      }
+      return result
+    }
+    return originalCreate(workspace, callbacks)
+  }
+  try {
+    const result = await createHost(harness).run()
+    assert.ok(classifications.some((entry) => entry.operation === 'usage' && entry.independent))
+    assert.ok(classifications.some((entry) => entry.operation === 'retrieve' && entry.independent))
+    assert.ok(classifications.some((entry) => entry.operation === 'checkpoint' && !entry.independent))
+    assert.ok(classifications.filter((entry) => !['usage', 'retrieve', 'orient'].includes(String(entry.operation)))
+      .every((entry) => !entry.independent))
+    assert.equal(result.status, 'stopped_semantically')
+    assert.equal(harness.bridge.semantics.filter(({ request }) =>
+      isRecordForTest(request) && request.operation === 'retrieve').length, 1)
+    assert.equal(classifications.filter((entry) => entry.operation === 'checkpoint').length, 2)
+    assert.equal(harness.bridge.authorizations.length, 2)
+  } finally { await cleanup(harness) }
+})
 
 function blockedDiagnostic(overrides: Partial<GoalEpochDiagnosticEvent> = {}): GoalEpochDiagnosticEvent {
   return {
