@@ -1695,7 +1695,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                 self.assertIsNot(engine._occurrence_position_payload([1, 4], previous=ill_typed), ill_typed)
                 tiny_old = {"first": 1, "count": 2, "gaps": [[3, 1]]}
                 self.assertIs(engine._occurrence_position_payload([1, 4], previous=tiny_old,
-                    directory=self._prefix() + ("a",), field_length=5), tiny_old)
+                    directory=self._prefix() + ("a",), previous_field_length=5), tiny_old)
                 self.assertEqual(engine._occurrence_position_payload([0, 1, 3, 6, 10, 15, 21, 28]),
                                  {"positions": [0, 1, 3, 6, 10, 15, 21, 28]})
 
@@ -1745,8 +1745,61 @@ class OwnerContentIndexTests(unittest.TestCase):
                                  {"first": 0, "count": 300, "gaps": [[1, 299]]})
                 self._audit(fresh, initial)
 
+    def _shorter_field_compares_compact_preimage_at_its_original_extent(self):
+        from research_core.owner_content_access import OwnerContentDelta
+
+        old_positions = tuple(range(0, 701, 100))
+        new_positions = (0, 1, 3, 6, 10, 15, 21, 28)
+        old_text = "".join("b" if offset in old_positions else "q" for offset in range(703))
+        new_text = "".join("b" if offset in new_positions else "q" for offset in range(31))
+        old = self._source("evidence.shorter-field", old_text, variant=("root", "delegated"))
+        new = self._source(old.identity, new_text, revision=2, variant=("root", "delegated"))
+        original = self._publish(tuple((scope, old) for scope in ("current_at_cut", "retained_history")))
+        view = self._view(original)
+        engine = view._engine
+        compact = {"first": 0, "count": 8, "gaps": [[100, 7]]}
+        owner = (PROJECT, MISSION, "root", "evidence", old.identity)
+        with view.operation():
+            roots = engine._roots(original["root"])
+            binding = engine._get(roots["occurrences"], engine._scope("occurrences"), owner + (1,))
+            self.assertEqual(engine._get(binding["map"], engine._map_scope(owner), ("content", "b")), compact)
+        # Keep equal compact facts without rewriting and reject malformed old
+        # vectors using their real extent, rather than skipping validation.
+        self.assertIs(engine._occurrence_position_payload(list(old_positions), previous=compact,
+            directory=self._prefix() + ("b",), previous_field_length=len(old_text)), compact)
+        with self.assertRaisesRegex(IndexIntegrityError, "compact positions exceed their field"):
+            engine._occurrence_position_payload(list(new_positions),
+                previous={"first": 0, "count": 8, "gaps": [[101, 7]]},
+                directory=self._prefix() + ("b",), previous_field_length=len(old_text))
+        # This real update uses the old occurrence as the new revision's map
+        # anchor. Both vectors are valid; only their offsets/field sizes differ.
+        self.connection.execute("BEGIN")
+        updated = view.apply_delta(OwnerContentDelta(
+            removed_current=(old,), added_current=(new,), added_retained=(new,)))
+        self.connection.commit()
+        for variant in ("root", "delegated"):
+            for descriptor, scope, source, positions, length in (
+                (original, "current_at_cut", old, old_positions, len(old_text)),
+                (updated, "retained_history", old, old_positions, len(old_text)),
+                (updated, "retained_history", new, new_positions, len(new_text)),
+                (updated, "current_at_cut", new, new_positions, len(new_text)),
+            ):
+                posting = self._view(descriptor).posting(
+                    self._prefix(scope=scope, variant=variant) + ("b",),
+                    ("evidence", source.identity, source.revision))
+                self.assertEqual((posting.positions, posting.field_length), (positions, length))
+            self.assertEqual(self._keys(updated, "b", scope="current_at_cut", variant=variant),
+                             (("evidence", new.identity, 2),))
+            self.assertEqual(self._keys(updated, "b", scope="retained_history", variant=variant),
+                             (("evidence", old.identity, 1), ("evidence", new.identity, 2)))
+
     def test_current_replacement_preserves_retained_memberships_and_every_old_root(self):
         self._inline_occurrence_position_runs_preserve_legacy_roots()
+        with closing(sqlite3.connect(":memory:")) as connection:
+            connection.execute("CREATE TABLE owner_content_index_node ("
+                               "node_digest TEXT PRIMARY KEY, node_kind TEXT, node_json TEXT)")
+            with mock.patch.object(self, "connection", connection):
+                self._shorter_field_compares_compact_preimage_at_its_original_extent()
         from research_core.owner_content_access import OwnerContentDelta
         identities = ("evidence.program", "evidence.sibling", "evidence.retired", "evidence.history")
         old = tuple(self._source(identity, "old lemma", variant=("root", "delegated"))

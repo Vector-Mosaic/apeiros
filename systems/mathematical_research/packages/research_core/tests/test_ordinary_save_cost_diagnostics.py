@@ -33,7 +33,6 @@ from research_core import owner_content_access, owner_content_capture, owner_con
 from research_core import workspace_store
 from research_core.json_support import canonical_json_bytes
 from research_core.mission_evidence import read_evidence_meaning, read_raw_capture_artifact
-from research_core.observability import CaptureWorkspaceObserver, MetricKind
 
 
 class _Spans:
@@ -71,7 +70,15 @@ class _Spans:
         @functools.wraps(original)
         def observed(*args, **kwargs):
             with self.span(label):
-                return original(*args, **kwargs)
+                result = original(*args, **kwargs)
+                if label == "transaction":
+                    row = self.rows[label]
+                    row["returned_calls"] = row.get("returned_calls", 0) + 1
+                    row["replayed_returns"] = row.get("replayed_returns", 0) + int(result.replayed)
+                    row["semantic_noop_returns"] = row.get("semantic_noop_returns", 0) + int(
+                        result.result.get("semantic_noop") is True
+                    )
+                return result
         return observed
 
     @contextmanager
@@ -95,6 +102,16 @@ class _Spans:
             (workspace_store.WorkspaceStore, "read_verified_evidence_revision", "evidence_readback"),
         )
         with ExitStack() as patches:
+            def expose_owner_failure(_operation, error):
+                # The staging finding retains exception type and source location,
+                # not semantic error messages. Preserve the original failing
+                # owner frame instead of hiding it behind the result assertion.
+                # Successful dispatches never enter this error-only boundary.
+                raise error
+
+            patches.enter_context(mock.patch.object(
+                mission_interface, "_semantic_owner_failure_code", expose_owner_failure,
+            ))
             facade = mission_interface.MissionInterface
             original_open = facade.__dict__["open"].__func__
             patches.enter_context(mock.patch.object(
@@ -160,17 +177,19 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
 
     def _measured(self, bridge, action, payload, scale):
         spans = _Spans()
-        observer = CaptureWorkspaceObserver()
+        # Match ordinary production's default observer. Direct method spans
+        # measure actual work, independently of optional best-effort telemetry.
         with spans.installed(), spans.span("owner_dispatch"):
             result = bridge._dispatch_host_bridge_attempt(
                 workspace_root=str(self.store.paths.root), project_id="project.rh",
-                mission_id="mission.1", action=action, payload=payload, observer=observer,
+                mission_id="mission.1", action=action, payload=payload,
             )
+        if action == "capture_native_material_observation":
+            self.assertEqual(result["custody_status"], "store_cas_verified", result)
+        else:
+            self.assertEqual(result["status"], "completed", result)
         self.assertEqual(spans.rows["facade_open"]["calls"], 1)
-        samples = [sample.value for sample in observer.metrics
-                   if sample.kind is MetricKind.TRANSACTION_LATENCY_SECONDS]
-        self.assertGreater(len(samples), 0)
-        self.assertEqual(len(samples), spans.rows["transaction"]["calls"])
+        self.assertGreater(spans.rows["transaction"]["calls"], 0)
         # Every measured interval belongs to exactly one exclusive span, including
         # unclassified dispatch time. Inclusive spans are deliberately overlapping.
         for clock in ("wall", "cpu"):
@@ -178,7 +197,6 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
             exclusive = sum(row[f"{clock}_exclusive_seconds"] for row in spans.rows.values())
             self.assertAlmostEqual(total, exclusive, places=6)
         return result, {"fixture": scale, "spans": spans.summary(),
-                        "store_transaction_metric_seconds": samples,
                         "request_utf8_bytes": len(canonical_json_bytes(payload))}
 
     def test_fresh_bridge_ordinary_save_stage_costs(self):
@@ -285,7 +303,8 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
             "Fresh facade per dispatch; Python process startup, imports, Host queue and transport are excluded.",
             "Stage times include timing-wrapper overhead; inclusive stages overlap and must not be summed.",
             "Exclusive stages subtract immediate measured children; owner_dispatch exclusive is otherwise unclassified work.",
-            "Store transaction metrics overlap transaction spans and include owner work, not only SQLite COMMIT.",
+            "Transaction spans include owner work, not only SQLite COMMIT; direct return/replay/no-op counts describe their outcomes.",
+            "The ordinary default observer is unchanged; timing collection does not depend on optional generic metric delivery.",
             "Setup and post-save semantic readback assertions are outside the measured dispatches; four dispatches run once each.",
             "No elapsed-time assertion, benchmark threshold, full audit, checkpoint, index rebuild or production mutation.",
         ]}, sort_keys=True), flush=True)

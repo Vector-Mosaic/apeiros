@@ -1105,7 +1105,7 @@ class OccurrenceIndex(PageTree):
         return () if name == "ordinary" else self._ROOT + (name,)
 
     def _occurrence_position_payload(self, positions, *, previous=None,
-                                     directory=None, field_length=None):
+                                     directory=None, previous_field_length=None):
         """Choose the existing inline codec without rewriting equal old facts.
 
         Ordinary Posting factoring keeps its oversized-vector threshold. An
@@ -1133,7 +1133,10 @@ class OccurrenceIndex(PageTree):
                 and positions and type(previous["first"]) is int and previous["first"] == positions[0]):
             # Only a differently represented candidate with matching count and
             # first offset needs expansion; ordinary unchanged maps do not.
-            decoded = self._vector_positions(previous, directory, field_length)
+            # The candidate may come from an older, longer field. Validate
+            # its offsets against that occurrence's extent before comparing
+            # them with the newly derived positions, not the new field size.
+            decoded = self._vector_positions(previous, directory, previous_field_length)
             if _same_json(decoded, positions):
                 return previous
         return candidate
@@ -1637,7 +1640,8 @@ class OccurrenceIndex(PageTree):
                                 "current_at_cut" if flags["current"] else "retained_history", owner[2], owner[3], field, gram)
                             index_module._validate_directory_key(directory)
                             facts[(field, gram)] = self._occurrence_position_payload(absolute,
-                                previous=previous.get((field, gram)), directory=directory, field_length=length)
+                                previous=previous.get((field, gram)), directory=directory,
+                                previous_field_length=None if anchor is None else anchor["lengths"].get(field))
                         absolute = None
                         del grams
                     map_root = self._tree(self._map_scope(owner), []) if anchor is None else anchor["map"]

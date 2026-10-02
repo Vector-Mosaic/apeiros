@@ -387,6 +387,11 @@ vectors retain exact positions. An unchanged existing map value is reused in
 its original encoding; ordinary updates do not compact or rewrite historical
 pages merely because a cheaper representation is now available. This encoding
 rule does not require keeping physical pages made unreachable by replacement.
+When comparing a previous compact vector for reuse, validate it against that
+previous occurrence's field length, not a replacement field's length. A shorter
+valid revision may have different positions; that is a changed value, not corrupt
+old research. New positions remain qualified by the new field, and malformed
+previous vectors remain errors.
 The ordinary posting path keeps its existing inline-versus-external-vector boundary. This
 writer choice changes neither the digest-bound profile nor the reader grammar,
 Unicode offsets, search matches, retained cuts or source qualifications. It
