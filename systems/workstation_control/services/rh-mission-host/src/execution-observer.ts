@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 
-import type { CodexExecutionObservation } from '../../../packages/codex-thread-core/dist/index.js'
+import type { CodexExecutionObservation, GoalEpochDiagnosticEvent } from '../../../packages/codex-thread-core/dist/index.js'
 import { createLogger } from '../../../packages/codex-thread-core/dist/logger.js'
 import {
   ObservationTextSanitizer,
@@ -10,6 +10,7 @@ import {
 } from '../../../packages/codex-remote-core/dist/observation-content.js'
 import type { RhObservationPosition, RhObservationSource } from '../../../packages/codex-remote-core/dist/rh-observation.js'
 import type { MissionHostConfig } from './config.js'
+import { GoalBlockedContext } from './goal-blocked-context.js'
 import type {
   CheckpointSourceFailureWarning,
   SemanticOperationBinding,
@@ -60,12 +61,18 @@ export class MissionExecutionObserver {
   private suppressUnknownAppends = false
   private lastHealth = ''
   private readonly logger = createLogger('rh_mission_host')
+  private readonly blockedContext: GoalBlockedContext
 
   constructor(
     private readonly config: Pick<MissionHostConfig, 'runtimeDir' | 'missionId' | 'releaseSha'>,
     options: MissionExecutionObserverOptions = {},
   ) {
     this.incarnation = options.incarnation ?? randomUUID()
+    this.blockedContext = new GoalBlockedContext(this.incarnation, (fields) => {
+      this.logger.info('rh_mission.goal_blocked_context', {
+        status: 'info', mission_id: config.missionId, ...fields,
+      })
+    })
     this.store = new RhObservationStore({
       runtimeDir: config.runtimeDir,
       incarnation: this.incarnation,
@@ -97,6 +104,7 @@ export class MissionExecutionObserver {
     const position = { incarnation: this.incarnation, sequence: ++this.sequence }
     try {
       const contents: RhObservationStoreContent[] = []
+      const assistantTextIds = new Set<string>()
       let redactions = 0
       let stateUnavailable = 0
       let lateAppends = 0
@@ -152,6 +160,7 @@ export class MissionExecutionObserver {
         if (text.length > 0 || input.update_mode === 'snapshot' || input.complete) {
           contents.push({ content_id: selectedContentId, field: input.field, text,
             update_mode: input.update_mode, start_byte: startByte, complete: input.complete })
+          if (input.primary_assistant_text) assistantTextIds.add(selectedContentId)
         }
       }
       const details = scrubObservationValue(event.details)
@@ -162,7 +171,20 @@ export class MissionExecutionObserver {
         identity: { ...event.identity, mission_id: this.config.missionId, epoch_id: epochId },
         details: details.value,
       } as RhObservationStoreInput
-      this.store.admit(row, contents)
+      const admitted = this.store.admit(row, contents)
+      // Associate only complete visible assistant snapshots from this exact
+      // executive turn. Plans, questions, commentary, workers and deltas are not
+      // substitutes for its own text. Native unlabeled-phase text is included;
+      // correlation alone establishes neither finality nor a stated cause.
+      if (epochId !== null && event.identity.root_thread_id !== null &&
+        event.identity.thread_id === event.identity.root_thread_id && event.identity.turn_id !== null &&
+        event.source_method === 'item/completed' && event.kind === 'message' &&
+        event.summary === 'Assistant message' && event.details.role === 'assistant' && event.details.phase !== 'commentary') {
+        const statements = contents.filter((part) => assistantTextIds.has(part.content_id) &&
+          part.field === 'message' && part.complete && part.update_mode === 'snapshot')
+        for (const part of statements) this.blockedContext.statement(event.identity.root_thread_id, epochId,
+          event.identity.turn_id, admitted ? { content_id: part.content_id, revision: position.sequence } : null)
+      }
       if (sourceConflict) this.coverage(event, epochId, position, 'native_source_version_changed', 1)
       if (redactions > 0) this.coverage(event, epochId, position, 'credential_signatures_redacted', redactions)
       if (stateUnavailable > 0) this.coverage(event, epochId, position, 'live_content_stream_state_unavailable', stateUnavailable)
@@ -171,6 +193,11 @@ export class MissionExecutionObserver {
       this.coverage(event, epochId, position, 'observation_projection_failed', 1)
     }
     return position
+  }
+
+  observeGoalDiagnostic(event: GoalEpochDiagnosticEvent, epochId: string): void {
+    try { this.blockedContext.diagnostic(event, epochId) }
+    catch { /* diagnostic correlation must never affect research or Goal state */ }
   }
 
   observeCheckpointSourceFailure(

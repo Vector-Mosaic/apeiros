@@ -24,7 +24,9 @@ import {
 import { PINNED_MODEL_CATALOG_RELATIVE_PATH, type MissionHostConfig } from './config.js'
 import { consumePendingForceStop } from './main.js'
 import { MissionExecutionObserver } from './execution-observer.js'
-import { readRhObservationRows } from './observation-store.js'
+import { GoalBlockedContext } from './goal-blocked-context.js'
+import { projectNativeObservation } from '../../../packages/codex-thread-core/dist/native-observation.js'
+import { readRhObservationRows, readRhObservationContent } from './observation-store.js'
 import {
   CheckpointCommittedSourceHandoffBridgeError,
   CheckpointDispositionUnverifiedBridgeError,
@@ -80,6 +82,111 @@ const PRESERVED_REHEARSAL_DESCRIPTOR_PATH =
   process.env.RH_MISSION_PRESERVED_REHEARSAL_DESCRIPTOR?.trim() ?? ''
 const RH_INSTRUCTION_RELATIVE_PATH = path.join('docs', 'systems', 'mathematical_research', 'Instructions')
 const immutableCatalogFixtures = new Set<string>()
+
+function blockedDiagnostic(overrides: Partial<GoalEpochDiagnosticEvent> = {}): GoalEpochDiagnosticEvent {
+  return {
+    sequence: 1, kind: 'goal_status_transition', rootThreadId: 'root', activeTurnId: 'turn', turnId: 'turn',
+    priorGoalStatus: 'active', newGoalStatus: 'blocked', transitionSource: 'app_server_notification',
+    transitionCategory: 'thread/goal/updated', appServerEventCategory: null, errorCategory: null,
+    errorSubtype: null, errorClass: null, errorCode: null, errorWillRetry: null,
+    errorAssociatedWithRootTurn: null, sameTurnActivityAfterError: null, sameTurnActivityAfterBlocked: null,
+    compactionEventCategory: null, blockedRecoveredWithoutHostIntervention: null,
+    rootTurnTerminalStatus: null, hostTurnInterruptRequested: false, ...overrides,
+  }
+}
+
+test('blocked Goal context correlates exact turns before and after terminal without inventing a cause', () => {
+  const rows: Record<string, unknown>[] = []
+  const context = new GoalBlockedContext('incarnation', (row) => rows.push(row))
+  const statement = { content_id: 'a'.repeat(64), revision: 5 }
+  context.statement('root', 'epoch', 'turn', statement)
+  context.diagnostic(blockedDiagnostic(), 'epoch')
+  assert.equal(rows[0].context_status, 'statement_reference_admitted')
+  assert.equal(rows[0].statement_revision, 5)
+  assert.equal(rows[0].native_reason_status, 'not_supplied_by_supported_goal_state')
+  context.diagnostic(blockedDiagnostic(), 'epoch')
+  assert.equal(rows.length, 1)
+  context.diagnostic(blockedDiagnostic({ sequence: 2, newGoalStatus: 'active' }), 'epoch')
+  assert.equal(rows.length, 1) // Recovery does not erase the recorded block.
+  context.diagnostic(blockedDiagnostic({ sequence: 3, turnId: 'second', activeTurnId: 'second' }), 'epoch')
+  assert.equal(rows.at(-1)?.context_status, 'awaiting_statement')
+  context.diagnostic(blockedDiagnostic({ sequence: 4, kind: 'root_turn_terminal', turnId: 'second', rootTurnTerminalStatus: 'completed' }), 'epoch')
+  assert.equal(rows.at(-1)?.context_status, 'no_completed_statement_observed')
+  const beforeForeign = rows.length
+  context.statement('foreign', 'epoch', 'second', statement)
+  context.statement('root', 'foreign-epoch', 'second', statement)
+  context.statement('root', 'epoch', 'different-turn', statement)
+  assert.equal(rows.length, beforeForeign)
+  context.statement('root', 'epoch', 'second', { ...statement, revision: 6 })
+  assert.equal(rows.at(-1)?.blocked_diagnostic_sequence, 3)
+  assert.equal(rows.at(-1)?.statement_revision, 6)
+  context.diagnostic(blockedDiagnostic({ sequence: 5, turnId: null, activeTurnId: 'second', transitionSource: 'readback' }), 'epoch')
+  assert.equal(rows.at(-1)?.turn_association, 'active_turn_at_readback')
+  context.diagnostic(blockedDiagnostic({ sequence: 6, turnId: null, activeTurnId: null }), 'epoch')
+  assert.equal(rows.at(-1)?.context_status, 'turn_identity_unavailable')
+  assert.equal(rows.at(-1)?.statement_content_id, null)
+  context.diagnostic(blockedDiagnostic({ sequence: 7, turnId: 'dropped' }), 'epoch')
+  context.statement('root', 'epoch', 'dropped', null)
+  assert.equal(rows.at(-1)?.context_status, 'statement_admission_failed')
+})
+
+test('blocked Goal statement selectors read sanitized primary assistant text without claiming publication', async (t) => {
+  const runtimeDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'rh-blocked-context-'))
+  const journal: string[] = []
+  for (const sink of [process.stdout, process.stderr]) t.mock.method(sink, 'write', (chunk: string | Uint8Array) => {
+    journal.push(String(chunk)); return true
+  })
+  const observer = new MissionExecutionObserver({ runtimeDir, missionId: 'fixture-mission', releaseSha: 'a'.repeat(40) },
+    { limits: { diskReserveBytes: 0, flushMilliseconds: 60_000 } })
+  t.after(async () => { await observer.close(); await fs.promises.rm(runtimeDir, { recursive: true, force: true }) })
+  const blockedRows = () => journal.flatMap((line) => line.trim().split('\n')).map((line) => JSON.parse(line))
+    .filter((row) => row.event === 'rh_mission.goal_blocked_context')
+  let receipt = 0
+  const send = (item: Record<string, unknown>, thread = 'root', turn = 'turn') => {
+    for (const row of projectNativeObservation({ method: 'item/completed', params: { threadId: thread, turnId: turn, item } },
+      { rootThreadId: 'root', parentThreadId: null, depth: 0, receiptId: `receipt-${++receipt}`, receivedAt: new Date().toISOString() })) {
+      const position = observer.observe({ ...row, phase: 'received', caused_by: null }, 'epoch')
+      assert.deepEqual(Object.keys(position).sort(), ['incarnation', 'sequence'])
+    }
+  }
+  observer.observeGoalDiagnostic(blockedDiagnostic(), 'epoch')
+  send({ id: 'comment', type: 'agentMessage', phase: 'commentary', text: 'Not a final statement' })
+  send({ id: 'plan', type: 'plan', text: 'Not the assistant answer' })
+  send({ id: 'worker', type: 'agentMessage', phase: 'final_answer', text: 'Foreign worker answer' }, 'worker')
+  send({ id: 'other', type: 'agentMessage', phase: 'final_answer', text: 'Foreign turn answer' }, 'root', 'other')
+  send({ id: 'question', type: 'agentMessage', phase: 'final_answer', questions: [{ title: 'Not an answer', options: [] }] })
+  assert.equal(blockedRows().filter((row) => row.context_status === 'statement_reference_admitted').length, 0)
+  const credential = 'fixture_' + '34cd'.repeat(10)
+  send({ id: 'answer', type: 'agentMessage', phase: 'final_answer', text: `Blocked by a failed save.\nAuthorization: Bearer ${credential}\n` })
+  const reference = blockedRows().at(-1)!
+  assert.equal(reference.context_status, 'statement_reference_admitted')
+  assert.equal(reference.observation_incarnation, observer.incarnation)
+  assert.equal(journal.join('').includes('Blocked by a failed save'), false)
+  assert.equal(journal.join('').includes(credential), false)
+  await observer.flush()
+  const rows = (await readRhObservationRows(runtimeDir, observer.incarnation, 0, 100)).observations
+  const handles = rows.find((row) => row.sequence === reference.statement_revision)!.content
+    .filter((handle) => handle.content_id === reference.statement_content_id)
+  assert.ok(handles.length > 0)
+  const content = (await Promise.all(handles.map((handle) => readRhObservationContent(runtimeDir, handle)))).map((part) => part.text).join('')
+  assert.ok(content.includes('Blocked by a failed save'))
+  assert.equal(content.includes(credential), false)
+  // Native messages without a phase are usable context, not an inferred finality or cause.
+  send({ id: 'unlabeled', type: 'agentMessage', text: 'A separate visible explanation' })
+  assert.equal(blockedRows().at(-1)?.context_status, 'statement_reference_admitted')
+  t.mock.method(observer.store, 'admit', () => false)
+  send({ id: 'not-admitted', type: 'agentMessage', phase: 'final_answer', text: 'Must not claim this was saved' })
+  assert.equal(blockedRows().at(-1)?.context_status, 'statement_admission_failed')
+  assert.equal(blockedRows().at(-1)?.statement_content_id, null)
+})
+
+test('blocked Goal correlation eviction is explicit and leaves lifecycle control untouched', () => {
+  const rows: Record<string, unknown>[] = []
+  const context = new GoalBlockedContext('incarnation', (row) => rows.push(row))
+  context.diagnostic(blockedDiagnostic(), 'epoch')
+  for (let i = 0; i < 128; i++) context.statement('root', 'epoch', `later-${i}`, { content_id: 'b'.repeat(64), revision: i + 1 })
+  assert.ok(rows.some((row) => row.blocked_diagnostic_sequence === 1 && row.context_status === 'correlation_window_evicted'))
+})
 const nativeLstatSync = fs.lstatSync
 
 // Compute runs unprivileged. Model only the deployed UID for exact disposable

@@ -5034,6 +5034,7 @@ export class MissionHost {
         })}\n`)
         return
       }
+      this.executionObserver?.observeGoalDiagnostic(event, executiveEpochId)
       process.stderr.write(`${JSON.stringify({
         status: 'info',
         system: 'workstation_control',
