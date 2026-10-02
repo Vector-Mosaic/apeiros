@@ -207,6 +207,7 @@ export interface MissionHostRunResult {
     | 'usage_limited'
     | 'operator_stopped'
     | 'operator_stopped_after_checkpoint'
+    | 'operator_stopped_after_failed_epoch'
     | 'operator_stopped_after_single_epoch'
 }
 
@@ -3759,13 +3760,21 @@ export class MissionHost {
   private async stopAfterCheckpointIfRequested(
     reconstruction: JsonObject,
   ): Promise<MissionHostRunResult | null> {
-    if (epochFromReconstruction(reconstruction)?.state !== 'checkpointed') {
+    const terminal = epochFromReconstruction(reconstruction)
+    if (
+      terminal === null ||
+      (terminal.state !== 'checkpointed' && terminal.state !== 'failed_before_checkpoint')
+    ) {
       return null
     }
     if (!await this.consumeCheckpointStopIntent()) {
       return null
     }
-    return { status: 'operator_stopped_after_checkpoint' }
+    // The existing maintenance marker stops successor admission after either
+    // contained terminal outcome. A failed epoch is not a successful checkpoint.
+    return { status: terminal.state === 'checkpointed'
+      ? 'operator_stopped_after_checkpoint'
+      : 'operator_stopped_after_failed_epoch' }
   }
 
   private async stopAfterSingleEpochIfRequested(

@@ -6617,7 +6617,7 @@ test('productive epoch uses adaptive functional pods and preserves useful worker
 
 test('explicit checkpoint-stop intent exits after the committed checkpoint without starting a successor', async () => {
   const harness = await createHarness([
-    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue', transientBlockedSameTurnBeforeCheckpoint: true },
     { kind: 'semantic_stop' },
   ])
   let pending = true
@@ -6649,6 +6649,121 @@ test('explicit checkpoint-stop intent exits after the committed checkpoint witho
     assert.deepEqual(harness.boundaryFactory.boundaries[0]?.checkpointTerminalHandoffs, [
       'owner_checkpoint',
     ])
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('maintenance stop consumes a failed epoch without a successor or a fabricated checkpoint', async () => {
+  const harness = await createHarness([
+    { kind: 'blocked_without_checkpoint' },
+    { kind: 'semantic_stop' },
+  ])
+  let pending = true
+  let consumeCalls = 0
+  const consume = async (): Promise<boolean> => {
+    consumeCalls += 1
+    if (!pending) return false
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.equal(fs.existsSync(harness.allocatedWorkspaces[0]!), false)
+    pending = false
+    return true
+  }
+  try {
+    const result = await createHost(harness, null, consume).run()
+    const terminal = (await harness.bridge.reconstruct()).latest_executive_epoch as JsonObject
+
+    assert.equal(result.status, 'operator_stopped_after_failed_epoch')
+    assert.equal(pending, false)
+    assert.equal(consumeCalls, 1)
+    assert.equal(terminal.state, 'failed_before_checkpoint')
+    assert.equal(terminal.checkpoint_ref, null)
+    assert.equal((terminal.reconciliation as JsonObject).failure_reason, 'boundary_failure')
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]?.checkpointTerminalHandoffs, [])
+
+    // Once consumed, the same marker does not prohibit a later explicit start.
+    const restarted = await createHost(harness, null, consume).run()
+    assert.equal(restarted.status, 'stopped_semantically')
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0', 'epoch.1'])
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('restart consumes maintenance stop after a retained failed epoch before successor admission', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  harness.bridge.seedFailure('thread.predecessor', 'boundary_failure', 'epoch.predecessor')
+  let consumeCalls = 0
+  try {
+    const result = await createHost(harness, null, async () => {
+      consumeCalls += 1
+      return true
+    }).run()
+
+    assert.equal(result.status, 'operator_stopped_after_failed_epoch')
+    assert.equal(consumeCalls, 1)
+    assert.deepEqual(harness.bridge.authorizations, [])
+    assert.deepEqual(harness.boundaryFactory.requests, [])
+    assert.equal(harness.store.state.activeGoal, null)
+    assert.equal(((await harness.bridge.reconstruct()).latest_executive_epoch as JsonObject).state, 'failed_before_checkpoint')
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('maintenance stop survives suspension until the same resumed epoch reaches its terminal', async () => {
+  const harness = await createHarness([
+    { kind: 'usage_limited' },
+    { kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' },
+    { kind: 'semantic_stop' },
+  ])
+  let pending = true
+  let consumeCalls = 0
+  const consume = async (): Promise<boolean> => {
+    consumeCalls += 1
+    if (!pending) return false
+    pending = false
+    return true
+  }
+  try {
+    assert.equal((await createHost(harness, null, consume).run()).status, 'usage_limited')
+    const suspended = structuredClone(harness.store.state.activeGoal)
+    assert.equal(suspended?.phase, 'suspended')
+    assert.equal(pending, true)
+    assert.equal(consumeCalls, 0)
+
+    assert.equal((await createHost(harness, null, consume).run()).status, 'operator_stopped_after_checkpoint')
+    assert.equal(pending, false)
+    assert.equal(consumeCalls, 1)
+    assert.equal(harness.boundaryFactory.resumeRequests[0]?.threadId, suspended?.threadId)
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
+    assert.equal(harness.boundaryFactory.requests.length, 1)
+    assert.equal(harness.store.state.activeGoal, null)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('maintenance stop remains pending if failed-epoch boundary cleanup fails', async () => {
+  const harness = await createHarness([{ kind: 'blocked_without_checkpoint' }, { kind: 'semantic_stop' }])
+  let consumeCalls = 0
+  harness.boundaryFactory.onCreate = (boundary) => {
+    const stop = boundary.stop.bind(boundary)
+    boundary.stop = async () => {
+      await stop()
+      throw new Error('simulated failed-epoch boundary cleanup failure')
+    }
+  }
+  try {
+    await assert.rejects(createHost(harness, null, async () => {
+      consumeCalls += 1
+      return true
+    }).run())
+    assert.equal(consumeCalls, 0)
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0'])
+    assert.equal(((await harness.bridge.reconstruct()).latest_executive_epoch as JsonObject).state, 'failed_before_checkpoint')
   } finally {
     await cleanup(harness)
   }
