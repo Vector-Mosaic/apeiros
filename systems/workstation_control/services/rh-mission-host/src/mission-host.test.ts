@@ -13,6 +13,7 @@ import {
   GoalEpochSharedAuthorityLossError,
   resolveGoalEpochInstructions,
   type BoundedGoalEpochRequest,
+  type CodexExecutionObservation,
   type GoalEpochDescendantToolGrantBinding,
   type GoalEpochDescendantToolGrantInput,
   type GoalEpochDiagnosticEvent,
@@ -11257,6 +11258,177 @@ test('blocked idle Goal failure stays local when unchanged Strategy continues to
       harness.bridge.failures.map(({ reconciliation }) => reconciliation.failure_reason),
       ['boundary_failure'],
     )
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+for (const sameTurn of [true, false]) {
+  test(`Epoch monitor diagnostic preserves blocked cause and ${sameTurn ? 'same-turn native error' : 'excludes unrelated native error'} before containment`, async () => {
+    const harness = await createHarness([
+      { kind: 'blocked_without_checkpoint' }, { kind: 'semantic_stop' },
+    ])
+    const stderr: string[] = []
+    mock.method(process.stderr, 'write', ((chunk: unknown) => {
+      stderr.push(String(chunk))
+      return true
+    }) as typeof process.stderr.write)
+    const observations: Array<{ event: CodexExecutionObservation; epoch: string | null }> = []
+    const observer = { observe: (event: CodexExecutionObservation, epoch: string | null) => {
+      observations.push({ event, epoch })
+      return { incarnation: 'diagnostic-fixture', sequence: observations.length }
+    } } as unknown as MissionExecutionObserver
+    let diagnosedBeforeContainment = false
+    harness.boundaryFactory.onCreate = (boundary) => {
+      if (harness.boundaryFactory.boundaries.length !== 1) return
+      const read = boundary.readGoalEpochState.bind(boundary)
+      boundary.readGoalEpochState = async () => {
+        const diagnostic: GoalEpochDiagnosticEvent = {
+          sequence: 1, kind: 'app_server_error', rootThreadId: 'thread.0',
+          activeTurnId: 'turn.thread.0', turnId: sameTurn ? 'turn.thread.0' : 'turn.unrelated',
+          priorGoalStatus: null, newGoalStatus: null, transitionSource: null,
+          transitionCategory: null, appServerEventCategory: 'error',
+          errorCategory: 'app_server_turn_error', errorSubtype: 'responseStreamDisconnected',
+          errorClass: 'TurnError', errorCode: 503, errorWillRetry: false,
+          errorAssociatedWithRootTurn: sameTurn, sameTurnActivityAfterError: null,
+          sameTurnActivityAfterBlocked: null, compactionEventCategory: null,
+          blockedRecoveredWithoutHostIntervention: null, rootTurnTerminalStatus: null,
+          hostTurnInterruptRequested: false,
+        }
+        const callbacks = harness.boundaryFactory.callbackSets[0]!
+        callbacks.onGoalEpochDiagnostic(diagnostic)
+        callbacks.onGoalEpochDiagnostic({ ...diagnostic, sequence: 2, kind: 'root_turn_terminal',
+          turnId: 'turn.thread.0', appServerEventCategory: 'turn/completed',
+          errorCategory: null, errorSubtype: null, errorClass: null, errorCode: null,
+          errorWillRetry: null, errorAssociatedWithRootTurn: null, rootTurnTerminalStatus: 'completed' })
+        return read()
+      }
+      const stop = boundary.stopBoundedGoalEpoch.bind(boundary)
+      boundary.stopBoundedGoalEpoch = async (...args: Parameters<typeof stop>) => {
+        diagnosedBeforeContainment = observations.some(({ event }) => event.source_method === 'host/epoch-monitor')
+        return stop(...args)
+      }
+    }
+    try {
+      assert.equal((await createHost(harness, null, undefined, undefined, observer).run()).status, 'stopped_semantically')
+      assert.equal(diagnosedBeforeContainment, true)
+      assert.deepEqual(harness.bridge.failures.map(({ reconciliation }) => reconciliation.failure_reason), ['boundary_failure'])
+      assert.deepEqual(harness.bridge.authorizations, ['epoch.0', 'epoch.1'])
+      assert.deepEqual(harness.boundaryFactory.boundaries[0]!.stopCalls, [{ threadId: 'thread.0', reason: 'boundary_failure' }])
+      const rows = stderr.join('').trim().split('\n').map((line) => JSON.parse(line))
+        .filter((row) => row.event === 'rh_mission.epoch_failure_diagnostic')
+      assert.equal(rows.length, 1)
+      const row = rows[0]!
+      assert.equal(row.executive_epoch_id, 'epoch.0')
+      assert.equal(row.root_thread_id, 'thread.0')
+      assert.equal(row.condition, 'goal_blocked_without_active_turn')
+      assert.equal(row.phase, 'goal_status_evaluation')
+      assert.equal(row.goal_status, 'blocked')
+      assert.equal(row.active_turn_id, null)
+      assert.equal(row.last_root_turn_id, 'turn.thread.0')
+      assert.equal(row.last_root_turn_status, 'completed')
+      assert.equal(row.native_error_subtype, sameTurn ? 'responseStreamDisconnected' : null)
+      assert.equal(row.native_error_code, sameTurn ? 503 : null)
+      assert.equal(row.native_error_will_retry, sameTurn ? false : null)
+      assert.equal(row.native_error_turn_id, sameTurn ? 'turn.thread.0' : null)
+      assert.equal(row.error_class, 'Error')
+      assert.equal(Object.hasOwn(row, 'blocked_reason'), false)
+      const retained = observations.filter(({ event }) => event.source_method === 'host/epoch-monitor')
+      assert.equal(retained.length, 1)
+      assert.equal(retained[0]!.epoch, 'epoch.0')
+      assert.equal((retained[0]!.event.details as { code?: string }).code, 'goal_blocked_without_active_turn')
+      assert.deepEqual(JSON.parse(retained[0]!.event.contents[0]!.text), row)
+    } finally {
+      await cleanup(harness)
+    }
+  })
+}
+
+test('Epoch monitor diagnostic retains boundary read exception class without its sensitive body', async () => {
+  const harness = await createHarness([
+    { kind: 'blocked_without_checkpoint' }, { kind: 'semantic_stop' },
+  ])
+  const stderr: string[] = []
+  mock.method(process.stderr, 'write', ((chunk: unknown) => {
+    stderr.push(String(chunk))
+    return true
+  }) as typeof process.stderr.write)
+  const observations: CodexExecutionObservation[] = []
+  const observer = { observe: (event: CodexExecutionObservation) => {
+    observations.push(event)
+    return { incarnation: 'diagnostic-fixture', sequence: observations.length }
+  } } as unknown as MissionExecutionObserver
+  const failure = new GoalEpochMissionConsistencyError('sensitive-secret exception body', undefined, {
+    code: 'sensitive-secret arbitrary code', actual: 'sensitive-secret provider data',
+  })
+  Object.defineProperty(failure, 'message', { get: () => { throw new Error('diagnostics must not read message') } })
+  harness.boundaryFactory.onCreate = (boundary) => {
+    if (harness.boundaryFactory.boundaries.length === 1) {
+      boundary.readGoalEpochState = async () => {
+        const diagnostic: GoalEpochDiagnosticEvent = {
+          sequence: 1, kind: 'app_server_error', rootThreadId: 'thread.0',
+          activeTurnId: 'turn.previous', turnId: 'turn.previous',
+          priorGoalStatus: null, newGoalStatus: null, transitionSource: null,
+          transitionCategory: null, appServerEventCategory: 'error',
+          errorCategory: 'app_server_turn_error', errorSubtype: 'responseStreamDisconnected',
+          errorClass: 'TurnError', errorCode: 503, errorWillRetry: false,
+          errorAssociatedWithRootTurn: true, sameTurnActivityAfterError: null,
+          sameTurnActivityAfterBlocked: null, compactionEventCategory: null,
+          blockedRecoveredWithoutHostIntervention: null, rootTurnTerminalStatus: null,
+          hostTurnInterruptRequested: false,
+        }
+        const callbacks = harness.boundaryFactory.callbackSets[0]!
+        callbacks.onGoalEpochDiagnostic(diagnostic)
+        callbacks.onGoalEpochDiagnostic({ ...diagnostic, sequence: 2, kind: 'root_turn_terminal',
+          appServerEventCategory: 'turn/completed', errorCategory: null, errorSubtype: null,
+          errorClass: null, errorCode: null, errorWillRetry: null, errorAssociatedWithRootTurn: null,
+          rootTurnTerminalStatus: 'completed' })
+        throw failure
+      }
+    }
+  }
+  try {
+    assert.equal((await createHost(harness, null, undefined, undefined, observer).run()).status, 'stopped_semantically')
+    assert.deepEqual(harness.bridge.failures.map(({ reconciliation }) => reconciliation.failure_reason), ['boundary_failure'])
+    const rows = stderr.join('').trim().split('\n').map((line) => JSON.parse(line))
+      .filter((row) => row.event === 'rh_mission.epoch_failure_diagnostic')
+    assert.equal(rows.length, 1)
+    assert.equal(rows[0]!.condition, 'epoch_monitor_error')
+    assert.equal(rows[0]!.phase, 'goal_state_read')
+    assert.equal(rows[0]!.goal_status, null)
+    assert.equal(rows[0]!.error_class, 'GoalEpochMissionConsistencyError')
+    assert.equal(rows[0]!.active_turn_id, null)
+    assert.equal(rows[0]!.last_root_turn_id, 'turn.previous')
+    assert.equal(rows[0]!.last_root_turn_status, 'completed')
+    assert.equal(rows[0]!.native_error_subtype, null)
+    assert.equal(rows[0]!.native_error_code, null)
+    assert.equal(rows[0]!.native_error_will_retry, null)
+    assert.equal(rows[0]!.native_error_turn_id, null)
+    const retained = observations.filter((event) => event.source_method === 'host/epoch-monitor')
+    assert.equal(retained.length, 1)
+    assert.equal(retained[0]!.identity.turn_id, null)
+    assert.doesNotMatch(stderr.join('') + JSON.stringify(observations), /sensitive-secret|provider data|diagnostics must not read message/)
+  } finally {
+    await cleanup(harness)
+  }
+})
+
+test('Epoch monitor diagnostic sink failures cannot change containment or successor behavior', async () => {
+  const harness = await createHarness([
+    { kind: 'blocked_without_checkpoint' }, { kind: 'semantic_stop' },
+  ])
+  let observationAttempts = 0
+  const observer = { observe: () => {
+    observationAttempts += 1
+    throw new Error('unavailable observation sink')
+  } } as unknown as MissionExecutionObserver
+  mock.method(process.stderr, 'write', (() => { throw new Error('unavailable journal sink') }) as typeof process.stderr.write)
+  try {
+    assert.equal((await createHost(harness, null, undefined, undefined, observer).run()).status, 'stopped_semantically')
+    assert.equal(observationAttempts, 1)
+    assert.deepEqual(harness.bridge.failures.map(({ reconciliation }) => reconciliation.failure_reason), ['boundary_failure'])
+    assert.deepEqual(harness.bridge.authorizations, ['epoch.0', 'epoch.1'])
+    assert.deepEqual(harness.boundaryFactory.boundaries[0]!.stopCalls, [{ threadId: 'thread.0', reason: 'boundary_failure' }])
   } finally {
     await cleanup(harness)
   }

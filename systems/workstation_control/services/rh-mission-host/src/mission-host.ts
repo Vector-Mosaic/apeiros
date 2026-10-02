@@ -29,6 +29,7 @@ import {
   GoalEpochCancelledError,
   GoalEpochMissionConsistencyError,
   GoalEpochSharedAuthorityLossError,
+  boundaryErrorLogFields,
   resolveGoalEpochInstructions,
 } from '../../../packages/codex-thread-core/dist/index.js'
 
@@ -218,6 +219,21 @@ export interface StoppedEpochReconciliationResult {
 }
 
 type Sleep = (milliseconds: number) => Promise<void>
+
+type EpochMonitorPhase =
+  | 'checkpoint_containment'
+  | 'goal_state_read'
+  | 'owner_terminal_readback'
+  | 'terminal_finalization'
+  | 'goal_status_evaluation'
+  | 'usage_suspension'
+  | 'poll_wait'
+type EpochMonitorCondition =
+  | 'epoch_monitor_error'
+  | 'goal_complete_without_owner_terminal'
+  | 'goal_absent'
+  | 'goal_paused'
+  | 'goal_blocked_without_active_turn'
 type GoalWorkspaceAllocator = (workspaceRoot: string) => Promise<string>
 type BoundaryLifecycleObserver = (state: Readonly<{
   boundaryStarted: boolean
@@ -3575,6 +3591,8 @@ export class MissionHost {
   private readonly admittedNotificationOperations = new Set<string>()
   private closeoutOnly = false
   private deferredCheckpointOperationalFailure: DeferredCheckpointOperationalFailure | null = null
+  private lastRootErrorDiagnostic: GoalEpochDiagnosticEvent | null = null
+  private lastRootTerminalDiagnostic: GoalEpochDiagnosticEvent | null = null
 
   constructor(
     private readonly config: MissionHostConfig,
@@ -4984,6 +5002,8 @@ export class MissionHost {
 
   private onGoalEpochDiagnostic(event: GoalEpochDiagnosticEvent): void {
     try {
+      if (event.kind === 'app_server_error') this.lastRootErrorDiagnostic = event
+      if (event.kind === 'root_turn_terminal') this.lastRootTerminalDiagnostic = event
       const active = this.activeGoal
       const executiveEpochId =
         active?.threadId === event.rootThreadId && active.executiveEpochId !== null
@@ -5036,6 +5056,63 @@ export class MissionHost {
     } catch {
       // Operational telemetry must never change Goal lifecycle behavior.
     }
+  }
+
+  private observeEpochMonitorFailure(
+    error: unknown,
+    rootThreadId: string,
+    phase: EpochMonitorPhase,
+    condition: EpochMonitorCondition,
+    observed: GoalEpochState | null,
+  ): void {
+    // Preserve the initiating condition before containment can replace its state.
+    // Neither diagnostic sink may change the original error or Mission outcome.
+    try {
+      const active = this.activeGoal
+      const epochId = active?.threadId === rootThreadId ? active.executiveEpochId : null
+      const terminal = this.lastRootTerminalDiagnostic?.rootThreadId === rootThreadId
+        ? this.lastRootTerminalDiagnostic : null
+      // A failed state read cannot establish that its preceding completed turn
+      // caused this failure. Keep that turn only in the explicitly historical fields.
+      const turnId = observed === null ? null : observed.activeTurnId ?? terminal?.turnId ?? null
+      const nativeError = this.lastRootErrorDiagnostic?.rootThreadId === rootThreadId &&
+        this.lastRootErrorDiagnostic.turnId !== null &&
+        this.lastRootErrorDiagnostic.turnId === turnId
+        ? this.lastRootErrorDiagnostic : null
+      const diagnostic = {
+        status: 'error', system: 'workstation_control', component: 'rh_mission_host',
+        event: 'rh_mission.epoch_failure_diagnostic', mission_id: this.config.missionId,
+        executive_epoch_id: epochId, root_thread_id: rootThreadId,
+        phase, condition, goal_status: observed?.goal?.status ?? null,
+        active_turn_id: observed?.activeTurnId ?? null,
+        last_root_turn_id: terminal?.turnId ?? null,
+        last_root_turn_status: terminal?.rootTurnTerminalStatus ?? null,
+        native_error_subtype: nativeError?.errorSubtype ?? null,
+        native_error_code: nativeError?.errorCode ?? null,
+        native_error_will_retry: nativeError?.errorWillRetry ?? null,
+        native_error_turn_id: nativeError?.turnId ?? null,
+        // Use the existing closed classifier, never Error.message, stack, data,
+        // additionalDetails, arbitrary error names, or an invented blocked reason.
+        ...boundaryErrorLogFields(error),
+      }
+      try {
+        this.executionObserver?.observe({
+          phase: 'rejected', kind: 'error', source_method: 'host/epoch-monitor',
+          received_at: new Date().toISOString(), source_time: null,
+          identity: { root_thread_id: rootThreadId, thread_id: rootThreadId,
+            parent_thread_id: null, turn_id: turnId, item_id: null, operation_id: null },
+          summary: 'Executive Epoch monitor failed before containment',
+          details: { code: condition, actual: observed?.goal?.status ?? null,
+            source_location: `rh-mission-host/monitorEpoch:${phase}`, containment: true },
+          contents: [{ content_key: `epoch-monitor-failure:${rootThreadId}:${randomUUID()}`,
+            field: 'error', text: JSON.stringify(diagnostic), update_mode: 'snapshot', complete: true }],
+          caused_by: null,
+        }, epochId)
+      } catch { /* diagnostic admission must not affect containment */ }
+      try {
+        process.stderr.write(`${JSON.stringify(diagnostic)}\n`)
+      } catch { /* journal failure must not affect containment */ }
+    } catch { /* diagnostic construction must preserve the original failure */ }
   }
 
   private async onDescendantToolGrantRevoked(
@@ -6524,6 +6601,9 @@ export class MissionHost {
     boundary: CodexEpochBoundary,
     signal?: AbortSignal,
   ): Promise<EpochMonitorResult> {
+    let phase: EpochMonitorPhase = 'checkpoint_containment'
+    let condition: EpochMonitorCondition = 'epoch_monitor_error'
+    let observed: GoalEpochState | null = null
     const completeCommittedCheckpoint = async (): Promise<EpochMonitorResult | null> => {
       const active = this.requireActive()
       boundThreadId(active)
@@ -6541,56 +6621,75 @@ export class MissionHost {
         throw new CommittedCheckpointContainmentAttemptError(error)
       }
     }
-    for (;;) {
-      const committedBeforeRead = await completeCommittedCheckpoint()
-      if (committedBeforeRead) {
-        return committedBeforeRead
-      }
-      if (signal?.aborted) {
-        return this.reconcileOperatorStop(boundary, signal)
-      }
-      const observed = await boundary.readGoalEpochState(identity.threadId, signal)
-      const committedDuringRead = await completeCommittedCheckpoint()
-      if (committedDuringRead) {
-        return committedDuringRead
-      }
-      const active = this.requireActive()
-      const rootThreadId = boundThreadId(active)
-      if (
-        observed.activeTurnId === null &&
-        (observed.goal?.status === 'complete' || observed.goal?.status === 'blocked')
-      ) {
-        const reconstruction = await this.readCurrentState(this.operatorSignal)
-        const epoch = epochFromReconstruction(reconstruction)
-        if (
-          epoch !== null &&
-          ['checkpointed', 'failed_before_checkpoint'].includes(epoch.state) &&
-          epoch.executiveEpochId === active.executiveEpochId &&
-          epoch.epochThreadId === rootThreadId
-        ) {
-          await boundary.finalizeCompletedGoalEpoch(identity.threadId)
-          await this.cleanupPagedToolResults(rootThreadId)
-          await this.armTerminalGoalRelease(active)
-          return { status: 'completed', reconstruction }
+    try {
+      for (;;) {
+        phase = 'checkpoint_containment'
+        const committedBeforeRead = await completeCommittedCheckpoint()
+        if (committedBeforeRead) {
+          return committedBeforeRead
         }
+        if (signal?.aborted) {
+          return this.reconcileOperatorStop(boundary, signal)
+        }
+        phase = 'goal_state_read'
+        observed = null // A failed read must not present the previous poll as current.
+        observed = await boundary.readGoalEpochState(identity.threadId, signal)
+        phase = 'checkpoint_containment'
+        const committedDuringRead = await completeCommittedCheckpoint()
+        if (committedDuringRead) {
+          return committedDuringRead
+        }
+        const active = this.requireActive()
+        const rootThreadId = boundThreadId(active)
+        if (
+          observed.activeTurnId === null &&
+          (observed.goal?.status === 'complete' || observed.goal?.status === 'blocked')
+        ) {
+          phase = 'owner_terminal_readback'
+          const reconstruction = await this.readCurrentState(this.operatorSignal)
+          const epoch = epochFromReconstruction(reconstruction)
+          if (
+            epoch !== null &&
+            ['checkpointed', 'failed_before_checkpoint'].includes(epoch.state) &&
+            epoch.executiveEpochId === active.executiveEpochId &&
+            epoch.epochThreadId === rootThreadId
+          ) {
+            phase = 'terminal_finalization'
+            await boundary.finalizeCompletedGoalEpoch(identity.threadId)
+            await this.cleanupPagedToolResults(rootThreadId)
+            await this.armTerminalGoalRelease(active)
+            return { status: 'completed', reconstruction }
+          }
+        }
+        phase = 'goal_status_evaluation'
+        if (observed.goal?.status === 'complete' && observed.activeTurnId === null) {
+          condition = 'goal_complete_without_owner_terminal'
+          throw new Error('Executive Epoch completed without truthful terminal owner state')
+        }
+        if (observed.goal?.status === 'usageLimited' || active.failureReason === USAGE_LIMITED_REASON) {
+          phase = 'usage_suspension'
+          active.failureReason = USAGE_LIMITED_REASON
+          await this.saveState()
+          const suspended = await this.suspendActive(boundary)
+          return this.resultFromSuspension(suspended)
+        }
+        if (
+          !observed.goal ||
+          observed.goal.status === 'paused' ||
+          (observed.goal.status === 'blocked' && observed.activeTurnId === null)
+        ) {
+          condition = !observed.goal ? 'goal_absent' : observed.goal.status === 'paused'
+            ? 'goal_paused' : 'goal_blocked_without_active_turn'
+          throw new Error(`Executive Epoch reached non-success terminal ${observed.goal?.status ?? 'goal_absent'}`)
+        }
+        phase = 'poll_wait'
+        await this.sleep(this.config.pollIntervalMs)
       }
-      if (observed.goal?.status === 'complete' && observed.activeTurnId === null) {
-        throw new Error('Executive Epoch completed without truthful terminal owner state')
+    } catch (error) {
+      if (!signal?.aborted) {
+        this.observeEpochMonitorFailure(error, identity.threadId, phase, condition, observed)
       }
-      if (observed.goal?.status === 'usageLimited' || active.failureReason === USAGE_LIMITED_REASON) {
-        active.failureReason = USAGE_LIMITED_REASON
-        await this.saveState()
-        const suspended = await this.suspendActive(boundary)
-        return this.resultFromSuspension(suspended)
-      }
-      if (
-        !observed.goal ||
-        observed.goal.status === 'paused' ||
-        (observed.goal.status === 'blocked' && observed.activeTurnId === null)
-      ) {
-        throw new Error(`Executive Epoch reached non-success terminal ${observed.goal?.status ?? 'goal_absent'}`)
-      }
-      await this.sleep(this.config.pollIntervalMs)
+      throw error
     }
   }
 

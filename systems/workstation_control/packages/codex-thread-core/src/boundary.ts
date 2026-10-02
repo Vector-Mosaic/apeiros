@@ -1844,7 +1844,7 @@ function stderrLogFields(value: unknown): Record<string, unknown> {
   }
 }
 
-function boundaryErrorLogFields(error: unknown): Record<string, unknown> {
+export function boundaryErrorLogFields(error: unknown): Record<string, unknown> {
   if (error instanceof GoalDelegationDepthError) {
     return { error_class: 'GoalDelegationDepthError' }
   }
