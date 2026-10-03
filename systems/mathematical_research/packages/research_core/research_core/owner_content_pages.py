@@ -488,14 +488,22 @@ class PageTree:
             width += 1
         return left[:width]
 
-    def _compact_profile(self, kind, item):
+    def _compact_profile(self, kind, item, *, previous_key_lengths=None):
         leaf = kind == "range-cell"
         if not isinstance(item, dict) or set(item) != ({"key", "value"} if leaf else self._SUMMARY):
             raise self.integrity_error("owner content pages: compact input shape differs")
         keys = [self._page_key(item["key"])] if leaf else [self._page_key(item[name]) for name in ("first", "last")]
         suffix_sizes, prefix_sizes = [], None
         for key in keys:
-            lengths = [len(canonical_json_bytes(part)) for part in key]
+            # Only one previous validated key/length vector survives within
+            # this packing pass. Equal typed components have equal canonical
+            # widths; differing suffixes still use the canonical encoder.
+            width = (len(self._common_key_prefix(previous_key_lengths[0], key))
+                     if previous_key_lengths else 0)
+            lengths = previous_key_lengths[1][:width] if width else []
+            lengths.extend(len(canonical_json_bytes(part)) for part in key[width:])
+            if previous_key_lengths is not None:
+                previous_key_lengths[:] = (key, lengths)
             suffix, total = [0] * (len(key) + 1), sum(lengths)
             for width in range(len(key) + 1):
                 suffix[width] = 2 + total + max(0, len(key) - width - 1)
@@ -536,8 +544,10 @@ class PageTree:
         # Direct seals prepare once; neither path bypasses actual-byte checking.
         state = prepared
         if state is None:
+            previous_key_lengths = []
             for item in items:
-                state = self._compact_state(kind, state, self._compact_profile(kind, item))
+                state = self._compact_state(kind, state, self._compact_profile(
+                    kind, item, previous_key_lengths=previous_key_lengths))
         prefix = () if state is None else state.prefix
         width, leaf = len(prefix), kind == "range-cell"
         rows = ([[item["key"][width:], item["value"]] for item in items] if leaf else
@@ -551,8 +561,9 @@ class PageTree:
 
     def _compact_groups(self, items, kind):
         previous, previous_state, current, state = None, None, [], None
+        previous_key_lengths = []
         for item in items:
-            profile = self._compact_profile(kind, item)
+            profile = self._compact_profile(kind, item, previous_key_lengths=previous_key_lengths)
             alone = self._compact_state(kind, None, profile)
             if alone.size > self.page_bytes:
                 raise ValueError("owner content pages: routing key exceeds page capacity")

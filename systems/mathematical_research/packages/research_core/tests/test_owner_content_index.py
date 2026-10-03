@@ -31,6 +31,37 @@ MISSION = "mission.index-fixture"
 
 _native_json_bytes = pages_module._native_json_bytes
 
+
+def _full_key_compact_profile(engine, kind, item):
+    """Frozen pre-reuse profile arithmetic, independent measurement control."""
+    leaf = kind == "range-cell"
+    if not isinstance(item, dict) or set(item) != ({"key", "value"} if leaf else engine._SUMMARY):
+        raise engine.integrity_error("owner content pages: compact input shape differs")
+    keys = [engine._page_key(item["key"])] if leaf else [engine._page_key(item[name]) for name in ("first", "last")]
+    suffix_sizes, prefix_sizes = [], None
+    for key in keys:
+        lengths = [len(pages_module.canonical_json_bytes(part)) for part in key]
+        suffix, total = [0] * (len(key) + 1), sum(lengths)
+        for width in range(len(key) + 1):
+            suffix[width] = 2 + total + max(0, len(key) - width - 1)
+            if width < len(key):
+                total -= lengths[width]
+        suffix_sizes.append(suffix)
+        if prefix_sizes is None:
+            prefix_sizes, total = [2], 0
+            for width, length in enumerate(lengths, 1):
+                total += length
+                prefix_sizes.append(2 + total + width - 1)
+    static = (3 + len(pages_module.canonical_json_bytes(item["value"])) if leaf else
+              8 + sum(len(pages_module.canonical_json_bytes(item[name])) for name in engine._CHILD_FIELDS if name not in {"first", "last"}))
+    costs = [static + sum(sizes[width] for sizes in suffix_sizes)
+             for width in range(min(map(len, keys)) + 1)]
+    prefix = keys[0]
+    for key in keys[1:]:
+        prefix = engine._common_key_prefix(prefix, key)
+    return SimpleNamespace(prefix=prefix, prefix_sizes=prefix_sizes, costs=costs)
+
+
 class IndexIntegrityError(ValueError):
     pass
 
@@ -431,6 +462,7 @@ class OwnerContentIndexTests(unittest.TestCase):
             compact = pages_module.PageTree(packed, page_bytes=1024, compact_page_keys=True)
             scope = compact._OVERFLOW  # Generic value leaves need no source links.
             keys = [(), ("a",), ("a", ""), ("a", "Straße", 2), ("a", "İ", 0),
+                    ("a", "quoted\"\\\n", 7),
                     ("a", "İ", 2 ** 80 + 17), ("a\0", "Σ", 1)]
             keys += [(PROJECT, MISSION, "root", "capture", "content", "abc",
                       "raw-capture:" + f"{ordinal:048x}", ordinal * 7) for ordinal in range(96)]
@@ -511,6 +543,39 @@ class OwnerContentIndexTests(unittest.TestCase):
             # including every prefix/suffix split and both row types.
             leaf_items = [{"key": list(key), "value": compact._encode(value)} for key, value in values]
             original_canonical = canonical_json_bytes
+            def profile_rows(kind, items, *, reuse):
+                previous_key_lengths, scalar_calls = [], 0
+                def encoded(value):
+                    nonlocal scalar_calls
+                    scalar_calls += int(type(value) in (str, int))
+                    return original_canonical(value)
+                with mock.patch.object(pages_module, "canonical_json_bytes", new=encoded):
+                    profiles = [(compact._compact_profile(kind, item,
+                        previous_key_lengths=previous_key_lengths) if reuse else
+                        _full_key_compact_profile(compact, kind, item)) for item in items]
+                return [vars(profile) for profile in profiles], scalar_calls
+
+            def equal_profiles(kind, items):
+                reference, full_calls = profile_rows(kind, items, reuse=False)
+                reused, reused_calls = profile_rows(kind, items, reuse=True)
+                self.assertEqual(reused, reference)
+                self.assertLess(reused_calls, full_calls)
+
+            # Same arithmetic in either direction and across empty/short keys;
+            # only actual typed-equal scalar prefixes can avoid serialization.
+            equal_profiles("range-cell", leaf_items)
+            equal_profiles("range-cell", list(reversed(leaf_items)))
+            previous_key_lengths = []
+            compact._compact_profile("range-cell", {"key": ["same", 1], "value": {"inline": 0}},
+                                     previous_key_lengths=previous_key_lengths)
+            for invalid in (["same", True], ["same", 1.0], ["same", -1], ["same", None]):
+                with self.assertRaisesRegex(IndexIntegrityError, "components"):
+                    compact._compact_profile("range-cell", {"key": invalid, "value": {"inline": 0}},
+                                             previous_key_lengths=previous_key_lengths)
+            with self.assertRaises(UnicodeEncodeError):
+                compact._compact_profile("range-cell", {"key": ["same", "\ud800"], "value": {"inline": 0}},
+                                         previous_key_lengths=previous_key_lengths)
+
             def no_whole_page_encode(value):
                 if isinstance(value, list) or (isinstance(value, dict) and set(value) & {"entries", "children", "key_prefix"}):
                     raise AssertionError("packing re-encoded a complete candidate page")
@@ -529,6 +594,11 @@ class OwnerContentIndexTests(unittest.TestCase):
                         prepared=SimpleNamespace(**{**vars(state), "size": state.size + 1}))
             with compact._operation():
                 logical = compact._node(root, scope, children=False)
+                equal_profiles("range-branch", logical["children"])
+                with self.assertRaisesRegex(IndexIntegrityError, "components"):
+                    compact._compact_profile("range-branch",
+                        {**logical["children"][0], "last": ["same", True]},
+                        previous_key_lengths=previous_key_lengths)
                 self.assertEqual(compact._compact_payload(root["kind"], logical["children"])[0],
                     {key: packed._load(root["digest"], root["kind"])[key] for key in ("key_prefix", "children")})
                 record = compact._object(root["digest"], root["kind"])
@@ -672,6 +742,9 @@ class OwnerContentIndexTests(unittest.TestCase):
                     self.assertEqual(stored_bytes(prepared_db), stored_bytes(unprepared_db))
 
                 direct_seal = parity[1]._seal
+                full_profile_engine = parity[1]
+                def recomputed_profile(kind, item, *, previous_key_lengths=None):
+                    return _full_key_compact_profile(full_profile_engine, kind, item)
                 def unprepared_seal(selected_scope, kind, items, *, prepared=None):
                     return direct_seal(selected_scope, kind, items)
 
@@ -688,6 +761,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                     return parity[1]._pack(selected_scope, "range-branch", parity[1]._rebalance(selected_scope, pages))
 
                 with (mock.patch.object(parity[1], "_seal", new=unprepared_seal),
+                      mock.patch.object(parity[1], "_compact_profile", new=recomputed_profile),
                       mock.patch.object(parity[1], "_update", new=unbatched_fences_update)):
                     for entries in ([], values[:1], values):
                         roots = [make(engine, entries) for engine in parity]
@@ -706,9 +780,11 @@ class OwnerContentIndexTests(unittest.TestCase):
                 occurrences = [pages_module.OccurrenceIndex(parity_packed[0]),
                                pages_module.OccurrenceIndex(parity_packed[1], compact_page_keys=True)]
                 direct_seal = occurrences[1]._seal
+                full_profile_engine = occurrences[1]
                 def point_preimages(selected_root, selected_scope, keys):
                     return {key: occurrences[1]._get(selected_root, selected_scope, key) for key in keys}
                 with (mock.patch.object(occurrences[1], "_seal", new=unprepared_seal),
+                      mock.patch.object(occurrences[1], "_compact_profile", new=recomputed_profile),
                       mock.patch.object(occurrences[1], "_get_many", new=point_preimages)):
                     roots = [engine.build(initial) for engine in occurrences]
                     equal_physical(roots)

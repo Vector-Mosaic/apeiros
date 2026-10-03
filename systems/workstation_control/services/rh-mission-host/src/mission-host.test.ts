@@ -175,6 +175,27 @@ test('Mission Host preflights owner-effect input without duplicating read valida
         assert.equal(rejected?.success, false)
         assert.match(JSON.stringify(rejected), /mission_operation_request_invalid/)
         assert.equal(harness.bridge.semantics.length, semanticsBefore)
+        const exposureLocation = '$.input.scientific_continuation.exposure_required[0].context_id'
+        harness.bridge.validateSemanticRequest = async () => {
+          throw new MissionBridgeError('invalid exposure identity', 2, [{
+            code: 'mission_operation_request_invalid', property: 'request_shape', failure_scope: 'call',
+            correction: 'revise_request', location: exposureLocation,
+            message: 'Use the bare Context identity without the context: selector prefix; only updates[].context_id uses that prefixed selector.',
+          }])
+        }
+        const exposureRejected = await preflight({ ...call, arguments: {
+          operation: 'interpret_material', input: { scientific_continuation: {
+            exposure_required: [{ context_id: 'context:context.rh.mission-wide.6', treatment_id: 'qualified-transition' }],
+          } },
+        } }, context)
+        assert.equal(exposureRejected?.success, false)
+        const payload = JSON.parse((exposureRejected!.contentItems[0] as { text: string }).text)
+        assert.equal(payload.correction.location, exposureLocation)
+        assert.equal(payload.correction.owner_directive.correction, 'revise_request')
+        assert.equal(payload.correction.owner_directive.property, 'request_shape')
+        assert.match(payload.error.owner_errors[0].message, /bare Context identity/)
+        assert.doesNotMatch(JSON.stringify(payload.correction), /wait_for_or_repair_capture_owner/)
+        assert.equal(harness.bridge.semantics.length, semanticsBefore)
       }
       return invoke(call, context)
     }

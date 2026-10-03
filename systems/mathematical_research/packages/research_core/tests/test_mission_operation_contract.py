@@ -205,6 +205,18 @@ class MissionOperationContractTests(unittest.TestCase):
         self.assertEqual(source["reference"]["revision"], 1)
         self.assertEqual(source["dependency"]["observed_current_reference"]["revision"], 2)
         self.assertEqual(source["selection"], {"mode": "treatments", "treatment_ids": ["physical-gap"]})
+        for request in (create, patch):
+            invalid = deep_thaw(request)
+            invalid["input"]["exposure_required"][0]["context_id"] = "context:mission-science"
+            with self.subTest(mode="create" if request is create else "patch"), self.assertRaises(MissionOperationContractError) as caught:
+                validate_semantic_request(invalid)
+            self.assertEqual(caught.exception.code, "mission_operation_request_invalid")
+            self.assertEqual(caught.exception.location, "$.input.exposure_required[0].context_id")
+            self.assertIn("bare Context identity", caught.exception.message)
+        # Exposure grammar does not accidentally remove the required selector
+        # prefix from updates, or change exact authored scientific sources.
+        self.assertEqual(create["input"]["updates"][0]["context_id"], "context:mission-science")
+        self.assertEqual(deep_thaw(validate_semantic_request(patch)), patch)
 
     def test_scientific_treatment_map_schema_validates_values_and_exact_references(self) -> None:
         base = _request(RECORD_CONTEXT, _scientific_context_input())
@@ -268,6 +280,16 @@ class MissionOperationContractTests(unittest.TestCase):
                                            "payload_sha256": "d" * 64}
         paired = _request(INTERPRET_MATERIAL, evidence_input)
         self.assertEqual(deep_thaw(validate_semantic_request(paired)), paired)
+        malformed_exposure = deep_thaw(paired)
+        malformed_exposure["input"]["scientific_continuation"]["exposure_required"][0]["context_id"] = "context:mission-science"
+        with self.assertRaises(MissionOperationContractError) as caught:
+            validate_semantic_request(malformed_exposure)
+        self.assertEqual(caught.exception.code, "mission_operation_request_invalid")
+        self.assertEqual(caught.exception.location, "$.input.scientific_continuation.exposure_required[0].context_id")
+        self.assertIn("bare Context identity", caught.exception.message)
+        self.assertIn("updates[].context_id", caught.exception.message)
+        self.assertEqual(malformed_exposure["input"]["scientific_continuation"]["exposure_required"][0]["context_id"], "context:mission-science")
+        self.assertEqual(deep_thaw(validate_semantic_request(paired)), paired)
         unpaired = deep_thaw(paired)
         del unpaired["input"]["scientific_continuation"]
         with self.assertRaises(MissionOperationContractError) as caught:
@@ -325,15 +347,20 @@ class MissionOperationContractTests(unittest.TestCase):
         synthesis = deep_thaw(project_model_usage(for_operation=SYNTHESIZE))["examples"][0]["call"]["input"]
         candidate = deep_thaw(project_model_usage(for_operation=RECORD_CANDIDATE))["examples"][0]["call"]["input"]
         candidate["complete_target_claim"] = {"target": "riemann_hypothesis", "disposition": "proof"}
-        for invalid_group in ({"updates": "malformed"}, {"writer_epoch": 99}, None):
+        malformed_exposure = deep_thaw(continuation)
+        malformed_exposure["exposure_required"][0]["context_id"] = "context:mission-science"
+        for invalid_group in ({"updates": "malformed"}, {"writer_epoch": 99}, None, malformed_exposure):
             malformed = deep_thaw(consequence)
             malformed["scientific_continuation"] = invalid_group
             synthesis["consequences"] = [malformed, {"kind": "candidate", "candidate": candidate}]
             request = _request(SYNTHESIZE, synthesis)
             with self.subTest(invalid_group=invalid_group):
                 self.assertEqual(deep_thaw(validate_semantic_request(request)), request)
-                with self.assertRaises(MissionOperationContractError):
+                with self.assertRaises(MissionOperationContractError) as caught:
                     validate_evidence_consequence_input(malformed)
+                if invalid_group is malformed_exposure:
+                    self.assertEqual(caught.exception.location, "$.consequence.scientific_continuation.exposure_required[0].context_id")
+                    self.assertIn("bare Context identity", caught.exception.message)
         # Schema admission preserves the sibling for its owning loop; it does
         # not prove that loop wrote a Candidate or committed any publication.
         self.assertEqual(request["input"]["consequences"][1]["candidate"]["complete_target_claim"]["disposition"], "proof")

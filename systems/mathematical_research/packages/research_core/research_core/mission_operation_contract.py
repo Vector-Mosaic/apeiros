@@ -393,7 +393,17 @@ _EXACT_OWNER_REFERENCE = _closed({
 _EXACT_CONTEXT_REFERENCE = _closed({
     **deep_thaw(_EXACT_OWNER_REFERENCE["properties"]), "kind": {"const": "context"},
 })
-_SCIENTIFIC_EXPOSURE = _closed({"context_id": _TEXT, "treatment_id": _TEXT})
+_SCIENTIFIC_EXPOSURE_CONTEXT_ID = {
+    **_TEXT,
+    "pattern": r"^(?!context:)",
+    "description": (
+        "Bare Context identity, without a context: selector prefix. For example, "
+        "use context.rh.mission-wide.6 here, not context:context.rh.mission-wide.6. "
+        "The neighboring updates[].context_id instead requires the prefixed selector."
+    ),
+    "examples": ["mission-science", "context.rh.mission-wide.6"],
+}
+_SCIENTIFIC_EXPOSURE = _closed({"context_id": _SCIENTIFIC_EXPOSURE_CONTEXT_ID, "treatment_id": _TEXT})
 _SCIENTIFIC_SOURCE = _closed({
     "reference": _EXACT_OWNER_REFERENCE,
     "selection": _nullable(_CONTEXT_SOURCE_SELECTION),
@@ -3399,6 +3409,25 @@ def _scientific_selector_fact_paths(
     return frozenset(paths)
 
 
+def _validate_required_exposure_identity_input(group: Any, location: str) -> None:
+    """Reject this public shape mistake before source/capture work, without rebasing IDs."""
+    if not isinstance(group, Mapping):
+        return
+    required = group.get("exposure_required")
+    if not isinstance(required, (list, tuple)):
+        return  # The ordinary schema owns malformed containers and values.
+    for index, pair in enumerate(required):
+        if not isinstance(pair, Mapping):
+            continue
+        identity = pair.get("context_id")
+        if isinstance(identity, str) and identity.startswith("context:"):
+            raise MissionOperationContractError(
+                "mission_operation_request_invalid", f"{location}.exposure_required[{index}].context_id",
+                "Use the bare Context identity without the context: selector prefix; "
+                "only updates[].context_id uses that prefixed selector. Keep the selected Context and treatment unchanged.",
+            )
+
+
 def validate_evidence_consequence_input(value: Mapping[str, Any]) -> Mapping[str, Any]:
     """Validate one Evidence consequence inside the independent sibling loop."""
     request = {"operation": SYNTHESIZE, "input": {"consequences": [value]}}
@@ -3407,6 +3436,10 @@ def validate_evidence_consequence_input(value: Mapping[str, Any]) -> Mapping[str
     )
     if forbidden:
         raise MissionOperationContractError("mission_operation_owner_fact_forbidden", *forbidden)
+    _validate_required_exposure_identity_input(
+        value.get("scientific_continuation") if isinstance(value, Mapping) else None,
+        "$.consequence.scientific_continuation",
+    )
     schema = deep_thaw(_EVIDENCE_CONSEQUENCE)
     violations = _schema_violations(value, schema, schema, "$.consequence")
     if violations:
@@ -3457,6 +3490,15 @@ def _validate_semantic_request(
             "$.operation",
             f"Operation {operation!r} is outside the authorized subset.",
         )
+    semantic_input = value.get("input")
+    if isinstance(semantic_input, Mapping):
+        if operation == RECORD_CONTEXT and semantic_input.get("mode") == "scientific":
+            _validate_required_exposure_identity_input(semantic_input, "$.input")
+        elif operation == INTERPRET_MATERIAL:
+            _validate_required_exposure_identity_input(
+                semantic_input.get("scientific_continuation"), "$.input.scientific_continuation",
+            )
+        # Synthesis retains its existing independent per-consequence boundary.
     # The shared validator evaluates ordinary JSON containers. Contract
     # projections are deeply immutable, so thaw the schema before evaluation;
     # otherwise tuple-backed ``required``/``oneOf`` vocabulary is skipped.

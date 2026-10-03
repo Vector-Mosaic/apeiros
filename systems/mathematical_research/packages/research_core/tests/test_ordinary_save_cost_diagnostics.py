@@ -33,6 +33,7 @@ for location in (PACKAGE_ROOT, TEST_ROOT):
 
 import test_mission_interface_direct as direct_fixture
 import test_mission_retrieval as retrieval_fixture
+import test_owner_content_index as index_fixture
 import test_scientific_publication as publication_fixture
 from research_core import context_revision, evidence_store, mission_interface
 from research_core import owner_content_access, owner_content_capture, owner_content_index
@@ -380,7 +381,7 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
             "Fresh facade per dispatch; Python process startup, imports, Host queue and transport are excluded.",
             "Stage times include timing-wrapper overhead; inclusive stages overlap and must not be summed.",
             "Test-only cProfile adds call overhead; function elapsed times are not production CPU attribution or an uninstrumented speed claim.",
-            "Index point/batch/legacy-normalizer comparisons use identical synthetic inputs and exact rollback resets; observed elapsed/CPU costs describe only this fixture.",
+            "Index point/batch/legacy-normalizer/full-key-encoding comparisons use identical synthetic inputs and exact rollback resets; elapsed/CPU costs describe only this fixture.",
             "Test-only phase counters add overhead; cross-pass digest overlap counts repeated successful cold loads, while node calls also include warm validation.",
             "Packing outputs are candidate page summaries, not necessarily new persisted objects; nodes_written remains separate.",
             "A fixed 64-source comparison runs only if distinct preimage-loaded digests in the 12-source fixture do not exceed the unchanged cache item limit; no further widening or retained-corpus inference.",
@@ -425,7 +426,7 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
             connection.commit()
             original_rows = rows()
             measurements, results = {}, {}
-            for mode in ("point", "batch_legacy_normalizer", "batch"):
+            for mode in ("point", "batch_legacy_normalizer", "batch_full_key_encoding", "batch"):
                 connection.execute("BEGIN")
                 index = view(original)
                 engine = index._engine
@@ -433,6 +434,7 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                 original_edit, original_pack = engine._edit, engine._pack
                 original_node, original_load = engine._node, engine.packed._load_record
                 original_rebalance = engine._rebalance
+                original_profile = engine._compact_profile
                 event_scope = engine._scope("events")
                 phase = "other"
                 loads = {name: Counter() for name in ("event_preimages", "event_edit", "other")}
@@ -518,6 +520,11 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                     finally:
                         rebalance_depth -= 1
 
+                def row_profile(kind, item, *, previous_key_lengths=None):
+                    if mode == "batch_full_key_encoding":
+                        return index_fixture._full_key_compact_profile(engine, kind, item)
+                    return original_profile(kind, item, previous_key_lengths=previous_key_lengths)
+
                 profiler = cProfile.Profile()
                 reads_before = index.node_reads
                 normalizer = (_legacy_json_compatible if mode == "batch_legacy_normalizer"
@@ -526,6 +533,7 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                     for owner, name, replacement in ((engine, "_get_many", preimages),
                             (engine, "_edit", edit), (engine, "_pack", pack),
                             (engine, "_node", node), (engine, "_rebalance", rebalance),
+                            (engine, "_compact_profile", row_profile),
                             (engine.packed, "_load_record", load),
                             (json_module, "json_compatible", normalizer)):
                         counters.enter_context(mock.patch.object(owner, name, new=replacement))
@@ -569,6 +577,8 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                     "normalization_calls": normalization[0].callcount,
                     "normalization_inclusive_seconds": normalization[0].totaltime,
                     "normalization_exclusive_seconds": normalization[0].inlinetime,
+                    "canonical_json_calls": sum(entry.callcount for entry in profiler.getstats()
+                        if entry.code is canonical_json_bytes.__code__),
                     "work": work,
                     "function_profile": profile}
                 results[mode] = after, rows()
@@ -577,9 +587,14 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                 self.assertEqual(rows(), original_rows)
             self.assertEqual(results["batch"], results["point"])
             self.assertEqual(results["batch"], results["batch_legacy_normalizer"])
+            self.assertEqual(results["batch"], results["batch_full_key_encoding"])
             for name in ("page_loads", "pages_written", "node_visits", "normalization_calls"):
                 self.assertEqual(measurements["batch"][name], measurements["batch_legacy_normalizer"][name])
             self.assertEqual(measurements["batch"]["work"], measurements["batch_legacy_normalizer"]["work"])
+            for name in ("page_loads", "pages_written", "node_visits", "work"):
+                self.assertEqual(measurements["batch"][name], measurements["batch_full_key_encoding"][name])
+            self.assertLess(measurements["batch"]["canonical_json_calls"],
+                            measurements["batch_full_key_encoding"]["canonical_json_calls"])
             self.assertLess(measurements["batch"]["node_visits"], measurements["point"]["node_visits"])
             return {**measurements, "existing_sources": len(sources),
                 "new_content_utf8_bytes": len(addition.fields["root"]["content"].encode("utf-8")),
