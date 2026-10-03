@@ -4105,6 +4105,7 @@ def _resolve_direct_checkpoint_owner_from_connection(
     mission_id: str,
     cas: EvidenceCAS | None = None,
     include_outgoing: bool = True,
+    _indexed_evidence_origin_commit: int | None = None,
 ) -> object:
     """Resolve one checkpoint owner from the transaction's exact persisted cut."""
 
@@ -4140,6 +4141,7 @@ def _resolve_direct_checkpoint_owner_from_connection(
                 f"{reference.identity}@{reference.revision}"
             ),
             cas=cas,
+            indexed_origin_commit=_indexed_evidence_origin_commit,
         )
         document = deep_thaw(selected["record"])
         document["revision"] = reference.revision
@@ -22010,6 +22012,7 @@ def _require_exact_ordinary_evidence_dependency(
     label: str,
     cas: EvidenceCAS | None = None,
     journal_index: "_ValidatedJournalIndex | None" = None,
+    indexed_origin_commit: int | None = None,
 ) -> Mapping[str, Any]:
     """Authenticate one selected Evidence revision and its exact usable bytes.
 
@@ -22043,12 +22046,15 @@ def _require_exact_ordinary_evidence_dependency(
         row,
         auxiliary_specs=current_specs,
     )
-    _require_historical_evidence_revision_origin(
+    origin_commit = _require_historical_evidence_revision_origin(
         connection,
         project_id=project_id,
         row=row,
         journal_index=journal_index,
+        indexed_origin_commit=indexed_origin_commit,
     )
+    if indexed_origin_commit is not None and origin_commit != indexed_origin_commit:
+        raise WorkspaceIntegrityError(f"{label} origin differs from its authenticated index")
     if evidence_payload["availability_state"] != "verified_available":
         raise StaleCommandError(f"{label} is unavailable")
 
@@ -25574,6 +25580,87 @@ def _pending_capture_locators_at_cut(
                     {"capture_id": key[0], "artifact_ordinal": key[1]}
                 )
     return tuple(pending)
+
+
+def _resolve_indexed_checkpoint_owner_from_connection(
+    connection: sqlite3.Connection,
+    reference: object,
+    *,
+    project_id: str,
+    mission_id: str,
+    cut_project_commit: int,
+    index: Any,
+    include_outgoing: bool = True,
+) -> object:
+    """Query-only exact owner resolution through a sealed semantic inventory.
+
+    Unlike the writer/audit resolver, a historical semantic read does not need
+    to reconstruct the full stored-row origin of every typed revision. Evidence
+    retains its existing source-custody and ordinary-availability checks.
+    """
+    from .mission_executive import OwnerRevisionRef, ResolvedOwnerRevision
+    from .owner_content_access import read_authenticated_source
+    from .owner_content_index import inventory_directory_key
+
+    if type(reference) is not OwnerRevisionRef:
+        raise TypeError("checkpoint Store resolver requires OwnerRevisionRef")
+    if reference.kind not in {"mission", "strategy", "branch", "context", "candidate", "evidence"}:
+        raise LookupError(f"unsupported indexed checkpoint owner kind {reference.kind!r}")
+    if reference.kind == "mission" and reference.identity != mission_id:
+        raise WorkspaceIntegrityError("checkpoint Mission root names another Mission")
+    directory = inventory_directory_key(
+        project_id, mission_id, "retained_history", "root", reference.kind,
+    )
+    posting = index.posting(directory, reference.revision_identity)
+    expected = reference.to_mapping()
+    if posting is None:
+        raise WorkspaceIntegrityError("checkpoint owner lost its exact indexed revision")
+    origin = posting.source_origin_commit if posting.source_origin_commit is not None else posting.origin_commit
+    if (
+        tuple(posting.key) != reference.revision_identity
+        or posting.reference != f"{reference.kind}:{reference.identity}@{reference.revision}"
+        or posting.payload_digest != reference.payload_sha256
+        or dict(posting.metadata.get("reference", {})) != expected
+        or type(origin) is not int or not 0 <= origin <= cut_project_commit
+    ):
+        raise WorkspaceIntegrityError("checkpoint owner index differs from its exact reference or cut")
+    if reference.kind == "evidence":
+        return _resolve_direct_checkpoint_owner_from_connection(
+            connection, reference, mission_id=mission_id, include_outgoing=include_outgoing,
+            _indexed_evidence_origin_commit=origin,
+        )
+    source = read_authenticated_source(
+        connection, project_id=project_id, reference=expected, indexed_origin_commit=origin,
+    )
+    if (
+        source.project_id != project_id or source.mission_id != mission_id
+        or source.reference != expected or source.origin_commit != origin
+    ):
+        raise WorkspaceIntegrityError("checkpoint owner index differs from exact source custody")
+    document = source.document
+    if not include_outgoing or reference.kind == "mission":
+        outgoing = ()
+    elif reference.kind in {"strategy", "branch"}:
+        outgoing = _direct_checkpoint_exact_owner_refs(document)
+    elif reference.kind == "context":
+        sources = document.get("owner_source_references", ())
+        if not isinstance(sources, (list, tuple)):
+            raise WorkspaceIntegrityError("checkpoint Context owner sources are not an ordered sequence")
+        outgoing = _direct_checkpoint_exact_owner_refs(
+            tuple(item.get("reference") for item in sources if isinstance(item, Mapping))
+        )
+    else:
+        from .candidate_revision import _candidate_v2_dependency_heads
+
+        outgoing = tuple(
+            OwnerRevisionRef(item["kind"], item["id"], item["revision"], item["digest_sha256"])
+            for item in _candidate_v2_dependency_heads(document)
+        )
+    # Historical materialization does not claim these roots are current heads.
+    return ResolvedOwnerRevision(
+        reference=reference, mission_id=mission_id, validated_document=document,
+        outgoing_refs=outgoing, is_current_head=False,
+    )
 
 
 def _materialize_continuation_checkpoint_sections_from_connection(
@@ -29709,6 +29796,120 @@ class WorkspaceStore:
                     ),
                 }
             )
+
+    def read_continuation_checkpoint_sections(
+        self,
+        checkpoint: Mapping[str, Any],
+        *,
+        sections: Sequence[str],
+    ) -> Mapping[str, Any]:
+        """Read only named exact checkpoint sections at the checkpoint's cut.
+
+        Schema12 uses the existing sealed owner and Capture projections. Exact
+        transitive and pending counts still require their complete selected
+        sections, but unrelated history/recovery facts are not reconstructed.
+        Older schemas and pre-index cuts retain the explicit historical reader.
+        """
+        fields = {"transitive_owner_refs", "causal_pointers", "unresolved_pointers", "pending_capture_locators"}
+        if isinstance(sections, (str, bytes)) or not isinstance(sections, Sequence):
+            raise TypeError("checkpoint sections must be an ordered sequence")
+        selected = tuple(sections)
+        if any(not isinstance(field, str) or field not in fields for field in selected) or len(set(selected)) != len(selected):
+            raise ValueError("checkpoint sections must name distinct supported fields")
+        connection = self._direct_recovery_read_connection.get()
+        if connection is None or not connection.in_transaction:
+            raise WorkspaceIntegrityError("checkpoint section reads require a held read snapshot")
+        persisted = _read_continuation_checkpoint_from_connection(
+            connection, checkpoint_id=str(checkpoint["checkpoint_id"]),
+            mission_id=str(checkpoint["mission_id"]), _journal_origin_project_id=self.project_id,
+        )
+        if persisted is None or deep_thaw(persisted) != deep_thaw(checkpoint):
+            raise WorkspaceIntegrityError("checkpoint section selection differs from its exact persisted checkpoint")
+        document = persisted["document"]
+        if document.get("schema_version") == 1:
+            return deep_freeze({field: deep_thaw(document[field]) for field in selected})
+        if document.get("schema_version") != 2:
+            raise WorkspaceIntegrityError("continuation checkpoint schema version is unsupported")
+        result: dict[str, Any] = {}
+        if "unresolved_pointers" in selected:
+            result["unresolved_pointers"] = deep_thaw(document["unresolved_pointers"])
+        if set(selected) <= {"unresolved_pointers"}:
+            return deep_freeze(result)
+        mission_id = str(persisted["mission_id"])
+        cut = int(persisted["project_commit_no"])
+        metadata = self._metadata(connection)
+        binding = None
+        if (int(metadata["schema_version"]), int(metadata["root_digest_version"])) == (12, 6):
+            binding = _owner_content_binding_at_cut(
+                connection, project_id=self.project_id, source_project_commit=cut,
+            )
+        if binding is None or binding["prebootstrap_source"]:
+            materialized = self.materialize_continuation_checkpoint_sections(
+                persisted, recovery_facts=self.read_direct_recovery_facts(cut_project_commit=cut),
+            )
+            return deep_freeze({field: deep_thaw(materialized[field]) for field in selected})
+
+        from .mission_executive import _owner_closure, owner_revision_ref_from_mapping
+        from .owner_content_access import _index, query_capture_descriptor_page
+
+        if {"transitive_owner_refs", "causal_pointers"}.intersection(selected):
+            mission_root = owner_revision_ref_from_mapping(document["mission_root"])
+            strategy_root = owner_revision_ref_from_mapping(document["strategy_root"])
+            index = _index(connection, binding["owner_content_index"])
+            with index.operation():
+                if "transitive_owner_refs" in selected:
+                    closure, resolved = _owner_closure(
+                        (mission_root, strategy_root),
+                        lambda reference: _resolve_indexed_checkpoint_owner_from_connection(
+                            connection, reference, project_id=self.project_id, mission_id=mission_id,
+                            cut_project_commit=cut, index=index,
+                        ),
+                        mission_id=mission_id, require_current_roots=False,
+                    )
+                    root_keys = {mission_root.revision_identity, strategy_root.revision_identity}
+                    result["transitive_owner_refs"] = tuple(
+                        reference.to_mapping() for reference in closure
+                        if reference.revision_identity not in root_keys
+                    )
+                    strategy = resolved[strategy_root.revision_identity]
+                else:
+                    strategy = _resolve_indexed_checkpoint_owner_from_connection(
+                        connection, strategy_root, project_id=self.project_id, mission_id=mission_id,
+                        cut_project_commit=cut, index=index, include_outgoing=False,
+                    )
+            if "causal_pointers" in selected:
+                causal_inputs = strategy.validated_document.get("causal_inputs")
+                if not isinstance(causal_inputs, (list, tuple)):
+                    raise WorkspaceIntegrityError("compact checkpoint Strategy causal inputs are not an ordered sequence")
+                result["causal_pointers"] = tuple(
+                    {"owner_ref": strategy_root.to_mapping(), "json_pointer": f"/causal_inputs/{ordinal}"}
+                    for ordinal, _item in enumerate(causal_inputs)
+                )
+        if "pending_capture_locators" in selected:
+            pending: list[Mapping[str, Any]] = []
+            after = None
+            while True:
+                page = query_capture_descriptor_page(
+                    connection, project_id=self.project_id, mission_id=mission_id,
+                    descriptor=binding["owner_content_index"], source_project_commit=cut,
+                    descriptor_authentication_commit=binding["descriptor_authentication_commit"],
+                    after=after, page_size=1000, examination_limit=1000,
+                    prepare_descriptor=lambda item, _origin: item,
+                    matches=lambda item: any(artifact["pending"] for artifact in item["artifacts"]),
+                )
+                for item in page["items"]:
+                    capture_id = item["id"].removeprefix("capture:")
+                    pending.extend(
+                        {"capture_id": capture_id, "artifact_ordinal": artifact["ordinal"]}
+                        for artifact in item["artifacts"] if artifact["pending"]
+                    )
+                if not page["has_more"]:
+                    break
+                after = page["next_after"]
+            result["pending_capture_locators"] = tuple(sorted(
+                pending, key=lambda item: (item["capture_id"], item["artifact_ordinal"]),
+            ))
+        return deep_freeze({field: result[field] for field in selected})
 
     def materialize_continuation_checkpoint_sections(
         self,

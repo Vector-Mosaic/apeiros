@@ -524,6 +524,70 @@ def _discovery(service: Any, selection: Mapping[str, Any], facts: Mapping[str, A
             yield item
 
 
+def _indexed_inventory_page(
+    service: Any, selection: Mapping[str, Any], *, cut: int,
+    checkpoint: Mapping[str, Any] | None, position: int | str | None,
+) -> tuple[list[dict[str, Any]], str | None, bool]:
+    """Page sealed owner descriptors first, then the existing Capture view.
+
+    Inventory does not need owner bodies. The index owns exact head selection
+    at the pinned cut, including a continued cut after advance or retirement.
+    Capture custody descriptors keep their own projection and follow owners;
+    lexically merging their kind into the owner stream would change that order.
+    """
+    seek = _indexed_position(position)
+    if seek is None:
+        phase, after = "owners", None
+    elif (isinstance(seek, Mapping) and set(seek) == {"phase", "after"}
+          and seek["phase"] in {"owners", "captures"}):
+        phase, after = seek["phase"], seek["after"]
+    else:
+        _error("mission_retrieval_cursor_invalid", "The indexed inventory cursor has an invalid phase.")
+    kinds = tuple(kind for kind in selection["kinds"] if kind != "capture")
+    with_captures = "capture" in selection["kinds"]
+    page_size = int(selection["page_size"])
+    page: list[dict[str, Any]] = []
+
+    def continuation(batch: Mapping[str, Any], phase: str, after: Any) -> str:
+        return _seal_indexed_position({**batch, "next_after": {"phase": phase, "after": after}})
+
+    if phase == "owners" and kinds:
+        batch = service._store.read_owner_content_inventory_page(
+            mission_id=service._mission_id, projection_variant="root", kinds=kinds,
+            source_project_commit=cut, revision_scope="current_at_cut",
+            after=after, page_size=page_size,
+        )
+        _validate_indexed_binding(position, batch)
+        for item in batch["items"]:
+            reference = item["reference"]
+            page.append({"id": _ref_handle(reference), "kind": str(reference["kind"]),
+                         "title": str(reference["identity"]), "completeness": "descriptor",
+                         "trust_class": "semantic_owner_descriptor"})
+        if batch["has_more"]:
+            if batch["next_after"] is None:
+                raise WorkspaceIntegrityError("indexed inventory lost its owner continuation")
+            return page, continuation(batch, "owners", batch["next_after"]), True
+        if with_captures and len(page) == page_size:
+            return page, continuation(batch, "captures", None), True
+    if with_captures:
+        batch = service._store.read_owner_content_capture_page(
+            mission_id=service._mission_id, source_project_commit=cut,
+            checkpoint_project_commit=None if checkpoint is None else int(checkpoint["project_commit_no"]),
+            after=after if phase == "captures" else None,
+            page_size=page_size - len(page), examination_limit=_NATIVE_EXAMINATION_QUANTUM,
+            matches=lambda descriptor: True,
+        )
+        _validate_indexed_binding(position, batch)
+        page.extend(deep_thaw(item) for item in batch["items"])
+        if batch["has_more"]:
+            if batch["next_after"] is None:
+                raise WorkspaceIntegrityError("indexed inventory lost its Capture continuation")
+            return page, continuation(batch, "captures", batch["next_after"]), True
+    elif phase == "captures":
+        _error("mission_retrieval_cursor_invalid", "The indexed inventory cursor selected an absent Capture phase.")
+    return page, None, False
+
+
 def _checkpoint_items(service: Any, checkpoint: Mapping[str, Any] | None, section: str) -> Iterator[dict[str, Any]]:
     if checkpoint is None:
         return
@@ -538,16 +602,11 @@ def _checkpoint_items(service: Any, checkpoint: Mapping[str, Any] | None, sectio
                 "pending_capture_locators",
             )
         }
-    elif section == "unresolved_pointers":
-        # Compact v2 carries this operative set directly.  The other sections
-        # are explicit historical reconstructions and are materialized only
-        # when the caller actually selects one of them (or their summary).
-        sections = {"unresolved_pointers": document["unresolved_pointers"]}
     else:
-        sections = service._store.materialize_continuation_checkpoint_sections(
-            checkpoint,
-            recovery_facts=service._store.read_direct_recovery_facts(
-                cut_project_commit=int(checkpoint["project_commit_no"])
+        sections = service._store.read_continuation_checkpoint_sections(
+            checkpoint, sections=(
+                ("transitive_owner_refs", "causal_pointers", "unresolved_pointers", "pending_capture_locators")
+                if section == "summary" else (section,)
             ),
         )
     if section == "summary":
@@ -1534,7 +1593,12 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
         indexed_captures = (mode == "captures"
                             and store_route == "migrated_root5_exhaustive_compatibility"
                             and service._store.read_metadata()["schema_version"] == 12)
-        if indexed_captures:
+        indexed_inventory = (mode == "inventory"
+                             and store_route == "migrated_root5_exhaustive_compatibility"
+                             and service._store.read_metadata()["schema_version"] == 12)
+        if indexed_inventory:
+            cursor_route = "authenticated_owner_then_capture_inventory"
+        elif indexed_captures:
             cursor_route = "authenticated_capture_inventory"
         elif indexed_changes:
             cursor_route = "authenticated_retained_identity_changes"
@@ -1593,6 +1657,10 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
         elif mode == "search":
             page, next_position, more = _indexed_search_page(
                 service, query, cut=cut, position=position,
+            )
+        elif indexed_inventory:
+            page, next_position, more = _indexed_inventory_page(
+                service, query, cut=cut, checkpoint=checkpoint, position=position,
             )
         elif indexed_captures:
             batch = service._store.read_owner_content_capture_page(

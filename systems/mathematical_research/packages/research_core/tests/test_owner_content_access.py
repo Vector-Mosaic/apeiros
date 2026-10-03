@@ -766,7 +766,11 @@ class OwnerContentAccessTests(unittest.TestCase):
 
     def test_inventory_never_loads_source_bodies_and_applies_origin_cut(self):
         sources = (self._source("evidence.a", origin=2), self._source("evidence.b", origin=4))
-        descriptor = self._bootstrap(sources)
+        # Real Branch projection records its selection commit. Creation alone
+        # cannot establish historical head membership in this adapter fixture.
+        first_branch = replace(self._source("branch.a", kind="branch", origin=2), selected_at_commit=2)
+        second_branch = replace(self._source("branch.b", kind="branch", origin=3), selected_at_commit=3)
+        descriptor = self._bootstrap((*sources, first_branch, second_branch), cut=5)
 
         def no_source_load(_item):
             self.fail("inventory must not invoke source-body authentication")
@@ -779,6 +783,33 @@ class OwnerContentAccessTests(unittest.TestCase):
             )
         self.assertEqual([item["reference"] for item in items], [sources[0].reference])
         self.assertEqual(items[0]["matched_fields"], [])
+
+        # Adapter-level Branch inventory: a later serving root can advance one
+        # owner and retire another without rewriting the first page's membership.
+        # Migration/source custody is exercised separately by RootRetrievalTests.
+        initial = descriptor
+        first_page = self._query(initial, kinds=("branch",), fields=(), query="",
+            source_project_commit=5, page_size=1, authenticated_source=no_source_load)
+        self.assertEqual([item["reference"] for item in first_page["items"]], [first_branch.reference])
+        advanced = replace(self._source("branch.b", kind="branch", revision=2, origin=8), selected_at_commit=8)
+        retired = replace(first_branch, retired_at_commit=9)
+        later = self._delta(initial, access.OwnerContentDelta(
+            removed_current=(first_branch, second_branch), removed_retained=(first_branch,),
+            added_retained=(retired, advanced), added_current=(advanced,),
+        ))
+        with patch.object(access, "read_authenticated_source", side_effect=AssertionError("inventory body load")):
+            continued = self._query(later, kinds=("branch",), fields=(), query="",
+                source_project_commit=5, page_size=2, after=first_page["next_after"],
+                historical_current=True, authenticated_source=no_source_load,
+                head_at_cut=lambda reference, cut: access.source_is_current_at_cut(
+                    self.connection, project_id=PROJECT, mission_id=MISSION,
+                    reference=reference, cut=cut, descriptor=later,
+                ))
+            fresh = self._query(later, kinds=("branch",), fields=(), query="",
+                source_project_commit=9, authenticated_source=no_source_load)
+        self.assertEqual([item["reference"] for item in continued["items"]], [second_branch.reference])
+        self.assertFalse(continued["has_more"])
+        self.assertEqual([item["reference"] for item in fresh["items"]], [advanced.reference])
 
     def test_lexical_candidates_fail_closed_on_wrong_scope_exact_ref_origin_or_field(self):
         source = self._source()

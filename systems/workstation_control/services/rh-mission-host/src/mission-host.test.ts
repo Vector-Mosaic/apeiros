@@ -210,6 +210,44 @@ test('Mission Host preflights owner-effect input without duplicating read valida
 test('Mission Host wires independent read scheduling without changing owner dispatch', async () => {
   const harness = await createHarness([{ kind: 'checkpoint', workerCount: 0, missionContinuation: 'continue' }, { kind: 'semantic_stop' }])
   const classifications: { operation: unknown; independent: boolean }[] = []
+  const predecessor = (rootThreadId: string, executiveEpochId: string): MissionHostState['captureRecoveryRequired'][number] => {
+    const observationId = `retained.${rootThreadId}.${executiveEpochId}`
+    const childThreadId = `${rootThreadId}.child.retained`
+    return {
+      status: 'capture_recovery_required', observationId, ownerCode: 'invalid_invocation', executiveEpochId,
+      nativeLineage: { materialKind: 'output', rootThreadId, parentThreadId: rootThreadId, childThreadId },
+      plaintextReference: { kind: 'codex_native_material', observationId, rootThreadId,
+        parentThreadId: rootThreadId, childThreadId },
+      recovery: { operation: 'interpret_material', inputRoute: 'capture_scopes[].adopted_root_material', channel: 'native_output' },
+    }
+  }
+  // Either identity mismatch makes a notice predecessor material. Merely sharing
+  // the root or the epoch must not turn it into a current-Goal recovery offer.
+  const predecessors = [predecessor('thread.predecessor', 'epoch.predecessor'),
+    predecessor('thread.0', 'epoch.predecessor'), predecessor('thread.predecessor', 'epoch.0')]
+  harness.store.state.captureRecoveryRequired = structuredClone(predecessors)
+  const science = 'Exact historical argument: finite-source bound only; the uniform critical bound is unproved. é🙂'
+  harness.bridge.largeReadContent = science
+  const execute = harness.bridge.executeSemanticOperation.bind(harness.bridge)
+  harness.bridge.executeSemanticOperation = async (...args) => {
+    const result = await execute(...args)
+    const request = args[0]
+    if (!isRecordForTest(request) || request.operation !== 'retrieve') return result
+    const input = request.input as JsonObject
+    if (input.purpose === 'Exercise rejected retrieval.') {
+      return { schema_version: 'mathematical_research.mission_semantic_result.v1',
+        operation: 'retrieve', status: 'rejected', result: null,
+        error: { code: 'mission_operation_request_invalid', message: 'The selected historical source is invalid.',
+          location: '$.input.ids', property: 'request_shape', failure_scope: 'call', correction: 'revise_request' } }
+    }
+    // Match the real owner envelope rather than weakening the production
+    // success predicate to fit this otherwise deliberately small fake.
+    const semantic = { schema_version: 'mathematical_research.mission_semantic_result.v1', error: null, ...result }
+    if (input.purpose === 'Collide capture_recovery_required.') return { ...semantic, capture_recovery_required: [] }
+    if (input.purpose === 'Collide predecessor_capture_recovery.') return { ...semantic, predecessor_capture_recovery: {} }
+    return semantic
+  }
+  let retainedAfterCapture: MissionHostState['captureRecoveryRequired'] = []
   let readDispatched = false
   const originalCreate = harness.boundaryFactory.create.bind(harness.boundaryFactory)
   harness.boundaryFactory.create = (workspace, callbacks) => {
@@ -219,15 +257,80 @@ test('Mission Host wires independent read scheduling without changing owner disp
         independent: callbacks.isIndependentDynamicToolRead(call, context) })
       const result = await invoke(call, context)
       if (!readDispatched && (call.arguments as JsonObject).operation === 'usage') {
-        // The checkpoint scenario requests retrieval usage, but does not itself
-        // retrieve a record. Exercise the actual read callback before its writes.
+        // Interface discovery is not a completed retrieval and must retain
+        // every notice in full.
         readDispatched = true
+        const help = JSON.parse(result.contentItems[0]?.text ?? '{}') as JsonObject
+        assert.equal(help.predecessor_capture_recovery, undefined)
+        assert.equal((help.capture_recovery_required as unknown[]).length, predecessors.length)
+        harness.bridge.captureFailuresRemaining = 1
+        const material = { materialKind: 'output' as const, content: 'Current worker answer requiring preservation.',
+          rootThreadId: context.rootThreadId, parentThreadId: context.rootThreadId,
+          childThreadId: `${context.rootThreadId}.child.current` }
+        const current = await callbacks.onNativeMaterialObserved({ observationId: nativeObservationIdForTest(material), ...material }, context)
+        assert.ok(current?.status === 'capture_recovery_required')
+        assert.equal(current.executiveEpochId, 'epoch.0')
+        assert.equal(current.nativeLineage.rootThreadId, 'thread.0')
+        retainedAfterCapture = structuredClone(harness.store.state.captureRecoveryRequired)
         const read = await callbacks.onDynamicToolCall({ ...call, callId: `${call.callId}.read`,
           arguments: { operation: 'retrieve', input: {
             mode: 'read', purpose: 'Exercise ordinary existing-record dispatch.', ids: ['strategy:strategy.current@1'],
           } },
         }, context)
         assert.equal(read.success, true)
+        const projected = JSON.parse(read.contentItems[0]?.text ?? '{}') as JsonObject
+        assert.deepEqual(projected.result, { readable_content: science })
+        const currentDetails = projected.capture_recovery_required as JsonObject[]
+        assert.equal(currentDetails.length, 1)
+        assert.equal(currentDetails[0]?.observation_id, current.observationId)
+        assert.equal(currentDetails[0]?.executive_epoch_id, current.executiveEpochId)
+        assert.deepEqual(currentDetails[0]?.native_lineage, { material_kind: 'output', root_thread_id: 'thread.0',
+          parent_thread_id: 'thread.0', child_thread_id: 'thread.0.child.current' })
+        const summary = projected.predecessor_capture_recovery as JsonObject
+        assert.equal(summary.status, 'unresolved')
+        assert.equal(summary.count, predecessors.length)
+        assert.match(String(summary.meaning), /not available mathematical support or permission/)
+        assert.deepEqual(summary.detail_call, { tool: 'rh_mission', arguments: { operation: 'usage', input: {} } })
+        const assertFullNotices = (payload: JsonObject) => {
+          assert.equal(payload.predecessor_capture_recovery, undefined)
+          const notices = payload.capture_recovery_required as JsonObject[]
+          assert.deepEqual(notices.map((notice) => notice.observation_id), retainedAfterCapture.map((notice) => notice.observationId))
+          assert.deepEqual(notices.slice(0, predecessors.length), help.capture_recovery_required)
+          assert.deepEqual(notices.find((notice) => notice.observation_id === current.observationId), currentDetails[0])
+        }
+        // The advertised full-details route is local, usable as returned, and
+        // must not add a bridge request or mutate/acknowledge stored notices.
+        const detailCall = summary.detail_call as { tool: string; arguments: JsonObject }
+        const bridgeCalls = harness.bridge.rootQueryContexts.length
+        const details = await callbacks.onDynamicToolCall({ ...call, callId: `${call.callId}.details`, ...detailCall }, context)
+        assert.equal(details.success, true)
+        assertFullNotices(JSON.parse(details.contentItems[0]?.text ?? '{}') as JsonObject)
+        assert.equal(harness.bridge.rootQueryContexts.length, bridgeCalls)
+        for (const [suffix, argumentsValue] of [
+          ['targeted-help', { operation: 'usage', input: { for_operation: 'retrieve' } }],
+          ['orient', { operation: 'orient', input: {} }],
+        ] as const) {
+          const full = await callbacks.onDynamicToolCall({ ...call, callId: `${call.callId}.${suffix}`, arguments: argumentsValue }, context)
+          assert.equal(full.success, true)
+          const fullPayload = JSON.parse(full.contentItems[0]?.text ?? '{}') as JsonObject
+          if (suffix === 'targeted-help') assert.equal(fullPayload.operation, 'retrieve')
+          assertFullNotices(fullPayload)
+        }
+        for (const purpose of ['Exercise rejected retrieval.', 'Collide capture_recovery_required.', 'Collide predecessor_capture_recovery.']) {
+          const failed = await callbacks.onDynamicToolCall({ ...call, callId: `${call.callId}.${purpose}`,
+            arguments: { operation: 'retrieve', input: { mode: 'read', purpose, ids: ['strategy:strategy.current@1'] } },
+          }, context)
+          assert.equal(failed.success, false)
+          const failure = JSON.parse(failed.contentItems[0]?.text ?? '{}') as JsonObject
+          assertFullNotices(failure)
+          if (purpose === 'Exercise rejected retrieval.') {
+            assert.match(JSON.stringify(failure), /mission_operation_request_invalid/)
+            assert.match(JSON.stringify(failure), /revise_request/)
+          } else {
+            assert.match(JSON.stringify(failure), /collides with Host capture recovery projection/)
+          }
+        }
+        assert.deepEqual(harness.store.state.captureRecoveryRequired, retainedAfterCapture)
       }
       return result
     }
@@ -242,9 +345,13 @@ test('Mission Host wires independent read scheduling without changing owner disp
       .every((entry) => !entry.independent))
     assert.equal(result.status, 'stopped_semantically')
     assert.equal(harness.bridge.semantics.filter(({ request }) =>
-      isRecordForTest(request) && request.operation === 'retrieve').length, 1)
+      isRecordForTest(request) && request.operation === 'retrieve').length, 4)
     assert.equal(classifications.filter((entry) => entry.operation === 'checkpoint').length, 2)
     assert.equal(harness.bridge.authorizations.length, 2)
+    const startup = instructionJson(String(harness.boundaryFactory.requests[0]?.initialContextText), 'host_continuity')
+    assert.equal((startup.capture_recovery_required as unknown[]).length, predecessors.length)
+    assert.equal(startup.predecessor_capture_recovery, undefined)
+    assert.deepEqual(harness.store.state.captureRecoveryRequired, retainedAfterCapture)
   } finally { await cleanup(harness) }
 })
 

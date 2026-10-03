@@ -3239,7 +3239,9 @@ export function constructMissionGoalRequest(
         + 'supply selected handles and descriptors; read consumes an exact selected handle. '
         + 'Current search/inventory do not enumerate prior revisions. history_inventory, history_search, '
         + 'history_read and history_traverse reuse retained-history discovery and exact revision relationships '
-        + 'for the executive through this same console.'
+        + 'for the executive through this same console. Successful retrievals compact predecessor '
+        + 'capture-recovery notices; usage with input={} returns their full retained details. '
+        + 'Current Goal capture-recovery notices remain detailed.'
       ),
       inputSchema: config.missionModelProjection.inputSchema,
     },
@@ -4789,11 +4791,35 @@ export class MissionHost {
     if (custody.retention === 'root_retained') {
       const captureRecoveryRequired = this.requireState().captureRecoveryRequired
       if (captureRecoveryRequired.length > 0) {
-        if (Object.hasOwn(payload, 'capture_recovery_required')) {
+        if (Object.hasOwn(payload, 'capture_recovery_required') ||
+          Object.hasOwn(payload, 'predecessor_capture_recovery')) {
           throw new Error('Mission owner result collides with Host capture recovery projection')
         }
+        // A targeted usage guide also names operation=retrieve. Only an actual
+        // successful semantic read may abbreviate predecessor delivery; errors,
+        // orientation and interface discovery retain the complete notice list.
+        const compactPredecessors = success &&
+          payload.schema_version === 'mathematical_research.mission_semantic_result.v1' &&
+          payload.operation === 'retrieve' && payload.status === 'completed' &&
+          payload.error === null && isRecord(payload.result)
+        const detailed = compactPredecessors
+          ? captureRecoveryRequired.filter((recovery) =>
+              recovery.nativeLineage.rootThreadId === boundThreadId(active) &&
+              recovery.executiveEpochId === active.executiveEpochId)
+          : captureRecoveryRequired
+        const predecessorCount = captureRecoveryRequired.length - detailed.length
         projectedPayload = {
-          capture_recovery_required: captureRecoveryRequired.map(modelCaptureRecoveryRequired),
+          ...(detailed.length > 0
+            ? { capture_recovery_required: detailed.map(modelCaptureRecoveryRequired) }
+            : {}),
+          ...(predecessorCount > 0 ? {
+            predecessor_capture_recovery: {
+              status: 'unresolved',
+              count: predecessorCount,
+              detail_call: { tool: MISSION_TOOL_NAME, arguments: { operation: MISSION_USAGE_OPERATION, input: {} } },
+              meaning: 'Retained predecessor custody gaps, not available mathematical support or permission to adopt predecessor plaintext from this Goal.',
+            },
+          } : {}),
           ...payload,
         }
       }

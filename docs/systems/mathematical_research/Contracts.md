@@ -316,6 +316,12 @@ artifact bodies remain separate exact reads. A bounded examined-identity window
 may return an empty nonterminal page with a continuation, never a claim that all
 matching history is absent. Native and older-schema retrieval retain their own
 routes; this change does not relabel migrated whole-store provenance as native.
+Root current inventory on migrated schema12 Stores likewise pages the existing
+sealed owner descriptors at the held first-page cut, followed by the existing
+Capture projection. It does not load each owner's body or all recovery facts.
+The continuation binds its owner/Capture phase as well as the original cut;
+later head advances or retirements do not rewrite that historical selection.
+An older cursor for the replaced exhaustive route requires a fresh query.
 
 The owner contract also closes the Executive orientation, private same-cut
 Host snapshot, and root retrieval variants. Root `orient` is not the
@@ -398,36 +404,7 @@ current Goal binding. Host lifecycle, raw-capture, reconstruction, failure,
 and formal-execution actions are operational plumbing and are not additional
 semantic operations.
 
-The shared Mission worker reader below replaces the historical-only alias and
-read-grant action. The [historical advisory materiality ADR](../../adr/20260831_mathematical_research_historical_advisory_materiality_obligation.md)
-retains its decision-local historical obligation, not its superseded access
-gates. Current/history reads reuse the same canonical semantic and Store owners;
-Core and Host supply the actual live Mission caller without a grant envelope. The semantic operation ID set remains exactly nine.
-Native root6 exact versioned reads authenticate selected rows/origins only;
-inventory, search, changes, hooks, and Captures share examination quantum
-`Q=256`. A response consumes at most 256 candidate positions and may pull one
-additional unconsumed lookahead only to establish continuation. `page_size`
-limits matches, so a sparse page may be empty with `state=none`,
-`completeness=page`, and a cursor. Only `completeness=exhausted` with a null
-cursor proves the fixed cut exhausted; resume begins after the last consumed
-position and replays the lookahead. Native changes
-and Capture discovery use their own fixed-cut indexed/set-based reads. Native
-hooks enumerate exact Branch/Strategy/Candidate/Context owner revisions selected
-at the fixed cut by seek, load and derive each complete owner document once
-when first encountered, then page through the root6-bound revision-local hook
-and Strategy-connection indexes. Candidate genealogy indexes only authored
-`relation == "recombines"` entries under dense eligible keys; each value retains
-the original source index plus exact authored item, and retrieval emits the
-original `/genealogy/<index>` pointer. Every keyed lookup reauthenticates the exact
-origin-transition binding; the cursor is transport, never authority. Traversal authenticates and materializes its
-complete selected one-hop target set before page slicing and uses a native v1
-integer continuation. Bare selectors, schema9/root5, migrated root5 rows, and
-explicit legacy compatibility routes retain exhaustive fallback. Root exact
-`read`, native root6 discovery/changes/hooks/captures, schema-v1 checkpoint
-sections, schema-v2 checkpoint `unresolved_pointers`, and `proof_attention`
-bypass complete recovery facts. Schema-v2 checkpoint summary/transitive-owner/causal-pointer/pending-capture
-sections remain explicit materialization routes. Historical assignment Context
-is available through the shared exact/selected Context reader.
+[Private operational or separate-project material omitted.]
 
 The historical alias/grant implementation is superseded by shared worker reads.
 Its old deployment evidence remains history; [Status](Status.md) owns current

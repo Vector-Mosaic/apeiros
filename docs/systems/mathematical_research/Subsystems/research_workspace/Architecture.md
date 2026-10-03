@@ -1947,44 +1947,7 @@ operational outcome, not permission to truncate or weaken mathematics.
 The same nine semantic operations remain in the same order. Retrieve retains old
 read/search request acceptance and adds closed, deliberately selected modes:
 
-- `read`: exact current/historical Mission, Strategy, Branch, Candidate, Context,
-  Evidence, Session and capture-annotation revisions; immutable Capture/artifact
-  handles. Return one ordered readable/not-found/unavailable outcome per input.
-  Local artifact unavailability preserves readable siblings; shared Store/CAS
-  integrity failure remains operation-level. Raw available artifact bytes remain
-  lossless, while owner content is explicitly a semantic read projection.
-- `search`: current-head semantic id/title/content or relationship fields and
-  capture metadata, with labeled previews, exact handles and match provenance.
-  No general capture-body search, score, all-panorama construction or aggregate
-  full-body materialization before selecting a page. Exact child-thread lookup
-  still resolves its capture lineage. The indexed target and precise remaining
-  root Capture affected-set route are in the authenticated-content-discovery
-  contract above; an old streamed scan is not an ordinary silent fallback.
-- `inventory`: compact current owner descriptors including Mission/Session and
-  optional Captures, never all owner bodies.
-- `checkpoint`: an exact Mission-scoped checkpoint ID, or latest pinned at the
-  first page. Only the unresolved-pointer section reads compact stored v2 data
-  directly. The summary currently materializes all sections to compute its
-  counts, and the transitive-owner-ref, causal-pointer, and
-  pending-capture-locator sections are explicit fixed-cut materializations.
-  Checkpoints are selectors, not general read handles. Pointers lead to exact
-  owners and authoritative JSON pointers.
-- `changes_since_checkpoint`: validated new/advanced/retired per-identity facts
-  including created-then-retired owners; no raw journal or unchanged owners.
-- `hooks`: current authored unresolved/revival/recombination/reconsideration/
-  reversal values, owner selectors, exact field/pointer and Strategy connection;
-  never inferred relevance or a new research obligation.
-- `captures`: descriptors filtered by query, epoch/thread, assignment/output,
-  checkpoint relation, origin state, pending coverage and exact late categories.
-  OR within filter arrays and AND between filters. The named
-  `failed_interval_or_late_output` view means output AND current-pending AND
-  failed-origin AND (failure terminal after baseline OR capture origin after
-  baseline); genesis is explicit. Other filters only narrow it.
-- `proof_attention`: paged refresh of the same OPEN-A1/admitted-result projection,
-  with no grant or mathematical effect.
-- `publication_result`: authorized exact original Context/optional Evidence
-  publication outcome authenticated from existing command journal/effects,
-  not latest heads, a new record or permission for a former epoch to write.
+[Private operational or separate-project material omitted.]
 
 Collection pages default to 25 and allow 1–100 records as transport batches, not
 research limits. A selected oversized record uses existing lossless Host byte

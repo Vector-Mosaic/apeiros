@@ -291,8 +291,159 @@ class RootRetrievalTests(unittest.TestCase):
         self.goal_thread_id = f"goal-thread:{name}"
         return self._start()
 
+    def _exercise_selected_checkpoint_sections(self, epoch, checkpoint_id):
+        fields = ("transitive_owner_refs", "causal_pointers", "unresolved_pointers", "pending_capture_locators")
+        forbidden = AssertionError("selected checkpoint query reconstructed unrelated recovery history")
+        with self.store.direct_recovery_read_scope():
+            checkpoint = self.store.read_continuation_checkpoint(checkpoint_id=checkpoint_id)
+            expected = deep_thaw(self.store.materialize_continuation_checkpoint_sections(
+                checkpoint, recovery_facts=self.store.read_direct_recovery_facts(
+                    cut_project_commit=int(checkpoint["project_commit_no"])),
+            ))
+            # Compare the entire four-section value under the same held cut,
+            # not just counts that could hide a membership or ordering change.
+            with mock.patch.object(self.store, "read_direct_recovery_facts", side_effect=forbidden):
+                selected = deep_thaw(self.store.read_continuation_checkpoint_sections(checkpoint, sections=fields))
+            self.assertEqual(selected, expected)
+        with (
+            mock.patch.object(self.store, "read_direct_recovery_facts", side_effect=forbidden),
+            mock.patch.object(self.store, "materialize_continuation_checkpoint_sections", side_effect=forbidden),
+            mock.patch.object(store_module, "_validated_journal_index", side_effect=forbidden),
+        ):
+            summary = self._query(epoch, "checkpoint", checkpoint_id=checkpoint_id, section="summary")
+            self.assertEqual(summary["items"][0]["counts"], {name: len(expected[name]) for name in fields})
+            with self.store.direct_recovery_read_scope():
+                for section in fields:
+                    selected = deep_thaw(self.store.read_continuation_checkpoint_sections(
+                        checkpoint, sections=(section,),
+                    ))
+                    self.assertEqual(selected, {section: expected[section]})
+            # Reading one directly stored/derived section must not enumerate
+            # either the graph or unrelated pending Capture metadata.
+            with (
+                mock.patch("research_core.mission_executive._owner_closure", side_effect=forbidden),
+                mock.patch("research_core.owner_content_access.query_capture_descriptor_page", side_effect=forbidden),
+            ):
+                for section in ("causal_pointers", "unresolved_pointers"):
+                    self._query(epoch, "checkpoint", checkpoint_id=checkpoint_id, section=section)
+            with mock.patch("research_core.owner_content_access.query_capture_descriptor_page", side_effect=forbidden):
+                self._query(epoch, "checkpoint", checkpoint_id=checkpoint_id, section="transitive_owner_refs")
+            with mock.patch("research_core.mission_executive._owner_closure", side_effect=forbidden):
+                self._query(epoch, "checkpoint", checkpoint_id=checkpoint_id, section="pending_capture_locators")
+        with self.store.direct_recovery_read_scope(), self.assertRaises(WorkspaceIntegrityError):
+            self.store.read_continuation_checkpoint_sections(
+                {**deep_thaw(checkpoint), "project_commit_no": int(checkpoint["project_commit_no"]) + 1},
+                sections=("unresolved_pointers",),
+            )
+        strategy_ref = checkpoint["document"]["strategy_root"]
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            original = connection.execute("SELECT payload_json FROM strategy_revision WHERE object_id=? AND revision=?",
+                (strategy_ref["identity"], strategy_ref["revision"])).fetchone()[0]
+            connection.execute("UPDATE strategy_revision SET payload_json='{}' WHERE object_id=? AND revision=?",
+                (strategy_ref["identity"], strategy_ref["revision"]))
+            connection.commit()
+        try:
+            corrupted = self.interface.execute_semantic_operation(self._request(RETRIEVE, {
+                "mode": "checkpoint", "purpose": "Keep selected-source corruption visible, never return a partial count.",
+                "checkpoint_id": checkpoint_id, "section": "summary",
+            }), executive_epoch_id=epoch, root_query_context=self.key)
+        finally:
+            with closing(sqlite3.connect(self.store.paths.database)) as connection:
+                connection.execute("UPDATE strategy_revision SET payload_json=? WHERE object_id=? AND revision=?",
+                    (original, strategy_ref["identity"], strategy_ref["revision"]))
+                connection.commit()
+        self.assertEqual(corrupted["status"], "unavailable", corrupted)
+        return summary["items"][0]["counts"]
+
+    def _exercise_migrated_owner_inventory(self, epoch):
+        def branch(number, *, advanced=False, identity=None):
+            payload = {"branch_id": f"branch:{identity or f'branch.inventory-query.{number}'}",
+                       "question": "Which exact branch was selected at the first page?",
+                       "leverage_fingerprint": f"inventory-query-{number}",
+                       "target_hook": "Keep the original scientific selection while later work advances."}
+            if identity is not None:
+                # Advance the imported Branch without replacing its stable
+                # identity fields with the new-Branch fixture's question.
+                retained = self.store.read_branch_revision(
+                    mission_id=self.interface._mission_id, branch_id=identity,
+                )
+                for field in ("question", "leverage_fingerprint", "target_hook"):
+                    payload[field] = retained["payload"][field]
+            if advanced:
+                payload["revival_conditions"] = [{"condition": "Later revision must not replace the pinned original.", "owner_refs": []}]
+            result = self._execute(RECORD_BRANCH, payload, executive_epoch_id=epoch)
+            self.assertEqual(result["status"], "completed", result)
+
+        branch(0)
+        branch(1)
+        with self.store.direct_recovery_read_scope():
+            cut = int(self.store.read_root_retrieval_cut()["project_commit"])
+            checkpoint = retrieval_module._checkpoint(self.interface)
+            expected = list(retrieval_module._discovery(
+                self.interface, {"kinds": ["branch"]},
+                self.store.read_direct_recovery_facts(cut_project_commit=None), cut, checkpoint,
+            ))
+        forbidden = AssertionError("descriptor inventory loaded complete owners or recovery history")
+        with (
+            mock.patch.object(self.store, "read_direct_recovery_facts", side_effect=forbidden),
+            mock.patch.object(store_module, "_validated_journal_index", side_effect=forbidden),
+            mock.patch.object(self.interface, "_read_recovery_owner_revision", side_effect=forbidden),
+        ):
+            page = self._query(epoch, "inventory", kinds=["branch"], page_size=1)
+        self.assertIsNotNone(page["next_cursor"])
+        observed = list(page["items"])
+        original_cursor = page["next_cursor"]
+        branch(1, advanced=True)
+        branch("retained", advanced=True, identity="branch.recovery")
+        branch(2)
+        iterations = 0
+        while page["next_cursor"] is not None:
+            fresh = MissionInterface(store=self.store, cas=EvidenceCAS(self.store.paths),
+                expected_mission_id=self.interface._mission_id, canonical_snapshot=self.canonical)
+            with (
+                mock.patch.object(self.store, "read_direct_recovery_facts", side_effect=forbidden),
+                mock.patch.object(fresh, "_read_recovery_owner_revision", side_effect=forbidden),
+            ):
+                page = self._query(epoch, "inventory", service=fresh, kinds=["branch"],
+                    purpose="Continue exactly the earlier branch selection.", page_size=2, cursor=page["next_cursor"])
+            observed.extend(page["items"])
+            iterations += 1
+            self.assertLess(iterations, 20)
+        self.assertEqual(observed, expected)
+        self.assertIn("branch:branch.inventory-query.1@1", {item["id"] for item in observed})
+        self.assertIn("branch:branch.recovery@2", {item["id"] for item in observed})
+        self.assertNotIn("branch:branch.inventory-query.2@1", {item["id"] for item in observed})
+        changed_filter = self.interface.execute_semantic_operation(self._request(RETRIEVE, {
+            "mode": "inventory", "purpose": "Cannot reuse a branch cursor for another source selection.",
+            "kinds": ["candidate"], "page_size": 2, "cursor": original_cursor,
+        }), executive_epoch_id=epoch, root_query_context=self.key)
+        self.assertNotEqual(changed_filter["status"], "completed")
+
+        # A mixed collection still emits every selected owner before Capture
+        # custody descriptors, including when its phase boundary is a page edge.
+        expected_owners = self._query(epoch, "inventory", kinds=["branch"], page_size=100)["items"]
+        expected_captures = self._query(epoch, "captures", page_size=100)["items"]
+        mixed = self._query(epoch, "inventory", kinds=["branch", "capture"], page_size=1)
+        mixed_items = list(mixed["items"])
+        iterations = 0
+        while mixed["next_cursor"] is not None:
+            mixed = self._query(epoch, "inventory", kinds=["branch", "capture"], page_size=2,
+                cursor=mixed["next_cursor"])
+            mixed_items.extend(mixed["items"])
+            iterations += 1
+            self.assertLess(iterations, 20)
+        self.assertEqual(mixed_items, [*expected_owners, *expected_captures])
+        with mock.patch.object(self.store, "read_owner_content_inventory_page",
+                               side_effect=WorkspaceIntegrityError("selected inventory binding changed")):
+            failed = self.interface.execute_semantic_operation(self._request(RETRIEVE, {
+                "mode": "inventory", "purpose": "Do not convert index corruption into an empty inventory.",
+                "kinds": ["branch"],
+            }), executive_epoch_id=epoch, root_query_context=self.key)
+        self.assertEqual(failed["status"], "unavailable", failed)
+
     def _exercise_migrated_capture_inventory_without_recovery_scan(self):
         from test_workspace_schema12_migration import Schema12MigrationTests
+        import test_workspace_recovery as recovery_fixtures
         from research_core.workspace_recovery import import_portable_backup_to_staging, _remove_tree
         from research_core import owner_content_access as content_access
         from research_core.mission_evidence import RawCaptureArtifactInput, prepare_raw_capture, commit_raw_capture
@@ -307,6 +458,10 @@ class RootRetrievalTests(unittest.TestCase):
             expected_root_digest=str(metadata["current_root_digest"]),
             expected_canonical_authority_digest=source.authority_digest)
         try:
+            # This head really predates index introduction. Advance it once in
+            # root5, then again only after an indexed first page below; the
+            # continued query must retain this migrated revision, not the new head.
+            source.advance_live_branch(lease, source.epoch_id)
             # A real non-head root5 Strategy origin has no root6 per-row
             # commitment. Retain it through the ordinary migration/bootstrap;
             # a newly authored schema12 row would not expose this regression.
@@ -337,7 +492,20 @@ class RootRetrievalTests(unittest.TestCase):
                                lease=lease, actor="test.indexed-retained-capture")
         finally:
             source.release_writer(lease)
-        lease, first_checkpoint = source.complete_checkpoint_and_keep_writer()
+        # Select the current compact checkpoint format before index introduction.
+        # This is a real root5 checkpoint committed by its ordinary Store owner,
+        # not a fabricated pre-index flag on a schema12 fixture.
+        prepare_checkpoint = recovery_fixtures.prepare_direct_continuation_checkpoint
+
+        def compact_checkpoint(**arguments):
+            arguments.pop("resolver")
+            return prepare_checkpoint(**{**arguments, "schema_version": 2})
+
+        with mock.patch.object(recovery_fixtures, "prepare_direct_continuation_checkpoint",
+                               side_effect=compact_checkpoint):
+            lease, first_checkpoint = source.complete_checkpoint_and_keep_writer()
+        self.assertEqual(first_checkpoint.document["schema_version"], 2)
+        self.assertEqual(source.store.read_metadata()["root_digest_version"], 5)
         source.release_writer(lease)
         root6 = migration._migrate(source.create_backup("capture-query-root5"),
                                    target=10, label="capture-query-root6")
@@ -381,6 +549,24 @@ class RootRetrievalTests(unittest.TestCase):
         checkpoint = self._execute(CHECKPOINT, {}, executive_epoch_id=middle)
         self.assertEqual(checkpoint["status"], "completed", checkpoint)
         active = self._successor("indexed-current")
+        checkpoint_counts = self._exercise_selected_checkpoint_sections(active, checkpoint["result"]["checkpoint_id"])
+        with self.store.direct_recovery_read_scope():
+            pre_index = self.store.read_continuation_checkpoint(checkpoint_id=first_checkpoint.document["checkpoint_id"])
+            self.assertEqual(self.store.read_observation_cut(
+                cut_project_commit=int(pre_index["project_commit_no"]),
+            )["route"], "owner_content_index_not_introduced_at_cut")
+            old_sections = deep_thaw(self.store.materialize_continuation_checkpoint_sections(
+                pre_index, recovery_facts=self.store.read_direct_recovery_facts(
+                    cut_project_commit=int(pre_index["project_commit_no"])),
+            ))
+            with mock.patch.object(self.store, "materialize_continuation_checkpoint_sections",
+                                   wraps=self.store.materialize_continuation_checkpoint_sections) as fallback:
+                retained_sections = deep_thaw(self.store.read_continuation_checkpoint_sections(
+                    pre_index, sections=tuple(old_sections),
+                ))
+            self.assertEqual(retained_sections, old_sections)
+            self.assertEqual(fallback.call_count, 1)
+        self._exercise_migrated_owner_inventory(active)
         with closing(sqlite3.connect(self.store.paths.database)) as connection:
             inherited_origin = connection.execute(
                 "SELECT project_commit_no, changed_head_rows_json FROM transition_journal "
@@ -472,6 +658,18 @@ class RootRetrievalTests(unittest.TestCase):
         self.assertIn(late, {item["id"] for item in refreshed["items"]})
         self.assertNotIn(expected[-1], {item["id"] for item in refreshed["items"]})
 
+        covered_before_checkpoint = self._execute(INTERPRET_MATERIAL, {
+            "judgment": "reviewed_no_current_semantic_delta", "annotation_id": "capture-annotation:checkpoint-count-covered",
+            "captured_material_id": old_output, "artifact_ordinal": 0,
+            "exact_scope": "Complete pre-checkpoint fixture artifact.", "coverage": "complete_artifact", "lifecycle": "active",
+        }, executive_epoch_id=active)
+        self.assertEqual(covered_before_checkpoint["status"], "completed", covered_before_checkpoint)
+        with mock.patch.object(self.store, "read_direct_recovery_facts",
+                               side_effect=AssertionError("Historical checkpoint summary rebuilt recovery facts")):
+            historical_summary = self._query(active, "checkpoint", section="summary",
+                checkpoint_id=checkpoint["result"]["checkpoint_id"])
+        self.assertEqual(historical_summary["items"][0]["counts"], checkpoint_counts)
+
         # A later terminal must not leak backwards into an earlier source cut.
         with self.store.direct_recovery_read_scope():
             cut = int(self.store.read_root_retrieval_cut()["project_commit"])
@@ -552,6 +750,10 @@ class RootRetrievalTests(unittest.TestCase):
             self.assertLess(count, 10)
         self.assertEqual(observed, expected)
         self.assertEqual(result["completeness"], "exhausted")
+        checkpoint = self._execute(CHECKPOINT, {}, executive_epoch_id=epoch)
+        self.assertEqual(checkpoint["status"], "completed", checkpoint)
+        successor = self._successor("selected-checkpoint-sections")
+        self._exercise_selected_checkpoint_sections(successor, checkpoint["result"]["checkpoint_id"])
 
     def test_history_numeric_revision_pages_keep_cut_without_checkpoint_replay(self):
         epoch = self._start()
