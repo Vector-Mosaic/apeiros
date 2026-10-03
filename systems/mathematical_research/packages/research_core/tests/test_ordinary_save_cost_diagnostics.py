@@ -1,8 +1,9 @@
 """Focused ordinary-save diagnosis on disposable RH staging state.
 
-Real facade, Store, CAS and index paths; no production data, provider, checkpoint,
-full audit or growth population. Timings diagnose this fixture, not production's
-historical latency. Importing helper modules does not discover their test suites.
+Real facade, Store, CAS and index paths; no production data, provider or checkpoint.
+The selectable index matrix uses bounded synthetic populations and source/graph
+oracles outside measured updates. Timings do not establish production latency.
+Importing helper modules does not discover their test suites.
 """
 from __future__ import annotations
 
@@ -43,6 +44,7 @@ from research_core.json_support import canonical_json_bytes
 from research_core.mission_evidence import read_evidence_meaning, read_raw_capture_artifact
 from research_core.operation_timing import capture_operation_timing
 from research_core.owner_content_projection import PROFILE_SHA256, PROJECTION_FIELDS
+from research_core.owner_content_storage import page_reference_count
 
 
 def _legacy_json_compatible(value):
@@ -185,6 +187,191 @@ class _Spans:
         return {label: {key: round(value, 9) if isinstance(value, float) else value
                         for key, value in row.items()}
                 for label, row in sorted(self.rows.items())}
+
+
+class _IndexSaveProbe:
+    """Test-local attribution; never changes a writer input or cache decision."""
+
+    def __init__(self, engine):
+        self.engine = engine
+        self.phase, self.role, self.encoding_site = "update", "other", "other"
+        self.profile_value = None
+        self.last_membership = None
+        self.last_lifetime = None
+        self.counts = defaultdict(Counter)
+        self.loads = defaultdict(Counter)
+        self.encoding = defaultdict(Counter)
+        self.spans = _Spans()
+
+    def tree_role(self, scope):
+        if scope == self.engine._ROOT:
+            return "manifest"
+        if scope == ():
+            return "ordinary_directory"
+        for name in ("events", "current", "heads", "occurrences"):
+            if scope == self.engine._scope(name):
+                return name
+        return "field_map" if scope[:1] == ("occurrence-field-map",) else "other"
+
+    @contextmanager
+    def state(self, **changes):
+        previous = {name: getattr(self, name) for name in changes}
+        for name, value in changes.items():
+            setattr(self, name, value)
+        try:
+            yield
+        finally:
+            for name, value in previous.items():
+                setattr(self, name, value)
+
+    @staticmethod
+    def membership(value):
+        # Classify ONLY this closed builtin shape; arbitrary domain mappings
+        # are not equivalent merely because Python mapping equality says so.
+        if type(value) is dict and set(value) == {"inline"}:
+            inner = value["inline"]
+            if type(inner) is dict and set(inner) == {"present"} and type(inner["present"]) is bool:
+                return int(inner["present"])
+        return None
+
+    @contextmanager
+    def installed(self):
+        engine, packed = self.engine, self.engine.packed
+        original = {name: getattr(engine, name) for name in (
+            "_get_many", "_edit", "_node", "_pack", "_compact_profile", "_compact_payload",
+            "_write", "_mutate_leaf_entries", "replace_live_root", "_object_references")}
+        load, lifetime, stored_bytes = packed._load_record, packed._lifetime_row, packed._stored_bytes
+        encode = index_fixture.pages_module.canonical_json_bytes
+
+        def many(root, scope, keys):
+            outer = scope == engine._scope("events") and self.phase != "event_preimages"
+            if not outer:
+                return original["_get_many"](root, scope, keys)
+            self.counts["event_keys"]["target_keys"] += len(keys)
+            with self.state(phase="event_preimages"), self.spans.span("event_preimages"):
+                return original["_get_many"](root, scope, keys)
+
+        def edit(root, scope, changes):
+            role = self.tree_role(scope)
+            self.counts[role]["submitted_changes"] += len(changes)
+            if role == "events":
+                self.counts["event_keys"]["changed_keys"] += len(changes)
+            with self.state(phase="event_edit" if role == "events" else self.phase, role=role):
+                return original["_edit"](root, scope, changes)
+
+        def node(root, scope, *, children=True):
+            self.counts[self.phase]["node_calls"] += 1
+            return original["_node"](root, scope, children=children)
+
+        def loaded(digest, kind):
+            result = load(digest, kind)
+            self.loads[self.phase][digest] += 1
+            self.counts[self.phase]["authenticated_bytes"] += result[1]
+            return result
+
+        def decoded(value):
+            result = stored_bytes(value)
+            self.counts[self.phase]["decoded_bytes"] += len(result)
+            self.counts[self.phase]["decode_calls"] += 1
+            return result
+
+        def lifetime_row(digest):
+            result = lifetime(digest)
+            self.last_lifetime = (digest, page_reference_count(result[1]))
+            self.counts["lifetime"]["row_acquisitions"] += 1
+            return result
+
+        def references(digest, kind):
+            assert self.last_lifetime is not None and self.last_lifetime[0] == digest
+            direction = "lifetime_activate" if self.last_lifetime[1] == 0 else "lifetime_release"
+            # In this ordinary update, only zero-count activation and count-one
+            # release visit edges. A shared live reference changes its count only.
+            assert self.last_lifetime[1] in (0, 1)
+            self.counts[direction]["edge_visits"] += 1
+            with self.state(phase=direction), self.spans.span(direction):
+                result = original["_object_references"](digest, kind)
+            self.counts[direction]["outgoing_edges"] += len(result)
+            return result
+
+        def retired(old, new):
+            with self.state(phase="lifetime"), self.spans.span("lifetime"):
+                return original["replace_live_root"](old, new)
+
+        def mutate(entries, changes):
+            result = original["_mutate_leaf_entries"](entries, changes)
+            # These fixtures contain builtin source-derived JSON. Comparison
+            # is diagnostic only and cannot influence the writer's result.
+            before = {tuple(item["key"]): item["value"] for item in entries}
+            after = {tuple(item["key"]): item["value"] for item in result}
+            changed = {key for key in before.keys() | after.keys() if before.get(key) != after.get(key)}
+            row = self.counts[self.role + "_mutated_leaves"]
+            row["calls"] += 1
+            row["input_rows"] += len(entries)
+            row["changed_existing_rows"] += len(changed & before.keys())
+            row["unchanged_existing_rows"] += len(before.keys() - changed)
+            row["added_rows"] += len(after.keys() - before.keys())
+            row["same_contents_calls"] += int(not changed)
+            return result
+
+        def pack(scope, kind, items):
+            role = self.tree_role(scope) + ("_leaf" if kind == "range-cell" else "_branch")
+            row = self.counts[role]
+            row["pack_calls"] += 1
+            row["packed_input_rows"] += len(items)
+            with self.state(role=role, last_membership=None), self.spans.span("pack"):
+                result = original["_pack"](scope, kind, items)
+            row["candidate_output_pages"] += len(result)
+            return result
+
+        def profile(kind, item, *, previous_key_lengths=None):
+            with self.state(encoding_site="row_profile", profile_value=item.get("value")):
+                return original["_compact_profile"](kind, item, previous_key_lengths=previous_key_lengths)
+
+        def payload(kind, items, *, prepared=None):
+            with self.state(encoding_site="final_payload"):
+                return original["_compact_payload"](kind, items, prepared=prepared)
+
+        def write(kind, references=(), **payload):
+            with self.state(encoding_site="full_body"):
+                return original["_write"](kind, references, **payload)
+
+        def encoded(value):
+            site = self.encoding_site
+            if site == "row_profile":
+                site = "leaf_value_width" if value is self.profile_value else "key_or_child_width"
+            row = self.encoding[self.role + "_" + site]
+            started = time.perf_counter()
+            result = encode(value)
+            row["wall_seconds"] += time.perf_counter() - started
+            row["calls"] += 1
+            row["encoded_bytes"] += len(result)
+            if site == "leaf_value_width":
+                member = self.membership(value)
+                if member is not None:
+                    row["closed_membership_calls"] += 1
+                    row["same_previous_membership"] += int(member == self.last_membership)
+                self.last_membership = member
+            return result
+
+        replacements = {"_get_many": many, "_edit": edit, "_node": node, "_pack": pack,
+            "_compact_profile": profile, "_compact_payload": payload, "_write": write,
+            "_mutate_leaf_entries": mutate, "replace_live_root": retired, "_object_references": references}
+        with ExitStack() as patches:
+            for name, replacement in replacements.items():
+                patches.enter_context(mock.patch.object(engine, name, new=replacement))
+            for name, replacement in (("_load_record", loaded), ("_lifetime_row", lifetime_row), ("_stored_bytes", decoded)):
+                patches.enter_context(mock.patch.object(packed, name, new=replacement))
+            patches.enter_context(mock.patch.object(index_fixture.pages_module, "canonical_json_bytes", new=encoded))
+            yield
+
+    def summary(self):
+        shared = self.loads["event_preimages"].keys() & self.loads["event_edit"].keys()
+        return {"counts": {name: dict(row) for name, row in self.counts.items()},
+            "encoding": {name: dict(row) for name, row in self.encoding.items()},
+            "loads": {name: {"calls": sum(row.values()), "unique_digests": len(row),
+                              "repeat_calls": sum(row.values()) - len(row)} for name, row in self.loads.items()},
+            "event_edit_reloads": sum(self.loads["event_edit"][digest] for digest in shared),
+            "spans": self.spans.summary()}
 
 
 class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
@@ -599,5 +786,190 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
             return {**measurements, "existing_sources": len(sources),
                 "new_content_utf8_bytes": len(addition.fields["root"]["content"].encode("utf-8")),
                 "exact_root_and_rows_equal": 1, "rollback_preserved": 1, "obsolete_root_reclaimed": 1}
+        finally:
+            connection.close()
+
+    def test_index_save_baseline_costs(self):
+        self._index_save_workload(owner_count=64, revisions=(8,), marker="RH_INDEX_SAVE_BASELINE_COST")
+
+    def test_index_save_breadth_costs(self):
+        self._index_save_workload(owner_count=256, revisions=(8,), marker="RH_INDEX_SAVE_BREADTH_COST")
+
+    def test_index_save_revision_depth_costs(self):
+        self._index_save_workload(owner_count=64, revisions=(2, 4, 6, 8), marker="RH_INDEX_SAVE_REVISION_DEPTH_COST")
+
+    @staticmethod
+    def _workload_unit(ordinal):
+        return (f"Synthetic finite branch {ordinal}: preserve assumptions, counterexamples, "
+                "exact identities, Unicode Straße and independent source qualifications. ")
+
+    @classmethod
+    def _workload_text(cls, ordinal, size):
+        unit = cls._workload_unit(ordinal)
+        return (unit * (size // len(unit) + 1))[:size]
+
+    @staticmethod
+    def _workload_source(ordinal, revision, text):
+        identity = f"context.save-matrix.{ordinal}"
+        document = {"account": text}
+        fields = {variant: {field: text if field == "content" else identity if field == "id" else ""
+                            for field in PROJECTION_FIELDS[variant]["context"]}
+                  for variant in ("root", "delegated")}
+        commit = revision * 1000 + ordinal + 1
+        return owner_content_access.SourceProjection("project.rh", "mission.save-matrix", "context",
+            identity, revision, hashlib.sha256(canonical_json_bytes(document)).hexdigest(), commit,
+            document, fields, selected_at_commit=commit)
+
+    def _assert_workload_graph(self, index, rows):
+        # Independently derive incoming edge counts from the resulting graph,
+        # not from the lifetime transition's decisions. This reuses the codec;
+        # it is not an independent implementation of page authentication.
+        root = index.descriptor["root"]["digest"]
+        expected, visited, pending = Counter({root: 1}), set(), [root]
+        with index.operation():
+            while pending:
+                digest = pending.pop()
+                if digest in visited:
+                    continue
+                visited.add(digest)
+                kind, _stored = index._engine.packed._lifetime_row(digest)
+                references = index._engine._object_references(digest, kind)
+                expected.update(references)
+                pending.extend(references)
+        self.assertEqual({row[0] for row in rows}, visited)
+        self.assertEqual({digest: page_reference_count(stored) for digest, _kind, stored in rows}, dict(expected))
+
+    def _assert_workload_queries(self, index, inventory):
+        # Literal source-text oracle, independent of indexed gram derivation.
+        for selected in ("current_at_cut", "retained_history"):
+            for variant in ("root", "delegated"):
+                for query in ("finite branch 0:", "Straße", "assumptioΩs", "not-in-this-synthetic-source"):
+                    expected = sorted((source.kind, source.identity, source.revision)
+                        for selection, source in inventory if selection == selected
+                        and query.casefold() in source.fields[variant]["content"].casefold())
+                    found = tuple(index.search_field(directory_prefix=("lexical", "project.rh", "mission.save-matrix",
+                        selected, variant, "context", "content"), query=query))
+                    self.assertEqual([posting.key for posting in found], expected)
+
+    def _index_save_workload(self, *, owner_count, revisions, marker):
+        """One fixed population; three actual deltas from the identical root."""
+        self.assertIn((owner_count, revisions), ((64, (8,)), (256, (8,)), (64, (2, 4, 6, 8))))
+        sources = []
+        for ordinal in range(owner_count):
+            current_text = self._workload_text(ordinal, 1842 if ordinal == 0 else 192)
+            for revision in revisions:
+                text = current_text if revision == 8 else current_text + f" Earlier correction stage {revision}."
+                sources.append(self._workload_source(ordinal, revision, text))
+        inventory = tuple((selection, source) for source in sources
+                          for selection in (("retained_history", "current_at_cut") if source.revision == 8
+                                            else ("retained_history",)))
+        previous = next(source for source in sources if source.identity == "context.save-matrix.0" and source.revision == 8)
+        original_text = previous.fields["root"]["content"]
+        edits = {
+            "new_owner": self._workload_source(512, 9, self._workload_text(512, 1842)),
+            "positions_only": self._workload_source(0, 9, self._workload_unit(0) + original_text),
+            "tiny_gram_change": self._workload_source(0, 9, original_text.replace("assumptions", "assumptioΩs", 1)),
+        }
+        def grams(source):
+            return {field: values for field, _length, values in
+                    owner_content_index._field_gram_positions(source.fields["root"])}
+        before, shifted, tiny = (grams(source) for source in (previous, edits["positions_only"], edits["tiny_gram_change"]))
+        self.assertEqual({field: set(values) for field, values in before.items()},
+                         {field: set(values) for field, values in shifted.items()})
+        self.assertNotEqual(before["content"], shifted["content"])
+        self.assertGreater(len(before["content"].keys() ^ tiny["content"].keys()), 0)
+        # Latest revision, commit, identity, input document and projection are
+        # fixed across selectable populations, not merely equal text lengths.
+        connection = sqlite3.connect(":memory:")
+        try:
+            connection.execute("CREATE TABLE owner_content_index_node (node_digest TEXT PRIMARY KEY,node_kind TEXT,node_json TEXT)")
+            def view(descriptor=None):
+                return owner_content_index.OwnerContentIndex(connection, PROFILE_SHA256, descriptor,
+                    compressed_storage=True, current_root_storage=True)
+            def rows():
+                return connection.execute("SELECT node_digest,node_kind,node_json FROM owner_content_index_node ORDER BY node_digest").fetchall()
+            connection.execute("BEGIN")
+            original = view().bootstrap(inventory)
+            connection.commit()
+            original_rows = rows()
+            records = []
+            for label, addition in edits.items():
+                replacement = label != "new_owner"
+                delta = owner_content_access.OwnerContentDelta(removed_current=(previous,) if replacement else (),
+                    added_current=(addition,), added_retained=(addition,))
+                expected_inventory = tuple((selection, source) for selection, source in inventory
+                    if not (replacement and selection == "current_at_cut" and source is previous)) + (
+                    ("retained_history", addition), ("current_at_cut", addition))
+                connection.execute("BEGIN")
+                index = view(original)
+                probe, profiler = _IndexSaveProbe(index._engine), cProfile.Profile()
+                reads_before = index.node_reads
+                with probe.installed(), capture_operation_timing() as timings:
+                    wall, cpu = time.perf_counter(), time.process_time()
+                    with profiler:
+                        after = index.apply_delta(delta)
+                    elapsed, cpu_elapsed = time.perf_counter() - wall, time.process_time() - cpu
+                observed_rows = rows()
+                work = probe.summary()
+                self.assertEqual(sum(row["calls"] for row in work["loads"].values()), index.node_reads - reads_before)
+                self.assertLessEqual(work["counts"]["event_keys"].get("changed_keys", 0),
+                                     work["counts"]["event_keys"]["target_keys"])
+                if label == "positions_only":
+                    self.assertEqual(work["counts"]["event_keys"].get("changed_keys", 0), 0)
+                    self.assertEqual(work["counts"].get("current", {}).get("submitted_changes", 0), 0)
+                self.assertNotEqual(after, original)
+                self.assertNotIn(original["root"]["digest"], {row[0] for row in observed_rows})
+                # Oracles run after all measurement hooks are removed, on a
+                # fresh view. They cannot warm the measured update's cache.
+                oracle = view(after)
+                audited_memberships = oracle.audit_sources(expected_inventory)
+                self.assertGreater(audited_memberships, 0)
+                self._assert_workload_graph(oracle, observed_rows)
+                self._assert_workload_queries(oracle, expected_inventory)
+                connection.rollback()
+                self.assertEqual(rows(), original_rows)
+                # Frozen pre-reuse packing arithmetic supplies a physical-byte
+                # control on the same exact root/delta. This is not a bootstrap
+                # root comparison, and its unprofiled duration is not compared
+                # with the instrumented arm's elapsed time.
+                connection.execute("BEGIN")
+                control = view(original)
+                def full_profile(kind, item, *, previous_key_lengths=None):
+                    return index_fixture._full_key_compact_profile(control._engine, kind, item)
+                with mock.patch.object(control._engine, "_compact_profile", new=full_profile):
+                    control_after = control.apply_delta(delta)
+                self.assertEqual(control_after, after)
+                self.assertEqual(rows(), observed_rows)
+                connection.rollback()
+                self.assertEqual(rows(), original_rows)
+                self.assertTrue(all(value["failed_calls"] == 0 for value in timings.snapshot().values()))
+                records.append({label: {"fixture": {"owner_count": owner_count, "revisions_per_owner": len(revisions),
+                        "retained_sources": len(sources), "latest_revision": 8, "incoming_revision": 9,
+                        "incoming_content_utf8_bytes": len(addition.fields["root"]["content"].encode("utf-8")),
+                        "incoming_projection_utf8_bytes": len(canonical_json_bytes(asdict(addition))),
+                        "changed_content_grams": (len(before["content"].keys() ^ grams(addition)["content"].keys())
+                                                  if replacement else len(grams(addition)["content"]))},
+                    "wall_seconds": elapsed, "cpu_seconds": cpu_elapsed,
+                    "page_loads": index.node_reads - reads_before, "pages_written": index.nodes_written,
+                    "cache_items_limit": index._engine.cache_items_limit, "cache_bytes_limit": index._engine.cache_bytes_limit,
+                    "peak_cache_items": index._engine.peak_cache_items, "peak_cache_bytes": index._engine.peak_cache_bytes,
+                    "owner_stage_timings": timings.snapshot(), "function_profile": _profile_numeric(profiler),
+                    "work": work, "audited_memberships": audited_memberships,
+                    "exact_root_and_rows_equal": 1, "rollback_preserved": 1,
+                    "reachable_pages_and_counts_exact": 1, "literal_queries_equal": 1,
+                    "obsolete_root_reclaimed": 1}})
+            print(marker + "=" + json.dumps({"measurements": records, "limits": [
+                "Fixed synthetic source populations; not restored production data or a production speedup claim.",
+                "One profiled actual index write per delta; fresh index view and exact transaction rollback to the same root.",
+                "Owner breadth and retained revisions vary separately; all populations use identical incoming source/projection bytes.",
+                "Setup, complete source-derived audit, graph/count/query oracles and frozen packing control are outside measured writes.",
+                "Instrumentation adds overhead; nested stages and callsite encoding times overlap and must not be summed.",
+                "Reference packing control establishes bytes/roots, not a matched elapsed-time improvement.",
+                "Production page/cache settings retained; no cache enlargement, schema/layout change or additional retained index roots.",
+                "Successful cold loads are separate from warm node calls and lifetime count acquisitions; zero-crossing direction is explicit.",
+                "Packed rows/candidate pages are work counts, not distinct scientific contributions or newly persisted pages.",
+                "No Host queue, provider, Python startup or production filesystem latency is represented by the in-memory SQLite fixture.",
+                "No algorithm optimization is implemented by these measurements; they choose a subsequent matched repair.",
+            ]}, sort_keys=True), flush=True)
         finally:
             connection.close()

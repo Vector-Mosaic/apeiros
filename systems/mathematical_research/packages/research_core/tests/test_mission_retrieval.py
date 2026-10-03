@@ -807,6 +807,266 @@ class RootRetrievalTests(unittest.TestCase):
         with mock.patch.object(self.store, "read_continuation_checkpoint", wraps=self.store.read_continuation_checkpoint) as checkpoint_read:
             self._query(epoch, "changes_since_checkpoint")
             checkpoint_read.assert_called_once()
+        self._exercise_connected_scientific_progression(epoch)
+
+    def _exercise_connected_scientific_progression(self, epoch):
+        """A literal scientific oracle, not a second call to the reader under test.
+
+        The fixture's finite claim, failed extrapolation and corrections are
+        authored below before discovery. Store writers establish ordinary
+        provenance; neither the index nor its projector generates expectations.
+        This verifies delivery and distinctions, not mathematical/model judgment.
+        """
+        statements = (
+            "Checked finite cases n=1,2,3 satisfy |R_n| ≤ nδ.",
+            "The three finite cases survive; extrapolation to a uniform bound is unsupported.",
+            "Case n=3 is withdrawn after a correction; only n=1,2 remain checked.",
+        )
+        scopes = ("The three named finite cases only.", "The same finite cases, not the uniform extension.",
+                  "Only the two remaining finite cases.")
+        limitations = (
+            ["The constant depends on n.", "The endpoint boundary term remains unproved."],
+            ["The nδ estimate cannot supply a constant independent of n.", "The endpoint boundary term remains unproved."],
+            ["The third case is no longer supported.", "A uniform endpoint estimate remains open."],
+        )
+        non_inferences = ["No bound independent of n follows.", "No RH conclusion follows."]
+        original_bytes = "Finite worksheet: n=1,2,3; δ>0.\nOnly these cases were checked. 😀"
+        pending_text = {
+            "progression-a": "Worker proposes an endpoint cancellation. It is not reviewed or proved.",
+            "progression-b": "Worker flags the n-dependent constant; the uniform extension still needs an argument.",
+            "progression-late": "Late failed-epoch output: try a new endpoint estimate; this is an unreviewed proposal.",
+        }
+        old_root = self.goal_thread_id
+
+        def capture(name, text, *, origin_epoch=epoch, root=old_root):
+            result = self.interface.capture_native_material_observation({
+                "observationId": f"observation:{name}", "materialKind": "output", "content": text,
+                "rootThreadId": root, "parentThreadId": root, "childThreadId": f"child:{name}",
+            }, executive_epoch_id=origin_epoch)
+            return str(result["material_id"])
+
+        worksheet = capture("progression-worksheet", original_bytes)
+        worksheet_id = worksheet.removeprefix("capture:")
+        worksheet_handle = f"capture-artifact:{worksheet_id}#0"
+
+        def publish(active, index, previous=None):
+            record = prepare_evidence_meaning(
+                authority=self.interface._direct_epoch_authority(active), evidence_id="evidence.progression-finite",
+                statement=statements[index], exact_scope=scopes[index], strength="conditional", semantic_role="result",
+                authority_basis="Fixture executive interpretation, not independent verification.",
+                sources=(CaptureScope(worksheet_id, 0, "The complete finite worksheet; no uniform argument."),),
+                limitations=limitations[index], non_inferences=non_inferences,
+                expected_head_revision=None if previous is None else previous.revision,
+                expected_head_payload_digest=None if previous is None else previous.payload_digest,
+            )
+            commit_evidence_meaning(self.store, record=record, lease=self.interface._writer_lease(),
+                                    actor="connected-progression-fixture")
+            self.assertEqual(record.revision, index + 1)
+            return record
+
+        comparisons = (
+            "Retain the finite benchmark and investigate whether its n-dependent bound can be made uniform.",
+            "Keep the finite benchmark, reject the unsupported extrapolation, and work on the missing endpoint estimate.",
+            "Withdraw the third case, preserve the first two, and reassess the endpoint approach before using it.",
+        )
+        consequences = ("The finite benchmark is a starting point, not a uniform result.",
+                        "The correction changes the next work; no repetition of the finite worksheet is needed.",
+                        "A later correction narrows the retained finite support.")
+
+        def strategy(active, index):
+            result = self._execute(RECORD_STRATEGY, {
+                "mission_continuation": "continue", "integrated_comparison": comparisons[index],
+                "causal_inputs": [{"source": {"id": "evidence:evidence.progression-finite", "revision": index + 1},
+                                   "decision_consequence": consequences[index]}],
+                "context_treatment": ([] if index == 0 else [{
+                    "context": {"id": "context:context.progression-frontier", "revision": index},
+                    "treatment": "Use the independently retained qualifications to choose the next endpoint question.",
+                }]),
+                "reconsideration_conditions": [{"condition": "Reconsider if the exact missing endpoint estimate is proved."}],
+            }, executive_epoch_id=active)
+            self.assertEqual(result["status"], "completed", result)
+            return int(result["result"]["revision"])
+
+        first_evidence = publish(epoch, 0)
+        first_strategy_revision = strategy(epoch, 0)
+        branch = self._execute(RECORD_BRANCH, {
+            "branch_id": "branch:branch.progression-endpoint", "question": "Can the endpoint estimate be made uniform?",
+            "leverage_fingerprint": "connected-progression-endpoint", "target_hook": "Test the missing endpoint estimate.",
+            "nonclaims": ["The finite benchmark does not answer this question."],
+            "owner_refs": [{"id": "evidence:evidence.progression-finite", "revision": 1}],
+        }, executive_epoch_id=epoch)
+        self.assertEqual(branch["status"], "completed", branch)
+        early_outputs = {name: capture(name, pending_text[name]) for name in ("progression-a", "progression-b")}
+        self._fail(epoch)
+        successor = self._successor("connected-progression-corrector")
+        second_evidence = publish(successor, 1, first_evidence)
+        def treatment(evidence, account):
+            return {"question": "What remains after the extrapolation fails?", "account": account,
+                "qualifications": ["The finite benchmark does not establish a uniform endpoint estimate."],
+                "sources": [{"reference": {"kind": "evidence", "identity": evidence.evidence_id,
+                    "revision": evidence.revision, "payload_sha256": evidence.payload_digest},
+                    "selection": None, "roles": ["recognition"],
+                    "why": "The exact corrected result motivates the remaining question, not its solution.", "dependency": None}]}
+
+        context_document = {
+            "schema_version": 3, "kind": "first_class_context", "project_id": "project.rh",
+            "mission_id": "mission.1", "context_id": "context.progression-frontier",
+            "purpose": "Preserve finite-versus-uniform understanding independently of Strategy.",
+            "question": "What remains after the extrapolation fails?", "exposed_treatments": [],
+            "treatments": {"endpoint": treatment(second_evidence, comparisons[1])},
+            "known_omissions": ["No uniform endpoint estimate is established."],
+            "restricted_uses": ["Do not treat the unreviewed worker proposals as accepted support."],
+            "restrictions": ["Use only the declared finite domain."],
+            "independence_treatment": {"method": "Direct comparison of exact retained source revisions."},
+        }
+        context = self._execute(RECORD_CONTEXT, {"mode": "scientific", "exposure_required": [], "updates": [{
+            "context_id": "context:context.progression-frontier", "expected_head": None,
+            "create": context_document, "patch": None,
+        }]}, executive_epoch_id=successor)
+        self.assertEqual(context["status"], "completed", context)
+        second_strategy_revision = strategy(successor, 1)
+        self.assertEqual(second_strategy_revision, first_strategy_revision + 1)
+        checkpoint = self._execute(CHECKPOINT, {}, executive_epoch_id=successor)
+        self.assertEqual(checkpoint["status"], "completed", checkpoint)
+        checkpoint_id = checkpoint["result"]["checkpoint_id"]
+        active = self._successor("connected-progression-reader")
+        history_page = self._query(active, "history_inventory", source_families=["strategies"], page_size=1)
+        held_cut = history_page["project_commit_cut"]
+        capture_selection = {"view": "all", "pending_state": "current_pending", "capture_kinds": ["output"],
+                             "thread_ids": [f"child:{name}" for name in pending_text]}
+        capture_page = self._query(active, "captures", page_size=1, **capture_selection)
+        self.assertIsNotNone(history_page["next_cursor"])
+        self.assertIsNotNone(capture_page["next_cursor"])
+
+        # Change science, pending coverage and the old failed epoch after both
+        # first pages. Continuation must not float to any of these new facts.
+        third_evidence = publish(active, 2, second_evidence)
+        context_later = self._execute(RECORD_CONTEXT, {"mode": "scientific", "exposure_required": [], "updates": [{
+            "context_id": "context:context.progression-frontier",
+            "expected_head": deep_thaw(context["result"]["context_references"][0]), "create": None,
+            "patch": {"insert": {}, "replace": {"endpoint": treatment(third_evidence, comparisons[2])},
+                "remove": [], "exposure_add": [], "exposure_remove": [],
+                "metadata_replace": {"known_omissions": ["Case n=3 is withdrawn; no uniform endpoint estimate is established."]}},
+        }]}, executive_epoch_id=active)
+        self.assertEqual(context_later["status"], "completed", context_later)
+        third_strategy_revision = strategy(active, 2)
+        # Cover the output not returned on the first page, so the continued
+        # query must actively recover its old pending state, not reuse a body.
+        unconsumed = next(handle for handle in early_outputs.values() if handle != capture_page["items"][0]["id"])
+        covered = self._execute(INTERPRET_MATERIAL, {
+            "judgment": "reviewed_no_current_semantic_delta", "annotation_id": "capture-annotation:progression-reviewed",
+            "captured_material_id": unconsumed, "artifact_ordinal": 0,
+            "exact_scope": "Complete proposal reviewed; no established result follows.",
+            "coverage": "complete_artifact", "lifecycle": "active",
+        }, executive_epoch_id=active)
+        self.assertEqual(covered["status"], "completed", covered)
+        late = capture("progression-late", pending_text["progression-late"])
+        before_reads = deep_thaw(self.store.read_metadata())
+
+        def finish(page, mode, selection):
+            collected = list(page["items"])
+            pages = 0
+            while page["next_cursor"] is not None:
+                fresh = MissionInterface(store=self.store, cas=EvidenceCAS(self.store.paths),
+                    expected_mission_id="mission.1", canonical_snapshot=self.canonical)
+                page = self._query(active, mode, service=fresh, page_size=3,
+                    purpose="Continue the same selected scientific progression, not newer work.",
+                    cursor=page["next_cursor"], **selection)
+                if mode == "history_inventory":
+                    self.assertEqual(page["project_commit_cut"], held_cut)
+                collected.extend(page["items"])
+                pages += 1
+                self.assertLess(pages, 20)
+            self.assertEqual(len(collected), len({item["id"] for item in collected}))
+            return collected
+
+        held_history = finish(history_page, "history_inventory", {"source_families": ["strategies"]})
+        self.assertEqual([item["id"] for item in held_history],
+                         [f"strategy:strategy.theta.1@{revision}" for revision in range(1, second_strategy_revision + 1)])
+        retained_descriptor = json.loads(held_history[-1]["readable_content"])
+        self.assertEqual(retained_descriptor["content_status"], "not_requested")
+        selection = dict(retained_descriptor["read_selection"])
+        selected_mode = selection.pop("mode")
+        from_descriptor = self._query(active, selected_mode, **selection)
+        self.assertEqual(json.loads(from_descriptor["items"][0]["readable_content"])["integrated_comparison"], comparisons[1])
+        held_outputs = finish(capture_page, "captures", capture_selection)
+        self.assertEqual({item["id"] for item in held_outputs}, set(early_outputs.values()))
+        fresh_outputs = self._query(active, "captures", page_size=10, **capture_selection)["items"]
+        self.assertEqual({item["id"] for item in fresh_outputs}, (set(early_outputs.values()) - {unconsumed}) | {late})
+        for item in fresh_outputs:
+            self.assertEqual(item["origin_epoch_id"], epoch)
+            self.assertEqual(item["trust_class"], "custody_descriptor")
+        late_descriptor = next(item for item in fresh_outputs if item["id"] == late)
+        self.assertEqual(late_descriptor["late_classification"], "after_failed_terminal")
+        self.assertEqual(late_descriptor["cut_relation"], "after_latest_checkpoint")
+
+        # Expected argument and qualification fields are literals above, not
+        # produced by semantic_owner_document or another retrieval invocation.
+        evidence_ids = [f"evidence:evidence.progression-finite@{revision}" for revision in (1, 2, 3)]
+        strategy_ids = [f"strategy:strategy.theta.1@{revision}"
+                        for revision in (first_strategy_revision, second_strategy_revision, third_strategy_revision)]
+        exact = self._query(active, "history_read", ids=[*evidence_ids, *strategy_ids,
+            "context:context.progression-frontier@1", "context:context.progression-frontier@2"], include_raw_bodies=False)
+        documents = {item["id"]: json.loads(item["readable_content"]) for item in exact["items"]}
+        self.assertEqual([item["id"] for item in exact["items"]], [*evidence_ids, *strategy_ids,
+            "context:context.progression-frontier@1", "context:context.progression-frontier@2"])
+        self.assertEqual(exact["coverage"]["omissions"], [])
+        for index, evidence_id in enumerate(evidence_ids):
+            document = documents[evidence_id]
+            self.assertEqual(document["subject"]["statement"], statements[index])
+            self.assertEqual(document["exact_scope"], scopes[index])
+            self.assertEqual(document["rigor"], "conditional")
+            self.assertEqual(document["limitations"], limitations[index])
+            self.assertEqual(document["non_inferences"], non_inferences)
+            self.assertEqual(document["source_navigation"]["items"], [{"ordinal": 0, "handle": worksheet_handle,
+                "exact_scope": {"description": "The complete finite worksheet; no uniform argument."}}])
+            decision = documents[strategy_ids[index]]
+            self.assertEqual(decision["integrated_comparison"], comparisons[index])
+            self.assertEqual(decision["causal_inputs"], [{
+                "source_ref": {"id": "evidence:evidence.progression-finite", "revision": index + 1},
+                "decision_consequence": consequences[index],
+            }])
+        for revision, omission in ((1, context_document["known_omissions"]),
+                                   (2, ["Case n=3 is withdrawn; no uniform endpoint estimate is established."])):
+            document = documents[f"context:context.progression-frontier@{revision}"]
+            self.assertEqual(document["known_omissions"], omission)
+            self.assertEqual(document["restricted_uses"], context_document["restricted_uses"])
+            self.assertEqual(document["treatments"]["endpoint"]["account"], comparisons[revision])
+            self.assertEqual(document["treatments"]["endpoint"]["qualifications"],
+                             ["The finite benchmark does not establish a uniform endpoint estimate."])
+        followed = self._query(active, "history_traverse", ids=[strategy_ids[1]], relationship_kinds=["owner_reference"])
+        followed_documents = {item["id"]: json.loads(item["readable_content"]) for item in followed["items"]}
+        self.assertEqual(set(followed_documents), {evidence_ids[1], "context:context.progression-frontier@1"})
+        self.assertEqual(followed_documents[evidence_ids[1]]["subject"]["statement"], statements[1])
+        self.assertEqual(followed_documents["context:context.progression-frontier@1"]["known_omissions"],
+                         ["No uniform endpoint estimate is established."])
+        sources = self._query(active, "history_traverse", ids=[evidence_ids[1]], relationship_kinds=["capture_artifact"])
+        self.assertEqual([item["id"] for item in sources["items"]], [worksheet_handle])
+        self.assertEqual(json.loads(sources["items"][0]["readable_content"])["content_status"], "not_requested")
+        raw = self._query(active, "read", ids=[worksheet_handle, late_descriptor["artifacts"][0]["handle"]])["items"]
+        self.assertEqual([item["trust_class"] for item in raw], ["untrusted_raw_material", "untrusted_raw_material"])
+        self.assertEqual([json.loads(item["readable_content"])["content"] for item in raw],
+                         [original_bytes, pending_text["progression-late"]])
+
+        # A later-created Branch sorts before its Evidence family. Its origin
+        # and explicit edge, not list position, identify what it builds on.
+        inventory = self._query(active, "history_inventory", source_families=["branches", "evidence"], page_size=100)
+        by_id = {item["id"]: json.loads(item["readable_content"]) for item in inventory["items"]}
+        ordered_ids = [item["id"] for item in inventory["items"]]
+        self.assertEqual([identity for identity in ordered_ids if identity.startswith("evidence:")], evidence_ids)
+        branch_id = "branch:branch.progression-endpoint@1"
+        self.assertLess(ordered_ids.index(branch_id), ordered_ids.index(evidence_ids[0]))
+        self.assertGreater(by_id[branch_id]["origin_project_commit"], by_id[evidence_ids[0]]["origin_project_commit"])
+        self.assertTrue(any("not a cross-source event timeline" in limit for limit in inventory["coverage"]["limits"]))
+        references = self._query(active, "history_traverse", ids=[branch_id], relationship_kinds=["owner_reference"])
+        self.assertEqual({item["id"] for item in references["items"]}, {evidence_ids[0]})
+        checkpoint_refs = self._query(active, "checkpoint", checkpoint_id=checkpoint_id, section="transitive_owner_refs")
+        checkpoint_handles = {item["handle"] for item in checkpoint_refs["items"]}
+        self.assertIn(evidence_ids[1], checkpoint_handles)
+        self.assertIn("context:context.progression-frontier@1", checkpoint_handles)
+        self.assertNotIn(evidence_ids[2], checkpoint_handles)
+        self.assertNotIn("context:context.progression-frontier@2", checkpoint_handles)
+        self.assertEqual(before_reads, deep_thaw(self.store.read_metadata()))
 
     def test_publication_result_without_receipt_reports_observed_cut_not_failure(self):
         epoch = self._start()
