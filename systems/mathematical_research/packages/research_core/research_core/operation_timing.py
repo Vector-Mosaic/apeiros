@@ -20,6 +20,7 @@ OPERATION_TIMING_STAGES = frozenset({
     "semantic_dispatch", "transaction", "current_boundary",
     "scientific_validation", "interpreted_evidence_validation", "exact_source",
     "context_prepare", "index_prepare", "capture_projection", "index_update",
+    "index_event_preimages", "index_page_pack", "index_page_persist", "index_lifetime_edges",
     "page_retirement", "publication_readback", "history_checkpoint",
     "history_page", "history_origin", "history_materialize",
 })

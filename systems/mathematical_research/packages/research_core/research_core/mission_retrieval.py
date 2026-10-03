@@ -147,12 +147,12 @@ def evidence_source_navigation(sources: Any) -> dict[str, Any]:
 def _exact_read(
     service: Any, requested: str, *, source_project_commit: int | None = None,
 ) -> dict[str, Any]:
+    from .mission_interface import _RetainedStrategyFormatUnavailable
+
     kind, identity, revision = service._parse_retrieval_id(requested)
     try:
         if kind in OWNER_KINDS or kind == "capture-annotation":
             if kind == "strategy":
-                from .mission_frontier import _stored_strategy, read_strategy_revision
-                from .mission_interface import _formal_request_projection
                 if revision is not None and source_project_commit is not None:
                     # The held schema12 cut authenticates the indexed origin,
                     # including retained root5 history. Do not rediscover that
@@ -167,7 +167,7 @@ def _exact_read(
                         raise StaleCommandError("Strategy is absent from this Mission")
                     selected = indexed["owner"]
                     reference = selected["reference"]
-                    exact_strategy = _stored_strategy({
+                    strategy_document, selected_revision, indexed_content = service._historical_strategy_from_stored(identity, {
                         "strategy_id": reference["identity"],
                         "mission_id": selected["mission_id"],
                         "revision": reference["revision"],
@@ -176,20 +176,12 @@ def _exact_read(
                         **selected["revision_provenance"],
                     })
                 else:
-                    exact_strategy = read_strategy_revision(
-                        service._store,
-                        mission_id=service._mission_id,
-                        strategy_id=identity,
-                        revision=revision,
-                    )
+                    strategy_document, selected_revision, indexed_content = service._read_historical_strategy(identity, revision)
                 owner = {
-                    "reference": deep_thaw(exact_strategy.to_reference()),
-                    "document": deep_thaw(exact_strategy.record.document),
+                    "reference": {"kind": kind, "identity": identity, "revision": selected_revision},
+                    "document": strategy_document,
                 }
-                document = _semantic_document(kind, owner["document"])
-                document["formal_requests"] = _formal_request_projection(
-                    exact_strategy
-                )
+                document = service._historical_strategy_scientific_document(identity, strategy_document, indexed_content)
             else:
                 owner = _owner(
                     service,
@@ -220,6 +212,8 @@ def _exact_read(
         return {"requested_id": requested, "status": "readable", **item}
     except RawCaptureArtifactUnavailableError as exc:
         return {"requested_id": requested, "status": "unavailable", "reason": str(exc.disposition), "correction": "This exact artifact is unavailable; keep its dependent decision unresolved and select other available material deliberately."}
+    except _RetainedStrategyFormatUnavailable:
+        return {"requested_id": requested, "status": "unavailable", "reason": "retained_format_unavailable", "correction": "This exact retained Strategy format is not supported by the scientific reader; keep its gap explicit without substituting the current Strategy."}
     except (StaleCommandError, LookupError):
         return {"requested_id": requested, "status": "not_found", "reason": "not_found_in_mission", "correction": "Select an exact handle from this Mission's bounded discovery."}
 
@@ -899,6 +893,37 @@ def _native_discovery(
         yield item, {"phase": "captures", "after": capture_id}
 
 
+def _indexed_changes_page(
+    service: Any, selection: Mapping[str, Any], *, cut: int,
+    baseline: int, position: int | str | None,
+) -> tuple[list[dict[str, Any]], str | None, bool]:
+    after = None
+    if position is not None:
+        try:
+            if not isinstance(position, str):
+                raise ValueError()
+            after = json.loads(position)
+            if (not isinstance(after, list) or len(after) != 2
+                    or not all(isinstance(value, str) and value for value in after)
+                    or after[0] not in selection["kinds"]):
+                raise ValueError()
+        except (ValueError, TypeError):
+            _error("mission_retrieval_cursor_invalid", "The indexed change continuation is invalid.")
+    result = service._store.read_owner_content_changes_page(
+        mission_id=service._mission_id, baseline_project_commit=baseline,
+        cut_project_commit=cut, kinds=tuple(selection["kinds"]),
+        relations=tuple(selection["relations"]), after=after,
+        page_size=selection["page_size"], examination_limit=_NATIVE_EXAMINATION_QUANTUM,
+    )
+    more = bool(result["has_more"])
+    next_after = result["next_after"]
+    if more != (next_after is not None) or result["source_project_commit"] != cut:
+        raise WorkspaceIntegrityError("indexed changes lost their fixed-cut continuation")
+    return ([deep_thaw(item) for item in result["items"]],
+            None if next_after is None else canonical_json_bytes(list(next_after)).decode("utf-8"),
+            more)
+
+
 def _native_changes(
     service: Any,
     selection: Mapping[str, Any],
@@ -1504,7 +1529,16 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
             proof_fingerprint = hashlib.sha256(canonical_json_bytes(proof)).hexdigest()
             basis = "live_proof_attention"
         store_route = str(cut_profile["route"])
-        if mode == "search":
+        indexed_changes = (mode == "changes_since_checkpoint"
+                           and service._store.read_metadata()["schema_version"] == 12)
+        indexed_captures = (mode == "captures"
+                            and store_route == "migrated_root5_exhaustive_compatibility"
+                            and service._store.read_metadata()["schema_version"] == 12)
+        if indexed_captures:
+            cursor_route = "authenticated_capture_inventory"
+        elif indexed_changes:
+            cursor_route = "authenticated_retained_identity_changes"
+        elif mode == "search":
             cursor_route = "authenticated_owner_content_index"
         elif mode in HISTORICAL_RETRIEVE_MODES:
             cursor_route = "retained_scientific_history"
@@ -1560,6 +1594,24 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
             page, next_position, more = _indexed_search_page(
                 service, query, cut=cut, position=position,
             )
+        elif indexed_captures:
+            batch = service._store.read_owner_content_capture_page(
+                mission_id=service._mission_id, source_project_commit=cut,
+                checkpoint_project_commit=None if checkpoint is None else int(checkpoint["project_commit_no"]),
+                after=_indexed_position(position), page_size=int(query["page_size"]),
+                examination_limit=_NATIVE_EXAMINATION_QUANTUM,
+                matches=lambda descriptor: _native_capture_matches(query, descriptor),
+            )
+            _validate_indexed_binding(position, batch)
+            page = [deep_thaw(item) for item in batch["items"]]
+            more = bool(batch["has_more"])
+            next_position = _seal_indexed_position(batch) if more else None
+        elif indexed_changes:
+            if checkpoint is not None:
+                page, next_position, more = _indexed_changes_page(
+                    service, query, cut=cut,
+                    baseline=int(checkpoint["project_commit_no"]), position=position,
+                )
         elif native and mode in native_modes:
             horizon, seek = _native_position(position)
             if horizon is None:

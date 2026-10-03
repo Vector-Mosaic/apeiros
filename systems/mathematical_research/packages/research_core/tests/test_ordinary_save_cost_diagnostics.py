@@ -8,6 +8,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 from contextlib import ExitStack, contextmanager
+from dataclasses import asdict, is_dataclass
+from enum import Enum
+from typing import Mapping
+import cProfile
+import hashlib
+import sqlite3
 import functools
 import importlib.util
 import json
@@ -31,9 +37,56 @@ import test_scientific_publication as publication_fixture
 from research_core import context_revision, evidence_store, mission_interface
 from research_core import owner_content_access, owner_content_capture, owner_content_index
 from research_core import workspace_store
+from research_core import json_support as json_module
 from research_core.json_support import canonical_json_bytes
 from research_core.mission_evidence import read_evidence_meaning, read_raw_capture_artifact
 from research_core.operation_timing import capture_operation_timing
+from research_core.owner_content_projection import PROFILE_SHA256, PROJECTION_FIELDS
+
+
+def _legacy_json_compatible(value):
+    """Frozen pre-fastpath normalizer, solely a matched measurement control."""
+    if isinstance(value, Enum):
+        return _legacy_json_compatible(value.value)
+    if isinstance(value, Mapping):
+        return {str(key): _legacy_json_compatible(item) for key, item in value.items()}
+    if is_dataclass(value) and not isinstance(value, type):
+        return _legacy_json_compatible(asdict(value))
+    if isinstance(value, (list, tuple)):
+        return [_legacy_json_compatible(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        normalized = [_legacy_json_compatible(item) for item in value]
+        return sorted(normalized, key=lambda item: json.dumps(item,
+            ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")))
+    return value
+
+
+def _profile_numeric(profiler):
+    """Fixed source owners and numeric leaves accepted by staging collection."""
+    owners = {
+        "owner_content_pages.py": "pages",
+        "owner_content_index.py": "index",
+        "owner_content_storage.py": "storage",
+        "json_support.py": "json",
+        "encoder.py": "json_encoder",
+        "decoder.py": "json_decoder",
+    }
+    result = {}
+    for entry in profiler.getstats():
+        code = entry.code
+        if isinstance(code, str) or Path(code.co_filename).name not in owners:
+            continue
+        name = code.co_name.strip("_")
+        # Ignore comprehensions/lambdas rather than inventing labels for them.
+        if not name or not name.isascii() or not all(char.isalnum() or char == "_" for char in name):
+            continue
+        label = f"{owners[Path(code.co_filename).name]}_{name.lower()}_l{code.co_firstlineno}"
+        result[label] = {"calls": entry.callcount, "recursive_calls": entry.reccallcount,
+            "elapsed_exclusive_seconds": round(entry.inlinetime, 9),
+            "elapsed_inclusive_seconds": round(entry.totaltime, 9)}
+    hot = sorted(result, key=lambda key: result[key]["elapsed_exclusive_seconds"], reverse=True)[:20]
+    paths = sorted(result, key=lambda key: result[key]["elapsed_inclusive_seconds"], reverse=True)[:20]
+    return {key: result[key] for key in dict.fromkeys(hot + paths)}
 
 
 class _Spans:
@@ -178,9 +231,10 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
 
     def _measured(self, bridge, action, payload, scale):
         spans = _Spans()
+        profiler = cProfile.Profile()
         # Match ordinary production's default observer. Direct method spans
         # measure actual work, independently of optional best-effort telemetry.
-        with capture_operation_timing() as owner_timings, spans.installed(), spans.span("owner_dispatch"):
+        with profiler, capture_operation_timing() as owner_timings, spans.installed(), spans.span("owner_dispatch"):
             result = bridge._dispatch_host_bridge_attempt(
                 workspace_root=str(self.store.paths.root), project_id="project.rh",
                 mission_id="mission.1", action=action, payload=payload,
@@ -194,7 +248,8 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
         stages = owner_timings.snapshot()
         # Exercise the actual production callsites as well as this fixture's
         # test-only profiler. Semantic success remains checked first above.
-        for stage in ("transaction", "index_update", "page_retirement"):
+        for stage in ("transaction", "index_update", "page_retirement",
+                      "index_event_preimages", "index_page_pack", "index_page_persist", "index_lifetime_edges"):
             self.assertGreater(stages[stage]["calls"], 0, stage)
             self.assertEqual(stages[stage]["failed_calls"], 0, stage)
         if action == "capture_native_material_observation":
@@ -209,6 +264,7 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
             exclusive = sum(row[f"{clock}_exclusive_seconds"] for row in spans.rows.values())
             self.assertAlmostEqual(total, exclusive, places=6)
         return result, {"fixture": scale, "spans": spans.summary(),
+                        "function_profile": _profile_numeric(profiler),
                         "owner_stage_timings": stages,
                         "request_utf8_bytes": len(canonical_json_bytes(payload))}
 
@@ -311,13 +367,96 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
             7 * 1024 + len(updated.record.document["treatments"]["treatment_0"]["account"].encode("utf-8"))
         )
         records.append({"paired_evidence_context": measurement})
+        # Keep the existing four admitted measurement records. This is a
+        # separate, bounded index comparison, not another research dispatch.
+        records[0]["index_batch_comparison"] = self._index_batch_comparison()
         print("RH_ORDINARY_SAVE_COST=" + json.dumps({"measurements": records, "limits": [
             "Disposable synthetic fixture, not a replica or causal attribution of production latency.",
             "Fresh facade per dispatch; Python process startup, imports, Host queue and transport are excluded.",
             "Stage times include timing-wrapper overhead; inclusive stages overlap and must not be summed.",
+            "Test-only cProfile adds call overhead; function elapsed times are not production CPU attribution or an uninstrumented speed claim.",
+            "Index point/batch/legacy-normalizer comparisons use identical synthetic inputs and exact rollback resets; observed elapsed/CPU costs describe only this fixture.",
             "Exclusive stages subtract immediate measured children; owner_dispatch exclusive is otherwise unclassified work.",
             "Transaction spans include owner work, not only SQLite COMMIT; direct return/replay/no-op counts describe their outcomes.",
             "The ordinary default observer is unchanged; timing collection does not depend on optional generic metric delivery.",
             "Setup and post-save semantic readback assertions are outside the measured dispatches; four dispatches run once each.",
             "No elapsed-time assertion, benchmark threshold, full audit, checkpoint, index rebuild or production mutation.",
         ]}, sort_keys=True), flush=True)
+
+    def _index_batch_comparison(self):
+        """Same input/root; isolate preimage batching and scalar normalization."""
+        def source(ordinal, size):
+            identity = f"context.index-cost.{ordinal}"
+            unit = (f"Synthetic finite branch {ordinal}: preserve assumptions, counterexamples, "
+                    "exact identities, Unicode Straße and independent source qualifications. ")
+            text = (unit * (size // len(unit) + 1))[:size]
+            document = {"account": text}
+            fields = {variant: {field: text if field == "content" else identity if field == "id" else ""
+                                for field in PROJECTION_FIELDS[variant]["context"]}
+                      for variant in ("root", "delegated")}
+            return owner_content_access.SourceProjection("project.rh", "mission.index-cost", "context",
+                identity, 1, hashlib.sha256(canonical_json_bytes(document)).hexdigest(), ordinal + 1,
+                document, fields, selected_at_commit=ordinal + 1)
+
+        sources = tuple(source(ordinal, 192) for ordinal in range(12))
+        addition = source(12, 1842)
+        delta = owner_content_access.OwnerContentDelta(added_current=(addition,), added_retained=(addition,))
+        connection = sqlite3.connect(":memory:")
+        try:
+            connection.execute("CREATE TABLE owner_content_index_node (node_digest TEXT PRIMARY KEY,node_kind TEXT,node_json TEXT)")
+            def view(descriptor=None):
+                return owner_content_index.OwnerContentIndex(connection, PROFILE_SHA256, descriptor,
+                    compressed_storage=True, current_root_storage=True)
+            def rows():
+                return connection.execute("SELECT node_digest,node_kind,node_json FROM owner_content_index_node ORDER BY node_digest").fetchall()
+            connection.execute("BEGIN")
+            original = view().bootstrap(tuple((selection, value) for value in sources
+                for selection in ("retained_history", "current_at_cut")))
+            connection.commit()
+            original_rows = rows()
+            measurements, results = {}, {}
+            for mode in ("point", "batch_legacy_normalizer", "batch"):
+                connection.execute("BEGIN")
+                index = view(original)
+                engine = index._engine
+                original_many = engine._get_many
+                def preimages(root, scope, keys):
+                    if mode == "point":
+                        return {key: engine._get(root, scope, key) for key in keys}
+                    return original_many(root, scope, keys)
+                profiler = cProfile.Profile()
+                reads_before = index.node_reads
+                normalizer = (_legacy_json_compatible if mode == "batch_legacy_normalizer"
+                              else json_module.json_compatible)
+                with mock.patch.object(engine, "_get_many", new=preimages), \
+                     mock.patch.object(json_module, "json_compatible", new=normalizer):
+                    wall, cpu = time.perf_counter(), time.process_time()
+                    with profiler:
+                        after = index.apply_delta(delta)
+                    elapsed_wall, elapsed_cpu = time.perf_counter() - wall, time.process_time() - cpu
+                profile = _profile_numeric(profiler)
+                normalization = [entry for entry in profiler.getstats()
+                                 if entry.code is normalizer.__code__]
+                self.assertEqual(len(normalization), 1)
+                measurements[mode] = {"wall_seconds": elapsed_wall, "cpu_seconds": elapsed_cpu,
+                    "page_loads": index.node_reads - reads_before, "pages_written": index.nodes_written,
+                    "node_visits": sum(entry.callcount for entry in profiler.getstats()
+                        if entry.code is engine._node.__func__.__code__),
+                    "normalization_calls": normalization[0].callcount,
+                    "normalization_inclusive_seconds": normalization[0].totaltime,
+                    "normalization_exclusive_seconds": normalization[0].inlinetime,
+                    "function_profile": profile}
+                results[mode] = after, rows()
+                self.assertNotIn(original["root"]["digest"], {row[0] for row in results[mode][1]})
+                connection.rollback()
+                self.assertEqual(rows(), original_rows)
+            self.assertEqual(results["batch"], results["point"])
+            self.assertEqual(results["batch"], results["batch_legacy_normalizer"])
+            for name in ("page_loads", "pages_written", "node_visits", "normalization_calls"):
+                self.assertEqual(measurements["batch"][name], measurements["batch_legacy_normalizer"][name])
+            self.assertLess(measurements["batch"]["node_visits"], measurements["point"]["node_visits"])
+            return {**measurements, "existing_sources": len(sources),
+                "new_content_utf8_bytes": len(addition.fields["root"]["content"].encode("utf-8")),
+                "exact_root_and_rows_equal": 1, "rollback_preserved": 1, "obsolete_root_reclaimed": 1}
+        finally:
+            connection.close()

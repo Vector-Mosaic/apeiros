@@ -2020,7 +2020,7 @@ _OPERATIONS = (
         "orient",
         "Receive or refresh the current decision-relevant Executive orientation. "
         "Root orient supplies the Mission, independent Mission-wide scientific Context, "
-        "current Strategy, direct Strategy ground, "
+        "complete current Strategy with exact references for deliberate source reads, "
         "proof attention and formal attention, not a capture or all-owner inventory.",
         "read_only",
         True,
@@ -2039,7 +2039,12 @@ _OPERATIONS = (
             "The root also has history_inventory, history_search, history_read and history_traverse "
             "for retained revisions and explicit predecessor/source relationships, using the "
             "same historical selections as shared research reads. History is not limited to "
-            "changes after the latest checkpoint. Follow returned cursors at the same query "
+            "changes after the latest checkpoint. Historical inventory/search return compact "
+            "descriptors with origin commits and exact history_read selections, not the arguments. "
+            "Use history_read to read those exact scientific accounts and their qualifications; "
+            "raw artifact bodies require include_raw_bodies true. A not-requested body is not "
+            "a denied or missing source. Unavailable selections remain explicit local gaps in "
+            "request order; shared integrity failures remain errors. Follow returned cursors at the same query "
             "and fixed cut; one-hop relationships do not establish complete scientific coverage. "
             "Search defaults preserve all declared kinds and fields; contribution-centered "
             "mathematical inquiries explicitly select applicable mathematical kinds. "

@@ -23,6 +23,7 @@ from types import MappingProxyType, SimpleNamespace
 from . import owner_content_index as index_module
 from .json_support import canonical_json_bytes
 from .observability import report_preparation_progress
+from .operation_timing import operation_timing_stage
 from .owner_content_storage import (
     decode_page_bytes, encode_page_bytes, frame_page_lifetime, page_reference_count,
 )
@@ -277,6 +278,7 @@ class PageTree:
         visit(root["digest"])
         return root
 
+    @operation_timing_stage("index_lifetime_edges")
     def _object_references(self, digest, kind):
         """Actual codec edges, including shared sources/maps and overflow trees."""
         body = self._load(digest, kind)
@@ -631,6 +633,7 @@ class PageTree:
         if current:
             yield (current, None) if prepared else current
 
+    @operation_timing_stage("index_page_pack")
     def _pack(self, scope, kind, items):
         return [self._seal(scope, kind, group, prepared=state)
                 for group, state in self._page_groups(items, kind, prepared=True)]
@@ -810,6 +813,30 @@ class PageTree:
             return None if item is None else self._decode(item["value"])
         return self._get(body["children"][self._route(body["children"], key)], scope, key)
 
+    def _get_many(self, root, scope, keys):
+        """Authenticate the union of exact paths once within this operation.
+
+        Every supplied key has an explicit value or authenticated absence.
+        Scope, parent summaries and routed children use the same _node owner
+        as point lookup; this is traversal sharing, not a trust cache.
+        """
+        if not keys:
+            return {}
+        body = self._node(root, scope)
+        if root["kind"] == "range-cell":
+            entries = {tuple(item["key"]): item["value"] for item in body["entries"]}
+            return {key: None if key not in entries else self._decode(entries[key]) for key in keys}
+        children = body["children"]
+        fences = [tuple(child["first"]) for child in children]
+        batches = [[] for _child in children]
+        for key in keys:
+            batches[max(0, bisect_right(fences, key) - 1)].append(key)
+        result = {}
+        for child, batch in zip(children, batches):
+            if batch:
+                result.update(self._get_many(child, scope, batch))
+        return result
+
     def _items(self, root, scope, after=None):
         body = self._node(root, scope)
         if root["kind"] == "range-cell":
@@ -885,9 +912,10 @@ class PageTree:
             items = self._mutate_leaf_entries(body["entries"], changes)
             return [root] if items == body["entries"] else self._pack(scope, "range-cell", items)
         children = body["children"]
+        fences = [tuple(child["first"]) for child in children]
         batches = [{} for _child in children]
         for key, change in changes.items():
-            batches[self._route(children, key)][key] = change
+            batches[max(0, bisect_right(fences, key) - 1)][key] = change
         pages = [page for child, batch in zip(children, batches) for page in self._update(child, scope, batch)]
         return self._pack(scope, "range-branch", self._rebalance(scope, pages))
 
@@ -1699,7 +1727,7 @@ class OccurrenceIndex(PageTree):
                 successor = self._retained_neighbor(updated, identity, strict=True)
                 if successor is not None:
                     targets.setdefault(successor[0], set()).update(old_facts.keys() | new_facts.keys())
-            event_changes = {}
+            event_targets = {}
             for identity, hints in sorted(targets.items()):
                 previous = self._retained_neighbor(updated, identity, reverse=True, strict=True)
                 old_previous = self._retained_neighbor(roots, identity, reverse=True, strict=True)
@@ -1711,23 +1739,25 @@ class OccurrenceIndex(PageTree):
                 # in the old predecessor but neither the inserted occurrence
                 # nor its successor leaves a now-redundant false successor
                 # event. Include old boundary support, not only new presence.
-                # Fixed identity makes (field, gram) the varying event-key
-                # prefix. Keep every preimage/absence read, in page order.
+                # Retain every exact preimage/absence, but collect the keys
+                # before traversing their shared authenticated paths.
                 for field, gram in sorted(hints | old_previous_facts.keys() | previous_facts.keys() | current_facts.keys()):
                     key = identity[:4] + (field, gram, identity[4], identity[5])
-                    before = self._get(roots["events"], self._scope("events"), key)
                     present = (field, gram) in current_facts
-                    after = ({"present": present} if current is not None and current["retained"]
-                             and present != ((field, gram) in previous_facts) else None)
-                    if before != after:
-                        event_changes[key] = (before, after)
+                    event_targets[key] = ({"present": present} if current is not None and current["retained"]
+                                          and present != ((field, gram) in previous_facts) else None)
+            with operation_timing_stage("index_event_preimages"):
+                event_preimages = self._get_many(roots["events"], self._scope("events"), event_targets)
+            event_changes = {key: (event_preimages[key], after) for key, after in event_targets.items()
+                             if event_preimages[key] != after}
             updated["events"] = self._edit(roots["events"], self._scope("events"), event_changes)
             updated["ordinary"] = super().replace_source(roots["ordinary"], removals, ordinary_additions)
             delta = {(name,): (roots[name], updated[name]) for name in self._NAMES if roots[name] != updated[name]}
             result = self._edit(root, self._ROOT, delta)
             # Seal the combined graph, including an explicit caller's nested
             # update. The ordinary writer's intermediate commit stays deferred.
-            return super()._commit(result)
+            with operation_timing_stage("index_page_persist"):
+                return super()._commit(result)
 
     def _event(self, value):
         if not isinstance(value, dict) or set(value) != {"present"} or type(value["present"]) is not bool:

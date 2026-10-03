@@ -285,7 +285,15 @@ semantic operation, initial archive expansion or history-review receipt is added
 An explicit older `checkpoint_id` on `changes_since_checkpoint` can recover
 owner changes committed before the latest checkpoint, including work completed
 without revising Strategy. That comparison is a before/current owner view,
-not an enumeration of every intermediate revision. The executive combines it
+not an enumeration of every intermediate revision. On schema12 it compares
+the existing retained identity descriptors at the baseline and first-page cut;
+it does not reconstruct the entire journal for each page. Retained selection
+and retirement metadata preserve owners created and retired within the interval,
+even when neither boundary has a current head. Evidence creation alone is not
+head selection; Capture projection updates are not new scientific revisions.
+Sparse pages bound examined identities and can legitimately return an empty
+page with a continuation. Later writes do not enter that continued comparison.
+The executive combines it
 with deliberate exact/history retrieval under the
 [fresh-executive grounding requirement](Operations/Research_Protocol.md#orient-and-derive-opportunities).
 Ordinary startup also supplies an existing `recommended_calls` discovery entry
@@ -296,6 +304,18 @@ saved unincorporated outputs from failed epochs even before the latest
 checkpoint. The narrower failed-interval view keeps its existing checkpoint-
 relative meaning. Saved pending output is not mathematical endorsement or an
 in-flight write, and uncaptured text does not become available through this call.
+On migrated schema12 Stores, root Capture listing selects the existing sealed
+Capture metadata inventory instead of reconstructing all recovery facts and
+Evidence coverage. It selects each identity's projection at the first-page cut,
+even after later coverage or terminal events change the serving index. The Store's
+explicit checkpoint baseline changes checkpoint-relative classification, not the
+source or pending-coverage cut; public `captures` retains its latest-checkpoint
+selection and does not add a `checkpoint_id` input. Metadata filters precede exact
+returned-source reads; raw
+artifact bodies remain separate exact reads. A bounded examined-identity window
+may return an empty nonterminal page with a continuation, never a claim that all
+matching history is absent. Native and older-schema retrieval retain their own
+routes; this change does not relabel migrated whole-store provenance as native.
 
 The owner contract also closes the Executive orientation, private same-cut
 Host snapshot, and root retrieval variants. Root `orient` is not the

@@ -28505,6 +28505,76 @@ class WorkspaceStore:
             )
             return deep_freeze({**dict(result), **binding})
 
+    def read_owner_content_capture_page(
+        self, *, mission_id: str, source_project_commit: int,
+        checkpoint_project_commit: int | None,
+        matches: Callable[[Mapping[str, Any]], bool],
+        after: Sequence[Any] | None = None, page_size: int = 25,
+        examination_limit: int = 256,
+    ) -> Mapping[str, Any]:
+        """Fixed-cut Capture metadata, including migrated schema12 stores.
+
+        Reuse the same sealed projection as observation and indexed search. A
+        caller-selected older checkpoint changes only its relative classification;
+        it does not change the immutable source cut or the pending coverage cut.
+        """
+        from .owner_content_access import query_capture_descriptor_page
+        from .executive_orientation import failed_output_is_relevant
+
+        connection = self._direct_recovery_read_connection.get()
+        if connection is None or not connection.in_transaction:
+            raise WorkspaceIntegrityError("indexed Capture retrieval requires a held read snapshot")
+        if checkpoint_project_commit is not None and (
+            type(checkpoint_project_commit) is not int
+            or not 0 <= checkpoint_project_commit <= source_project_commit
+        ):
+            raise ValueError("Capture checkpoint lies beyond the source cut")
+        binding = _owner_content_binding_at_cut(
+            connection, project_id=self.project_id, source_project_commit=source_project_commit,
+        )
+        terminals: dict[str, int] = {}
+
+        def relative_descriptor(selected: Mapping[str, Any], origin: int) -> Mapping[str, Any]:
+            item = deep_thaw(selected)
+            baseline = 0 if checkpoint_project_commit is None else checkpoint_project_commit
+            item["cut_relation"] = (
+                "no_checkpoint" if checkpoint_project_commit is None else
+                "at_or_before_latest_checkpoint" if origin <= baseline else "after_latest_checkpoint"
+            )
+            terminal_commit = None
+            if (item["capture_kind"] == "output" and item["pending_state"] == "current_pending"
+                    and item["origin_epoch_state"] == "failed_before_checkpoint"):
+                epoch = item["origin_epoch_id"]
+                if not isinstance(epoch, str) or not epoch:
+                    raise WorkspaceIntegrityError("failed Capture descriptor lost its Executive Epoch")
+                if epoch not in terminals:
+                    chain = _read_executive_epoch_events_from_connection(
+                        connection, executive_epoch_id=epoch, mission_id=mission_id,
+                    )
+                    _require_root_retrieval_epoch_chain_origins(connection, project_id=self.project_id, chain=chain)
+                    terminal = next((event for event in reversed(chain)
+                                     if event["event_kind"] in {"checkpointed", "failed_before_checkpoint"}
+                                     and int(event["project_commit_no"]) <= source_project_commit), None)
+                    if terminal is None or terminal["event_kind"] != "failed_before_checkpoint":
+                        raise WorkspaceIntegrityError("Capture descriptor lost its exact-cut failed terminal")
+                    terminals[epoch] = int(terminal["project_commit_no"])
+                terminal_commit = terminals[epoch]
+            item["failed_interval_or_late_output"] = failed_output_is_relevant(
+                capture_kind=item["capture_kind"], origin_commit=origin,
+                terminal_kind=item["origin_epoch_state"], terminal_commit=terminal_commit,
+                baseline_commit=baseline, pending=item["pending_state"] == "current_pending",
+            )
+            return item
+
+        page = query_capture_descriptor_page(
+            connection, project_id=self.project_id, mission_id=mission_id,
+            descriptor=binding["owner_content_index"], source_project_commit=source_project_commit,
+            descriptor_authentication_commit=binding["descriptor_authentication_commit"],
+            after=after, page_size=page_size, examination_limit=examination_limit,
+            prepare_descriptor=relative_descriptor, matches=matches,
+        )
+        return deep_freeze({**dict(page), **binding})
+
     def read_owner_content_inventory_page(
         self,
         *,
@@ -29100,6 +29170,37 @@ class WorkspaceStore:
                 }
             )
 
+    def read_owner_content_changes_page(
+        self, *, mission_id: str, baseline_project_commit: int,
+        cut_project_commit: int, kinds: Sequence[str], relations: Sequence[str],
+        after: Sequence[str] | None = None, page_size: int = 25,
+        examination_limit: int = 256,
+    ) -> Mapping[str, Any]:
+        """Bounded schema12 identity changes, including retained retirements."""
+        from .owner_content_access import indexed_changes_page
+
+        mission_id = _require_text(mission_id, "mission_id")
+        bound = self._direct_recovery_read_connection.get()
+        if bound is None:
+            raise WorkspaceIntegrityError("indexed changes require direct_recovery_read_scope")
+        with self._connection(read_only=True) as connection:
+            if connection is not bound or not connection.in_transaction:
+                raise WorkspaceIntegrityError("indexed changes lost their held SQLite snapshot")
+            binding = _owner_content_binding_at_cut(
+                connection, project_id=self.project_id, source_project_commit=cut_project_commit,
+            )
+            _validated_commit_envelope(
+                connection, project_id=self.project_id, commit_no=baseline_project_commit,
+            )
+            result = indexed_changes_page(
+                connection, project_id=self.project_id, mission_id=mission_id,
+                descriptor=binding["owner_content_index"],
+                baseline_project_commit=baseline_project_commit,
+                source_project_commit=cut_project_commit, kinds=kinds, relations=relations,
+                after=after, page_size=page_size, examination_limit=examination_limit,
+            )
+            return deep_freeze({**dict(result), **binding})
+
     def read_root_change_page(
         self,
         *,
@@ -29666,13 +29767,13 @@ class WorkspaceStore:
     ) -> Mapping[str, Any] | None:
         """Authenticate one exact retained handle at a fixed cut.
 
-        Native root6 rows resolve only the selected primary-key row and its
-        indexed origin.  Migrated root5 rows intentionally retain exhaustive
-        source-root authentication when their legacy journal envelope does not
-        carry exact row commitments.  A bare versioned selector walks only that
-        identity's revisions newest-first to find the latest revision present
-        at the requested cut.  Legacy roots retain the exhaustive historical
-        implementation.
+        Schema12 typed records authenticate their exact semantic source and
+        origin through the sealed inventory, including migrated rows. This
+        record does not expose StoredRevision's row-provenance metadata; its
+        stronger historical proof and full audit remain separate. A bare
+        versioned selector walks only that identity's revisions newest-first
+        to find the latest revision present at the requested cut. Older
+        generations retain their existing historical authentication.
         """
 
         source_family = _require_text(
@@ -29766,7 +29867,28 @@ class WorkspaceStore:
                     _typed_head_from_connection(connection, object_id)
                 for row in rows:
                     selected_revision = int(row["revision"])
-                    if head is not None and selected_revision == int(head["revision"]):
+                    if int(metadata["schema_version"]) == 12:
+                        from .owner_content_access import _mission_id
+
+                        # The returned tuple needs exact payload, Mission,
+                        # revision and first origin, not the whole migrated
+                        # row's authorship/authorization/terminal provenance.
+                        # Reuse the same sealed-source boundary as ordinary
+                        # indexed owner reads, in this held SQLite snapshot.
+                        _validate_typed_revision_row(object_id, row)
+                        document = loads_strict_json_object(str(row["payload_json"]))
+                        mission_id = _mission_id(document, object_id.kind.value)
+                        if mission_id is None:
+                            mission_id = _legacy_branch_mission_hint(
+                                connection, project_id=self.project_id,
+                                object_id=object_id, document=document,
+                            )
+                        origin_commit = _schema12_indexed_typed_source_origin(
+                            connection, project_id=self.project_id,
+                            object_id=object_id, row=row, metadata=metadata,
+                            mission_id=mission_id,
+                        )
+                    elif head is not None and selected_revision == int(head["revision"]):
                         origin_commit = int(head["project_commit_no"])
                     else:
                         origin_commit = _require_historical_typed_revision_origin(

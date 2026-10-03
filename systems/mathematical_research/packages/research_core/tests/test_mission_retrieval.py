@@ -95,6 +95,33 @@ class HistoricalRelationshipProjectionTests(unittest.TestCase):
             self.assertEqual(item["readable_content"], projected.fields["delegated"]["content"])
             self.assertEqual(json.loads(item["readable_content"])["formal_requests"], [])
             self.assertEqual(interface._historical_authoritative_document(item["id"]), document)
+            scientific = interface._historical_item_from_record(
+                record, include_raw_body=False, scientific_projection=True,
+            )
+            original_format = json.loads(scientific["readable_content"])
+            self.assertEqual(original_format["retained_format"], "branch_strategy_capsule_or_conversion_placeholder")
+            self.assertEqual(original_format["document"], {
+                key: value for key, value in document.items()
+                if key not in {"mission_id", "decision_capsule_sha256"}
+            })
+            self.assertEqual(original_format["formal_requests"], [])
+            exact_root = retrieval_module._exact_read(interface, item["id"])
+            self.assertEqual(json.loads(exact_root["readable_content"]), original_format)
+            self.assertEqual(exact_root["id"], item["id"])
+            interface._store.read_indexed_observation_owner = mock.Mock(return_value={
+                "owner": {
+                    "reference": {"kind": "strategy", "identity": identity, "revision": 7,
+                                  "payload_sha256": stored["payload_digest"]},
+                    "mission_id": "mission.1", "document": document,
+                    "revision_provenance": {key: row[key] for key in ("predecessor_revision", "created_actor", "created_at")},
+                },
+            })
+            with mock.patch.object(interface._store, "read_strategy_revision", side_effect=AssertionError("repeated source read")):
+                at_cut = retrieval_module._exact_read(interface, item["id"], source_project_commit=23)
+            self.assertEqual(json.loads(at_cut["readable_content"]), original_format)
+            interface._store.read_indexed_observation_owner.assert_called_once_with(
+                mission_id="mission.1", kind="strategy", identity=identity, revision=7, source_project_commit=23,
+            )
 
         interface._store.read_strategy_revision.return_value = {
             **row, "payload": {**placeholder, "unrecognized": True}, "payload_digest": "cd" * 32,
@@ -105,6 +132,9 @@ class HistoricalRelationshipProjectionTests(unittest.TestCase):
         self.assertEqual(json.loads(gap["readable_content"])["status"], "retained_format_unavailable")
         self.assertIn(gap["id"], omissions[0])
         self.assertEqual(gap["trust_class"], "untrusted_mathematical_material")
+        root_gap = retrieval_module._exact_read(interface, f"strategy:{identity}@7")
+        self.assertEqual(root_gap["status"], "unavailable")
+        self.assertEqual(root_gap["reason"], "retained_format_unavailable")
         modern = dict(_neutral_strategy_payload(mission_id="mission.1"))
         interface._store.read_strategy_revision.return_value = {
             **row, "payload": modern, "payload_digest": "cd" * 32,
@@ -137,6 +167,34 @@ class HistoricalRelationshipProjectionTests(unittest.TestCase):
                     interface._historical_item_from_record(record, include_raw_body=False)
             else:
                 self.assertIsNone(interface._historical_item_from_record(record, include_raw_body=False))
+
+        # The source boundary has already authenticated a legacy Branch's
+        # linked Mission scope. Present its closed original format faithfully,
+        # without substituting a current Branch or exposing operational fields.
+        legacy_branch = {
+            "branch_id": "branch.theta", "revision": 4,
+            "project_id": "project.rh", "coordination_epoch": 12,
+            "current_strategy_id": identity, "current_disposition": "suspended",
+            "disposition_actor_kind": "executive", "lifecycle": "open",
+        }
+        interface._store.read_metadata = mock.Mock(return_value={"schema_version": 12})
+        interface._store.read_indexed_observation_owner = mock.Mock(
+            return_value={"owner": {"document": legacy_branch}},
+        )
+        branch_item = interface._historical_item_from_record(
+            {"source_family": "branches", "identity": "branch.theta", "revision": 4},
+            include_raw_body=False, scientific_projection=True, project_commit_cut=23,
+        )
+        branch_document = json.loads(branch_item["readable_content"])
+        self.assertEqual(branch_document["retained_format"], "branch_control_record")
+        self.assertEqual(branch_document["document"], {
+            key: value for key, value in legacy_branch.items()
+            if key not in {"project_id", "coordination_epoch"}
+        })
+        interface._store.read_indexed_observation_owner.assert_called_once_with(
+            mission_id="mission.1", kind="branch", identity="branch.theta",
+            revision=4, source_project_commit=23,
+        )
 
     def test_candidate_selected_context_reference_remains_discoverable(self):
         document = {"supporting_refs": [{
@@ -198,6 +256,177 @@ class RootRetrievalTests(unittest.TestCase):
         self.goal_thread_id = f"goal-thread:{name}"
         return self._start()
 
+    def _exercise_migrated_capture_inventory_without_recovery_scan(self):
+        from test_workspace_schema12_migration import Schema12MigrationTests
+        from research_core.workspace_recovery import import_portable_backup_to_staging, _remove_tree
+        from research_core import owner_content_access as content_access
+        from research_core.mission_evidence import RawCaptureArtifactInput, prepare_raw_capture, commit_raw_capture
+
+        migration = Schema12MigrationTests(methodName="runTest")
+        self.addCleanup(migration.doCleanups)
+        source = migration._fixture(retained_root5=True)
+        metadata = source.store.read_metadata()
+        lease = source.store.claim_writer(owner="test.indexed-retained-capture",
+            creation_basis="Retain one pre-migration output for exact retrieval.",
+            expected_project_commit=int(metadata["current_project_commit"]),
+            expected_root_digest=str(metadata["current_root_digest"]),
+            expected_canonical_authority_digest=source.authority_digest)
+        try:
+            retained = prepare_raw_capture(source.store, mission_id=source.mission_id,
+                executive_epoch_id=source.epoch_id, capture_kind="output", observation_id="indexed-retained",
+                assignment_id="child:indexed-retained", provenance={"kind": "capture_fixture"},
+                completion={"lifecycle": "completed"}, artifacts=(RawCaptureArtifactInput(
+                    role="text_result", logical_name="retained.txt", content_bytes=b"Retained pre-migration result.",
+                    media_type="text/plain", encoding="utf-8"),))
+            commit_raw_capture(source.store, cas=source.cas, record=retained,
+                               lease=lease, actor="test.indexed-retained-capture")
+        finally:
+            source.release_writer(lease)
+        lease, first_checkpoint = source.complete_checkpoint_and_keep_writer()
+        source.release_writer(lease)
+        root6 = migration._migrate(source.create_backup("capture-query-root5"),
+                                   target=10, label="capture-query-root6")
+        indexed = migration._migrate(root6, target=12, label="capture-query-indexed")
+        release_root, release_sha = source.installed_release_fixture()
+        target_parent = source.root / "research-staging" / "workspaces"
+        target_parent.mkdir(parents=True)
+        target = (target_parent / source.mission_id).resolve(strict=False)
+        self.addCleanup(_remove_tree, target, owned_parent=target_parent, ignore_errors=True)
+        imported = import_portable_backup_to_staging(
+            backup_directory=indexed.path, target_root=target,
+            installed_release_root=release_root, installed_release_sha=release_sha,
+            mission_id=source.mission_id, expected_backup_id=indexed.manifest.backup_id,
+            expected_manifest_sha256=indexed.manifest.manifest_sha256,
+        )
+        self.assertEqual(imported.status, "staging_imported_quiesced")
+        self.interface = MissionInterface.open(target, expected_project_id=source.project_id,
+            expected_mission_id=source.mission_id, canonical_snapshot=source.snapshot)
+        self.store, self.cas, self.canonical = self.interface._store, EvidenceCAS(self.interface._store.paths), source.snapshot
+        with self.store.direct_recovery_read_scope():
+            self.assertEqual(self.store.read_root_retrieval_cut()["route"],
+                             "migrated_root5_exhaustive_compatibility")
+        old = self._start()
+        old_root = self.goal_thread_id
+        old_output = self._capture(old, "indexed-old-failed")
+        self._fail(old)
+        middle = self._successor("indexed-checkpoint")
+        continuation = self._execute(RECORD_STRATEGY, {
+            "mission_continuation": "continue",
+            "integrated_comparison": "Retain the recovery fixture's open Candidate while testing Capture continuity.",
+            "causal_inputs": [{
+                "source": {"id": "candidate:candidate.recovery-closure", "revision": 1},
+                "decision_consequence": "The inherited Candidate remains open; Capture discovery does not endorse it.",
+            }],
+            "reconsideration_conditions": [{
+                "condition": "Reconsider when independent verification resolves the retained Candidate.",
+                "owner_refs": [],
+            }],
+        }, executive_epoch_id=middle)
+        self.assertEqual(continuation["status"], "completed", continuation)
+        checkpoint = self._execute(CHECKPOINT, {}, executive_epoch_id=middle)
+        self.assertEqual(checkpoint["status"], "completed", checkpoint)
+        active = self._successor("indexed-current")
+        expected = sorted([f"capture:{retained.capture_id}", old_output]
+                          + [self._capture(active, f"indexed-current-{n}") for n in range(3)])
+        self._capture(active, "indexed-assignment", kind="assignment")
+        query = {"capture_kinds": ["output"], "pending_state": "current_pending", "view": "all", "query": "indexed-"}
+
+        # The real migrated route, not a forced native flag: page work may read
+        # selected sources but cannot reconstruct all journal/current Evidence.
+        with ExitStack() as guards:
+            guards.enter_context(mock.patch.object(self.store, "read_direct_recovery_facts",
+                side_effect=AssertionError("Capture query reconstructed global facts")))
+            guards.enter_context(mock.patch.object(retrieval_module, "_coverage",
+                side_effect=AssertionError("Capture query scanned all Evidence coverage")))
+            guards.enter_context(mock.patch.object(self.store, "read_raw_capture_artifact_bytes",
+                side_effect=AssertionError("Capture descriptors loaded artifact bodies")))
+            reads = guards.enter_context(mock.patch.object(content_access, "read_authenticated_source",
+                wraps=content_access.read_authenticated_source))
+            first = self._query(active, "captures", page_size=1, **query)
+            self.assertEqual([item["id"] for item in first["items"]], expected[:1])
+            self.assertIsNotNone(first["next_cursor"])
+            self.assertEqual(reads.call_count, 1)
+            # Public captures uses its latest checkpoint. Exercise the Store's
+            # explicit older-baseline behavior directly, not an unadmitted input.
+            with self.store.direct_recovery_read_scope():
+                older = self.store.read_owner_content_capture_page(
+                    mission_id=source.mission_id,
+                    source_project_commit=int(self.store.read_root_retrieval_cut()["project_commit"]),
+                    checkpoint_project_commit=int(first_checkpoint.document["project_commit"]),
+                    matches=lambda item: item["origin_epoch_id"] == old
+                    and item["failed_interval_or_late_output"],
+                )
+            latest = self._query(active, "captures", epoch_ids=[old], view="failed_interval_or_late_output")
+            self.assertEqual([item["id"] for item in older["items"]], [old_output])
+            self.assertEqual(older["items"][0]["cut_relation"], "after_latest_checkpoint")
+            self.assertEqual(latest["items"], [])
+            with mock.patch.object(retrieval_module, "_NATIVE_EXAMINATION_QUANTUM", 1):
+                partial = self._query(active, "captures", query="no-descriptor-contains-this", page_size=1)
+            self.assertEqual(partial["items"], [])
+            self.assertEqual(partial["completeness"], "page")
+            self.assertIsNotNone(partial["next_cursor"])
+
+        covered = self._execute(INTERPRET_MATERIAL, {
+            "judgment": "reviewed_no_current_semantic_delta", "annotation_id": "capture-annotation:indexed-covered",
+            "captured_material_id": expected[-1], "artifact_ordinal": 0,
+            "exact_scope": "Complete fixture artifact.", "coverage": "complete_artifact", "lifecycle": "active",
+        }, executive_epoch_id=active)
+        self.assertEqual(covered["status"], "completed", covered)
+        late = self._capture(old, "indexed-late-after-page", root=old_root)
+        continued = list(first["items"])
+        page = first
+        while page["next_cursor"] is not None:
+            page = self._query(active, "captures", page_size=2,
+                               purpose="Continue the same source selection.", cursor=page["next_cursor"], **query)
+            continued.extend(page["items"])
+        self.assertEqual([item["id"] for item in continued], expected)
+        self.assertTrue(all(item["pending_state"] == "current_pending" for item in continued))
+        refreshed = self._query(active, "captures", **query)
+        self.assertIn(late, {item["id"] for item in refreshed["items"]})
+        self.assertNotIn(expected[-1], {item["id"] for item in refreshed["items"]})
+
+        # A later terminal must not leak backwards into an earlier source cut.
+        with self.store.direct_recovery_read_scope():
+            cut = int(self.store.read_root_retrieval_cut()["project_commit"])
+        self._fail(active)
+        with self.store.direct_recovery_read_scope():
+            historical = self.store.read_owner_content_capture_page(
+                mission_id=source.mission_id, source_project_commit=cut,
+                checkpoint_project_commit=None, matches=lambda item: item["origin_epoch_id"] == active,
+            )
+        self.assertTrue(historical["items"])
+        self.assertTrue(all(item["origin_epoch_state"] == "epoch_not_terminal" for item in historical["items"]))
+        with self.store.direct_recovery_read_scope(), mock.patch.object(content_access, "read_authenticated_source",
+                side_effect=WorkspaceIntegrityError("selected Capture custody changed")):
+            with self.assertRaisesRegex(WorkspaceIntegrityError, "custody changed"):
+                self.store.read_owner_content_capture_page(
+                    mission_id=source.mission_id, source_project_commit=cut,
+                    checkpoint_project_commit=None, matches=lambda item: True,
+                )
+        real_index = content_access._index
+        for defect in ("missing_descriptor", "wrong_identity"):
+            def damaged_index(*args, **kwargs):
+                index = real_index(*args, **kwargs)
+                def postings(*stream_args, **stream_kwargs):
+                    with closing(index.postings(*stream_args, **stream_kwargs)) as actual:
+                        for ordinal, member in enumerate(actual):
+                            if ordinal == 0:
+                                metadata = dict(member.metadata)
+                                if defect == "missing_descriptor":
+                                    metadata.pop("capture_descriptor")
+                                else:
+                                    metadata["reference"] = {**metadata["reference"], "identity": "capture.wrong"}
+                                member = replace(member, metadata=metadata)
+                            yield member
+                return SimpleNamespace(operation=index.operation, postings=postings,
+                                       posting_at_or_before=index.posting_at_or_before)
+            with self.subTest(defect=defect), self.store.direct_recovery_read_scope():
+                latest_cut = int(self.store.read_root_retrieval_cut()["project_commit"])
+                with mock.patch.object(content_access, "_index", side_effect=damaged_index), \
+                        self.assertRaises(WorkspaceIntegrityError):
+                    self.store.read_owner_content_capture_page(mission_id=source.mission_id,
+                        source_project_commit=latest_cut, checkpoint_project_commit=None, matches=lambda item: True)
+
     def test_all_eight_modes_use_owner_dispatch_without_panorama_or_writes(self):
         epoch = self._start()
         before = deep_thaw(self.store.read_metadata())
@@ -239,13 +468,17 @@ class RootRetrievalTests(unittest.TestCase):
 
     def test_history_numeric_revision_pages_keep_cut_without_checkpoint_replay(self):
         epoch = self._start()
+        substantial_argument = "Qualified finite argument, not a uniform claim. " * 500
         for number in range(12):
             written = self._execute(RECORD_STRATEGY, {
-                "mission_continuation": "continue", "integrated_comparison": f"Scientific progression {number}.",
+                "mission_continuation": "continue", "integrated_comparison": (
+                    substantial_argument if number == 11 else f"Scientific progression {number}."
+                ),
                 "reconsideration_conditions": [{"condition": "New mathematical evidence changes the plan."}],
             }, executive_epoch_id=epoch)
             self.assertEqual(written["status"], "completed", written)
-        with mock.patch.object(self.store, "read_continuation_checkpoint", side_effect=AssertionError("history replayed checkpoint")):
+        with mock.patch.object(self.store, "read_continuation_checkpoint", side_effect=AssertionError("history replayed checkpoint")), \
+             mock.patch.object(self.interface, "_historical_item_from_record", side_effect=AssertionError("inventory materialized a scientific body")):
             first = self._query(epoch, "history_inventory", source_families=["strategies"], page_size=3)
         expected_revision = int(written["result"]["revision"])
         later = self._execute(RECORD_STRATEGY, {
@@ -255,7 +488,8 @@ class RootRetrievalTests(unittest.TestCase):
         self.assertEqual(later["status"], "completed", later)
         items = list(first["items"])
         page = first
-        with mock.patch.object(self.store, "read_continuation_checkpoint", side_effect=AssertionError("history replayed checkpoint")):
+        with mock.patch.object(self.store, "read_continuation_checkpoint", side_effect=AssertionError("history replayed checkpoint")), \
+             mock.patch.object(self.interface, "_historical_item_from_record", side_effect=AssertionError("inventory materialized a scientific body")):
             while page["next_cursor"] is not None:
                 page = self._query(epoch, "history_inventory", source_families=["strategies"],
                                    revision_scope="retained_history", page_size=4,
@@ -264,6 +498,15 @@ class RootRetrievalTests(unittest.TestCase):
                 items.extend(page["items"])
         revisions = [int(item["id"].rsplit("@", 1)[1]) for item in items if item["id"].startswith("strategy:strategy.theta.1@")]
         self.assertEqual(revisions, list(range(1, expected_revision + 1)))
+        for item in items:
+            self.assertEqual(item["completeness"], "descriptor")
+            descriptor = json.loads(item["readable_content"])
+            self.assertEqual(descriptor["content_status"], "not_requested")
+            self.assertEqual(descriptor["read_selection"]["ids"], [item["id"]])
+            self.assertLessEqual(descriptor["origin_project_commit"], first["project_commit_cut"])
+            self.assertNotIn("Qualified finite argument", item["readable_content"])
+        exact = self._query(epoch, "history_read", ids=[f"strategy:strategy.theta.1@{expected_revision}"], include_raw_bodies=False)
+        self.assertEqual(json.loads(exact["items"][0]["readable_content"])["integrated_comparison"], substantial_argument)
         with mock.patch.object(self.store, "read_continuation_checkpoint", wraps=self.store.read_continuation_checkpoint) as checkpoint_read:
             self._query(epoch, "changes_since_checkpoint")
             checkpoint_read.assert_called_once()
@@ -307,13 +550,32 @@ class RootRetrievalTests(unittest.TestCase):
         with mock.patch.object(self.store, "read_strategy_revision", side_effect=retained_format):
             first = self._query(epoch, "history_inventory", source_families=["strategies"], page_size=2)
             self.assertEqual([item["id"] for item in first["items"]], ["strategy:strategy.theta.1@1", "strategy:strategy.theta.1@2"])
-            self.assertEqual(first["items"][0]["completeness"], "complete")
-            self.assertEqual(first["items"][1]["completeness"], "descriptor")
-            self.assertIn("strategy:strategy.theta.1@2", first["coverage"]["omissions"][0])
+            self.assertTrue(all(item["completeness"] == "descriptor" for item in first["items"]))
+            self.assertEqual(first["coverage"]["omissions"], [])
             next_page = self._query(epoch, "history_inventory", source_families=["strategies"], page_size=1, cursor=first["next_cursor"])
+            requested = ["strategy:strategy.theta.1@1", "strategy:strategy.absent@1",
+                         "strategy:strategy.theta.1@2", "strategy:strategy.theta.1@3"]
+            read = self._query(epoch, "history_read", ids=requested, include_raw_bodies=False)
         self.assertEqual([item["id"] for item in next_page["items"]], ["strategy:strategy.theta.1@3"])
-        self.assertEqual(next_page["items"][0]["completeness"], "complete")
+        self.assertEqual(next_page["items"][0]["completeness"], "descriptor")
         self.assertIsNone(next_page["next_cursor"])
+        self.assertEqual([item["id"] for item in read["items"]], requested)
+        self.assertEqual([item["completeness"] for item in read["items"]], ["complete", "descriptor", "descriptor", "complete"])
+        self.assertEqual(json.loads(read["items"][1]["readable_content"])["status"], "unavailable")
+        self.assertEqual(json.loads(read["items"][2]["readable_content"])["status"], "retained_format_unavailable")
+        self.assertEqual(len(read["coverage"]["omissions"]), 2)
+        original_lookup = self.store.read_retained_history_record
+        def missing_predecessor(**selection):
+            if selection["source_family"] == "strategies" and selection["revision"] == 2:
+                return None
+            return original_lookup(**selection)
+        with mock.patch.object(self.store, "read_retained_history_record", side_effect=missing_predecessor):
+            traversed = self._query(epoch, "history_traverse", ids=["strategy:strategy.theta.1@3"],
+                                    relationship_kinds=["revision_predecessor"])
+        self.assertEqual([item["id"] for item in traversed["items"]], ["strategy:strategy.theta.1@2"])
+        self.assertEqual(traversed["items"][0]["completeness"], "descriptor")
+        self.assertEqual(traversed["items"][0]["edge_provenance"][0]["source_id"], "strategy:strategy.theta.1@3")
+        self.assertEqual(len(traversed["coverage"]["omissions"]), 1)
 
     def test_native_cursor_seals_owner_population_and_old_cut_across_later_writes(self):
         epoch = self._start()
@@ -1069,11 +1331,25 @@ class RootRetrievalTests(unittest.TestCase):
             return original(**kwargs)
         with mock.patch.object(self.store, "read_raw_capture_artifact_bytes", side_effect=selected_unavailable):
             result = self._query(epoch, "read", ids=["mission:mission.1", artifact, "branch:absent", f"capture-artifact:{capture.capture_id}#1", f"evidence:{evidence.evidence_id}@1"])
+            historical = self._query(epoch, "history_read", ids=[
+                f"evidence:{evidence.evidence_id}@1", artifact, "branch:absent@1",
+                f"capture-artifact:{capture.capture_id}#1",
+            ], include_raw_bodies=True)
         self.assertEqual([item["status"] for item in result["items"]], ["readable", "unavailable", "not_found", "readable", "readable"])
         self.assertEqual(result["items"][1]["requested_id"], artifact)
         self.assertNotIn("readable_content", result["items"][1])
         self.assertEqual(json.loads(result["items"][0]["readable_content"])["purpose"], self.genesis_seed["mission"]["purpose"])
         self.assertEqual(json.loads(result["items"][4]["readable_content"])["source_navigation"]["items"][0]["handle"], artifact)
+        self.assertEqual([item["completeness"] for item in historical["items"]], ["complete", "descriptor", "descriptor", "complete"])
+        self.assertEqual(json.loads(historical["items"][1]["readable_content"])["reason"], "quarantined")
+        self.assertEqual(len(historical["coverage"]["omissions"]), 2)
+        with mock.patch.object(self.store, "read_raw_capture_artifact_bytes", side_effect=WorkspaceIntegrityError("artifact digest differs")):
+            failed = self.interface.execute_semantic_operation(self._request(RETRIEVE, {
+                "mode": "history_read", "purpose": "Read the selected original source.",
+                "ids": [artifact], "include_raw_bodies": True,
+            }), executive_epoch_id=epoch, root_query_context=self.key)
+        self.assertEqual(failed["status"], "unavailable", failed)
+        self.assertEqual(failed["error"]["code"], "mission_operation_unavailable")
 
     def _source_evidence(self, epoch, identity, *, sources=(), inputs=(), previous=None):
         record = prepare_evidence_meaning(
@@ -1141,6 +1417,20 @@ class RootRetrievalTests(unittest.TestCase):
             "relation": "recorded_capture_scopes", "items": expected,
         })
         self.assertEqual(current["source_navigation"]["items"], [{**expected[2], "ordinal": 0}])
+        with mock.patch.object(self.store, "read_raw_capture_artifact_bytes", side_effect=AssertionError("History navigation loaded raw bytes")):
+            historical = self._query(epoch, "history_read", ids=[
+                f"evidence:{first.evidence_id}@1", f"evidence:{first.evidence_id}@2",
+            ], include_raw_bodies=False)
+            targets = self._query(epoch, "history_traverse", ids=[f"evidence:{first.evidence_id}@1"],
+                                  relationship_kinds=["capture_artifact"])
+        self.assertEqual([json.loads(item["readable_content"]) for item in historical["items"]], [old, current])
+        self.assertEqual({item["id"] for item in targets["items"]}, {item["handle"] for item in expected})
+        self.assertEqual(sum(len(item["edge_provenance"]) for item in targets["items"]), 3)
+        for item in targets["items"]:
+            self.assertEqual(item["completeness"], "descriptor")
+            descriptor = json.loads(item["readable_content"])
+            self.assertEqual(descriptor["content_status"], "not_requested")
+            self.assertTrue(descriptor["read_selection"]["include_raw_bodies"])
         exact_owner = read_evidence_meaning(self.store, evidence_id=first.evidence_id, revision=1)
         self.assertEqual(exact_owner.sources, scopes)
         self.assertEqual(exact_owner.payload_digest, first.payload_digest)
@@ -1283,6 +1573,74 @@ class RootRetrievalTests(unittest.TestCase):
         self.assertEqual(response["status"], "unavailable", response)
         self.assertEqual(response["error"]["code"], "mission_operation_unavailable")
         self.assertEqual(before, deep_thaw(self.store.read_metadata()))
+
+        # Schema12 changes use retained descriptors rather than rebuilding a
+        # recovery inventory per page. The migration selector covers old cuts.
+        strategy = self._execute(
+            RECORD_STRATEGY,
+            {"mission_continuation": "continue",
+             "integrated_comparison": "Establish the pre-change continuation boundary for indexed retrieval.",
+             "reconsideration_conditions": [{"condition": "Reconsider on exact later research changes."}]},
+            executive_epoch_id=epoch,
+        )
+        self.assertEqual(strategy["status"], "completed", strategy)
+        checkpoint = self._execute(CHECKPOINT, {}, executive_epoch_id=epoch)
+        self.assertEqual(checkpoint["status"], "completed", checkpoint)
+        epoch = self._successor("indexed-change-continuation")
+        selection = {"checkpoint_id": checkpoint["result"]["checkpoint_id"],
+                     "kinds": ["branch"], "relations": ["new", "advanced", "retired"]}
+
+        def record_branch(number, *, advanced=False):
+            values = {"branch_id": f"branch:branch.indexed-changes.{number}",
+                      "question": f"Which fixed-cut change is {number}?",
+                      "leverage_fingerprint": f"indexed-changes-{number}",
+                      "target_hook": "Preserve the exact change cut."}
+            if advanced:
+                values["revival_conditions"] = [{"condition": "A later revision is outside the earlier cursor.",
+                                                 "owner_refs": []}]
+            result = self._execute(RECORD_BRANCH, values, executive_epoch_id=epoch)
+            self.assertEqual(result["status"], "completed", result)
+
+        record_branch(0)
+        record_branch(1)
+        forbidden = AssertionError("indexed changes reconstructed whole history")
+        with (
+            mock.patch.object(self.store, "read_direct_recovery_facts", side_effect=forbidden),
+            mock.patch.object(store_module, "_validated_journal_index", side_effect=forbidden),
+            mock.patch.object(store_module, "_direct_recovery_facts_from_connection", side_effect=forbidden),
+        ):
+            page = self._query(epoch, "changes_since_checkpoint", page_size=1, **selection)
+        self.assertEqual(len(page["items"]), 1)
+        self.assertIsNotNone(page["next_cursor"])
+        observed = list(page["items"])
+        record_branch(1, advanced=True)
+        record_branch(2)
+        while page["next_cursor"] is not None:
+            fresh = MissionInterface(store=self.store, cas=EvidenceCAS(self.store.paths),
+                                     expected_mission_id="mission.1", canonical_snapshot=self.canonical)
+            with (
+                mock.patch.object(self.store, "read_direct_recovery_facts", side_effect=forbidden),
+                mock.patch.object(store_module, "_validated_journal_index", side_effect=forbidden),
+            ):
+                page = self._query(epoch, "changes_since_checkpoint", page_size=2,
+                                   cursor=page["next_cursor"], service=fresh, **selection)
+            observed.extend(page["items"])
+        self.assertEqual([item["current_handle"] for item in observed], [
+            "branch:branch.indexed-changes.0@1", "branch:branch.indexed-changes.1@1",
+        ])
+        with mock.patch.object(retrieval_module, "_NATIVE_EXAMINATION_QUANTUM", 1):
+            sparse = {**selection, "relations": ["retired"]}
+            page = self._query(epoch, "changes_since_checkpoint", page_size=1, **sparse)
+            self.assertEqual(page["items"], [])
+            self.assertEqual(page["completeness"], "page")
+            pages = 1
+            while page["next_cursor"] is not None:
+                page = self._query(epoch, "changes_since_checkpoint", page_size=1,
+                                   cursor=page["next_cursor"], **sparse)
+                self.assertEqual(page["items"], [])
+                pages += 1
+                self.assertLess(pages, 20)
+            self.assertEqual(page["completeness"], "exhausted")
 
     def test_all_native_collection_modes_reject_exhaustive_reconstruction_fallbacks(self):
         first = self._start()
@@ -1871,6 +2229,7 @@ class RootRetrievalTests(unittest.TestCase):
         self.assertIn(old_output, {item["id"] for item in self._query(active, "captures", pending_state="current_pending")["items"]})
         annotation = self._query(active, "read", ids=["capture-annotation:late-reviewed@1"])
         self.assertEqual(annotation["items"][0]["status"], "readable")
+        self._exercise_migrated_capture_inventory_without_recovery_scan()
 
     def test_hook_values_resolve_exact_semantic_pointers_and_strategy_relation(self):
         epoch = self._start()

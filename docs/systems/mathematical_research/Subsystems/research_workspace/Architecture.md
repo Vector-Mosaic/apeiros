@@ -224,6 +224,27 @@ The same `mission_operation_contract.py` and history owner serve historical
 inventory, fielded/content search, exact reads and one-hop explicit traversal
 for both the root console's `retrieve` history modes and the shared worker
 reader. Root history access needs no child or new semantic operation.
+Retained and current-at-cut historical inventory and search return compact
+descriptors, including exact identity, source family, origin project commit and
+a usable `history_read` selection. On schema12 they use the existing sealed
+owner-content inventory/search source boundary rather than materializing full
+scientific bodies for every descriptor. Numeric revisions retain their existing
+fixed-cut pagination. Origin commits express storage chronology, not inferred
+scientific dependence. The internal lexical search projection remains unchanged;
+the descriptor response does not repeat its full text.
+
+Deliberate `history_read` uses the same explicit owner-specific scientific
+projection as ordinary exact reads. It preserves authored nested scientific
+objects, lifecycle qualifications and supported original retained formats;
+internal custody fields are omitted by their actual owner, not by substring
+matching mathematical field names. Historical Evidence source navigation uses
+the sources of the exact selected revision. An unrequested artifact body is
+reported as not requested with its exact follow-up selection, not as a policy
+denial or complete body delivery. Exact batches preserve requested order and
+local unavailable/unsupported-format gaps; traversal retains missing targets
+with their incoming edges. Shared source/index integrity errors remain operation
+failures. Discovery descriptors are navigation, not substantive grounding or
+automatic endorsement of the records they identify.
 The historical-only `rh_mission_history` alias and its root grant action are
 retired. An assignment supplies its exact advisory Context as ground, and the
 worker retrieves that Context, Mission purpose, current records, history and
@@ -742,6 +763,18 @@ independent relation-to-source rederivation
 in existing complete audit; hashes alone cannot establish missing-source
 coverage. No asynchronous service, lazy per-query build or all-owner fallback
 is added.
+Within one ordinary index update, retained-presence event preimages are read
+as one exact-key batch through the same authenticated page reader. Shared path
+prefixes are traversed once; each requested present or absent value still binds
+to its supplied root, scope and child summaries. The writer applies the same
+before/after delta and retains unchanged physical page identities. Branch routing
+constructs its child-fence list once per batch, not once per changed key. This
+introduces neither persistent trust nor an additional index or storage format.
+The shared canonical JSON normalizer returns exact builtin scalar leaves
+directly, avoiding repeated domain-container checks during page packing. It
+continues normalizing every container descendant and mapping key; scalar-derived
+Enums and dataclasses retain their domain paths. Canonical bytes, finite-number
+and UTF-8 validation, identities and page boundaries are unchanged.
 
 Schema12 retains root6's commitment formula and seals a closed transition
 descriptor `owner_content_index` with exactly `contract_version:2`,

@@ -11487,7 +11487,11 @@ test('private bridge timings reach the Host activity reader without changing sci
   const observer = new MissionExecutionObserver(harness.config, { limits: { diskReserveBytes: 0 } })
   const execute = harness.bridge.executeSemanticOperation.bind(harness.bridge)
   const stage = { semantic_dispatch: { calls: 1, failed_calls: 0,
-    wall_inclusive_seconds: 3.5, cpu_inclusive_seconds: 2.25 } }
+    wall_inclusive_seconds: 3.5, cpu_inclusive_seconds: 2.25 },
+    ...Object.fromEntries([
+      'index_event_preimages', 'index_page_pack', 'index_page_persist', 'index_lifetime_edges',
+    ].map((name) => [name, { calls: 3, failed_calls: 0,
+      wall_inclusive_seconds: 0.25, cpu_inclusive_seconds: 0.2 }])) }
   let compared = 0
   harness.bridge.executeSemanticOperation = async (request, binding, signal, query, warning, timing) => {
     const original = await execute(request, binding, signal, query, warning)

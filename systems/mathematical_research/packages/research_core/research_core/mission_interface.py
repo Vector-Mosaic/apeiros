@@ -3377,11 +3377,15 @@ class MissionInterface:
         }
 
     def _read_historical_strategy(self, identity: str, revision: int | None) -> tuple[Mapping[str, Any], int, str]:
-        from .owner_content_access import is_retained_strategy_document
-
         stored = self._store.read_strategy_revision(
             mission_id=self._mission_id, strategy_id=identity, revision=revision,
         )
+        return self._historical_strategy_from_stored(identity, stored)
+
+    def _historical_strategy_from_stored(self, identity: str, stored: Mapping[str, Any]) -> tuple[Mapping[str, Any], int, str]:
+        """Interpret one source-authenticated selection without reading it again."""
+        from .owner_content_access import is_retained_strategy_document
+
         document = stored["payload"]
         selected_revision = int(stored["revision"])
         if is_retained_strategy_document(document, identity=identity, mission_id=self._mission_id):
@@ -3402,6 +3406,25 @@ class MissionInterface:
                 "Authenticated retained Strategy format is unsupported by the current scientific reader."
             ) from exc
         return strategy.record.document, selected_revision, _strategy_readable_content(strategy)
+
+    def _historical_strategy_scientific_document(
+        self, identity: str, document: Mapping[str, Any], indexed_content: str,
+    ) -> Mapping[str, Any]:
+        from .executive_orientation import semantic_owner_document
+        from .owner_content_access import is_retained_strategy_document
+
+        if is_retained_strategy_document(document, identity=identity, mission_id=self._mission_id):
+            # Closed retained formats keep literal scientific fields. Only the
+            # enclosing Mission binding and custody digest are not reader text.
+            projected = {
+                "retained_format": "branch_strategy_capsule_or_conversion_placeholder",
+                "document": {key: deep_thaw(value) for key, value in document.items()
+                             if key not in {"mission_id", "decision_capsule_sha256"}},
+            }
+        else:
+            projected = semantic_owner_document("strategy", document)
+        projected["formal_requests"] = loads_strict_json(indexed_content)["formal_requests"]
+        return projected
 
     def _direct_readable_item(
         self,
@@ -3609,6 +3632,115 @@ class MissionInterface:
         # does not turn historical model-visible body text into instructions.
         return "untrusted_mathematical_material"
 
+    def _historical_descriptor(self, record: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Expose authenticated navigation, not a silently shortened argument."""
+        record_id = self._historical_record_id(record)
+        kind, identity, _revision = self._parse_retrieval_id(record_id)
+        return {
+            "id": record_id, "kind": kind, "title": identity,
+            "readable_content": canonical_json_bytes({
+                "record_id": record_id,
+                "source_family": str(record["source_family"]),
+                "origin_project_commit": int(record["project_commit"]),
+                "content_status": "not_requested",
+                "read_selection": {
+                    "mode": "history_read", "purpose": "Read this exact scientific source and its qualifications.",
+                    "ids": [record_id], "include_raw_bodies": kind == "capture-artifact",
+                },
+            }).decode("utf-8"),
+            "completeness": "descriptor",
+            "trust_class": self._historical_trust_class(str(record["source_family"])),
+            "match_provenance": [], "edge_provenance": [],
+        }
+
+    def _historical_gap(
+        self, record_id: str, reason: str, *, omissions: list[str] | None,
+    ) -> Mapping[str, Any]:
+        kind, identity, _revision = self._parse_retrieval_id(record_id)
+        if omissions is not None:
+            omissions.append(f"{record_id}: {reason}")
+        return {
+            "id": record_id, "kind": kind, "title": identity,
+            "readable_content": canonical_json_bytes({
+                "status": "unavailable", "record_id": record_id, "reason": reason,
+                "correction": "Keep this exact source gap distinct from readable material; no mathematical conclusion follows from its absence.",
+            }).decode("utf-8"),
+            "completeness": "descriptor",
+            "trust_class": self._historical_trust_class(kind),
+            "match_provenance": [], "edge_provenance": [],
+        }
+
+    def _historical_scientific_item(
+        self, record: Mapping[str, Any], *, include_raw_body: bool,
+        project_commit_cut: int | None,
+    ) -> Mapping[str, Any] | None:
+        """Read exact science without changing the sealed lexical projection.
+
+        Search's historical projection remains an internal index contract.
+        Deliberate reads use the same owner-specific scientific projection as
+        ordinary exact reads, with original-format readers for retained owners.
+        """
+        from .executive_orientation import semantic_owner_document
+        from .mission_retrieval import evidence_source_navigation
+
+        record_id = self._historical_record_id(record)
+        kind, identity, revision = self._parse_retrieval_id(record_id)
+        if kind in {"capture", "capture-artifact"}:
+            if kind == "capture-artifact" and not include_raw_body:
+                return self._historical_descriptor(record)
+            return self._direct_readable_item(record_id, include_raw_body=include_raw_body)
+        sources = None
+        retained_format = None
+        if kind == "strategy":
+            document, _selected_revision, indexed_content = self._read_historical_strategy(identity, revision)
+            projected = self._historical_strategy_scientific_document(identity, document, indexed_content)
+        elif kind == "branch" and project_commit_cut is not None and self._store.read_metadata()["schema_version"] == 12:
+            selected = self._store.read_indexed_observation_owner(
+                mission_id=self._mission_id, kind=kind, identity=identity,
+                revision=revision, source_project_commit=project_commit_cut,
+            )
+            if selected is None:
+                return None
+            document = selected["owner"]["document"]
+            if "mission_id" not in document:
+                # Its existing source reader authenticates the legacy linked
+                # Mission scope. It is not a modern Branch or a new writer.
+                retained_format = "branch_control_record"
+                projected = {key: deep_thaw(document[key]) for key in (
+                    "branch_id", "revision", "current_strategy_id", "current_disposition",
+                    "disposition_actor_kind", "lifecycle",
+                ) if key in document}
+        elif kind == "evidence":
+            retained = self._store.read_evidence_meaning_revision(identity, revision=revision)
+            document = retained["record"]
+            if document["subject"].get("mission_id") != self._mission_id:
+                return None
+            sources = retained["sources"]
+        elif kind == "capture-annotation":
+            annotation = read_capture_scope_annotation(self._store, annotation_id=identity, revision=revision)
+            capture = read_raw_capture(self._store, capture_id=annotation.capture_id)
+            if capture.mission_id != self._mission_id:
+                return None
+            document = {
+                "annotation_id": annotation.annotation_id, "capture_id": annotation.capture_id,
+                "annotation_kind": annotation.annotation_kind, "lifecycle": annotation.lifecycle,
+                "exact_scope": deep_thaw(annotation.exact_scope),
+            }
+        else:
+            document = self._historical_authoritative_document(record_id)
+        if kind != "strategy":
+            if retained_format is None:
+                projected = semantic_owner_document(kind, document)
+            else:
+                projected = {"retained_format": retained_format, "document": projected}
+        if sources is not None:
+            projected["source_navigation"] = evidence_source_navigation(sources)
+        return {
+            "id": record_id, "kind": kind, "title": identity,
+            "readable_content": canonical_json_bytes(projected).decode("utf-8"),
+            "completeness": "complete",
+        }
+
     @operation_timing_stage("history_materialize")
     def _historical_item_from_record(
         self,
@@ -3616,12 +3748,16 @@ class MissionInterface:
         *,
         include_raw_body: bool,
         omissions: list[str] | None = None,
+        scientific_projection: bool = False,
+        project_commit_cut: int | None = None,
     ) -> Mapping[str, Any] | None:
         record_id = self._historical_record_id(record)
         try:
-            readable = self._direct_readable_item(
-                record_id,
-                include_raw_body=include_raw_body,
+            readable = (
+                self._historical_scientific_item(record, include_raw_body=include_raw_body,
+                                                 project_commit_cut=project_commit_cut)
+                if scientific_projection else
+                self._direct_readable_item(record_id, include_raw_body=include_raw_body)
             )
         except _RetainedStrategyFormatUnavailable as exc:
             if omissions is not None:
@@ -3634,11 +3770,23 @@ class MissionInterface:
                 }),
                 "completeness": "descriptor",
             }
-        except (StaleCommandError, ValueError) as exc:
+        except RawCaptureArtifactUnavailableError as exc:
+            if not scientific_projection:
+                raise
+            return self._historical_gap(record_id, str(exc.disposition), omissions=omissions)
+        except StaleCommandError as exc:
+            if not scientific_projection:
+                if "another Mission" in str(exc) or "absent from Mission" in str(exc):
+                    return None
+                raise
+            return self._historical_gap(record_id, "not_found_or_unavailable_at_cut", omissions=omissions)
+        except ValueError as exc:
             if "another Mission" in str(exc) or "absent from Mission" in str(exc):
                 return None
             raise
         if readable is None:
+            if scientific_projection:
+                return self._historical_gap(record_id, "not_found_in_mission_at_cut", omissions=omissions)
             raise WorkspaceIntegrityError(
                 "retained historical record has no direct readable owner"
             )
@@ -3652,7 +3800,7 @@ class MissionInterface:
         }
 
 
-    def _historical_authoritative_document(self, record_id: str) -> Any:
+    def _historical_authoritative_document(self, record_id: str, *, project_commit_cut: int | None = None) -> Any:
         """Read exact retained meaning for relationship extraction only."""
 
         kind, identity, revision = self._parse_retrieval_id(record_id)
@@ -3666,6 +3814,14 @@ class MissionInterface:
                 ).record.document
             )
         if kind == "branch":
+            if project_commit_cut is not None and self._store.read_metadata()["schema_version"] == 12:
+                selected = self._store.read_indexed_observation_owner(
+                    mission_id=self._mission_id, kind=kind, identity=identity,
+                    revision=revision, source_project_commit=project_commit_cut,
+                )
+                if selected is None:
+                    raise StaleCommandError("Branch is absent from Mission at the selected cut")
+                return deep_thaw(selected["owner"]["document"])
             return deep_thaw(
                 read_branch_revision(
                     self._store,
@@ -3736,7 +3892,7 @@ class MissionInterface:
     @staticmethod
     def _historical_document(item: Mapping[str, Any]) -> Any:
         try:
-            return loads_strict_json(str(item["readable_content"]))
+            return loads_strict_json(str(item.get("readable_content", "")))
         except (TypeError, UnicodeError, ValueError):
             return None
 
@@ -3910,6 +4066,15 @@ class MissionInterface:
                     f"capture:{capture_id}",
                     "/capture_id",
                 )
+        if source_kind == "evidence":
+            # Deliberate exact reads carry the revision owner's authenticated
+            # Capture scopes. The sealed search projection has no such sidecar
+            # and remains unchanged; raw artifact bodies are never expanded.
+            projected = MissionInterface._historical_document(item)
+            navigation = projected.get("source_navigation") if isinstance(projected, Mapping) else None
+            if isinstance(navigation, Mapping):
+                for index, source in enumerate(navigation.get("items", ())):
+                    add("capture_artifact", str(source["handle"]), f"/source_navigation/items/{index}/handle")
         return tuple(edges[key] for key in sorted(edges)) if sort_result else tuple(edges.values())
 
     def _execute_scientific_history_read(
@@ -3971,11 +4136,11 @@ class MissionInterface:
             )
 
         with nullcontext():
-            root6_history = (
-                int(self._store.read_metadata()["root_digest_version"]) == 6
-            )
+            metadata = self._store.read_metadata()
+            root6_history = int(metadata["root_digest_version"]) == 6
+            indexed_inventory = int(metadata["schema_version"]) == 12
 
-            if root6_history and query_mode == "history_inventory" and revision_scope == "retained_history" and (
+            if root6_history and not indexed_inventory and query_mode == "history_inventory" and revision_scope == "retained_history" and (
                 position == 0 or isinstance(position, str)
             ):
                 after: Mapping[str, Any] | None = None
@@ -4013,7 +4178,7 @@ class MissionInterface:
                             omissions=coverage["omissions"],
                         )
                         if item is not None:
-                            page.append(item)
+                            page.append(self._historical_descriptor(record))
                     next_after = batch["next_after"]
                     if next_after is None:
                         break
@@ -4044,14 +4209,12 @@ class MissionInterface:
                 )
 
             if query_mode == "history_search" or (
-                query_mode == "history_inventory" and revision_scope == "current_at_cut"
+                query_mode == "history_inventory" and (revision_scope == "current_at_cut" or indexed_inventory)
             ):
                 from .mission_retrieval import (
                     _indexed_position, _seal_indexed_position, _validate_indexed_binding,
                 )
-                from .owner_content_projection import (
-                    DELEGATED_FAMILY_KINDS, project_delegated_fields,
-                )
+                from .owner_content_projection import DELEGATED_FAMILY_KINDS
 
                 options = {
                     "mission_id": self._mission_id,
@@ -4076,39 +4239,18 @@ class MissionInterface:
                     record_id = f"{kind}:{identity}"
                     if kind not in {"capture", "capture-artifact"}:
                         record_id += f"@{reference['revision']}"
-                    if query_mode == "history_inventory":
-                        # No candidate bodies are read until explicitly asked.
-                        page.append({
-                            "id": record_id, "kind": kind, "title": identity,
-                            "readable_content": _readable_content({
-                                "id": record_id, "revision_scope": revision_scope,
-                                "project_commit_cut": int(project_commit_cut),
-                            }),
-                            "completeness": "descriptor",
-                            "trust_class": self._historical_trust_class(kind),
-                            "match_provenance": [], "edge_provenance": [],
-                        })
-                        continue
-                    record = self._store.read_retained_history_record(
-                        source_family=self._historical_source_family(record_id),
-                        identity=identity,
-                        revision=None if kind in {"capture", "capture-artifact"} else int(reference["revision"]),
-                        cut_project_commit=int(project_commit_cut),
-                    )
-                    if record is None:
-                        raise WorkspaceIntegrityError("indexed historical source is unavailable at its authenticated cut")
-                    item = self._historical_item_from_record(record, include_raw_body=False, omissions=coverage["omissions"])
-                    if item is None:
-                        raise WorkspaceIntegrityError("indexed historical source crosses Mission custody")
-                    field_values = project_delegated_fields(
-                        item, authoritative_document=self._historical_authoritative_document(record_id),
-                    )
-                    matched = [field for field in requested_fields
-                               if search_query.casefold() in field_values[field].casefold()]
-                    if not matched or sorted(matched) != sorted(candidate["matched_fields"]):
-                        raise WorkspaceIntegrityError("historical content index differs from authenticated search projection")
+                    # The shared index reader authenticates Mission membership,
+                    # origin/cut and search matches against its unchanged source
+                    # projection. Inventory needs no bodies; search must not
+                    # reconstruct them a second time merely to return navigation.
+                    item = self._historical_descriptor({
+                        "source_family": self._historical_source_family(record_id),
+                        "identity": identity,
+                        "revision": None if kind in {"capture", "capture-artifact"} else int(reference["revision"]),
+                        "project_commit": int(candidate["source_origin_project_commit"]),
+                    })
                     page.append({**deep_thaw(item), "match_provenance": [
-                        {"field": field, "query": search_query} for field in matched
+                        {"field": field, "query": search_query} for field in candidate["matched_fields"]
                     ]})
                 more = bool(batch["has_more"])
                 if more and batch["next_after"] is None:
@@ -4156,43 +4298,49 @@ class MissionInterface:
                             return None
                         raise MissionInterfaceError(
                             "historical_read_material_unavailable",
-                            f"Historical record {requested_id!r} is outside this grant/cut.",
+                            f"Historical record {requested_id!r} is unavailable in this Mission at the selected cut.",
                         ) from exc
                     if source_family not in requested_families:
                         if not required:
                             return None
                         raise MissionInterfaceError(
                             "historical_read_material_unavailable",
-                            f"Historical record {requested_id!r} is outside this grant/cut.",
+                            f"Historical record {requested_id!r} is unavailable in this Mission at the selected cut.",
                         )
-                    record = self._store.read_retained_history_record(
-                        source_family=source_family,
-                        identity=identity,
-                        revision=revision,
-                        cut_project_commit=cut,
-                    )
+                    try:
+                        record = self._store.read_retained_history_record(
+                            source_family=source_family,
+                            identity=identity,
+                            revision=revision,
+                            cut_project_commit=cut,
+                        )
+                    except StaleCommandError:
+                        if required:
+                            raise
+                        return None
                     if record is None and required:
                         raise MissionInterfaceError(
                             "historical_read_material_unavailable",
-                            f"Historical record {requested_id!r} is outside this grant/cut.",
+                            f"Historical record {requested_id!r} is unavailable in this Mission at the selected cut.",
                         )
                     return record
 
                 if query_mode == "history_read":
                     page = []
                     for requested_id in requested_ids:
-                        record = exact_record(requested_id, required=True)
-                        assert record is not None
+                        record = exact_record(requested_id, required=False)
+                        if record is None:
+                            page.append(self._historical_gap(requested_id, "not_found_in_mission_at_cut", omissions=coverage["omissions"]))
+                            continue
                         item = self._historical_item_from_record(
                             record,
                             include_raw_body=include_raw_bodies,
                             omissions=coverage["omissions"],
+                            scientific_projection=True,
+                            project_commit_cut=cut,
                         )
                         if item is None:
-                            raise MissionInterfaceError(
-                                "historical_read_material_unavailable",
-                                f"Historical record {requested_id!r} is unavailable.",
-                            )
+                            item = self._historical_gap(requested_id, "not_found_in_mission_at_cut", omissions=coverage["omissions"])
                         page.append(item)
                     next_cursor = None
                 else:
@@ -4213,22 +4361,24 @@ class MissionInterface:
                         after_target = decoded["target_after"]
                     target_edges: dict[str, list[Mapping[str, Any]]] = {}
                     for requested_id in requested_ids:
-                        source_record = exact_record(requested_id, required=True)
-                        assert source_record is not None
+                        source_record = exact_record(requested_id, required=False)
+                        if source_record is None:
+                            coverage["omissions"].append(f"{requested_id}: traversal source not found in this Mission at the selected cut")
+                            continue
                         source_id = self._historical_record_id(source_record)
                         source = self._historical_item_from_record(
                             source_record,
                             include_raw_body=False,
                             omissions=coverage["omissions"],
+                            scientific_projection=source_record["source_family"] not in {"captures", "capture_artifacts"},
+                            project_commit_cut=cut,
                         )
                         if source is None:
-                            raise MissionInterfaceError(
-                                "historical_read_material_unavailable",
-                                f"Historical record {requested_id!r} is unavailable.",
-                            )
-                        if source["kind"] == "strategy" and source["completeness"] == "descriptor":
+                            coverage["omissions"].append(f"{requested_id}: traversal source unavailable at the selected cut")
                             continue
-                        authoritative = self._historical_authoritative_document(source_id)
+                        if source["completeness"] == "descriptor":
+                            continue
+                        authoritative = self._historical_authoritative_document(source_id, project_commit_cut=cut)
                         for edge in self._historical_explicit_edges(
                             source,
                             relationship_kinds,
@@ -4246,13 +4396,14 @@ class MissionInterface:
                     page = []
                     for target_id in selected_targets[:page_size]:
                         target_record = exact_record(target_id, required=False)
-                        if target_record is None:
-                            continue
-                        target = self._historical_item_from_record(target_record, include_raw_body=False, omissions=coverage["omissions"])
-                        if target is not None:
-                            page.append({**deep_thaw(target), "edge_provenance": sorted(
-                                target_edges[target_id], key=canonical_json_bytes,
-                            )})
+                        target = (None if target_record is None else
+                                  self._historical_item_from_record(target_record, include_raw_body=False,
+                                      omissions=coverage["omissions"], scientific_projection=True, project_commit_cut=cut))
+                        if target is None:
+                            target = self._historical_gap(target_id, "relationship_target_not_found_at_cut", omissions=coverage["omissions"])
+                        page.append({**deep_thaw(target), "edge_provenance": sorted(
+                            target_edges[target_id], key=canonical_json_bytes,
+                        )})
                     next_cursor = (
                         None
                         if len(selected_targets) <= page_size
@@ -4331,12 +4482,12 @@ class MissionInterface:
                     return selected[1]
                 raise MissionInterfaceError(
                     "historical_read_material_unavailable",
-                    f"Historical record {record_id!r} is outside this grant/cut.",
+                    f"Historical record {record_id!r} is unavailable in this Mission at the selected cut.",
                 )
 
             selected_items: list[Mapping[str, Any]]
             if query_mode == "history_inventory":
-                selected_items = list(items_by_id.values())
+                selected_items = [self._historical_descriptor(records_by_id[key]) for key in items_by_id]
             elif query_mode == "history_search":
                 folded_query = search_query.casefold()
                 selected_items = []
@@ -4360,47 +4511,62 @@ class MissionInterface:
                             matches.append({"field": field, "query": search_query})
                     if matches:
                         selected_items.append(
-                            {**deep_thaw(item), "match_provenance": matches}
+                            {**deep_thaw(self._historical_descriptor(records_by_id[key])), "match_provenance": matches}
                         )
             elif query_mode == "history_read":
                 selected_items = []
                 for requested_id in requested_ids:
-                    resolved = resolve_requested_id(requested_id)
+                    try:
+                        resolved = resolve_requested_id(requested_id)
+                    except MissionInterfaceError:
+                        selected_items.append(self._historical_gap(requested_id, "not_found_in_mission_at_cut", omissions=coverage["omissions"]))
+                        continue
                     record = records_by_id[resolved]
                     item = self._historical_item_from_record(
                         record,
                         include_raw_body=include_raw_bodies,
                         omissions=coverage["omissions"],
+                        scientific_projection=True,
+                        project_commit_cut=project_commit_cut,
                     )
                     if item is None:
-                        raise MissionInterfaceError(
-                            "historical_read_material_unavailable",
-                            f"Historical record {requested_id!r} is unavailable.",
-                        )
+                        item = self._historical_gap(requested_id, "not_found_in_mission_at_cut", omissions=coverage["omissions"])
                     selected_items.append(item)
             else:
                 target_edges: dict[str, list[Mapping[str, Any]]] = {}
                 for requested_id in requested_ids:
-                    source_id = resolve_requested_id(requested_id)
-                    source = items_by_id[source_id]
+                    try:
+                        source_id = resolve_requested_id(requested_id)
+                    except MissionInterfaceError:
+                        coverage["omissions"].append(f"{requested_id}: traversal source not found at the selected cut")
+                        continue
+                    source_record = records_by_id[source_id]
+                    source = self._historical_item_from_record(
+                        source_record, include_raw_body=False, omissions=coverage["omissions"],
+                        scientific_projection=source_record["source_family"] not in {"captures", "capture_artifacts"},
+                        project_commit_cut=project_commit_cut,
+                    )
+                    if source is None or source["completeness"] == "descriptor":
+                        continue
                     for edge in self._historical_explicit_edges(
                         source,
                         relationship_kinds,
                         authoritative_document=documents_by_id[source_id],
                     ):
                         target_id = str(edge["target_id"])
-                        if target_id in items_by_id:
-                            target_edges.setdefault(target_id, []).append(edge)
-                selected_items = [
-                    {
-                        **deep_thaw(items_by_id[target_id]),
-                        "edge_provenance": sorted(
-                            target_edges[target_id],
-                            key=canonical_json_bytes,
-                        ),
-                    }
-                    for target_id in sorted(target_edges)
-                ]
+                        target_edges.setdefault(target_id, []).append(edge)
+                selected_items = []
+                for target_id in sorted(target_edges):
+                    target = (self._historical_item_from_record(
+                        records_by_id[target_id], include_raw_body=False,
+                        omissions=coverage["omissions"], scientific_projection=True,
+                        project_commit_cut=project_commit_cut,
+                    ) if target_id in records_by_id else None)
+                    if target is None:
+                        target = self._historical_gap(target_id, "relationship_target_not_found_at_cut", omissions=coverage["omissions"])
+                    selected_items.append({**deep_thaw(target), "edge_provenance": sorted(
+                        target_edges[target_id], key=canonical_json_bytes,
+                    )})
 
             if query_mode == "history_read":
                 page = selected_items

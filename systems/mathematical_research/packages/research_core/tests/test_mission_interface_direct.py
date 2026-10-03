@@ -1001,12 +1001,34 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             terminal_page["coverage"],
             first_page["result"]["coverage"],
         )
+        resized_page = reopened.execute_research_read(
+            self._research_request(
+                {
+                    "mode": "history_inventory",
+                    "purpose": "Continue the same scientific history in a larger piece.",
+                    "page_size": 2,
+                    "cursor": cursor,
+                },
+            ),
+            binding=binding,
+            research_query_context=self.research_query_context,
+        )["result"]
+        self.assertEqual(
+            resized_page["project_commit_cut"],
+            first_page["result"]["project_commit_cut"],
+        )
+        self.assertEqual(
+            resized_page["items"][0]["id"],
+            second_page["result"]["items"][0]["id"],
+        )
+        self.assertLessEqual(len(resized_page["items"]), 2)
         with self.assertRaisesRegex(MissionInterfaceError, "continuation"):
             reopened.execute_research_read(
                 self._research_request(
                     {
                         "mode": "history_inventory",
-                        "purpose": "Change the normalized query.",
+                        "purpose": "Change the selected scientific source families.",
+                        "source_families": ["strategies"],
                         "page_size": 2,
                         "cursor": cursor,
                     },
@@ -1085,8 +1107,8 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                 evidence_id=evidence_id, revision=revision, subtype="executive_continuity",
                 subject={
                     "mission_id": "mission.1", "statement": statement,
-                    "internal_note": "ctxh1/retained-private-reference",
-                    "provenance": {"private": "withheld-provenance-marker"},
+                    "provenance": {"argument_origin": "Earlier finite covering construction."},
+                    "closure": {"qualification": "This closure is topological, not a workflow state."},
                 },
                 exact_scope="Only the retained bounded continuity judgment.",
                 rigor="model_judgment", limitations=("Not a proved mathematical result.",),
@@ -1153,6 +1175,12 @@ class DirectMissionInterfaceTests(unittest.TestCase):
                     self.assertEqual([item["id"] for item in result["result"]["items"]], [
                         f"evidence:{evidence_id}@{revision}" for revision in expected_revisions
                     ])
+                    for item in result["result"]["items"]:
+                        self.assertEqual(item["completeness"], "descriptor")
+                        descriptor = json.loads(item["readable_content"])
+                        self.assertEqual(descriptor["content_status"], "not_requested")
+                        self.assertEqual(descriptor["read_selection"]["ids"], [item["id"]])
+                        self.assertNotIn("bounded continuity judgment", item["readable_content"])
         exact = retrieve(mode="history_read", ids=[f"evidence:{evidence_id}@1",
                                                      f"evidence:{evidence_id}"])
         self.assertEqual(exact["schema_version"], "mathematical_research.research_read_result.v2")
@@ -1168,8 +1196,14 @@ class DirectMissionInterfaceTests(unittest.TestCase):
             self.assertEqual(document["limitations"], ["Not a proved mathematical result."])
             self.assertEqual(document["non_inferences"], ["Does not establish RH."])
             self.assertEqual(item["trust_class"], "untrusted_mathematical_material")
-            for withheld in ("ctxh1", "withheld-provenance-marker", "Pending factual output before checkpoint."):
-                self.assertNotIn(withheld, item["readable_content"])
+            self.assertEqual(document["subject"]["provenance"], {"argument_origin": "Earlier finite covering construction."})
+            self.assertEqual(document["subject"]["closure"], {"qualification": "This closure is topological, not a workflow state."})
+            self.assertEqual(document["source_navigation"]["items"], [{
+                "ordinal": 0, "handle": f"capture-artifact:{capture_id}#0",
+                "exact_scope": {"scope": "The exact retained source."},
+            }])
+            self.assertNotIn("mission_id", document["subject"])
+            self.assertNotIn("Pending factual output before checkpoint.", item["readable_content"])
         predecessor = retrieve(mode="history_traverse", ids=[f"evidence:{evidence_id}@2"],
                                relationship_kinds=["revision_predecessor"])
         self.assertEqual([item["id"] for item in predecessor["result"]["items"]],
@@ -1188,9 +1222,9 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         foreign = deep_thaw(self.store.read_evidence_meaning_revision(evidence_id, 1))
         foreign["record"]["subject"]["mission_id"] = "mission.other"
         with mock.patch.object(self.store, "read_evidence_meaning_revision", return_value=foreign):
-            with self.assertRaises(MissionInterfaceError) as denied:
-                retrieve(mode="history_read", ids=[f"evidence:{evidence_id}@1"])
-            self.assertEqual(denied.exception.code, "historical_read_material_unavailable")
+            denied = retrieve(mode="history_read", ids=[f"evidence:{evidence_id}@1"])
+            self.assertEqual(json.loads(denied["result"]["items"][0]["readable_content"])["status"], "unavailable")
+            self.assertNotIn("continuity-first-needle", denied["result"]["items"][0]["readable_content"])
             with self.assertRaisesRegex(ValueError, "another Mission"):
                 self.interface._historical_authoritative_document(f"evidence:{evidence_id}@1")
         with mock.patch.object(self.store, "read_evidence_meaning_revision",

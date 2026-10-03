@@ -7,8 +7,8 @@ import sys
 import unittest
 from contextlib import closing
 from itertools import chain, pairwise
-from dataclasses import replace
-from enum import Enum
+from dataclasses import dataclass, replace
+from enum import Enum, IntEnum, StrEnum
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from unittest import mock
@@ -20,6 +20,7 @@ if str(PACKAGE_ROOT) not in sys.path:
 
 from research_core import owner_content_index as index_module  # noqa: E402
 from research_core import owner_content_pages as pages_module  # noqa: E402
+from research_core import json_support as json_module  # noqa: E402
 from research_core.json_support import canonical_json_bytes  # noqa: E402
 
 
@@ -306,6 +307,50 @@ class OwnerContentIndexTests(unittest.TestCase):
 
     def _native_json_guards(self):
         """Native encoding preserves bytes; provenance never broadens its input."""
+        for value in (None, False, True, 0, 2 ** 80, -0.0, 1.25, "Σ"):
+            with mock.patch.object(json_module, "is_dataclass",
+                    side_effect=AssertionError("builtin scalar entered domain normalization")):
+                self.assertIs(json_module.json_compatible(value), value)
+
+        class DomainKind(Enum):
+            LABEL = "Σ"
+
+        class Number(IntEnum):
+            ONE = 1
+
+        class Text(StrEnum):
+            LABEL = "Σ"
+
+        @dataclass
+        class DomainRecord:
+            label: object
+            members: object
+
+        @dataclass
+        class TaggedInt(int):
+            tag: int
+
+        class NumberSubclass(int):
+            pass
+
+        class TextSubclass(str):
+            pass
+
+        domain_pairs = (
+            (DomainKind.LABEL, "Σ"), (Number.ONE, 1), (Text.LABEL, "Σ"),
+            (TaggedInt(7), {"tag": 7}), ({"β", "α"}, ["α", "β"]),
+            (frozenset({2, 10}), [10, 2]),
+            (DomainRecord(DomainKind.LABEL, frozenset({2, 10})),
+             {"label": "Σ", "members": [10, 2]}),
+        )
+        for value, expected in domain_pairs:
+            actual = json_module.json_compatible(value)
+            self.assertIs(type(actual), type(expected))
+            self.assertEqual(actual, expected)
+            self.assertEqual(canonical_json_bytes(value), _native_json_bytes(expected))
+        for value in (NumberSubclass(7), TextSubclass("Σ")):
+            self.assertIs(json_module.json_compatible(value), value)
+
         texts = ('null', 'true', 'false', '0', '-0.0', '1.25', '1e-100',
                  '1208925819614629174706193', '""', '[]', '{}',
                  r'"Stra\u00dfe \u0130 \u03a3 \ud83d\ude00 \u0000 \\ \""',
@@ -406,6 +451,31 @@ class OwnerContentIndexTests(unittest.TestCase):
                 retained.append((result, entries))
             root = retained[-1][0]
             self.assertGreaterEqual(root["height"], 2)
+            # A batch preserves every point lookup, including absent keys,
+            # while visiting shared path prefixes only once. Count structural
+            # visits, not elapsed-time thresholds or warm-cache luck.
+            lookup_keys = [key for key, _value in values] + [("missing",), ("zzzz",)]
+            with compact._operation(), mock.patch.object(compact, "_node", wraps=compact._node) as nodes:
+                point_values = {key: compact._get(root, scope, key) for key in lookup_keys}
+                point_visits = nodes.call_count
+            with compact._operation(), mock.patch.object(compact, "_node", wraps=compact._node) as nodes:
+                batch_values = compact._get_many(root, scope, lookup_keys)
+                batch_visits = nodes.call_count
+            self.assertEqual(batch_values, point_values)
+            self.assertLess(batch_visits, point_visits)
+            self.assertIsNone(batch_values[("missing",)])
+            with compact._operation():
+                fault_child = compact._node(root, scope)["children"][-1]["digest"]
+            connection.execute("SAVEPOINT batched_read_fault")
+            try:
+                connection.execute("DELETE FROM packed_posting_experiment WHERE digest=?", (fault_child,))
+                with compact._operation(), self.assertRaises(IndexIntegrityError):
+                    compact._get_many(root, scope, [lookup_keys[-1]])
+            finally:
+                connection.execute("ROLLBACK TO batched_read_fault")
+                connection.execute("RELEASE batched_read_fault")
+            with compact._operation(), self.assertRaises(IndexIntegrityError):
+                compact._get_many(root, ("wrong-scope",), [lookup_keys[0]])
             with compact._operation():
                 unchanged = compact._commit(compact._finish(scope, compact._update(root, scope,
                     {values[10][0]: (values[10][1], values[10][1])})))
@@ -605,7 +675,20 @@ class OwnerContentIndexTests(unittest.TestCase):
                 def unprepared_seal(selected_scope, kind, items, *, prepared=None):
                     return direct_seal(selected_scope, kind, items)
 
-                with mock.patch.object(parity[1], "_seal", new=unprepared_seal):
+                point_update = parity[1]._update
+                def unbatched_fences_update(selected_root, selected_scope, changes):
+                    if not changes or selected_root["kind"] == "range-cell":
+                        return point_update(selected_root, selected_scope, changes)
+                    children = parity[1]._node(selected_root, selected_scope)["children"]
+                    batches = [{} for _child in children]
+                    for key, change in changes.items():
+                        batches[parity[1]._route(children, key)][key] = change
+                    pages = [page for child, batch in zip(children, batches)
+                             for page in unbatched_fences_update(child, selected_scope, batch)]
+                    return parity[1]._pack(selected_scope, "range-branch", parity[1]._rebalance(selected_scope, pages))
+
+                with (mock.patch.object(parity[1], "_seal", new=unprepared_seal),
+                      mock.patch.object(parity[1], "_update", new=unbatched_fences_update)):
                     for entries in ([], values[:1], values):
                         roots = [make(engine, entries) for engine in parity]
                         equal_physical(roots)
@@ -623,7 +706,10 @@ class OwnerContentIndexTests(unittest.TestCase):
                 occurrences = [pages_module.OccurrenceIndex(parity_packed[0]),
                                pages_module.OccurrenceIndex(parity_packed[1], compact_page_keys=True)]
                 direct_seal = occurrences[1]._seal
-                with mock.patch.object(occurrences[1], "_seal", new=unprepared_seal):
+                def point_preimages(selected_root, selected_scope, keys):
+                    return {key: occurrences[1]._get(selected_root, selected_scope, key) for key in keys}
+                with (mock.patch.object(occurrences[1], "_seal", new=unprepared_seal),
+                      mock.patch.object(occurrences[1], "_get_many", new=point_preimages)):
                     roots = [engine.build(initial) for engine in occurrences]
                     equal_physical(roots)
                     roots = [engine.replace_source(selected_root, OwnerContentDelta(
@@ -867,8 +953,10 @@ class OwnerContentIndexTests(unittest.TestCase):
                             if variant in item.fields and text.casefold() in item.fields[variant]["content"].casefold())
             prefix = ("lexical", PROJECT, MISSION, selected, variant, "context", "content")
             reader, found, cursor = _OccurrenceSearchFixture(experiment, root), [], None
+            pages = 0
             while True:
                 page, more = reader.page(prefix, text, 1, after=cursor)
+                pages += 1
                 found.extend(posting.key for posting in page)
                 if not more:
                     break
@@ -876,6 +964,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                 self.assertNotEqual(cursor, page[-1].key)
                 cursor = page[-1].key
             self.assertEqual(found, wanted)
+            return pages, len(found)
 
         with closing(sqlite3.connect(":memory:")) as connection:
             packed = _PageObjectFixture(connection)
@@ -885,25 +974,25 @@ class OwnerContentIndexTests(unittest.TestCase):
             bootstrap_buffers = dict(experiment.bootstrap_buffers)
             roots = [root]
             for removals, additions, source_delta in deltas:
-                # Observe the existing source updates, not another
-                # replay. Recursive _get calls are not new probes.
-                original_get, get_depth, probes = experiment._get, 0, {}
+                # Observe one outer batch, not recursive path partitions.
+                # Every negative preimage from the old point route survives.
+                original_get_many, get_depth, probes = experiment._get_many, 0, {}
 
-                def ordered_event_get(tree, scope, key):
+                def ordered_event_get_many(tree, scope, keys):
                     nonlocal get_depth
                     outer = get_depth == 0
                     get_depth += 1
                     try:
-                        value = original_get(tree, scope, key)
+                        found = original_get_many(tree, scope, keys)
                     finally:
                         get_depth -= 1
                     if outer and scope == experiment._scope("events"):
-                        identity = key[:4] + key[6:]
-                        probes.setdefault(identity, []).append(key)
-                        # These three updates add fresh retained keys;
-                        # negative preimages must still be read.
-                        self.assertIsNone(value)
-                    return value
+                        self.assertEqual(set(found), set(keys))
+                        for key in keys:
+                            identity = key[:4] + key[6:]
+                            probes.setdefault(identity, []).append(key)
+                            self.assertIsNone(found[key])
+                    return found
 
                 identities = {directory[1:3] + directory[4:] + posting.key[1:]
                               for directory, posting in additions
@@ -913,7 +1002,7 @@ class OwnerContentIndexTests(unittest.TestCase):
                     if directory[0] == "lexical"
                     and (directory[1], directory[2], directory[4], directory[5], posting.key[1]) == identity[:-1]})
                     for identity in identities}
-                with (mock.patch.object(experiment, "_get", new=ordered_event_get),
+                with (mock.patch.object(experiment, "_get_many", new=ordered_event_get_many),
                       mock.patch.object(access_module, "source_entries", side_effect=AssertionError("expanded source update")),
                       mock.patch.object(index_module, "entries_for_fields", side_effect=AssertionError("lexical Posting update")),
                       mock.patch.object(experiment, "_logical_scopes", side_effect=AssertionError("Posting reconstruction update"))):

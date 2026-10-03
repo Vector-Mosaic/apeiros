@@ -40,8 +40,26 @@ class OperationTimingTests(unittest.TestCase):
         detached = timings.snapshot()
         detached["bridge_dispatch"]["calls"] = 999
         self.assertEqual(timings.snapshot()["bridge_dispatch"]["calls"], 2)
+        substages = ("index_event_preimages", "index_page_pack", "index_page_persist", "index_lifetime_edges")
+        with mock.patch.object(operation_timing.time, "perf_counter", side_effect=range(8)), \
+                mock.patch.object(operation_timing.time, "process_time", side_effect=range(8)):
+            with capture_operation_timing() as measured:
+                for stage in substages:
+                    with operation_timing_stage(stage):
+                        pass
+        self.assertEqual(measured.snapshot(), {stage: {
+            "calls": 1, "failed_calls": 0,
+            "wall_inclusive_seconds": 1.0, "cpu_inclusive_seconds": 1.0,
+        } for stage in substages})
 
     def test_scopes_are_isolated_and_inactive_stages_do_not_read_clocks(self) -> None:
+        with mock.patch.object(operation_timing.time, "perf_counter") as inactive_wall, \
+                mock.patch.object(operation_timing.time, "process_time") as inactive_cpu:
+            for stage in ("index_event_preimages", "index_page_pack", "index_page_persist", "index_lifetime_edges"):
+                with operation_timing_stage(stage):
+                    pass
+        inactive_wall.assert_not_called()
+        inactive_cpu.assert_not_called()
         with mock.patch.object(operation_timing.time, "perf_counter", side_effect=[1, 2, 3, 4, 5, 6]) as wall, \
                 mock.patch.object(operation_timing.time, "process_time", side_effect=[1, 2, 3, 4, 5, 6]) as cpu:
             with operation_timing_stage("owner_open"):

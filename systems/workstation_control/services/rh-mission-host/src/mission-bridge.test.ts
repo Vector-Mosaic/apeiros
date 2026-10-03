@@ -142,7 +142,11 @@ test('Python bridge preflights through the pure owner route and keeps diagnostic
   const actions: string[] = []
   const scientific = { schema_version: 'fixture.semantic', exact: 'unchanged mathematical bytes' }
   const timings = { semantic_dispatch: { calls: 1, failed_calls: 0,
-    wall_inclusive_seconds: 2.5, cpu_inclusive_seconds: 1.75 } }
+    wall_inclusive_seconds: 2.5, cpu_inclusive_seconds: 1.75 },
+    ...Object.fromEntries([
+      'index_event_preimages', 'index_page_pack', 'index_page_persist', 'index_lifetime_edges',
+    ].map((stage) => [stage, { calls: 2, failed_calls: 0,
+      wall_inclusive_seconds: 0.125, cpu_inclusive_seconds: 0.1 }])) }
   let diagnostic: unknown = timings
   let ownerFailed = false
   const timingRequests: boolean[] = []
