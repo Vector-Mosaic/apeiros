@@ -72,7 +72,10 @@ class HistoricalRelationshipProjectionTests(unittest.TestCase):
 
         interface = object.__new__(MissionInterface)
         interface._mission_id = "mission.1"
-        interface._store = SimpleNamespace(read_strategy_revision=mock.Mock())
+        interface._store = SimpleNamespace(
+            read_strategy_revision=mock.Mock(),
+            read_metadata=mock.Mock(return_value={"schema_version": 12}),
+        )
         identity = "strategy.theta.1"
         base = {"strategy_id": identity, "mission_id": "mission.1", "revision": 1}
         capsule = {**base, "branch_id": "branch.theta", "is_current": True,
@@ -118,10 +121,42 @@ class HistoricalRelationshipProjectionTests(unittest.TestCase):
             })
             with mock.patch.object(interface._store, "read_strategy_revision", side_effect=AssertionError("repeated source read")):
                 at_cut = retrieval_module._exact_read(interface, item["id"], source_project_commit=23)
+                history_at_cut = interface._historical_item_from_record(
+                    record, include_raw_body=False, scientific_projection=True, project_commit_cut=23,
+                )
+                traversed_document = interface._historical_authoritative_document(item["id"], project_commit_cut=23)
             self.assertEqual(json.loads(at_cut["readable_content"]), original_format)
-            interface._store.read_indexed_observation_owner.assert_called_once_with(
+            self.assertEqual(json.loads(history_at_cut["readable_content"]), original_format)
+            self.assertEqual(traversed_document, document)
+            self.assertEqual(interface._store.read_indexed_observation_owner.call_args_list, [mock.call(
                 mission_id="mission.1", kind="strategy", identity=identity, revision=7, source_project_commit=23,
+            )] * 3)
+
+        # Indexed scientific reads keep unavailable formats local, but cannot
+        # downgrade an authenticated-source integrity failure to a harmless gap.
+        unsupported = {**placeholder, "unrecognized": True}
+        indexed = deep_thaw(interface._store.read_indexed_observation_owner.return_value)
+        indexed["owner"]["document"] = unsupported
+        indexed["owner"]["reference"]["payload_sha256"] = hashlib.sha256(canonical_json_bytes(unsupported)).hexdigest()
+        interface._store.read_indexed_observation_owner.return_value = indexed
+        with mock.patch.object(interface._store, "read_strategy_revision", side_effect=AssertionError("whole-row fallback")):
+            gap = interface._historical_item_from_record(
+                record, include_raw_body=False, scientific_projection=True, project_commit_cut=23,
             )
+            self.assertEqual(json.loads(gap["readable_content"])["status"], "retained_format_unavailable")
+            interface._store.read_indexed_observation_owner.return_value = None
+            gap = interface._historical_item_from_record(
+                record, include_raw_body=False, scientific_projection=True, project_commit_cut=23,
+            )
+            self.assertEqual(json.loads(gap["readable_content"])["status"], "unavailable")
+            with mock.patch.object(interface._store, "read_indexed_observation_owner",
+                                   side_effect=WorkspaceIntegrityError("source digest differs")):
+                with self.assertRaisesRegex(WorkspaceIntegrityError, "source digest differs"):
+                    interface._historical_item_from_record(
+                        record, include_raw_body=False, scientific_projection=True, project_commit_cut=23,
+                    )
+                with self.assertRaisesRegex(WorkspaceIntegrityError, "source digest differs"):
+                    interface._historical_authoritative_document(f"strategy:{identity}@7", project_commit_cut=23)
 
         interface._store.read_strategy_revision.return_value = {
             **row, "payload": {**placeholder, "unrecognized": True}, "payload_digest": "cd" * 32,
@@ -272,6 +307,26 @@ class RootRetrievalTests(unittest.TestCase):
             expected_root_digest=str(metadata["current_root_digest"]),
             expected_canonical_authority_digest=source.authority_digest)
         try:
+            # A real non-head root5 Strategy origin has no root6 per-row
+            # commitment. Retain it through the ordinary migration/bootstrap;
+            # a newly authored schema12 row would not expose this regression.
+            strategy_id = store_module.TypedWorkspaceId(store_module.IdentityKind.STRATEGY, "strategy.recovery")
+            inherited_argument = "Retained finite argument; the uniform extension remains unproved."
+            for ordinal in range(2):
+                head = source.store.get_head(strategy_id)
+                self.assertIsNotNone(head)
+                payload = deep_thaw(head.payload)
+                payload["integrated_comparison"] = inherited_argument if ordinal == 0 else "Later root5 account preserves the earlier qualification."
+                source.store.commit_strategy_revision(
+                    executive_epoch_id=source.epoch_id, mission_id=source.mission_id,
+                    strategy_id=strategy_id.value, payload=payload,
+                    expected_head_revision=head.reference.revision,
+                    expected_head_payload_digest=head.payload_digest, dependency_heads=None,
+                    lease=lease, command_id=f"history.root5.strategy-{ordinal}", actor="test.indexed-retained-capture",
+                    expected_canonical_authority_digest=source.authority_digest,
+                )
+                if ordinal == 0:
+                    inherited_revision = head.reference.revision + 1
             retained = prepare_raw_capture(source.store, mission_id=source.mission_id,
                 executive_epoch_id=source.epoch_id, capture_kind="output", observation_id="indexed-retained",
                 assignment_id="child:indexed-retained", provenance={"kind": "capture_fixture"},
@@ -326,6 +381,38 @@ class RootRetrievalTests(unittest.TestCase):
         checkpoint = self._execute(CHECKPOINT, {}, executive_epoch_id=middle)
         self.assertEqual(checkpoint["status"], "completed", checkpoint)
         active = self._successor("indexed-current")
+        with closing(sqlite3.connect(self.store.paths.database)) as connection:
+            inherited_origin = connection.execute(
+                "SELECT project_commit_no, changed_head_rows_json FROM transition_journal "
+                "WHERE command_id = 'history.root5.strategy-0'",
+            ).fetchone()
+        self.assertIsNotNone(inherited_origin)
+        self.assertGreater(inherited_origin[0], 0)
+        self.assertIsNone(inherited_origin[1])
+        inherited_id = f"strategy:{strategy_id.value}@{inherited_revision}"
+        original_origin = store_module._require_historical_typed_revision_origin
+
+        def forbid_inherited_row_recovery(connection, **selection):
+            if selection["object_id"] == strategy_id and int(selection["row"]["revision"]) == inherited_revision:
+                raise AssertionError("Scientific Strategy history reconstructed migrated whole-row origin")
+            return original_origin(connection, **selection)
+
+        with mock.patch.object(self.store, "read_strategy_revision", side_effect=AssertionError("Scientific Strategy history used the generic reader")), \
+             mock.patch.object(store_module, "_require_historical_typed_revision_origin", side_effect=forbid_inherited_row_recovery):
+            inherited = self._query(active, "history_read", ids=[inherited_id], include_raw_bodies=False)
+            self.assertEqual(inherited["items"][0]["id"], inherited_id)
+            self.assertEqual(json.loads(inherited["items"][0]["readable_content"])["integrated_comparison"], inherited_argument)
+            traversed = self._query(active, "history_traverse",
+                                    ids=[f"strategy:{strategy_id.value}@{inherited_revision + 1}"],
+                                    relationship_kinds=["revision_predecessor"])
+            self.assertEqual([item["id"] for item in traversed["items"]], [inherited_id])
+            self.assertEqual(json.loads(traversed["items"][0]["readable_content"])["integrated_comparison"], inherited_argument)
+            self.assertEqual(traversed["coverage"]["omissions"], [])
+            with self.store.direct_recovery_read_scope():
+                source_document = self.interface._historical_authoritative_document(
+                    inherited_id, project_commit_cut=inherited["project_commit_cut"],
+                )
+            self.assertEqual(source_document["integrated_comparison"], inherited_argument)
         expected = sorted([f"capture:{retained.capture_id}", old_output]
                           + [self._capture(active, f"indexed-current-{n}") for n in range(3)])
         self._capture(active, "indexed-assignment", kind="assignment")
@@ -505,8 +592,16 @@ class RootRetrievalTests(unittest.TestCase):
             self.assertEqual(descriptor["read_selection"]["ids"], [item["id"]])
             self.assertLessEqual(descriptor["origin_project_commit"], first["project_commit_cut"])
             self.assertNotIn("Qualified finite argument", item["readable_content"])
-        exact = self._query(epoch, "history_read", ids=[f"strategy:strategy.theta.1@{expected_revision}"], include_raw_bodies=False)
-        self.assertEqual(json.loads(exact["items"][0]["readable_content"])["integrated_comparison"], substantial_argument)
+        with mock.patch.object(self.store, "read_strategy_revision", side_effect=AssertionError("scientific read requested whole-row provenance")):
+            exact = self._query(epoch, "history_read", ids=["strategy:strategy.theta.1@2", f"strategy:strategy.theta.1@{expected_revision}"], include_raw_bodies=False)
+            self.assertEqual(json.loads(exact["items"][0]["readable_content"])["integrated_comparison"], "Scientific progression 0.")
+            self.assertEqual(json.loads(exact["items"][1]["readable_content"])["integrated_comparison"], substantial_argument)
+            with self.store.direct_recovery_read_scope():
+                beyond_cut = self.interface._historical_item_from_record(
+                    {"source_family": "strategies", "identity": "strategy.theta.1", "revision": expected_revision + 1},
+                    include_raw_body=False, scientific_projection=True, project_commit_cut=first["project_commit_cut"],
+                )
+            self.assertEqual(json.loads(beyond_cut["readable_content"])["status"], "unavailable")
         with mock.patch.object(self.store, "read_continuation_checkpoint", wraps=self.store.read_continuation_checkpoint) as checkpoint_read:
             self._query(epoch, "changes_since_checkpoint")
             checkpoint_read.assert_called_once()
@@ -536,18 +631,20 @@ class RootRetrievalTests(unittest.TestCase):
                 "reconsideration_conditions": [{"condition": "Relevant new mathematics."}],
             }, executive_epoch_id=epoch)
             self.assertEqual(written["status"], "completed", written)
-        original = self.store.read_strategy_revision
+        original = self.store.read_indexed_observation_owner
 
         def retained_format(**selection):
             # Inject only at the authenticated owner-reader boundary: origin and
             # index selection remain real; this is not a corrupted-Store test.
-            stored = deep_thaw(original(**selection))
-            if stored["revision"] == 2:
-                stored["payload"] = {"strategy_id": stored["strategy_id"], "mission_id": "mission.1", "unsupported_retained_format": True}
-                stored["payload_digest"] = hashlib.sha256(canonical_json_bytes(stored["payload"])).hexdigest()
-            return stored
+            indexed = deep_thaw(original(**selection))
+            if indexed is not None and selection["kind"] == "strategy" and selection["revision"] == 2:
+                owner = indexed["owner"]
+                owner["document"] = {"strategy_id": owner["reference"]["identity"], "mission_id": "mission.1", "unsupported_retained_format": True}
+                owner["reference"]["payload_sha256"] = hashlib.sha256(canonical_json_bytes(owner["document"])).hexdigest()
+            return indexed
 
-        with mock.patch.object(self.store, "read_strategy_revision", side_effect=retained_format):
+        with mock.patch.object(self.store, "read_indexed_observation_owner", side_effect=retained_format), \
+             mock.patch.object(self.store, "read_strategy_revision", side_effect=AssertionError("scientific read requested whole-row provenance")):
             first = self._query(epoch, "history_inventory", source_families=["strategies"], page_size=2)
             self.assertEqual([item["id"] for item in first["items"]], ["strategy:strategy.theta.1@1", "strategy:strategy.theta.1@2"])
             self.assertTrue(all(item["completeness"] == "descriptor" for item in first["items"]))
@@ -569,7 +666,8 @@ class RootRetrievalTests(unittest.TestCase):
             if selection["source_family"] == "strategies" and selection["revision"] == 2:
                 return None
             return original_lookup(**selection)
-        with mock.patch.object(self.store, "read_retained_history_record", side_effect=missing_predecessor):
+        with mock.patch.object(self.store, "read_retained_history_record", side_effect=missing_predecessor), \
+             mock.patch.object(self.store, "read_strategy_revision", side_effect=AssertionError("traversal requested whole-row provenance")):
             traversed = self._query(epoch, "history_traverse", ids=["strategy:strategy.theta.1@3"],
                                     relationship_kinds=["revision_predecessor"])
         self.assertEqual([item["id"] for item in traversed["items"]], ["strategy:strategy.theta.1@2"])

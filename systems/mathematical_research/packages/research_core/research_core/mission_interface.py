@@ -3376,10 +3376,33 @@ class MissionInterface:
             "child_thread_id": child_thread_id,
         }
 
-    def _read_historical_strategy(self, identity: str, revision: int | None) -> tuple[Mapping[str, Any], int, str]:
-        stored = self._store.read_strategy_revision(
-            mission_id=self._mission_id, strategy_id=identity, revision=revision,
-        )
+    def _read_historical_strategy(
+        self, identity: str, revision: int | None, *, project_commit_cut: int | None = None,
+    ) -> tuple[Mapping[str, Any], int, str]:
+        if project_commit_cut is not None and self._store.read_metadata()["schema_version"] == 12:
+            # Scientific history needs the selected payload and its authenticated
+            # source origin, not the generic reader's whole-row provenance proof.
+            # The indexed owner boundary also enforces the held cut and digest.
+            indexed = self._store.read_indexed_observation_owner(
+                mission_id=self._mission_id, kind="strategy", identity=identity,
+                revision=revision, source_project_commit=project_commit_cut,
+            )
+            if indexed is None:
+                raise StaleCommandError("Strategy is absent from Mission at the selected cut")
+            selected = indexed["owner"]
+            reference = selected["reference"]
+            stored = {
+                "strategy_id": reference["identity"],
+                "mission_id": selected["mission_id"],
+                "revision": reference["revision"],
+                "payload": selected["document"],
+                "payload_digest": reference["payload_sha256"],
+                **selected["revision_provenance"],
+            }
+        else:
+            stored = self._store.read_strategy_revision(
+                mission_id=self._mission_id, strategy_id=identity, revision=revision,
+            )
         return self._historical_strategy_from_stored(identity, stored)
 
     def _historical_strategy_from_stored(self, identity: str, stored: Mapping[str, Any]) -> tuple[Mapping[str, Any], int, str]:
@@ -3692,7 +3715,9 @@ class MissionInterface:
         sources = None
         retained_format = None
         if kind == "strategy":
-            document, _selected_revision, indexed_content = self._read_historical_strategy(identity, revision)
+            document, _selected_revision, indexed_content = self._read_historical_strategy(
+                identity, revision, project_commit_cut=project_commit_cut,
+            )
             projected = self._historical_strategy_scientific_document(identity, document, indexed_content)
         elif kind == "branch" and project_commit_cut is not None and self._store.read_metadata()["schema_version"] == 12:
             selected = self._store.read_indexed_observation_owner(
@@ -3831,7 +3856,9 @@ class MissionInterface:
                 ).record.document
             )
         if kind == "strategy":
-            return deep_thaw(self._read_historical_strategy(identity, revision)[0])
+            return deep_thaw(self._read_historical_strategy(
+                identity, revision, project_commit_cut=project_commit_cut,
+            )[0])
         if kind == "context":
             persisted = read_context_revision(
                 self._store,
