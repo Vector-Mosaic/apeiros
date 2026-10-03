@@ -6,7 +6,7 @@ historical latency. Importing helper modules does not discover their test suites
 """
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, is_dataclass
 from enum import Enum
@@ -369,13 +369,21 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
         records.append({"paired_evidence_context": measurement})
         # Keep the existing four admitted measurement records. This is a
         # separate, bounded index comparison, not another research dispatch.
-        records[0]["index_batch_comparison"] = self._index_batch_comparison()
+        comparison = self._index_batch_comparison()
+        records[0]["index_batch_comparison"] = comparison
+        if not comparison["batch"]["work"]["preimage_distinct_loads_exceed_cache_item_limit"]:
+            # At most one fixed wider fixture, not a scale-search loop. Keep
+            # the same text shape and page/cache settings; only population grows.
+            records[0]["index_wider_comparison"] = self._index_batch_comparison(source_count=64)
         print("RH_ORDINARY_SAVE_COST=" + json.dumps({"measurements": records, "limits": [
             "Disposable synthetic fixture, not a replica or causal attribution of production latency.",
             "Fresh facade per dispatch; Python process startup, imports, Host queue and transport are excluded.",
             "Stage times include timing-wrapper overhead; inclusive stages overlap and must not be summed.",
             "Test-only cProfile adds call overhead; function elapsed times are not production CPU attribution or an uninstrumented speed claim.",
             "Index point/batch/legacy-normalizer comparisons use identical synthetic inputs and exact rollback resets; observed elapsed/CPU costs describe only this fixture.",
+            "Test-only phase counters add overhead; cross-pass digest overlap counts repeated successful cold loads, while node calls also include warm validation.",
+            "Packing outputs are candidate page summaries, not necessarily new persisted objects; nodes_written remains separate.",
+            "A fixed 64-source comparison runs only if distinct preimage-loaded digests in the 12-source fixture do not exceed the unchanged cache item limit; no further widening or retained-corpus inference.",
             "Exclusive stages subtract immediate measured children; owner_dispatch exclusive is otherwise unclassified work.",
             "Transaction spans include owner work, not only SQLite COMMIT; direct return/replay/no-op counts describe their outcomes.",
             "The ordinary default observer is unchanged; timing collection does not depend on optional generic metric delivery.",
@@ -383,7 +391,7 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
             "No elapsed-time assertion, benchmark threshold, full audit, checkpoint, index rebuild or production mutation.",
         ]}, sort_keys=True), flush=True)
 
-    def _index_batch_comparison(self):
+    def _index_batch_comparison(self, *, source_count=12):
         """Same input/root; isolate preimage batching and scalar normalization."""
         def source(ordinal, size):
             identity = f"context.index-cost.{ordinal}"
@@ -398,7 +406,9 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                 identity, 1, hashlib.sha256(canonical_json_bytes(document)).hexdigest(), ordinal + 1,
                 document, fields, selected_at_commit=ordinal + 1)
 
-        sources = tuple(source(ordinal, 192) for ordinal in range(12))
+        # Preserve the original addition byte-for-byte in the wider population,
+        # and keep its owner absent from both baselines.
+        sources = tuple(source(ordinal, 192) for ordinal in range(source_count + 1) if ordinal != 12)
         addition = source(12, 1842)
         delta = owner_content_access.OwnerContentDelta(added_current=(addition,), added_retained=(addition,))
         connection = sqlite3.connect(":memory:")
@@ -420,20 +430,134 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                 index = view(original)
                 engine = index._engine
                 original_many = engine._get_many
+                original_edit, original_pack = engine._edit, engine._pack
+                original_node, original_load = engine._node, engine.packed._load_record
+                original_rebalance = engine._rebalance
+                event_scope = engine._scope("events")
+                phase = "other"
+                loads = {name: Counter() for name in ("event_preimages", "event_edit", "other")}
+                node_calls = Counter()
+                event_counts = {"preimage_calls": 0, "target_keys": 0, "edit_calls": 0, "changed_keys": 0}
+                packing, packed_digests = {}, defaultdict(set)
+                rebalance_depth = 0
+
+                def role(scope):
+                    if scope == engine._ROOT:
+                        return "manifest"
+                    if scope == ():
+                        return "ordinary_directory"
+                    for name in ("events", "current", "heads", "occurrences"):
+                        if scope == engine._scope(name):
+                            return name
+                    if scope[:1] == ("occurrence-field-map",):
+                        return "field_map"
+                    if scope == engine._OVERFLOW:
+                        return "overflow"
+                    return "ordinary_postings"
+
+                def load(digest, kind):
+                    result = original_load(digest, kind)
+                    loads[phase][digest] += 1
+                    return result
+
+                def node(root, scope, *, children=True):
+                    node_calls[phase] += 1
+                    return original_node(root, scope, children=children)
+
                 def preimages(root, scope, keys):
-                    if mode == "point":
-                        return {key: engine._get(root, scope, key) for key in keys}
-                    return original_many(root, scope, keys)
+                    nonlocal phase
+                    outer = scope == event_scope and phase != "event_preimages"
+                    previous = phase
+                    if outer:
+                        event_counts["preimage_calls"] += 1
+                        event_counts["target_keys"] += len(keys)
+                        phase = "event_preimages"
+                    try:
+                        if mode == "point":
+                            return {key: engine._get(root, scope, key) for key in keys}
+                        return original_many(root, scope, keys)
+                    finally:
+                        phase = previous
+
+                def edit(root, scope, changes):
+                    nonlocal phase
+                    previous = phase
+                    if scope == event_scope:
+                        event_counts["edit_calls"] += 1
+                        event_counts["changed_keys"] += len(changes)
+                        phase = "event_edit"
+                    try:
+                        return original_edit(root, scope, changes)
+                    finally:
+                        phase = previous
+
+                def pack(scope, kind, items):
+                    # Ordinary _pack callers supply existing lists. Counting
+                    # must not consume or replace the writer's input iterable.
+                    count = len(items)
+                    result = original_pack(scope, kind, items)
+                    label = role(scope) + ("_leaf" if kind == "range-cell" else "_branch")
+                    row = packing.setdefault(label, {"calls": 0, "input_rows": 0,
+                        "output_page_summaries": 0, "rebalance_pack_calls": 0,
+                        "rebalance_input_rows": 0, "rebalance_output_page_summaries": 0})
+                    row["calls"] += 1
+                    row["input_rows"] += count
+                    row["output_page_summaries"] += len(result)
+                    if rebalance_depth:
+                        row["rebalance_pack_calls"] += 1
+                        row["rebalance_input_rows"] += count
+                        row["rebalance_output_page_summaries"] += len(result)
+                    packed_digests[label].update(page["digest"] for page in result)
+                    return result
+
+                def rebalance(scope, pages):
+                    nonlocal rebalance_depth
+                    rebalance_depth += 1
+                    try:
+                        return original_rebalance(scope, pages)
+                    finally:
+                        rebalance_depth -= 1
+
                 profiler = cProfile.Profile()
                 reads_before = index.node_reads
                 normalizer = (_legacy_json_compatible if mode == "batch_legacy_normalizer"
                               else json_module.json_compatible)
-                with mock.patch.object(engine, "_get_many", new=preimages), \
-                     mock.patch.object(json_module, "json_compatible", new=normalizer):
+                with ExitStack() as counters:
+                    for owner, name, replacement in ((engine, "_get_many", preimages),
+                            (engine, "_edit", edit), (engine, "_pack", pack),
+                            (engine, "_node", node), (engine, "_rebalance", rebalance),
+                            (engine.packed, "_load_record", load),
+                            (json_module, "json_compatible", normalizer)):
+                        counters.enter_context(mock.patch.object(owner, name, new=replacement))
                     wall, cpu = time.perf_counter(), time.process_time()
                     with profiler:
                         after = index.apply_delta(delta)
                     elapsed_wall, elapsed_cpu = time.perf_counter() - wall, time.process_time() - cpu
+                shared = loads["event_preimages"].keys() & loads["event_edit"].keys()
+                work = {"event_keys": event_counts,
+                    "phases": {name: {"successful_page_loads": sum(counts.values()),
+                        "distinct_loaded_digests": len(counts),
+                        "repeated_page_loads": sum(counts.values()) - len(counts),
+                        "node_calls": node_calls[name]} for name, counts in loads.items()},
+                    "preimage_edit_shared_loaded_digests": len(shared),
+                    "edit_loads_of_preimage_loaded_digests": sum(loads["event_edit"][key] for key in shared),
+                    "packing": {name: {**counts, "distinct_candidate_output_digests": len(packed_digests[name])}
+                                for name, counts in packing.items()},
+                    "cache_items_limit": engine.cache_items_limit,
+                    "cache_bytes_limit": engine.cache_bytes_limit,
+                    "peak_cache_items": engine.peak_cache_items,
+                    "peak_cache_bytes": engine.peak_cache_bytes,
+                    "preimage_distinct_loads_exceed_cache_item_limit": int(
+                        len(loads["event_preimages"]) > engine.cache_items_limit)}
+                self.assertEqual(phase, "other")
+                self.assertEqual(rebalance_depth, 0)
+                self.assertEqual(event_counts["preimage_calls"], 1)
+                self.assertEqual(event_counts["edit_calls"], 1)
+                self.assertGreater(event_counts["target_keys"], 0)
+                self.assertLessEqual(event_counts["changed_keys"], event_counts["target_keys"])
+                self.assertEqual(sum(sum(counts.values()) for counts in loads.values()), index.node_reads - reads_before)
+                self.assertEqual(sum(node_calls.values()), sum(entry.callcount for entry in profiler.getstats()
+                    if entry.code is engine._node.__func__.__code__))
                 profile = _profile_numeric(profiler)
                 normalization = [entry for entry in profiler.getstats()
                                  if entry.code is normalizer.__code__]
@@ -445,6 +569,7 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                     "normalization_calls": normalization[0].callcount,
                     "normalization_inclusive_seconds": normalization[0].totaltime,
                     "normalization_exclusive_seconds": normalization[0].inlinetime,
+                    "work": work,
                     "function_profile": profile}
                 results[mode] = after, rows()
                 self.assertNotIn(original["root"]["digest"], {row[0] for row in results[mode][1]})
@@ -454,6 +579,7 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
             self.assertEqual(results["batch"], results["batch_legacy_normalizer"])
             for name in ("page_loads", "pages_written", "node_visits", "normalization_calls"):
                 self.assertEqual(measurements["batch"][name], measurements["batch_legacy_normalizer"][name])
+            self.assertEqual(measurements["batch"]["work"], measurements["batch_legacy_normalizer"]["work"])
             self.assertLess(measurements["batch"]["node_visits"], measurements["point"]["node_visits"])
             return {**measurements, "existing_sources": len(sources),
                 "new_content_utf8_bytes": len(addition.fields["root"]["content"].encode("utf-8")),
