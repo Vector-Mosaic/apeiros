@@ -1109,6 +1109,7 @@ type EpochScenario =
       acceptanceOracle?: JsonObject
       measurements?: { label: string; milliseconds: number }[]
       discoveryResults?: JsonObject
+      contextSaveProgress?: (phase: 'context_create' | 'context_revise', completed: boolean) => void
     }>
   | Readonly<{
       kind: 'recovery'
@@ -4532,9 +4533,13 @@ class ScriptedBoundary {
     if (this.scenario.kind === 'preserved_checkpoint_rehearsal') {
       const scenario = this.scenario
       const measured = async (label: string, call: () => any): Promise<any> => {
+        const savePhase = label === 'host_context_create' ? 'context_create'
+          : label === 'host_context_revise' ? 'context_revise' : null
+        if (savePhase) scenario.contextSaveProgress?.(savePhase, false)
         const started = performance.now()
         const result = await this.requireSuccessfulToolCall(call())
         scenario.measurements?.push({ label, milliseconds: performance.now() - started })
+        if (savePhase) scenario.contextSaveProgress?.(savePhase, true)
         return result
       }
       const oriented = await measured('host_orient',
@@ -8515,8 +8520,37 @@ test(
     const workspaceRoot = path.join(
       rehearsalRoot, 'research-staging', 'workspaces', descriptor.mission_id,
     )
+    type RehearsalPhase = 'oracle' | 'derivative_prepare' | 'host_snapshot' | 'observer_reads'
+      | 'host_run' | 'context_create' | 'context_revise' | 'derivative_readback' | 'acceptance' | 'cleanup'
+    const progressStarted = performance.now()
+    const progressPhases: { phase: RehearsalPhase; started_ms: number; completed_ms: number | null }[] = []
+    let progressElapsed = 0
+    const phaseProgress = (phase: RehearsalPhase, completed = false): void => {
+      if (!descriptor.schema_version.endsWith('.v3')) return
+      // Private, bounded fixture progress survives a killed helper. It carries no
+      // scientific content and cannot turn a failed rehearsal into acceptance.
+      try {
+        progressElapsed = Math.max(progressElapsed, Math.round(performance.now() - progressStarted))
+        const existing = progressPhases.find((row) => row.phase === phase)
+        if (completed) {
+          if (!existing || existing.completed_ms !== null) return
+          existing.completed_ms = progressElapsed
+        } else {
+          if (existing || progressPhases.length >= 10) return
+          progressPhases.push({ phase, started_ms: progressElapsed, completed_ms: null })
+        }
+        const progressPath = path.join(scratchParent, 'rehearsal-progress.json')
+        const pendingPath = `${progressPath}.tmp`
+        fs.writeFileSync(pendingPath, JSON.stringify({
+          schema: 'wc.rh_staging_rehearsal_progress.v1', elapsed_ms: progressElapsed, phases: progressPhases,
+        }), { encoding: 'utf8', mode: 0o600 })
+        fs.renameSync(pendingPath, progressPath)
+      } catch { /* Diagnostic delivery must not mask the original outcome. */ }
+    }
     const measurements: { label: string; milliseconds: number }[] = []
+    phaseProgress('oracle')
     const acceptanceOracle = preparedAcceptance ? runPreservedAcceptanceHelper(descriptor, workspaceRoot) : undefined
+    phaseProgress('oracle', true)
     const discoveryResults: JsonObject | undefined = acceptanceOracle?.discovery ? {} : undefined
     let prepared: JsonObject | null = null
     let contentionAcquire: (() => Promise<() => Promise<void>>) | null = null
@@ -8528,6 +8562,7 @@ test(
         acceptanceOracle,
         measurements,
         discoveryResults,
+        ...(descriptor.schema_version.endsWith('.v3') ? { contextSaveProgress: phaseProgress } : {}),
         acquireCheckpointSourceContention: async () => {
           assert.ok(contentionAcquire)
           return contentionAcquire()
@@ -8540,6 +8575,7 @@ test(
     try {
       await fs.promises.mkdir(rehearsalRoot, { mode: 0o700 })
       await fs.promises.mkdir(path.dirname(workspaceRoot), { recursive: true, mode: 0o700 })
+      phaseProgress('derivative_prepare')
       const preparedWorkspace = runPreservedRehearsalPython(
         descriptor,
         'prepare',
@@ -8563,6 +8599,7 @@ test(
         (preparedWorkspace.strategy as JsonObject).payload_sha256,
         descriptor.strategy_payload_sha256,
       )
+      phaseProgress('derivative_prepare', true)
 
       const config: MissionHostConfig = {
         ...harness.config,
@@ -8607,6 +8644,7 @@ test(
         limits: { diskReserveBytes: 0, flushMilliseconds: 60_000 },
       })
       const store = new runtimeHost.JsonMissionHostStateStore(config)
+      phaseProgress('host_snapshot')
       const beforeSnapshot = await bridge.hostSnapshot()
       // These setup identities are current-cut facts, not a history-recovery test.
       const beforeCurrentState = beforeSnapshot.current_state as JsonObject
@@ -8629,8 +8667,11 @@ test(
           .handle,
         descriptor.strategy_handle,
       )
+      phaseProgress('host_snapshot', true)
 
+      phaseProgress('observer_reads')
       const readProof = acceptanceOracle ? runPreservedAcceptanceHelper(descriptor, workspaceRoot, acceptanceOracle) : null
+      phaseProgress('observer_reads', true)
       const host = new runtimeHost.MissionHost(
         config,
         () => bridge,
@@ -8643,6 +8684,7 @@ test(
         async () => false,
         observer,
       )
+      phaseProgress('host_run')
       const result = await host.run()
 
       assert.equal(result.status, 'usage_limited')
@@ -8688,7 +8730,9 @@ test(
       const persistedHostState = await store.load()
       assert.equal(persistedHostState.activeGoal?.phase, 'suspended')
       assert.equal(persistedHostState.activeGoal?.threadId, 'thread.1')
+      phaseProgress('host_run', true)
 
+      phaseProgress('derivative_readback')
       const afterSnapshot = await bridge.hostSnapshot()
       const afterStrategy = (afterSnapshot.current_state as JsonObject).strategy as JsonObject
       assert.deepEqual(
@@ -8716,6 +8760,8 @@ test(
         Number(readback.project_commit) > descriptor.project_commit,
         true,
       )
+      phaseProgress('derivative_readback', true)
+      phaseProgress('acceptance')
       if (preparedAcceptance) {
         assert.equal(readProof?.history, true)
         assert.equal(readProof?.evidence_sources, true)
@@ -8787,6 +8833,8 @@ test(
           ...(discoveryResults ? { discovery: discoveryResults, operation_diagnostics: operationDiagnostics } : {}),
         }))
       }
+      phaseProgress('acceptance', true)
+      phaseProgress('cleanup')
       await fs.promises.rm(rehearsalRoot, { recursive: true })
       rehearsalSucceeded = true
     } finally {
@@ -8795,6 +8843,7 @@ test(
         t.diagnostic(`retained failed disposable rehearsal: ${rehearsalRoot}`)
       }
       await cleanup(harness)
+      if (rehearsalSucceeded) phaseProgress('cleanup', true)
     }
   },
 )
