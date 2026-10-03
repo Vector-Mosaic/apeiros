@@ -198,6 +198,7 @@ class _IndexSaveProbe:
         self.profile_value = None
         self.last_membership = None
         self.last_lifetime = None
+        self.event_fusion_used = False
         self.counts = defaultdict(Counter)
         self.loads = defaultdict(Counter)
         self.encoding = defaultdict(Counter)
@@ -238,7 +239,7 @@ class _IndexSaveProbe:
     def installed(self):
         engine, packed = self.engine, self.engine.packed
         original = {name: getattr(engine, name) for name in (
-            "_get_many", "_edit", "_node", "_pack", "_compact_profile", "_compact_payload",
+            "_get_many", "_edit", "_replace_event_targets", "_node", "_pack", "_compact_profile", "_compact_payload",
             "_write", "_mutate_leaf_entries", "replace_live_root", "_object_references")}
         load, lifetime, stored_bytes = packed._load_record, packed._lifetime_row, packed._stored_bytes
         encode = index_fixture.pages_module.canonical_json_bytes
@@ -258,6 +259,14 @@ class _IndexSaveProbe:
                 self.counts["event_keys"]["changed_keys"] += len(changes)
             with self.state(phase="event_edit" if role == "events" else self.phase, role=role):
                 return original["_edit"](root, scope, changes)
+
+        def event_targets(root, targets):
+            # The fused interval contains reads AND edits; do not relabel it
+            # as the former pure preimage pass. The owner timing records just
+            # branch/leaf authentication under index_event_preimages.
+            self.event_fusion_used = True
+            with self.state(phase="event_fusion", role="events"):
+                return original["_replace_event_targets"](root, targets)
 
         def node(root, scope, *, children=True):
             self.counts[self.phase]["node_calls"] += 1
@@ -298,6 +307,9 @@ class _IndexSaveProbe:
                 return original["replace_live_root"](old, new)
 
         def mutate(entries, changes):
+            if self.phase == "event_fusion" and self.role == "events":
+                self.counts["events"]["submitted_changes"] += len(changes)
+                self.counts["event_keys"]["changed_keys"] += len(changes)
             result = original["_mutate_leaf_entries"](entries, changes)
             # These fixtures contain builtin source-derived JSON. Comparison
             # is diagnostic only and cannot influence the writer's result.
@@ -323,9 +335,10 @@ class _IndexSaveProbe:
             row["candidate_output_pages"] += len(result)
             return result
 
-        def profile(kind, item, *, previous_key_lengths=None):
+        def profile(kind, item, *, previous_key_lengths=None, membership_lengths=None):
             with self.state(encoding_site="row_profile", profile_value=item.get("value")):
-                return original["_compact_profile"](kind, item, previous_key_lengths=previous_key_lengths)
+                return original["_compact_profile"](kind, item, previous_key_lengths=previous_key_lengths,
+                                                     membership_lengths=membership_lengths)
 
         def payload(kind, items, *, prepared=None):
             with self.state(encoding_site="final_payload"):
@@ -353,7 +366,8 @@ class _IndexSaveProbe:
                 self.last_membership = member
             return result
 
-        replacements = {"_get_many": many, "_edit": edit, "_node": node, "_pack": pack,
+        replacements = {"_get_many": many, "_edit": edit, "_replace_event_targets": event_targets,
+            "_node": node, "_pack": pack,
             "_compact_profile": profile, "_compact_payload": payload, "_write": write,
             "_mutate_leaf_entries": mutate, "replace_live_root": retired, "_object_references": references}
         with ExitStack() as patches:
@@ -365,13 +379,16 @@ class _IndexSaveProbe:
             yield
 
     def summary(self):
-        shared = self.loads["event_preimages"].keys() & self.loads["event_edit"].keys()
-        return {"counts": {name: dict(row) for name, row in self.counts.items()},
+        result = {"counts": {name: dict(row) for name, row in self.counts.items()},
             "encoding": {name: dict(row) for name, row in self.encoding.items()},
             "loads": {name: {"calls": sum(row.values()), "unique_digests": len(row),
                               "repeat_calls": sum(row.values()) - len(row)} for name, row in self.loads.items()},
-            "event_edit_reloads": sum(self.loads["event_edit"][digest] for digest in shared),
+            "event_fusion_used": int(self.event_fusion_used),
             "spans": self.spans.summary()}
+        if not self.event_fusion_used:
+            shared = self.loads["event_preimages"].keys() & self.loads["event_edit"].keys()
+            result["event_edit_reloads"] = sum(self.loads["event_edit"][digest] for digest in shared)
+        return result
 
 
 class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
@@ -707,10 +724,17 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                     finally:
                         rebalance_depth -= 1
 
-                def row_profile(kind, item, *, previous_key_lengths=None):
+                def row_profile(kind, item, *, previous_key_lengths=None, membership_lengths=None):
                     if mode == "batch_full_key_encoding":
                         return index_fixture._full_key_compact_profile(engine, kind, item)
-                    return original_profile(kind, item, previous_key_lengths=previous_key_lengths)
+                    return original_profile(kind, item, previous_key_lengths=previous_key_lengths,
+                                            membership_lengths=membership_lengths)
+
+                def unfused_events(root, targets):
+                    # Keep this historical point/batch/encoding comparison on
+                    # its original two-pass route in EVERY arm. The separate
+                    # save matrix below isolates the new fused traversal.
+                    return index_fixture._unfused_event_targets(engine, root, targets)
 
                 profiler = cProfile.Profile()
                 reads_before = index.node_reads
@@ -719,6 +743,7 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                 with ExitStack() as counters:
                     for owner, name, replacement in ((engine, "_get_many", preimages),
                             (engine, "_edit", edit), (engine, "_pack", pack),
+                            (engine, "_replace_event_targets", unfused_events),
                             (engine, "_node", node), (engine, "_rebalance", rebalance),
                             (engine, "_compact_profile", row_profile),
                             (engine.packed, "_load_record", load),
@@ -851,8 +876,77 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                         selected, variant, "context", "content"), query=query))
                     self.assertEqual([posting.key for posting in found], expected)
 
+    def _assert_membership_widths(self):
+        from types import MappingProxyType
+        class DomainString(str):
+            pass
+        class EqualityTrapString(str):
+            __hash__ = str.__hash__
+            def __eq__(self, other):
+                raise AssertionError("domain key equality is outside canonical normalization")
+        class DomainDict(dict):
+            pass
+        method = index_fixture.pages_module.PageTree._compact_value_size
+        widths = {}
+        values = [{"inline": {"present": flag}} for flag in (True, False, True, False)]
+        with mock.patch.object(index_fixture.pages_module, "canonical_json_bytes", wraps=canonical_json_bytes) as encoded:
+            self.assertEqual([method(value, widths) for value in values],
+                             [len(canonical_json_bytes(value)) for value in values])
+            self.assertEqual(encoded.call_count, 2)
+        # Similar spellings/shapes and Python's bool/int equality never admit
+        # a value to the closed builtin membership path.
+        domain = [None, {"inline": {"present": 1}}, {"inline": {"present": "true"}},
+            {"inline": {"present": True, "extra": 0}}, {"inline": {"present": True}, "extra": 0},
+            {"inline": {DomainString("present"): True}}, {DomainString("inline"): {"present": True}},
+            {"inline": {EqualityTrapString("present"): True}}, {EqualityTrapString("inline"): {"present": True}},
+            DomainDict(inline={"present": True}), {"inline": DomainDict(present=True)},
+            MappingProxyType({"inline": MappingProxyType({"present": True})})]
+        with mock.patch.object(index_fixture.pages_module, "canonical_json_bytes", wraps=canonical_json_bytes) as encoded:
+            self.assertEqual([method(value, widths) for value in domain],
+                             [len(canonical_json_bytes(value)) for value in domain])
+            self.assertEqual(encoded.call_count, len(domain))
+        for value in ({"inline": {"present": float("nan")}}, {"inline": {"present": "\ud800"}}):
+            with self.assertRaises((ValueError, UnicodeEncodeError)):
+                method(value, widths)
+        self.assertEqual(set(widths), {True, False})
+
+    def _matched_event_fusion(self, connection, view, rows, original, original_rows, delta, after, observed_rows):
+        """Isolate event fusion; both arms retain current width reuse."""
+        results = {"unfused": [], "fused": []}
+        for mode in ("unfused", "fused", "fused", "unfused"):
+            connection.execute("BEGIN")
+            index = view(original)
+            fused = index._engine._replace_event_targets
+            event = {}
+            def replace_targets(root, targets):
+                reads, written = index.node_reads, index.nodes_written
+                wall, cpu = time.perf_counter(), time.process_time()
+                result = (index_fixture._unfused_event_targets(index._engine, root, targets)
+                          if mode == "unfused" else fused(root, targets))
+                event.update(wall_inclusive_seconds=time.perf_counter() - wall,
+                    cpu_inclusive_seconds=time.process_time() - cpu, target_keys=len(targets),
+                    page_loads=index.node_reads - reads, pages_written=index.nodes_written - written)
+                return result
+            with mock.patch.object(index._engine, "_replace_event_targets", new=replace_targets), capture_operation_timing() as timings:
+                wall, cpu = time.perf_counter(), time.process_time()
+                result = index.apply_delta(delta)
+                elapsed, cpu_elapsed = time.perf_counter() - wall, time.process_time() - cpu
+            self.assertEqual(result, after)
+            self.assertEqual(rows(), observed_rows)
+            self.assertTrue(all(value["failed_calls"] == 0 for value in timings.snapshot().values()))
+            results[mode].append({"wall_seconds": elapsed, "cpu_seconds": cpu_elapsed,
+                "page_loads": index.node_reads, "pages_written": index.nodes_written,
+                "event_interval": event, "owner_stage_timings": timings.snapshot()})
+            connection.rollback()
+            self.assertEqual(rows(), original_rows)
+        for reference, fused in zip(results["unfused"], results["fused"]):
+            self.assertEqual(reference["pages_written"], fused["pages_written"])
+            self.assertEqual(reference["event_interval"]["target_keys"], fused["event_interval"]["target_keys"])
+        return {**results, "exact_root_and_rows_equal": 1, "rollback_preserved": 1}
+
     def _index_save_workload(self, *, owner_count, revisions, marker):
         """One fixed population; three actual deltas from the identical root."""
+        self._assert_membership_widths()
         self.assertIn((owner_count, revisions), ((64, (8,)), (256, (8,)), (64, (2, 4, 6, 8))))
         sources = []
         for ordinal in range(owner_count):
@@ -934,7 +1028,7 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                 # with the instrumented arm's elapsed time.
                 connection.execute("BEGIN")
                 control = view(original)
-                def full_profile(kind, item, *, previous_key_lengths=None):
+                def full_profile(kind, item, *, previous_key_lengths=None, membership_lengths=None):
                     return index_fixture._full_key_compact_profile(control._engine, kind, item)
                 with mock.patch.object(control._engine, "_compact_profile", new=full_profile):
                     control_after = control.apply_delta(delta)
@@ -943,10 +1037,19 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                 connection.rollback()
                 self.assertEqual(rows(), original_rows)
                 self.assertTrue(all(value["failed_calls"] == 0 for value in timings.snapshot().values()))
+                event_matched = self._matched_event_fusion(connection, view, rows, original, original_rows,
+                    delta, after, observed_rows)
+                # SourceProjection freezes nested mappings. asdict() tries to
+                # deepcopy those proxies; the canonical Mapping owner already
+                # normalizes them without copying or changing the source.
+                projection = {name: getattr(addition, name) for name in (
+                    "project_id", "mission_id", "kind", "identity", "revision", "payload_digest",
+                    "origin_commit", "document", "fields", "source_origin_commit", "selected_at_commit",
+                    "retired_at_commit", "inventory_metadata")}
                 records.append({label: {"fixture": {"owner_count": owner_count, "revisions_per_owner": len(revisions),
                         "retained_sources": len(sources), "latest_revision": 8, "incoming_revision": 9,
                         "incoming_content_utf8_bytes": len(addition.fields["root"]["content"].encode("utf-8")),
-                        "incoming_projection_utf8_bytes": len(canonical_json_bytes(asdict(addition))),
+                        "incoming_projection_utf8_bytes": len(canonical_json_bytes(projection)),
                         "changed_content_grams": (len(before["content"].keys() ^ grams(addition)["content"].keys())
                                                   if replacement else len(grams(addition)["content"]))},
                     "wall_seconds": elapsed, "cpu_seconds": cpu_elapsed,
@@ -954,6 +1057,7 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                     "cache_items_limit": index._engine.cache_items_limit, "cache_bytes_limit": index._engine.cache_bytes_limit,
                     "peak_cache_items": index._engine.peak_cache_items, "peak_cache_bytes": index._engine.peak_cache_bytes,
                     "owner_stage_timings": timings.snapshot(), "function_profile": _profile_numeric(profiler),
+                    "event_fusion_comparison": event_matched,
                     "work": work, "audited_memberships": audited_memberships,
                     "exact_root_and_rows_equal": 1, "rollback_preserved": 1,
                     "reachable_pages_and_counts_exact": 1, "literal_queries_equal": 1,
@@ -964,12 +1068,14 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                 "Owner breadth and retained revisions vary separately; all populations use identical incoming source/projection bytes.",
                 "Setup, complete source-derived audit, graph/count/query oracles and frozen packing control are outside measured writes.",
                 "Instrumentation adds overhead; nested stages and callsite encoding times overlap and must not be summed.",
-                "Reference packing control establishes bytes/roots, not a matched elapsed-time improvement.",
+                "Reference packing control establishes bytes/roots; qualified width-reuse timing evidence is retained separately rather than repeated.",
                 "Production page/cache settings retained; no cache enlargement, schema/layout change or additional retained index roots.",
                 "Successful cold loads are separate from warm node calls and lifetime count acquisitions; zero-crossing direction is explicit.",
                 "Packed rows/candidate pages are work counts, not distinct scientific contributions or newly persisted pages.",
                 "No Host queue, provider, Python startup or production filesystem latency is represented by the in-memory SQLite fixture.",
-                "No algorithm optimization is implemented by these measurements; they choose a subsequent matched repair.",
+                "Event-fusion comparison retains width reuse in both arms; two orders have no profiler/phase probe, and event_interval includes reads plus edits.",
+                "index_event_preimages remains authentication only: one unfused interval versus multiple disjoint fused branch/leaf intervals, excluding mutation/packing.",
+                "Fused phase loads and matched event_interval totals replace the inapplicable old two-pass event_edit_reloads statistic; absence is not zero.",
             ]}, sort_keys=True), flush=True)
         finally:
             connection.close()

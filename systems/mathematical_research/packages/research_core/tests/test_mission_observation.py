@@ -128,10 +128,12 @@ def _retained_source_selection(source_path):
 
 
 def prepare_preserved_rehearsal_oracle(request):
-    """Select checks from the separately authenticated schema10 source, never its index.
+    """Select checks from the authenticated scientific source, never its index.
 
     Paths and identities are supplied only by the closed staging controller. The
-    returned selectors stay inside its private rehearsal, not the public receipt.
+    historical migration-pair mode uses its separate schema10 source. Current
+    snapshot mode reads the frozen schema12 source directly and exercises only a
+    disposable derivative. Returned selectors stay private to the rehearsal.
     """
     from research_core.executive_orientation import semantic_owner_document
     from research_core.json_support import canonical_json_bytes
@@ -146,7 +148,12 @@ def prepare_preserved_rehearsal_oracle(request):
     assert report.backup_id == request["oracle_backup_id"]
     assert report.manifest_sha256 == request["oracle_manifest_sha256"]
     assert report.database_sha256 == request["oracle_database_sha256"]
-    assert report.backup_schema_version == 10
+    current_snapshot = request.get("schema_version") == "workstation_control.rh_mission_preserved_rehearsal.v3"
+    assert report.backup_schema_version == (12 if current_snapshot else 10)
+    if current_snapshot:
+        assert request["oracle_backup_root"] == request["source_backup_root"]
+        assert request["oracle_manifest_sha256"] == request["backup_manifest_sha256"]
+        assert request["oracle_database_sha256"] == request["database_sha256"]
     assert report.project_id == request["project_id"]
     selected, sources, artifact = _retained_source_selection(source)
     connection = open_immutable_snapshot_connection(source / "workspace.sqlite3")
@@ -207,13 +214,21 @@ def prepare_preserved_rehearsal_oracle(request):
             "SELECT revision,payload_digest FROM strategy_revision WHERE object_id=? ORDER BY revision",
             (strategy_id,))]
         assert len(history) >= 2, "prepared acceptance needs a real historical Strategy revision"
-        history_pages = [
-            {"handle": f"strategy:{row['object_id']}@{row['revision']}", "payload_sha256": row["payload_digest"]}
-            for row in connection.execute(
-                "SELECT object_id,revision,payload_digest,payload_json FROM strategy_revision ORDER BY object_id,revision")
-            if json.loads(row["payload_json"]).get("mission_id") == request["mission_id"]
-        ][:2]
-        assert len(history_pages) == 2
+        history_pages = []
+        history_documents = []
+        for row in connection.execute(
+                "SELECT object_id,revision,payload_digest,payload_json FROM strategy_revision ORDER BY object_id,revision"):
+            document = json.loads(row["payload_json"])
+            if document.get("mission_id") != request["mission_id"]:
+                continue
+            history_pages.append({"handle": f"strategy:{row['object_id']}@{row['revision']}",
+                                  "payload_sha256": row["payload_digest"]})
+            history_documents.append(document)
+            if len(history_pages) == 3:
+                break
+        assert len(history_pages) >= 2
+        discovery = (_snapshot_discovery_oracle(connection, request, history_pages, history_documents)
+                     if current_snapshot else None)
     finally:
         connection.close()
     absent = "prepared-acceptance-absent-" + request["oracle_database_sha256"]
@@ -228,8 +243,98 @@ def prepare_preserved_rehearsal_oracle(request):
                    "page_query": "evidence:", "page_ids": evidence[:2],
                    "page_has_more": [True, len(evidence) > 2], "absent_query": absent},
         "history": {"handle": f"strategy:{strategy_id}@{history[0]['revision']}",
-                    "payload_sha256": history[0]["payload_digest"], "pages": history_pages},
+                    "payload_sha256": history[0]["payload_digest"], "pages": history_pages[:2]},
         "selected": selected, "sources": sources, "artifact": artifact,
+        **({"discovery": discovery} if discovery is not None else {}),
+    }
+
+
+def _snapshot_discovery_oracle(connection, request, history_pages, history_documents):
+    """Small current-data expectations from source rows, never serving readers.
+
+    This is selected entry-path assurance, not a corpus audit. The source is the
+    already authenticated frozen schema12 database. Historical ordering is by
+    family/identity/numeric revision, not a claimed cross-owner causal timeline.
+    """
+    mission_id = request["mission_id"]
+    first = history_documents[0]
+    if "decision_capsule" in first or first.get("placeholder") is True:
+        scientific = {"retained": True, "fields": {
+            key: value for key, value in first.items()
+            if key not in {"mission_id", "decision_capsule_sha256"}
+        }}
+    else:
+        # These authored fields are literal, unlike typed references that are
+        # intentionally rendered as handles. Do not reuse the runtime projector
+        # to manufacture the expected scientific argument.
+        assert isinstance(first.get("integrated_comparison"), str)
+        scientific = {"retained": False, "fields": {
+            key: first[key] for key in ("mission_continuation", "integrated_comparison")
+        }}
+    branch_ids = []
+    for row in connection.execute(
+            "SELECT r.object_id,r.revision,r.payload_json FROM branch_head h "
+            "JOIN branch_revision r ON r.object_id=h.object_id AND r.revision=h.revision ORDER BY r.object_id"):
+        document = json.loads(row["payload_json"])
+        scope = document.get("mission_id")
+        if scope is None and isinstance(document.get("current_strategy_id"), str):
+            # A retained Branch has no direct Mission field. Independently
+            # inspect its exact authored Strategy link, rather than consulting
+            # the inventory/scope resolver whose delivery we are checking.
+            linked = connection.execute(
+                "SELECT payload_json FROM strategy_revision WHERE object_id=? "
+                "AND json_extract(payload_json,'$.branch_id')=? "
+                "AND json_extract(payload_json,'$.branch_revision')=? "
+                "AND json_extract(payload_json,'$.is_current')=1 ORDER BY revision DESC LIMIT 1",
+                (document["current_strategy_id"], row["object_id"], document.get("revision")),
+            ).fetchone()
+            assert linked is not None, "selected retained Branch lacks its source Strategy link"
+            scope = json.loads(linked["payload_json"])["mission_id"]
+        if scope == mission_id:
+            branch_ids.append(f"branch:{row['object_id']}@{row['revision']}")
+            if len(branch_ids) == 3:
+                break
+    checkpoint_row = connection.execute(
+        "SELECT document_json,payload_digest FROM continuation_checkpoint WHERE checkpoint_id=? AND mission_id=?",
+        (request["checkpoint_id"], mission_id),
+    ).fetchone()
+    assert checkpoint_row is not None and checkpoint_row["payload_digest"] == request["checkpoint_sha256"]
+    checkpoint = json.loads(checkpoint_row["document_json"])
+    strategy_ref = checkpoint["strategy_root"]
+    selected_strategy = connection.execute(
+        "SELECT payload_json,payload_digest FROM strategy_revision WHERE object_id=? AND revision=?",
+        (strategy_ref["identity"], strategy_ref["revision"]),
+    ).fetchone()
+    assert selected_strategy is not None and selected_strategy["payload_digest"] == strategy_ref["payload_sha256"]
+    causal_count = (len(checkpoint["causal_pointers"]) if checkpoint["schema_version"] == 1 else
+                    len(json.loads(selected_strategy["payload_json"])["causal_inputs"]))
+    handle = lambda ref: f"{ref['kind']}:{ref['identity']}@{ref['revision']}"
+    failed = connection.execute(
+        "SELECT c.capture_id,c.executive_epoch_id FROM raw_capture c WHERE c.mission_id=? "
+        "AND c.capture_kind='output' AND EXISTS (SELECT 1 FROM executive_epoch_event e "
+        "WHERE e.executive_epoch_id=c.executive_epoch_id AND e.mission_id=c.mission_id "
+        "AND e.event_kind='failed_before_checkpoint' AND e.project_commit_no<=?) ORDER BY c.capture_id LIMIT 1",
+        (mission_id, request["project_commit"]),
+    ).fetchone()
+    failed_output = None
+    if failed is not None:
+        failed_output = {
+            "id": f"capture:{failed['capture_id']}", "epoch_id": failed["executive_epoch_id"],
+            "artifacts": [f"capture-artifact:{failed['capture_id']}#{row['ordinal']}" for row in connection.execute(
+                "SELECT ordinal FROM raw_capture_artifact WHERE capture_id=? ORDER BY ordinal", (failed["capture_id"],))],
+            # Filtered pages may be empty but nonterminal. This source-derived
+            # bound permits normal continuation without a fixed reading quota.
+            "capture_population": connection.execute(
+                "SELECT COUNT(*) FROM raw_capture WHERE mission_id=?", (mission_id,)).fetchone()[0],
+        }
+    return {
+        "history_ids": [row["handle"] for row in history_pages[:2]],
+        "history_has_more": len(history_pages) > 2, "scientific": scientific,
+        "branch_ids": branch_ids[:2], "branch_has_more": len(branch_ids) > 2,
+        "checkpoint": {"checkpoint_id": request["checkpoint_id"],
+            "mission_root_handle": handle(checkpoint["mission_root"]), "strategy_root_handle": handle(strategy_ref),
+            "causal_pointers": causal_count, "unresolved_pointers": len(checkpoint["unresolved_pointers"])},
+        "failed_output": failed_output,
     }
 
 
@@ -1073,7 +1178,13 @@ class RetainedSourceShapeTests(unittest.TestCase):
                     "CREATE TABLE evidence_item_head(evidence_id TEXT,revision INTEGER);"
                     "CREATE TABLE evidence_item_revision(evidence_id TEXT,revision INTEGER,subject_json TEXT,"
                     "subtype TEXT,exact_scope_json TEXT,rigor TEXT,limitations_json TEXT,non_inferences_json TEXT);"
-                    "CREATE TABLE strategy_revision(object_id TEXT,revision INTEGER,payload_digest TEXT,payload_json TEXT);")
+                    "CREATE TABLE strategy_revision(object_id TEXT,revision INTEGER,payload_digest TEXT,payload_json TEXT);"
+                    "CREATE TABLE branch_head(object_id TEXT,revision INTEGER);"
+                    "CREATE TABLE branch_revision(object_id TEXT,revision INTEGER,payload_json TEXT);"
+                    "CREATE TABLE continuation_checkpoint(checkpoint_id TEXT,mission_id TEXT,document_json TEXT,payload_digest TEXT);"
+                    "CREATE TABLE raw_capture(capture_id TEXT,mission_id TEXT,capture_kind TEXT,executive_epoch_id TEXT);"
+                    "CREATE TABLE raw_capture_artifact(capture_id TEXT,ordinal INTEGER);"
+                    "CREATE TABLE executive_epoch_event(executive_epoch_id TEXT,mission_id TEXT,event_kind TEXT,project_commit_no INTEGER);")
                 for identity, mission in (("evidence.A", "mission.example.rh.fixture6"),
                                           ("evidence.a", "mission.example.rh.fixture6"),
                                           ("evidence.b", "mission.example.rh.fixture6"), ("foreign", "mission.other")):
@@ -1086,7 +1197,18 @@ class RetainedSourceShapeTests(unittest.TestCase):
                                        (identity, json.dumps({"mission_id": mission, "statement": statement}), json.dumps(scope)))
                 for revision in (1, 2):
                     connection.execute("INSERT INTO strategy_revision VALUES ('strategy.one',?,?,?)",
-                                       (revision, str(revision) * 64, json.dumps({"mission_id": "mission.example.rh.fixture6"})))
+                                       (revision, str(revision) * 64, json.dumps({"mission_id": "mission.example.rh.fixture6",
+                                        "mission_continuation": "continue", "integrated_comparison": f"Finite source argument {revision}; no uniform conclusion.",
+                                        "causal_inputs": [{"why": "qualified source"}]})))
+                connection.execute("INSERT INTO branch_head VALUES ('branch.one',1)")
+                connection.execute("INSERT INTO branch_revision VALUES ('branch.one',1,?)",
+                                   (json.dumps({"mission_id": "mission.example.rh.fixture6"}),))
+                checkpoint = {"schema_version": 2,
+                    "mission_root": {"kind": "mission", "identity": "mission.example.rh.fixture6", "revision": 1},
+                    "strategy_root": {"kind": "strategy", "identity": "strategy.one", "revision": 2, "payload_sha256": "2" * 64},
+                    "unresolved_pointers": [{"json_pointer": "/open"}, {"json_pointer": "/qualified"}]}
+                connection.execute("INSERT INTO continuation_checkpoint VALUES ('checkpoint.one','mission.example.rh.fixture6',? ,?)",
+                                   (json.dumps(checkpoint), "c" * 64))
             request = {"oracle_backup_root": str(source), "oracle_backup_id": source.name,
                        "oracle_manifest_sha256": "a" * 64, "oracle_database_sha256": "b" * 64,
                        "project_id": "project.fixture", "mission_id": "mission.example.rh.fixture6",
@@ -1116,6 +1238,40 @@ class RetainedSourceShapeTests(unittest.TestCase):
                 for field in ("oracle_backup_id", "oracle_manifest_sha256", "oracle_database_sha256", "project_id"):
                     with self.subTest(field=field), self.assertRaises(AssertionError):
                         prepare_preserved_rehearsal_oracle({**request, field: "changed"})
+                current_request = {
+                    **request,
+                    "schema_version": "workstation_control.rh_mission_preserved_rehearsal.v3",
+                    "source_backup_root": str(source),
+                    "backup_manifest_sha256": request["oracle_manifest_sha256"],
+                    "database_sha256": request["oracle_database_sha256"],
+                    "checkpoint_id": "checkpoint.one", "checkpoint_sha256": "c" * 64, "project_commit": 5,
+                }
+                report.backup_schema_version = 12
+                current_oracle = prepare_preserved_rehearsal_oracle(current_request)
+                self.assertEqual({key: value for key, value in current_oracle.items() if key != "discovery"}, oracle)
+                discovery = current_oracle["discovery"]
+                self.assertEqual(discovery["history_ids"], ["strategy:strategy.one@1", "strategy:strategy.one@2"])
+                self.assertEqual(discovery["scientific"], {"retained": False, "fields": {
+                    "mission_continuation": "continue", "integrated_comparison": "Finite source argument 1; no uniform conclusion."}})
+                self.assertEqual(discovery["branch_ids"], ["branch:branch.one@1"])
+                self.assertEqual(discovery["checkpoint"]["causal_pointers"], 1)
+                self.assertEqual(discovery["checkpoint"]["unresolved_pointers"], 2)
+                self.assertIsNone(discovery["failed_output"])
+                with sqlite3.connect(source / "workspace.sqlite3") as connection:
+                    connection.execute("INSERT INTO raw_capture VALUES ('output.old','mission.example.rh.fixture6','output','epoch.failed')")
+                    connection.execute("INSERT INTO raw_capture_artifact VALUES ('output.old',0)")
+                    connection.execute("INSERT INTO executive_epoch_event VALUES ('epoch.failed','mission.example.rh.fixture6','failed_before_checkpoint',4)")
+                failed_oracle = prepare_preserved_rehearsal_oracle(current_request)["discovery"]["failed_output"]
+                self.assertEqual(failed_oracle, {"id": "capture:output.old", "epoch_id": "epoch.failed",
+                    "artifacts": ["capture-artifact:output.old#0"], "capture_population": 1})
+                with self.assertRaises(AssertionError):
+                    prepare_preserved_rehearsal_oracle(request)
+                for field in ("source_backup_root", "backup_manifest_sha256", "database_sha256"):
+                    with self.subTest(current_field=field), self.assertRaises(AssertionError):
+                        prepare_preserved_rehearsal_oracle({**current_request, field: "changed"})
+                report.backup_schema_version = 10
+                with self.assertRaises(AssertionError):
+                    prepare_preserved_rehearsal_oracle(current_request)
 
     def test_projection_extents_distinguish_capture_custody_and_occurrences(self):
         from research_core.owner_content_access import SourceProjection

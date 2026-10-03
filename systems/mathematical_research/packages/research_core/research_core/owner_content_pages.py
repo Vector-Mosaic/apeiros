@@ -488,7 +488,24 @@ class PageTree:
             width += 1
         return left[:width]
 
-    def _compact_profile(self, kind, item, *, previous_key_lengths=None):
+    @staticmethod
+    def _compact_value_size(value, membership_lengths):
+        # Presence postings repeatedly carry the same closed builtin value.
+        # Reuse only its canonical width within this packing pass; arbitrary
+        # domain values still take the complete canonical normalization path.
+        key = next(iter(value)) if type(value) is dict and len(value) == 1 else None
+        inline = value[key] if type(key) is str and key == "inline" else None
+        key = next(iter(inline)) if type(inline) is dict and len(inline) == 1 else None
+        present = inline[key] if type(key) is str and key == "present" else None
+        reusable = type(present) is bool
+        if reusable and membership_lengths is not None and present in membership_lengths:
+            return membership_lengths[present]
+        size = len(canonical_json_bytes(value))
+        if reusable and membership_lengths is not None:
+            membership_lengths[present] = size
+        return size
+
+    def _compact_profile(self, kind, item, *, previous_key_lengths=None, membership_lengths=None):
         leaf = kind == "range-cell"
         if not isinstance(item, dict) or set(item) != ({"key", "value"} if leaf else self._SUMMARY):
             raise self.integrity_error("owner content pages: compact input shape differs")
@@ -515,7 +532,7 @@ class PageTree:
                 for width, length in enumerate(lengths, 1):
                     total += length
                     prefix_sizes.append(2 + total + width - 1)
-        static = (3 + len(canonical_json_bytes(item["value"])) if leaf else
+        static = (3 + self._compact_value_size(item["value"], membership_lengths) if leaf else
                   8 + sum(len(canonical_json_bytes(item[name])) for name in self._CHILD_FIELDS if name not in {"first", "last"}))
         costs = [static + sum(sizes[width] for sizes in suffix_sizes)
                  for width in range(min(map(len, keys)) + 1)]
@@ -544,10 +561,10 @@ class PageTree:
         # Direct seals prepare once; neither path bypasses actual-byte checking.
         state = prepared
         if state is None:
-            previous_key_lengths = []
+            previous_key_lengths, membership_lengths = [], {}
             for item in items:
                 state = self._compact_state(kind, state, self._compact_profile(
-                    kind, item, previous_key_lengths=previous_key_lengths))
+                    kind, item, previous_key_lengths=previous_key_lengths, membership_lengths=membership_lengths))
         prefix = () if state is None else state.prefix
         width, leaf = len(prefix), kind == "range-cell"
         rows = ([[item["key"][width:], item["value"]] for item in items] if leaf else
@@ -561,9 +578,10 @@ class PageTree:
 
     def _compact_groups(self, items, kind):
         previous, previous_state, current, state = None, None, [], None
-        previous_key_lengths = []
+        previous_key_lengths, membership_lengths = [], {}
         for item in items:
-            profile = self._compact_profile(kind, item, previous_key_lengths=previous_key_lengths)
+            profile = self._compact_profile(kind, item, previous_key_lengths=previous_key_lengths,
+                                            membership_lengths=membership_lengths)
             alone = self._compact_state(kind, None, profile)
             if alone.size > self.page_bytes:
                 raise ValueError("owner content pages: routing key exceeds page capacity")
@@ -1357,6 +1375,43 @@ class OccurrenceIndex(PageTree):
     def _edit(self, root, scope, changes):
         return self._finish(scope, self._update(root, scope, changes)) if changes else root
 
+    def _replace_event_targets(self, root, targets):
+        """Compare every actual event preimage and edit its resident leaf.
+
+        Unchanged and negative targets retain the same authenticated lookup;
+        only the separate second traversal of changed paths is avoided.
+        """
+        if not targets:
+            return root
+        scope = self._scope("events")
+        pages = self._update_event_targets(root, scope, targets)
+        return root if pages == [root] else self._finish(scope, pages)
+
+    def _update_event_targets(self, root, scope, targets):
+        if not targets:
+            return [root]
+        if root.get("kind") == "range-cell":
+            # Keep the existing actual-value/absence reader and expected-old
+            # mutation checks. Timing covers reads only, never packing below.
+            with operation_timing_stage("index_event_preimages"):
+                preimages = self._get_many(root, scope, targets)
+            changes = {key: (preimages[key], after) for key, after in targets.items()
+                       if preimages[key] != after}
+            return self._update(root, scope, changes)
+        with operation_timing_stage("index_event_preimages"):
+            body = self._node(root, scope)
+        children = body["children"]
+        fences = [tuple(child["first"]) for child in children]
+        batches = [{} for _child in children]
+        for key, after in targets.items():
+            batches[max(0, bisect_right(fences, key) - 1)][key] = after
+        pages = [page for child, batch in zip(children, batches)
+                 for page in self._update_event_targets(child, scope, batch)]
+        # An unchanged routed negative must not trigger branch packing or
+        # rebalance. Changed paths use exactly the ordinary edit algorithm.
+        return ([root] if pages == children else
+                self._pack(scope, "range-branch", self._rebalance(scope, pages)))
+
     def build(self, inventory):
         """Bootstrap directly from caller-qualified source projections.
 
@@ -1757,11 +1812,7 @@ class OccurrenceIndex(PageTree):
                     present = (field, gram) in current_facts
                     event_targets[key] = ({"present": present} if current is not None and current["retained"]
                                           and present != ((field, gram) in previous_facts) else None)
-            with operation_timing_stage("index_event_preimages"):
-                event_preimages = self._get_many(roots["events"], self._scope("events"), event_targets)
-            event_changes = {key: (event_preimages[key], after) for key, after in event_targets.items()
-                             if event_preimages[key] != after}
-            updated["events"] = self._edit(roots["events"], self._scope("events"), event_changes)
+            updated["events"] = self._replace_event_targets(roots["events"], event_targets)
             updated["ordinary"] = super().replace_source(roots["ordinary"], removals, ordinary_additions)
             delta = {(name,): (roots[name], updated[name]) for name in self._NAMES if roots[name] != updated[name]}
             result = self._edit(root, self._ROOT, delta)

@@ -62,6 +62,16 @@ def _full_key_compact_profile(engine, kind, item):
     return SimpleNamespace(prefix=prefix, prefix_sizes=prefix_sizes, costs=costs)
 
 
+def _unfused_event_targets(engine, root, targets):
+    """Frozen pre-fusion route; all other packing/validation stays current."""
+    scope = engine._scope("events")
+    with pages_module.operation_timing_stage("index_event_preimages"):
+        preimages = engine._get_many(root, scope, targets)
+    changes = {key: (preimages[key], after) for key, after in targets.items()
+               if preimages[key] != after}
+    return engine._edit(root, scope, changes)
+
+
 class IndexIntegrityError(ValueError):
     pass
 
@@ -743,7 +753,7 @@ class OwnerContentIndexTests(unittest.TestCase):
 
                 direct_seal = parity[1]._seal
                 full_profile_engine = parity[1]
-                def recomputed_profile(kind, item, *, previous_key_lengths=None):
+                def recomputed_profile(kind, item, *, previous_key_lengths=None, membership_lengths=None):
                     return _full_key_compact_profile(full_profile_engine, kind, item)
                 def unprepared_seal(selected_scope, kind, items, *, prepared=None):
                     return direct_seal(selected_scope, kind, items)
@@ -969,8 +979,88 @@ class OwnerContentIndexTests(unittest.TestCase):
             connection.rollback()
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM production_page_fixture").fetchone()[0], 0)
 
+    def _event_fusion_guards(self):
+        with closing(sqlite3.connect(":memory:")) as connection:
+            packed = _PageObjectFixture(connection)
+            def view():
+                return pages_module.OccurrenceIndex(packed, page_bytes=256)
+            experiment = view()
+            scope = experiment._scope("events")
+            values = [((ordinal,), {"present": True}) for ordinal in range(128)]
+            connection.execute("BEGIN")
+            with experiment._operation():
+                root = experiment._commit(experiment._tree(scope, values))
+            connection.commit()
+            def rows():
+                return connection.execute("SELECT digest,kind,body FROM packed_posting_experiment ORDER BY digest").fetchall()
+            original_rows = rows()
+            self.assertGreaterEqual(root["height"], 2)
+            cases = ({}, {(0,): {"present": True}, (256,): None},
+                {(0,): {"present": False}, (40,): {"present": True}, (100,): None, (256,): {"present": True}},
+                {key: None for key, _value in values})
+            for targets in cases:
+                results = []
+                for fused in (False, True):
+                    connection.execute("BEGIN")
+                    engine = view()
+                    with engine._operation():
+                        after = (engine._replace_event_targets(root, targets) if fused else
+                                 _unfused_event_targets(engine, root, targets))
+                        engine._commit(after)
+                    results.append((after, rows()))
+                    if not targets or targets == cases[1]:
+                        self.assertIs(after, root)
+                        self.assertEqual(rows(), original_rows)
+                    connection.rollback()
+                    self.assertEqual(rows(), original_rows)
+                self.assertEqual(*results)
+            # The ordinary expected-old guard still applies if an upstream
+            # reader supplies an inconsistent value after authenticating it.
+            engine = view()
+            many = engine._get_many
+            def wrong_preimage(tree, selected_scope, keys):
+                found = many(tree, selected_scope, keys)
+                if (0,) in found:
+                    found[(0,)] = {"present": False}
+                return found
+            connection.execute("BEGIN")
+            with self.assertRaisesRegex(IndexIntegrityError, "preimage differs"):
+                with engine._operation(), mock.patch.object(engine, "_get_many", new=wrong_preimage):
+                    engine._replace_event_targets(root, {(0,): None})
+            self.assertEqual((engine._depth, engine._cache, engine._pending), (0, {}, {}))
+            connection.rollback()
+            self.assertEqual(rows(), original_rows)
+            # Corrupt a late routed leaf and, separately, a non-routed sibling
+            # in that same late branch. Earlier changed leaves may already be
+            # staged; failure must clear operation state and caller rollback
+            # must restore every stored byte.
+            with experiment._operation():
+                parent = root
+                while parent["height"] > 1:
+                    parent = experiment._node(parent, scope, children=False)["children"][-1]
+                siblings = experiment._node(parent, scope, children=False)["children"]
+            self.assertGreaterEqual(len(siblings), 2)
+            damaged = siblings[-1]
+            for target in (damaged, siblings[-2]):
+                connection.execute("BEGIN")
+                connection.execute("UPDATE packed_posting_experiment SET body='{}' WHERE digest=?", (damaged["digest"],))
+                engine, packed_calls = view(), []
+                pack = engine._pack
+                def record_pack(selected_scope, kind, items):
+                    packed_calls.append(kind)
+                    return pack(selected_scope, kind, items)
+                targets = {(0,): {"present": False}, tuple(target["first"]): {"present": True}}
+                with self.assertRaises(IndexIntegrityError):
+                    with engine._operation(), mock.patch.object(engine, "_pack", new=record_pack):
+                        engine._replace_event_targets(root, targets)
+                self.assertTrue(packed_calls)
+                self.assertEqual((engine._depth, engine._cache, engine._pending), (0, {}, {}))
+                connection.rollback()
+                self.assertEqual(rows(), original_rows)
+
     def test_occurrence_index_source_updates_and_fault_guards(self):
         """Exercise selected-index updates and faults without prototype comparisons."""
+        self._event_fusion_guards()
         from research_core import owner_content_access as access_module
         from research_core.owner_content_access import OwnerContentDelta, SourceProjection, capture_source_projections, source_entries
 
