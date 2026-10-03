@@ -1067,5 +1067,9 @@ navigation or verification but do not own mathematical truth.
 - Never store provider credentials, personal browser sessions, or inherited
   secret environment values in a Mission workspace, CAS object, result,
   checkpoint, log, backup, or documentation artifact.
+- Ordinary research bytes are not rejected, rewritten or quarantined by a
+  speculative secret-looking-text classifier. Credential isolation and explicit
+  restricted-file/quarantine dispositions remain the protection owners; existing
+  quarantined material is not reclassified by this change.
 - Redaction removes sensitive data only; it must not rewrite mathematical
   meaning or manufacture completeness.

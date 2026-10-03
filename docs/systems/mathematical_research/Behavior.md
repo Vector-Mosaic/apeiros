@@ -178,6 +178,12 @@ the identical already-emitted scoped qualification within the same response;
 it does not discard a caveat or substitute a different source selection.
 No cap drops a mandatory member. Full reconstruction remains a private, lossless forensic
 surface, not a second model opening.
+The ordinary executive receives a fixed paginated retrieval entry for saved
+unincorporated outputs, including failed-epoch contributions before or after
+the latest checkpoint. This entry does not assert a nonempty inventory, demand
+promotion of every output, or load bodies at startup. It makes such work
+discoverable even while Strategy remains unchanged; its scientific relevance
+and correctness remain the executive's judgment.
 
 For exposed recognition or reliance sources, the same-cut scientific projection
 compares exact cited meaning with current same-identity meaning, retaining the
@@ -198,7 +204,16 @@ filters may return an empty nonterminal page with `state=none`,
 `completeness=page`, and a cursor. Only exhausted/null ends the fixed cut, and
 resume replays the lookahead after the last consumed position. A page reports its actual current/as-of scope and never claims wider
 coverage. Unrelated writes do not restart a pinned query; current authority is
-still checked on every call. Artifact-local unreadability is reported per item
+still checked on every call. Changing a page's explanatory purpose or page size
+does not change that pinned source selection. Retained historical inventory
+orders numeric revisions within each family/identity, not string labels such as
+`@1,@10,@2`; it does not assert a global event chronology across owners.
+Historical reads preserve recognized predecessor Strategy capsules and
+placeholders as their original formats. Unsupported authenticated logical
+Strategy formats identify the exact record and missing readable content locally,
+without claiming its argument was reviewed or suppressing later readable rows.
+Shared origin/digest failures still fail; they are not format gaps.
+Artifact-local unreadability is reported per item
 without erasing readable siblings or weakening shared integrity checks. The
 [Research Workspace contract](Subsystems/research_workspace/Architecture.md#executive-orientation-and-deliberate-retrieval)
 owns exact membership and pagination semantics.

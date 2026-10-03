@@ -513,6 +513,11 @@ export type CodexAppServerBoundaryOptions = {
   ) => Promise<DynamicToolCallResult>
   /** The semantic owner may identify reads independent of pending owner effects. */
   isIndependentDynamicToolRead?: (call: DynamicToolCall, context: GoalEpochOperationContext) => boolean
+  /** Pure owner input validation only. A rejection has no effect; state checks still run at execution. */
+  preflightDynamicToolCall?: (
+    call: DynamicToolCall,
+    context: GoalEpochOperationContext,
+  ) => Promise<DynamicToolCallResult | null>
   onGoalTermination?: (context: GoalEpochStopContext) => Promise<void>
   onMissionFence?: (context: GoalEpochStopContext) => Promise<void>
   onNativeMaterialObserved?: (
@@ -634,6 +639,7 @@ type GoalEpochDiagnosticEventInput = Readonly<
 type CachedDynamicToolCall = {
   fingerprint: string
   result: Promise<DynamicToolCallResult>
+  timings: { owner_queue_wait_ms?: number; owner_execution_ms?: number }
 }
 
 type ThreadBinding = {
@@ -2992,6 +2998,7 @@ export class CodexAppServerBoundary
     }
     const observation = { observationId, ...input }
     runtime.materials.set(observationId, observation)
+    const queuedAt = performance.now()
     const custodyIdentity = { root_thread_id: input.rootThreadId, thread_id: input.childThreadId,
       parent_thread_id: input.parentThreadId, turn_id: null, item_id: null, operation_id: observationId }
     const custodyReceipt = this.options.onExecutionObservation ? this.emitExecutionObservation({
@@ -3010,9 +3017,24 @@ export class CodexAppServerBoundary
           grantId: null, assignmentId: null }
     const delivery = this.options.onNativeMaterialObserved
       ? this.enqueueOwnerEffect(async () => {
+        const ownerTimings: { owner_queue_wait_ms: number; owner_execution_ms?: number } = {
+          owner_queue_wait_ms: Math.max(0, performance.now() - queuedAt),
+        }
+        const publishTimings = (): void => {
+          this.emitExecutionObservation({ identity: custodyIdentity, received_at: new Date().toISOString(),
+            source_time: null, source_method: 'core/owner_operation_timing', phase: 'processed', caused_by: custodyReceipt,
+            kind: 'lifecycle', summary: 'Native material owner timing snapshot',
+            details: { stage: 'native_material_custody' }, contents: [{
+              content_key: `${this.observationSourceId}:${observationId}:owner-timings`, field: 'result',
+              text: JSON.stringify(ownerTimings), update_mode: 'snapshot', complete: true,
+            }] })
+        }
+        let executionStarted: number | undefined
         try {
           if (operationSignal.aborted) throw cancellationError(operationSignal, 'native material custody')
+          executionStarted = performance.now()
           const outcome = await this.options.onNativeMaterialObserved!(observation, context)
+          ownerTimings.owner_execution_ms = Math.max(0, performance.now() - executionStarted)
           if (outcome && outcome.observationId !== observationId) {
             throw new GoalEpochMissionConsistencyError(
               'native material custody outcome differs from its observation identity',
@@ -3022,6 +3044,7 @@ export class CodexAppServerBoundary
                 containment: true },
             )
           }
+          publishTimings()
           this.emitExecutionObservation({ identity: custodyIdentity, received_at: new Date().toISOString(),
             source_time: null, source_method: 'core/native_material/custody', phase: 'processed', caused_by: custodyReceipt,
             kind: 'lifecycle', summary: 'Native material custody returned',
@@ -3037,6 +3060,10 @@ export class CodexAppServerBoundary
           })
           return outcome
         } catch (error) {
+          if (executionStarted !== undefined) {
+            ownerTimings.owner_execution_ms = Math.max(0, performance.now() - executionStarted)
+          }
+          publishTimings()
           this.emitExecutionObservation({ identity: custodyIdentity, received_at: new Date().toISOString(),
             source_time: null, source_method: 'core/native_material/custody', phase: 'rejected', caused_by: custodyReceipt,
             kind: 'error', summary: 'Native material custody failed', details: { code: 'native_material_custody_failed' },
@@ -3859,6 +3886,8 @@ export class CodexAppServerBoundary
       assignmentId: delegatedGrant?.assignmentId ?? null,
     })
     const cached = this.dynamicToolCalls.get(key)
+    const admittedAt = performance.now()
+    const timings: CachedDynamicToolCall['timings'] = cached?.timings ?? {}
     if (cached && cached.fingerprint !== fingerprint) {
       this.rejectRuntimeObservation(observation, new Error('dynamic tool call id changed on replay'), {
         code: 'dynamic_tool_replay_identity', actual: call.callId, containment: !descendant,
@@ -3906,6 +3935,7 @@ export class CodexAppServerBoundary
       // An admitted effect can wait behind earlier effects. Never execute it
       // after its actual caller/Goal lifetime has ended in the meantime.
       if (callerEnded()) return inactiveResult()
+      const executionStarted = performance.now()
       try {
         return coerceDynamicToolResult(await dynamicToolHandler!(call, context))
       } catch (error) {
@@ -3923,6 +3953,8 @@ export class CodexAppServerBoundary
           success: false,
           contentItems: [{ type: 'inputText', text: error instanceof Error ? error.message : String(error) }],
         }
+      } finally {
+        timings.owner_execution_ms = Math.max(0, performance.now() - executionStarted)
       }
     }
     const respond = async (ownerResult: DynamicToolCallResult): Promise<void> => {
@@ -3941,6 +3973,17 @@ export class CodexAppServerBoundary
         await this.closeAdmission(terminalRuntime, 'root_checkpoint')
       }
       try {
+        if (!cached && Object.keys(timings).length > 0) {
+          this.emitExecutionObservation({ phase: 'processed', kind: 'tool', source_method: 'core/owner_operation_timing',
+            received_at: new Date().toISOString(), source_time: null, caused_by: observation?.receipt ?? null,
+            identity: { root_thread_id: admittedBinding.rootThreadId, thread_id: call.threadId,
+              parent_thread_id: descendant?.parentThreadId ?? null, turn_id: call.turnId,
+              item_id: null, operation_id: call.callId },
+            summary: 'Owner tool timing snapshot', details: { tool_name: call.tool },
+            contents: [{ content_key: `${this.observationSourceId}:${call.threadId}:${call.callId}:owner-timings`,
+              field: 'result', text: JSON.stringify(timings), update_mode: 'snapshot', complete: true }],
+          })
+        }
         this.emitExecutionObservation({ phase: 'processed', kind: 'tool', source_method: 'core/dynamic_tool/response',
           received_at: new Date().toISOString(), source_time: null, caused_by: observation?.receipt ?? null,
           identity: { root_thread_id: admittedBinding.rootThreadId, thread_id: call.threadId,
@@ -3967,10 +4010,11 @@ export class CodexAppServerBoundary
     // Reserve the identity during admission, before either lane starts. Two
     // simultaneous duplicate reads must never invoke the owner twice.
     const result = deferred<DynamicToolCallResult>()
-    this.dynamicToolCalls.set(key, { fingerprint, result: result.promise })
+    this.dynamicToolCalls.set(key, { fingerprint, result: result.promise, timings })
     void result.promise.catch(() => undefined)
     const execute = async (): Promise<void> => {
       try {
+        timings.owner_queue_wait_ms ??= independentRead ? 0 : Math.max(0, performance.now() - admittedAt)
         const value = await invoke()
         await respond(value)
         result.resolve(value)
@@ -3979,7 +4023,53 @@ export class CodexAppServerBoundary
         throw error
       }
     }
-    work.completions.push(independentRead ? execute() : this.enqueueOwnerEffect(execute))
+    if (independentRead || !this.options.preflightDynamicToolCall) {
+      work.completions.push(independentRead ? execute() : this.enqueueOwnerEffect(execute))
+      return
+    }
+    // Reserve the effect's FIFO position now, not when asynchronous pure
+    // validation finishes. A later, faster validation must not overtake it.
+    // Invalid input may answer immediately while its reserved slot becomes a
+    // no-op; it must not wait for unrelated custody merely to report its shape.
+    const preflight = (async (): Promise<DynamicToolCallResult | null> => {
+      try {
+        if (callerEnded()) return inactiveResult()
+        const rejection = await this.options.preflightDynamicToolCall!(call, context)
+        if (rejection === null) return null
+        const checked = coerceDynamicToolResult(rejection)
+        if (checked.success || checked.terminalHandoff !== undefined) {
+          throw new Error('pure dynamic tool validation may only reject a request')
+        }
+        return checked
+      } catch (error) {
+        // Pure validation cannot have an unknown write effect. A transport or
+        // validator failure rejects this call without executing or replaying it.
+        return { success: false, contentItems: [{ type: 'inputText',
+          text: error instanceof Error ? error.message : String(error) }] }
+      }
+    })()
+    const completion = deferred<void>()
+    const fail = (error: unknown): void => {
+      const failure = error instanceof Error ? error : new Error(String(error))
+      result.reject(failure)
+      completion.reject(failure)
+    }
+    const queued = this.enqueueOwnerEffect(async () => {
+      const dequeuedAt = performance.now()
+      if (await preflight !== null) return
+      timings.owner_queue_wait_ms = Math.max(0, dequeuedAt - admittedAt)
+      await execute()
+      completion.resolve()
+    })
+    void queued.catch(fail)
+    void preflight.then(async (rejection) => {
+      if (rejection === null) return
+      const value = callerEnded() ? inactiveResult() : rejection
+      await respond(value)
+      result.resolve(value)
+      completion.resolve()
+    }).catch(fail)
+    work.completions.push(completion.promise)
   }
 
   private triggerFatalContainment(reason: GoalEpochStopReason, error: unknown, observation: RuntimeObservationContext | null = null): void {

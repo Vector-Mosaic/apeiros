@@ -56,6 +56,9 @@ from research_core.migration_executor import (  # noqa: E402
     execute_offline_migration,
 )
 from research_core.evidence_store import EvidenceCAS, IntegrityFreeze  # noqa: E402
+from research_core.operation_timing import (  # noqa: E402
+    capture_operation_timing, operation_timing_stage,
+)
 from research_core.mission_operation_contract import (  # noqa: E402
     MISSION_SEMANTIC_REQUEST_SCHEMA_VERSION,
     MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
@@ -253,6 +256,10 @@ _MUTATING_COMMANDS = frozenset(
 )
 
 _HOST_BRIDGE_ACTIONS: Mapping[str, Mapping[str, Any]] = {
+    "validate_semantic_request": {
+        "owner_method": "validate_semantic_request",
+        "payload_keys": {"request"},
+    },
     "authorize_executive_epoch": {
         "owner_method": "authorize_executive_epoch_from_owner",
         "payload_keys": {"expected_cut"},
@@ -3894,6 +3901,8 @@ def _parse_host_bridge_request(
             reconciliation["failure_reason"],
             location="payload.reconciliation.failure_reason",
         )
+    elif action == "validate_semantic_request":
+        payload["request"] = deep_thaw(validate_semantic_request(payload["request"]))
     elif action == "execute_semantic_operation":
         causal = _validate_host_binding(
             payload["binding"], action=action
@@ -4101,7 +4110,7 @@ def _dispatch_host_bridge_attempt(
             canonical_repo_root=source["repo_root"],
         )
     else:
-        with mission_fence_diagnostic_stage(
+        with operation_timing_stage("owner_open"), mission_fence_diagnostic_stage(
             "owner_open" if action == "fence_mission" else None
         ):
             interface = MissionInterface.open(
@@ -4119,7 +4128,7 @@ def _dispatch_host_bridge_attempt(
             )
     binding = attempt_payload.get("binding")
     if isinstance(binding, Mapping) and action != "capture_native_material_observation":
-        with mission_fence_diagnostic_stage(
+        with operation_timing_stage("host_binding"), mission_fence_diagnostic_stage(
             "host_binding" if action == "fence_mission" else None
         ):
             _validate_current_epoch_causality(
@@ -4217,7 +4226,8 @@ def _dispatch_host_bridge_attempt(
         }
         if "root_query_context" in attempt_payload:
             owner_options["root_query_context"] = attempt_payload["root_query_context"]
-        result = method(attempt_payload["request"], **owner_options)
+        with operation_timing_stage("semantic_dispatch"):
+            result = method(attempt_payload["request"], **owner_options)
     elif action == "open_complete_claim_admission_case":
         result = method(
             attempt_payload["request"],
@@ -4421,6 +4431,11 @@ def _run_host_bridge(
     action, payload = _parse_host_bridge_request(
         raw, project_id=project_id, mission_id=mission_id
     )
+    if action == "validate_semantic_request":
+        # Pure schema/cross-field validation above deliberately precedes opening
+        # a workspace facade, acquiring a writer or checking mutable Mission state.
+        # Execution still performs its normal validation at the ordered effect.
+        return {"valid": True}
     semantic_request = payload.get("request")
     capture_observer = (
         CaptureWorkspaceObserver()
@@ -4507,9 +4522,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     output_format = "json" if "--json" in raw else "text"
     response_path: Path | None = None
     result_warnings: list[dict[str, Any]] = []
+    owner_stage_timings: dict[str, Any] = {}
 
     def emit(payload: Mapping[str, Any]) -> None:
-        _emit(payload, output_format, response_path=response_path)
+        # Private bridge metadata is separate from the scientific result. Readers
+        # may observe it, but the Host never adds it to an agent's answer bytes.
+        emitted = dict(payload)
+        if verb == "host-bridge" and owner_stage_timings:
+            emitted["owner_stage_timings"] = owner_stage_timings
+        _emit(emitted, output_format, response_path=response_path)
 
     try:
         cleaned, options = _extract_global_options(raw)
@@ -4578,11 +4599,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif verb == "owner-recover-checkpoint-source":
             data = _run_owner_recover_checkpoint_source(arguments, options)
         elif verb == "host-bridge":
-            data = _run_host_bridge(
-                arguments,
-                options,
-                warnings=result_warnings,
-            )
+            with capture_operation_timing() as timings:
+                try:
+                    with operation_timing_stage("bridge_dispatch"):
+                        data = _run_host_bridge(arguments, options, warnings=result_warnings)
+                finally:
+                    owner_stage_timings = timings.snapshot()
         else:
             data = _run_domain_command(arguments, options)
         payload = _result(

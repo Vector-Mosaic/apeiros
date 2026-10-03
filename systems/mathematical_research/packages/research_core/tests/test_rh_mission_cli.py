@@ -4703,6 +4703,40 @@ class RhMissionCliTests(unittest.TestCase):
             "C:\\rh-mission\\workspace", "project.rh", "mission.1"
         )
 
+    def test_host_bridge_pure_preflight_uses_semantic_owner_without_opening_workspace(self) -> None:
+        from research_core.mission_operation_contract import project_model_usage
+        valid = _strategy_request()
+        evidence = TOOL.deep_thaw(project_model_usage(for_operation="interpret_material"))["examples"][0]["call"]["input"]
+        evidence["expected_head"] = None
+        invalid = _request("interpret_material", evidence)
+        with tempfile.TemporaryDirectory() as temporary:
+            request_path = Path(temporary) / "preflight.json"
+            arguments = SimpleNamespace(request=str(request_path.resolve()))
+            options = {"workspace_root": str(Path(temporary) / "absent-workspace"),
+                       "project_id": "project.rh", "mission_id": "mission.1"}
+            with patch.object(TOOL.MissionInterface, "open", side_effect=AssertionError("preflight opened Store")) as opened:
+                request_path.write_text(json.dumps(_bridge_request("validate_semantic_request", {"request": valid})), encoding="utf-8")
+                self.assertEqual(TOOL._run_host_bridge(arguments, options), {"valid": True})
+                request_path.write_text(json.dumps(_bridge_request("validate_semantic_request", {"request": invalid})), encoding="utf-8")
+                with self.assertRaises(TOOL.MissionOperationContractError) as rejected:
+                    TOOL._run_host_bridge(arguments, options)
+                self.assertIn("must be supplied together", str(rejected.exception))
+                opened.assert_not_called()
+
+    def test_host_bridge_stage_timings_are_private_and_leave_semantic_data_unchanged(self) -> None:
+        owner_data = {"preserved": "exact scientific result"}
+        with patch.object(TOOL, "_dispatch_host_bridge_attempt", return_value=owner_data):
+            code, result = self._run_bridge(_bridge_request("execute_semantic_operation", {
+                "request": _strategy_request(),
+                "binding": {"rootThreadId": "thread.root", "executiveEpochId": "epoch.1"},
+            }), SimpleNamespace())
+        self.assertEqual(code, 0)
+        self.assertEqual(result["data"], owner_data)
+        stage = result["owner_stage_timings"]["bridge_dispatch"]
+        self.assertEqual(set(stage), {"calls", "failed_calls", "wall_inclusive_seconds", "cpu_inclusive_seconds"})
+        self.assertEqual(stage["calls"], 1)
+        self.assertNotIn("owner_stage_timings", result["data"])
+
     def test_host_bridge_rejects_shape_identity_and_epoch_mismatches(self) -> None:
         epoch, epoch_handle = _epoch_projection()
         facade = SimpleNamespace(

@@ -58,6 +58,7 @@ import {
   type JsonObject,
   type MissionAuthorizationCut,
   type MissionOwnerBridge,
+  type OwnerOperationTimingObserver,
 } from './mission-bridge.js'
 
 export const HOST_STATE_SCHEMA_VERSION = 'workstation_control.rh_mission_host_state.v7'
@@ -157,6 +158,10 @@ export interface CodexEpochBoundaryCallbacks {
   onGoalEpochDiagnostic(event: GoalEpochDiagnosticEvent): void
   onExecutionObservation(event: CodexExecutionObservation): RhObservationPosition | void
   isIndependentDynamicToolRead(call: DynamicToolCall, context: GoalEpochOperationContext): boolean
+  preflightDynamicToolCall?(
+    call: DynamicToolCall,
+    context: GoalEpochOperationContext,
+  ): Promise<DynamicToolCallResult | null>
   onDynamicToolCall(
     call: DynamicToolCall,
     context: GoalEpochOperationContext,
@@ -1055,7 +1060,7 @@ function modelMissionCall(value: unknown): Readonly<{ operation: string; input: 
 const INDEPENDENT_ROOT_RETRIEVE_MODES = new Set([
   'read', 'search', 'inventory', 'checkpoint', 'changes_since_checkpoint',
   'hooks', 'proof_attention', 'history_inventory', 'history_search',
-  'history_read', 'history_traverse',
+  'history_read', 'history_traverse', 'captures', 'publication_result',
 ])
 
 /** Scheduling only: normal caller, owner validation and result custody still apply. */
@@ -1084,10 +1089,9 @@ export function isIndependentMissionRead(
   if (!Object.hasOwn(projection.operationGuides, request.operation)) return false
   if (request.operation === 'orient') return exactKeys(request.input, [])
   if (request.operation !== 'retrieve' || !INDEPENDENT_ROOT_RETRIEVE_MODES.has(String(request.input.mode))) {
-    // Captures and publication_result may depend on an earlier uncommitted
-    // custody/publication effect. Keep those lookups, mutations and unknown
-    // operations on the ordered lane. A retrieve/checkpoint is only a read;
-    // the checkpoint operation itself must remain ordered.
+    // Mutations and unknown operations retain the ordered lane. Committed
+    // capture/publication lookups are snapshots, not a barrier for all earlier
+    // effects. A retrieve/checkpoint is a read, unlike the checkpoint operation.
     return false
   }
   // Selector validity remains with the scientific owner. None of these modes
@@ -5047,6 +5051,7 @@ export class MissionHost {
         return this.executionObserver.observe(event, epoch)
       },
       onDynamicToolCall: (call, context) => this.onDynamicToolCall(call, context),
+      preflightDynamicToolCall: (call, context) => this.preflightDynamicToolCall(call, context),
       isIndependentDynamicToolRead: (call, context) => isIndependentMissionRead(
         call, context, this.closeoutOnly
           ? this.config.closeoutMissionModelProjection : this.config.missionModelProjection,
@@ -5424,6 +5429,63 @@ export class MissionHost {
     }
   }
 
+  private ownerTimingObserver(
+    binding: ExecutiveEpochBinding,
+    context: GoalEpochOperationContext,
+    operationId: string,
+    tool: string,
+  ): OwnerOperationTimingObserver {
+    return (timings) => {
+      try {
+        this.executionObserver?.observe({
+          phase: 'processed', kind: 'tool', source_method: 'rh_mission/owner_operation_timing',
+          received_at: new Date().toISOString(), source_time: null, caused_by: null,
+          identity: { root_thread_id: binding.rootThreadId, thread_id: context.callerThreadId,
+            parent_thread_id: context.parentThreadId, turn_id: context.turnId,
+            item_id: null, operation_id: operationId },
+          summary: 'Owner operation numeric stage timings',
+          details: { tool_name: tool }, contents: [{
+            content_key: `${binding.executiveEpochId}:${context.callerThreadId}:${operationId}:owner-stage-timings`,
+            field: 'result', text: JSON.stringify({ owner_stage_timings: timings }),
+            update_mode: 'snapshot', complete: true,
+          }],
+        }, binding.executiveEpochId)
+      } catch { /* Optional operator diagnostics cannot change research behavior. */ }
+    }
+  }
+
+  private async preflightDynamicToolCall(
+    call: DynamicToolCall,
+    context: GoalEpochOperationContext,
+  ): Promise<DynamicToolCallResult | null> {
+    // Core has authenticated admission already. This callback owns no mutable
+    // Mission decision and never projects/persists result pages. Ordinary reads
+    // do not pay for another Python invocation just to validate their input.
+    if (context.status !== 'root' || call.tool !== MISSION_TOOL_NAME) return null
+    const projection = this.closeoutOnly
+      ? this.config.closeoutMissionModelProjection : this.config.missionModelProjection
+    try {
+      const request = modelMissionCall(call.arguments)
+      if (request.operation === MISSION_USAGE_OPERATION || request.operation === 'orient' ||
+        request.operation === 'retrieve') return null
+      if (!Object.hasOwn(projection.operationGuides, request.operation)) {
+        throw new Error(`unsupported RH Mission semantic operation: ${request.operation}`)
+      }
+      await this.requireBridge().validateSemanticRequest({
+        schema_version: projection.semanticRequestSchemaVersion,
+        operation: request.operation,
+        input: request.input,
+      }, operationSignal(this.operatorSignal, context))
+      return null
+    } catch (error) {
+      const operation = isRecord(call.arguments) && typeof call.arguments.operation === 'string'
+        ? call.arguments.operation : ''
+      return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify(
+        dynamicToolFailurePayload(error, operation, projection.operationGuides),
+      ) }] }
+    }
+  }
+
   async onDynamicToolCall(
     call: DynamicToolCall,
     context: GoalEpochOperationContext,
@@ -5750,6 +5812,7 @@ export class MissionHost {
                 this.executionObserver?.observeCheckpointSourceFailure(warning, semanticBinding)
               } catch { /* operational visibility cannot reject a completed checkpoint */ }
             },
+            this.ownerTimingObserver(semanticBinding, context, call.callId, call.tool),
           )
         } catch (error) {
           if (error instanceof CheckpointCommittedSourceHandoffBridgeError) {
@@ -6225,6 +6288,7 @@ export class MissionHost {
           },
           binding,
           operationSignal(this.operatorSignal, context),
+          this.ownerTimingObserver(binding, context, observation.observationId, 'rh_native_material_capture'),
         ),
       )
     } catch (error) {

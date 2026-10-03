@@ -66,6 +66,78 @@ from research_core.workspace_store import (
 
 
 class HistoricalRelationshipProjectionTests(unittest.TestCase):
+    def test_retained_strategy_formats_and_unknown_gap_preserve_integrity_failures(self):
+        from research_core.owner_content_access import owner_source_projection
+        from test_mission_frontier import _neutral_strategy_payload
+
+        interface = object.__new__(MissionInterface)
+        interface._mission_id = "mission.1"
+        interface._store = SimpleNamespace(read_strategy_revision=mock.Mock())
+        identity = "strategy.theta.1"
+        base = {"strategy_id": identity, "mission_id": "mission.1", "revision": 1}
+        capsule = {**base, "branch_id": "branch.theta", "is_current": True,
+                   "lifecycle": "active", "branch_revision": 1, "attention_state": "active",
+                   "decision_capsule": {"concise_rationale": "Retain the exact earlier rationale."},
+                   "decision_capsule_sha256": "ab" * 32}
+        placeholder = {**base, "placeholder": True}
+        row = {"strategy_id": identity, "mission_id": "mission.1", "revision": 7,
+               "predecessor_revision": 6, "created_actor": "fixture", "created_at": "2026-08-20T13:12:56Z"}
+        record = {"source_family": "strategies", "identity": identity, "revision": 7}
+        for document in (capsule, placeholder):
+            stored = {**row, "payload": document, "payload_digest": hashlib.sha256(canonical_json_bytes(document)).hexdigest()}
+            interface._store.read_strategy_revision.return_value = stored
+            item = interface._historical_item_from_record(record, include_raw_body=False)
+            projected = owner_source_projection(
+                project_id="project.rh", kind="strategy", identity=identity, revision=7,
+                payload_digest=stored["payload_digest"], origin_commit=1, document=document, row=row,
+            )
+            self.assertEqual(item["id"], f"strategy:{identity}@7")
+            self.assertEqual(item["readable_content"], projected.fields["delegated"]["content"])
+            self.assertEqual(json.loads(item["readable_content"])["formal_requests"], [])
+            self.assertEqual(interface._historical_authoritative_document(item["id"]), document)
+
+        interface._store.read_strategy_revision.return_value = {
+            **row, "payload": {**placeholder, "unrecognized": True}, "payload_digest": "cd" * 32,
+        }
+        omissions = []
+        gap = interface._historical_item_from_record(record, include_raw_body=False, omissions=omissions)
+        self.assertEqual(gap["completeness"], "descriptor")
+        self.assertEqual(json.loads(gap["readable_content"])["status"], "retained_format_unavailable")
+        self.assertIn(gap["id"], omissions[0])
+        self.assertEqual(gap["trust_class"], "untrusted_mathematical_material")
+        modern = dict(_neutral_strategy_payload(mission_id="mission.1"))
+        interface._store.read_strategy_revision.return_value = {
+            **row, "payload": modern, "payload_digest": "cd" * 32,
+        }
+        with self.assertRaisesRegex(ValueError, "metadata disagrees"):
+            interface._historical_item_from_record(record, include_raw_body=False)
+        interface._store.read_strategy_revision.side_effect = WorkspaceIntegrityError("source digest differs")
+        with self.assertRaisesRegex(WorkspaceIntegrityError, "source digest differs"):
+            interface._historical_item_from_record(record, include_raw_body=False)
+
+        # Compatibility receives rows only after this real Store boundary.
+        # A correctly hashed legacy payload with a different identity is not an
+        # unsupported format; another Mission keeps its existing scoped absence.
+        from research_core.workspace_schema import IdentityKind
+        for changed, error in (({"strategy_id": "strategy.other"}, WorkspaceIntegrityError),
+                               ({"mission_id": "mission.other"}, StaleCommandError)):
+            document = {**placeholder, **changed}
+            stored = SimpleNamespace(payload=document,
+                                     payload_digest=hashlib.sha256(canonical_json_bytes(document)).hexdigest())
+            def checked_store_read(**selection):
+                return store_module.WorkspaceStore._successor_direct_owner_mapping(
+                    interface._store, kind=IdentityKind.STRATEGY,
+                    mission_id=selection["mission_id"], identity=selection["strategy_id"], stored=stored,
+                )
+            interface._store.read_strategy_revision.side_effect = checked_store_read
+            with self.subTest(changed=changed), self.assertRaises(error):
+                interface._read_historical_strategy(identity, 7)
+            if error is WorkspaceIntegrityError:
+                with self.assertRaises(WorkspaceIntegrityError):
+                    interface._historical_item_from_record(record, include_raw_body=False)
+            else:
+                self.assertIsNone(interface._historical_item_from_record(record, include_raw_body=False))
+
     def test_candidate_selected_context_reference_remains_discoverable(self):
         document = {"supporting_refs": [{
             "kind": "context", "id": "scientific-context", "revision": 7,
@@ -159,11 +231,89 @@ class RootRetrievalTests(unittest.TestCase):
             count += 1
             self._capture(epoch, f"concurrent-{count}")
             fresh = MissionInterface(store=self.store, cas=EvidenceCAS(self.store.paths), expected_mission_id="mission.1", canonical_snapshot=self.canonical)
-            result = self._query(epoch, "inventory", page_size=1, cursor=result["next_cursor"], service=fresh)
+            result = self._query(epoch, "inventory", purpose=f"Continue the same sources, page {count}.", page_size=2, cursor=result["next_cursor"], service=fresh)
             observed.extend(result["items"])
             self.assertLess(count, 10)
         self.assertEqual(observed, expected)
         self.assertEqual(result["completeness"], "exhausted")
+
+    def test_history_numeric_revision_pages_keep_cut_without_checkpoint_replay(self):
+        epoch = self._start()
+        for number in range(12):
+            written = self._execute(RECORD_STRATEGY, {
+                "mission_continuation": "continue", "integrated_comparison": f"Scientific progression {number}.",
+                "reconsideration_conditions": [{"condition": "New mathematical evidence changes the plan."}],
+            }, executive_epoch_id=epoch)
+            self.assertEqual(written["status"], "completed", written)
+        with mock.patch.object(self.store, "read_continuation_checkpoint", side_effect=AssertionError("history replayed checkpoint")):
+            first = self._query(epoch, "history_inventory", source_families=["strategies"], page_size=3)
+        expected_revision = int(written["result"]["revision"])
+        later = self._execute(RECORD_STRATEGY, {
+            "mission_continuation": "continue", "integrated_comparison": "Later than the first-page cut.",
+            "reconsideration_conditions": [{"condition": "Later evidence."}],
+        }, executive_epoch_id=epoch)
+        self.assertEqual(later["status"], "completed", later)
+        items = list(first["items"])
+        page = first
+        with mock.patch.object(self.store, "read_continuation_checkpoint", side_effect=AssertionError("history replayed checkpoint")):
+            while page["next_cursor"] is not None:
+                page = self._query(epoch, "history_inventory", source_families=["strategies"],
+                                   revision_scope="retained_history", page_size=4,
+                                   purpose="Understand the next part of the same Strategy progression.", cursor=page["next_cursor"])
+                self.assertEqual(page["project_commit_cut"], first["project_commit_cut"])
+                items.extend(page["items"])
+        revisions = [int(item["id"].rsplit("@", 1)[1]) for item in items if item["id"].startswith("strategy:strategy.theta.1@")]
+        self.assertEqual(revisions, list(range(1, expected_revision + 1)))
+        with mock.patch.object(self.store, "read_continuation_checkpoint", wraps=self.store.read_continuation_checkpoint) as checkpoint_read:
+            self._query(epoch, "changes_since_checkpoint")
+            checkpoint_read.assert_called_once()
+
+    def test_publication_result_without_receipt_reports_observed_cut_not_failure(self):
+        epoch = self._start()
+        # This exact selector has no purpose field; the general collection
+        # helper supplies one and would exercise shape rejection, not lookup.
+        response = self.interface.execute_semantic_operation(
+            self._request(RETRIEVE, {"mode": "publication_result", "command_id": "publication:unobserved"}),
+            executive_epoch_id=epoch, root_query_context=self.key,
+        )
+        self.assertEqual(response["status"], "completed", response)
+        validate_semantic_result(RETRIEVE, response)
+        result = deep_thaw(response["result"])
+        self.assertEqual(result, {
+            "mode": "publication_result", "command_id": "publication:unobserved",
+            "state": "not_committed_at_observed_cut", "pending_status": "unknown",
+            "observed_project_commit": self.store.read_metadata()["current_project_commit"],
+        })
+
+    def test_history_unknown_record_gap_keeps_next_page_and_readable_siblings(self):
+        epoch = self._start()
+        for number in range(2):
+            written = self._execute(RECORD_STRATEGY, {
+                "mission_continuation": "continue", "integrated_comparison": f"Known retained account {number}.",
+                "reconsideration_conditions": [{"condition": "Relevant new mathematics."}],
+            }, executive_epoch_id=epoch)
+            self.assertEqual(written["status"], "completed", written)
+        original = self.store.read_strategy_revision
+
+        def retained_format(**selection):
+            # Inject only at the authenticated owner-reader boundary: origin and
+            # index selection remain real; this is not a corrupted-Store test.
+            stored = deep_thaw(original(**selection))
+            if stored["revision"] == 2:
+                stored["payload"] = {"strategy_id": stored["strategy_id"], "mission_id": "mission.1", "unsupported_retained_format": True}
+                stored["payload_digest"] = hashlib.sha256(canonical_json_bytes(stored["payload"])).hexdigest()
+            return stored
+
+        with mock.patch.object(self.store, "read_strategy_revision", side_effect=retained_format):
+            first = self._query(epoch, "history_inventory", source_families=["strategies"], page_size=2)
+            self.assertEqual([item["id"] for item in first["items"]], ["strategy:strategy.theta.1@1", "strategy:strategy.theta.1@2"])
+            self.assertEqual(first["items"][0]["completeness"], "complete")
+            self.assertEqual(first["items"][1]["completeness"], "descriptor")
+            self.assertIn("strategy:strategy.theta.1@2", first["coverage"]["omissions"][0])
+            next_page = self._query(epoch, "history_inventory", source_families=["strategies"], page_size=1, cursor=first["next_cursor"])
+        self.assertEqual([item["id"] for item in next_page["items"]], ["strategy:strategy.theta.1@3"])
+        self.assertEqual(next_page["items"][0]["completeness"], "complete")
+        self.assertIsNone(next_page["next_cursor"])
 
     def test_native_cursor_seals_owner_population_and_old_cut_across_later_writes(self):
         epoch = self._start()
@@ -689,7 +839,6 @@ class RootRetrievalTests(unittest.TestCase):
         tampered_horizon = tamper_native_position(cursor, field="horizon")
         before = deep_thaw(self.store.read_metadata())
         for altered, key in [
-            ({"page_size": 2, "cursor": cursor}, self.key),
             ({"page_size": 1, "cursor": cursor, "kinds": ["branch"]}, self.key),
             ({"page_size": 1, "cursor": tampered}, self.key),
             ({"page_size": 1, "cursor": tampered_last_key}, self.key),
@@ -1679,6 +1828,7 @@ class RootRetrievalTests(unittest.TestCase):
     def test_late_old_failed_output_is_selected_but_assignments_and_covered_material_are_not(self):
         old = self._start()
         old_root = self.goal_thread_id
+        original_strategy = self._query(old, "read", ids=["strategy:strategy.theta.1"])["items"][0]["id"]
         old_output = self._capture(old, "old-pending")
         self._fail(old)
         checkpoint_epoch = self._successor("checkpoint-after-old-failure")
@@ -1688,6 +1838,30 @@ class RootRetrievalTests(unittest.TestCase):
         active = self._successor("active-after-cut")
         late = self._capture(old, "late-output", root=old_root)
         self._capture(old, "late-assignment", root=old_root, kind="assignment")
+        startup = self.interface.executive_orientation()
+        self.assertEqual(self._query(active, "read", ids=["strategy:strategy.theta.1"])["items"][0]["id"], original_strategy)
+        discovery = next(call for call in startup["retrieval"]["recommended_calls"]
+                         if call["input"].get("mode") == "captures"
+                         and call["input"].get("pending_state") == "current_pending")
+        self.assertEqual(discovery["input"]["view"], "all")
+        self.assertEqual(discovery["input"]["capture_kinds"], ["output"])
+        self.assertNotIn("checkpoint_id", discovery["input"])
+        selected = self.interface.execute_semantic_operation(
+            self._request(discovery["operation"], discovery["input"]),
+            executive_epoch_id=active, root_query_context=self.key,
+        )
+        self.assertEqual(selected["status"], "completed", selected)
+        found = {item["id"]: item for item in selected["result"]["items"]}
+        self.assertIn(old_output, found)
+        self.assertIn(late, found)
+        self.assertEqual(found[old_output]["cut_relation"], "at_or_before_latest_checkpoint")
+        self.assertEqual(found[late]["cut_relation"], "after_latest_checkpoint")
+        for handle in (old_output, late):
+            self.assertEqual(found[handle]["origin_epoch_id"], old)
+            self.assertEqual(found[handle]["trust_class"], "custody_descriptor")
+            exact = self._query(active, "read", ids=[found[handle]["artifacts"][0]["handle"]])
+            self.assertEqual(exact["items"][0]["trust_class"], "untrusted_raw_material")
+        self.assertNotIn("Exact output for old-pending", json.dumps(deep_thaw(startup)))
         self.assertEqual([item["id"] for item in self._query(active, "captures", view="failed_interval_or_late_output")["items"]], [late])
         narrow = self._query(active, "captures", thread_ids=["child:late-output"], origin_epoch_states=["failed_before_checkpoint"], late_classifications=["after_failed_terminal"], cut_relation="after_latest_checkpoint")
         self.assertEqual([item["id"] for item in narrow["items"]], [late])

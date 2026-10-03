@@ -88,6 +88,7 @@ from .observability import (
     emit_event_safely,
     observe_metric_safely,
 )
+from .operation_timing import operation_timing_stage
 from .research_model import (
     CanonicalStateSnapshot,
     SourceClass,
@@ -4808,6 +4809,7 @@ def _scientific_evidence_source(source: _SuccessorStorageCommandSource) -> _Succ
     )
 
 
+@operation_timing_stage("exact_source")
 def _scientific_exact_source(
     connection: sqlite3.Connection, *, store: "WorkspaceStore", mission_id: str,
     reference: Mapping[str, Any],
@@ -4986,6 +4988,7 @@ def _scientific_publication_result_from_receipt(
     })
 
 
+@operation_timing_stage("scientific_validation")
 def _validate_scientific_publication_transaction(
     store: "WorkspaceStore", connection: sqlite3.Connection, source: _SuccessorStorageCommandSource,
 ) -> None:
@@ -9544,6 +9547,7 @@ def _typed_owner_mission_scope(
     return hint
 
 
+@operation_timing_stage("history_origin")
 def _require_historical_typed_revision_origin(
     connection: sqlite3.Connection,
     *,
@@ -13124,6 +13128,7 @@ def _normalize_successor_dependency_heads(
     return tuple(sorted(normalized))
 
 
+@operation_timing_stage("interpreted_evidence_validation")
 def _validate_interpreted_evidence_inputs(
     connection: sqlite3.Connection,
     source: _SuccessorStorageCommandSource,
@@ -27400,6 +27405,7 @@ class WorkspaceStore:
             mission_id=mission_id,
         )
 
+    @operation_timing_stage("current_boundary")
     def _verify_current_boundary(
         self,
         connection: sqlite3.Connection,
@@ -29905,6 +29911,7 @@ class WorkspaceStore:
                 }
             )
 
+    @operation_timing_stage("history_page")
     def read_retained_history_page(
         self,
         *,
@@ -30002,19 +30009,14 @@ class WorkspaceStore:
                 # Root5 has no bounded-performance claim.  Preserve its exact
                 # historical behavior, but build the authoritative journal
                 # index once for the page rather than once per candidate row.
-                def legacy_order_key(item: Mapping[str, Any]) -> tuple[int, str]:
+                def legacy_order_key(item: Mapping[str, Any]) -> tuple[int, str, int]:
                     family = str(item["source_family"])
                     identity = str(item["identity"])
                     item_revision = item["revision"]
-                    return (
-                        family_order.index(family),
-                        identity
-                        + (
-                            ""
-                            if item_revision is None
-                            else f"@{int(item_revision)}"
-                        ),
-                    )
+                    if family == "capture_artifacts":
+                        identity, _, ordinal = identity.rpartition("#")
+                        item_revision = int(ordinal)
+                    return (family_order.index(family), identity, int(item_revision or 0))
 
                 legacy_records = sorted(
                     (
@@ -30074,17 +30076,17 @@ class WorkspaceStore:
                         if seek_identity is None:
                             sql = (
                                 f"SELECT object_id AS identity, revision FROM {table} "
-                                "ORDER BY object_id || '@' || CAST(revision AS TEXT) LIMIT ?"
+                                "ORDER BY object_id, revision LIMIT ?"
                             )
                             parameters: tuple[Any, ...] = (scan_batch,)
                         else:
                             sql = (
                                 f"SELECT object_id AS identity, revision FROM {table} "
-                                "WHERE object_id || '@' || CAST(revision AS TEXT) > ? "
-                                "ORDER BY object_id || '@' || CAST(revision AS TEXT) LIMIT ?"
+                                "WHERE (object_id, revision) > (?, ?) "
+                                "ORDER BY object_id, revision LIMIT ?"
                             )
                             parameters = (
-                                f"{seek_identity}@{seek_revision}",
+                                seek_identity, seek_revision,
                                 scan_batch,
                             )
                     elif family == "evidence":
@@ -30092,18 +30094,18 @@ class WorkspaceStore:
                             sql = (
                                 "SELECT evidence_id AS identity, revision "
                                 "FROM evidence_item_revision "
-                                "ORDER BY evidence_id || '@' || CAST(revision AS TEXT) LIMIT ?"
+                                "ORDER BY evidence_id, revision LIMIT ?"
                             )
                             parameters = (scan_batch,)
                         else:
                             sql = (
                                 "SELECT evidence_id AS identity, revision "
                                 "FROM evidence_item_revision "
-                                "WHERE evidence_id || '@' || CAST(revision AS TEXT) > ? "
-                                "ORDER BY evidence_id || '@' || CAST(revision AS TEXT) LIMIT ?"
+                                "WHERE (evidence_id, revision) > (?, ?) "
+                                "ORDER BY evidence_id, revision LIMIT ?"
                             )
                             parameters = (
-                                f"{seek_identity}@{seek_revision}",
+                                seek_identity, seek_revision,
                                 scan_batch,
                             )
                     elif family == "capture_annotations":
@@ -30111,18 +30113,18 @@ class WorkspaceStore:
                             sql = (
                                 "SELECT annotation_id AS identity, revision "
                                 "FROM capture_scope_annotation_revision "
-                                "ORDER BY annotation_id || '@' || CAST(revision AS TEXT) LIMIT ?"
+                                "ORDER BY annotation_id, revision LIMIT ?"
                             )
                             parameters = (scan_batch,)
                         else:
                             sql = (
                                 "SELECT annotation_id AS identity, revision "
                                 "FROM capture_scope_annotation_revision "
-                                "WHERE annotation_id || '@' || CAST(revision AS TEXT) > ? "
-                                "ORDER BY annotation_id || '@' || CAST(revision AS TEXT) LIMIT ?"
+                                "WHERE (annotation_id, revision) > (?, ?) "
+                                "ORDER BY annotation_id, revision LIMIT ?"
                             )
                             parameters = (
-                                f"{seek_identity}@{seek_revision}",
+                                seek_identity, seek_revision,
                                 scan_batch,
                             )
                     elif family == "captures":
@@ -30146,7 +30148,7 @@ class WorkspaceStore:
                             sql = (
                                 "SELECT capture_id || '#' || ordinal AS identity, "
                                 "NULL AS revision FROM raw_capture_artifact "
-                                "ORDER BY capture_id || '#' || CAST(ordinal AS TEXT) LIMIT ?"
+                                "ORDER BY capture_id, ordinal LIMIT ?"
                             )
                             parameters = (scan_batch,)
                         else:
@@ -30160,11 +30162,11 @@ class WorkspaceStore:
                             sql = (
                                 "SELECT capture_id || '#' || ordinal AS identity, "
                                 "NULL AS revision FROM raw_capture_artifact "
-                                "WHERE capture_id || '#' || CAST(ordinal AS TEXT) > ? "
-                                "ORDER BY capture_id || '#' || CAST(ordinal AS TEXT) LIMIT ?"
+                                "WHERE (capture_id, ordinal) > (?, ?) "
+                                "ORDER BY capture_id, ordinal LIMIT ?"
                             )
                             parameters = (
-                                f"{seek_capture_id}#{int(seek_ordinal)}",
+                                seek_capture_id, int(seek_ordinal),
                                 scan_batch,
                             )
                     candidates = tuple(connection.execute(sql, parameters))
@@ -34593,6 +34595,7 @@ class WorkspaceStore:
             scientific_publication_receipt=receipt,
         )
 
+    @operation_timing_stage("publication_readback")
     def read_scientific_publication_result(
         self, *, mission_id: str, command_id: str,
         request_sha256: str | None = None, replayed: bool = True,
@@ -36355,6 +36358,7 @@ class WorkspaceStore:
                 )
             raise
 
+    @operation_timing_stage("transaction")
     def _apply_successor_storage_transaction_authoritative(
         self,
         *,
@@ -37150,12 +37154,13 @@ class WorkspaceStore:
                         connection, project_id=self.project_id,
                         source_project_commit=current_commit,
                     )["owner_content_index"]
-                    owner_content_delta = prepare_owner_content_delta(
-                        connection, project_id=self.project_id, project_commit=commit_no,
-                        planned_revision_rows=planned_revision_rows,
-                        prepared_auxiliary=prepared_auxiliary,
-                        prepared_head_advances=prepared_head_advances,
-                    )
+                    with operation_timing_stage("index_prepare"):
+                        owner_content_delta = prepare_owner_content_delta(
+                            connection, project_id=self.project_id, project_commit=commit_no,
+                            planned_revision_rows=planned_revision_rows,
+                            prepared_auxiliary=prepared_auxiliary,
+                            prepared_head_advances=prepared_head_advances,
+                        )
                 commit_canonical_authority_digest = str(
                     metadata["canonical_authority_digest"]
                 )
@@ -37445,14 +37450,15 @@ class WorkspaceStore:
                         raise WorkspaceIntegrityError("schema12 command lost its prepared owner-content delta")
                     if coverage_commitment is None:
                         raise WorkspaceIntegrityError("schema12 command lacks exact new Capture coverage")
-                    owner_content_delta = with_capture_projection_changes(
-                        owner_content_delta,
-                        capture_projection_changes(
-                            connection, project_id=self.project_id, project_commit=commit_no,
-                            descriptor=owner_content_descriptor, prepared_auxiliary=prepared_auxiliary,
-                            coverage_changes=coverage_changes, coverage_commitment=coverage_commitment,
-                        ),
-                    )
+                    with operation_timing_stage("capture_projection"):
+                        owner_content_delta = with_capture_projection_changes(
+                            owner_content_delta,
+                            capture_projection_changes(
+                                connection, project_id=self.project_id, project_commit=commit_no,
+                                descriptor=owner_content_descriptor, prepared_auxiliary=prepared_auxiliary,
+                                coverage_changes=coverage_changes, coverage_commitment=coverage_commitment,
+                            ),
+                        )
                     previous_owner_content_descriptor = owner_content_descriptor
                     owner_content_descriptor = apply_owner_content_delta(
                         connection, descriptor=owner_content_descriptor, delta=owner_content_delta,

@@ -33,6 +33,7 @@ from research_core import owner_content_access, owner_content_capture, owner_con
 from research_core import workspace_store
 from research_core.json_support import canonical_json_bytes
 from research_core.mission_evidence import read_evidence_meaning, read_raw_capture_artifact
+from research_core.operation_timing import capture_operation_timing
 
 
 class _Spans:
@@ -179,7 +180,7 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
         spans = _Spans()
         # Match ordinary production's default observer. Direct method spans
         # measure actual work, independently of optional best-effort telemetry.
-        with spans.installed(), spans.span("owner_dispatch"):
+        with capture_operation_timing() as owner_timings, spans.installed(), spans.span("owner_dispatch"):
             result = bridge._dispatch_host_bridge_attempt(
                 workspace_root=str(self.store.paths.root), project_id="project.rh",
                 mission_id="mission.1", action=action, payload=payload,
@@ -190,6 +191,17 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
             self.assertEqual(result["status"], "completed", result)
         self.assertEqual(spans.rows["facade_open"]["calls"], 1)
         self.assertGreater(spans.rows["transaction"]["calls"], 0)
+        stages = owner_timings.snapshot()
+        # Exercise the actual production callsites as well as this fixture's
+        # test-only profiler. Semantic success remains checked first above.
+        for stage in ("transaction", "index_update", "page_retirement"):
+            self.assertGreater(stages[stage]["calls"], 0, stage)
+            self.assertEqual(stages[stage]["failed_calls"], 0, stage)
+        if action == "capture_native_material_observation":
+            self.assertGreater(stages["capture_cas"]["calls"], 0)
+        if scale.get("changed_treatments"):
+            self.assertGreater(stages["context_prepare"]["calls"], 0)
+            self.assertGreater(stages["scientific_validation"]["calls"], 0)
         # Every measured interval belongs to exactly one exclusive span, including
         # unclassified dispatch time. Inclusive spans are deliberately overlapping.
         for clock in ("wall", "cpu"):
@@ -197,6 +209,7 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
             exclusive = sum(row[f"{clock}_exclusive_seconds"] for row in spans.rows.values())
             self.assertAlmostEqual(total, exclusive, places=6)
         return result, {"fixture": scale, "spans": spans.summary(),
+                        "owner_stage_timings": stages,
                         "request_utf8_bytes": len(canonical_json_bytes(payload))}
 
     def test_fresh_bridge_ordinary_save_stage_costs(self):

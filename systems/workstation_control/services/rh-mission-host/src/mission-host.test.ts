@@ -49,6 +49,7 @@ import {
   type JsonObject,
   type MissionAuthorizationCut,
   type MissionOwnerBridge,
+  type OwnerOperationTimingObserver,
   type SemanticOperationBinding,
   type SuspendedEpochCutInput,
 } from './mission-bridge.js'
@@ -98,6 +99,8 @@ test('RH read scheduling keeps root science queries independent and custody effe
     { mode: 'history_search', purpose: 'Find prior failures.', query: 'covering', fields: ['content'] },
     { mode: 'history_read', purpose: 'Read the prior argument.', ids: ['evidence:existing@1'], include_raw_bodies: true },
     { mode: 'history_traverse', purpose: 'Follow prior argument sources.', ids: ['evidence:existing@1'], relationship_kinds: ['owner_reference'] },
+    { mode: 'captures', purpose: 'Find committed worker outputs.' },
+    { mode: 'publication_result', command_id: 'possibly-still-pending-publication' },
   ]
   const projection: MissionHostConfig['missionModelProjection'] = {
     inputSchema: {}, semanticRequestSchemaVersion: 'mathematical_research.mission_semantic_request.v1',
@@ -115,8 +118,6 @@ test('RH read scheduling keeps root science queries independent and custody effe
   for (const input of selections) assert.equal(classify({ operation: 'retrieve', input }), true, String(input.mode))
   assert.equal(classify({ handle: 'result.existing', offset: 0 }, 'rh_mission_page'), true)
   for (const argumentsValue of [
-    { operation: 'retrieve', input: { mode: 'captures', purpose: 'Find the just-completed worker output.' } },
-    { operation: 'retrieve', input: { mode: 'publication_result', command_id: 'pending-publication' } },
     { operation: 'checkpoint', input: {} }, { operation: 'record_context', input: {} },
     { operation: 'new_operation', input: {} }, { operation: 'orient', input: { extra: true } },
     { operation: 'usage', input: { for_operation: 'unknown' } },
@@ -139,6 +140,50 @@ test('RH read scheduling keeps root science queries independent and custody effe
   const cancelled = new AbortController(); cancelled.abort()
   assert.equal(isIndependentMissionRead(call({ operation: 'usage', input: {} }),
     { ...context, signal: cancelled.signal }, projection), false)
+})
+
+test('Mission Host preflights owner-effect input without duplicating read validation or dispatching writes', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  const originalCreate = harness.boundaryFactory.create.bind(harness.boundaryFactory)
+  let checked = false
+  harness.boundaryFactory.create = (workspace, callbacks) => {
+    const invoke = callbacks.onDynamicToolCall
+    callbacks.onDynamicToolCall = async (call, context) => {
+      if (!checked) {
+        checked = true
+        const preflight = callbacks.preflightDynamicToolCall!
+        for (const argumentsValue of [
+          { operation: 'usage', input: {} }, { operation: 'orient', input: {} },
+          { operation: 'retrieve', input: { mode: 'captures', purpose: 'Committed captures only.' } },
+          { operation: 'retrieve', input: { mode: 'publication_result', command_id: 'pending' } },
+        ]) assert.equal(await preflight({ ...call, arguments: argumentsValue }, context), null)
+        assert.equal(harness.bridge.validatedRequests.length, 0)
+        assert.equal((await preflight({ ...call, arguments: { operation: 'record_context' } }, context))?.success, false)
+        assert.equal(harness.bridge.validatedRequests.length, 0)
+        const semanticsBefore = harness.bridge.semantics.length
+        const argumentsValue = { operation: 'record_context', input: { title: 'Pure shape fixture' } }
+        assert.equal(await preflight({ ...call, arguments: argumentsValue }, context), null)
+        assert.equal(harness.bridge.validatedRequests.length, 1)
+        assert.equal(harness.bridge.semantics.length, semanticsBefore)
+        harness.bridge.validateSemanticRequest = async () => {
+          throw new MissionBridgeError('invalid scientific continuation pairing', 2, [{
+            code: 'mission_operation_request_invalid',
+            message: 'scientific_continuation and its exact expected_head must be supplied together',
+          }])
+        }
+        const rejected = await preflight({ ...call, arguments: argumentsValue }, context)
+        assert.equal(rejected?.success, false)
+        assert.match(JSON.stringify(rejected), /mission_operation_request_invalid/)
+        assert.equal(harness.bridge.semantics.length, semanticsBefore)
+      }
+      return invoke(call, context)
+    }
+    return originalCreate(workspace, callbacks)
+  }
+  try {
+    assert.equal((await createHost(harness).run()).status, 'stopped_semantically')
+    assert.equal(checked, true)
+  } finally { await cleanup(harness) }
 })
 
 test('Mission Host wires independent read scheduling without changing owner dispatch', async () => {
@@ -1196,6 +1241,10 @@ class MemoryStateStore implements MissionHostStateStore {
 }
 
 class FakeOwnerBridge implements MissionOwnerBridge {
+  readonly validatedRequests: unknown[] = []
+  async validateSemanticRequest(request: unknown): Promise<void> {
+    this.validatedRequests.push(request)
+  }
   snapshotTransform: ((snapshot: JsonObject) => JsonObject) | null = null
   readonly rootQueryContexts: Array<Readonly<{ cursor_mac_key: string }> | undefined> = []
   hostSnapshotCalls = 0
@@ -1890,6 +1939,7 @@ class FakeOwnerBridge implements MissionOwnerBridge {
     signal?: AbortSignal,
     rootQueryContext?: Readonly<{ cursor_mac_key: string }>,
     warningObserver?: CheckpointSourceFailureWarningObserver,
+    _timingObserver?: OwnerOperationTimingObserver,
   ): Promise<JsonObject> {
     this.rootQueryContexts.push(rootQueryContext)
     if (
@@ -11430,6 +11480,59 @@ test('unavailable observation publication preserves Host material custody and ch
     await observer.close()
     await cleanup(harness)
   }
+})
+
+test('private bridge timings reach the Host activity reader without changing scientific answers', async () => {
+  const harness = await createHarness([{ kind: 'semantic_stop' }])
+  const observer = new MissionExecutionObserver(harness.config, { limits: { diskReserveBytes: 0 } })
+  const execute = harness.bridge.executeSemanticOperation.bind(harness.bridge)
+  const stage = { semantic_dispatch: { calls: 1, failed_calls: 0,
+    wall_inclusive_seconds: 3.5, cpu_inclusive_seconds: 2.25 } }
+  let compared = 0
+  harness.bridge.executeSemanticOperation = async (request, binding, signal, query, warning, timing) => {
+    const original = await execute(request, binding, signal, query, warning)
+    if ((request as JsonObject).operation === 'checkpoint') return original
+    const bridge = new PythonMissionBridge(harness.config, async (_executable, args) => {
+      const responsePath = args[args.indexOf('--response') + 1]!
+      fs.writeFileSync(responsePath, JSON.stringify({ schema_version: 'tool_result.v1',
+        tool_id: 'tool.mathematical_research.rh_mission', verb: 'host-bridge', status: 'ok',
+        summary: 'fixture scientific result', data: original, errors: [], warnings: [],
+        owner_stage_timings: stage }), { flag: 'wx', mode: 0o600 })
+      return { exitCode: 0, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
+    })
+    const delivered = await bridge.executeSemanticOperation(request, binding, signal, query, warning, timing)
+    assert.deepEqual(delivered, original)
+    assert.equal(Object.hasOwn(delivered, 'owner_stage_timings'), false)
+    compared += 1
+    return delivered
+  }
+  try {
+    assert.equal((await createHost(harness, null, undefined, undefined, observer).run()).status, 'stopped_semantically')
+    await observer.flush()
+    const { observations: rows } = await readRhObservationRows(harness.config.runtimeDir, observer.incarnation)
+    const measured = rows.filter((row) => row.source_method === 'rh_mission/owner_operation_timing')
+    assert.ok(compared > 0)
+    assert.equal(measured.length, compared)
+    for (const row of measured) {
+      if (row.kind !== 'tool') assert.fail('owner stage observation must be a tool row')
+      assert.equal(Object.hasOwn(row.details, 'owner_stage_timings'), false)
+      assert.equal(row.identity.epoch_id, 'epoch.0')
+      assert.equal(row.identity.root_thread_id, 'thread.0')
+      assert.ok(row.identity.operation_id)
+      assert.equal(row.content.length, 1)
+      const handle = row.content[0]!
+      assert.equal(handle.field, 'result')
+      assert.equal(handle.update_mode, 'snapshot')
+      assert.equal(handle.complete, true)
+      assert.equal(handle.start_byte, 0)
+      const readback = await readRhObservationContent(harness.config.runtimeDir, handle)
+      assert.equal(readback.has_more, false)
+      assert.equal(readback.next_offset, handle.end_byte)
+      assert.equal(Buffer.byteLength(readback.text, 'utf8'), handle.total_bytes)
+      assert.equal(createHash('sha256').update(readback.text, 'utf8').digest('hex'), handle.sha256)
+      assert.deepEqual(JSON.parse(readback.text), { owner_stage_timings: stage })
+    }
+  } finally { await observer.close(); await cleanup(harness) }
 })
 
 test('execution observations retain the exact Host epoch after native ownership is released', async () => {

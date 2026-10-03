@@ -15,7 +15,8 @@ from collections.abc import Iterator, Mapping
 from typing import Any
 
 from .json_support import canonical_json_bytes
-from .mission_operation_contract import HISTORICAL_RETRIEVE_MODES
+from .operation_timing import operation_timing_stage
+from .mission_operation_contract import HISTORICAL_RETRIEVE_MODES, HISTORICAL_SOURCE_FAMILIES
 from .research_model import deep_thaw
 from .workspace_schema import IdentityKind, TypedWorkspaceId
 from .workspace_store import (
@@ -44,6 +45,7 @@ def _ref_handle(reference: Mapping[str, Any]) -> str:
     return _handle(str(reference["kind"]), str(reference["identity"]), int(reference["revision"]))
 
 
+@operation_timing_stage("history_checkpoint")
 def _checkpoint(service: Any, checkpoint_id: str | None = None) -> Mapping[str, Any] | None:
     checkpoint = service._store.read_continuation_checkpoint(
         **({"latest_mission_id": service._mission_id} if checkpoint_id is None else {"checkpoint_id": checkpoint_id})
@@ -362,8 +364,15 @@ def _captures(service: Any, facts: Mapping[str, Any], cut: int, checkpoint: Mapp
 def _normalized(selection: Mapping[str, Any]) -> dict[str, Any]:
     result = {key: deep_thaw(value) for key, value in selection.items() if key != "cursor"}
     if result["mode"] in HISTORICAL_RETRIEVE_MODES:
-        # Reuse historical query defaults and exact selection semantics. Root
-        # authority and the outer cursor still belong to root_retrieve.
+        result.setdefault("source_families", list(HISTORICAL_SOURCE_FAMILIES))
+        result["source_families"] = sorted(result["source_families"])
+        if result["mode"] in {"history_inventory", "history_search"}:
+            result.setdefault("revision_scope", "retained_history")
+        if result["mode"] == "history_read":
+            result.setdefault("include_raw_bodies", False)
+        for name in ("fields", "relationship_kinds"):
+            if name in result:
+                result[name] = sorted(result[name])
         return result
     result.setdefault("page_size", 25)
     for key in _ARRAY_FILTERS & result.keys():
@@ -384,6 +393,14 @@ def _normalized(selection: Mapping[str, Any]) -> dict[str, Any]:
         for key, default in (("view", "all"), ("cut_relation", "any"), ("pending_state", "any")):
             result.setdefault(key, default)
     return result
+
+
+def _cursor_query(selection: Mapping[str, Any]) -> dict[str, Any]:
+    """Bind source selection, not the explanation or size of the next page."""
+    return {
+        key: value for key, value in _normalized(selection).items()
+        if key not in {"purpose", "page_size"}
+    }
 
 
 def _search_fields(service: Any, owner: Mapping[str, Any], fields: list[str]) -> dict[str, str]:
@@ -1353,9 +1370,9 @@ def research_retrieve(
     if mode == "search":
         query = _normalized(query)
     elif mode in HISTORICAL_RETRIEVE_MODES:
-        query.setdefault("source_families", list(HISTORICAL_SOURCE_FAMILIES))
-    scope = {"schema_version": "mathematical_research.research_read_cursor_scope.v2",
-             **deep_thaw(caller), "query": query}
+        query = _normalized(query)
+    scope = {"schema_version": "mathematical_research.research_read_cursor_scope.v3",
+             **deep_thaw(caller), "query": _cursor_query(query)}
     continuation = None
     if selection.get("cursor") is not None:
         try:
@@ -1434,7 +1451,12 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
                 mission_id=service._mission_id, command_id=str(selection["command_id"]),
             )
             if result is None:
-                raise StaleCommandError("scientific publication result is absent from this Mission")
+                return {
+                    "mode": "publication_result", "command_id": str(selection["command_id"]),
+                    "state": "not_committed_at_observed_cut",
+                    "observed_project_commit": int(cut_profile["project_commit"]),
+                    "pending_status": "unknown",
+                }
             return deep_thaw(result)
         if mode == "read":
             indexed_cut = (
@@ -1447,7 +1469,9 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
             _error("mission_retrieval_context_required", "Root history retrieval requires its private Host signing context.")
         query = _normalized(selection)
         cut = int(cut_profile["project_commit"])
-        checkpoint = _checkpoint(service, selection.get("checkpoint_id"))
+        # History uses its own authenticated source cut, not a checkpoint's
+        # materialization or Capture dependency replay.
+        checkpoint = None if mode in HISTORICAL_RETRIEVE_MODES else _checkpoint(service, selection.get("checkpoint_id"))
         checkpoint_id = None if checkpoint is None else str(checkpoint["checkpoint_id"])
         cursor = selection.get("cursor")
         token = None
@@ -1461,6 +1485,8 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
                 cut = envelope["cut"]
                 checkpoint_id = envelope["checkpoint_id"]
                 if checkpoint_id is not None and not isinstance(checkpoint_id, str):
+                    raise ValueError()
+                if mode in HISTORICAL_RETRIEVE_MODES and checkpoint_id is not None:
                     raise ValueError()
                 checkpoint = None if checkpoint_id is None else _checkpoint(service, checkpoint_id)
                 token = envelope["token"]
@@ -1496,7 +1522,7 @@ def root_retrieve(service: Any, selection: Mapping[str, Any], *, executive_epoch
             cursor_route = store_route
         scope = {"mission_id": service._mission_id, "epoch_id": authority.executive_epoch_id, "root_thread_id": authority.goal_thread_id,
                  "bound_event_digest": authority.bound_event_digest, "mission_root": deep_thaw(authority.mission_root),
-                 "query": query, "cut": cut, "cut_binding": {
+                 "cursor_version": 3, "query": _cursor_query(query), "cut": cut, "cut_binding": {
                      "root_digest": cut_profile["root_digest"],
                      "transition_head_digest": cut_profile["transition_head_digest"],
                      "canonical_authority_digest": cut_profile["canonical_authority_digest"],

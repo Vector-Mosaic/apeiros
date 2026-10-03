@@ -137,6 +137,48 @@ function bridgeFixture(prefix: string): { root: string; config: MissionBridgeCon
   }
 }
 
+test('Python bridge preflights through the pure owner route and keeps diagnostics out of scientific results', async () => {
+  const fixture = bridgeFixture('rh-mission-bridge-preflight-')
+  const actions: string[] = []
+  const scientific = { schema_version: 'fixture.semantic', exact: 'unchanged mathematical bytes' }
+  const timings = { semantic_dispatch: { calls: 1, failed_calls: 0,
+    wall_inclusive_seconds: 2.5, cpu_inclusive_seconds: 1.75 } }
+  let diagnostic: unknown = timings
+  const bridge = new PythonMissionBridge(fixture.config, async (_executable, args) => {
+    const input = JSON.parse(fs.readFileSync(args[args.indexOf('--request') + 1]!, 'utf8'))
+    actions.push(input.action)
+    const data = input.action === 'validate_semantic_request' ? { valid: true } : scientific
+    writeResponse(args, { ...ownerEnvelope(data), owner_stage_timings: diagnostic })
+    return { exitCode: 0, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
+  })
+  try {
+    await bridge.validateSemanticRequest({ operation: 'record_context', input: {} })
+    const observed: unknown[] = []
+    const binding = { rootThreadId: 'root', executiveEpochId: 'epoch' }
+    assert.deepEqual(await bridge.executeSemanticOperation({}, binding, undefined, undefined, undefined,
+      (value) => { observed.push(value) }), scientific)
+    assert.deepEqual([...observed], [timings])
+    for (const invalid of [
+      { arbitrary_scientific_text: 'must not pass as diagnostics' },
+      { semantic_dispatch: { ...timings.semantic_dispatch, calls: '1' } },
+      { semantic_dispatch: { ...timings.semantic_dispatch, calls: 0 } },
+      { semantic_dispatch: { ...timings.semantic_dispatch, failed_calls: 2 } },
+      { semantic_dispatch: { ...timings.semantic_dispatch, wall_inclusive_seconds: -1 } },
+      { semantic_dispatch: { ...timings.semantic_dispatch, cpu_inclusive_seconds: null } },
+      { semantic_dispatch: { ...timings.semantic_dispatch, arbitrary: 'source text' } },
+    ]) {
+      diagnostic = invalid
+      assert.deepEqual(await bridge.executeSemanticOperation({}, binding, undefined, undefined, undefined,
+        (value) => { observed.push(value) }), scientific)
+      assert.deepEqual([...observed], [timings])
+    }
+    diagnostic = timings
+    assert.deepEqual(await bridge.executeSemanticOperation({}, binding, undefined, undefined, undefined,
+      () => { throw new Error('observation unavailable') }), scientific)
+    assert.equal(actions[0], 'validate_semantic_request')
+  } finally { fs.rmSync(fixture.root, { recursive: true, force: true }) }
+})
+
 test('Python bridge reconciles only exact stale bridge files before its first invocation', async () => {
   const fixture = bridgeFixture('rh-mission-bridge-stale-files-')
   const staleRequestPath = path.join(

@@ -438,19 +438,15 @@ validation owner without collecting bytes.
 
 The private CAS range primitive opens one stable regular file, checks its
 committed extent, reads one immutable whole-Blob snapshot, authenticates the full
-digest, applies the canonical whole-buffer secret classifier, and only then
-slices. Corruption takes precedence over classification, including outside-page
-bytes. Fixed-overlap scanning cannot preserve patterns with unbounded whitespace,
-PEM segments or NUL removal. Successful clear-Blob page reads therefore require
+digest, and only then slices. Corruption outside the requested page is still
+detected. Successful clear-Blob page reads therefore require
 L+2U Python-stream bytes (selected length L, other distinct related lengths U),
-not page-proportional I/O. Whole-buffer classification and its normalized views
-retain O(L) memory. Efficient authenticated ranges or an equivalent bounded-memory
-classifier are not implied by this request-local consolidation.
-Applying the existing predicate to the whole snapshot strengthens this exact-read
-path beyond its former1MiB/4096-tail windows, and can increase normalization-buffer
-peak memory. Other CAS verification/ingestion paths still use their existing
-windowed scanner; this change does not claim those paths recognize every such
-cross-window pattern.
+not page-proportional I/O. The whole-Blob snapshot retains O(L) memory; efficient
+authenticated ranges are not implied by this request-local consolidation.
+Ordinary CAS ingestion, verification and exact reads do not classify text as a
+possible credential. They preserve exact research bytes without lexical vetoes.
+Store-owned explicit quarantine/security dispositions, archive custody rules and
+actual credential isolation remain unchanged; existing quarantines are not cleared.
 
 Within one write transaction, validated commit envelopes and their immutable
 delta lookup maps may be reused only for that exact SQLite connection. The
@@ -1711,7 +1707,7 @@ owns the additive navigation meaning and existing integrity-cost qualification.
 
 The authorized raw-Capture Store reader delegates physical retrieval to one
 private CAS byte-snapshot operation. The bytes returned are the same bytes
-hashed and secret-scanned, with length/digest and file-identity checks before
+hashed, with length/digest and file-identity checks before
 return. Mission, capture origin, artifact ordinal, current availability,
 quarantine and security dispositions remain Store-owned. This does not turn a
 Blob record into ordinary read authority or change issued-handle Evidence reads.
@@ -1965,7 +1961,9 @@ cut where retained facts support exact reconstruction. Where a mutable
 projection lacks that history, bind its exact query-relevant fingerprint and
 invalidate only a relevant change. Unrelated captures must not cause repeated
 restart. Each later page still validates live root/epoch authority, normalized
-filters, page size and transient Host signing generation. Immutable checkpoint
+source filters and transient Host signing generation. Explanatory purpose and
+page size may change without changing the fixed cut or next source position.
+Immutable checkpoint
 pages bind the checkpoint, not the latest Store commit. No cursor itself is
 authority. Reuse private MAC serialization with one transient Host-instance key
 passed only in the private bridge envelope; no cursor-specific persisted
@@ -1973,8 +1971,14 @@ session, table, or cache, model-visible key, proof body, arbitrary path, or
 child-grant substitution. The revision-local Store hook index is committed
 owner-derived data and never cursor state.
 
-Recommended calls arise only from specific nonempty attention. Pending capture
-coverage is custody, not mathematical uncertainty or mandatory review debt.
+Recommended calls identify specific nonempty attention or the ordinary
+executive's fixed paginated discovery entry for saved unincorporated outputs.
+That entry requests `captures` with `view: all`, `capture_kinds: [output]` and
+`pending_state: current_pending`, without adding a startup scan, result count,
+body expansion or claim that anything exists. It reaches earlier failed-epoch
+outputs as well as later arrivals independently of the latest checkpoint cut.
+Pending capture coverage is custody, not mathematical uncertainty or mandatory
+review debt; raw output is not automatically established science.
 Canonical closeout advertises no inaccessible research modes and points usage
 to its actually allowed operations. The Host separately preserves all existing
 closeout, suspension, cancellation, checkpoint and operator-control boundaries.

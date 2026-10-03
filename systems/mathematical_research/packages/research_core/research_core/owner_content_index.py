@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from .json_support import canonical_json_bytes, loads_strict_json, loads_strict_json_object
+from .operation_timing import operation_timing_stage
 from .owner_content_projection import (
     CHECKPOINT_PRESENCE_FIELDS,
     PROJECTION_FIELDS,
@@ -512,11 +513,14 @@ class OwnerContentIndex:
         if type(update_lifetime) is not bool:
             raise TypeError("update_lifetime must be boolean")
         previous = self._required_root()
-        self._root = self._engine.replace_source(previous, delta)
+        with operation_timing_stage("index_update"):
+            self._root = self._engine.replace_source(previous, delta)
         if update_lifetime:
-            self._engine.replace_live_root(previous, self._root)
+            with operation_timing_stage("page_retirement"):
+                self._engine.replace_live_root(previous, self._root)
         return self.descriptor
 
+    @operation_timing_stage("page_retirement")
     def retire_previous_root(self, previous_descriptor: Mapping[str, Any]) -> None:
         """Store finalization after publishing the successor journal and head."""
         self._require_writer()

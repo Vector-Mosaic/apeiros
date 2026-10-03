@@ -1367,6 +1367,14 @@ def executive_orientation_in_snapshot(service: Any) -> dict[str, Any]:
         continuity["checkpoint_attention"]["retrieve_call"] = None
     recommended = []
     if not closeout:
+        # A discovery entry, not a claim that any output exists or requires
+        # promotion. Pending means already saved, not queued for preservation.
+        # No checkpoint filter: earlier failed work may remain unincorporated.
+        recommended.append(_call(
+            "captures",
+            "Discover saved unincorporated outputs, including failed-epoch contributions, before choosing what to build on; inspect their meaning rather than treating them as established results.",
+            view="all", pending_state="current_pending", capture_kinds=["output"], page_size=25,
+        ))
         if mission_strategy_roots_changed:
             recommended.append(
                 continuity["mission_strategy_changes_since_checkpoint"]["retrieve_call"]

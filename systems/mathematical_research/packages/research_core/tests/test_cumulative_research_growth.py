@@ -1173,7 +1173,7 @@ class IndexDevelopmentControlTests(unittest.TestCase):
             "exact_sources": exact_sources,
             }], "limits": [
                 "Synthetic 4/64 KiB plus 2 MiB+257-byte sources in a fresh workspace, with three Captures and six Evidence revisions; no production-scale or source-shape claim.",
-                "Source pages reuse one full selected-Blob snapshot per page. Canonical whole-buffer secret classification retains O(Blob size) memory; neither chunk/page allocation nor page-proportional IO is established.",
+                "Source pages reuse one full selected-Blob snapshot per page, retaining O(Blob size) memory; neither chunk/page allocation nor page-proportional IO is established.",
                 "Read phases exclude fixture construction, source publication and initial source-binding lookup. Unrelated latest-output history is not constructed; elapsed/SQL costs are not directly comparable with the prior combined fixture.",
                 "Selected-blob bytes count actual Python stream reads, including security/authentication reads, not physical disk IO or unique bytes.",
                 "Instrumented cache-warm process observations are diagnostic; peak RSS is process-lifetime high water and OS IO counters may reflect caching.",

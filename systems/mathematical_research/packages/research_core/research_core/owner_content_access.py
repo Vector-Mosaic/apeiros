@@ -449,6 +449,30 @@ def _mission_id(document: Mapping[str, Any], kind: str) -> str | None:
     return mission if isinstance(mission, str) and mission else None
 
 
+def is_retained_strategy_document(document: Mapping[str, Any], *, identity: str, mission_id: str) -> bool:
+    """Recognize only the already-supported predecessor/placeholder formats.
+
+    This is a format predicate for authenticated rows, not a custody check or a
+    modern Strategy parser. A copied physical row may have a later revision than
+    the predecessor payload's original semantic revision.
+    """
+    keys = {"strategy_id", "mission_id", "revision"}
+    shape = (
+        set(document) == keys | {"placeholder"} and document.get("placeholder") is True
+    ) or (
+        set(document) == keys | {
+            "branch_id", "is_current", "lifecycle", "branch_revision",
+            "attention_state", "decision_capsule", "decision_capsule_sha256",
+        }
+        and isinstance(document.get("decision_capsule"), Mapping)
+    )
+    return (
+        shape and document.get("strategy_id") == identity
+        and document.get("mission_id") == mission_id
+        and type(document.get("revision")) is int and document["revision"] > 0
+    )
+
+
 def owner_source_projection(
     *, project_id: str, kind: str, identity: str, revision: int,
     payload_digest: str, origin_commit: int, document: Mapping[str, Any],
@@ -475,25 +499,7 @@ def owner_source_projection(
             # remain exact historical sources, not Mission-wide Strategies. This
             # recognizes only those retained shapes; it does not revive their
             # writer or interpret their decisions as modern formal requests.
-            legacy_keys = {"strategy_id", "mission_id", "revision"}
-            legacy_shape = (
-                set(document) == legacy_keys | {"placeholder"}
-                and document.get("placeholder") is True
-            ) or (
-                set(document) == legacy_keys | {
-                    "branch_id", "is_current", "lifecycle", "branch_revision",
-                    "attention_state", "decision_capsule", "decision_capsule_sha256",
-                }
-                and isinstance(document.get("decision_capsule"), Mapping)
-            )
-            legacy = (
-                legacy_shape and document.get("strategy_id") == identity
-                and document.get("mission_id") == mission
-                and type(document.get("revision")) is int
-                # Predecessor complete-poststate copies advance the physical
-                # typed row without reauthoring the semantic payload revision.
-                and document["revision"] > 0
-            )
+            legacy = is_retained_strategy_document(document, identity=identity, mission_id=mission)
             formal = [] if legacy else _formal_request_projection(PersistedStrategyRevision(
                 record=_strategy_record(document), revision=revision,
                 predecessor_revision=row["predecessor_revision"],

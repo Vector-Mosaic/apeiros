@@ -291,6 +291,21 @@ class MissionOperationContractTests(unittest.TestCase):
                 validate_semantic_request(altered)
             self.assertEqual(caught.exception.code, "mission_operation_owner_fact_forbidden")
 
+    def test_publication_lookup_unresolved_result_does_not_assert_operation_failure(self) -> None:
+        result = {
+            "schema_version": MISSION_SEMANTIC_RESULT_SCHEMA_VERSION,
+            "operation": RETRIEVE, "status": "completed", "error": None,
+            "result": {"mode": "publication_result", "command_id": "publication.waiting",
+                       "state": "not_committed_at_observed_cut", "observed_project_commit": 17,
+                       "pending_status": "unknown"},
+        }
+        self.assertEqual(deep_thaw(validate_semantic_result(RETRIEVE, result)), result)
+        for field, value in (("state", "failed"), ("pending_status", "not_pending")):
+            invalid = deep_thaw(result)
+            invalid["result"][field] = value
+            with self.subTest(field=field), self.assertRaises(MissionOperationContractError):
+                validate_semantic_result(RETRIEVE, invalid)
+
     def test_paired_synthesis_validation_is_local_before_independent_candidate_siblings(self) -> None:
         strategy_schema = deep_thaw(project_model_usage(for_operation=RECORD_STRATEGY))["input_schema"]
         causal_input = strategy_schema["properties"]["causal_inputs"]["items"]

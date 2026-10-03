@@ -1811,6 +1811,13 @@ _READ_RESULTS: Mapping[str, Mapping[str, Any]] = {
             _ROOT_RETRIEVAL_RESULT,
             _HISTORICAL_READ_RESULT,
             _SCIENTIFIC_PUBLICATION_RESULT,
+            _closed({
+                "mode": {"const": "publication_result"},
+                "command_id": _TEXT,
+                "state": {"const": "not_committed_at_observed_cut"},
+                "observed_project_commit": {"type": "integer", "minimum": 0},
+                "pending_status": {"const": "unknown"},
+            }),
         ]
     },
 }
@@ -2037,7 +2044,11 @@ _OPERATIONS = (
             "Search defaults preserve all declared kinds and fields; contribution-centered "
             "mathematical inquiries explicitly select applicable mathematical kinds. "
             "Capture search is metadata-only. Exact publication_result lookup authenticates "
-            "the original committed group, not the latest heads. "
+            "the original committed group, not the latest heads. No receipt returns "
+            "not_committed_at_observed_cut with pending_status unknown; it does not establish "
+            "that the command failed or is not still waiting/running. These lookups read "
+            "committed state without waiting for unrelated saves. Capture pending selects "
+            "already-saved material awaiting interpretation, not in-flight capture work. "
             "Use captures with exact thread_ids filters and page_size/cursor paging when "
             "selecting several capture descriptors. Read consumes only exact selected handles."
         ),

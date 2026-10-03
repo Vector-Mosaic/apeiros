@@ -4594,6 +4594,115 @@ test('independent research reads bypass pending custody and writes without reord
   }
 })
 
+test('pure owner validation rejects before custody while valid effects retain admission order', async () => {
+  let releaseCapture!: () => void
+  const heldCapture = new Promise<void>((resolve) => { releaseCapture = resolve })
+  let releaseValidation!: () => void
+  const heldValidation = new Promise<void>((resolve) => { releaseValidation = resolve })
+  let capturing = false
+  const validated: string[] = []
+  const writes: string[] = []
+  const observations: CodexExecutionObservation[] = []
+  const boundary = new FakeGoalBoundary({
+    onExecutionObservation: (event) => { observations.push(event) },
+    onNativeMaterialObserved: async () => { capturing = true; await heldCapture },
+    preflightDynamicToolCall: async (call) => {
+      const value = String(paramsOf(call.arguments).value)
+      validated.push(value)
+      if (value === 'first') await heldValidation
+      if (value === 'invalid') return { success: false,
+        contentItems: [{ type: 'inputText', text: 'owner shape error' }] }
+      return null
+    },
+    dynamicToolHandler: async (call) => {
+      writes.push(String(paramsOf(call.arguments).value))
+      return { success: true, contentItems: [{ type: 'inputText', text: 'saved' }] }
+    },
+  })
+  await boundary.startBoundedGoalEpoch(request({ dynamicTools: DESCENDANT_DYNAMIC_TOOLS }))
+  const capture = boundary.deliver(spawnItem('worker'))
+  await waitUntil(() => capturing, 'capture started')
+  const first = boundary.deliver(dynamicToolRequest('first', ROOT_THREAD_ID, 'first', 'first'))
+  const second = boundary.deliver(dynamicToolRequest('second', ROOT_THREAD_ID, 'second', 'second'))
+  await boundary.deliver(dynamicToolRequest('invalid', ROOT_THREAD_ID, 'invalid', 'invalid'))
+  await boundary.deliver(dynamicToolRequest('invalid-replay', ROOT_THREAD_ID, 'invalid', 'invalid'))
+  assert.equal(validated.filter((value) => value === 'invalid').length, 1)
+  assert.equal(boundary.responses.find((entry) => entry.id === 'invalid')?.result.success, false)
+  assert.equal(boundary.responses.find((entry) => entry.id === 'invalid-replay')?.result.success, false)
+  assert.deepEqual(writes, [])
+  releaseCapture()
+  await capture
+  // The second request finished validation first, but cannot overtake first.
+  assert.deepEqual(writes, [])
+  releaseValidation()
+  await Promise.all([first, second])
+  assert.deepEqual(writes, ['first', 'second'])
+  const responses = observations.filter((event) => event.source_method === 'core/dynamic_tool/response')
+  const measured = observations.filter((event) => event.source_method === 'core/owner_operation_timing')
+  assert.equal(measured.some((event) => event.identity.operation_id === 'invalid'), false)
+  for (const operation of ['first', 'second']) {
+    const response = responses.find((event) => event.identity.operation_id === operation)!
+    assert.equal(Object.hasOwn(response.details, 'owner_queue_wait_ms'), false)
+    const content = measured.find((event) => event.identity.operation_id === operation)!.contents[0]!
+    assert.equal(content.field, 'result')
+    assert.equal(content.complete, true)
+    assert.equal(content.update_mode, 'snapshot')
+    const timing = JSON.parse(content.text)
+    assert.equal(typeof timing.owner_queue_wait_ms, 'number')
+    assert.equal(typeof timing.owner_execution_ms, 'number')
+  }
+  const custody = measured.find((event) => event.kind === 'lifecycle')!
+  const captureTiming = JSON.parse(custody.contents[0]!.text)
+  assert.equal(typeof captureTiming.owner_queue_wait_ms, 'number')
+  assert.equal(typeof captureTiming.owner_execution_ms, 'number')
+  await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+})
+
+test('pure validation failures and ended callers never execute queued owner work', async () => {
+  for (const failure of ['throw', 'invalid-success', 'ended']) {
+    let release!: () => void
+    const held = new Promise<void>((resolve) => { release = resolve })
+    let capturing = false
+    let validated = false
+    const calls: string[] = []
+    const fences: GoalEpochStopContext[] = []
+    const observations: CodexExecutionObservation[] = []
+    const boundary = new FakeGoalBoundary({
+      onExecutionObservation: (event) => { observations.push(event) },
+      onNativeMaterialObserved: async () => { capturing = true; await held },
+      onMissionFence: async (context) => { fences.push(context) },
+      preflightDynamicToolCall: async () => {
+        validated = true
+        if (failure === 'throw') throw new Error('pure validation unavailable')
+        if (failure === 'invalid-success') return { success: true, contentItems: [] }
+        return null
+      },
+      dynamicToolHandler: async (call) => {
+        calls.push(call.callId)
+        return { success: true, contentItems: [] }
+      },
+    })
+    await boundary.startBoundedGoalEpoch(request({ dynamicTools: DESCENDANT_DYNAMIC_TOOLS }))
+    const capture = boundary.deliver(spawnItem('worker'))
+    await waitUntil(() => capturing, 'held capture')
+    const pending = boundary.deliver(dynamicToolRequest('effect', ROOT_THREAD_ID, 'effect', 'effect'))
+    await waitUntil(() => validated, 'pure validation')
+    if (failure === 'ended') await boundary.deliver({ method: 'turn/completed', params: {
+      threadId: ROOT_THREAD_ID, turn: { id: ROOT_TURN_ID, status: 'completed' },
+    } })
+    else await pending
+    release()
+    await Promise.all([capture, pending])
+    assert.deepEqual(calls, [], failure)
+    assert.deepEqual(fences, [], failure)
+    assert.equal(boundary.responses.find((entry) => entry.id === 'effect')?.result.success, false)
+    const timing = observations.find((event) => event.source_method === 'core/owner_operation_timing' &&
+      event.identity.operation_id === 'effect')
+    assert.equal(Object.hasOwn(timing ? JSON.parse(timing.contents[0]!.text) : {}, 'owner_execution_ms'), false)
+    await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
+  }
+})
+
 test('fatal custody outcomes close admission before queued owner effects while local failures stay local', async () => {
   for (const failure of ['wrong-identity', 'shared-authority-loss', 'local']) {
     let release!: () => void
@@ -4707,7 +4816,10 @@ test('concurrent duplicate research reads share one pending owner result', async
   let release!: () => void
   const held = new Promise<void>((resolve) => { release = resolve })
   let calls = 0
-  const boundary = new FakeGoalBoundary({ dynamicToolHandler: async () => {
+  const observations: CodexExecutionObservation[] = []
+  const boundary = new FakeGoalBoundary({
+    onExecutionObservation: (event) => { observations.push(event) },
+    dynamicToolHandler: async () => {
     calls += 1
     await held
     return { success: true, contentItems: [{ type: 'inputText', text: 'one result' }] }
@@ -4725,6 +4837,15 @@ test('concurrent duplicate research reads share one pending owner result', async
   await Promise.all([first, duplicate])
   assert.equal(calls, 1)
   assert.deepEqual(boundary.responses.map((entry) => entry.result.success), [true, true])
+  const replies = observations.filter((event) => event.source_method === 'core/dynamic_tool/response')
+  assert.equal(replies.length, 2)
+  assert.deepEqual(replies[0]!.details, replies[1]!.details)
+  const measurements = observations.filter((event) => event.source_method === 'core/owner_operation_timing' &&
+    event.identity.operation_id === 'same')
+  assert.equal(measurements.length, 1, 'duplicate response does not assert another execution')
+  const timing = JSON.parse(measurements[0]!.contents[0]!.text)
+  assert.equal(timing.owner_queue_wait_ms, 0)
+  assert.equal(typeof timing.owner_execution_ms, 'number')
   await boundary.stopBoundedGoalEpoch(ROOT_THREAD_ID, 'operator_stop')
 })
 

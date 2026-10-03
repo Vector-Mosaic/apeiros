@@ -17,6 +17,7 @@ from typing import Any, Mapping, Sequence
 
 from .json_support import canonical_json_bytes
 from .mission_executive import DirectExecutiveEpochAuthority
+from .operation_timing import operation_timing_stage
 from .research_model import deep_freeze, deep_thaw
 
 
@@ -969,6 +970,7 @@ def prepare_scientific_context_update(
     )
 
 
+@operation_timing_stage("context_prepare")
 def prepare_scientific_context_update_for_scope(
     *, project_id: str, mission_id: str, update: Mapping[str, Any],
     previous: PersistedContextRevision | None,

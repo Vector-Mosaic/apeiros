@@ -263,6 +263,21 @@ Historical inventory/search retain their explicit current-at-cut or retained-
 history scope, exact revision handles, query cut and continuation. Traversal
 follows explicit predecessor/reference/hook relationships, not an inferred
 scientific dependency or an automatic classification of work under Strategy.
+Retained inventory groups by source family and identity, then orders revisions
+numerically oldest-first within that identity; Capture artifact ordinals are
+numeric too. This is not a single chronological timeline across different
+owners. The first-page scientific cut, rather than a latest checkpoint's
+dependency materialization, owns historical membership.
+
+Historical Strategy reads use the same exact predecessor decision-capsule and
+conversion-placeholder formats already recognized by search. They preserve the
+retained payload and physical revision handle, with no modern formal requests
+invented for those older formats. A known unsupported logical Strategy shape
+returns an exact-ID `retained_format_unavailable` descriptor and a local
+`coverage.omissions` entry instead of failing unrelated inventory/read items.
+Such a descriptor is not readable mathematical content or successful coverage
+of its argument. Digest, origin, identity and custody failures remain errors;
+unsupported format handling does not weaken those checks.
 The root uses its own console and actual Executive Epoch authority; it does not
 impersonate a worker or require a historical read grant. No new Store, migration,
 semantic operation, initial archive expansion or history-review receipt is added.
@@ -273,6 +288,14 @@ without revising Strategy. That comparison is a before/current owner view,
 not an enumeration of every intermediate revision. The executive combines it
 with deliberate exact/history retrieval under the
 [fresh-executive grounding requirement](Operations/Research_Protocol.md#orient-and-derive-opportunities).
+Ordinary startup also supplies an existing `recommended_calls` discovery entry
+for `captures` with `view: all`, `capture_kinds: [output]` and
+`pending_state: current_pending`. This constant paginated route adds no scan,
+count, capture body or claim of nonempty attention. It permits discovery of
+saved unincorporated outputs from failed epochs even before the latest
+checkpoint. The narrower failed-interval view keeps its existing checkpoint-
+relative meaning. Saved pending output is not mathematical endorsement or an
+in-flight write, and uncaptured text does not become available through this call.
 
 The owner contract also closes the Executive orientation, private same-cut
 Host snapshot, and root retrieval variants. Root `orient` is not the
@@ -317,15 +340,24 @@ unrelated content interchangeable. Current/historical owner bodies, Context
 inventories and Candidate argument graphs remain available through deliberate
 reads rather than automatic Strategy-reference expansion.
 
-Collection cursors bind the requested query, page size, Mission, epoch,
+Collection cursors bind the source selection, Mission, epoch,
 first-page snapshot/checkpoint and transient Host signing generation. Retained
 history supplies as-of membership through unrelated commits; a projection that
 cannot be reconstructed historically uses an exact relevant fingerprint, not
 blanket Store-commit invalidation. Live authorization remains independent.
+The explanatory `purpose` and requested `page_size` may change between pages;
+neither changes source membership or the cursor's position. Semantic filters,
+revision scope, caller and cut remain bound. A changed cursor format requires
+a fresh query; an old continuation is never silently interpreted in a new order.
 Cursor keys cross only the private Host bridge and never enter model schemas,
 owner state or exported launch artifacts. `read` accepts existing exact
 handles and returns item-local readable/unavailable/not-found results;
 ordinary checkpoint IDs are selected through `checkpoint`, not general read.
+An exact `publication_result` without a committed receipt returns
+`not_committed_at_observed_cut`, the requested command ID and observed project
+commit, with `pending_status: unknown`. It does not establish that a command was
+never submitted, that an in-flight write failed, or that it is safe to retry it.
+An existing committed receipt retains its unchanged result shape.
 See the [owning detailed contract](Subsystems/research_workspace/Architecture.md#executive-orientation-and-deliberate-retrieval).
 
 For legacy `record_context` selection, `context_id` is exactly

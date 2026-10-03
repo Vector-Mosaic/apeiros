@@ -80,7 +80,8 @@ class ResearchReadTests(unittest.TestCase):
         cursor = first["result"]["next_cursor"]
         self.assertIsNotNone(cursor)
         self._candidate("read-c")
-        second = self._read("search", query="research-read-page-marker", page_size=1, cursor=cursor)
+        second = self._read("search", query="research-read-page-marker", page_size=3,
+                            purpose="Continue this same evidence search.", cursor=cursor)
         self.assertEqual(first["project_commit_cut"], second["project_commit_cut"])
         self.assertIsNone(second["result"]["next_cursor"])
         self.assertNotIn("candidate:read-c@1", [item["id"] for item in second["result"]["items"]])

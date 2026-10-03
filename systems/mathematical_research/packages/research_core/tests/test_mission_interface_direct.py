@@ -7643,7 +7643,9 @@ class DirectMissionInterfaceTests(unittest.TestCase):
         self.assertEqual(before_reads, deep_thaw(self.store.read_metadata()))
         wrong_key = root_read({**inventory, "cursor": first_page["next_cursor"]}, context={"cursor_mac_key": "ef" * 32})
         self.assertEqual(wrong_key["error"]["code"], "mission_retrieval_cursor_invalid")
-        wrong_query = root_read({**inventory, "page_size": 2, "cursor": first_page["next_cursor"]})
+        resized = completed_read({**inventory, "page_size": 2, "purpose": "Continue the same scientific sources.", "cursor": first_page["next_cursor"]})
+        self.assertEqual(resized["project_commit_cut"], first_page["project_commit_cut"])
+        wrong_query = root_read({**inventory, "source_families": ["strategies"], "cursor": first_page["next_cursor"]})
         self.assertEqual(wrong_query["error"]["code"], "mission_retrieval_cursor_invalid")
         future = self._execute(INTERPRET_MATERIAL, {
             **evidence_input, "evidence_id": "evidence:root-history-after-query-cut",
