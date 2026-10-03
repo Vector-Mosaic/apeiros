@@ -13,7 +13,7 @@ import signal
 import sqlite3
 import sys
 import time
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -3834,7 +3834,16 @@ def _parse_host_bridge_request(
     project_id: str,
     mission_id: str,
 ) -> tuple[str, Mapping[str, Any]]:
-    request = _require_closed_mapping(value, _HOST_BRIDGE_KEYS, location="request")
+    request_keys = _HOST_BRIDGE_KEYS | (
+        {"include_owner_stage_timings"}
+        if isinstance(value, Mapping) and "include_owner_stage_timings" in value else set()
+    )
+    request = _require_closed_mapping(value, request_keys, location="request")
+    if type(request.get("include_owner_stage_timings", False)) is not bool:
+        raise MissionInterfaceError(
+            "mission_host_bridge_request_invalid",
+            "request.include_owner_stage_timings must be a boolean.",
+        )
     if request["schema_version"] != MISSION_HOST_BRIDGE_REQUEST_SCHEMA_VERSION:
         raise MissionInterfaceError(
             "mission_host_bridge_request_invalid",
@@ -4425,12 +4434,41 @@ def _run_host_bridge(
     options: Mapping[str, str | None],
     *,
     warnings: list[dict[str, Any]] | None = None,
+    owner_stage_timings: dict[str, Any] | None = None,
 ) -> Mapping[str, Any]:
     workspace_root, project_id, mission_id = _require_workspace_options(options)
     raw = _read_request(arguments.request)
     action, payload = _parse_host_bridge_request(
         raw, project_id=project_id, mission_id=mission_id
     )
+    # Controller readers use the original closed result. Only a Host explicitly
+    # requesting private timing metadata receives the optional envelope field.
+    timing_scope = (
+        capture_operation_timing()
+        if raw.get("include_owner_stage_timings", False) and owner_stage_timings is not None
+        else nullcontext(None)
+    )
+    with timing_scope as timings:
+        try:
+            with operation_timing_stage("bridge_dispatch"):
+                return _run_validated_host_bridge(
+                    workspace_root=workspace_root, project_id=project_id, mission_id=mission_id,
+                    action=action, payload=payload, warnings=warnings,
+                )
+        finally:
+            if timings is not None and owner_stage_timings is not None:
+                owner_stage_timings.update(timings.snapshot())
+
+
+def _run_validated_host_bridge(
+    *,
+    workspace_root: str,
+    project_id: str,
+    mission_id: str,
+    action: str,
+    payload: Mapping[str, Any],
+    warnings: list[dict[str, Any]] | None,
+) -> Mapping[str, Any]:
     if action == "validate_semantic_request":
         # Pure schema/cross-field validation above deliberately precedes opening
         # a workspace facade, acquiring a writer or checking mutable Mission state.
@@ -4599,12 +4637,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif verb == "owner-recover-checkpoint-source":
             data = _run_owner_recover_checkpoint_source(arguments, options)
         elif verb == "host-bridge":
-            with capture_operation_timing() as timings:
-                try:
-                    with operation_timing_stage("bridge_dispatch"):
-                        data = _run_host_bridge(arguments, options, warnings=result_warnings)
-                finally:
-                    owner_stage_timings = timings.snapshot()
+            data = _run_host_bridge(
+                arguments, options, warnings=result_warnings,
+                owner_stage_timings=owner_stage_timings,
+            )
         else:
             data = _run_domain_command(arguments, options)
         payload = _result(

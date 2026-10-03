@@ -896,6 +896,7 @@ export class PythonMissionBridge implements MissionOwnerBridge {
         mission_id: this.config.missionId,
       },
       payload,
+      ...(timingObserver ? { include_owner_stage_timings: true } : {}),
     }
     const encoded = `${JSON.stringify(request)}\n`
     await runtimeReady

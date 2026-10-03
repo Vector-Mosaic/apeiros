@@ -4724,18 +4724,50 @@ class RhMissionCliTests(unittest.TestCase):
                 opened.assert_not_called()
 
     def test_host_bridge_stage_timings_are_private_and_leave_semantic_data_unchanged(self) -> None:
+        from rh_mission_host_control.templates import remote_dispatcher as remote
+
         owner_data = {"preserved": "exact scientific result"}
-        with patch.object(TOOL, "_dispatch_host_bridge_attempt", return_value=owner_data):
-            code, result = self._run_bridge(_bridge_request("execute_semantic_operation", {
-                "request": _strategy_request(),
-                "binding": {"rootThreadId": "thread.root", "executiveEpochId": "epoch.1"},
-            }), SimpleNamespace())
-        self.assertEqual(code, 0)
-        self.assertEqual(result["data"], owner_data)
-        stage = result["owner_stage_timings"]["bridge_dispatch"]
-        self.assertEqual(set(stage), {"calls", "failed_calls", "wall_inclusive_seconds", "cpu_inclusive_seconds"})
-        self.assertEqual(stage["calls"], 1)
-        self.assertNotIn("owner_stage_timings", result["data"])
+        closed_keys = {"schema_version", "tool_id", "status", "verb", "summary", "data", "warnings", "errors"}
+        # Exercise the actual unchanged dispatcher consumer, including its
+        # closed usage selector handshake, rather than another envelope fixture.
+        self.assertTrue(remote._host_bridge_uses_response_file(TOOL._usage_contract()))
+        for opt_in in (None, False, True):
+            for failed in (False, True):
+                with self.subTest(opt_in=opt_in, failed=failed):
+                    request = _bridge_request("reconstruct", {})
+                    if opt_in is not None:
+                        request["include_owner_stage_timings"] = opt_in
+                    error = TOOL.MissionInterfaceError("fixture_owner_failure", "Owner failure unchanged.")
+                    reconstruct = Mock(side_effect=error if failed else None, return_value=owner_data)
+                    with patch.object(TOOL, "capture_operation_timing", wraps=TOOL.capture_operation_timing) as capture:
+                        code, result = self._run_bridge(request, SimpleNamespace(reconstruct=reconstruct))
+                    self.assertEqual(code, 1 if failed else 0)
+                    self.assertEqual(result["status"], "error" if failed else "ok")
+                    self.assertEqual(capture.call_count, int(opt_in is True))
+                    self.assertEqual(set(result), closed_keys | ({"owner_stage_timings"} if opt_in else set()))
+                    self.assertNotIn("owner_stage_timings", result["data"])
+                    if opt_in:
+                        stage = result["owner_stage_timings"]["bridge_dispatch"]
+                        self.assertEqual(set(stage), {"calls", "failed_calls", "wall_inclusive_seconds", "cpu_inclusive_seconds"})
+                        self.assertEqual(stage["calls"], 1)
+                        self.assertEqual(stage["failed_calls"], int(failed))
+                    if failed:
+                        self.assertEqual(result["errors"][0]["code"], "fixture_owner_failure")
+                        if not opt_in:
+                            with self.assertRaises(remote.ControlFailure):
+                                remote._host_bridge_result(result)
+                    else:
+                        self.assertEqual(result["data"], owner_data)
+                        if not opt_in:
+                            self.assertEqual(remote._host_bridge_result(result), owner_data)
+
+        for invalid in (None, 0, 1, "true", {}, []):
+            with self.subTest(invalid=invalid), patch.object(TOOL.MissionInterface, "open") as opened:
+                request = {**_bridge_request("reconstruct", {}), "include_owner_stage_timings": invalid}
+                with self.assertRaises(TOOL.MissionInterfaceError) as rejected:
+                    TOOL._parse_host_bridge_request(request, project_id="project.rh", mission_id="mission.1")
+                self.assertEqual(rejected.exception.code, "mission_host_bridge_request_invalid")
+                opened.assert_not_called()
 
     def test_host_bridge_rejects_shape_identity_and_epoch_mismatches(self) -> None:
         epoch, epoch_handle = _epoch_projection()

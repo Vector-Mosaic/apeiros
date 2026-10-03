@@ -144,19 +144,32 @@ test('Python bridge preflights through the pure owner route and keeps diagnostic
   const timings = { semantic_dispatch: { calls: 1, failed_calls: 0,
     wall_inclusive_seconds: 2.5, cpu_inclusive_seconds: 1.75 } }
   let diagnostic: unknown = timings
+  let ownerFailed = false
+  const timingRequests: boolean[] = []
   const bridge = new PythonMissionBridge(fixture.config, async (_executable, args) => {
     const input = JSON.parse(fs.readFileSync(args[args.indexOf('--request') + 1]!, 'utf8'))
     actions.push(input.action)
+    assert.deepEqual(Object.keys(input).sort(), ['action', 'binding',
+      ...(Object.hasOwn(input, 'include_owner_stage_timings') ? ['include_owner_stage_timings'] : []),
+      'payload', 'schema_version'])
+    if (Object.hasOwn(input, 'include_owner_stage_timings')) assert.equal(input.include_owner_stage_timings, true)
+    timingRequests.push(input.include_owner_stage_timings === true)
+    assert.equal(Object.hasOwn(input.payload, 'include_owner_stage_timings'), false)
     const data = input.action === 'validate_semantic_request' ? { valid: true } : scientific
-    writeResponse(args, { ...ownerEnvelope(data), owner_stage_timings: diagnostic })
-    return { exitCode: 0, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
+    writeResponse(args, { ...ownerEnvelope(data),
+      ...(input.include_owner_stage_timings ? { owner_stage_timings: diagnostic } : {}),
+      ...(ownerFailed ? { status: 'error', errors: [{ code: 'fixture_owner_failure', message: 'Owner failure unchanged.' }] } : {}) })
+    return { exitCode: ownerFailed ? 1 : 0, terminationSignal: null, stdout: '', stderr: '', stderrTruncated: false }
   })
   try {
     await bridge.validateSemanticRequest({ operation: 'record_context', input: {} })
     const observed: unknown[] = []
     const binding = { rootThreadId: 'root', executiveEpochId: 'epoch' }
+    assert.deepEqual(await bridge.executeSemanticOperation({}, binding), scientific)
+    assert.deepEqual(timingRequests, [false, false])
     assert.deepEqual(await bridge.executeSemanticOperation({}, binding, undefined, undefined, undefined,
       (value) => { observed.push(value) }), scientific)
+    assert.equal(timingRequests.at(-1), true)
     assert.deepEqual([...observed], [timings])
     for (const invalid of [
       { arbitrary_scientific_text: 'must not pass as diagnostics' },
@@ -175,6 +188,21 @@ test('Python bridge preflights through the pure owner route and keeps diagnostic
     diagnostic = timings
     assert.deepEqual(await bridge.executeSemanticOperation({}, binding, undefined, undefined, undefined,
       () => { throw new Error('observation unavailable') }), scientific)
+    assert.deepEqual(await bridge.captureNativeMaterialObservation({}, binding, undefined,
+      (value) => { observed.push(value) }), scientific)
+    assert.equal(timingRequests.at(-1), true)
+    assert.deepEqual([...observed], [timings, timings])
+    ownerFailed = true
+    await assert.rejects(bridge.executeSemanticOperation({}, binding),
+      (error: unknown) => error instanceof MissionBridgeError && error.exitCode === 1 &&
+        error.ownerErrors.some((item) => (item as JsonObject).code === 'fixture_owner_failure'))
+    assert.equal(timingRequests.at(-1), false)
+    await assert.rejects(bridge.executeSemanticOperation({}, binding, undefined, undefined, undefined,
+      (value) => { observed.push(value) }),
+      (error: unknown) => error instanceof MissionBridgeError && error.exitCode === 1 &&
+        error.ownerErrors.some((item) => (item as JsonObject).code === 'fixture_owner_failure'))
+    assert.equal(timingRequests.at(-1), true)
+    assert.deepEqual([...observed], [timings, timings, timings])
     assert.equal(actions[0], 'validate_semantic_request')
   } finally { fs.rmSync(fixture.root, { recursive: true, force: true }) }
 })
