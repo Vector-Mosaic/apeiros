@@ -770,6 +770,18 @@ to its supplied root, scope and child summaries. The writer applies the same
 before/after delta and retains unchanged physical page identities. Branch routing
 constructs its child-fence list once per batch, not once per changed key. This
 introduces neither persistent trust nor an additional index or storage format.
+The Store keeps that operation's bounded index instance through late lifetime
+finalization in the same writer transaction. Only already-resident, validated
+views of newly persisted reachable pages are eligible for an immutable
+canonical-byte/outgoing-edge handoff;
+the existing shape, value and overflow checks still apply. Pending construction
+bodies do not survive the handoff. Lifetime processing still reads each current
+reference-count preimage and verifies the stored payload against the retained
+bytes before reusing edges, including duplicate edges. Cold or evicted entries
+use the normal authenticated reader. The same LRU item/encoded-byte limits apply,
+and transaction exit clears the retained state on success or failure. This does
+not move old-root retirement before successor validation or change rollback,
+canonical bytes, page layout or the historical discovery contract.
 The shared canonical JSON normalizer returns exact builtin scalar leaves
 directly, avoiding repeated domain-container checks during page packing. It
 continues normalizing every container descendant and mapping key; scalar-derived

@@ -220,6 +220,7 @@ def apply_owner_content_delta(
     connection: sqlite3.Connection, *, descriptor: Mapping[str, Any],
     delta: OwnerContentDelta,
     update_lifetime: bool = True,
+    index: Any = None,
 ) -> Mapping[str, Any]:
     if not connection.in_transaction:
         _integrity("owner-content maintenance requires the Store writer transaction")
@@ -227,7 +228,11 @@ def apply_owner_content_delta(
         _integrity("owner-content maintenance has no authenticated prior descriptor")
     if delta.pending_capture_projection:
         _integrity("owner-content transaction has not completed its root Capture projection")
-    index = _index(connection, descriptor)
+    if index is None:
+        index = _index(connection, descriptor)
+    elif (index.connection is not connection or index.profile_digest != PROFILE_DIGEST
+          or index.descriptor != descriptor):
+        _integrity("owner-content update view differs from the exact transaction and descriptor")
     return index.apply_delta(delta, update_lifetime=update_lifetime)
 
 

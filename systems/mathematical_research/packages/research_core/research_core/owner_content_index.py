@@ -513,11 +513,18 @@ class OwnerContentIndex:
         if type(update_lifetime) is not bool:
             raise TypeError("update_lifetime must be boolean")
         previous = self._required_root()
-        with operation_timing_stage("index_update"):
-            self._root = self._engine.replace_source(previous, delta)
-        if update_lifetime:
-            with operation_timing_stage("page_retirement"):
-                self._engine.replace_live_root(previous, self._root)
+        with self.operation():
+            with operation_timing_stage("index_update"):
+                self._root = self._engine.replace_source(previous, delta)
+                if previous != self._root:
+                    self._engine.prepare_lifetime_reuse()
+                else:
+                    # An authenticated replay can stage equal objects without
+                    # changing the root. Do not retain that arena until COMMIT.
+                    self._engine._pending.clear()
+            if update_lifetime:
+                with operation_timing_stage("page_retirement"):
+                    self._engine.replace_live_root(previous, self._root)
         return self.descriptor
 
     @operation_timing_stage("page_retirement")

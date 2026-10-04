@@ -95,6 +95,7 @@ class PageObjectStore:
             previous = self.connection.execute(self._select_sql, (digest,)).fetchone()
             if previous is None or previous[0] != kind or self._stored_bytes(previous[1]) != raw:
                 raise self.integrity_error("owner content pages: persisted object collision")
+        return bool(inserted)
 
     def _stored_bytes(self, value):
         try:
@@ -165,7 +166,8 @@ class PageTree:
     _SUMMARY = {"digest", "kind", "count", "first", "last", "height", "used_bytes"}
     _COMPACT_CODEC = "tuple-prefix-v1"
     _CHILD_FIELDS = ("digest", "kind", "count", "first", "last", "height", "used_bytes")
-    _VALIDATION_FLAG_BYTES = len(canonical_json_bytes({"basic": False, "children": False, "native_json": False}))
+    _VALIDATION_FLAG_BYTES = len(canonical_json_bytes({"basic": False, "children": False, "native_json": False,
+                                                     "newly_persisted": False}))
 
     def __init__(self, packed, *, page_bytes=4096, compact_page_keys=True,
                  cache_items_limit=128, cache_bytes_limit=2 * 1024 * 1024):
@@ -264,7 +266,8 @@ class PageTree:
             # One body/validation record, not separate object/node/False/True
             # entries. Charge validation/provenance flags at their largest encoded
             # size; this is bounded encoded accounting, not a Python RSS claim.
-            record = SimpleNamespace(body=body, basic=False, children=False, native_json=native_json, logical_body=None,
+            record = SimpleNamespace(body=body, basic=False, children=False, native_json=native_json,
+                newly_persisted=False, logical_body=None,
                 cache_size=size + self._VALIDATION_FLAG_BYTES)
             self._remember(key, record, record.cache_size)
         return record
@@ -282,7 +285,12 @@ class PageTree:
             body, raw, references = self._pending[digest]
             for reference in references:
                 visit(reference)
-            self.packed._persist(digest, body["kind"], raw)
+            inserted = self.packed._persist(digest, body["kind"], raw)
+            resident = self._cache.get(("object", digest, body["kind"]))
+            if inserted and resident is not None:
+                # Only final-reachable new objects require zero-to-one edge
+                # activation. Merely warming an unchanged sibling does not.
+                resident[0].newly_persisted = True
 
         visit(root["digest"])
         return root
@@ -312,6 +320,51 @@ class PageTree:
             references.extend(self._value_references(scope, tuple(item["key"]), self._decode(encoded)))
         return tuple(references)
 
+    def prepare_lifetime_reuse(self):
+        """Keep only byte-bound edge facts already resident in this operation.
+
+        Do not validate every generated page or unchanged warmed sibling.
+        Only newly persisted final-reachable pages whose normal use earned
+        basic codec/shape validation qualify, under the same accounted LRU
+        budget. Pending bodies and mutable decoded views do not survive this
+        handoff to the Store's late root finalization.
+        """
+        if not self.packed.current_root_storage:
+            return
+        for key in tuple(self._cache):
+            if key[0] != "object":
+                continue
+            record = self._cached(key)
+            if record is None or not record.basic or not record.newly_persisted:
+                continue
+            _, digest, kind = key
+            raw = (_native_json_bytes if record.native_json else canonical_json_bytes)(record.body)
+            if hashlib.sha256(raw).hexdigest() != digest:
+                raise self.integrity_error("owner content pages: lifetime reuse body changed")
+            # Preserve the existing value/overflow and shape checks, not the
+            # unvalidated reference tuple supplied to _write by a constructor.
+            references = self._object_references(digest, kind)
+            previous = self._cache.pop(key, None)
+            if previous is not None:
+                self._cache_bytes -= previous[1]
+            self._remember(("lifetime", digest, kind), (raw, references),
+                           len(raw) + len(canonical_json_bytes(references)))
+        for key in tuple(self._cache):
+            if key[0] != "lifetime":
+                self._cache_bytes -= self._cache.pop(key)[1]
+        self._pending.clear()
+
+    def _lifetime_references(self, digest, kind, stored):
+        fact = self._cached(("lifetime", digest, kind))
+        if fact is None:
+            return self._object_references(digest, kind)
+        raw, references = fact
+        # Counts are mutable and were read just now. Reuse only the immutable
+        # payload, after checking actual persisted bytes including the codec.
+        if self.packed._stored_bytes(stored) != raw:
+            raise self.integrity_error("owner content pages: lifetime reuse persisted bytes changed")
+        return references
+
     def replace_live_root(self, old_root, new_root):
         """Change the sole serving root in the caller's SQLite transaction.
 
@@ -338,9 +391,9 @@ class PageTree:
                     if change > 0:
                         self.packed._set_references(digest, stored, count + 1)
                         if count == 0:
-                            pending.extend(self._object_references(digest, kind))
+                            pending.extend(self._lifetime_references(digest, kind, stored))
                     elif count == 1:
-                        pending.extend(self._object_references(digest, kind))
+                        pending.extend(self._lifetime_references(digest, kind, stored))
                         if self.packed.connection.execute(self.packed._delete_sql, (digest,)).rowcount != 1:
                             raise self.integrity_error("owner content pages: retired object disappeared")
                     else:

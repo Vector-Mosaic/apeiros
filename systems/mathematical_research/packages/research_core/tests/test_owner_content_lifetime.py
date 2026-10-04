@@ -143,13 +143,115 @@ class OwnerContentLifetimeTests(unittest.TestCase):
     def test_deferred_retirement_preserves_previous_root_until_finalization(self):
         first, second = self._source(), self._source(2, "lemma beta")
         old = self._bootstrap(first, live=True)
+        before, outcomes, derivations = self._rows(), [], []
+        for reuse in (False, True):
+            self.connection.execute("BEGIN")
+            index = self._index(old, live=True)
+            engine = index._engine
+            with index.operation():
+                with patch.object(engine, "_object_references", wraps=engine._object_references) as prepared:
+                    latest = index.apply_delta(OwnerContentDelta(removed_current=(first,),
+                        added_retained=(second,), added_current=(second,)), update_lifetime=False)
+                # Unchanged warmed siblings need not have their values read.
+                # Admission cannot turn their residency into an edge-validation duty.
+                self.assertTrue(prepared.call_args_list)
+                self.assertTrue(all(call.args[0] not in before for call in prepared.call_args_list))
+                self.assertEqual(self._index(old, live=True).descriptor, old)
+                self.assertFalse(engine._pending)
+                self.assertTrue(engine._cache)
+                self.assertTrue(all(key[0] == "lifetime" for key in engine._cache))
+                self.assertLessEqual(len(engine._cache), engine.cache_items_limit)
+                self.assertLessEqual(engine._cache_bytes, engine.cache_bytes_limit)
+                for (raw, edges), _size in engine._cache.values():
+                    self.assertIs(type(raw), bytes)
+                    self.assertIs(type(edges), tuple)
+                if not reuse:
+                    # Unchanged cold finalization is the independent control.
+                    engine._cache.clear()
+                    engine._cache_bytes = 0
+                with patch.object(engine, "_object_references", wraps=engine._object_references) as calls:
+                    index.retire_previous_root(old)
+                    derivations.append(calls.call_count)
+                outcomes.append((latest, self._rows()))
+            self.assertFalse(engine._cache)
+            self.assertFalse(engine._pending)
+            self.assertEqual(engine._cache_bytes, 0)
+            self.assertNotIn(old["root"]["digest"], self._rows())
+            self._assert_counts(latest)
+            self.connection.rollback()
+            self.assertEqual(self._rows(), before)
+        self.assertEqual(outcomes[0], outcomes[1])
+        self.assertLess(derivations[1], derivations[0])
+        self._lifetime_reuse_fault_guards(old, first, second, before)
+        self._lifetime_reuse_mutable_body_guard(old, first, second, before)
+
+    def _lifetime_reuse_mutable_body_guard(self, old, first, second, before):
         self.connection.execute("BEGIN")
-        latest = self._advance(old, first, second, live=True, update_lifetime=False)
-        self.assertEqual(self._index(old, live=True).descriptor, old)
-        self._index(latest, live=True).retire_previous_root(old)
-        self.connection.commit()
-        self.assertNotIn(old["root"]["digest"], self._rows())
-        self._assert_counts(latest)
+        index = self._index(old, live=True)
+        engine = index._engine
+        prepare = engine.prepare_lifetime_reuse
+        def mutate_before_admission():
+            candidate = next(record for key, (record, _size) in engine._cache.items()
+                if key[0] == "object" and record.basic and record.newly_persisted)
+            # A stale validation flag must not admit a changed pending alias.
+            candidate.body["count"] += 1
+            prepare()
+        try:
+            with patch.object(engine, "prepare_lifetime_reuse", new=mutate_before_admission):
+                with self.assertRaisesRegex(ValueError, "lifetime reuse body changed"):
+                    index.apply_delta(OwnerContentDelta(removed_current=(first,),
+                        added_retained=(second,), added_current=(second,)))
+        finally:
+            self.connection.rollback()
+        self.assertFalse(engine._cache)
+        self.assertFalse(engine._pending)
+        self.assertEqual(self._rows(), before)
+
+    def _lifetime_reuse_fault_guards(self, old, first, second, before):
+        for fault in ("payload", "kind", "count", "evicted"):
+            with self.subTest(lifetime_reuse=fault):
+                self.connection.execute("BEGIN")
+                index = self._index(old, live=True)
+                engine = index._engine
+                try:
+                    with index.operation():
+                        latest = index.apply_delta(OwnerContentDelta(removed_current=(first,),
+                            added_retained=(second,), added_current=(second,)), update_lifetime=False)
+                        self.assertTrue(engine._cache)
+                        _tag, digest, _kind = next(iter(engine._cache))
+                        kind, stored = engine.packed._lifetime_row(digest)
+                        self.assertIn(("lifetime", digest, kind), engine._cache)
+                        self.assertNotIn(digest, before)
+                        if fault == "payload":
+                            changed = json.loads(decode_page_bytes(stored))
+                            changed["count"] += 1
+                            stored = frame_page_lifetime(encode_page_bytes(
+                                json.dumps(changed, sort_keys=True, separators=(",", ":")).encode(), compressed=True), 0)
+                            self.connection.execute("UPDATE owner_content_index_node SET node_json=? WHERE node_digest=?",
+                                                    (stored, digest))
+                        elif fault == "kind":
+                            self.connection.execute("UPDATE owner_content_index_node SET node_kind='range-source' WHERE node_digest=?",
+                                                    (digest,))
+                        elif fault == "count":
+                            digest = old["root"]["digest"]
+                            _kind, stored = engine.packed._lifetime_row(digest)
+                            self.connection.execute("UPDATE owner_content_index_node SET node_json=? WHERE node_digest=?",
+                                                    (frame_page_lifetime(stored, 0), digest))
+                        else:
+                            # Eviction is a cold, fully checked path, not an error.
+                            engine._cache.clear()
+                            engine._cache_bytes = 0
+                        if fault == "evicted":
+                            index.retire_previous_root(old)
+                            self._assert_counts(latest)
+                        else:
+                            with self.assertRaises(ValueError):
+                                index.retire_previous_root(old)
+                finally:
+                    self.connection.rollback()
+                self.assertFalse(engine._cache)
+                self.assertFalse(engine._pending)
+                self.assertEqual(self._rows(), before)
 
     def test_rollback_restores_retired_pages_and_reference_counts(self):
         first, second = self._source(), self._source(2, "lemma beta")
@@ -162,14 +264,21 @@ class OwnerContentLifetimeTests(unittest.TestCase):
         self._assert_counts(old)
 
     def test_noop_keeps_root_and_physical_counts_unchanged(self):
-        descriptor = self._bootstrap(self._source(), live=True)
+        source = self._source()
+        descriptor = self._bootstrap(source, live=True)
         before = self._rows()
-        self.connection.execute("BEGIN")
-        after = self._index(descriptor, live=True).apply_delta(OwnerContentDelta())
-        self.connection.commit()
-        self.assertEqual(after, descriptor)
-        self.assertEqual(self._rows(), before)
-        self._assert_counts(after)
+        for delta in (OwnerContentDelta(), OwnerContentDelta(removed_current=(source,),
+                      added_retained=(source,), added_current=(source,))):
+            self.connection.execute("BEGIN")
+            index = self._index(descriptor, live=True)
+            with index.operation():
+                after = index.apply_delta(delta, update_lifetime=False)
+                self.assertFalse(index._engine._pending)
+                index.retire_previous_root(descriptor)
+            self.connection.commit()
+            self.assertEqual(after, descriptor)
+            self.assertEqual(self._rows(), before)
+            self._assert_counts(after)
 
     def test_failed_initialization_rolls_back_without_partial_deletion(self):
         first, second = self._source(), self._source(2, "lemma beta")
@@ -239,8 +348,24 @@ class OwnerContentStoreLifetimeTests(unittest.TestCase):
         with fixture.store.snapshot_connection() as connection:
             old_descriptor = json.loads(connection.execute(
                 "SELECT owner_content_index_json FROM transition_journal ORDER BY project_commit_no DESC LIMIT 1").fetchone()[0])
-        fixture._commit_context(context_id="context.lifetime", payload={"purpose": "successor lifetime phrase"},
-            command_id="lifetime.next", expected_revision=int(head["revision"]), expected_digest=str(head["payload_digest"]))
+        from research_core.owner_content_pages import PageTree
+        reused, engines = [], []
+        original = PageTree._lifetime_references
+        def lifetime_references(engine, digest, kind, stored):
+            if engine._cached(("lifetime", digest, kind)) is not None:
+                reused.append(digest)
+            if engine not in engines:
+                engines.append(engine)
+            return original(engine, digest, kind, stored)
+        with patch.object(PageTree, "_lifetime_references", new=lifetime_references):
+            fixture._commit_context(context_id="context.lifetime", payload={"purpose": "successor lifetime phrase"},
+                command_id="lifetime.next", expected_revision=int(head["revision"]), expected_digest=str(head["payload_digest"]))
+        self.assertTrue(reused, "real Store finalization did not reuse its transaction-local page facts")
+        self.assertTrue(engines)
+        for engine in engines:
+            self.assertFalse(engine._cache)
+            self.assertFalse(engine._pending)
+            self.assertEqual(engine._depth, 0)
         with fixture.store.snapshot_connection() as connection:
             self.assertIsNone(connection.execute("SELECT 1 FROM owner_content_index_node WHERE node_digest=?",
                                                 (old_descriptor["root"]["digest"],)).fetchone())

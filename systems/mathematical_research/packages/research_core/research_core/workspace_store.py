@@ -15,7 +15,7 @@ import os
 import re
 import sqlite3
 import stat
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
@@ -36813,6 +36813,7 @@ class WorkspaceStore:
             cache_token = None
             if cache_scope is None or cache_scope[0] is not connection:
                 cache_token = _ACTIVE_COMMIT_ENVELOPE_CACHE.set((connection, {}))
+            owner_content_scope = ExitStack()
             try:
                 replay = self._replay_if_present(
                     connection,
@@ -37766,7 +37767,7 @@ class WorkspaceStore:
                         coverage_commitment.entry_count
                     )
                 if int(metadata["schema_version"]) == 12:
-                    from .owner_content_access import apply_owner_content_delta, with_capture_projection_changes
+                    from .owner_content_access import _index, apply_owner_content_delta, with_capture_projection_changes
                     from .owner_content_capture import capture_projection_changes
 
                     if owner_content_descriptor is None or owner_content_delta is None:
@@ -37783,9 +37784,11 @@ class WorkspaceStore:
                             ),
                         )
                     previous_owner_content_descriptor = owner_content_descriptor
+                    owner_content_index = _index(connection, owner_content_descriptor)
+                    owner_content_scope.enter_context(owner_content_index.operation())
                     owner_content_descriptor = apply_owner_content_delta(
                         connection, descriptor=owner_content_descriptor, delta=owner_content_delta,
-                        update_lifetime=False,
+                        update_lifetime=False, index=owner_content_index,
                     )
                     transition_body["owner_content_index"] = dict(owner_content_descriptor)
                 transition_digest = _digest(canonical_json_bytes(transition_body))
@@ -37913,17 +37916,10 @@ class WorkspaceStore:
                 if successor_source.command_kind in _STOPPED_SCIENTIFIC_COMMAND_KINDS:
                     self._release_writer_in_transaction(connection, effective_lease, lifecycle="quiesced", now=now)
                 if int(metadata["schema_version"]) == 12:
-                    from .owner_content_index import OwnerContentIndex
-                    from .owner_content_projection import PROFILE_SHA256
-
                     # Prior-journal consumers are finished and the successor
                     # descriptor/head is published inside this transaction.
                     # Retire only now, before the same atomic SQLite COMMIT.
-                    OwnerContentIndex(
-                        connection, PROFILE_SHA256, owner_content_descriptor,
-                        integrity_error=WorkspaceIntegrityError,
-                        compressed_storage=True, current_root_storage=True,
-                    ).retire_previous_root(previous_owner_content_descriptor)
+                    owner_content_index.retire_previous_root(previous_owner_content_descriptor)
                 if int(metadata["root_digest_version"]) == 6:
                     self._verify_current_boundary(connection)
                 connection.execute("COMMIT")
@@ -37932,6 +37928,7 @@ class WorkspaceStore:
                     connection.execute("ROLLBACK")
                 raise
             finally:
+                owner_content_scope.close()
                 if cache_token is not None:
                     _ACTIVE_COMMIT_ENVELOPE_CACHE.reset(cache_token)
 
