@@ -1,0 +1,22 @@
+[package]
+name = "rh_index_engine_prototype"
+version = "0.1.0"
+edition = "2024"
+publish = false
+build = "build.rs"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.151", features = ["arbitrary_precision"] }
+sha2 = "=0.11.0"
+
+[build-dependencies]
+cc = "=1.4.3"
+
+[profile.release]
+panic = "unwind"
+lto = "thin"
+codegen-units = 1

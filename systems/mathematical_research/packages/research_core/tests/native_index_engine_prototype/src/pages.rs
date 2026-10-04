@@ -1,0 +1,884 @@
+//! Test-only mutable authenticated ordered pages, not a production storage profile.
+//!
+//! `PageIo` must stage every mutation in the caller's transaction overlay. A failed
+//! edit may have staged writes; discard that overlay on error. In particular, do
+//! not expose these stable-ID writes to the predecessor view before finalization.
+//! Hash verification is selected-path verification: each loaded page and all its
+//! embedded child summaries are checked, but unvisited child bodies are not read.
+//! The authoritative source relation still needs its independent owner audit.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+
+pub type PageResult<T> = Result<T, String>;
+pub type Entry = (Vec<u8>, Vec<u8>);
+
+pub const PAGE_TARGET_BYTES: usize = 16 * 1024;
+pub const MAX_PAGE_BYTES: usize = 1024 * 1024;
+pub const MAX_KEY_BYTES: usize = 2048;
+pub const MAX_VALUE_BYTES: usize = 1_000_000;
+pub const MAX_HEIGHT: u8 = 32;
+pub const MAX_SCAN_ROWS: usize = 65_536;
+pub const MAX_SCAN_BYTES: usize = 16 * 1024 * 1024;
+const MAGIC: &[u8; 8] = b"RHXMAP01";
+const HASH_DOMAIN: &[u8] = b"rhx.mutable-ordered-page.v1\0";
+const HEADER_BYTES: usize = 22;
+const UNDERFULL_BYTES: usize = PAGE_TARGET_BYTES / 3;
+const MERGE_BYTES: usize = PAGE_TARGET_BYTES * 4 / 5;
+
+/// Nonempty subtree summary. An empty map is `None`, never a sentinel page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Root {
+    pub id: u64,
+    pub digest: [u8; 32],
+    pub count: u64,
+    pub first: Vec<u8>,
+    pub last: Vec<u8>,
+    pub height: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+    pub key: Vec<u8>,
+    /// `None` requires authenticated absence, not an unconditional upsert.
+    pub expected: Option<Vec<u8>>,
+    pub new: Option<Vec<u8>>,
+}
+
+/// The adapter owns storage/overlay limits and the atomic scientific transaction.
+/// `allocate` returns a fresh nonzero ID, never an existing or previously issued
+/// ID. `get` reads this view's latest staged value; predecessor reads use a
+/// separate view. `retire` removes an ID only from the successor view; its
+/// predecessor bytes remain readable until the caller releases that view.
+/// `put` and `retire` do not independently commit anything.
+pub trait PageIo {
+    fn get(&mut self, id: u64) -> PageResult<Vec<u8>>;
+    fn allocate(&mut self) -> PageResult<u64>;
+    fn put(&mut self, id: u64, raw: Vec<u8>) -> PageResult<()>;
+    fn retire(&mut self, id: u64) -> PageResult<()>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Page {
+    Leaf(Vec<Entry>),
+    Branch { height: u8, children: Vec<Root> },
+}
+
+fn fail(message: &str) -> String {
+    format!("rhx pages: {message}")
+}
+
+fn check_key(key: &[u8]) -> PageResult<()> {
+    if key.len() > MAX_KEY_BYTES {
+        return Err(fail("key exceeds the explicit 2048-byte prototype limit"));
+    }
+    Ok(())
+}
+
+fn check_value(value: &[u8]) -> PageResult<()> {
+    if value.len() > MAX_VALUE_BYTES {
+        return Err(fail("value exceeds the explicit prototype limit"));
+    }
+    Ok(())
+}
+
+pub fn validate_root(root: &Root) -> PageResult<()> {
+    check_key(&root.first)?;
+    check_key(&root.last)?;
+    if root.id == 0 || root.count == 0 || root.height > MAX_HEIGHT {
+        return Err(fail("invalid root ID, count or height"));
+    }
+    if root.first > root.last || (root.count == 1 && root.first != root.last) {
+        return Err(fail("invalid root fences"));
+    }
+    if root.count > 1 && root.first == root.last {
+        return Err(fail("multiple rows cannot have equal outer fences"));
+    }
+    Ok(())
+}
+
+fn validate_page(page: &Page) -> PageResult<(u8, u64, &[u8], &[u8])> {
+    match page {
+        Page::Leaf(rows) => {
+            if rows.is_empty() {
+                return Err(fail("empty leaf must be removed"));
+            }
+            for (i, (key, value)) in rows.iter().enumerate() {
+                check_key(key)?;
+                check_value(value)?;
+                if i > 0 && rows[i - 1].0 >= *key {
+                    return Err(fail("leaf keys are not strictly ordered"));
+                }
+            }
+            Ok((0, rows.len() as u64, &rows[0].0, &rows[rows.len() - 1].0))
+        }
+        Page::Branch { height, children } => {
+            if *height == 0 || *height > MAX_HEIGHT || children.is_empty() {
+                return Err(fail("invalid branch height or empty branch"));
+            }
+            let mut count = 0u64;
+            let mut ids = BTreeSet::new();
+            for (i, child) in children.iter().enumerate() {
+                validate_root(child)?;
+                if child.height + 1 != *height || !ids.insert(child.id) {
+                    return Err(fail("uneven branch height or repeated child ID"));
+                }
+                if i > 0 && children[i - 1].last >= child.first {
+                    return Err(fail("branch child ranges overlap or are unordered"));
+                }
+                count = count.checked_add(child.count).ok_or_else(|| fail("count overflow"))?;
+            }
+            Ok((*height, count, &children[0].first, &children[children.len() - 1].last))
+        }
+    }
+}
+
+fn append_bytes(raw: &mut Vec<u8>, bytes: &[u8]) {
+    raw.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    raw.extend_from_slice(bytes);
+}
+
+fn encode(id: u64, page: &Page) -> PageResult<(Vec<u8>, Root)> {
+    if id == 0 {
+        return Err(fail("zero page ID"));
+    }
+    let (height, count, first, last) = validate_page(page)?;
+    let mut raw = Vec::with_capacity(PAGE_TARGET_BYTES);
+    raw.extend_from_slice(MAGIC);
+    raw.extend_from_slice(&id.to_le_bytes());
+    raw.push(if height == 0 { 0 } else { 1 });
+    raw.push(height);
+    match page {
+        Page::Leaf(rows) => {
+            let length = u32::try_from(rows.len()).map_err(|_| fail("too many leaf entries"))?;
+            raw.extend_from_slice(&length.to_le_bytes());
+            for (key, value) in rows {
+                append_bytes(&mut raw, key);
+                append_bytes(&mut raw, value);
+            }
+        }
+        Page::Branch { children, .. } => {
+            let length = u32::try_from(children.len()).map_err(|_| fail("too many child entries"))?;
+            raw.extend_from_slice(&length.to_le_bytes());
+            for child in children {
+                raw.extend_from_slice(&child.id.to_le_bytes());
+                raw.extend_from_slice(&child.digest);
+                raw.extend_from_slice(&child.count.to_le_bytes());
+                raw.push(child.height);
+                append_bytes(&mut raw, &child.first);
+                append_bytes(&mut raw, &child.last);
+            }
+        }
+    }
+    if raw.len() > MAX_PAGE_BYTES {
+        return Err(fail("encoded page exceeds the hard one-MiB limit"));
+    }
+    // Only an indivisible leaf entry may exceed the ordinary page target.
+    if raw.len() > PAGE_TARGET_BYTES && !matches!(page, Page::Leaf(rows) if rows.len() == 1) {
+        return Err(fail("non-singleton page exceeds target byte size"));
+    }
+    let root = Root {
+        id, digest: digest(&raw), count, first: first.to_vec(), last: last.to_vec(), height,
+    };
+    Ok((raw, root))
+}
+
+struct Decoder<'a> {
+    raw: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Decoder<'a> {
+    fn take(&mut self, size: usize) -> PageResult<&'a [u8]> {
+        let end = self.offset.checked_add(size).ok_or_else(|| fail("decode length overflow"))?;
+        let part = self.raw.get(self.offset..end).ok_or_else(|| fail("truncated page"))?;
+        self.offset = end;
+        Ok(part)
+    }
+
+    fn byte(&mut self) -> PageResult<u8> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u32(&mut self) -> PageResult<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().map_err(|_| fail("u32 decode"))?))
+    }
+
+    fn u64(&mut self) -> PageResult<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().map_err(|_| fail("u64 decode"))?))
+    }
+
+    fn bytes(&mut self, maximum: usize) -> PageResult<Vec<u8>> {
+        let size = self.u32()? as usize;
+        if size > maximum {
+            return Err(fail("encoded field exceeds prototype limit"));
+        }
+        Ok(self.take(size)?.to_vec())
+    }
+}
+
+fn decode(id: u64, raw: &[u8]) -> PageResult<(Page, Root)> {
+    if raw.len() < HEADER_BYTES || raw.len() > MAX_PAGE_BYTES {
+        return Err(fail("invalid encoded page length"));
+    }
+    let mut d = Decoder { raw, offset: 0 };
+    if d.take(8)? != MAGIC || d.u64()? != id || id == 0 {
+        return Err(fail("page magic or bound ID mismatch"));
+    }
+    let kind = d.byte()?;
+    let height = d.byte()?;
+    let length = d.u32()? as usize;
+    if length == 0 || length > (raw.len() - HEADER_BYTES) / 8 {
+        return Err(fail("invalid encoded entry count"));
+    }
+    let page = match kind {
+        0 if height == 0 => {
+            let mut rows = Vec::with_capacity(length);
+            for _ in 0..length {
+                rows.push((d.bytes(MAX_KEY_BYTES)?, d.bytes(MAX_VALUE_BYTES)?));
+            }
+            Page::Leaf(rows)
+        }
+        1 if height > 0 && height <= MAX_HEIGHT => {
+            if length > (raw.len() - HEADER_BYTES) / 57 {
+                return Err(fail("invalid branch entry count"));
+            }
+            let mut children = Vec::with_capacity(length);
+            for _ in 0..length {
+                children.push(Root {
+                    id: d.u64()?,
+                    digest: d.take(32)?.try_into().map_err(|_| fail("digest decode"))?,
+                    count: d.u64()?,
+                    height: d.byte()?,
+                    first: d.bytes(MAX_KEY_BYTES)?,
+                    last: d.bytes(MAX_KEY_BYTES)?,
+                });
+            }
+            Page::Branch { height, children }
+        }
+        _ => return Err(fail("unknown page kind or inconsistent height")),
+    };
+    if d.offset != raw.len() {
+        return Err(fail("trailing page bytes"));
+    }
+    let (height, count, first, last) = validate_page(&page)?;
+    if raw.len() > PAGE_TARGET_BYTES && !matches!(&page, Page::Leaf(rows) if rows.len() == 1) {
+        return Err(fail("oversize non-singleton page"));
+    }
+    let root = Root {
+        id, digest: digest(raw), count, first: first.to_vec(), last: last.to_vec(), height,
+    };
+    Ok((page, root))
+}
+
+fn digest(raw: &[u8]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(HASH_DOMAIN);
+    hash.update(raw);
+    hash.finalize().into()
+}
+
+fn load<I: PageIo + ?Sized>(io: &mut I, root: &Root) -> PageResult<Page> {
+    validate_root(root)?;
+    let raw = io.get(root.id)?;
+    // The decoder bounds, parses and validates this body once, derives its
+    // summary from that validation, and hashes the exact supplied bytes once.
+    // No persistent "already trusted" flag can bypass a later body's checks.
+    let (page, actual) = decode(root.id, &raw)?;
+    if actual != *root {
+        return Err(fail("loaded page differs from its entire child/root summary"));
+    }
+    if let Page::Branch { children, .. } = &page {
+        if children.iter().any(|child| child.id == root.id) {
+            return Err(fail("self-referencing branch"));
+        }
+    }
+    Ok(page)
+}
+
+/// Exact read. An out-of-range miss still authenticates the supplied root page.
+pub fn get<I: PageIo + ?Sized>(io: &mut I, root: Option<&Root>, key: &[u8]) -> PageResult<Option<Vec<u8>>> {
+    check_key(key)?;
+    let Some(root) = root else { return Ok(None) };
+    let page = load(io, root)?;
+    if key < root.first.as_slice() || key > root.last.as_slice() {
+        return Ok(None);
+    }
+    match page {
+        Page::Leaf(rows) => Ok(rows.binary_search_by(|row| row.0.as_slice().cmp(key)).ok().map(|i| rows[i].1.clone())),
+        Page::Branch { children, .. } => {
+            let i = children.partition_point(|child| child.last.as_slice() < key);
+            let child = &children[i];
+            if key < child.first.as_slice() {
+                return Ok(None);
+            }
+            get(io, Some(child), key)
+        }
+    }
+}
+
+/// Lower-bound seek, or upper-bound seek when `reverse`; `strict` excludes an
+/// equal bound. A missing bound seeks the first/last entry. No whole-map sort.
+pub fn seek<I: PageIo + ?Sized>(
+    io: &mut I,
+    root: Option<&Root>,
+    bound: Option<&[u8]>,
+    reverse: bool,
+    strict: bool,
+) -> PageResult<Option<Entry>> {
+    if let Some(key) = bound { check_key(key)?; }
+    let Some(root) = root else { return Ok(None) };
+    let page = load(io, root)?;
+    match page {
+        Page::Leaf(rows) => {
+            let index = match bound {
+                None => if reverse { rows.len() - 1 } else { 0 },
+                Some(key) if reverse => {
+                    let end = rows.partition_point(|row| row.0.as_slice() < key || (!strict && row.0.as_slice() == key));
+                    if end == 0 { return Ok(None); }
+                    end - 1
+                }
+                Some(key) => {
+                    let start = rows.partition_point(|row| row.0.as_slice() < key || (strict && row.0.as_slice() == key));
+                    if start == rows.len() { return Ok(None); }
+                    start
+                }
+            };
+            Ok(Some(rows[index].clone()))
+        }
+        Page::Branch { children, .. } => {
+            if reverse {
+                for child in children.iter().rev() {
+                    if bound.is_some_and(|key| child.first.as_slice() > key || (strict && child.first.as_slice() == key)) { continue; }
+                    if let Some(row) = seek(io, Some(child), bound, reverse, strict)? { return Ok(Some(row)); }
+                }
+            } else {
+                for child in &children {
+                    if bound.is_some_and(|key| child.last.as_slice() < key || (strict && child.last.as_slice() == key)) { continue; }
+                    if let Some(row) = seek(io, Some(child), bound, reverse, strict)? { return Ok(Some(row)); }
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn intersects(root: &Root, lower: Option<&[u8]>, upper: Option<&[u8]>, after: Option<&[u8]>) -> bool {
+    !lower.is_some_and(|key| root.last.as_slice() < key)
+        && !upper.is_some_and(|key| root.first.as_slice() >= key)
+        && !after.is_some_and(|key| root.last.as_slice() <= key)
+}
+
+fn scan_page<I: PageIo + ?Sized>(
+    io: &mut I, root: &Root, lower: Option<&[u8]>, upper: Option<&[u8]>,
+    after: Option<&[u8]>, limit: usize, bytes: &mut usize, output: &mut Vec<Entry>,
+) -> PageResult<()> {
+    let page = load(io, root)?;
+    if !intersects(root, lower, upper, after) { return Ok(()); }
+    match page {
+        Page::Leaf(rows) => {
+            for (key, value) in rows {
+                if lower.is_some_and(|x| key.as_slice() < x) || after.is_some_and(|x| key.as_slice() <= x) { continue; }
+                if upper.is_some_and(|x| key.as_slice() >= x) { break; }
+                *bytes = bytes.checked_add(key.len() + value.len()).ok_or_else(|| fail("scan size overflow"))?;
+                if *bytes > MAX_SCAN_BYTES { return Err(fail("scan result exceeds the explicit 16-MiB limit")); }
+                output.push((key, value));
+                if output.len() == limit { break; }
+            }
+        }
+        Page::Branch { children, .. } => {
+            for child in children {
+                if intersects(&child, lower, upper, after) {
+                    scan_page(io, &child, lower, upper, after, limit, bytes, output)?;
+                    if output.len() == limit { break; }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ordered bounded range, lower inclusive, upper exclusive, and `after` strict.
+/// The caller requests one lookahead row when it needs an exhaustion/cursor bit.
+/// Over-limit requests/results fail explicitly; no silent byte truncation.
+/// A zero-limit request does not read/authenticate pages and proves no absence.
+pub fn scan<I: PageIo + ?Sized>(
+    io: &mut I, root: Option<&Root>, lower: Option<&[u8]>, upper: Option<&[u8]>,
+    after: Option<&[u8]>, limit: usize,
+) -> PageResult<Vec<Entry>> {
+    for key in [lower, upper, after].into_iter().flatten() { check_key(key)?; }
+    if limit > MAX_SCAN_ROWS { return Err(fail("scan row limit exceeds prototype envelope")); }
+    if lower.zip(upper).is_some_and(|(a, b)| a > b) { return Err(fail("inverted scan bounds")); }
+    let mut output = Vec::new();
+    if limit == 0 { return Ok(output); }
+    let mut bytes = 0;
+    if let Some(root) = root { scan_page(io, root, lower, upper, after, limit, &mut bytes, &mut output)?; }
+    Ok(output)
+}
+
+fn row_size(row: &Entry) -> usize { 8 + row.0.len() + row.1.len() }
+fn child_size(child: &Root) -> usize { 57 + child.first.len() + child.last.len() }
+
+/// Deterministic recursive byte-balanced packing. All item sizes are bounded
+/// before entry; each split minimizes the encoded-byte imbalance (lower index
+/// wins a tie). This preserves row order rather than sorting whole query output.
+fn partition(sizes: &[usize]) -> PageResult<Vec<(usize, usize)>> {
+    let mut prefix = Vec::with_capacity(sizes.len() + 1);
+    prefix.push(0usize);
+    for size in sizes {
+        prefix.push(prefix.last().unwrap().checked_add(*size).ok_or_else(|| fail("partition size overflow"))?);
+    }
+    fn visit(prefix: &[usize], lo: usize, hi: usize, groups: &mut Vec<(usize, usize)>) {
+        if hi == lo { return; }
+        if hi - lo == 1 || HEADER_BYTES + prefix[hi] - prefix[lo] <= PAGE_TARGET_BYTES {
+            groups.push((lo, hi));
+            return;
+        }
+        let total = prefix[hi] - prefix[lo];
+        let target = prefix[lo] + total / 2;
+        let mut cut = prefix[lo + 1..hi].partition_point(|x| *x < target) + lo + 1;
+        if cut == hi { cut = hi - 1; }
+        if cut > lo + 1 {
+            let current = (prefix[cut] - prefix[lo]).abs_diff(prefix[hi] - prefix[cut]);
+            let previous = (prefix[cut - 1] - prefix[lo]).abs_diff(prefix[hi] - prefix[cut - 1]);
+            if previous <= current { cut -= 1; }
+        }
+        visit(prefix, lo, cut, groups);
+        visit(prefix, cut, hi, groups);
+    }
+    let mut groups = Vec::new();
+    visit(&prefix, 0, sizes.len(), &mut groups);
+    Ok(groups)
+}
+
+#[derive(Default)]
+struct EditState {
+    // Only changed nodes in this call enter this set. A marker survives a
+    // temporarily unary parent until an ancestor merge provides a neighbour.
+    underfull: BTreeSet<u64>,
+}
+
+fn write<I: PageIo + ?Sized>(io: &mut I, id: u64, page: Page, state: &mut EditState) -> PageResult<Root> {
+    let (raw, root) = encode(id, &page)?;
+    let underfull = raw.len() < UNDERFULL_BYTES
+        || matches!(&page, Page::Branch { children, .. } if children.len() == 1);
+    if underfull { state.underfull.insert(id); }
+    else { state.underfull.remove(&id); }
+    io.put(id, raw)?;
+    Ok(root)
+}
+
+fn retire<I: PageIo + ?Sized>(io: &mut I, id: u64, state: &mut EditState) -> PageResult<()> {
+    io.retire(id)?;
+    state.underfull.remove(&id);
+    Ok(())
+}
+
+fn next_id<I: PageIo + ?Sized>(io: &mut I, old: Option<u64>, i: usize) -> PageResult<u64> {
+    if i == 0 {
+        if let Some(id) = old { return Ok(id); }
+    }
+    let id = io.allocate()?;
+    if id == 0 || old == Some(id) { return Err(fail("allocator returned a non-fresh ID")); }
+    Ok(id)
+}
+
+fn write_leaves<I: PageIo + ?Sized>(io: &mut I, old: Option<u64>, rows: Vec<Entry>, state: &mut EditState) -> PageResult<Vec<Root>> {
+    if rows.is_empty() {
+        if let Some(id) = old { retire(io, id, state)?; }
+        return Ok(Vec::new());
+    }
+    let groups = partition(&rows.iter().map(row_size).collect::<Vec<_>>())?;
+    let mut roots = Vec::with_capacity(groups.len());
+    let mut rows = rows.into_iter();
+    for (i, (lo, hi)) in groups.into_iter().enumerate() {
+        let id = next_id(io, old, i)?;
+        roots.push(write(io, id, Page::Leaf(rows.by_ref().take(hi - lo).collect()), state)?);
+    }
+    Ok(roots)
+}
+
+fn write_branches<I: PageIo + ?Sized>(io: &mut I, old: Option<u64>, height: u8, children: Vec<Root>, state: &mut EditState) -> PageResult<Vec<Root>> {
+    if children.is_empty() {
+        if let Some(id) = old { retire(io, id, state)?; }
+        return Ok(Vec::new());
+    }
+    let groups = partition(&children.iter().map(child_size).collect::<Vec<_>>())?;
+    let mut roots = Vec::with_capacity(groups.len());
+    let mut children = children.into_iter();
+    for (i, (lo, hi)) in groups.into_iter().enumerate() {
+        let id = next_id(io, old, i)?;
+        roots.push(write(io, id, Page::Branch { height, children: children.by_ref().take(hi - lo).collect() }, state)?);
+    }
+    Ok(roots)
+}
+
+/// Leave headroom after merging to avoid merge/split ping-pong near the target.
+/// Prefer one or two pages. Repairing descendant boundaries can enlarge branch
+/// fences; only that case may need additional local splits of this same pair.
+/// An oversized singleton leaf is indivisible, not an underflow failure.
+fn pair_groups(sizes: &[usize], leaf: bool) -> PageResult<Vec<(usize, usize)>> {
+    if sizes.is_empty() { return Err(fail("cannot balance an empty pair")); }
+    let total = sizes.iter().try_fold(0usize, |sum, size| sum.checked_add(*size))
+        .ok_or_else(|| fail("pair size overflow"))?;
+    let cannot_split = if leaf { sizes.len() < 2 } else { sizes.len() < 4 };
+    if HEADER_BYTES + total <= MERGE_BYTES || (cannot_split && HEADER_BYTES + total <= PAGE_TARGET_BYTES) {
+        return Ok(vec![(0, sizes.len())]);
+    }
+    let mut left = 0usize;
+    let mut best: Option<(usize, usize)> = None;
+    for cut in 1..sizes.len() {
+        left += sizes[cut - 1];
+        let left_size = HEADER_BYTES + left;
+        let right_size = HEADER_BYTES + total - left;
+        let left_ok = left_size <= PAGE_TARGET_BYTES
+            || (leaf && cut == 1 && left_size <= MAX_PAGE_BYTES);
+        let right_ok = right_size <= PAGE_TARGET_BYTES
+            || (leaf && cut + 1 == sizes.len() && right_size <= MAX_PAGE_BYTES);
+        // Under the key envelope, a branch with three references always fits
+        // one page. Thus a necessary branch split can give both sides >= 2.
+        if !left_ok || !right_ok || (!leaf && (cut < 2 || sizes.len() - cut < 2)) { continue; }
+        let difference = left_size.abs_diff(right_size);
+        if best.is_none_or(|(_, prior)| difference < prior) { best = Some((cut, difference)); }
+    }
+    if let Some((cut, _)) = best { return Ok(vec![(0, cut), (cut, sizes.len())]); }
+    if leaf { return Err(fail("no legal two-page leaf balance")); }
+    partition(sizes)
+}
+
+fn balance_pair<I: PageIo + ?Sized>(
+    io: &mut I, left: &Root, right: &Root, state: &mut EditState,
+) -> PageResult<Vec<Root>> {
+    if left.height != right.height || left.last >= right.first || left.id == right.id {
+        return Err(fail("invalid sibling pair"));
+    }
+    let left_page = load(io, left)?;
+    let right_page = load(io, right)?;
+    let pages = match (left_page, right_page) {
+        (Page::Leaf(mut a), Page::Leaf(b)) => {
+            let old_cut = a.len();
+            a.extend(b);
+            let groups = pair_groups(&a.iter().map(row_size).collect::<Vec<_>>(), true)?;
+            if groups.len() == 2 && groups[0].1 == old_cut {
+                return Ok(vec![left.clone(), right.clone()]);
+            }
+            let mut rows = a.into_iter();
+            groups.into_iter().map(|(lo, hi)| Page::Leaf(rows.by_ref().take(hi - lo).collect())).collect::<Vec<_>>()
+        }
+        (Page::Branch { height, children: mut a }, Page::Branch { children: b, .. }) => {
+            let old_cut = a.len();
+            a.extend(b);
+            // A changed unary descendant may only now have a sibling. Repair
+            // this call's marked descendants, not every descendant in the map.
+            let (a, descendants_changed) = rebalance_children(io, a, state)?;
+            let groups = pair_groups(&a.iter().map(child_size).collect::<Vec<_>>(), false)?;
+            if groups.len() == 2 && groups[0].1 == old_cut && !descendants_changed {
+                // The concatenated entries are unchanged, so this cut is full
+                // page equality, including every descendant digest.
+                return Ok(vec![left.clone(), right.clone()]);
+            }
+            let mut children = a.into_iter();
+            groups.into_iter().map(|(lo, hi)| Page::Branch {
+                height, children: children.by_ref().take(hi - lo).collect(),
+            }).collect::<Vec<_>>()
+        }
+        _ => return Err(fail("sibling page kinds differ")),
+    };
+    let mut roots = Vec::with_capacity(pages.len());
+    for (i, page) in pages.into_iter().enumerate() {
+        let id = match i { 0 => left.id, 1 => right.id, _ => next_id(io, None, i)? };
+        roots.push(write(io, id, page, state)?);
+    }
+    if roots.len() == 1 {
+        retire(io, right.id, state)?;
+    }
+    Ok(roots)
+}
+
+/// Work is confined to changed underflows and adjacent siblings at the touched
+/// parent. Each merge decreases its child count. A redistribution is
+/// settled once per invocation, preventing ping-pong for indivisible entries.
+/// Descendant recursion only follows this call's unresolved underflow markers.
+fn rebalance_children<I: PageIo + ?Sized>(
+    io: &mut I, mut children: Vec<Root>, state: &mut EditState,
+) -> PageResult<(Vec<Root>, bool)> {
+    let mut changed = false;
+    let mut settled = BTreeSet::new();
+    let mut at = 0;
+    while at < children.len() && children.len() > 1 {
+        if !state.underfull.contains(&children[at].id) || settled.contains(&children[at].id) {
+            at += 1;
+            continue;
+        }
+        let pair = if at + 1 < children.len() { at } else { at - 1 };
+        let next = balance_pair(io, &children[pair], &children[pair + 1], state)?;
+        let same = next.len() == 2 && next[0] == children[pair] && next[1] == children[pair + 1];
+        if next.len() >= 2 {
+            settled.extend(next.iter().map(|root| root.id));
+        } else {
+            settled.remove(&next[0].id);
+        }
+        changed |= !same;
+        children.splice(pair..pair + 2, next);
+        at = pair;
+    }
+    Ok((children, changed))
+}
+
+fn edit_leaf(rows: Vec<Entry>, changes: &[Change]) -> PageResult<Vec<Entry>> {
+    let mut output = Vec::with_capacity(rows.len() + changes.len());
+    let mut rows = rows.into_iter().peekable();
+    for change in changes {
+        while rows.peek().is_some_and(|row| row.0 < change.key) { output.push(rows.next().unwrap()); }
+        let present = if rows.peek().is_some_and(|row| row.0 == change.key) { rows.next().map(|row| row.1) } else { None };
+        if present.as_ref() != change.expected.as_ref() {
+            return Err(fail("exact edit preimage or absence mismatch"));
+        }
+        if let Some(value) = &change.new { output.push((change.key.clone(), value.clone())); }
+    }
+    output.extend(rows);
+    Ok(output)
+}
+
+fn edit_node<I: PageIo + ?Sized>(io: &mut I, root: &Root, changes: &[Change], state: &mut EditState) -> PageResult<Vec<Root>> {
+    let page = load(io, root)?;
+    match page {
+        Page::Leaf(rows) => {
+            // Even a no-op authenticates all supplied exact preimages.
+            let no_op = changes.iter().all(|change| change.expected == change.new);
+            let replacement = edit_leaf(rows, changes)?;
+            if no_op { return Ok(vec![root.clone()]); }
+            write_leaves(io, Some(root.id), replacement, state)
+        }
+        Page::Branch { height, children } => {
+            let mut replacement = Vec::with_capacity(children.len());
+            let mut start = 0;
+            for (i, child) in children.iter().enumerate() {
+                // Route gaps to the preceding child; outer insertions go to the
+                // first/last child. New fences remain disjoint from neighbours.
+                let end = if i + 1 == children.len() { changes.len() } else {
+                    start + changes[start..].partition_point(|change| change.key < children[i + 1].first)
+                };
+                if start == end { replacement.push(child.clone()); }
+                else { replacement.extend(edit_node(io, child, &changes[start..end], state)?); }
+                start = end;
+            }
+            if replacement == children { return Ok(vec![root.clone()]); }
+            let (replacement, _) = rebalance_children(io, replacement, state)?;
+            write_branches(io, Some(root.id), height, replacement, state)
+        }
+    }
+}
+
+/// Grouped edits route each affected leaf together. Changed underfull pages are
+/// locally merged or redistributed with an adjacent sibling; this call's unary
+/// descendant debt propagates until a sibling is available. The root's unary
+/// chain collapses. This is not global compaction or a strict leaf fill promise:
+/// indivisible values can leave a legal, unavoidably uneven sibling pair.
+/// The caller discards all staged state if any preimage/IO/limit check fails.
+pub fn edit<I: PageIo + ?Sized>(io: &mut I, root: Option<&Root>, changes: &[Change]) -> PageResult<Option<Root>> {
+    for (i, change) in changes.iter().enumerate() {
+        check_key(&change.key)?;
+        if let Some(value) = &change.expected { check_value(value)?; }
+        if let Some(value) = &change.new { check_value(value)?; }
+        if i > 0 && changes[i - 1].key >= change.key { return Err(fail("changes must have unique, strictly ordered keys")); }
+    }
+    if changes.is_empty() {
+        if let Some(root) = root { load(io, root)?; }
+        return Ok(root.cloned());
+    }
+    let mut state = EditState::default();
+    let mut roots = match root {
+        Some(root) => edit_node(io, root, changes, &mut state)?,
+        None => write_leaves(io, None, edit_leaf(Vec::new(), changes)?, &mut state)?,
+    };
+    if roots.is_empty() { return Ok(None); }
+    while roots.len() > 1 {
+        let height = roots[0].height.checked_add(1).ok_or_else(|| fail("height overflow"))?;
+        if height > MAX_HEIGHT { return Err(fail("map height exceeds prototype limit")); }
+        roots = write_branches(io, None, height, roots, &mut state)?;
+    }
+    let mut root = roots.pop().unwrap();
+    loop {
+        match load(io, &root)? {
+            Page::Branch { children, .. } if children.len() == 1 => {
+                let child = children.into_iter().next().unwrap();
+                // Authenticate the promoted child's full body before retiring
+                // its parent, including when several unary levels collapse.
+                load(io, &child)?;
+                retire(io, root.id, &mut state)?;
+                root = child;
+            }
+            _ => break,
+        }
+    }
+    Ok(Some(root))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[derive(Clone, Default)]
+    struct Memory { next: u64, pages: BTreeMap<u64, Vec<u8>> }
+    impl PageIo for Memory {
+        fn get(&mut self, id: u64) -> PageResult<Vec<u8>> { self.pages.get(&id).cloned().ok_or_else(|| fail("missing page")) }
+        fn allocate(&mut self) -> PageResult<u64> { self.next += 1; Ok(self.next) }
+        fn put(&mut self, id: u64, raw: Vec<u8>) -> PageResult<()> { self.pages.insert(id, raw); Ok(()) }
+        fn retire(&mut self, id: u64) -> PageResult<()> { self.pages.remove(&id).ok_or_else(|| fail("retire absent page"))?; Ok(()) }
+    }
+    fn key(i: u32) -> Vec<u8> { i.to_be_bytes().to_vec() }
+    fn changes(start: u32, end: u32) -> Vec<Change> {
+        (start..end).map(|i| Change { key: key(i), expected: None, new: Some(vec![i as u8; 256]) }).collect()
+    }
+
+    #[test]
+    fn ordered_edit_seek_scan_and_collapse() {
+        let mut io = Memory::default();
+        let initial = changes(1, 4097);
+        let root = edit(&mut io, None, &initial).unwrap().unwrap();
+        assert!(root.height > 0);
+        assert_eq!(root.count, 4096);
+        let predecessor = io.clone();
+        let extra = Change { key: key(0), expected: None, new: Some(vec![9]) };
+        let next = edit(&mut io, Some(&root), &[extra]).unwrap().unwrap();
+        assert_eq!(get(&mut predecessor.clone(), Some(&root), &key(0)).unwrap(), None);
+        assert_eq!(seek(&mut io, Some(&next), Some(&key(100)), false, true).unwrap().unwrap().0, key(101));
+        assert_eq!(seek(&mut io, Some(&next), Some(&key(100)), true, true).unwrap().unwrap().0, key(99));
+        let page = scan(&mut io, Some(&next), Some(&key(80)), Some(&key(90)), Some(&key(84)), 3).unwrap();
+        assert_eq!(page.iter().map(|row| row.0.clone()).collect::<Vec<_>>(), vec![key(85), key(86), key(87)]);
+        let remove: Vec<Change> = initial.iter().map(|c| Change { key: c.key.clone(), expected: c.new.clone(), new: None }).collect();
+        let one = edit(&mut io, Some(&next), &remove).unwrap().unwrap();
+        assert_eq!((one.count, one.height), (1, 0));
+        assert_eq!(io.pages.len(), 1);
+        assert_eq!(edit(&mut io, Some(&one), &[Change { key: key(0), expected: Some(vec![9]), new: None }]).unwrap(), None);
+        assert!(io.pages.is_empty());
+    }
+
+    #[test]
+    fn rejects_corruption_and_wrong_preimages() {
+        let mut io = Memory::default();
+        let root = edit(&mut io, None, &changes(1, 1025)).unwrap().unwrap();
+        let wrong = Change { key: key(1), expected: Some(vec![0]), new: None };
+        assert!(edit(&mut io.clone(), Some(&root), &[wrong]).is_err());
+        let absent = Change { key: key(1), expected: None, new: Some(vec![0]) };
+        assert!(edit(&mut io.clone(), Some(&root), &[absent]).is_err());
+        let mut broken = io.clone();
+        broken.pages.get_mut(&root.id).unwrap().push(1);
+        assert!(get(&mut broken, Some(&root), &key(0)).is_err());
+        let mut page = load(&mut io, &root).unwrap();
+        if let Page::Branch { children, .. } = &mut page { children[0].count += 1; }
+        let (raw, dishonest) = encode(root.id, &page).unwrap();
+        io.pages.insert(root.id, raw);
+        assert!(get(&mut io, Some(&dishonest), &key(1)).is_err());
+    }
+
+    #[test]
+    fn resource_bounds_and_exact_no_op() {
+        let mut io = Memory::default();
+        let row = Change { key: vec![1], expected: None, new: Some(vec![7; MAX_VALUE_BYTES]) };
+        let root = edit(&mut io, None, &[row.clone()]).unwrap().unwrap();
+        let saved = io.pages.clone();
+        let no_op = Change { expected: row.new.clone(), ..row.clone() };
+        assert_eq!(edit(&mut io, Some(&root), &[no_op]).unwrap(), Some(root.clone()));
+        assert_eq!(io.pages, saved);
+        let too_large = Change { key: vec![0; MAX_KEY_BYTES + 1], expected: None, new: Some(vec![]) };
+        assert!(edit(&mut io, None, &[too_large]).is_err());
+        assert!(scan(&mut io, Some(&root), None, None, None, MAX_SCAN_ROWS + 1).is_err());
+        let duplicate = vec![row.clone(), row];
+        assert!(edit(&mut io, None, &duplicate).is_err());
+    }
+
+    #[test]
+    fn empty_bytes_are_not_absence_and_malformed_bytes_do_not_decode() {
+        let mut io = Memory::default();
+        let root = edit(&mut io, None, &[Change { key: vec![], expected: None, new: Some(vec![]) }]).unwrap().unwrap();
+        assert_eq!(get(&mut io, Some(&root), &[]).unwrap(), Some(vec![]));
+        assert_eq!(seek(&mut io, Some(&root), Some(&[]), false, true).unwrap(), None);
+        let absent = Change { key: vec![], expected: None, new: None };
+        assert!(edit(&mut io, Some(&root), &[absent]).is_err());
+        let mut raw = io.pages[&root.id].clone();
+        raw.push(0);
+        let mut dishonest = root;
+        dishonest.digest = digest(&raw);
+        io.pages.insert(dishonest.id, raw);
+        assert!(get(&mut io, Some(&dishonest), &[]).is_err());
+    }
+
+    fn test_leaf(io: &mut Memory, state: &mut EditState, rows: Vec<Entry>) -> Root {
+        let id = io.allocate().unwrap();
+        write(io, id, Page::Leaf(rows), state).unwrap()
+    }
+
+    fn test_branch(io: &mut Memory, state: &mut EditState, children: Vec<Root>) -> Root {
+        let height = children[0].height + 1;
+        let id = io.allocate().unwrap();
+        write(io, id, Page::Branch { height, children }, state).unwrap()
+    }
+
+    fn no_unary_branches(io: &mut Memory, root: &Root) {
+        if let Page::Branch { children, .. } = load(io, root).unwrap() {
+            assert!(children.len() >= 2);
+            for child in children { no_unary_branches(io, &child); }
+        }
+    }
+
+    #[test]
+    fn local_leaf_balance_preserves_ids_and_merge_headroom() {
+        let mut io = Memory::default();
+        let mut state = EditState::default();
+        let entries = |start, end| (start..end).map(|i| (key(i), vec![i as u8; 256])).collect();
+        let left = test_leaf(&mut io, &mut state, entries(1, 51));
+        let right = test_leaf(&mut io, &mut state, entries(51, 101));
+        let root = test_branch(&mut io, &mut state, vec![left.clone(), right.clone()]);
+        let predecessor = io.clone();
+        let remove: Vec<_> = (1..46).map(|i| Change {
+            key: key(i), expected: Some(vec![i as u8; 256]), new: None,
+        }).collect();
+        let next = edit(&mut io, Some(&root), &remove).unwrap().unwrap();
+        assert_eq!(next.count, 55);
+        assert_eq!(next.height, 1); // Fits one page, but leaves no merge headroom.
+        let Page::Branch { children, .. } = load(&mut io, &next).unwrap() else { panic!("expected branch") };
+        assert_eq!(children.iter().map(|child| child.id).collect::<Vec<_>>(), vec![left.id, right.id]);
+        assert!(children.iter().all(|child| child.count >= 27));
+        assert_eq!(scan(&mut predecessor.clone(), Some(&root), None, None, None, 101).unwrap().len(), 100);
+        assert_eq!(scan(&mut io, Some(&next), None, None, None, 56).unwrap().len(), 55);
+    }
+
+    #[test]
+    fn underflow_follows_a_unary_parent_until_siblings_exist() {
+        let mut io = Memory::default();
+        let mut state = EditState::default();
+        let mut leaves = Vec::new();
+        for i in 1..9 { leaves.push(test_leaf(&mut io, &mut state, vec![(key(i), vec![i as u8])])); }
+        let mut branches = Vec::new();
+        for pair in leaves.chunks(2) { branches.push(test_branch(&mut io, &mut state, pair.to_vec())); }
+        let left = test_branch(&mut io, &mut state, branches[..2].to_vec());
+        let right = test_branch(&mut io, &mut state, branches[2..].to_vec());
+        let root = test_branch(&mut io, &mut state, vec![left, right]);
+        let remove: Vec<_> = (2..5).map(|i| Change {
+            key: key(i), expected: Some(vec![i as u8]), new: None,
+        }).collect();
+        let next = edit(&mut io, Some(&root), &remove).unwrap().unwrap();
+        no_unary_branches(&mut io, &next);
+        assert_eq!(next.count, 5);
+        let rows = scan(&mut io, Some(&next), None, None, None, 10).unwrap();
+        assert_eq!(rows.iter().map(|row| row.0.clone()).collect::<Vec<_>>(), vec![key(1), key(5), key(6), key(7), key(8)]);
+    }
+
+    #[test]
+    fn repaired_branch_fence_growth_can_split_locally() {
+        let sizes = vec![57 + 2 * MAX_KEY_BYTES; 10];
+        let groups = pair_groups(&sizes, false).unwrap();
+        assert!(groups.len() > 2);
+        assert_eq!(groups.first().unwrap().0, 0);
+        assert_eq!(groups.last().unwrap().1, sizes.len());
+        for (lo, hi) in groups {
+            assert!(hi - lo >= 2);
+            assert!(HEADER_BYTES + sizes[lo..hi].iter().sum::<usize>() <= PAGE_TARGET_BYTES);
+        }
+    }
+}
