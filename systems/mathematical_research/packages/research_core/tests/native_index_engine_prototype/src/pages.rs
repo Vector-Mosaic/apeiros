@@ -348,6 +348,90 @@ pub fn get<I: PageIo + ?Sized>(io: &mut I, root: Option<&Root>, key: &[u8]) -> P
     }
 }
 
+fn visit_keys_page<I: PageIo + ?Sized, F>(
+    io: &mut I,
+    root: &Root,
+    keys: &[&[u8]],
+    visit: &mut F,
+) -> PageResult<()>
+where
+    F: FnMut(&[u8], Option<&[u8]>) -> PageResult<()>,
+{
+    match load(io, root)? {
+        Page::Leaf(rows) => {
+            let mut at = 0;
+            for key in keys {
+                while at < rows.len() && rows[at].0.as_slice() < *key {
+                    at += 1;
+                }
+                let value = rows
+                    .get(at)
+                    .filter(|row| row.0.as_slice() == *key)
+                    .map(|row| row.1.as_slice());
+                visit(key, value)?;
+            }
+        }
+        Page::Branch { children, .. } => {
+            let mut start = 0;
+            for child in &children {
+                // The authenticated parent's disjoint fences prove these gaps;
+                // no child body is needed for a key outside its complete range.
+                let first =
+                    start + keys[start..].partition_point(|key| *key < child.first.as_slice());
+                for key in &keys[start..first] {
+                    visit(key, None)?;
+                }
+                let end =
+                    first + keys[first..].partition_point(|key| *key <= child.last.as_slice());
+                if first < end {
+                    visit_keys_page(io, child, &keys[first..end], visit)?;
+                }
+                start = end;
+                if start == keys.len() {
+                    break;
+                }
+            }
+            for key in &keys[start..] {
+                visit(key, None)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Exact selected-key traversal in strictly increasing order, including misses.
+/// All keys are checked before any read or callback. Each selected page is
+/// authenticated once; even all-miss selections load the root. Empty selections
+/// perform no reads. Callback bytes are borrowed only for that invocation, and
+/// an error stops traversal after any callbacks already delivered.
+pub fn visit_keys<I: PageIo + ?Sized, F>(
+    io: &mut I,
+    root: Option<&Root>,
+    keys: &[&[u8]],
+    visit: &mut F,
+) -> PageResult<()>
+where
+    F: FnMut(&[u8], Option<&[u8]>) -> PageResult<()>,
+{
+    for (i, key) in keys.iter().enumerate() {
+        check_key(key)?;
+        if i > 0 && keys[i - 1] >= *key {
+            return Err(fail("selected keys must be unique and strictly ordered"));
+        }
+    }
+    if keys.is_empty() {
+        return Ok(());
+    }
+    if let Some(root) = root {
+        visit_keys_page(io, root, keys, visit)?;
+    } else {
+        for key in keys {
+            visit(key, None)?;
+        }
+    }
+    Ok(())
+}
+
 /// Lower-bound seek, or upper-bound seek when `reverse`; `strict` excludes an
 /// equal bound. A missing bound seeks the first/last entry. No whole-map sort.
 pub fn seek<I: PageIo + ?Sized>(
@@ -870,6 +954,203 @@ mod tests {
         let height = children[0].height + 1;
         let id = io.allocate().unwrap();
         write(io, id, Page::Branch { height, children }, state).unwrap()
+    }
+
+    struct ReadTrace {
+        io: Memory,
+        ids: Vec<u64>,
+    }
+    impl PageIo for ReadTrace {
+        fn get(&mut self, id: u64) -> PageResult<Vec<u8>> {
+            self.ids.push(id);
+            self.io.get(id)
+        }
+        fn allocate(&mut self) -> PageResult<u64> {
+            Err(fail("unexpected allocation during read"))
+        }
+        fn put(&mut self, _: u64, _: Vec<u8>) -> PageResult<()> {
+            Err(fail("unexpected write during read"))
+        }
+        fn retire(&mut self, _: u64) -> PageResult<()> {
+            Err(fail("unexpected retirement during read"))
+        }
+    }
+
+    #[test]
+    fn selected_keys_share_authenticated_paths_and_deliver_ordered_misses() {
+        let mut io = Memory::default();
+        let mut state = EditState::default();
+        let a = test_leaf(
+            &mut io,
+            &mut state,
+            vec![(key(10), vec![]), (key(12), vec![12])],
+        );
+        let b = test_leaf(
+            &mut io,
+            &mut state,
+            vec![(key(20), vec![20]), (key(22), vec![22])],
+        );
+        let c = test_leaf(
+            &mut io,
+            &mut state,
+            vec![(key(40), vec![40]), (key(42), vec![42])],
+        );
+        let d = test_leaf(
+            &mut io,
+            &mut state,
+            vec![(key(50), vec![50]), (key(52), vec![52])],
+        );
+        let left = test_branch(&mut io, &mut state, vec![a.clone(), b.clone()]);
+        let right = test_branch(&mut io, &mut state, vec![c.clone(), d.clone()]);
+        let root = test_branch(&mut io, &mut state, vec![left.clone(), right.clone()]);
+        // This unselected body is deliberately unreadable; its authenticated
+        // summary still proves the surrounding parent gaps.
+        io.pages.get_mut(&d.id).unwrap().push(1);
+        let mut trace = ReadTrace {
+            io,
+            ids: Vec::new(),
+        };
+        let selected: Vec<_> = [0, 10, 11, 12, 18, 20, 22, 30, 40, 42, 45, 60]
+            .into_iter()
+            .map(key)
+            .collect();
+        let keys: Vec<_> = selected.iter().map(Vec::as_slice).collect();
+        let mut observed = Vec::new();
+        visit_keys(&mut trace, Some(&root), &keys, &mut |key, value| {
+            observed.push((key.to_vec(), value.map(<[u8]>::to_vec)));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            observed,
+            vec![
+                (key(0), None),
+                (key(10), Some(vec![])),
+                (key(11), None),
+                (key(12), Some(vec![12])),
+                (key(18), None),
+                (key(20), Some(vec![20])),
+                (key(22), Some(vec![22])),
+                (key(30), None),
+                (key(40), Some(vec![40])),
+                (key(42), Some(vec![42])),
+                (key(45), None),
+                (key(60), None),
+            ]
+        );
+        assert_eq!(
+            trace.ids,
+            vec![root.id, left.id, a.id, b.id, right.id, c.id]
+        );
+
+        trace.ids.clear();
+        observed.clear();
+        let misses = [key(0), key(30), key(60)];
+        let keys: Vec<_> = misses.iter().map(Vec::as_slice).collect();
+        visit_keys(&mut trace, Some(&root), &keys, &mut |key, value| {
+            observed.push((key.to_vec(), value.map(<[u8]>::to_vec)));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            observed,
+            vec![(key(0), None), (key(30), None), (key(60), None)]
+        );
+        assert_eq!(trace.ids, vec![root.id]);
+    }
+
+    #[test]
+    fn selected_keys_validate_before_reads_and_empty_selection_reads_nothing() {
+        let mut io = Memory::default();
+        let mut state = EditState::default();
+        let root = test_leaf(&mut io, &mut state, vec![(key(1), vec![1])]);
+        let mut trace = ReadTrace {
+            io,
+            ids: Vec::new(),
+        };
+        for selected in [
+            vec![key(1), key(1)],
+            vec![key(2), key(1)],
+            vec![key(1), vec![255; MAX_KEY_BYTES + 1]],
+        ] {
+            let keys: Vec<_> = selected.iter().map(Vec::as_slice).collect();
+            let mut called = false;
+            assert!(
+                visit_keys(&mut trace, Some(&root), &keys, &mut |_, _| {
+                    called = true;
+                    Ok(())
+                })
+                .is_err()
+            );
+            assert!(!called);
+            assert!(trace.ids.is_empty());
+        }
+        trace.io.pages.clear();
+        visit_keys(&mut trace, Some(&root), &[], &mut |_, _| {
+            panic!("empty selection callback")
+        })
+        .unwrap();
+        assert!(trace.ids.is_empty());
+        let keys = [key(1), key(2)];
+        let mut absent = Vec::new();
+        visit_keys(
+            &mut trace,
+            None,
+            &[&keys[0], &keys[1]],
+            &mut |key, value| {
+                assert!(value.is_none());
+                absent.push(key.to_vec());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(absent, keys);
+        assert!(trace.ids.is_empty());
+    }
+
+    #[test]
+    fn selected_keys_reject_corruption_and_propagate_callback_failure() {
+        let mut io = Memory::default();
+        let mut state = EditState::default();
+        let left = test_leaf(&mut io, &mut state, vec![(key(10), vec![10])]);
+        let right = test_leaf(&mut io, &mut state, vec![(key(20), vec![20])]);
+        let root = test_branch(&mut io, &mut state, vec![left.clone(), right]);
+        for (damaged_id, selected) in [(root.id, key(0)), (left.id, key(10))] {
+            let mut trace = ReadTrace {
+                io: io.clone(),
+                ids: Vec::new(),
+            };
+            trace.io.pages.get_mut(&damaged_id).unwrap().push(1);
+            let mut called = false;
+            assert!(
+                visit_keys(&mut trace, Some(&root), &[&selected], &mut |_, _| {
+                    called = true;
+                    Ok(())
+                })
+                .is_err()
+            );
+            assert!(!called);
+            assert_eq!(trace.ids.last(), Some(&damaged_id));
+        }
+        let mut trace = ReadTrace {
+            io,
+            ids: Vec::new(),
+        };
+        let selected = [key(10), key(20)];
+        let mut called = 0;
+        let error = visit_keys(
+            &mut trace,
+            Some(&root),
+            &[&selected[0], &selected[1]],
+            &mut |_, _| {
+                called += 1;
+                Err("callback stopped".into())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error, "callback stopped");
+        assert_eq!(called, 1);
+        assert_eq!(trace.ids, vec![root.id, left.id]);
     }
 
     fn no_unary_branches(io: &mut Memory, root: &Root) {

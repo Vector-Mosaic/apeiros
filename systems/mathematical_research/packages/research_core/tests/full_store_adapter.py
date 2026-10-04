@@ -18,7 +18,7 @@ in-process fixture ledger is not a crash-durable production request journal.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
@@ -137,12 +137,14 @@ class MissionStoreAdapter:
     """
 
     def __init__(self, interface, *, executive_epoch_id, root_thread_id,
-                 acknowledgment_hook=None):
+                 acknowledgment_hook=None, native_work_scope=None, measurement_observer=None):
         self.interface = interface
         self.store = interface._store
         self.epoch = executive_epoch_id
         self.root_thread_id = root_thread_id
         self.acknowledgment_hook = acknowledgment_hook
+        self.native_work_scope = native_work_scope
+        self.measurement_observer = measurement_observer
         self._lock = threading.Lock()
         self._requests = {}
         self._futures = {}
@@ -255,8 +257,10 @@ class MissionStoreAdapter:
         result = None
         phase = "owner_call"
         failure = {"phase": 0, "error_class": 0, "source_owner": 0, "source_line": 0, "sqlite_errorcode": 0}
+        native_work = None
         try:
-            with capture_operation_timing() as timing:
+            with (capture_operation_timing() as timing,
+                  self.native_work_scope() if self.native_work_scope else nullcontext() as native_work):
                 payload = json.loads(operation.payload)
                 if payload["operation"] == "capture_native_material":
                     value = payload["value"]
@@ -308,9 +312,19 @@ class MissionStoreAdapter:
                 "writer_thread_cpu_seconds": time.thread_time() - cpu,
                 "outcome_projection_wall_seconds": finished - returned,
                 "owner_acknowledged": int(owner_returned),
+                "outcome_committed": int(outcome.state == COMMITTED),
                 "owner_stage_timings": timing.snapshot(),
+                "native_writer_work": native_work.snapshot() if native_work is not None else {},
                 "failure": failure,
             }
+            measurement = self._measurements[operation.operation_id]
+        if self.measurement_observer is not None:
+            try:
+                # Checkpoint I/O follows the owner timer, but is part of offered
+                # burst wall time. Failure does not replace the operation result.
+                self.measurement_observer(operation.case, measurement)
+            except Exception as error:
+                self._remember_error(operation.operation_id, error)
         return outcome
 
     def _committed(self, operation, commit, *, result=None):

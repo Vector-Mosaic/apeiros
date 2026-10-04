@@ -14,12 +14,13 @@ source audit compares its full history rather than inferring it from endpoints.
 """
 from __future__ import annotations
 
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import replace
 from functools import lru_cache
 from itertools import islice
 from pathlib import Path
+import re
 import sqlite3
 from tempfile import TemporaryDirectory
 from typing import Mapping
@@ -107,13 +108,72 @@ def _has_profile(connection):
     ).fetchone() is not None
 
 
+class NativeStoreWork:
+    """One save's writer-connection counters, not proof of its durable outcome.
+
+    Native totals and peaks live for the connection lifetime. The six-save
+    adapter owns one command/writer per request; a different writer is reported
+    as incomplete measurement, never combined with an inclusive snapshot. No
+    source data, connection identity or error text leaves this collector.
+    """
+    def __init__(self):
+        self.bridge = None
+        self.values = {}
+
+    def begin_apply(self, bridge):
+        if self.bridge is None:
+            self.bridge = bridge
+            self.values = {"apply_calls": 0, "successful_finalizations": 0,
+                           "stats_snapshots": 0, "observation_errors": 0, "counters": {}}
+        if self.bridge is not bridge or self.values["stats_snapshots"]:
+            self.values["observation_errors"] += 1
+            return
+        self.values["apply_calls"] += 1
+
+    def finalized(self, bridge):
+        if self.bridge is bridge:
+            self.values["successful_finalizations"] += 1
+
+    def closing_connection(self, connection):
+        if (self.bridge is None or self.bridge.connection is not connection
+                or self.values["stats_snapshots"]):
+            return
+        # Called only by the actual connection owner after COMMIT/ROLLBACK and
+        # post-finalize checks, before close. Reading stats is inside owner cost.
+        self.values["stats_snapshots"] = 1
+        try:
+            value = self.bridge.stats()
+            if (type(value) is not dict or set(value) != {"counters", "staged"}
+                    or type(value["staged"]) is not bool or type(value["counters"]) is not dict
+                    or len(value["counters"]) > 128
+                    or any(type(key) is not str or re.fullmatch(r"[a-z][a-z0-9_]{0,99}", key) is None
+                           or type(number) is not int or not 0 <= number <= 2**64 - 1
+                           for key, number in value["counters"].items())):
+                raise ValueError("native work snapshot is not bounded numeric counters")
+            self.values.update(counters=dict(value["counters"]), staged=int(value["staged"]),
+                               connection_in_transaction=int(connection.in_transaction))
+        except Exception:
+            # Optional diagnostics must not replace a save's result or failure.
+            self.values["observation_errors"] += 1
+
+    def snapshot(self):
+        return {key: dict(value) if isinstance(value, dict) else value
+                for key, value in self.values.items()}
+
+
 class _StoreNativeIndex(RustOwnerContentIndex):
     """Bind one native delta to the actual compound Store commit, not its generation."""
+
+    def __init__(self, bridge, descriptor, *, work=None):
+        super().__init__(bridge, descriptor)
+        self._work = work
 
     @operation_timing_stage("index_update")
     def apply_delta(self, delta, *, update_lifetime=True):
         if update_lifetime:
             _fail("full Store saves must retain their existing late-finalization boundary")
+        if self._work is not None:
+            self._work.begin_apply(self.bridge)
         metadata = self.connection.execute("SELECT * FROM workspace_metadata WHERE singleton=1").fetchone()
         pending = self.connection.execute("SELECT * FROM project_commit ORDER BY commit_no DESC LIMIT 1").fetchone()
         if (metadata is None or pending is None
@@ -134,7 +194,10 @@ class _StoreNativeIndex(RustOwnerContentIndex):
                 or target != source + 1 or journal is None
                 or journal["owner_content_index_json"] != store_module.canonical_payload(self.descriptor).text):
             _fail("native finalization preceded the exact Store journal/head publication")
-        return super().retire_previous_root(previous)
+        result = super().retire_previous_root(previous)
+        if self._work is not None:
+            self._work.finalized(self.bridge)
+        return result
 
 
 class _TemporalQueryIndex(_StoreNativeIndex):
@@ -192,6 +255,17 @@ class ExperimentalStoreProfile:
         self._original_store_connection = store_module.WorkspaceStore._connection
         self._descriptor_connection = ContextVar("experimental_native_descriptor_connection", default=None)
         self._temporal_query = ContextVar("experimental_native_temporal_query", default=None)
+        self._operation_work = ContextVar("experimental_native_store_work", default=None)
+
+    @contextmanager
+    def capture_work(self):
+        """Optional exact owner-call scope; nested scopes restore their parent."""
+        work = NativeStoreWork()
+        token = self._operation_work.set(work)
+        try:
+            yield work
+        finally:
+            self._operation_work.reset(token)
 
     @contextmanager
     def _descriptor_scope(self, connection):
@@ -408,7 +482,7 @@ class ExperimentalStoreProfile:
             query = self._temporal_query.get()
             if query is not None and query[0] is connection:
                 return _TemporalQueryIndex(self.bridge(connection), dict(descriptor), query[1])
-            return _StoreNativeIndex(self.bridge(connection), dict(descriptor))
+            return _StoreNativeIndex(self.bridge(connection), dict(descriptor), work=self._operation_work.get())
         return self._original_index(connection, profile, descriptor, **kwargs)
 
     def _apply(self, connection, *, descriptor, delta, update_lifetime=True, index=None):
@@ -445,9 +519,18 @@ class ExperimentalStoreProfile:
         self._stack = ExitStack()
         @contextmanager
         def store_connection(store, *args, **kwargs):
+            # Borrowed checkpoint/recovery scopes do not own connection close;
+            # their inner exits must not take a premature cumulative snapshot.
+            borrowed = (store._checkpoint_write_connection.get() is not None
+                        or store._direct_recovery_read_connection.get() is not None)
             with self._original_store_connection(store, *args, **kwargs) as connection:
                 with self._descriptor_scope(connection):
-                    yield connection
+                    try:
+                        yield connection
+                    finally:
+                        work = self._operation_work.get()
+                        if work is not None and not borrowed:
+                            work.closing_connection(connection)
         for owner, name, replacement in (
             (schema, "_connect_workspace", self._connect),
             (store_module, "_connect_workspace", self._connect),
@@ -470,12 +553,15 @@ class ExperimentalStoreProfile:
         stack, self._stack = self._stack, None
         return stack.__exit__(*exc)
 
-    def introduce(self, store, *, lease, command_id, created_at, fault_hook=None, progress=None):
+    def introduce(self, store, *, lease, command_id, created_at, fault_hook=None, progress=None,
+                  scratch_observer=None):
         """Import from an authentic old-schema snapshot, append one atomic cut.
 
         Caller must own this disposable Store and its actual writer lease. The
         retained original source is not modified by this operation. The original
         rows and previous physical index remain byte-for-byte in this database.
+        An optional scratch_observer returns a context manager for the exact
+        history spool; its exit runs before that connection and path are closed.
         """
         if self._stack is None or Path(store.paths.database).resolve() != self.database:
             _fail("introduction requires the exact installed disposable scope")
@@ -506,18 +592,19 @@ class ExperimentalStoreProfile:
                 counts = {}
                 with (TemporaryDirectory(prefix="rhx-temporal-source-", dir=self.database.parent) as scratch,
                       closing(sqlite3.connect(Path(scratch) / "history.sqlite")) as history_db,
+                      scratch_observer(Path(scratch) / "history.sqlite") if scratch_observer else nullcontext(),
                       authenticated_source_scope(source, project_id=store.project_id, verified_schema=original_schema)):
                     history = TemporalSourceHistory(history_db, project_id=store.project_id,
                         cut=old["current_project_commit"])
                     for scope, argument in (("retained_history", "retained"), ("current_at_cut", "current")):
-                        sources = iter(access.iter_authenticated_sources(source, project_id=store.project_id,
-                            source_project_commit=old["current_project_commit"], revision_scope=scope))
-                        count = 0
-                        while batch := tuple(islice(sources, 32)):
-                            for projected in batch:
+                        def sources():
+                            for projected in access.iter_authenticated_sources(source, project_id=store.project_id,
+                                    source_project_commit=old["current_project_commit"], revision_scope=scope):
                                 history.add_source(projected, current=argument == "current")
-                            descriptor = bridge.import_batch(**{argument: batch})
-                            count += len(batch)
+                                yield projected
+                        count = 0
+                        for descriptor, batch_count in bridge.import_source_batches(sources(), scope=argument):
+                            count += batch_count
                             if progress is not None:
                                 progress(**{argument + "_sources": count})
                         counts[argument] = count

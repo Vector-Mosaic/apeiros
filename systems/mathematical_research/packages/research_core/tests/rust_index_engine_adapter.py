@@ -26,6 +26,8 @@ PACKAGE = Path(__file__).parent / "native_index_engine_prototype"
 EXPERIMENTAL_DDL = json.loads((PACKAGE / "schema.json").read_text(encoding="utf-8"))
 MAIN_DDL = tuple(EXPERIMENTAL_DDL["main"])
 TEMP_DDL = tuple(EXPERIMENTAL_DDL["temp"])
+_IMPORT_JSON_BYTES = 64 * 1024 * 1024
+_IMPORT_SOURCE_COUNT = 32
 EXPERIMENTAL_LIMITS = (
     "Experimental native current/retained/temporal index; not a production index or full Store qualification.",
     "Historical-current reads require an explicitly introduced temporal manifest; non-temporal control imports cannot silently use retained filtering.",
@@ -199,14 +201,17 @@ class RustIndexConnection:
         self.profile_digest = configured["projection_profile_digest"]
 
     def _call(self, name, *arguments):
+        return self._call_serialized(name, *(_json(argument) for argument in arguments))
+
+    def _call_serialized(self, name, *arguments):
         # Closed symbols only; no arbitrary SQL, function or library selector.
         arity = {"rhx_configure": 1, "rhx_import": 1, "rhx_apply_delta": 2,
             "rhx_read": 2, "rhx_finalize": 2, "rhx_abort": 0, "rhx_stats": 0,
             "rhx_temporal_guard": 1}
-        if arity.get(name) != len(arguments):
+        if arity.get(name) != len(arguments) or any(type(argument) is not str for argument in arguments):
             raise ValueError("unknown native fixture call")
         sql = f"SELECT {name}({','.join('?' for _ in arguments)})"
-        return json.loads(self.connection.execute(sql, tuple(_json(a) for a in arguments)).fetchone()[0])
+        return json.loads(self.connection.execute(sql, arguments).fetchone()[0])
 
     def begin_import(self, *, temporal=None):
         request = {"action": "begin"}
@@ -219,6 +224,37 @@ class RustIndexConnection:
         return self._call("rhx_import", {"action": "append",
             "retained": [source_envelope(s) for s in retained],
             "current": [source_envelope(s) for s in current]})
+
+    def import_source_batches(self, sources, *, scope):
+        """Stream one authenticated unique introduction lane in fixed envelopes.
+
+        Measure the exact UTF-8 JSON submitted, including qualification fields,
+        wrappers and escaping, while encoding each source only once. This does
+        not split a source, change mixed-lane import_batch semantics, or divide
+        a scientific save. The caller owns the encompassing atomic transaction.
+        Native source/field block limits still apply independently.
+        """
+        if scope == "retained":
+            prefix, suffix = '{"action":"append","retained":[', '],"current":[]}'
+        elif scope == "current":
+            prefix, suffix = '{"action":"append","retained":[],"current":[', ']}'
+        else:
+            raise ValueError("native introduction source scope differs")
+        overhead = len(prefix) + len(suffix)  # Fixed ASCII envelope.
+        parts, size = [], overhead
+        for source in sources:
+            encoded = _json(source_envelope(source))
+            source_bytes = len(encoded.encode("utf-8"))
+            if overhead + source_bytes > _IMPORT_JSON_BYTES:
+                raise ValueError("native introduction single source exceeds experimental request limit")
+            if parts and (len(parts) == _IMPORT_SOURCE_COUNT
+                    or size + 1 + source_bytes > _IMPORT_JSON_BYTES):
+                yield self._call_serialized("rhx_import", prefix + ",".join(parts) + suffix), len(parts)
+                parts, size = [], overhead
+            size += source_bytes + int(bool(parts))
+            parts.append(encoded)
+        if parts:
+            yield self._call_serialized("rhx_import", prefix + ",".join(parts) + suffix), len(parts)
 
     def import_temporal_events(self, events):
         """Receive bounded, independently source-authenticated selection events.

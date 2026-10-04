@@ -290,3 +290,23 @@ int rx_finalize(void *statement) { return sqlite3_finalize((sqlite3_stmt *)state
 const char *rx_errmsg(void *db) { return sqlite3_errmsg((sqlite3 *)db); }
 int rx_get_autocommit(void *db) { return sqlite3_get_autocommit((sqlite3 *)db); }
 int rx_changes(void *db) { return sqlite3_changes((sqlite3 *)db); }
+/* Read-only connection-wide spill observations. Unsupported verbs are absent,
+ * not zero spill. Never reset SQLite's counters or change its cache settings. */
+int rx_cache_spill_pages(void *db) {
+    int current = 0, highwater = 0;
+#ifdef SQLITE_DBSTATUS_CACHE_SPILL
+    if (sqlite3_db_status((sqlite3 *)db, SQLITE_DBSTATUS_CACHE_SPILL,
+                         &current, &highwater, 0) == SQLITE_OK)
+        return current;
+#endif
+    return -1;
+}
+int rx_tempbuf_spill_bytes(void *db) {
+    int current = 0, highwater = 0;
+#ifdef SQLITE_DBSTATUS_TEMPBUF_SPILL
+    if (sqlite3_db_status((sqlite3 *)db, SQLITE_DBSTATUS_TEMPBUF_SPILL,
+                         &current, &highwater, 0) == SQLITE_OK)
+        return current;
+#endif
+    return -1;
+}

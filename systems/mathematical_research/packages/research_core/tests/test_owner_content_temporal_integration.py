@@ -9,6 +9,8 @@ Only the exact staging-built extension is admitted; there is no local fallback.
 from __future__ import annotations
 
 from dataclasses import replace
+import hashlib
+import json
 import sqlite3
 import tempfile
 from pathlib import Path
@@ -89,12 +91,189 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
             bridge.import_temporal_events(events[start:start + 2])
         descriptor = bridge.finish_temporal_import()
         bridge.finalize(None, descriptor)
+        self._assert_temporal_scratch_cleared(bridge)
         connection.execute("COMMIT")
         return descriptor
 
     def _snapshot(self, connection):
         return {table: connection.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
             for table in ("rhx_index_meta", "rhx_index_pages", "rhx_index_blobs", "rhx_index_blob_refs")}
+
+    def _assert_temporal_scratch_cleared(self, bridge):
+        counters = bridge.stats()["counters"]
+        self.assertEqual(counters["temporal_scratch_current_rows"], 0)
+        self.assertEqual(counters["temporal_scratch_current_bytes"], 0)
+
+    @staticmethod
+    def _temporary_objects(connection):
+        return connection.execute(
+            "SELECT type,name,tbl_name,sql FROM sqlite_temp_master ORDER BY type,name"
+        ).fetchall()
+
+    def test_loaded_temporal_audit_workspace_lifecycle(self):
+        retained, current, events, _ = _fixture()
+        with tempfile.TemporaryDirectory(prefix="rhx-temporal-audit-") as directory:
+            path = Path(directory) / "audit.sqlite3"
+            connection, bridge = self._connection(path)
+            descriptor = self._import(connection, bridge, retained, current, events)
+            index = bridge.index(descriptor)
+            snapshot = self._snapshot(connection)
+            temporary = self._temporary_objects(connection)
+
+            report = index.audit_structure()
+            self.assertTrue(report["complete_graph"])
+            self.assertTrue(report["temporal"]["selected_source_relation_checked"])
+            self.assertFalse(report["temporal"]["scientific_selection_timeline_checked"])
+            self.assertFalse(connection.in_transaction)
+            self.assertEqual(self._temporary_objects(connection), temporary)
+            self.assertEqual(self._snapshot(connection), snapshot)
+
+            # A colliding name is not proof that this invocation owns a TEMP
+            # object. Reject it without deleting the caller's existing data.
+            connection.execute("CREATE TEMP TABLE rhx_audit_work(sentinel TEXT NOT NULL)")
+            connection.execute("INSERT INTO temp.rhx_audit_work VALUES('caller-owned')")
+            collision = self._temporary_objects(connection)
+            with self.assertRaises(sqlite3.DatabaseError):
+                index.audit_structure()
+            self.assertEqual(self._temporary_objects(connection), collision)
+            self.assertEqual(connection.execute(
+                "SELECT sentinel FROM temp.rhx_audit_work").fetchall(), [("caller-owned",)])
+            self.assertEqual(self._snapshot(connection), snapshot)
+            connection.execute("DROP TABLE temp.rhx_audit_work")
+
+            # The catalogue phase succeeds before this temporal-body failure.
+            # Its operation-local relations must be released even on error,
+            # without rolling back or committing the caller's transaction.
+            manifest = json.loads(connection.execute(
+                "SELECT manifest FROM rhx_index_meta WHERE singleton=1").fetchone()[0])
+            page_id = manifest["temporal"]["tree"]["current_root"]
+            connection.execute("BEGIN")
+            connection.execute("UPDATE rhx_index_pages SET body=? WHERE id=?", (b"\x00", page_id))
+            with self.assertRaises(sqlite3.DatabaseError):
+                index.audit_structure()
+            self.assertTrue(connection.in_transaction)
+            self.assertEqual(connection.execute(
+                "SELECT body FROM rhx_index_pages WHERE id=?", (page_id,)).fetchone(), (b"\x00",))
+            self.assertEqual(self._temporary_objects(connection), temporary)
+            connection.execute("ROLLBACK")
+            self.assertEqual(self._snapshot(connection), snapshot)
+            self.assertTrue(index.audit_structure()["complete_graph"])
+            self.assertEqual(self._temporary_objects(connection), temporary)
+            connection.close()
+
+            # This is the Store's real read-only main-database opening mode.
+            # TEMP work is permitted, but no durable mutation or transaction
+            # boundary belongs to the native audit.
+            reader = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True,
+                isolation_level=None)
+            self.addCleanup(reader.close)
+            reader_bridge = RustIndexConnection(reader)
+            before = self._temporary_objects(reader)
+            reader.execute("BEGIN")
+            reopened = reader_bridge.index(descriptor).audit_structure()
+            self.assertTrue(reopened["complete_graph"])
+            for key in ("pages", "leaf_fragments", "root_intervals", "term_count", "target_count",
+                    "latest_cut", "selected_source_relation_checked", "scientific_selection_timeline_checked"):
+                self.assertEqual(reopened["temporal"][key], report["temporal"][key], key)
+            self.assertTrue(reader.in_transaction)
+            self.assertEqual(self._temporary_objects(reader), before)
+            self.assertEqual(self._snapshot(reader), snapshot)
+            reader.execute("ROLLBACK")
+
+    def _assert_missing_predecessor_owner_rejected(self):
+        # Both variants have one canonical owner key. Removing its catalogue
+        # root isolates the prior silent-repair hole: no other missing owner
+        # can cause an unrelated later rejection and conceal this regression.
+        original = _source("custody-predecessor", 1, "shared original", origin=0)
+        replacement = _source(original.identity, 2, "shared replacement", origin=10)
+        events = sorted(_selection(0, original, 1), key=lambda event: tuple(event["owner"]))
+        connection, bridge = self._connection(":memory:")
+        descriptor = self._import(connection, bridge, [original], [original], events)
+        snapshot = self._snapshot(connection)
+        delta = OwnerContentDelta(removed_current=(original,), added_current=(replacement,),
+            added_retained=(replacement,))
+        store_cut = {"project_id": "project", "previous": 9, "target": 10}
+        connection.execute("BEGIN IMMEDIATE")
+        intact = bridge.index(descriptor)
+        intact.apply_delta(delta, update_lifetime=False, store_cut=store_cut)
+        self.assertEqual([row.key for row in intact.inventory_at_cut(_directory(), 10)],
+            [("context", original.identity, 2)])
+        connection.execute("ROLLBACK")
+        bridge.abort()
+        self._assert_temporal_scratch_cleared(bridge)
+        self.assertEqual(snapshot, self._snapshot(connection))
+
+        raw = connection.execute("SELECT manifest FROM rhx_index_meta WHERE singleton=1").fetchone()[0]
+        manifest = json.loads(raw)
+        # Manifest is a closed Rust struct. Preserve the emitted field order;
+        # check exact serialization before reauthenticating deliberate damage.
+        encoded = json.dumps(manifest, ensure_ascii=False, separators=(",", ":")).encode()
+        self.assertEqual(encoded, raw)
+        self.assertEqual(hashlib.sha256(encoded).hexdigest(), descriptor["root_digest"])
+        self.assertIsNotNone(manifest["temporal"]["owner_keys"])
+        manifest["temporal"]["owner_keys"] = None
+        damaged = json.dumps(manifest, ensure_ascii=False, separators=(",", ":")).encode()
+        corrupted_descriptor = {**descriptor, "root_digest": hashlib.sha256(damaged).hexdigest()}
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute("UPDATE rhx_index_meta SET manifest=? WHERE singleton=1", (damaged,))
+        with self.assertRaisesRegex(sqlite3.DatabaseError, "temporal predecessor owner key is absent"):
+            bridge.index(corrupted_descriptor).apply_delta(delta, update_lifetime=False, store_cut=store_cut)
+        connection.execute("ROLLBACK")
+        bridge.abort()
+        self._assert_temporal_scratch_cleared(bridge)
+        self.assertEqual(snapshot, self._snapshot(connection))
+        self.assertEqual([row.key for row in bridge.index(descriptor).inventory_at_cut(_directory(), 9)],
+            [("context", original.identity, 1)])
+
+    def _assert_complete_cut_rollback(self):
+        # Enough owners sharing a term to cross default temporal leaf pages.
+        # This supplements the q=2 cross-parent core guard with the actual
+        # loaded bridge, late finalization, outer SQLite rollback and reopen.
+        originals = [_source(f"batch-{i:04}", 1, f"shared batch original {i:04}", origin=0)
+            for i in range(193)]
+        replacements = [_source(source.identity, 2, f"shared batch revised {i:04}", origin=10)
+            for i, source in enumerate(originals)]
+        events = [event for source in originals for event in _selection(0, source, 1)]
+        events.sort(key=lambda event: (event["cut"], tuple(event["owner"])))
+        old_keys = [("context", source.identity, 1) for source in originals]
+        new_keys = [("context", source.identity, 2) for source in originals]
+        with tempfile.TemporaryDirectory(prefix="rhx-temporal-batch-rollback-") as directory:
+            path = Path(directory) / "batch.sqlite3"
+            connection, bridge = self._connection(path)
+            connection.execute("CREATE TABLE scientific_records(cut INTEGER PRIMARY KEY)")
+            connection.execute("INSERT INTO scientific_records VALUES(9)")
+            descriptor = self._import(connection, bridge, originals, originals, events)
+            snapshot = self._snapshot(connection)
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("INSERT INTO scientific_records VALUES(10)")
+            candidate = bridge.index(descriptor)
+            candidate.apply_delta(OwnerContentDelta(removed_current=tuple(originals),
+                added_current=tuple(replacements), added_retained=tuple(replacements)),
+                update_lifetime=False, store_cut={"project_id": "project", "previous": 9, "target": 10})
+            self.assertEqual(self._snapshot(connection), snapshot)
+            for variant in ("root", "delegated"):
+                selected = _directory(variant=variant)
+                self.assertEqual([row.key for row in candidate.inventory_at_cut(selected, 0)], old_keys)
+                self.assertEqual([row.key for row in candidate.inventory_at_cut(selected, 10)], new_keys)
+            candidate.retire_previous_root(descriptor)
+            self._assert_temporal_scratch_cleared(bridge)
+            self.assertNotEqual(self._snapshot(connection), snapshot)
+            connection.execute("ROLLBACK")
+            bridge.abort()
+            self._assert_temporal_scratch_cleared(bridge)
+            self.assertEqual(self._snapshot(connection), snapshot)
+            self.assertEqual(connection.execute("SELECT cut FROM scientific_records").fetchall(), [(9,)])
+            with self.assertRaises(sqlite3.DatabaseError):
+                list(candidate.inventory_at_cut(_directory(), 10))
+            connection.close()
+            connection, bridge = self._connection(path)
+            index = bridge.index(descriptor)
+            self.assertEqual(index.temporal_info()["latest_cut"], 9)
+            for cut in (0, 8, 9):
+                for variant in ("root", "delegated"):
+                    self.assertEqual([row.key for row in index.inventory_at_cut(_directory(variant=variant), cut)], old_keys)
+            self.assertEqual(self._snapshot(connection), snapshot)
+            self.assertEqual(connection.execute("SELECT cut FROM scientific_records").fetchall(), [(9,)])
 
     def _assert_cut(self, index, cut, sources):
         for variant in ("root", "delegated"):
@@ -202,6 +381,8 @@ class TemporalIndexIntegrationTests(unittest.TestCase):
         self.fail("bounded fixture navigation did not finish")
 
     def test_loaded_temporal_import_save_reads_and_atomicity(self):
+        self._assert_missing_predecessor_owner_rejected()
+        self._assert_complete_cut_rollback()
         retained, current, events, expected = _fixture()
         with tempfile.TemporaryDirectory(prefix="rhx-temporal-integration-") as directory:
             path = Path(directory) / "fixture.sqlite3"

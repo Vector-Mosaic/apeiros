@@ -5,11 +5,15 @@ source. All writes are to its precisely owned disposable working import.
 """
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
+import hashlib
+import math
 from pathlib import Path
 import os
+import re
 import shutil
+import stat
 import threading
 import time
 from unittest.mock import patch
@@ -20,30 +24,82 @@ ROOT_THREAD = "goal-thread:native-store-comparison"
 
 
 class StorageSamples:
-    """Fixed-path sampled peaks, not a complete allocation or high-water proof."""
+    """Explicit-file size samples, not allocated blocks or a high-water proof.
+
+    Category maxima can occur at different times: total_observed_bytes is the
+    maximum sum within one sample. SQLite's anonymous TEMP/sorter spill, filesystem
+    metadata and CAS are outside these samples. CAS growth is checked separately
+    at the exact workload paths, outside save timers.
+    """
     def __init__(self, database, scratch):
         self.database, self.scratch = Path(database), Path(scratch)
         self.stopped = threading.Event()
-        self.values = {"database_bytes": 0, "wal_bytes": 0, "audit_scratch_bytes": 0,
-                       "samples": 0, "sample_interval_seconds": 0.1}
+        self.lock = threading.RLock()
+        self.error = None
+        self.last_sample = None
+        self.paths = {
+            "database_bytes": (self.database,),
+            "wal_bytes": (Path(str(self.database) + "-wal"),),
+            "shm_bytes": (Path(str(self.database) + "-shm"),),
+            "journal_bytes": (Path(str(self.database) + "-journal"),),
+            "audit_scratch_bytes": tuple(path for name in (
+                "native-conversion-audit.sqlite", "native-conversion-history.sqlite",
+                "native-final-audit.sqlite", "native-final-history.sqlite")
+                for path in self.sqlite_files(self.scratch / name)),
+            "introduction_scratch_bytes": (),
+        }
+        self.values = {**dict.fromkeys(self.paths, 0), "total_observed_bytes": 0,
+                       "samples": 0, "sample_interval_seconds": 0.1,
+                       "maximum_sample_gap_seconds": 0.0}
+
+    @staticmethod
+    def sqlite_files(database):
+        return tuple(Path(str(database) + suffix) for suffix in ("", "-wal", "-shm", "-journal"))
+
+    @staticmethod
+    def size(path):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return 0
+        return info.st_size if stat.S_ISREG(info.st_mode) else 0
 
     def sample(self):
-        def size(path):
-            try:
-                return path.stat().st_size if path.is_file() and not path.is_symlink() else 0
-            except FileNotFoundError:
-                return 0
-        self.values["database_bytes"] = max(self.values["database_bytes"], size(self.database))
-        self.values["wal_bytes"] = max(self.values["wal_bytes"], size(Path(str(self.database) + "-wal")))
-        audit = sum(size(path) for path in self.scratch.glob("native-*-audit.sqlite*"))
-        self.values["audit_scratch_bytes"] = max(self.values["audit_scratch_bytes"], audit)
-        self.values["samples"] += 1
+        with self.lock:
+            now = time.perf_counter()
+            if self.last_sample is not None:
+                self.values["maximum_sample_gap_seconds"] = max(
+                    self.values["maximum_sample_gap_seconds"], now - self.last_sample)
+            self.last_sample = now
+            observed = {name: sum(self.size(path) for path in paths) for name, paths in self.paths.items()}
+            for name, value in observed.items():
+                self.values[name] = max(self.values[name], value)
+            self.values["total_observed_bytes"] = max(self.values["total_observed_bytes"], sum(observed.values()))
+            self.values["samples"] += 1
+
+    @contextmanager
+    def introduction_scratch(self, database):
+        """The spool owner registers its exact path until before its deletion."""
+        with self.lock:
+            if self.paths["introduction_scratch_bytes"]:
+                raise ValueError("introduction scratch already registered")
+            self.paths["introduction_scratch_bytes"] = self.sqlite_files(database)
+            self.sample()
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.sample()
+                self.paths["introduction_scratch_bytes"] = ()
 
     def __enter__(self):
         self.sample()
         def collect():
-            while not self.stopped.wait(self.values["sample_interval_seconds"]):
-                self.sample()
+            try:
+                while not self.stopped.wait(self.values["sample_interval_seconds"]):
+                    self.sample()
+            except Exception as error:
+                self.error = error
         self.thread = threading.Thread(target=collect, name="fixed-store-resource-samples")
         self.thread.start()
         return self
@@ -52,9 +108,41 @@ class StorageSamples:
         self.stopped.set()
         self.thread.join()
         self.sample()
+        if _error[0] is None and self.error is not None:
+            raise RuntimeError("storage sampling failed") from self.error
 
     def snapshot(self):
-        return dict(self.values)
+        with self.lock:
+            if self.error is not None:
+                raise RuntimeError("storage sampling failed") from self.error
+            self.sample()
+            return dict(self.values)
+
+
+def workload_cas_accounting(store, workload):
+    """Endpoint file sizes for the workload's raw Capture blobs, never a CAS scan.
+
+    The other four operations write SQL-owned Context/Evidence records referring
+    to these Captures. This excludes inherited CAS bytes and transient ingest
+    staging; it is retained workload growth, not a filesystem allocation peak.
+    """
+    from research_core.evidence_store import EvidenceCAS
+    from full_store_workload import CASES
+    cas = EvidenceCAS(store.paths)
+    paths = {cas.path_for_digest(hashlib.sha256(
+        loads_strict_json_bytes(workload.request(case, {}).payload)["value"]["content"].encode("utf-8")
+    ).hexdigest()) for case in CASES if case.endswith("_capture")}
+    count = size = 0
+    for path in paths:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("workload CAS path is not a regular file")
+        count += 1
+        size += info.st_size
+    return {"candidate_blob_files": len(paths), "present_blob_files": count, "blob_file_bytes": size}
 
 
 def read_json(path):
@@ -66,32 +154,63 @@ def write_json(path, value):
 
 
 class Progress:
-    """Latest fixed numeric observation; no corpus text or operation arguments."""
+    """Bounded numeric checkpoints; never a qualified comparison receipt."""
     def __init__(self, scratch):
         self.path = Path(scratch) / "progress.json"
+        self.lock = threading.RLock()
         self.started, self.last = time.perf_counter(), 0
         self.value = {"arm_ordinal": 0, "phase_ordinal": 0, "elapsed_seconds": 0.0,
-                      "retained_sources": 0, "current_sources": 0, "audit_sources": 0, "audit_rows": 0}
+                      "retained_sources": 0, "current_sources": 0, "audit_sources": 0, "audit_rows": 0,
+                      "partial_results": {"comparison_qualified": 0, "arms": {}}}
+
+    def checkpoint(self, arm, *, qualification_complete=0, **metrics):
+        if arm not in {"serial", "native_store"} or type(qualification_complete) is not int or qualification_complete not in (0, 1):
+            raise ValueError("foreign comparison checkpoint")
+        def numeric(value, depth=0):
+            if depth > 10:
+                return False
+            if type(value) in (int, float):
+                return math.isfinite(value) and value >= 0
+            return (type(value) is dict and len(value) <= 128
+                and all(type(key) is str and re.fullmatch(r"[a-z][a-z0-9_]{0,99}", key)
+                    and numeric(item, depth + 1) for key, item in value.items()))
+        if not numeric(metrics):
+            raise ValueError("comparison checkpoint is not bounded numeric evidence")
+        with self.lock:
+            row = self.value["partial_results"]["arms"].setdefault(arm,
+                {"qualification_complete": 0, "metrics": {}})
+            for key, value in metrics.items():
+                if key in {"operations", "audit"}:
+                    row["metrics"].setdefault(key, {}).update(value)
+                else:
+                    row["metrics"][key] = value
+            row["qualification_complete"] = qualification_complete
+            self.update(force=True)
 
     def phase(self, arm, phase):
-        if arm != self.value["arm_ordinal"]:
-            for name in ("retained_sources", "current_sources", "audit_sources", "audit_rows"):
-                self.value[name] = 0
-        self.value.update(arm_ordinal=arm, phase_ordinal=phase)
-        self.update(force=True)
+        with self.lock:
+            if arm != self.value["arm_ordinal"]:
+                for name in ("retained_sources", "current_sources", "audit_sources", "audit_rows"):
+                    self.value[name] = 0
+            self.value.update(arm_ordinal=arm, phase_ordinal=phase)
+            self.update(force=True)
 
     def update(self, *, force=False, **counts):
         if not set(counts) <= {"retained_sources", "current_sources", "audit_sources", "audit_rows"}:
             raise ValueError("foreign progress counter")
-        self.value.update(counts)
-        now = time.perf_counter()
-        if not force and now - self.last < 1:
-            return
-        self.value["elapsed_seconds"] = now - self.started
-        temporary = self.path.with_suffix(".next")
-        write_json(temporary, self.value)
-        os.replace(temporary, self.path)
-        self.last = now
+        with self.lock:
+            self.value.update(counts)
+            now = time.perf_counter()
+            if not force and now - self.last < 1:
+                return
+            self.value["elapsed_seconds"] = now - self.started
+            encoded = canonical_json_bytes(self.value)
+            if len(encoded) > 128 * 1024:
+                raise ValueError("comparison progress exceeds its fixed numeric bound")
+            temporary = self.path.with_suffix(".next")
+            temporary.write_bytes(encoded)
+            os.replace(temporary, self.path)
+            self.last = now
 
 
 def descriptor(value):

@@ -78,7 +78,25 @@ impl State {
                 Ok(json!({"prototype":TAG,"projection_profile_digest":self.profile,"configured":true}))
             },
             4 if args.is_empty() => { self.stage = None; Ok(json!({"aborted":true,"requires_outer_rollback":db.in_transaction()})) },
-            7 if args.is_empty() => Ok(json!({"counters":self.metrics,"staged":self.stage.is_some()})),
+            7 if args.is_empty() => {
+                // Rollback belongs to the outer Store and may occur without a
+                // native callback. Refresh current gauges from actual TEMP state;
+                // retain attempted-work totals and observed peaks separately.
+                let exists = db.count("SELECT count(*) FROM sqlite_temp_master WHERE type='table' AND name='rhx_temporal_scratch'")? != 0;
+                let bytes = if exists { db.count("SELECT coalesce(sum(length(key)+length(value)),0) FROM temp.rhx_temporal_scratch")? } else { 0 };
+                let rows = if exists { db.count("SELECT count(*) FROM temp.rhx_temporal_scratch")? } else { 0 };
+                self.metrics.insert("temporal_scratch_current_bytes".into(), bytes);
+                self.metrics.insert("temporal_scratch_current_rows".into(), rows);
+                // Connection-wide observations include all Store/TEMP activity;
+                // they do not attribute every spilled byte to temporal scratch.
+                for (name, value) in [("sqlite_cache_spill_pages", db.cache_spill_pages()),
+                    ("sqlite_tempbuf_spill_bytes", db.tempbuf_spill_bytes())] {
+                    self.metrics.insert(format!("{name}_available"), u64::from(value.is_some()));
+                    if let Some(value) = value { self.metrics.insert(name.into(), value); }
+                    else { self.metrics.remove(name); }
+                }
+                Ok(json!({"counters":self.metrics,"staged":self.stage.is_some()}))
+            },
             _ if self.folder.is_none() => Err("native index is not configured".into()),
             1 if args.len() == 2 => self.apply(db, &args[0], &args[1]),
             2 if args.len() == 2 => self.read(db, &args[0], &args[1]),
@@ -133,6 +151,7 @@ impl State {
         db.execute("DELETE FROM temp.rhx_stage_blobs", &[])?;
         db.execute("DELETE FROM temp.rhx_stage_blob_refs", &[])?;
         db.execute("DELETE FROM temp.rhx_temporal_events", &[])?;
+        db.execute("DELETE FROM temp.rhx_temporal_scratch", &[])?;
         db.execute_exact("INSERT INTO temp.rhx_stage_control VALUES(?)", &[Bind::Int(self.next_token)],1)?;
         self.stage = Some(Stage { base, manifest, next_page, token: self.next_token, poisoned: false, temporal_import:None });
         Ok(())
@@ -206,6 +225,7 @@ impl State {
             db.execute("DELETE FROM temp.rhx_stage_blobs", &[])?;
             db.execute("DELETE FROM temp.rhx_stage_blob_refs", &[])?;
             db.execute("DELETE FROM temp.rhx_temporal_events", &[])?;
+            db.execute("DELETE FROM temp.rhx_temporal_scratch", &[])?;
             db.execute_exact("DELETE FROM temp.rhx_stage_control", &[],1)?;
             Ok(serde_json::to_value(&successor).map_err(|e| e.to_string())?)
         })();

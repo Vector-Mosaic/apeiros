@@ -38,3 +38,22 @@ class TemporalIndexPrototypeTests(unittest.TestCase):
         # The loaded guard has no mutable protocol or arbitrary action surface.
         with self.assertRaises(sqlite3.DatabaseError):
             connection.execute("SELECT rhx_temporal_guard(?)", ('{"case":"unknown"}',))
+        # Reuse the admitted selector so this guard runs in the actually loaded
+        # library; adding a Rust helper alone would not execute it on staging.
+        batch = json.loads(connection.execute("SELECT rhx_temporal_guard(?)",
+            (json.dumps({"case": "temporal_batch_v1"}),)).fetchone()[0])
+        self.assertIs(batch["passed"], True)
+        self.assertEqual(batch["case"], "temporal_batch_v1")
+        self.assertGreater(batch["assertions"], 1000)
+        self.assertEqual(batch["genesis_rows"], 2048)
+        self.assertGreaterEqual(batch["initial_height"], 3)
+        self.assertEqual(batch["final_cut"], 11)
+        self.assertEqual(batch["maximum_reads_per_original_body_per_cut"], 1)
+        self.assertEqual(batch["maximum_writes_per_body_per_cut"], 1)
+        self.assertLess(batch["temporal_body_reads"], batch["changed_memberships"])
+        self.assertGreater(batch["long_owner_custody_bytes"], 2 * 1024 * 1024)
+        self.assertLessEqual(batch["workspace_peak_fixture_bytes"], 64 * 1024 * 1024)
+        for property_name in ("complete_interval_history", "same_fence_identity", "cross_parent_mass_deletion"):
+            self.assertIs(batch[property_name], True)
+        for nonclaim in ("includes_store_integration", "includes_disk_recovery", "performance_claim"):
+            self.assertIs(batch[nonclaim], False)

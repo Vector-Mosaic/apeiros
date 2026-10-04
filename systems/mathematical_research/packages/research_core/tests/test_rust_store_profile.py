@@ -10,6 +10,8 @@ from pathlib import Path
 import json
 import sqlite3
 import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -25,8 +27,52 @@ from research_core import workspace_store as store_module
 from research_core import owner_content_index as index_module
 from research_core.owner_content_projection import PROFILE_SHA256
 from rust_index_engine_adapter import RustIndexConnection
-from rust_store_profile import ExperimentalStoreProfile
+import rust_index_engine_adapter as native_adapter
+from rust_store_profile import ExperimentalStoreProfile, NativeStoreWork
 import test_workspace_store_successor_writes as writer_fixture
+
+
+class NativeImportBatchTests(unittest.TestCase):
+    def _bridge(self):
+        bridge = object.__new__(RustIndexConnection)
+        calls = []
+        def call(name, payload):
+            self.assertEqual(name, "rhx_import")
+            calls.append(payload)
+            return {"batch": len(calls)}
+        bridge._call_serialized = call
+        return bridge, calls
+
+    def test_exact_utf8_envelope_bound_preserves_order_and_single_encoding(self):
+        for scope in ("retained", "current"):
+            with self.subTest(scope=scope):
+                bridge, calls = self._bridge()
+                sources = [{"document": '\u03b4"\\' + str(index)} for index in range(3)]
+                envelope = {"action": "append", "retained": [], "current": []}
+                envelope[scope] = sources[:2]
+                exact_limit = len(native_adapter._json(envelope).encode("utf-8"))
+                with patch.object(native_adapter, "_IMPORT_JSON_BYTES", exact_limit), patch.object(
+                        native_adapter, "source_envelope", side_effect=lambda value: value) as encode:
+                    batches = list(bridge.import_source_batches(iter(sources), scope=scope))
+                self.assertEqual([count for _, count in batches], [2, 1])
+                self.assertEqual(len(calls[0].encode("utf-8")), exact_limit)
+                self.assertTrue(all(len(value.encode("utf-8")) <= exact_limit for value in calls))
+                self.assertEqual([source for value in calls for source in json.loads(value)[scope]], sources)
+                self.assertTrue(all(json.loads(value)["current" if scope == "retained" else "retained"] == [] for value in calls))
+                self.assertEqual(encode.call_count, len(sources))
+
+    def test_count_bound_empty_stream_and_oversized_source_rejection(self):
+        bridge, calls = self._bridge()
+        with patch.object(native_adapter, "source_envelope", side_effect=lambda value: value):
+            self.assertEqual(list(bridge.import_source_batches((), scope="current")), [])
+            batches = list(bridge.import_source_batches(({"n": n} for n in range(33)), scope="retained"))
+            self.assertEqual([count for _, count in batches], [32, 1])
+            self.assertEqual([source["n"] for value in calls for source in json.loads(value)["retained"]], list(range(33)))
+            calls.clear()
+            with patch.object(native_adapter, "_IMPORT_JSON_BYTES", 64):
+                with self.assertRaisesRegex(ValueError, "^native introduction single source exceeds experimental request limit$"):
+                    list(bridge.import_source_batches(({"document": "private-source" * 20},), scope="current"))
+            self.assertEqual(calls, [])
 
 
 class RustStoreProfileTests(unittest.TestCase):
@@ -210,11 +256,19 @@ class RustStoreProfileTests(unittest.TestCase):
                 metadata = bridge.connection.execute("SELECT * FROM workspace_metadata WHERE singleton=1").fetchone()
                 cuts.append(metadata["current_project_commit"])
                 raise RuntimeError("injected after native finalization before Store COMMIT")
-            with patch.object(RustIndexConnection, "finalize", fail_after_finalize):
+            with (profile.capture_work() as failed_work,
+                  patch.object(RustIndexConnection, "finalize", fail_after_finalize)):
                 with self.assertRaisesRegex(RuntimeError, "injected after native"):
                     fixture._commit_context(context_id="context.native-rollback",
                         payload={"purpose": "must be wholly rolled back"}, command_id="native.rollback",
                         expected_revision=None, expected_digest=None)
+            partial = failed_work.snapshot()
+            self.assertEqual(partial["apply_calls"], 1)
+            self.assertEqual(partial["successful_finalizations"], 0)
+            self.assertEqual(partial["stats_snapshots"], 1)
+            self.assertEqual(partial["observation_errors"], 0)
+            self.assertEqual(partial["connection_in_transaction"], 0)
+            self.assertGreater(partial["counters"]["page_bytes_staged"], 0)
             self.assertEqual(len(cuts), 1)
             with fixture.store.snapshot_connection() as connection:
                 self.assertEqual(self._rows(connection), before)
@@ -231,6 +285,56 @@ class RustStoreProfileTests(unittest.TestCase):
             self.assertFalse(result.replayed)
             self.assertTrue(replay.replayed)
             self.assertEqual(result.project_commit, replay.project_commit)
+
+
+class NativeStoreWorkTests(unittest.TestCase):
+    def test_operation_scopes_isolate_and_keep_one_final_numeric_snapshot(self):
+        with TemporaryDirectory() as temporary:
+            database = Path(temporary) / "workspace.sqlite"
+            database.touch()
+            profile = ExperimentalStoreProfile(database)
+            connection = SimpleNamespace(in_transaction=False)
+            calls = []
+            counters = {"page_loads": 11, "temporal_scratch_peak_bytes": 37,
+                        "sqlite_tempbuf_spill_bytes_available": 0, "blob_body_bytes_flushed": 13}
+            def stats():
+                calls.append(1)
+                return {"counters": counters, "staged": False}
+            bridge = SimpleNamespace(connection=connection, stats=stats)
+            with profile.capture_work() as first:
+                first.begin_apply(bridge)
+                with profile.capture_work() as nested:
+                    self.assertIs(profile._operation_work.get(), nested)
+                    self.assertEqual(nested.snapshot(), {})
+                    nested.closing_connection(connection)
+                self.assertIs(profile._operation_work.get(), first)
+                first.finalized(bridge)
+                first.closing_connection(SimpleNamespace(in_transaction=False))
+                first.closing_connection(connection)
+                first.closing_connection(connection)
+            self.assertIsNone(profile._operation_work.get())
+            with profile.capture_work() as next_operation:
+                self.assertEqual(next_operation.snapshot(), {})
+            self.assertEqual(calls, [1])
+            result = first.snapshot()
+            self.assertEqual(result["counters"], counters)
+            self.assertNotIn("sqlite_tempbuf_spill_bytes", result["counters"])
+            counters["page_loads"] = 99
+            result["counters"]["page_loads"] = 100
+            self.assertEqual(first.snapshot()["counters"]["page_loads"], 11)
+
+    def test_bad_snapshot_is_diagnostic_without_counter_content(self):
+        for invalid in ({"private material": 1}, {"page_loads": True}, {"page_loads": -1},
+                        {"page_loads": 2**64}, {"page_loads": "private material"}):
+            with self.subTest(shape=type(next(iter(invalid.values()))).__name__):
+                connection = SimpleNamespace(in_transaction=False)
+                bridge = SimpleNamespace(connection=connection,
+                    stats=lambda: {"counters": invalid, "staged": False})
+                work = NativeStoreWork()
+                work.begin_apply(bridge)
+                work.closing_connection(connection)
+                self.assertEqual(work.snapshot(), {"apply_calls": 1, "successful_finalizations": 0,
+                    "stats_snapshots": 1, "observation_errors": 1, "counters": {}})
 
 
 if __name__ == "__main__":

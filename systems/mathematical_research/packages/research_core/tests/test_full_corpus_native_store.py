@@ -30,7 +30,11 @@ from rust_index_engine_adapter import _admitted_library
 from rust_source_relation_audit import audit_native_source_relation
 from rust_store_temporal_source import audit_native_temporal_source_relation
 from rust_store_profile import ExperimentalStoreProfile
-from full_corpus_store_fixture import ROOT_THREAD, Progress, StorageSamples, descriptor as _descriptor, read_json as _json, logical_clock as _logical_clock, prepare as _prepare, write_json as _write
+from full_corpus_store_fixture import (
+    ROOT_THREAD, Progress, StorageSamples, descriptor as _descriptor,
+    read_json as _json, logical_clock as _logical_clock, prepare as _prepare,
+    write_json as _write, workload_cas_accounting,
+)
 
 
 ARMS = ("serial", "native_store")
@@ -84,6 +88,7 @@ def run_comparison(descriptor):
             _logical_clock(clocks, clock)
             workspace, interface, epoch, scientific, document = _prepare(descriptor, clock)
         import_seconds = time.perf_counter() - started
+        progress.checkpoint(arm, import_wall_seconds=import_seconds)
         seed = Seed(descriptor["mission_id"], descriptor["seed"]["strategy_handle"],
             scientific.record.document["context_id"], scientific.revision, scientific.payload_digest,
             canonical_json_bytes(document))
@@ -94,30 +99,46 @@ def run_comparison(descriptor):
                                  "epoch": epoch, "clock": clock})
         with ExitStack() as stack:
             samples = stack.enter_context(StorageSamples(interface._store.paths.database, scratch))
-            profile, intro, conversion_audit = None, {}, {}
+            profile, intro, conversion_audit, conversion_samples = None, {}, {}, {}
             before_conversion = storage_accounting(interface._store)
+            progress.checkpoint(arm, storage_before_conversion=before_conversion)
             if arm == "native_store":
                 progress.phase(ordinal, 2)  # native conversion
                 profile = stack.enter_context(ExperimentalStoreProfile(interface._store.paths.database))
                 started = time.perf_counter()
                 profile.introduce(interface._store, lease=interface._writer_lease(),
-                    command_id="native-store-full-corpus.introduction", created_at=clock, progress=progress.update)
+                    command_id="native-store-full-corpus.introduction", created_at=clock, progress=progress.update,
+                    scratch_observer=samples.introduction_scratch)
                 intro["wall_seconds"] = time.perf_counter() - started
+                conversion_samples = samples.snapshot()
+                progress.checkpoint(arm, conversion=intro, sampled_conversion_peak=conversion_samples)
                 progress.phase(ordinal, 3)  # independent conversion source relation
                 conversion_audit = audit_native_source_relation(interface._store, profile,
                     scratch_file=scratch / "native-conversion-audit.sqlite", progress=progress.update)
+                progress.checkpoint(arm, audit={
+                    "conversion_wall_seconds": conversion_audit["qualification_wall_seconds"],
+                    "conversion_scratch_bytes": conversion_audit["qualification_scratch_bytes"]})
                 conversion_history = audit_native_temporal_source_relation(interface._store, profile,
                     scratch_file=scratch / "native-conversion-history.sqlite", progress=progress.update)
+                progress.checkpoint(arm, audit={
+                    "temporal_conversion_wall_seconds": conversion_history["qualification_wall_seconds"],
+                    "temporal_conversion_scratch_bytes": conversion_history["qualification_scratch_bytes"]})
             before = storage_accounting(interface._store)
-            conversion_samples = samples.snapshot()
+            cas_before = workload_cas_accounting(interface._store, workload)
+            conversion_and_qualification_samples = samples.snapshot()
+            progress.checkpoint(arm, storage_before_saves=before, workload_cas_before_saves=cas_before,
+                sampled_conversion_and_qualification_peak=conversion_and_qualification_samples)
             start_cut = interface._store.read_metadata()["current_project_commit"]
             adapter = stack.enter_context(MissionStoreAdapter(interface, executive_epoch_id=epoch,
-                                                             root_thread_id=ROOT_THREAD))
+                root_thread_id=ROOT_THREAD, native_work_scope=profile.capture_work if profile else None,
+                measurement_observer=lambda case, value: progress.checkpoint(arm, operations={case: value})))
             offered = synthetic_schedule((workload,), cycle_seconds=0, case_offsets=(0,) * len(CASES))
             progress.phase(ordinal, 4)  # actual six complete Store operations
             started, cpu = time.perf_counter(), time.process_time()
             report = drive_saves(adapter, offered, observation_seconds=7200)
             burst_wall, burst_cpu = time.perf_counter() - started, time.process_time() - cpu
+            progress.checkpoint(arm, burst_wall_seconds=burst_wall, burst_process_cpu_seconds=burst_cpu,
+                sampled_arm_peak=samples.snapshot())
             adapter.raise_recorded_failure()
             if report["pending_requests"] or report["not_submitted"] or report["unknown_outcomes"]:
                 raise AssertionError("full Store comparison has unresolved operations")
@@ -134,20 +155,45 @@ def run_comparison(descriptor):
                 measured = measurements[item.operation.operation_id]
                 if measured["owner_acknowledged"] != 1:
                     raise AssertionError("save lacks owner acknowledgment")
+                native_work = measured["native_writer_work"]
+                if profile is not None:
+                    if (any(native_work.get(key) != required for key, required in {
+                            "apply_calls": 1, "successful_finalizations": 1, "stats_snapshots": 1,
+                            "observation_errors": 0, "staged": 0, "connection_in_transaction": 0}.items())
+                            or not native_work.get("counters")):
+                        raise AssertionError("complete native writer work snapshot unavailable")
+                elif native_work:
+                    raise AssertionError("serial save contains native writer work")
                 operations[case] = {"ordinal": case_ordinal, "owner_result_passed": 1,
                     "semantic_oracle_passed": 1, "request_utf8_bytes": len(item.operation.payload),
                     "offered_to_observed_seconds": item.offered_to_observed_seconds,
                     "eligibility_and_dispatch_delay_seconds": item.eligibility_and_dispatch_delay_seconds,
                     **measured}
+                progress.checkpoint(arm, operations={case: operations[case]})
             progress.phase(ordinal, 5)  # semantic and query readback, outside save timers
             query = _query_checks(adapter, workload, known, expected)
+            progress.checkpoint(arm, query=query)
             after = storage_accounting(interface._store)
+            cas_after = workload_cas_accounting(interface._store, workload)
+            if cas_after["present_blob_files"] != cas_after["candidate_blob_files"]:
+                raise AssertionError("workload Capture CAS files missing after acknowledged saves")
+            progress.checkpoint(arm, storage_after_saves=after, workload_cas_after_saves=cas_after,
+                workload_cas_retained_growth_bytes=cas_after["blob_file_bytes"] - cas_before["blob_file_bytes"],
+                workload_cas_new_blob_files=cas_after["present_blob_files"] - cas_before["present_blob_files"])
             if profile is not None:
                 progress.phase(ordinal, 6)  # final independent qualification
                 final_audit = audit_native_source_relation(interface._store, profile,
                     scratch_file=scratch / "native-final-audit.sqlite", progress=progress.update)
+                progress.checkpoint(arm, audit={"final_wall_seconds": final_audit["qualification_wall_seconds"],
+                    "final_scratch_bytes": final_audit["qualification_scratch_bytes"],
+                    "role_rows": final_audit["role_rows"], "complete_source_relation_passed": 1})
                 final_history = audit_native_temporal_source_relation(interface._store, profile,
                     scratch_file=scratch / "native-final-history.sqlite", progress=progress.update)
+                progress.checkpoint(arm, audit={
+                    "temporal_final_wall_seconds": final_history["qualification_wall_seconds"],
+                    "temporal_final_scratch_bytes": final_history["qualification_scratch_bytes"],
+                    "temporal_logical_intervals": final_history["logical_intervals"],
+                    "complete_source_timeline_passed": 1})
                 if not (conversion_history["complete_source_timeline_checked"]
                         and final_history["complete_source_timeline_checked"]):
                     raise AssertionError("complete native temporal-source qualification is absent")
@@ -170,6 +216,7 @@ def run_comparison(descriptor):
                 interface._store.verify_integrity()
                 audit = {"final_wall_seconds": time.perf_counter() - started,
                          "complete_store_integrity_passed": 1}
+                progress.checkpoint(arm, audit=audit)
             semantic_hashes = {case: _hash(expected[case]) for case in CASES}
             if control_semantics is None:
                 control_semantics = (source_identity, semantic_hashes)
@@ -186,14 +233,29 @@ def run_comparison(descriptor):
                 "operations": operations, "query": query, "audit": audit,
                 "storage_before_conversion": before_conversion, "storage_before_saves": before,
                 "storage_after_saves": after,
-                "sampled_conversion_peak": conversion_samples, "sampled_arm_peak": samples.snapshot(),
+                "workload_cas_before_saves": cas_before, "workload_cas_after_saves": cas_after,
+                "workload_cas_retained_growth_bytes": cas_after["blob_file_bytes"] - cas_before["blob_file_bytes"],
+                "workload_cas_new_blob_files": cas_after["present_blob_files"] - cas_before["present_blob_files"],
+                "sampled_conversion_peak": conversion_samples,
+                "sampled_conversion_and_qualification_peak": conversion_and_qualification_samples,
+                "sampled_arm_peak": samples.snapshot(),
                 "process_cumulative_peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024}
+            progress.checkpoint(arm, qualification_complete=1, **arms[arm])
         progress.phase(ordinal, 7)  # arm complete; no crash or sustained-growth promotion
     return {"build": build, "coverage": {"contract": "rhx.full_store_comparison.v2", "arms": coverage,
             "unsupported": ["process_crash_recovery", "sustained_storage_growth"]},
         "metrics": {"arms_completed": 2, "same_input_corpus": 1, "complete_save_oracles_passed": 1,
             "synthetic_offered_burst": 1, "host_goal_queue_exercised": 0,
             "production_speedup_established": 0, "main_process_startup_in_save_timer": 0,
+            "storage_samples_are_file_sizes_not_allocated_blocks": 1,
+            "storage_samples_include_anonymous_sqlite_temp": 0,
+            "storage_samples_include_initial_import": 0,
+            "storage_samples_include_cas": 0,
+            "workload_cas_includes_transient_ingest_staging": 0,
+            "storage_sample_cpu_in_burst_process_cpu": 1,
+            "native_work_observation_in_owner_call_cost": 1,
+            "native_work_includes_separate_readonly_connections": 0,
+            "partial_checkpoint_io_in_burst_wall": 1,
             "owner_stage_cpu_is_process_inclusive": 1, "arms": arms}}
 
 

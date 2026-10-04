@@ -9,6 +9,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+#[path = "temporal_batch.rs"]
+mod batch;
+#[path = "temporal_batch_guard.rs"]
+mod batch_guard;
 
 type Result<T> = std::result::Result<T, String>;
 type Hash = [u8; 32];
@@ -37,6 +41,23 @@ fn fail(s: &str) -> String {
 pub trait OwnerKeyIo: pages::PageIo {
     fn owner_key(&mut self, digest: &Hash) -> Result<Vec<u8>>;
     fn retain_owner_key(&mut self, digest: Hash, raw: &[u8]) -> Result<()>;
+    /// Numeric work accounting only; counters never authenticate a tree fact.
+    fn count(&mut self, key: &str, n: u64);
+    /// Operation-local ordered workspace in the same outer transaction. No
+    /// durable tree or cross-call trust cache is represented by these records.
+    /// Keys are bounded to 256 KiB and values to 2 MiB; prefix `D` is reserved
+    /// for the current directory's pending digest changes.
+    fn batch_clear(&mut self) -> Result<()>;
+    fn batch_get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>>;
+    fn batch_put(&mut self, key: &[u8], value: &[u8]) -> Result<()>;
+    fn batch_remove(&mut self, key: &[u8]) -> Result<()>;
+    /// Return the first prefix-matching row strictly after `after`, or the
+    /// first matching row when no continuation is supplied.
+    fn batch_seek(
+        &mut self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>>;
 }
 
 fn key_hash(raw: &[u8]) -> Hash {
@@ -415,15 +436,24 @@ impl<I: OwnerKeyIo + ?Sized> Work<'_, I> {
         self.keys.bound(self.dir.raw_io()?, a, b)
     }
     fn load(&mut self, id: u64) -> Result<Node> {
+        Ok(self.load_with_bytes(id)?.0)
+    }
+    fn load_with_bytes(&mut self, id: u64) -> Result<(Node, Vec<u8>)> {
         let raw = pages::PageIo::get(&mut self.dir, id)?;
         self.loaded += 1;
+        self.dir.raw_io()?.count("temporal_node_loads", 1);
         let n = decode(id, &raw, &self.config)?;
         self.validate(&n)?;
-        Ok(n)
+        Ok((n, raw))
     }
     fn save(&mut self, n: &Node) -> Result<()> {
         self.validate(n)?;
-        pages::PageIo::put(&mut self.dir, n.id, encode(n, &self.config)?)
+        let raw = encode(n, &self.config)?;
+        self.dir.raw_io()?.count("temporal_body_encodes", 1);
+        self.dir
+            .raw_io()?
+            .count("temporal_body_encoded_bytes", raw.len() as u64);
+        pages::PageIo::put(&mut self.dir, n.id, raw)
     }
     fn fresh(&mut self) -> Result<u64> {
         pages::PageIo::allocate(&mut self.dir)
@@ -525,142 +555,6 @@ impl<I: OwnerKeyIo + ?Sized> Work<'_, I> {
         }
         Ok(n)
     }
-    fn insert_leaf(&mut self, rows: &mut Vec<Leaf>, entry: Leaf) -> Result<()> {
-        let mut i = 0;
-        while i < rows.len() {
-            let c = self.cmp(rows[i].key, entry.key)?;
-            if c == Ordering::Greater || (c == Ordering::Equal && rows[i].born > entry.born) {
-                break;
-            }
-            i += 1;
-        }
-        rows.insert(i, entry);
-        Ok(())
-    }
-    fn insert_router(&mut self, rows: &mut Vec<Router>, entry: Router) -> Result<()> {
-        let mut i = 0;
-        while i < rows.len() {
-            let c = self.bounds(rows[i].lo, entry.lo)?;
-            if c == Ordering::Greater || (c == Ordering::Equal && rows[i].born > entry.born) {
-                break;
-            }
-            i += 1;
-        }
-        rows.insert(i, entry);
-        Ok(())
-    }
-    fn mutate(
-        &mut self,
-        mut n: Node,
-        key: Key,
-        expected: Option<Hash>,
-        new: Option<Hash>,
-        is_root: bool,
-    ) -> Result<Node> {
-        let selected = self.selected(&n, self.cut, is_root)?;
-        if n.height == 0 {
-            let Body::Leaf(mut rows) = n.body else {
-                unreachable!()
-            };
-            let mut selected = None;
-            for (i, r) in rows.iter().enumerate() {
-                if r.born <= self.cut
-                    && self.cut < r.end
-                    && self.cmp(r.key, key)? == Ordering::Equal
-                {
-                    selected = Some(i);
-                    break;
-                }
-            }
-            if selected.map(|i| rows[i].value) != expected {
-                return Err(fail("exact membership preimage/absence mismatch"));
-            }
-            if expected != new {
-                if let Some(i) = selected {
-                    if rows[i].born == self.cut {
-                        rows.remove(i);
-                    } else {
-                        rows[i].end = self.cut;
-                    }
-                }
-                if let Some(value) = new {
-                    self.insert_leaf(
-                        &mut rows,
-                        Leaf {
-                            key,
-                            born: self.cut,
-                            end: INF,
-                            value,
-                        },
-                    )?;
-                }
-            }
-            n.body = Body::Leaf(rows);
-            return Ok(n);
-        }
-        let mut which = None;
-        for (i, r) in selected.iter().enumerate() {
-            if self.bounds(r.lo, Bound::Key(key))? != Ordering::Greater
-                && self.bounds(Bound::Key(key), r.hi)? == Ordering::Less
-            {
-                which = Some(i);
-                break;
-            }
-        }
-        let at = which.ok_or_else(|| fail("no child owns update key"))?;
-        let child = self.child(&n, &selected[at], self.cut)?;
-        let changed = self.mutate(child, key, expected, new, false)?;
-        let q = self.config.q(changed.height);
-        if changed.len() <= 5 * q && changed.live(self.cut) >= q {
-            self.save(&changed)?;
-            return Ok(n);
-        }
-        let mut participants = vec![changed];
-        if participants[0].live(self.cut) < 2 * q - 1 {
-            let sibling = if at + 1 < selected.len() {
-                at + 1
-            } else if at > 0 {
-                at - 1
-            } else {
-                return Err(fail("nonroot repair has no current sibling"));
-            };
-            let other = self.child(&n, &selected[sibling], self.cut)?;
-            self.selected(&other, self.cut, false)?;
-            if sibling < at {
-                participants.insert(0, other);
-            } else {
-                participants.push(other);
-            }
-        }
-        let old_ids: Vec<_> = participants.iter().map(|p| p.id).collect();
-        let replacement = self.rebuild(participants)?;
-        let Body::Branch(mut routers) = n.body else {
-            unreachable!()
-        };
-        routers.retain_mut(|r| {
-            if old_ids.contains(&r.child) && r.born <= self.cut && self.cut < r.end {
-                if r.born == self.cut {
-                    return false;
-                }
-                r.end = self.cut;
-            }
-            true
-        });
-        for p in replacement {
-            self.insert_router(
-                &mut routers,
-                Router {
-                    lo: p.lo,
-                    hi: p.hi,
-                    born: self.cut,
-                    end: INF,
-                    child: p.id,
-                },
-            )?;
-        }
-        n.body = Body::Branch(routers);
-        Ok(n)
-    }
     fn close_or_retire(&mut self, mut n: Node) -> Result<()> {
         if n.born == self.cut {
             return pages::PageIo::retire(&mut self.dir, n.id);
@@ -681,172 +575,6 @@ impl<I: OwnerKeyIo + ?Sized> Work<'_, I> {
             }
         }
         self.save(&n)
-    }
-    fn rebuild(&mut self, participants: Vec<Node>) -> Result<Vec<Node>> {
-        let first = participants.first().ok_or_else(|| fail("empty repair"))?;
-        let height = first.height;
-        let lo = first.lo;
-        let hi = participants.last().unwrap().hi;
-        let mut live_leaf = Vec::new();
-        let mut live_branch = Vec::new();
-        let mut expected_lo = lo;
-        for p in &participants {
-            if p.height != height || self.bounds(expected_lo, p.lo)? != Ordering::Equal {
-                return Err(fail("repair participants not adjacent"));
-            }
-            expected_lo = p.hi;
-            match &p.body {
-                Body::Leaf(v) => live_leaf.extend(
-                    v.iter()
-                        .filter(|r| r.born <= self.cut && self.cut < r.end)
-                        .cloned(),
-                ),
-                Body::Branch(v) => live_branch.extend(
-                    v.iter()
-                        .filter(|r| r.born <= self.cut && self.cut < r.end)
-                        .cloned(),
-                ),
-            }
-        }
-        let count = if height == 0 {
-            live_leaf.len()
-        } else {
-            live_branch.len()
-        };
-        let q = self.config.q(height);
-        let groups = if count > 4 * q {
-            vec![(0, count / 2), (count / 2, count)]
-        } else {
-            vec![(0, count)]
-        };
-        if groups.iter().any(|(a, b)| b - a > 4 * q) {
-            return Err(fail("repair exceeds two-page strong bound"));
-        }
-        let mut available = participants
-            .iter()
-            .filter(|p| p.born == self.cut)
-            .map(|p| p.id)
-            .collect::<Vec<_>>();
-        for p in participants {
-            if p.born < self.cut {
-                self.close_or_retire(p)?;
-            }
-        }
-        let mut out = Vec::new();
-        for (index, (a, b)) in groups.iter().copied().enumerate() {
-            let left = if a == 0 {
-                lo
-            } else if height == 0 {
-                Bound::Key(live_leaf[a].key)
-            } else {
-                live_branch[a].lo
-            };
-            let right = if b == count {
-                hi
-            } else if height == 0 {
-                Bound::Key(live_leaf[b].key)
-            } else {
-                live_branch[b].lo
-            };
-            let id = if index < available.len() {
-                available[index]
-            } else {
-                self.fresh()?
-            };
-            let body = if height == 0 {
-                Body::Leaf(
-                    live_leaf[a..b]
-                        .iter()
-                        .cloned()
-                        .map(|mut r| {
-                            r.born = self.cut;
-                            r.end = INF;
-                            r
-                        })
-                        .collect(),
-                )
-            } else {
-                Body::Branch(
-                    live_branch[a..b]
-                        .iter()
-                        .cloned()
-                        .map(|mut r| {
-                            r.born = self.cut;
-                            r.end = INF;
-                            r
-                        })
-                        .collect(),
-                )
-            };
-            let n = Node {
-                id,
-                height,
-                lo: left,
-                hi: right,
-                born: self.cut,
-                end: INF,
-                body,
-            };
-            self.save(&n)?;
-            out.push(n);
-        }
-        let reused = out.len().min(available.len());
-        for id in available.drain(reused..) {
-            pages::PageIo::retire(&mut self.dir, id)?;
-        }
-        Ok(out)
-    }
-    fn finish_root(&mut self, mut root: Node) -> Result<u64> {
-        if let Body::Branch(rows) = &root.body {
-            let live: Vec<_> = rows
-                .iter()
-                .filter(|r| r.born <= self.cut && self.cut < r.end)
-                .cloned()
-                .collect();
-            if live.len() == 1 {
-                let child = self.child(&root, &live[0], self.cut)?;
-                if child.lo != Bound::Minus || child.hi != Bound::Plus {
-                    return Err(fail("promoted root does not cover full keyspace"));
-                }
-                self.close_or_retire(root)?;
-                return self.finish_root(child);
-            }
-        }
-        if root.len() <= 5 * self.config.q(root.height) {
-            self.save(&root)?;
-            return Ok(root.id);
-        }
-        let children = self.rebuild(vec![root])?;
-        if children.len() == 1 {
-            return Ok(children[0].id);
-        }
-        let height = children[0]
-            .height
-            .checked_add(1)
-            .filter(|h| *h <= MAX_HEIGHT)
-            .ok_or_else(|| fail("height overflow"))?;
-        root = Node {
-            id: self.fresh()?,
-            height,
-            lo: Bound::Minus,
-            hi: Bound::Plus,
-            born: self.cut,
-            end: INF,
-            body: Body::Branch(
-                children
-                    .into_iter()
-                    .map(|n| Router {
-                        lo: n.lo,
-                        hi: n.hi,
-                        born: self.cut,
-                        end: INF,
-                        child: n.id,
-                    })
-                    .collect(),
-            ),
-        };
-        self.save(&root)?;
-        Ok(root.id)
     }
     fn compare_lookup(&mut self, bound: Bound, term: u64, owner: &[u8]) -> Result<Ordering> {
         match bound {
@@ -1019,7 +747,8 @@ pub fn create_with_genesis<I: OwnerKeyIo + ?Sized>(
             ));
         }
     }
-    let dir = Directory::new(io, None)?;
+    io.batch_clear()?;
+    let dir = Directory::new_batch(io, None)?;
     let mut work = Work {
         dir,
         config: config.clone(),
@@ -1027,35 +756,11 @@ pub fn create_with_genesis<I: OwnerKeyIo + ?Sized>(
         cut: 0,
         loaded: 0,
     };
-    let root = Node {
-        id: work.fresh()?,
-        height: 0,
-        lo: Bound::Minus,
-        hi: Bound::Plus,
-        born: 0,
-        end: INF,
-        body: Body::Leaf(Vec::new()),
-    };
-    work.save(&root)?;
-    let mut root_id = root.id;
-    // This diagnostic constructor coalesces same-cut versions correctly; it is
-    // not yet the transaction-wide bulk builder or once-per-page CPU endpoint.
     for row in genesis {
         let owner = key_hash(&row.owner);
         work.dir.raw_io()?.retain_owner_key(owner, &row.owner)?;
-        let root = work.load(root_id)?;
-        let changed = work.mutate(
-            root,
-            Key {
-                term: row.term,
-                owner,
-            },
-            None,
-            Some(row.value),
-            true,
-        )?;
-        root_id = work.finish_root(changed)?;
     }
+    let root_id = batch::genesis(&mut work, genesis)?;
     let roots = pages::edit(
         work.dir.raw_io()?,
         None,
@@ -1065,11 +770,13 @@ pub fn create_with_genesis<I: OwnerKeyIo + ?Sized>(
             new: Some(root_id.to_be_bytes().to_vec()),
         }],
     )?;
+    let directory = work.dir.finish()?;
+    io.batch_clear()?;
     Ok(Tree {
         config,
         latest_cut: 0,
         current_root: root_id,
-        directory: work.dir.finish()?,
+        directory,
         roots_at_cut: roots,
     })
 }
@@ -1094,7 +801,8 @@ pub fn apply<I: OwnerKeyIo + ?Sized>(
             return Err(fail("changes not unique/canonical ordered"));
         }
     }
-    let dir = Directory::new(io, tree.directory.clone())?;
+    io.batch_clear()?;
+    let dir = Directory::new_batch(io, tree.directory.clone())?;
     let mut work = Work {
         dir,
         config: tree.config.clone(),
@@ -1102,33 +810,18 @@ pub fn apply<I: OwnerKeyIo + ?Sized>(
         cut,
         loaded: 0,
     };
-    let mut root_id = tree.current_root;
     for c in changes {
         let hash = key_hash(&c.owner);
-        work.dir.raw_io()?.retain_owner_key(hash, &c.owner)?;
-        let root = work.load(root_id)?;
-        if root.lo != Bound::Minus || root.hi != Bound::Plus {
-            return Err(fail("root keyspace mismatch"));
+        if c.expected.is_some() {
+            let raw = work.dir.raw_io()?.owner_key(&hash)?;
+            if raw != c.owner || key_hash(&raw) != hash {
+                return Err(fail("owner-key custody mismatch"));
+            }
+        } else {
+            work.dir.raw_io()?.retain_owner_key(hash, &c.owner)?;
         }
-        let changed = work.mutate(
-            root,
-            Key {
-                term: c.term,
-                owner: hash,
-            },
-            c.expected,
-            c.new,
-            true,
-        )?;
-        root_id = work.finish_root(changed)?;
     }
-    if changes.is_empty() {
-        let root = work.load(root_id)?;
-        if root.lo != Bound::Minus || root.hi != Bound::Plus {
-            return Err(fail("eventless horizon root keyspace mismatch"));
-        }
-        work.selected(&root, cut, true)?;
-    }
+    let root_id = batch::apply(&mut work, tree.current_root, tree.latest_cut, changes)?;
     let mut roots = tree.roots_at_cut.clone();
     if root_id != tree.current_root {
         roots = pages::edit(
@@ -1141,11 +834,13 @@ pub fn apply<I: OwnerKeyIo + ?Sized>(
             }],
         )?;
     }
+    let directory = work.dir.finish()?;
+    io.batch_clear()?;
     Ok(Tree {
         config: tree.config.clone(),
         latest_cut: cut,
         current_root: root_id,
-        directory: work.dir.finish()?,
+        directory,
         roots_at_cut: roots,
     })
 }
@@ -1271,59 +966,174 @@ pub fn get_at<I: OwnerKeyIo + ?Sized>(
     Ok((row, count))
 }
 
-#[derive(Clone, Copy)]
-struct AuditInterval {
+// These prefixes belong only to structural audit. The engine supplies a
+// committed-view audit workspace; ordinary mutation scratch cannot authorize
+// durable writes through this interface.
+const AUDIT_META: &[u8] = b"aM";
+const AUDIT_INCOMING: &[u8] = b"aI";
+
+fn audit_clear<I: OwnerKeyIo + ?Sized>(io: &mut I) -> Result<()> {
+    for prefix in [AUDIT_META, AUDIT_INCOMING] {
+        while let Some((key, _)) = io.batch_seek(prefix, None)? {
+            io.batch_remove(&key)?;
+        }
+    }
+    Ok(())
+}
+fn audit_meta_key(id: u64) -> Vec<u8> {
+    let mut key = AUDIT_META.to_vec();
+    key.extend_from_slice(&id.to_be_bytes());
+    key
+}
+fn audit_metadata<I: OwnerKeyIo + ?Sized>(io: &mut I, node: &Node) -> Result<()> {
+    let mut raw = vec![node.height];
+    put_bound(&mut raw, node.lo);
+    put_bound(&mut raw, node.hi);
+    put64(&mut raw, node.born);
+    put64(&mut raw, node.end);
+    io.batch_put(&audit_meta_key(node.id), &raw)
+}
+fn audit_incoming<I: OwnerKeyIo + ?Sized>(
+    io: &mut I,
+    child: u64,
     born: u64,
     end: u64,
     root: bool,
+    parent_height: u8,
+    lo: Bound,
+    hi: Bound,
+    sequence: &mut u64,
+) -> Result<()> {
+    // The serial preserves duplicate edges rather than overwriting evidence of
+    // an alias. Records are ordered by child, birth and end, independent of ID
+    // allocation order or the number of parents over a retained lifetime.
+    let mut key = AUDIT_INCOMING.to_vec();
+    for value in [child, born, end, *sequence] {
+        key.extend_from_slice(&value.to_be_bytes());
+    }
+    *sequence = sequence
+        .checked_add(1)
+        .ok_or_else(|| fail("audit edge count overflow"))?;
+    let mut raw = vec![u8::from(root), parent_height];
+    put_bound(&mut raw, lo);
+    put_bound(&mut raw, hi);
+    io.batch_put(&key, &raw)
 }
-
-fn audit_root_interval(
-    nodes: &BTreeMap<u64, Node>,
-    incoming: &mut BTreeMap<u64, Vec<AuditInterval>>,
+fn audit_root_interval<I: OwnerKeyIo + ?Sized>(
+    io: &mut I,
     id: u64,
     born: u64,
     end: u64,
+    sequence: &mut u64,
 ) -> Result<()> {
-    let node = nodes
-        .get(&id)
+    let raw = io
+        .batch_get(&audit_meta_key(id))?
         .ok_or_else(|| fail("audit root selection references an absent page"))?;
-    if born >= end
-        || node.lo != Bound::Minus
-        || node.hi != Bound::Plus
-        || born < node.born
-        || end > node.end
+    let mut d = Decoder { raw: &raw, at: 0 };
+    let _height = d.byte()?;
+    let lo = d.bound()?;
+    let hi = d.bound()?;
+    let page_born = d.u64()?;
+    let page_end = d.u64()?;
+    if d.at != raw.len()
+        || born >= end
+        || lo != Bound::Minus
+        || hi != Bound::Plus
+        || born < page_born
+        || end > page_end
     {
         return Err(fail("audit root selection exceeds its page rectangle"));
     }
-    incoming.entry(id).or_default().push(AuditInterval {
-        born,
-        end,
-        root: true,
-    });
-    Ok(())
+    audit_incoming(io, id, born, end, true, 0, lo, hi, sequence)
 }
 
-/// Bounded, read-only conversion/qualification audit, not an ordinary query or
-/// save prerequisite. `max_pages` bounds the combined physical page count of
-/// temporal bodies, their current directory, and the root-at-cut directory.
-/// Memory is O(max_pages * PAGE_BYTES), plus the bounded canonical-key cache.
-/// The caller supplies a consistent transaction snapshot and an authenticated
-/// Tree; ownership of other ordinary trees and all scientific relation truth
-/// remain external. Merge `page_ids` with other roles while rejecting aliases.
+struct AuditEdge {
+    key: Vec<u8>,
+    child: u64,
+    born: u64,
+    end: u64,
+    root: bool,
+    parent_height: u8,
+    lo: Bound,
+    hi: Bound,
+}
+fn audit_next_edge<I: OwnerKeyIo + ?Sized>(
+    io: &mut I,
+    after: Option<&[u8]>,
+) -> Result<Option<AuditEdge>> {
+    let Some((key, raw)) = io.batch_seek(AUDIT_INCOMING, after)? else {
+        return Ok(None);
+    };
+    if key.len() != AUDIT_INCOMING.len() + 32 {
+        return Err(fail("audit incoming transport key shape"));
+    }
+    let at = AUDIT_INCOMING.len();
+    let child = u64::from_be_bytes(key[at..at + 8].try_into().unwrap());
+    let born = u64::from_be_bytes(key[at + 8..at + 16].try_into().unwrap());
+    let end = u64::from_be_bytes(key[at + 16..at + 24].try_into().unwrap());
+    let mut d = Decoder { raw: &raw, at: 0 };
+    let root = match d.byte()? {
+        0 => false,
+        1 => true,
+        _ => return Err(fail("audit incoming role shape")),
+    };
+    let parent_height = d.byte()?;
+    let lo = d.bound()?;
+    let hi = d.bound()?;
+    if d.at != raw.len() {
+        return Err(fail("audit incoming transport value shape"));
+    }
+    Ok(Some(AuditEdge {
+        key,
+        child,
+        born,
+        end,
+        root,
+        parent_height,
+        lo,
+        hi,
+    }))
+}
+
+/// Read-only conversion/qualification audit, not an ordinary query or save
+/// prerequisite. The caller supplies a consistent snapshot, authenticated Tree,
+/// and operation-local ordered scratch. Scratch writes never authorize index
+/// writes. Only aM/aI records are cleared here, on entry and on every return.
+/// The engine wrapper separately owns its complete audit-workspace lifecycle.
+///
+/// max_pages retains the combined physical-page admission bound. Resident
+/// graph state is a compact ID set/vector, one fixed-size temporal body, its
+/// bounded local event probes, and the canonical-key cache. Incoming lifetime
+/// intervals and fixed page metadata spill through scratch; no page bodies or
+/// per-page incoming history are retained as a whole. This is not an RSS bound.
 ///
 /// Every published page/record lifetime and every root selection is checked
-/// through `latest_cut`, inclusive. Finite events beyond that cut are rejected.
-/// Export starts only after structural validation, preserves physical leaf
-/// fragments (including OPEN_END), and does not logically merge version copies.
-/// A callback or later key-custody read can still fail after earlier callbacks;
-/// discard any partial export on error. Callback-retained memory is not bounded
-/// by this function.
+/// through latest_cut, inclusive. Export starts only after complete structural
+/// validation, preserves physical fragments including OPEN_END, and does not
+/// logically merge copies. Callback/custody failures may leave partial external
+/// export, which the caller must discard. Callback-retained memory is external.
 pub fn audit<I: OwnerKeyIo + ?Sized, F>(
     io: &mut I,
     tree: &Tree,
     max_pages: usize,
     mut export: F,
+) -> Result<AuditSummary>
+where
+    F: FnMut(LeafFragment) -> Result<()>,
+{
+    audit_clear(io)?;
+    let result = audit_stream(io, tree, max_pages, &mut export);
+    let cleanup = audit_clear(io);
+    match (result, cleanup) {
+        (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+        (Ok(summary), Ok(())) => Ok(summary),
+    }
+}
+fn audit_stream<I: OwnerKeyIo + ?Sized, F>(
+    io: &mut I,
+    tree: &Tree,
+    max_pages: usize,
+    export: &mut F,
 ) -> Result<AuditSummary>
 where
     F: FnMut(LeafFragment) -> Result<()>,
@@ -1343,8 +1153,6 @@ where
     let horizon = tree.latest_cut + 1;
     let mut page_ids = BTreeSet::new();
     let mut body_ids = Vec::new();
-    // The ordinary audit authenticates every directory body and its complete
-    // ordering/count summaries. Collect only the bounded stable temporal IDs.
     pages::audit(
         io,
         Some(directory),
@@ -1372,10 +1180,10 @@ where
         cut: tree.latest_cut,
         loaded: 0,
     };
-    let mut nodes = BTreeMap::new();
     let mut leaf_rows = 0u64;
     let mut router_rows = 0usize;
-    for id in body_ids {
+    let mut sequence = 0u64;
+    for &id in &body_ids {
         if page_ids.len() >= max_pages || !page_ids.insert(id) {
             return Err(fail(
                 "audit page envelope exceeded or physical roles aliased",
@@ -1385,13 +1193,12 @@ where
         if node.born > tree.latest_cut || (node.end != INF && node.end > tree.latest_cut) {
             return Err(fail("audit page has an unpublished lifetime event"));
         }
-        // Even a singleton key or an equal-handle comparison must authenticate
-        // custody; comparison shortcuts alone cannot establish the catalogue.
         for bound in [node.lo, node.hi] {
             if let Bound::Key(key) = bound {
                 work.keys.get(work.dir.raw_io()?, key.owner)?;
             }
         }
+        audit_metadata(work.dir.raw_io()?, &node)?;
         match &node.body {
             Body::Leaf(rows) => {
                 leaf_rows = leaf_rows
@@ -1417,109 +1224,88 @@ where
                             work.keys.get(work.dir.raw_io()?, key.owner)?;
                         }
                     }
+                    audit_incoming(
+                        work.dir.raw_io()?,
+                        row.child,
+                        row.born,
+                        row.end,
+                        false,
+                        node.height,
+                        row.lo,
+                        row.hi,
+                        &mut sequence,
+                    )?;
                 }
             }
         }
-        nodes.insert(id, node);
     }
-    let mut incoming: BTreeMap<u64, Vec<AuditInterval>> = BTreeMap::new();
-    for parent in nodes.values() {
-        if let Body::Branch(rows) = &parent.body {
-            for row in rows {
-                let child = nodes
-                    .get(&row.child)
-                    .ok_or_else(|| fail("audit router references an absent page"))?;
-                // validate(parent) already checks router containment in parent.
-                // Check raw child containment before clipping at the horizon.
-                if child.height.checked_add(1) != Some(parent.height)
-                    || child.lo != row.lo
-                    || child.hi != row.hi
-                    || row.born < child.born
-                    || row.end > child.end
-                {
-                    return Err(fail("audit child differs from its routing rectangle"));
-                }
-                incoming.entry(row.child).or_default().push(AuditInterval {
-                    born: row.born,
-                    end: row.end.min(horizon),
-                    root: false,
-                });
-            }
-        }
-    }
-    // A valid page can have at most one more root-role run than its non-root
-    // incoming intervals. This bound rejects malformed timelines before they
-    // can retain unbounded interval metadata. Consecutive equal root IDs are
-    // streamed as one run, not retained as redundant entries.
-    let max_root_intervals = nodes
+    let max_root_intervals = body_ids
         .len()
         .checked_add(router_rows)
         .ok_or_else(|| fail("audit root interval envelope overflow"))?;
-    let mut previous_cut = None;
-    let mut pending_root: Option<(u64, u64)> = None;
-    let mut root_intervals = 0usize;
+    // First authenticate every ordinary directory page and count summary. The
+    // row stream below then uses bounded seeks, since a PageIo callback cannot
+    // also borrow that same io to write operation-local scratch.
     pages::audit(
         work.dir.raw_io()?,
         Some(roots),
         &mut page_ids,
         max_pages,
-        &mut |key, value| {
-            if key.len() != 8 || value.len() != 8 {
-                return Err(fail("audit invalid root-at-cut entry"));
-            }
-            let cut = u64::from_be_bytes(key.try_into().unwrap());
-            let id = u64::from_be_bytes(value.try_into().unwrap());
-            if id == 0
-                || cut > tree.latest_cut
-                || previous_cut.is_some_and(|previous| previous >= cut)
-                || (previous_cut.is_none() && cut != 0)
-            {
-                return Err(fail("audit root-at-cut order or genesis is invalid"));
-            }
-            if let Some((born, previous_id)) = pending_root {
-                if previous_id != id {
-                    if root_intervals >= max_root_intervals {
-                        return Err(fail("audit root-role interval envelope exceeded"));
-                    }
-                    audit_root_interval(&nodes, &mut incoming, previous_id, born, cut)?;
-                    root_intervals += 1;
-                    pending_root = Some((cut, id));
+        &mut |_, _| Ok(()),
+    )?;
+    let mut lower = None;
+    let mut previous_cut = None;
+    let mut pending_root: Option<(u64, u64)> = None;
+    let mut root_intervals = 0usize;
+    while let Some((key, value)) = pages::seek(
+        work.dir.raw_io()?,
+        Some(roots),
+        lower.as_deref(),
+        false,
+        lower.is_some(),
+    )? {
+        if key.len() != 8 || value.len() != 8 {
+            return Err(fail("audit invalid root-at-cut entry"));
+        }
+        let cut = u64::from_be_bytes(key.as_slice().try_into().unwrap());
+        let id = u64::from_be_bytes(value.as_slice().try_into().unwrap());
+        if id == 0
+            || cut > tree.latest_cut
+            || previous_cut.is_some_and(|previous| previous >= cut)
+            || (previous_cut.is_none() && cut != 0)
+        {
+            return Err(fail("audit root-at-cut order or genesis is invalid"));
+        }
+        if let Some((born, previous_id)) = pending_root {
+            if previous_id != id {
+                if root_intervals >= max_root_intervals {
+                    return Err(fail("audit root-role interval envelope exceeded"));
                 }
-            } else {
+                audit_root_interval(work.dir.raw_io()?, previous_id, born, cut, &mut sequence)?;
+                root_intervals += 1;
                 pending_root = Some((cut, id));
             }
-            previous_cut = Some(cut);
-            Ok(())
-        },
-    )?;
+        } else {
+            pending_root = Some((cut, id));
+        }
+        previous_cut = Some(cut);
+        lower = Some(key);
+    }
     let (born, id) = pending_root.ok_or_else(|| fail("audit root timeline is empty"))?;
     if id != tree.current_root || root_intervals >= max_root_intervals {
         return Err(fail("audit current root or root interval envelope differs"));
     }
-    audit_root_interval(&nodes, &mut incoming, id, born, horizon)?;
+    audit_root_interval(work.dir.raw_io()?, id, born, horizon, &mut sequence)?;
     root_intervals += 1;
 
-    for node in nodes.values() {
+    // Merge the ordered incoming stream with ordered body IDs. An edge to any
+    // nonexistent child cannot hide outside the per-page validation loops.
+    let mut incoming = audit_next_edge(work.dir.raw_io()?, None)?;
+    let mut consumed = 0u64;
+    for &id in &body_ids {
+        let node = work.load(id)?;
         let end = node.end.min(horizon);
-        let intervals = incoming
-            .get_mut(&node.id)
-            .ok_or_else(|| fail("audit found an orphan temporal page"))?;
-        intervals.sort_by_key(|interval| (interval.born, interval.end));
-        let mut next = node.born;
         let mut probes = BTreeSet::from([node.born]);
-        for interval in intervals.iter() {
-            if interval.born != next || interval.born >= interval.end || interval.end > end {
-                return Err(fail("audit incoming coverage has a gap, overlap or excess"));
-            }
-            next = interval.end;
-            probes.insert(interval.born);
-            if interval.end < end {
-                probes.insert(interval.end);
-            }
-        }
-        if next != end {
-            return Err(fail("audit incoming coverage does not span page lifetime"));
-        }
         let mut add_events = |born: u64, event_end: u64| {
             probes.insert(born);
             if event_end < end {
@@ -1538,17 +1324,65 @@ where
                 }
             }
         }
-        let mut role = 0usize;
-        for cut in probes {
-            while intervals[role].end <= cut {
-                role += 1;
+        let probes: Vec<_> = probes.into_iter().collect();
+        let mut probe = 0;
+        let mut next = node.born;
+        if incoming.as_ref().is_some_and(|edge| edge.child < id) {
+            return Err(fail("audit router references an absent page"));
+        }
+        if incoming.as_ref().is_none_or(|edge| edge.child != id) {
+            return Err(fail("audit found an orphan temporal page"));
+        }
+        while incoming.as_ref().is_some_and(|edge| edge.child == id) {
+            let edge = incoming.take().unwrap();
+            if edge.root {
+                if node.lo != Bound::Minus
+                    || node.hi != Bound::Plus
+                    || edge.lo != node.lo
+                    || edge.hi != node.hi
+                    || edge.born < node.born
+                    || edge.end > node.end
+                {
+                    return Err(fail("audit root selection exceeds its page rectangle"));
+                }
+            } else if node.height.checked_add(1) != Some(edge.parent_height)
+                || node.lo != edge.lo
+                || node.hi != edge.hi
+                || edge.born < node.born
+                || edge.end > node.end
+            {
+                return Err(fail("audit child differs from its routing rectangle"));
             }
-            // All local state and root-role changes are endpoints above; the
-            // selected state is constant until the next endpoint.
-            work.selected(node, cut, intervals[role].root)?;
+            let edge_end = edge.end.min(horizon);
+            if edge.born != next || edge.born >= edge_end || edge_end > end {
+                return Err(fail("audit incoming coverage has a gap, overlap or excess"));
+            }
+            // Incoming role changes and bounded local record endpoints are the
+            // complete state-change set. Probe each interval start, then only
+            // local events strictly inside that interval.
+            work.selected(&node, edge.born, edge.root)?;
+            while probe < probes.len() && probes[probe] < edge_end {
+                if probes[probe] > edge.born {
+                    work.selected(&node, probes[probe], edge.root)?;
+                }
+                probe += 1;
+            }
+            next = edge_end;
+            consumed = consumed
+                .checked_add(1)
+                .ok_or_else(|| fail("audit edge count overflow"))?;
+            incoming = audit_next_edge(work.dir.raw_io()?, Some(&edge.key))?;
+        }
+        if next != end {
+            return Err(fail("audit incoming coverage does not span page lifetime"));
         }
     }
-    for node in nodes.values() {
+    if incoming.is_some() || consumed != sequence {
+        return Err(fail("audit router references an absent page"));
+    }
+    // No fragment callback runs before every structural/lifetime check passes.
+    for &id in &body_ids {
+        let node = work.load(id)?;
         if let Body::Leaf(rows) = &node.body {
             for row in rows {
                 let owner = work.keys.get(work.dir.raw_io()?, row.key.owner)?;
@@ -1567,7 +1401,7 @@ where
         return Err(fail("complete audit mutated page directory"));
     }
     Ok(AuditSummary {
-        pages: nodes.len() as u64,
+        pages: body_ids.len() as u64,
         leaf_rows,
         root_intervals: root_intervals as u64,
         page_ids,
@@ -1696,14 +1530,26 @@ struct Memory {
     keys: BTreeMap<Hash, Vec<u8>>,
     writes: u64,
     loads: u64,
+    temporal_reads: BTreeMap<u64, u64>,
+    temporal_writes: BTreeMap<u64, u64>,
+    metrics: BTreeMap<String, u64>,
+    batch: BTreeMap<Vec<u8>, Vec<u8>>,
+    batch_bytes: usize,
+    batch_peak_bytes: usize,
+    batch_peak_rows: usize,
 }
 impl pages::PageIo for Memory {
     fn get(&mut self, id: u64) -> Result<Vec<u8>> {
         self.loads += 1;
-        self.pages
+        let raw = self
+            .pages
             .get(&id)
             .cloned()
-            .ok_or_else(|| fail("guard missing page"))
+            .ok_or_else(|| fail("guard missing page"))?;
+        if raw.starts_with(MAGIC) {
+            *self.temporal_reads.entry(id).or_default() += 1;
+        }
+        Ok(raw)
     }
     fn allocate(&mut self) -> Result<u64> {
         self.next = self
@@ -1714,6 +1560,9 @@ impl pages::PageIo for Memory {
     }
     fn put(&mut self, id: u64, raw: Vec<u8>) -> Result<()> {
         self.writes += 1;
+        if raw.starts_with(MAGIC) {
+            *self.temporal_writes.entry(id).or_default() += 1;
+        }
         self.pages.insert(id, raw);
         Ok(())
     }
@@ -1725,6 +1574,9 @@ impl pages::PageIo for Memory {
     }
 }
 impl OwnerKeyIo for Memory {
+    fn count(&mut self, key: &str, n: u64) {
+        *self.metrics.entry(key.into()).or_default() += n;
+    }
     fn owner_key(&mut self, id: &Hash) -> Result<Vec<u8>> {
         self.keys
             .get(id)
@@ -1744,11 +1596,62 @@ impl OwnerKeyIo for Memory {
         }
         Ok(())
     }
+    fn batch_clear(&mut self) -> Result<()> {
+        self.batch.clear();
+        self.batch_bytes = 0;
+        Ok(())
+    }
+    fn batch_get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(self.batch.get(key).cloned())
+    }
+    fn batch_put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        if key.is_empty() || key.len() > 256 * 1024 || value.len() > 2 * 1024 * 1024 {
+            return Err(fail("guard workspace record exceeds transport envelope"));
+        }
+        let previous = self.batch.get(key).map_or(0, |raw| key.len() + raw.len());
+        let bytes = self.batch_bytes - previous + key.len() + value.len();
+        // This is a bounded in-memory fixture, not a claim that native scratch
+        // avoids SQLite spill or that arbitrary cut sizes fit this allowance.
+        if bytes > 64 * 1024 * 1024 {
+            return Err(fail("guard workspace exceeds its 64-MiB fixture envelope"));
+        }
+        self.batch.insert(key.to_vec(), value.to_vec());
+        self.batch_bytes = bytes;
+        self.batch_peak_bytes = self.batch_peak_bytes.max(bytes);
+        self.batch_peak_rows = self.batch_peak_rows.max(self.batch.len());
+        Ok(())
+    }
+    fn batch_remove(&mut self, key: &[u8]) -> Result<()> {
+        if let Some(raw) = self.batch.remove(key) {
+            self.batch_bytes -= key.len() + raw.len();
+        }
+        Ok(())
+    }
+    fn batch_seek(
+        &mut self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let start = match after {
+            Some(key) if key >= prefix => Excluded(key),
+            _ => Included(prefix),
+        };
+        Ok(self
+            .batch
+            .range::<[u8], _>((start, Unbounded))
+            .next()
+            .filter(|(key, _)| key.starts_with(prefix))
+            .map(|(key, raw)| (key.clone(), raw.clone())))
+    }
 }
 
 /// Closed disposable guard invoked by the actually loaded extension. It does NOT
 /// claim Store integration, disk recovery, bounded SQLite spill, or performance.
 pub fn guard(request: &Value) -> Result<Value> {
+    if request == &json!({"case":"temporal_batch_v1"}) {
+        return batch_guard::run();
+    }
     if request != &json!({"case":"temporal_core_v1"}) {
         return Err(fail("unknown temporal guard request"));
     }

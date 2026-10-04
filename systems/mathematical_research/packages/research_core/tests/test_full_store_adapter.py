@@ -5,7 +5,7 @@ coverage is checked independently; these guards do not establish a speedup.
 """
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -29,6 +29,7 @@ from research_core import mission_interface as mission_module
 from full_store_workload import (CASES, COMMITTED, UNKNOWN, Operation, ReadRequest, Seed,
     SixSaveWorkload, drive_saves, synthetic_schedule)
 from full_store_adapter import MissionStoreAdapter, SixSaveOracle, storage_accounting
+import full_store_adapter as adapter_module
 from rust_store_profile import ExperimentalStoreProfile
 from rust_index_engine_adapter import RustIndexConnection
 from rust_source_relation_audit import audit_native_source_relation
@@ -70,10 +71,25 @@ class FullStoreAdapterTests(unittest.TestCase):
                 self.assertTrue(conversion_history["complete_source_timeline_checked"])
             start = fixture.store.read_metadata()["current_project_commit"]
             before_storage = storage_accounting(fixture.store)
+            completed_measurements = {}
             adapter = stack.enter_context(MissionStoreAdapter(fixture.interface,
-                executive_epoch_id=fixture.epoch, root_thread_id=fixture.goal_thread_id))
+                executive_epoch_id=fixture.epoch, root_thread_id=fixture.goal_thread_id,
+                native_work_scope=profile.capture_work if profile else None,
+                measurement_observer=lambda case, value: completed_measurements.update({case: value})))
             schedule = synthetic_schedule((workload,), cycle_seconds=0, case_offsets=(0,) * len(CASES))
-            report = drive_saves(adapter, schedule, observation_seconds=300)
+            native_snapshots = {}
+            original_stats = RustIndexConnection.stats
+            def observe_stats(bridge):
+                value = original_stats(bridge)
+                active = adapter_module._active.get()
+                self.assertIsNotNone(active)
+                identity = active[1]
+                self.assertNotIn(identity, native_snapshots)
+                self.assertFalse(bridge.connection.in_transaction)
+                native_snapshots[identity] = json.loads(json.dumps(value))
+                return value
+            with patch.object(RustIndexConnection, "stats", observe_stats) if native else nullcontext():
+                report = drive_saves(adapter, schedule, observation_seconds=300)
             adapter.raise_recorded_failure()
             self.assertFalse(report["pending_requests"] or report["not_submitted"] or report["unknown_outcomes"],
                 {identity: values["failure"] for identity, values in adapter.measurements().items()})
@@ -85,9 +101,23 @@ class FullStoreAdapterTests(unittest.TestCase):
                 item = known[case]
                 expected[case] = oracle.verify(item.operation, item.outcome)
                 timing = adapter.measurements()[item.operation.operation_id]
+                self.assertEqual(completed_measurements[case], timing)
+                self.assertEqual(timing["outcome_committed"], 1)
                 self.assertGreater(timing["owner_call_wall_seconds"], 0)
                 self.assertEqual(timing["owner_stage_timings"]["transaction"]["failed_calls"], 0)
                 self.assertEqual(timing["owner_acknowledged"], 1)
+                work = timing["native_writer_work"]
+                if native:
+                    self.assertEqual({key: work[key] for key in (
+                        "apply_calls", "successful_finalizations", "stats_snapshots",
+                        "observation_errors", "staged", "connection_in_transaction")}, {
+                        "apply_calls": 1, "successful_finalizations": 1, "stats_snapshots": 1,
+                        "observation_errors": 0, "staged": 0, "connection_in_transaction": 0})
+                    self.assertEqual(work["counters"], native_snapshots[item.operation.operation_id]["counters"])
+                    self.assertGreater(work["counters"]["page_bytes_staged"], 0)
+                else:
+                    self.assertEqual(work, {})
+            self.assertEqual(len(native_snapshots), 6 if native else 0)
             self.assertEqual(fixture.store.read_metadata()["current_project_commit"], start + 6)
             compound = known["evidence_context"]
             with patch.object(fixture.interface, "_direct_epoch_authority",

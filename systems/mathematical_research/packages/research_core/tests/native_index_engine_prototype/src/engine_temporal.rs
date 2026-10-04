@@ -5,6 +5,10 @@ use super::*;
 use crate::temporal::{self, OwnerKeyIo};
 use pages::PageIo;
 use sha2::{Digest, Sha256};
+#[path = "engine_temporal_audit.rs"]
+mod audit_work;
+#[path = "engine_temporal_scratch.rs"]
+mod scratch;
 
 const PRESENT: [u8; 32] = [1; 32];
 const MAX_TRANSITION_ROWS: usize = 1_000_000;
@@ -21,7 +25,9 @@ pub(super) struct TemporalState {
     next_term: u64,
 }
 impl TemporalState {
-    pub(super) fn project_id(&self)->&str {&self.project_id}
+    pub(super) fn project_id(&self) -> &str {
+        &self.project_id
+    }
     pub(super) fn check(&self) -> Result<()> {
         if self.project_id.is_empty()
             || self.next_term == 0
@@ -57,7 +63,9 @@ impl TemporalImport {
     pub(super) fn source_cut(&self) -> u64 {
         self.source_cut
     }
-    pub(super) fn project_id(&self)->&str {&self.project_id}
+    pub(super) fn project_id(&self) -> &str {
+        &self.project_id
+    }
 }
 pub(super) fn import_envelope(value: &Value) -> Result<TemporalImport> {
     let result: TemporalImport =
@@ -143,9 +151,17 @@ fn one_owner(owner: &[Value]) -> Result<Vec<u8>> {
     model::encode_key(&[owner[4].clone()])
 }
 
+struct AdmittedOwnerKey {
+    raw: Arc<[u8]>,
+    must_exist: bool,
+}
+type AdmittedOwnerKeys = BTreeMap<[u8; 32], AdmittedOwnerKey>;
+
 struct KeyView<'a, 'b> {
     view: &'a mut View<'b>,
     keys: &'a mut Option<pages::Root>,
+    /// Exact immutable facts authenticated/admitted by this cut's grouped pass.
+    admitted: Option<&'a AdmittedOwnerKeys>,
 }
 impl PageIo for KeyView<'_, '_> {
     fn get(&mut self, id: u64) -> Result<Vec<u8>> {
@@ -162,7 +178,32 @@ impl PageIo for KeyView<'_, '_> {
     }
 }
 impl OwnerKeyIo for KeyView<'_, '_> {
+    fn count(&mut self, key: &str, n: u64) {
+        self.view.count(key, n);
+    }
+    fn batch_clear(&mut self) -> Result<()> {
+        scratch::clear(self.view)
+    }
+    fn batch_get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        scratch::get(self.view, key)
+    }
+    fn batch_put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        scratch::put(self.view, key, value)
+    }
+    fn batch_remove(&mut self, key: &[u8]) -> Result<()> {
+        scratch::remove(self.view, key)
+    }
+    fn batch_seek(
+        &mut self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        scratch::seek(self.view, prefix, after)
+    }
     fn owner_key(&mut self, digest: &[u8; 32]) -> Result<Vec<u8>> {
+        if let Some(admitted) = self.admitted.and_then(|keys| keys.get(digest)) {
+            return Ok(admitted.raw.to_vec());
+        }
         let raw = pages::get(self.view, self.keys.as_ref(), digest)?
             .ok_or("temporal canonical owner key is absent")?;
         if temporal::owner_key_digest(&raw) != *digest {
@@ -171,6 +212,12 @@ impl OwnerKeyIo for KeyView<'_, '_> {
         Ok(raw)
     }
     fn retain_owner_key(&mut self, digest: [u8; 32], raw: &[u8]) -> Result<()> {
+        if let Some(prior) = self.admitted.and_then(|keys| keys.get(&digest)) {
+            if prior.raw.as_ref() != raw {
+                return Err("temporal owner key admission differs from its cut-local fact".into());
+            }
+            return Ok(());
+        }
         if temporal::owner_key_digest(raw) != digest {
             return Err("temporal owner key admission digest differs".into());
         }
@@ -192,12 +239,7 @@ impl OwnerKeyIo for KeyView<'_, '_> {
         Ok(())
     }
 }
-fn term(
-    view: &mut View<'_>,
-    state: &mut TemporalState,
-    key: &[Value],
-    create: bool,
-) -> Result<Option<u64>> {
+fn term(view: &mut View<'_>, state: &TemporalState, key: &[Value]) -> Result<Option<u64>> {
     let raw = model::encode_key(key)?;
     if let Some(value) = pages::get(view, state.terms.as_ref(), &raw)? {
         let bytes: [u8; 8] = value
@@ -209,53 +251,28 @@ fn term(
         }
         return Ok(Some(id));
     }
-    if !create {
-        return Ok(None);
-    }
-    let id = state.next_term;
-    state.next_term = id
-        .checked_add(1)
-        .ok_or("temporal term allocator overflow")?;
-    state.terms = pages::edit(
-        view,
-        state.terms.as_ref(),
-        &[pages::Change {
-            key: raw,
-            expected: None,
-            new: Some(id.to_be_bytes().to_vec()),
-        }],
-    )?;
-    Ok(Some(id))
+    Ok(None)
 }
 fn target(
-    view: &mut View<'_>,
-    state: &mut TemporalState,
+    targets: &mut BTreeMap<[u8; 32], TargetPlan>,
+    budget: &mut TransitionBudget,
     owner: &[Value],
     revision: &Value,
-    create: bool,
+    must_exist: bool,
 ) -> Result<[u8; 32]> {
     if !natural(revision) {
         return Err("temporal selected revision is not a natural integer".into());
     }
     let raw = model::encode_key(&[owner, &[revision.clone()]].concat())?;
     let digest = hash(&raw);
-    let previous = pages::get(view, state.targets.as_ref(), &digest)?;
-    if let Some(previous) = previous {
-        if previous != raw {
+    if let Some(previous) = targets.get_mut(&digest) {
+        if previous.raw != raw {
             return Err("temporal head target collision".into());
         }
-    } else if create {
-        state.targets = pages::edit(
-            view,
-            state.targets.as_ref(),
-            &[pages::Change {
-                key: digest.to_vec(),
-                expected: None,
-                new: Some(raw),
-            }],
-        )?;
+        previous.must_exist |= must_exist;
     } else {
-        return Err("temporal predecessor head target is absent".into());
+        budget.charge(raw.len().saturating_mul(2).saturating_add(160))?;
+        targets.insert(digest, TargetPlan { raw, must_exist });
     }
     Ok(digest)
 }
@@ -328,6 +345,7 @@ fn get(
         &mut KeyView {
             view,
             keys: &mut state.owner_keys,
+            admitted: None,
         },
         &state.tree,
         cut,
@@ -349,6 +367,7 @@ fn seek(
         &mut KeyView {
             view,
             keys: &mut state.owner_keys,
+            admitted: None,
         },
         &state.tree,
         cut,
@@ -359,76 +378,283 @@ fn seek(
     view.count("temporal_body_loads", loads);
     Ok(row)
 }
-fn changes(
-    view: &mut View<'_>,
-    state: &mut TemporalState,
-    owners: &[OwnerTransition],
-) -> Result<Vec<temporal::Change>> {
-    let mut result = BTreeMap::new();
-    let mut bytes = 0usize;
-    for change in owners {
-        owner_check(&change.owner, &state.project_id)?;
-        let owner = one_owner(&change.owner)?;
-        if change.before != change.after {
-            let id = term(view, state, &head_term(&change.owner), true)?.unwrap();
-            let expected = change
-                .before
-                .as_ref()
-                .map(|r| target(view, state, &change.owner, r, false))
-                .transpose()?;
-            let new = change
-                .after
-                .as_ref()
-                .map(|r| target(view, state, &change.owner, r, true))
-                .transpose()?;
-            if result
-                .insert(
-                    (id, owner.clone()),
-                    temporal::Change {
-                        term: id,
-                        owner: owner.clone(),
-                        expected,
-                        new,
-                    },
-                )
-                .is_some()
-            {
-                return Err("duplicate temporal owner transition".into());
-            }
-            bytes = bytes.saturating_add(owner.len() + 80);
-        }
-        if !Arc::ptr_eq(&change.before_facts,&change.after_facts) {for (field, gram) in change
-            .before_facts
-            .symmetric_difference(&change.after_facts)
-        {
-            let id = term(view, state, &lexical_term(&change.owner, field, gram), true)?.unwrap();
-            let pair = (field.clone(), gram.clone());
-            let expected = change.before_facts.contains(&pair).then_some(PRESENT);
-            let new = change.after_facts.contains(&pair).then_some(PRESENT);
-            if result
-                .insert(
-                    (id, owner.clone()),
-                    temporal::Change {
-                        term: id,
-                        owner: owner.clone(),
-                        expected,
-                        new,
-                    },
-                )
-                .is_some()
-            {
-                return Err("duplicate temporal term-owner transition".into());
-            }
-            bytes = bytes.saturating_add(owner.len() + 80);
-        }}
-        if result.len() > MAX_TRANSITION_ROWS || bytes > MAX_TRANSITION_BYTES {
+#[derive(Default)]
+struct TransitionBudget {
+    rows: usize,
+    bytes: usize,
+}
+impl TransitionBudget {
+    fn charge(&mut self, bytes: usize) -> Result<()> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.rows > MAX_TRANSITION_ROWS || self.bytes > MAX_TRANSITION_BYTES {
             return Err(
                 "temporal transaction exceeds explicit correctness-prototype overlay envelope"
                     .into(),
             );
         }
+        Ok(())
     }
-    Ok(result.into_values().collect())
+}
+struct TargetPlan {
+    raw: Vec<u8>,
+    must_exist: bool,
+}
+#[derive(Default)]
+struct TermPlan {
+    id: u64,
+    must_exist: bool,
+    rows: BTreeMap<Arc<[u8]>, (Option<[u8; 32]>, Option<[u8; 32]>)>,
+}
+struct PreparedChanges {
+    delta: Vec<temporal::Change>,
+    admitted: AdmittedOwnerKeys,
+}
+fn plan_row(
+    terms: &mut BTreeMap<Vec<u8>, TermPlan>,
+    budget: &mut TransitionBudget,
+    term: Vec<u8>,
+    owner: &Arc<[u8]>,
+    expected: Option<[u8; 32]>,
+    new: Option<[u8; 32]>,
+) -> Result<()> {
+    if !terms.contains_key(&term) {
+        // Include the possible edit copy and selected-key pointer vector. This
+        // bounds accounted plan/output bytes, not allocator overhead or RSS.
+        budget.charge(term.len().saturating_mul(2).saturating_add(192))?;
+    }
+    let plan = terms.entry(term).or_default();
+    if plan.rows.contains_key(owner) {
+        return Err("duplicate temporal term-owner transition".into());
+    }
+    budget.rows = budget.rows.saturating_add(1);
+    budget.charge(owner.len().saturating_add(192))?;
+    plan.must_exist |= expected.is_some();
+    plan.rows.insert(Arc::clone(owner), (expected, new));
+    Ok(())
+}
+fn admit_targets(
+    view: &mut View<'_>,
+    state: &mut TemporalState,
+    targets: &BTreeMap<[u8; 32], TargetPlan>,
+) -> Result<()> {
+    let keys = targets.keys().map(|key| key.as_slice()).collect::<Vec<_>>();
+    let mut edits = Vec::new();
+    let mut plans = targets.values();
+    pages::visit_keys(view, state.targets.as_ref(), &keys, &mut |key, prior| {
+        let plan = plans.next().ok_or("temporal target plan is absent")?;
+        match prior {
+            Some(raw) if raw != plan.raw.as_slice() => {
+                return Err("temporal head target collision".into());
+            }
+            Some(_) => (),
+            None if plan.must_exist => {
+                return Err("temporal predecessor head target is absent".into());
+            }
+            None => edits.push(pages::Change {
+                key: key.to_vec(),
+                expected: None,
+                new: Some(plan.raw.clone()),
+            }),
+        }
+        Ok(())
+    })?;
+    if !edits.is_empty() {
+        state.targets = pages::edit(view, state.targets.as_ref(), &edits)?;
+    }
+    view.count("temporal_catalogue_targets_inserted", edits.len() as u64);
+    Ok(())
+}
+fn admit_owner_keys(
+    view: &mut View<'_>,
+    state: &mut TemporalState,
+    owners: &AdmittedOwnerKeys,
+) -> Result<()> {
+    let keys = owners.keys().map(|key| key.as_slice()).collect::<Vec<_>>();
+    let mut edits = Vec::new();
+    let mut plans = owners.values();
+    pages::visit_keys(view, state.owner_keys.as_ref(), &keys, &mut |key, prior| {
+        let plan = plans
+            .next()
+            .ok_or("temporal canonical owner plan is absent")?;
+        match prior {
+            Some(prior) if prior != plan.raw.as_ref() => {
+                return Err("temporal owner key digest collision".into());
+            }
+            Some(_) => (),
+            None if plan.must_exist => {
+                return Err("temporal predecessor owner key is absent".into());
+            }
+            None => edits.push(pages::Change {
+                key: key.to_vec(),
+                expected: None,
+                new: Some(plan.raw.to_vec()),
+            }),
+        }
+        Ok(())
+    })?;
+    if !edits.is_empty() {
+        state.owner_keys = pages::edit(view, state.owner_keys.as_ref(), &edits)?;
+    }
+    view.count("temporal_catalogue_owner_keys_inserted", edits.len() as u64);
+    Ok(())
+}
+fn changes(
+    view: &mut View<'_>,
+    state: &mut TemporalState,
+    owners: &[OwnerTransition],
+) -> Result<PreparedChanges> {
+    let mut terms = BTreeMap::new();
+    let mut targets = BTreeMap::new();
+    let mut admitted = AdmittedOwnerKeys::new();
+    let mut budget = TransitionBudget::default();
+    for change in owners {
+        owner_check(&change.owner, &state.project_id)?;
+        let owner: Arc<[u8]> = one_owner(&change.owner)?.into();
+        let prior_rows = budget.rows;
+        if change.before != change.after {
+            let expected = change
+                .before
+                .as_ref()
+                .map(|r| target(&mut targets, &mut budget, &change.owner, r, true))
+                .transpose()?;
+            let new = change
+                .after
+                .as_ref()
+                .map(|r| target(&mut targets, &mut budget, &change.owner, r, false))
+                .transpose()?;
+            plan_row(
+                &mut terms,
+                &mut budget,
+                model::encode_key(&head_term(&change.owner))?,
+                &owner,
+                expected,
+                new,
+            )?;
+        }
+        if !Arc::ptr_eq(&change.before_facts, &change.after_facts) {
+            for (field, gram) in change
+                .before_facts
+                .symmetric_difference(&change.after_facts)
+            {
+                let pair = (field.clone(), gram.clone());
+                let expected = change.before_facts.contains(&pair).then_some(PRESENT);
+                let new = change.after_facts.contains(&pair).then_some(PRESENT);
+                plan_row(
+                    &mut terms,
+                    &mut budget,
+                    model::encode_key(&lexical_term(&change.owner, field, gram))?,
+                    &owner,
+                    expected,
+                    new,
+                )?;
+            }
+        }
+        if prior_rows != budget.rows {
+            let digest = temporal::owner_key_digest(&owner);
+            let must_exist = change.before.is_some() || !change.before_facts.is_empty();
+            if let Some(prior) = admitted.get_mut(&digest) {
+                if prior.raw.as_ref() != owner.as_ref() {
+                    return Err("temporal owner key digest collision".into());
+                }
+                prior.must_exist |= must_exist;
+            } else {
+                budget.charge(owner.len().saturating_mul(2).saturating_add(160))?;
+                admitted.insert(
+                    digest,
+                    AdmittedOwnerKey {
+                        raw: owner,
+                        must_exist,
+                    },
+                );
+            }
+        }
+    }
+    view.count("temporal_catalogue_terms_selected", terms.len() as u64);
+    view.count("temporal_catalogue_targets_selected", targets.len() as u64);
+    view.count(
+        "temporal_catalogue_owner_keys_selected",
+        admitted.len() as u64,
+    );
+    view.count("temporal_transition_memberships", budget.rows as u64);
+    // An accounting envelope for the call's plans/output, not measured RSS.
+    view.count(
+        "temporal_transition_plan_accounted_bytes",
+        budget.bytes as u64,
+    );
+    let catalogue_loads = view.metrics.get("page_loads").copied().unwrap_or(0);
+    let catalogue_writes = view.metrics.get("page_writes_staged").copied().unwrap_or(0);
+    // Allocate absent IDs in complete encoded-term order, independent of owner
+    // traversal order. Existing IDs and exact predecessor presence stay fixed.
+    let (term_keys, mut plans): (Vec<_>, Vec<_>) = terms.into_iter().unzip();
+    let keys = term_keys.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let mut next_term = state.next_term;
+    let mut edits = Vec::new();
+    let mut plan_iter = plans.iter_mut();
+    pages::visit_keys(view, state.terms.as_ref(), &keys, &mut |key, prior| {
+        let plan = plan_iter.next().ok_or("temporal term plan is absent")?;
+        plan.id = if let Some(raw) = prior {
+            let id = u64::from_be_bytes(
+                raw.try_into()
+                    .map_err(|_| "temporal term catalogue value differs")?,
+            );
+            if id == 0 || id >= state.next_term {
+                return Err("temporal term ID is outside its allocator".into());
+            }
+            id
+        } else {
+            if plan.must_exist {
+                return Err("temporal predecessor term is absent".into());
+            }
+            let id = next_term;
+            next_term = next_term
+                .checked_add(1)
+                .ok_or("temporal term allocator overflow")?;
+            edits.push(pages::Change {
+                key: key.to_vec(),
+                expected: None,
+                new: Some(id.to_be_bytes().to_vec()),
+            });
+            id
+        };
+        Ok(())
+    })?;
+    // Resolve order once per distinct term. Each term's owner rows are already
+    // ordered, so flattening avoids sorting the complete membership delta.
+    plans.sort_unstable_by_key(|plan| plan.id);
+    if plans.windows(2).any(|pair| pair[0].id == pair[1].id) {
+        return Err("temporal catalogue aliases distinct selected terms".into());
+    }
+    if !edits.is_empty() {
+        state.terms = pages::edit(view, state.terms.as_ref(), &edits)?;
+    }
+    state.next_term = next_term;
+    view.count("temporal_catalogue_terms_inserted", edits.len() as u64);
+    drop(edits);
+    drop(keys);
+    drop(term_keys);
+    admit_targets(view, state, &targets)?;
+    drop(targets);
+    admit_owner_keys(view, state, &admitted)?;
+    view.count(
+        "temporal_catalogue_page_loads",
+        view.metrics.get("page_loads").copied().unwrap_or(0) - catalogue_loads,
+    );
+    view.count(
+        "temporal_catalogue_page_writes_staged",
+        view.metrics.get("page_writes_staged").copied().unwrap_or(0) - catalogue_writes,
+    );
+    let mut delta = Vec::with_capacity(budget.rows);
+    for plan in plans {
+        for (owner, (expected, new)) in plan.rows {
+            delta.push(temporal::Change {
+                term: plan.id,
+                owner: owner.to_vec(),
+                expected,
+                new,
+            });
+        }
+    }
+    Ok(PreparedChanges { delta, admitted })
 }
 pub(super) fn advance(
     view: &mut View<'_>,
@@ -436,15 +662,16 @@ pub(super) fn advance(
     cut: u64,
     owners: &[OwnerTransition],
 ) -> Result<()> {
-    let delta = changes(view, state, owners)?;
+    let prepared = changes(view, state, owners)?;
     state.tree = temporal::apply(
         &mut KeyView {
             view,
             keys: &mut state.owner_keys,
+            admitted: Some(&prepared.admitted),
         },
         &state.tree,
         cut,
-        &delta,
+        &prepared.delta,
     )?;
     Ok(())
 }
@@ -523,13 +750,14 @@ impl State {
                 overlay: true,
                 next_page: &mut stage.next_page,
                 metrics: &mut self.metrics,
-                work:None,
+                work: None,
             };
             let mut keys = None;
             let tree = temporal::create(
                 &mut KeyView {
                     view: &mut view,
                     keys: &mut keys,
+                    admitted: None,
                 },
                 temporal::Config::default(),
             )?;
@@ -553,14 +781,16 @@ impl State {
                          transitions: &mut Vec<OwnerTransition>|
              -> Result<()> {
                 if cut == 0 {
-                    let delta = changes(view, state, transitions)?;
-                    if delta
+                    let prepared = changes(view, state, transitions)?;
+                    if prepared
+                        .delta
                         .iter()
                         .any(|row| row.expected.is_some() || row.new.is_none())
                     {
                         return Err("temporal genesis contains a withdrawal/predecessor".into());
                     }
-                    let rows = delta
+                    let rows = prepared
+                        .delta
                         .into_iter()
                         .map(|row| temporal::Row {
                             term: row.term,
@@ -575,6 +805,7 @@ impl State {
                         &mut KeyView {
                             view,
                             keys: &mut state.owner_keys,
+                            admitted: Some(&prepared.admitted),
                         },
                         temporal::Config::default(),
                         &rows,
@@ -595,7 +826,7 @@ impl State {
                 owner_check(&owner, &spec.project_id)?;
                 let selected: Value = crate::strict_json::value(&events.blob(2)?)?;
                 let after = (!selected.is_null()).then_some(selected);
-                let head_id = term(&mut view, &mut state, &head_term(&owner), false)?;
+                let head_id = term(&mut view, &state, &head_term(&owner))?;
                 let previous_cut = state.tree.latest_cut;
                 let prior = if let Some(id) = head_id {
                     get(&mut view, &mut state, previous_cut, id, &one_owner(&owner)?)?
@@ -705,7 +936,7 @@ fn verify_current_endpoint(
         let owner = model::decode_key(&key)?;
         owner_check(&owner, &state.project_id)?;
         let head: Value = crate::strict_json::value(&raw)?;
-        let id = term(view, state, &head_term(&owner), false)?
+        let id = term(view, state, &head_term(&owner))?
             .ok_or("imported current head has no temporal term")?;
         let cut = state.tree.latest_cut;
         let row = get(view, state, cut, id, &one_owner(&owner)?)?
@@ -867,7 +1098,7 @@ pub(super) fn read_at_cut(
         kind.clone(),
     ];
     let representative = [scope.as_slice(), &[json!("")]].concat();
-    let Some(head) = term(view, &mut state, &head_term(&representative), false)? else {
+    let Some(head) = term(view, &state, &head_term(&representative))? else {
         return Ok(page_result(Vec::new(), limit));
     };
     let mut lower = after
@@ -895,9 +1126,8 @@ pub(super) fn read_at_cut(
         for gram in grams {
             let Some(id) = term(
                 view,
-                &mut state,
+                &state,
                 &lexical_term(&representative, directory[6].as_str().unwrap(), &gram),
-                false,
             )?
             else {
                 return Ok(page_result(Vec::new(), limit));
@@ -958,29 +1188,6 @@ pub(super) fn read_at_cut(
     Ok(page_result(result, limit))
 }
 
-type Intervals = BTreeMap<(u64, Vec<u8>), Vec<(u64, u64, [u8; 32])>>;
-fn normalized(mut intervals: Intervals) -> Result<Intervals> {
-    for rows in intervals.values_mut() {
-        rows.sort();
-        let mut merged: Vec<(u64, u64, [u8; 32])> = Vec::new();
-        for &(born, end, value) in rows.iter() {
-            if let Some(last) = merged.last_mut() {
-                if born < last.1 {
-                    return Err(
-                        "temporal logical membership has overlapping physical intervals".into(),
-                    );
-                }
-                if born == last.1 && value == last.2 {
-                    last.1 = end;
-                    continue;
-                }
-            }
-            merged.push((born, end, value));
-        }
-        *rows = merged;
-    }
-    Ok(intervals)
-}
 /// Explicit qualification audit, never performed on an ordinary save/query.
 /// It proves index relations; Store's independently authenticated event oracle
 /// still owns the claim that the complete scientific selection history agrees.
@@ -989,189 +1196,7 @@ pub(super) fn audit(
     manifest: &Manifest,
     visited: &mut BTreeSet<u64>,
 ) -> Result<Option<Value>> {
-    let Some(mut state) = manifest.temporal.clone() else {
-        return Ok(None);
-    };
-    let mut terms = BTreeMap::new();
-    let mut targets = BTreeMap::new();
-    pages::audit(
-        view,
-        state.terms.as_ref(),
-        visited,
-        MAX_AUDIT_PAGES,
-        &mut |key, value| {
-            let parts = model::decode_key(key)?;
-            let id = u64::from_be_bytes(
-                value
-                    .try_into()
-                    .map_err(|_| "audit temporal term width differs")?,
-            );
-            let valid = match parts.first().and_then(Value::as_str) {
-                Some("head") => parts.len() == 5,
-                Some("lexical") => {
-                    parts.len() == 7
-                        && parts[5].as_str().is_some_and(|f| {
-                            ["id", "title", "content", "relationships"].contains(&f)
-                        })
-                        && parts[6]
-                            .as_str()
-                            .is_some_and(|s| (1..=3).contains(&s.chars().count()))
-                }
-                _ => false,
-            };
-            if !valid
-                || parts.iter().any(|p| !p.is_string())
-                || parts[1] != state.project_id
-                || id == 0
-                || id >= state.next_term
-                || terms.insert(id, parts).is_some()
-            {
-                return Err("audit temporal term catalogue shape/uniqueness differs".into());
-            }
-            Ok(())
-        },
-    )?;
-    if terms.len() as u64 != state.next_term - 1 {
-        return Err("audit temporal term allocator has unexplained gaps".into());
-    }
-    pages::audit(
-        view,
-        state.owner_keys.as_ref(),
-        visited,
-        MAX_AUDIT_PAGES,
-        &mut |key, value| {
-            if key != temporal::owner_key_digest(value) {
-                return Err("audit temporal owner catalogue digest differs".into());
-            }
-            let owner = model::decode_key(value)?;
-            if owner.len() != 1 || !owner[0].is_string() {
-                return Err("audit temporal owner catalogue shape differs".into());
-            }
-            Ok(())
-        },
-    )?;
-    pages::audit(
-        view,
-        state.targets.as_ref(),
-        visited,
-        MAX_AUDIT_PAGES,
-        &mut |key, value| {
-            let digest: [u8; 32] = key
-                .try_into()
-                .map_err(|_| "audit temporal target digest width differs")?;
-            if hash(value) != digest {
-                return Err("audit temporal target digest differs".into());
-            }
-            let identity = model::decode_key(value)?;
-            if identity.len() != 6 || !natural(&identity[5]) {
-                return Err("audit temporal target shape differs".into());
-            }
-            owner_check(&identity[..5], &state.project_id)?;
-            targets.insert(digest, identity);
-            Ok(())
-        },
-    )?;
-    let mut fragments = Vec::new();
-    let summary = temporal::audit(
-        &mut KeyView {
-            view,
-            keys: &mut state.owner_keys,
-        },
-        &state.tree,
-        MAX_AUDIT_PAGES,
-        |row| {
-            if fragments.len() >= MAX_TRANSITION_ROWS {
-                return Err("temporal relation audit exceeds one-million-fragment envelope".into());
-            }
-            fragments.push(row);
-            Ok(())
-        },
-    )?;
-    for id in &summary.page_ids {
-        if !visited.insert(*id) {
-            return Err("temporal and ordinary graph pages are aliased".into());
-        }
-    }
-    if visited.len() > MAX_AUDIT_PAGES {
-        return Err("combined temporal/ordinary audit exceeds page envelope".into());
-    }
-    let reverse: BTreeMap<Vec<u8>, u64> = terms
-        .iter()
-        .map(|(id, key)| Ok((model::encode_key(key)?, *id)))
-        .collect::<Result<_>>()?;
-    let mut actual = Intervals::new();
-    let mut expected = Intervals::new();
-    let mut used_targets = BTreeSet::new();
-    let mut expected_rows = 0usize;
-    let mut fact_cache: BTreeMap<Vec<u8>, (u64, Arc<Facts>)> = BTreeMap::new();
-    for fragment in fragments {
-        let parts = terms
-            .get(&fragment.term)
-            .ok_or("temporal leaf references unknown term")?;
-        let one = model::decode_key(&fragment.owner)?;
-        if one.len() != 1 || !one[0].is_string() {
-            return Err("temporal leaf owner shape differs".into());
-        }
-        let owner = [&parts[1..5], one.as_slice()].concat();
-        if parts[0] == "lexical" {
-            if fragment.value != PRESENT {
-                return Err("temporal lexical payload is not presence".into());
-            }
-            actual
-                .entry((fragment.term, fragment.owner))
-                .or_default()
-                .push((fragment.born, fragment.end, fragment.value));
-            continue;
-        }
-        let identity = targets
-            .get(&fragment.value)
-            .ok_or("temporal head references unknown target")?;
-        if identity[..5] != owner[..] {
-            return Err("temporal head and target owners differ".into());
-        }
-        used_targets.insert(fragment.value);
-        let key = model::encode_key(identity)?;
-        if !fact_cache.contains_key(&key) {
-            let binding = view
-                .binding(manifest, identity)?
-                .ok_or("temporal selected source occurrence is absent")?;
-            let source = view.source(&binding)?;
-            let origin = source.metadata["origin_commit"]
-                .as_u64()
-                .ok_or("temporal selected source origin differs")?;
-            fact_cache.insert(key.clone(), (origin, view.facts(Some(&binding))?));
-        }
-        if fact_cache[&key].0 > fragment.born {
-            return Err("temporal head begins before source creation".into());
-        }
-        for (field, gram) in fact_cache[&key].1.iter() {
-            let id = *reverse
-                .get(&model::encode_key(&lexical_term(&owner, field, gram))?)
-                .ok_or("head source fact has no temporal term")?;
-            expected
-                .entry((id, fragment.owner.clone()))
-                .or_default()
-                .push((fragment.born, fragment.end, PRESENT));
-            expected_rows += 1;
-            if expected_rows > MAX_TRANSITION_ROWS {
-                return Err(
-                    "temporal relation audit exceeds one-million-expected-fragment envelope".into(),
-                );
-            }
-        }
-    }
-    if used_targets.len() != targets.len() {
-        return Err("temporal target catalogue contains an unreferenced occurrence".into());
-    }
-    if normalized(actual)? != normalized(expected)? {
-        return Err("temporal lexical intervals differ from exact selected source history".into());
-    }
-    verify_current_endpoint(view, manifest, &mut state)?;
-    Ok(Some(
-        json!({"pages":summary.pages,"leaf_fragments":summary.leaf_rows,"root_intervals":summary.root_intervals,
-        "term_count":terms.len(),"target_count":targets.len(),"latest_cut":state.tree.latest_cut,
-        "selected_source_relation_checked":true,"scientific_selection_timeline_checked":false}),
-    ))
+    audit_work::audit(view, manifest, visited)
 }
 fn hex(raw: &[u8]) -> String {
     raw.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -1205,6 +1230,7 @@ pub(super) fn audit_export(
             &mut KeyView {
                 view,
                 keys: &mut state.owner_keys,
+                admitted: None,
             },
             &state.tree,
             after,

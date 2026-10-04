@@ -17,6 +17,8 @@ unsafe extern "C" {
     fn rx_errmsg(db: *mut c_void) -> *const c_char;
     fn rx_get_autocommit(db: *mut c_void) -> c_int;
     fn rx_changes(db: *mut c_void) -> c_int;
+    fn rx_cache_spill_pages(db: *mut c_void) -> c_int;
+    fn rx_tempbuf_spill_bytes(db: *mut c_void) -> c_int;
 }
 
 #[derive(Clone, Copy)]
@@ -28,6 +30,12 @@ impl Db {
         unsafe { CStr::from_ptr(rx_errmsg(self.0)).to_string_lossy().into_owned() }
     }
     pub fn in_transaction(self) -> bool { unsafe { rx_get_autocommit(self.0) == 0 } }
+    pub fn cache_spill_pages(self) -> Option<u64> {
+        u64::try_from(unsafe { rx_cache_spill_pages(self.0) }).ok()
+    }
+    pub fn tempbuf_spill_bytes(self) -> Option<u64> {
+        u64::try_from(unsafe { rx_tempbuf_spill_bytes(self.0) }).ok()
+    }
     pub fn prepare(self, sql: &str, bindings: &[Bind<'_>]) -> Result<Statement> {
         let mut raw = std::ptr::null_mut();
         let rc = unsafe { rx_prepare(self.0, sql.as_ptr().cast(), sql.len(), &mut raw) };
