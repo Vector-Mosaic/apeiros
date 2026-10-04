@@ -898,9 +898,69 @@ class OwnerContentIndexTests(unittest.TestCase):
                 "combined_cache_charge_and_overbudget_refusal": 1, "page_close_and_continuation": 1,
                 "growth_height": root["height"], "growth_memberships": len(values)}
 
+    def _compact_logical_size_guards(self):
+        """Exact old full encoding remains the cache-charge oracle."""
+        with closing(sqlite3.connect(":memory:")) as connection:
+            packed = _PageObjectFixture(connection)
+            engine = pages_module.PageTree(packed, page_bytes=512, compact_page_keys=True)
+            scope = engine._OVERFLOW
+            cases = [[], [((), {"chunk": "empty key"})],
+                [(("Straße\n\\\"Σ", 2 ** 80), {"chunk": "İ\t", "negative": -123})],
+                [((number,), {"chunk": "no common prefix", "ordinal": number}) for number in range(12)],
+                [(("prefix",), {"chunk": "empty suffix"}),
+                 (("prefix", 0), {"chunk": "nonempty suffix"})],
+                [(("shared\n\\\"Σ", 2 ** 80, number),
+                  {"chunk": "Straße İ ζ\t", "nested": [None, True, -number, {"x": "a\\b"}]})
+                 for number in range(96)]]
+            checked_kinds = set()
+            for entries in cases:
+                # Constructed pending bodies can still hold domain mappings.
+                # They must not reach arithmetic based on persisted raw size.
+                with engine._operation(), mock.patch.object(engine, "_compact_logical_size",
+                        side_effect=AssertionError("pending body entered decoded accounting")):
+                    root = engine._tree(scope, entries)
+                    engine._node(root, scope)
+                    engine._commit(root)
+                original_rows = connection.execute(
+                    "SELECT digest,kind,body FROM packed_posting_experiment ORDER BY digest").fetchall()
+                observations = []
+                for byte_limit in (2 * 1024 * 1024, 400):
+                    for full_encoding in (True, False):
+                        packed.node_reads = 0
+                        reader = pages_module.PageTree(packed, page_bytes=512, compact_page_keys=True,
+                            cache_items_limit=3, cache_bytes_limit=byte_limit)
+                        original_size = reader._compact_logical_size
+                        charges = []
+                        def size(body, logical, physical_size, *, encode_size):
+                            actual = original_size(body, logical, physical_size, encode_size=encode_size)
+                            expected = len(encode_size(logical))
+                            self.assertEqual(actual, expected)
+                            self.assertEqual(physical_size, len(encode_size(body)))
+                            checked_kinds.add(body["kind"])
+                            charges.append(actual)
+                            return expected if full_encoding else actual
+                        with reader._operation(), mock.patch.object(reader, "_compact_logical_size", new=size):
+                            self.assertEqual(list(reader._items(root, scope)), entries)
+                            for key, (record, _charge) in reader._cache.items():
+                                if key[0] == "object" and record.logical_body is not None:
+                                    self.assertEqual(record.cache_size, len(canonical_json_bytes(record.body))
+                                        + len(canonical_json_bytes(record.logical_body)) + reader._VALIDATION_FLAG_BYTES)
+                        observations.append((packed.node_reads, charges, reader.peak_cache_items, reader.peak_cache_bytes))
+                        self.assertGreater(packed.node_reads, 0)
+                        self.assertEqual((reader._cache, reader._pending, reader._depth), ({}, {}, 0))
+                        self.assertLessEqual(reader.peak_cache_bytes, byte_limit)
+                    # Every load, charge and eviction-driving peak agrees with
+                    # full encoding, including an over-budget expanded view.
+                    reference, candidate = observations[-2:]
+                    self.assertEqual(reference, candidate)
+                self.assertEqual(connection.execute(
+                    "SELECT digest,kind,body FROM packed_posting_experiment ORDER BY digest").fetchall(), original_rows)
+            self.assertEqual(checked_kinds, {"range-cell", "range-branch"})
+
     def test_compact_page_key_codec_guards(self):
         self._native_json_guards()
         self._compact_page_guards()
+        self._compact_logical_size_guards()
         self._production_page_owner_guards()
         self._physical_storage_codec_guards()
 

@@ -240,7 +240,8 @@ class _IndexSaveProbe:
         engine, packed = self.engine, self.engine.packed
         original = {name: getattr(engine, name) for name in (
             "_get_many", "_edit", "_replace_event_targets", "_node", "_pack", "_compact_profile", "_compact_payload",
-            "_write", "_mutate_leaf_entries", "replace_live_root", "_object_references")}
+            "_write", "_mutate_leaf_entries", "replace_live_root", "_object_references",
+            "prepare_lifetime_reuse", "_lifetime_references")}
         load, lifetime, stored_bytes = packed._load_record, packed._lifetime_row, packed._stored_bytes
         encode = index_fixture.pages_module.canonical_json_bytes
         native_encode = index_fixture.pages_module._native_json_bytes
@@ -293,16 +294,35 @@ class _IndexSaveProbe:
             return result
 
         def references(digest, kind):
+            # Admission derives edges before any mutable count is acquired;
+            # zero-crossing traversal can later reuse those exact byte facts.
+            # Do not mistake earlier derivation for an activation or release.
+            assert self.phase in ("lifetime_prepare", "lifetime_activate", "lifetime_release")
+            self.counts[self.phase]["edge_derivations"] += 1
+            result = original["_object_references"](digest, kind)
+            self.counts[self.phase]["derived_outgoing_edges"] += len(result)
+            return result
+
+        def lifetime_references(digest, kind, stored):
             assert self.last_lifetime is not None and self.last_lifetime[0] == digest
             direction = "lifetime_activate" if self.last_lifetime[1] == 0 else "lifetime_release"
             # In this ordinary update, only zero-count activation and count-one
             # release visit edges. A shared live reference changes its count only.
             assert self.last_lifetime[1] in (0, 1)
+            assert page_reference_count(stored) == self.last_lifetime[1]
             self.counts[direction]["edge_visits"] += 1
+            before = self.counts[direction]["edge_derivations"]
             with self.state(phase=direction), self.spans.span(direction):
-                result = original["_object_references"](digest, kind)
+                result = original["_lifetime_references"](digest, kind, stored)
+            derived = self.counts[direction]["edge_derivations"] - before
+            assert derived in (0, 1)
+            self.counts[direction]["reused_edge_visits"] += int(derived == 0)
             self.counts[direction]["outgoing_edges"] += len(result)
             return result
+
+        def prepare_lifetime_reuse():
+            with self.state(phase="lifetime_prepare"), self.spans.span("lifetime_prepare"):
+                return original["prepare_lifetime_reuse"]()
 
         def retired(old, new):
             with self.state(phase="lifetime"), self.spans.span("lifetime"):
@@ -384,7 +404,8 @@ class _IndexSaveProbe:
         replacements = {"_get_many": many, "_edit": edit, "_replace_event_targets": event_targets,
             "_node": node, "_pack": pack,
             "_compact_profile": profile, "_compact_payload": payload, "_write": write,
-            "_mutate_leaf_entries": mutate, "replace_live_root": retired, "_object_references": references}
+            "_mutate_leaf_entries": mutate, "replace_live_root": retired, "_object_references": references,
+            "prepare_lifetime_reuse": prepare_lifetime_reuse, "_lifetime_references": lifetime_references}
         with ExitStack() as patches:
             for name, replacement in replacements.items():
                 patches.enter_context(mock.patch.object(engine, name, new=replacement))
@@ -928,29 +949,29 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                 method(value, widths)
         self.assertEqual(set(widths), {True, False})
 
-    def _matched_payload_normalization(self, connection, view, rows, original, original_rows, delta, after, observed_rows):
-        """Isolate seal-local reuse; both arms retain width reuse and event fusion."""
-        results = {"duplicate_normalization": [], "seal_local_reuse": []}
-        for mode in ("duplicate_normalization", "seal_local_reuse", "seal_local_reuse", "duplicate_normalization"):
+    def _matched_cache_accounting(self, connection, view, rows, original, original_rows, delta, after, observed_rows):
+        """Compare exact expanded charge with its former full-encoding route."""
+        results = {"full_encoding": [], "exact_accounting": []}
+        for mode in ("full_encoding", "exact_accounting", "exact_accounting", "full_encoding"):
             connection.execute("BEGIN")
             index = view(original)
-            original_write = index._engine._write
-            write_cost = {"wall_inclusive_seconds": 0.0, "cpu_inclusive_seconds": 0.0,
-                          "calls": 0, "page_payloads_reused": 0, "page_payloads_renormalized": 0}
-            def write(kind, references=(), *, _normalized_page=None, **payload):
-                reusable = _normalized_page is not None
-                # The control executes the unchanged canonical full-body route,
-                # not the candidate's normalized-envelope branch.
-                reuse = mode == "seal_local_reuse"
+            original_size = index._engine._compact_logical_size
+            accounting_cost = {"wall_inclusive_seconds": 0.0, "cpu_inclusive_seconds": 0.0,
+                               "calls": 0, "charged_bytes": 0, "physical_bytes": 0}
+            def size(body, logical, physical_size, *, encode_size):
                 wall, cpu = time.perf_counter(), time.process_time()
-                result = original_write(kind, references,
-                    _normalized_page=_normalized_page if reuse else None, **payload)
-                write_cost["wall_inclusive_seconds"] += time.perf_counter() - wall
-                write_cost["cpu_inclusive_seconds"] += time.process_time() - cpu
-                write_cost["calls"] += 1
-                write_cost["page_payloads_reused" if reuse else "page_payloads_renormalized"] += int(reusable)
+                # Only strict-decoded pages enter this hook. The control does
+                # exactly the old complete logical encode; pending/domain
+                # fallback, all authentication and all writer work stay equal.
+                result = (len(encode_size(logical)) if mode == "full_encoding" else
+                    original_size(body, logical, physical_size, encode_size=encode_size))
+                accounting_cost["wall_inclusive_seconds"] += time.perf_counter() - wall
+                accounting_cost["cpu_inclusive_seconds"] += time.process_time() - cpu
+                accounting_cost["calls"] += 1
+                accounting_cost["charged_bytes"] += result
+                accounting_cost["physical_bytes"] += physical_size
                 return result
-            with mock.patch.object(index._engine, "_write", new=write), capture_operation_timing() as timings:
+            with mock.patch.object(index._engine, "_compact_logical_size", new=size), capture_operation_timing() as timings:
                 wall, cpu = time.perf_counter(), time.process_time()
                 result = index.apply_delta(delta)
                 elapsed, cpu_elapsed = time.perf_counter() - wall, time.process_time() - cpu
@@ -959,16 +980,18 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
             self.assertTrue(all(value["failed_calls"] == 0 for value in timings.snapshot().values()))
             results[mode].append({"wall_seconds": elapsed, "cpu_seconds": cpu_elapsed,
                 "page_loads": index.node_reads, "pages_written": index.nodes_written,
-                "write_interval": write_cost, "owner_stage_timings": timings.snapshot()})
+                "peak_cache_items": index._engine.peak_cache_items, "peak_cache_bytes": index._engine.peak_cache_bytes,
+                "accounting_interval": accounting_cost, "owner_stage_timings": timings.snapshot()})
             connection.rollback()
             self.assertEqual(rows(), original_rows)
-        for reference, reused in zip(results["duplicate_normalization"], results["seal_local_reuse"]):
-            self.assertEqual(reference["pages_written"], reused["pages_written"])
-            self.assertEqual(reference["page_loads"], reused["page_loads"])
-            self.assertEqual(reference["write_interval"]["page_payloads_renormalized"],
-                             reused["write_interval"]["page_payloads_reused"])
-            self.assertGreater(reused["write_interval"]["page_payloads_reused"], 0)
-        return {**results, "exact_root_and_rows_equal": 1, "rollback_preserved": 1}
+        for reference, candidate in zip(results["full_encoding"], results["exact_accounting"]):
+            for name in ("pages_written", "page_loads", "peak_cache_items", "peak_cache_bytes"):
+                self.assertEqual(reference[name], candidate[name])
+            for name in ("calls", "charged_bytes", "physical_bytes"):
+                self.assertEqual(reference["accounting_interval"][name], candidate["accounting_interval"][name])
+            self.assertGreater(candidate["accounting_interval"]["calls"], 0)
+        return {**results, "exact_root_and_rows_equal": 1, "exact_cache_charge_and_peaks_equal": 1,
+                "rollback_preserved": 1}
 
     def _index_save_workload(self, *, owner_count, revisions, marker):
         """One fixed population; three actual deltas from the identical root."""
@@ -1063,7 +1086,7 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                 connection.rollback()
                 self.assertEqual(rows(), original_rows)
                 self.assertTrue(all(value["failed_calls"] == 0 for value in timings.snapshot().values()))
-                payload_matched = self._matched_payload_normalization(connection, view, rows, original, original_rows,
+                accounting_matched = self._matched_cache_accounting(connection, view, rows, original, original_rows,
                     delta, after, observed_rows)
                 # SourceProjection freezes nested mappings. asdict() tries to
                 # deepcopy those proxies; the canonical Mapping owner already
@@ -1083,7 +1106,7 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                     "cache_items_limit": index._engine.cache_items_limit, "cache_bytes_limit": index._engine.cache_bytes_limit,
                     "peak_cache_items": index._engine.peak_cache_items, "peak_cache_bytes": index._engine.peak_cache_bytes,
                     "owner_stage_timings": timings.snapshot(), "function_profile": _profile_numeric(profiler),
-                    "payload_normalization_comparison": payload_matched,
+                    "cache_accounting_comparison": accounting_matched,
                     "work": work, "audited_memberships": audited_memberships,
                     "exact_root_and_rows_equal": 1, "rollback_preserved": 1,
                     "reachable_pages_and_counts_exact": 1, "literal_queries_equal": 1,
@@ -1096,14 +1119,14 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                 "Instrumentation adds overhead; nested stages and callsite encoding times overlap and must not be summed.",
                 "Reference packing control establishes bytes/roots; qualified width-reuse timing evidence is retained separately rather than repeated.",
                 "Production page/cache settings retained; no cache enlargement, schema/layout change or additional retained index roots.",
-                "Successful cold loads are separate from warm node calls and lifetime count acquisitions; zero-crossing direction is explicit.",
+                "Cold loads, warm node calls and lifetime count acquisitions are separate; preparation derivation, zero-crossing visits and byte-bound reuse are distinguished.",
                 "Packed rows/candidate pages are work counts, not distinct scientific contributions or newly persisted pages.",
                 "No Host queue, provider, Python startup or production filesystem latency is represented by the in-memory SQLite fixture.",
-                "Payload-normalization comparison retains width reuse and event fusion in both arms; ABBA has no profiler/phase probe and measures the full writer interval separately.",
-                "Both arms normalize the finalized page once; the independent control additionally uses canonical full-body normalization, while reuse normalizes only its envelope.",
-                "Previously qualified fusion timing is retained separately, not replayed; candidate normalization and encoding sites are reported separately inside their parent pack stages.",
+                "Cache-accounting ABBA retains width reuse, event fusion, seal normalization and lifetime reuse in both arms; no profiler/phase probe runs in these paired writer intervals.",
+                "Only the expanded-view byte charge for strict-decoded pages differs: complete logical encoding versus exact compact-to-logical arithmetic; pending/domain bodies retain full encoding.",
+                "Roots, physical rows, load/write counts, charged-byte totals and cache peaks must agree; no cache-budget change or moved validation is credited as a saving.",
                 "index_event_preimages remains authentication only: one unfused interval versus multiple disjoint fused branch/leaf intervals, excluding mutation/packing.",
-                "Fused phase loads omit the inapplicable old two-pass event_edit_reloads statistic; payload_normalization_comparison reports write_interval, not event traversal timing.",
+                "Accounting hook durations are inclusive instrumentation and overlap their owner stages; full writer intervals, not hook savings alone, establish total synthetic effect.",
             ]}, sort_keys=True), flush=True)
         finally:
             connection.close()

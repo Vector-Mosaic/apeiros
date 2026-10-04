@@ -475,6 +475,12 @@ query database, and closes on success/failure.
 The one operation-local cache admits at most 1,024 entries and 8 MiB of accounted
 raw/decoded canonical views and validation flags. Oversized views may be returned
 uncached; this is not an RSS, aggregate-cgroup or transient-allocation guarantee.
+For an authenticated strict-decoded compact page, the expanded view's exact
+canonical byte charge is derived from the authenticated physical byte length,
+removed codec fields, named row fields and repeated typed key prefix. This avoids
+serializing the complete expanded view only to count it. Payload-size, hash,
+scope, summary, key and child checks remain unchanged; staged/domain values keep
+full canonical encoding. This changes neither cache admission nor stored bytes.
 Largest source fields/maps/vectors, explicit deltas, source-history inventories,
 disk scratch and genuine affected-owner fanout retain their real costs.
 

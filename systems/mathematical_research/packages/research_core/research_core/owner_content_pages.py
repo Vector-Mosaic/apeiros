@@ -166,6 +166,10 @@ class PageTree:
     _SUMMARY = {"digest", "kind", "count", "first", "last", "height", "used_bytes"}
     _COMPACT_CODEC = "tuple-prefix-v1"
     _CHILD_FIELDS = ("digest", "kind", "count", "first", "last", "height", "used_bytes")
+    _COMPACT_MEMBER_BYTES = (len(canonical_json_bytes({"key_prefix": [], "page_codec": _COMPACT_CODEC}))
+                             - len(b"[]") - 1)
+    _LEAF_ROW_MEMBER_BYTES = sum(len(name) + 3 for name in ("key", "value"))
+    _BRANCH_ROW_MEMBER_BYTES = sum(len(name) + 3 for name in _CHILD_FIELDS)
     _VALIDATION_FLAG_BYTES = len(canonical_json_bytes({"basic": False, "children": False, "native_json": False,
                                                      "newly_persisted": False}))
 
@@ -796,6 +800,28 @@ class PageTree:
     def _posting_items(self, tree, scope, after=None):
         yield from self._items(tree, scope, after)
 
+    def _compact_logical_size(self, body, logical, physical_size, *, encode_size):
+        """Exact expanded charge for an already-authenticated builtin page.
+
+        Values and non-codec envelope members are unchanged. Compact row arrays
+        become named objects, and each fence/key acquires the same typed prefix.
+        Only that small prefix needs encoding; no source/value encoding or
+        validation is replaced. Pending/domain bodies keep the full encoder.
+        """
+        prefix = body["key_prefix"]
+        prefix_size = len(encode_size(prefix))
+        leaf = body["kind"] == "range-cell"
+        field = "entries" if leaf else "children"
+        expanded = len(logical[field]) * (self._LEAF_ROW_MEMBER_BYTES if leaf else self._BRANCH_ROW_MEMBER_BYTES)
+        if prefix:
+            component_bytes = prefix_size - 2
+            if leaf:
+                expanded += sum(component_bytes + int(bool(row[0])) for row in body[field])
+            else:
+                expanded += sum(2 * component_bytes + int(bool(row[3])) + int(bool(row[4]))
+                                for row in body[field])
+        return physical_size - self._COMPACT_MEMBER_BYTES - prefix_size + expanded
+
     def _node(self, root, scope, *, children=True):
         if (set(root) != self._SUMMARY or root["kind"] not in {"range-cell", "range-branch"}
                 or not index_module._digest(root["digest"])
@@ -858,7 +884,14 @@ class PageTree:
                 # Retain one record but charge BOTH physical and reconstructed
                 # canonical byte extents, conservatively counting shared values
                 # twice. An over-budget decoded view evicts the raw record too.
-                record.cache_size += len(encode_size(logical))
+                # Strict-loaded builtin bodies have authenticated physical
+                # bytes. Their unchanged values need not be encoded again just
+                # to count this expanded view. Staged/domain values retain the
+                # full route, including its mutable-input behavior.
+                logical_size = (self._compact_logical_size(body, logical,
+                    record.cache_size - self._VALIDATION_FLAG_BYTES, encode_size=encode_size)
+                    if record.native_json else len(encode_size(logical)))
+                record.cache_size += logical_size
                 self._remember(("object", root["digest"], root["kind"]), record, record.cache_size)
             body = record.logical_body
         # A cached body never vouches for a newly supplied parent summary or
