@@ -8,6 +8,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
 
+import { scrubObservationText } from '../../../packages/codex-remote-core/dist/observation-content.js'
 import { CodexAppServerBoundary } from '../../../packages/codex-thread-core/dist/index.js'
 import type { MissionHostConfig, MissionModelProjection } from './config.js'
 import { PythonMissionBridge, type JsonObject } from './mission-bridge.js'
@@ -19,6 +20,92 @@ type HistoryCase = {
 }
 type Oracle = { cases: HistoryCase[]; projection: Record<string, any> }
 const RECEIPT = 'RH_NATIVE_HISTORY_RECEIPT:'
+const START_ERROR_RECEIPT = 'RH_NATIVE_HISTORY_START_ERROR:'
+const FAILURE_PHASES = [
+  'setup', 'seed_import', 'seed_snapshot', 'seed_initialize', 'seed_authorize', 'seed_bind',
+  'seed_inline_first', 'seed_inline_head', 'seed_paged_first', 'seed_paged_head', 'seed_checkpoint',
+  'seed_projection', 'seed_process', 'seed_decode', 'config_projection', 'loopback_listen',
+  'native_config', 'native_host', 'provider_request', 'provider_receipt', 'provider_websocket',
+  'provider_model', 'provider_catalog', 'rpc_initialize', 'rpc_config_read', 'rpc_thread_start',
+  'rpc_inject_items', 'rpc_goal_set', 'rpc_turn_start', 'rpc_thread_read', 'rpc_other', 'completion', 'cleanup',
+] as const
+type FailurePhase = typeof FAILURE_PHASES[number]
+const FAILURE_CATEGORIES = new Set([
+  'Error', 'AssertionError', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError',
+  'ValueError', 'KeyError', 'AttributeError', 'ImportError', 'ModuleNotFoundError',
+  'FileNotFoundError', 'PermissionError', 'OSError', 'RuntimeError', 'MissionInterfaceError',
+  'WorkspaceStoreError', 'WorkspaceIntegrityError', 'MissionBridgeError',
+  'GoalEpochMissionConsistencyError', 'AggregateError', 'JsonRpcResponseError', 'GoalEpochCancelledError',
+  'GoalEpochStartEffectUnknownError', 'GoalEpochInitialContextAppendError', 'GoalEpochSharedAuthorityLossError',
+  'MissionBridgeCancelledError', 'RpcInvalidRequest', 'RpcMethodNotFound', 'RpcInvalidParams',
+  'RpcInternalError', 'RpcServerError', 'RpcOtherError', 'OtherError',
+])
+const RPC_PHASES: Readonly<Record<string, FailurePhase>> = {
+  initialize: 'rpc_initialize', 'config/read': 'rpc_config_read', 'thread/start': 'rpc_thread_start',
+  'thread/inject_items': 'rpc_inject_items', 'thread/goal/set': 'rpc_goal_set',
+  'turn/start': 'rpc_turn_start', 'thread/read': 'rpc_thread_read',
+}
+
+class NativeHistoryFailure extends Error {
+  constructor(phase: FailurePhase, category: string, pythonFrame?: { file: string; line: number }) {
+    super('Credentialless native history fixture failed; see the closed category and source.')
+    this.name = `RhNativeHistory_${phase}_${FAILURE_CATEGORIES.has(category) ? category : 'OtherError'}`
+    // This is the actual Python traceback frame, not a guessed JS-to-TS map.
+    // The staging reader already admits genuine candidate .py source positions.
+    if (pythonFrame) this.stack = `${this.name}: ${this.message}\n    at python (${pythonFrame.file}:${pythonFrame.line}:1)`
+  }
+}
+
+function closedFailure(phase: FailurePhase, error: unknown): NativeHistoryFailure {
+  if (error instanceof NativeHistoryFailure) return error
+  // Core retains method/code separately from arbitrary native error messages.
+  // Follow only its bounded error/cause wrappers, choosing the original error
+  // before a later AggregateError containment failure. Never serialize objects.
+  const pending: unknown[] = [error]
+  for (let seen = 0; pending.length && seen < 8; seen++) {
+    const item = pending.shift()
+    if (!(item instanceof Error)) continue
+    const rpc = item as Error & { jsonRpcMethod?: unknown; jsonRpcCode?: unknown }
+    if (item.name === 'JsonRpcResponseError' && typeof rpc.jsonRpcMethod === 'string') {
+      const category = rpc.jsonRpcCode === -32600 ? 'RpcInvalidRequest'
+        : rpc.jsonRpcCode === -32601 ? 'RpcMethodNotFound'
+          : rpc.jsonRpcCode === -32602 ? 'RpcInvalidParams'
+            : rpc.jsonRpcCode === -32603 ? 'RpcInternalError'
+              : typeof rpc.jsonRpcCode === 'number' && Number.isSafeInteger(rpc.jsonRpcCode)
+                && rpc.jsonRpcCode >= -32099 && rpc.jsonRpcCode <= -32000 ? 'RpcServerError' : 'RpcOtherError'
+      return new NativeHistoryFailure(RPC_PHASES[rpc.jsonRpcMethod] ?? 'rpc_other', category)
+    }
+    if (item instanceof AggregateError) pending.unshift(...item.errors.slice(0, 4))
+    else if (item.cause !== undefined) pending.unshift(item.cause)
+  }
+  return new NativeHistoryFailure(phase, error instanceof Error ? error.name : 'OtherError')
+}
+
+export function nativeHistorySetupFailure(error: unknown): Error {
+  return closedFailure('setup', error)
+}
+
+function seedFailure(stderr: string, sourceRepoRoot: string): NativeHistoryFailure {
+  try {
+    const value = JSON.parse(stderr)
+    assert.deepEqual(Object.keys(value).sort(), ['category', 'phase', 'source'])
+    assert.ok(FAILURE_PHASES.includes(value.phase) && value.phase.startsWith('seed_'))
+    assert.ok(FAILURE_CATEGORIES.has(value.category))
+    let frame: { file: string; line: number } | undefined
+    if (value.source !== null) {
+      assert.deepEqual(Object.keys(value.source).sort(), ['file', 'line'])
+      assert.match(value.source.file, /^[A-Za-z0-9_./-]{1,512}\.py$/)
+      assert.ok(!value.source.file.split('/').some((part: string) => ['', '.', '..'].includes(part)))
+      const file = fs.realpathSync(path.join(sourceRepoRoot, value.source.file))
+      assert.ok(file.startsWith(fs.realpathSync(sourceRepoRoot) + path.sep) && fs.statSync(file).isFile())
+      assert.ok(Number.isSafeInteger(value.source.line) && value.source.line > 0 && value.source.line <= 9999999)
+      frame = { file, line: value.source.line }
+    }
+    return new NativeHistoryFailure(value.phase, value.category, frame)
+  } catch {
+    return new NativeHistoryFailure('seed_process', 'OtherError')
+  }
+}
 
 function deliveryChecksum(text: string): string {
   // A transport regression checksum, not a replacement for Store authentication.
@@ -80,10 +167,68 @@ function modelProjection(value: any): MissionModelProjection {
     usageIndex: value.usage.index, operationGuides: value.usage.operation_guides }
 }
 
-export async function runNativeHistoryDelivery(input: {
+type NativeHistoryInput = {
   config: MissionHostConfig; sourceRepoRoot: string; stateStore: MissionHostStateStore;
   allocateWorkspace: (prospectivePath?: string) => Promise<string>; nativePath: string;
-}): Promise<JsonObject> {
+}
+
+function nativeStartErrorDiagnostic(error: unknown, input: NativeHistoryInput): JsonObject | null {
+  const pending: unknown[] = [error]
+  for (let seen = 0; pending.length && seen < 8; seen++) {
+    const item = pending.shift()
+    if (!(item instanceof Error)) continue
+    const rpc = item as Error & { jsonRpcMethod?: unknown; jsonRpcCode?: unknown }
+    if (item.name === 'JsonRpcResponseError' && rpc.jsonRpcMethod === 'thread/start' && rpc.jsonRpcCode === -32603) {
+      // Only this original startup error scalar is admitted: never requests,
+      // provider bodies, stderr or session records. Reuse observation scrubbing
+      // before publishing, and replace only known disposable fixture paths.
+      const scrubbed = scrubObservationText(item.message)
+      let text = scrubbed.text
+      let redactions = scrubbed.redactionCount
+      const paths = [
+        [input.nativePath, '[fixture-native]'],
+        [path.dirname(input.nativePath), '[fixture-native-dir]'],
+        [input.sourceRepoRoot, '[fixture-source]'],
+        [input.config.repoRoot, '[fixture-repo]'],
+        [input.config.codexHome, '[fixture-codex-home]'],
+        [input.config.missionWorkspaceRoot, '[fixture-mission]'],
+        [input.config.goalsRoot, '[fixture-goals]'],
+        [input.config.runtimeDir, '[fixture-runtime]'],
+        [path.dirname(input.config.codexHome), '[fixture-root]'],
+      ].sort((left, right) => right[0]!.length - left[0]!.length)
+      for (const [value, label] of paths) {
+        const parts = text.split(value!)
+        redactions += parts.length - 1
+        text = parts.join(label!)
+      }
+      text = text.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '')
+        .replace(/[\u0000-\u001f\u007f-\u009f\u2028-\u202e\u2066-\u2069]/g, ' ')
+      const characters = Array.from(text, character =>
+        character.length === 1 && /[\uD800-\uDFFF]/.test(character) ? '\uFFFD' : character)
+      // original_characters is the SANITIZED pre-truncation scalar count.
+      // redactions counts credential spans plus fixed fixture-path substitutions.
+      return { method: 'thread/start', code: -32603, message: characters.slice(0, 1024).join(''),
+        original_characters: characters.length, truncated: characters.length > 1024, redactions }
+    }
+    if (item instanceof AggregateError) pending.unshift(...item.errors.slice(0, 4))
+    else if (item.cause !== undefined) pending.unshift(item.cause)
+  }
+  return null
+}
+
+export async function runNativeHistoryDelivery(input: NativeHistoryInput): Promise<JsonObject> {
+  const progress: { phase: FailurePhase } = { phase: 'setup' }
+  try {
+    return await runNativeHistoryDeliveryInner(input, progress)
+  } catch (error) {
+    // Native/test/provider errors can contain full tool bodies. The TAP result
+    // needs the real phase/category, not an arbitrary message or native dump.
+    throw closedFailure(progress.phase, error)
+  }
+}
+
+async function runNativeHistoryDeliveryInner(input: NativeHistoryInput,
+  progress: { phase: FailurePhase }): Promise<JsonObject> {
   const { sourceRepoRoot, stateStore, allocateWorkspace } = input
   assert.equal(process.platform, 'linux', 'native delivery is a staging-only Linux fixture')
   const nativePath = fs.realpathSync(input.nativePath)
@@ -92,15 +237,27 @@ export async function runNativeHistoryDelivery(input: {
   assert.equal(fs.existsSync(path.join(input.config.codexHome, 'auth.json')), false)
   assert.ok(!process.env.OPENAI_API_KEY && !process.env.CODEX_API_KEY && !process.env.OPENAI_ACCESS_TOKEN,
     'native fixture must not inherit provider credentials')
+  // The ordinary fake-boundary harness copies the instruction owners but does
+  // not need their built native-role carriers. Real Core validates those exact
+  // files, so retain the already-generated candidate bytes in its fixture root.
+  const roleRelative = 'systems/workstation_control/services/rh-mission-host/dist/agent-roles'
+  await fs.promises.mkdir(path.join(input.config.repoRoot, roleRelative), { recursive: true })
+  for (const name of ['rh_researcher', 'rh_helper', 'rh_historical', 'rh_restricted_review', 'fallback']) {
+    await fs.promises.copyFile(path.join(sourceRepoRoot, roleRelative, `${name}.toml`),
+      path.join(input.config.repoRoot, roleRelative, `${name}.toml`), fs.constants.COPYFILE_EXCL)
+  }
   await fs.promises.rmdir(input.config.missionWorkspaceRoot)
+  progress.phase = 'seed_process'
   const seeded = spawnSync(input.config.pythonPath, [
     path.join(sourceRepoRoot, 'systems/workstation_control/services/rh-mission-host/fixtures/native_history_delivery.py'),
     sourceRepoRoot, input.config.missionWorkspaceRoot, input.config.projectId, input.config.missionId, input.config.releaseSha,
   ], { cwd: sourceRepoRoot, encoding: 'utf8', maxBuffer: 4 * 1024 * 1024,
     env: { PATH: '/usr/bin:/bin', PYTHONUTF8: '1', PYTHONDONTWRITEBYTECODE: '1' } })
-  assert.equal(seeded.status, 0, seeded.stderr)
+  if (seeded.status !== 0) throw seedFailure(seeded.stderr, sourceRepoRoot)
+  progress.phase = 'seed_decode'
   const oracle = JSON.parse(seeded.stdout) as Oracle
   assert.deepEqual(oracle.cases.map(item => item.name), ['inline', 'paged'])
+  progress.phase = 'config_projection'
   const projection = oracle.projection
   const config: MissionHostConfig = { ...input.config, codexCliPath: nativePath,
     missionScriptPath: path.join(sourceRepoRoot, 'scripts/tools/rh_mission.py'),
@@ -121,6 +278,7 @@ export async function runNativeHistoryDelivery(input: {
   const receipts: JsonObject[] = []
   const controller = new AbortController()
   const server = http.createServer(async (request, response) => {
+    let providerPhase: FailurePhase = 'provider_request'
     try {
       assert.equal(request.method, 'POST')
       assert.equal(request.url, '/v1/responses')
@@ -135,9 +293,11 @@ export async function runNativeHistoryDelivery(input: {
       }
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
       if (requests === 0) {
+        providerPhase = 'provider_model'
         assert.equal(body.model, config.expectedModel)
         // The pinned Astra catalog selects Responses Lite: the actual tool
         // catalog travels as additional_tools input, not top-level tools.
+        providerPhase = 'provider_catalog'
         const tools = body.input?.filter((item: any) => item.type === 'additional_tools')
           .flatMap((item: any) => item.tools ?? []) ?? []
         const functions = tools.find((tool: any) => tool.type === 'namespace' && tool.name === 'functions')
@@ -146,6 +306,7 @@ export async function runNativeHistoryDelivery(input: {
       }
       let item: JsonObject | null = null
       if (pendingCall) {
+        providerPhase = 'provider_receipt'
         const selected = oracle.cases[delivered]
         const output = returnedOutput(body, pendingCall.callId, pendingCall.outputType)
         const outputText = pendingCall.outputText + '\n' + output
@@ -161,7 +322,7 @@ export async function runNativeHistoryDelivery(input: {
           pendingCall = { callId, outputType: 'function_call_output', cellId, outputText }
         } else if (selected) {
           const start = outputText.indexOf(RECEIPT)
-          assert.ok(start >= 0, `native code mode ended without its selected history receipt: ${output.slice(0, 2000)}`)
+          assert.ok(start >= 0, 'native code mode ended without its selected history receipt')
           const receipt = JSON.parse(outputText.slice(start + RECEIPT.length).split('\n')[0]!)
           assert.equal(receipt.handle, selected.handle)
           assert.equal(receipt.statement_characters, selected.statement_characters)
@@ -212,7 +373,7 @@ export async function runNativeHistoryDelivery(input: {
       response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Content-Length': Buffer.byteLength(payload) })
       response.end(payload)
     } catch (error) {
-      failure = error instanceof Error ? error : new Error(String(error))
+      failure = closedFailure(providerPhase, error)
       response.writeHead(500, { 'Content-Length': 0 }); response.end()
       controller.abort('credentialless fixture failed')
     }
@@ -222,11 +383,12 @@ export async function runNativeHistoryDelivery(input: {
   // No provider override, invented auth token or native patch is required.
   server.on('upgrade', (request, socket) => {
     if (request.url !== '/v1/responses' || request.headers.authorization) {
-      failure = new Error('unexpected native WebSocket endpoint or authorization')
+      failure = new NativeHistoryFailure('provider_websocket', 'AssertionError')
       controller.abort('credentialless fixture failed')
     }
     socket.end('HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
   })
+  progress.phase = 'loopback_listen'
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject)
     server.listen(0, '127.0.0.1', resolve)
@@ -235,6 +397,7 @@ export async function runNativeHistoryDelivery(input: {
   assert.ok(address && typeof address !== 'string')
   const priorHome = process.env.CODEX_HOME
   try {
+    progress.phase = 'native_config'
     await fs.promises.writeFile(path.join(config.codexHome, 'config.toml'), [
       'model = "gpt-6-astra"', 'model_provider = "openai"', 'cli_auth_credentials_store = "file"',
       'project_root_markers = []', `openai_base_url = "http://127.0.0.1:${address.port}/v1"`, '',
@@ -243,6 +406,7 @@ export async function runNativeHistoryDelivery(input: {
     // outer closed staging runner owns the loopback-only network boundary.
     process.env.CODEX_HOME = config.codexHome
     const bridge = new PythonMissionBridge(config)
+    let rejectedRequestPhase: FailurePhase | null = null
     const factory: CodexEpochBoundaryFactory = { create(workspace, callbacks) {
       return new CodexAppServerBoundary(nativePath, workspace, {
         restartOnUnexpectedExit: false,
@@ -253,7 +417,16 @@ export async function runNativeHistoryDelivery(input: {
         trustedMcpServerIds: [], trustedAppIds: [], dynamicToolHandler: callbacks.onDynamicToolCall,
         isIndependentDynamicToolRead: callbacks.isIndependentDynamicToolRead,
         preflightDynamicToolCall: callbacks.preflightDynamicToolCall,
-        onGoalEpochDiagnostic: callbacks.onGoalEpochDiagnostic, onExecutionObservation: callbacks.onExecutionObservation,
+        onGoalEpochDiagnostic: callbacks.onGoalEpochDiagnostic,
+        onExecutionObservation(event) {
+          // Retain only closed method/phase here, never native contents.
+          const phase = RPC_PHASES[event.source_method]
+          if (phase && event.kind === 'lifecycle' && event.phase === 'received' && !rejectedRequestPhase) {
+            progress.phase = phase
+          }
+          if (phase && event.phase === 'rejected' && !rejectedRequestPhase) rejectedRequestPhase = phase
+          return callbacks.onExecutionObservation(event)
+        },
         onNativeMaterialObserved: callbacks.onNativeMaterialObserved, onGoalTermination: callbacks.onGoalTermination,
         onMissionFence: callbacks.onMissionFence, onGoalEpochIdentityMaterialized: callbacks.onEpochIdentityMaterialized,
         onDescendantToolGrantRevoked: callbacks.onDescendantToolGrantRevoked,
@@ -261,8 +434,20 @@ export async function runNativeHistoryDelivery(input: {
     } }
     const host = new MissionHost(config, () => bridge, factory, stateStore, undefined, allocateWorkspace,
       null, async () => delivered === oracle.cases.length)
-    const result = await host.run(controller.signal)
+    progress.phase = 'native_host'
+    let result: Awaited<ReturnType<MissionHost['run']>>
+    try {
+      result = await host.run(controller.signal)
+    } catch (error) {
+      // A scripted provider assertion deliberately aborts the fixture. Preserve
+      // that already-classified failure even if Host cancellation also throws.
+      if (failure) throw failure
+      const diagnostic = nativeStartErrorDiagnostic(error, { ...input, nativePath })
+      if (diagnostic) process.stdout.write(`${START_ERROR_RECEIPT}${JSON.stringify(diagnostic)}\n`)
+      throw closedFailure(rejectedRequestPhase ?? progress.phase, error)
+    }
     if (failure) throw failure
+    progress.phase = 'completion'
     assert.equal(delivered, oracle.cases.length)
     assert.equal(result.status, 'operator_stopped_after_checkpoint')
     return { status: 'passed', provider: 'credentialless_private_loopback', native_code_mode: true,
@@ -271,7 +456,11 @@ export async function runNativeHistoryDelivery(input: {
   } finally {
     if (priorHome === undefined) delete process.env.CODEX_HOME
     else process.env.CODEX_HOME = priorHome
-    server.closeAllConnections()
-    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
+    try {
+      server.closeAllConnections()
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
+    } catch (error) {
+      throw closedFailure('cleanup', error)
+    }
   }
 }

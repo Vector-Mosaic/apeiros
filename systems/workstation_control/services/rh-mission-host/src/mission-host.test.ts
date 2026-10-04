@@ -26,7 +26,7 @@ import { PINNED_MODEL_CATALOG_RELATIVE_PATH, type MissionHostConfig } from './co
 import { consumePendingForceStop } from './main.js'
 import { MissionExecutionObserver } from './execution-observer.js'
 import { GoalBlockedContext } from './goal-blocked-context.js'
-import { runNativeHistoryDelivery } from './native-history-delivery.fixture.js'
+import { nativeHistorySetupFailure, runNativeHistoryDelivery } from './native-history-delivery.fixture.js'
 import { projectNativeObservation } from '../../../packages/codex-thread-core/dist/native-observation.js'
 import { readRhObservationRows, readRhObservationContent } from './observation-store.js'
 import {
@@ -90,10 +90,10 @@ const immutableCatalogFixtures = new Set<string>()
 test('native code mode receives exact historical arguments through real Host Core and owner pagination', {
   skip: process.env.RH_HISTORY_NATIVE_CODEX ? false : 'requires the closed staging native-history runtime selector',
 }, async () => {
-  const harness = await createHarness([])
+  const harness = await createHarness([]).catch(error => { throw nativeHistorySetupFailure(error) })
   try {
     const result = await runNativeHistoryDelivery({
-      config: { ...harness.config, pythonPath: resolvePythonExecutable() },
+      config: harness.config,
       sourceRepoRoot: SOURCE_REPO_ROOT, stateStore: harness.store,
       allocateWorkspace: harness.allocateWorkspace, nativePath: process.env.RH_HISTORY_NATIVE_CODEX!,
     })
@@ -839,6 +839,9 @@ function runPreservedRehearsalPython(
 ): JsonObject {
   // Import owns source admission; the controller preserves its immutable custody.
   // Rehearsal readback observes the exercised derivative, not another global audit.
+  // In v3, R's existing before/after snapshots own scientific state assertions;
+  // H only checks import/lease custody and fresh metadata, without projecting the
+  // same Executive orientation a second time at either boundary.
   const code = mode === 'prepare'
     ? [
         'import json, sys',
@@ -879,14 +882,20 @@ function runPreservedRehearsalPython(
         'owner=stable_principal_owner_binding(principal)',
         'assert report.writer_owner==owner and report.writer_lifecycle=="quiesced"',
         'lease=store.claim_writer(owner=owner,creation_basis="test-only preserved-research rehearsal",expected_project_commit=int(metadata["current_project_commit"]),expected_root_digest=str(metadata["current_root_digest"]),expected_canonical_authority_digest=str(metadata["canonical_authority_digest"]),expected_current_epoch=None)',
-        'interface=MissionInterface.open(target,request["project_id"],request["mission_id"],canonical_repo_root=runtime)',
-        'snapshot=interface.host_snapshot()',
-        'strategy=snapshot["current_state"]["strategy"]["reference"]',
-        'checkpoint=snapshot["current_state"]["checkpoint"]["reference"]',
-        'assert snapshot["executive_orientation"]["current_strategy"]["handle"]==request["strategy_handle"]',
-        'assert strategy["payload_sha256"]==request["strategy_payload_sha256"]',
-        'assert checkpoint=={"checkpoint_id":request["checkpoint_id"],"payload_sha256":request["checkpoint_sha256"]}',
-        'print(json.dumps({"workspace_root":str(target),"writer_epoch":lease.epoch,"writer_owner":lease.owner,"project_commit":snapshot["authorization_cut"]["project_commit"],"root_digest":snapshot["authorization_cut"]["current_root_digest"],"transition_head_digest":snapshot["authorization_cut"]["transition_head_digest"],"checkpoint":checkpoint,"strategy":strategy,"strategy_handle":snapshot["executive_orientation"]["current_strategy"]["handle"],"source_manifest_sha256":report.source_manifest_sha256,"source_database_sha256":report.source_database_sha256},sort_keys=True))',
+        'if request["schema_version"].endswith(".v3"):',
+        ' metadata=store.read_metadata()',
+        ' assert metadata["current_writer_epoch"]==lease.epoch',
+        ' result={"workspace_root":str(target),"writer_epoch":lease.epoch,"writer_owner":lease.owner,"project_commit":metadata["current_project_commit"],"root_digest":metadata["current_root_digest"],"transition_head_digest":metadata["transition_head_digest"],"source_manifest_sha256":report.source_manifest_sha256,"source_database_sha256":report.source_database_sha256}',
+        'else:',
+        ' interface=MissionInterface.open(target,request["project_id"],request["mission_id"],canonical_repo_root=runtime)',
+        ' snapshot=interface.host_snapshot()',
+        ' strategy=snapshot["current_state"]["strategy"]["reference"]',
+        ' checkpoint=snapshot["current_state"]["checkpoint"]["reference"]',
+        ' assert snapshot["executive_orientation"]["current_strategy"]["handle"]==request["strategy_handle"]',
+        ' assert strategy["payload_sha256"]==request["strategy_payload_sha256"]',
+        ' assert checkpoint=={"checkpoint_id":request["checkpoint_id"],"payload_sha256":request["checkpoint_sha256"]}',
+        ' result={"workspace_root":str(target),"writer_epoch":lease.epoch,"writer_owner":lease.owner,"project_commit":snapshot["authorization_cut"]["project_commit"],"root_digest":snapshot["authorization_cut"]["current_root_digest"],"transition_head_digest":snapshot["authorization_cut"]["transition_head_digest"],"checkpoint":checkpoint,"strategy":strategy,"strategy_handle":snapshot["executive_orientation"]["current_strategy"]["handle"],"source_manifest_sha256":report.source_manifest_sha256,"source_database_sha256":report.source_database_sha256}',
+        'print(json.dumps(result,sort_keys=True))',
       ].join('\n')
     : [
         'import json, sqlite3, sys',
@@ -898,14 +907,23 @@ function runPreservedRehearsalPython(
         "wc_packages=repo/'systems'/'workstation_control'/'packages'",
         'sys.path[:0]=[str(research_root),str(wc_packages)]',
         'from research_core.mission_interface import MissionInterface',
-        'interface=MissionInterface.open(target,request["project_id"],request["mission_id"],canonical_repo_root=Path(request.get("runtime_release_root",str(repo))))',
-        'store=interface._store',
-        'snapshot=interface.host_snapshot()',
+        'if request["schema_version"].endswith(".v3"):',
+        ' from research_core.workspace_paths import WorkspacePaths',
+        ' from research_core.workspace_store import WorkspaceStore',
+        ' store=WorkspaceStore.open(WorkspacePaths.from_root(target),expected_project_id=request["project_id"])',
+        'else:',
+        ' interface=MissionInterface.open(target,request["project_id"],request["mission_id"],canonical_repo_root=Path(request.get("runtime_release_root",str(repo))))',
+        ' store=interface._store',
+        ' snapshot=interface.host_snapshot()',
         'metadata=store.read_metadata()',
         'with sqlite3.connect(target/"workspace.sqlite3") as connection:',
         ' connection.row_factory=sqlite3.Row',
         ' writer=connection.execute("SELECT epoch, owner FROM writer_epoch WHERE epoch = ?",(metadata["current_writer_epoch"],)).fetchone()',
-        'print(json.dumps({"writer_epoch":int(writer["epoch"]),"writer_owner":str(writer["owner"]),"project_commit":snapshot["authorization_cut"]["project_commit"],"root_digest":snapshot["authorization_cut"]["current_root_digest"],"transition_head_digest":snapshot["authorization_cut"]["transition_head_digest"],"checkpoint":snapshot["current_state"]["checkpoint"]["reference"],"strategy":snapshot["current_state"]["strategy"]["reference"],"strategy_handle":snapshot["executive_orientation"]["current_strategy"]["handle"]},sort_keys=True))',
+        'if request["schema_version"].endswith(".v3"):',
+        ' result={"writer_epoch":int(writer["epoch"]),"writer_owner":str(writer["owner"]),"project_commit":metadata["current_project_commit"],"root_digest":metadata["current_root_digest"],"transition_head_digest":metadata["transition_head_digest"]}',
+        'else:',
+        ' result={"writer_epoch":int(writer["epoch"]),"writer_owner":str(writer["owner"]),"project_commit":snapshot["authorization_cut"]["project_commit"],"root_digest":snapshot["authorization_cut"]["current_root_digest"],"transition_head_digest":snapshot["authorization_cut"]["transition_head_digest"],"checkpoint":snapshot["current_state"]["checkpoint"]["reference"],"strategy":snapshot["current_state"]["strategy"]["reference"],"strategy_handle":snapshot["executive_orientation"]["current_strategy"]["handle"]}',
+        'print(json.dumps(result,sort_keys=True))',
       ].join('\n')
   const completed = spawnSync(
     descriptor.python_path,
@@ -8491,6 +8509,7 @@ test(
       PRESERVED_REHEARSAL_DESCRIPTOR_PATH,
     )
     const preparedAcceptance = descriptor.schema_version.endsWith('.v2') || descriptor.schema_version.endsWith('.v3')
+    const currentSnapshot = descriptor.schema_version.endsWith('.v3')
     assert.equal(SOURCE_REPO_ROOT.endsWith(descriptor.harness_release_sha ?? descriptor.release_sha), true)
     const runtimeRoot = fs.realpathSync.native(descriptor.runtime_release_root ?? SOURCE_REPO_ROOT)
     assert.equal(path.basename(runtimeRoot), descriptor.runtime_release_sha ?? descriptor.release_sha)
@@ -8590,15 +8609,17 @@ test(
       assert.equal(preparedWorkspace.project_commit, descriptor.project_commit)
       assert.equal(preparedWorkspace.root_digest, descriptor.root_digest)
       assert.equal(preparedWorkspace.transition_head_digest, descriptor.transition_head_digest)
-      assert.deepEqual(preparedWorkspace.checkpoint, {
-        checkpoint_id: descriptor.checkpoint_id,
-        payload_sha256: descriptor.checkpoint_sha256,
-      })
-      assert.equal(preparedWorkspace.strategy_handle, descriptor.strategy_handle)
-      assert.equal(
-        (preparedWorkspace.strategy as JsonObject).payload_sha256,
-        descriptor.strategy_payload_sha256,
-      )
+      if (!currentSnapshot) {
+        assert.deepEqual(preparedWorkspace.checkpoint, {
+          checkpoint_id: descriptor.checkpoint_id,
+          payload_sha256: descriptor.checkpoint_sha256,
+        })
+        assert.equal(preparedWorkspace.strategy_handle, descriptor.strategy_handle)
+        assert.equal(
+          (preparedWorkspace.strategy as JsonObject).payload_sha256,
+          descriptor.strategy_payload_sha256,
+        )
+      }
       phaseProgress('derivative_prepare', true)
 
       const config: MissionHostConfig = {
@@ -8667,6 +8688,16 @@ test(
           .handle,
         descriptor.strategy_handle,
       )
+      if (currentSnapshot) {
+        assert.equal(
+          ((beforeCurrentState.strategy as JsonObject).reference as JsonObject).payload_sha256,
+          descriptor.strategy_payload_sha256,
+        )
+        assert.equal(
+          (beforeSnapshot.authorization_cut as JsonObject).transition_head_digest,
+          descriptor.transition_head_digest,
+        )
+      }
       phaseProgress('host_snapshot', true)
 
       phaseProgress('observer_reads')
@@ -8750,12 +8781,24 @@ test(
       )
       assert.equal(readback.writer_epoch, preparedWorkspace.writer_epoch)
       assert.equal(readback.writer_owner, preparedWorkspace.writer_owner)
-      assert.equal(readback.strategy_handle, descriptor.strategy_handle)
-      assert.equal(
-        (readback.strategy as JsonObject).payload_sha256,
-        descriptor.strategy_payload_sha256,
-      )
-      assert.deepEqual(readback.checkpoint, latestCheckpoint)
+      if (currentSnapshot) {
+        assert.equal(
+          ((afterSnapshot.executive_orientation as JsonObject).current_strategy as JsonObject).handle,
+          descriptor.strategy_handle,
+        )
+        assert.equal((afterStrategy.reference as JsonObject).payload_sha256, descriptor.strategy_payload_sha256)
+        const afterCut = afterSnapshot.authorization_cut as JsonObject
+        assert.equal(readback.project_commit, afterCut.project_commit)
+        assert.equal(readback.root_digest, afterCut.current_root_digest)
+        assert.equal(readback.transition_head_digest, afterCut.transition_head_digest)
+      } else {
+        assert.equal(readback.strategy_handle, descriptor.strategy_handle)
+        assert.equal(
+          (readback.strategy as JsonObject).payload_sha256,
+          descriptor.strategy_payload_sha256,
+        )
+        assert.deepEqual(readback.checkpoint, latestCheckpoint)
+      }
       assert.equal(
         Number(readback.project_commit) > descriptor.project_commit,
         true,

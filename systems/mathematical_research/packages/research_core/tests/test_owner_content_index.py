@@ -439,6 +439,44 @@ class OwnerContentIndexTests(unittest.TestCase):
                     self.assertTrue(engine._object(root["digest"], root["kind"]).native_json)
                     self.assertEqual(_native_json_bytes(observed), expected)
 
+            # Reuse only the normalized representation for encoding; pending
+            # domain values and the original canonical full-body route agree.
+            engine = pages_module.PageTree(packed, compact_page_keys=True)
+            cases = [value for value, _expected in domain_pairs] + [domain,
+                {True: ("Σ", -0.0, 2 ** 80)}, NumberSubclass(7), TextSubclass("Σ")]
+            for value in cases:
+                with self.subTest(sealed_domain=type(value).__name__), engine._operation():
+                    items = [{"key": ["sealed-domain", 1], "value": {"inline": {"chunk": value}}}]
+                    root = engine._seal(engine._OVERFLOW, "range-cell", items)
+                    pending = engine._pending[root["digest"]]
+                    body, raw, references = pending
+                    self.assertIs(body["entries"][0][1]["inline"]["chunk"], value)
+                    self.assertEqual(raw, canonical_json_bytes(body))
+                    self.assertEqual(root["digest"], hashlib.sha256(raw).hexdigest())
+                    self.assertFalse(engine._object(root["digest"], root["kind"]).native_json)
+                    original_write = engine._write
+                    def full_body(kind, references=(), *, _normalized_page=None, **payload):
+                        return original_write(kind, references, **payload)
+                    with mock.patch.object(engine, "_write", new=full_body):
+                        self.assertEqual(engine._seal(engine._OVERFLOW, "range-cell", items), root)
+                    self.assertEqual(engine._pending[root["digest"]][1:], pending[1:])
+                    engine._pending[root["digest"]] = (body, b"different staged bytes", references)
+                    with self.assertRaisesRegex(IndexIntegrityError, "staged object collision"):
+                        engine._seal(engine._OVERFLOW, "range-cell", items)
+                    engine._pending[root["digest"]] = pending
+            for invalid in (float("nan"), float("inf"), "\ud800"):
+                with engine._operation(), self.assertRaises((ValueError, UnicodeEncodeError)):
+                    engine._seal(engine._OVERFLOW, "range-cell",
+                        [{"key": ["invalid"], "value": {"inline": {"chunk": invalid}}}])
+            with engine._operation():
+                items = [{"key": ["metadata"], "value": {"inline": {"chunk": "Σ"}}}]
+                payload, used, normalized = engine._compact_payload("range-cell", items)
+                digest = engine._write("range-cell", _normalized_page=normalized,
+                    metadata=domain, used_bytes=used, **payload)
+                body, raw, _references = engine._pending[digest]
+                self.assertIs(body["metadata"], domain)
+                self.assertEqual(raw, canonical_json_bytes(body))
+
             value = {"qualification": "Straße Σ", "count": 2 ** 80, "present": True}
 
             digest = packed._store("native-guard", value=value)
@@ -594,10 +632,11 @@ class OwnerContentIndexTests(unittest.TestCase):
                 groups = list(compact._page_groups(leaf_items, "range-cell", prepared=True))
             for group, state in groups:
                 with mock.patch.object(compact, "_compact_profile", side_effect=AssertionError("reprofiled finalized page")):
-                    payload, used = compact._compact_payload("range-cell", group, prepared=state)
+                    payload, used, normalized = compact._compact_payload("range-cell", group, prepared=state)
                     with compact._operation():
                         compact._seal(scope, "range-cell", group, prepared=state)
                 self.assertEqual(used, len(canonical_json_bytes(payload)))
+                self.assertEqual(_native_json_bytes(normalized), canonical_json_bytes(payload))
                 self.assertLessEqual(used, compact.page_bytes)
                 with self.assertRaisesRegex(IndexIntegrityError, "size accounting"):
                     compact._compact_payload("range-cell", group,

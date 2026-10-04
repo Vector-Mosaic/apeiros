@@ -21,7 +21,7 @@ from itertools import pairwise, zip_longest
 from types import MappingProxyType, SimpleNamespace
 
 from . import owner_content_index as index_module
-from .json_support import canonical_json_bytes
+from .json_support import canonical_json_bytes, json_compatible
 from .observability import report_preparation_progress
 from .operation_timing import operation_timing_stage
 from .owner_content_storage import (
@@ -32,10 +32,11 @@ _SOURCE_FIELDS = ("reference", "payload_digest", "origin_commit", "source_origin
 
 
 def _native_json_bytes(value):
-    """Encode caller-proven builtin JSON, without domain normalization.
+    """Encode caller-proven JSON-ready values, without domain normalization.
 
-    Only strict-decoded trees (and closed, explicitly typed scalar records)
-    qualify. This is not a validator or a replacement for canonical_json_bytes:
+    Strict-decoded trees, closed explicitly typed scalar records, and the
+    canonical owner's already-normalized values qualify. This is not a
+    validator or a replacement for canonical_json_bytes:
     domain mappings and non-string object keys still require its normalization.
     Keep these options byte-identical to that owner's final JSON encoding.
     """
@@ -223,7 +224,7 @@ class PageTree:
             self.peak_cache_bytes = max(self.peak_cache_bytes, self._cache_bytes)
         return value
 
-    def _write(self, kind, references=(), **payload):
+    def _write(self, kind, references=(), *, _normalized_page=None, **payload):
         if self._bootstrap_scratch is not None:
             # Bulk pages are final when sealed. Reuse the existing collision
             # owner, inside the caller's transaction; never commit here.
@@ -231,7 +232,15 @@ class PageTree:
                 self.bootstrap_buffers["pending_objects_peak"], len(self._pending))
             return self.packed._store(kind, **payload)
         body = {"domain": self.packed._DOMAIN, "profile": self.packed.profile_sha256, "kind": kind, **payload}
-        raw = canonical_json_bytes(body)
+        if _normalized_page is None:
+            raw = canonical_json_bytes(body)
+        else:
+            # This exact seal already normalized and encoded the page payload
+            # for its actual-size check. Normalize only the added envelope;
+            # keep the original domain-bearing body in pending custody below.
+            envelope = json_compatible({name: value for name, value in body.items()
+                                        if name not in _normalized_page})
+            raw = _native_json_bytes({**envelope, **_normalized_page})
         digest = hashlib.sha256(raw).hexdigest()
         previous = self._pending.get(digest)
         if previous is not None and previous[1] != raw:
@@ -440,8 +449,9 @@ class PageTree:
     def _seal(self, scope, kind, items, *, prepared=None):
         leaf = kind == "range-cell"
         field = "entries" if leaf else "children"
+        normalized_page = None
         if self.compact_page_keys:
-            payload, used = self._compact_payload(kind, items, prepared=prepared)
+            payload, used, normalized_page = self._compact_payload(kind, items, prepared=prepared)
         else:
             payload, used = {field: items}, len(canonical_json_bytes(items))
         if used > self.page_bytes:
@@ -460,7 +470,8 @@ class PageTree:
                 references.extend(self._value_references(scope, tuple(item["key"]), value))
         else:
             references.extend(child["digest"] for child in items)
-        digest = self._write(kind, references, scope=list(scope), count=count, first=first, last=last,
+        digest = self._write(kind, references, _normalized_page=normalized_page,
+                             scope=list(scope), count=count, first=first, last=last,
                              height=height, used_bytes=used, **payload,
                              **({"page_codec": self._COMPACT_CODEC} if self.compact_page_keys else {}))
         return {"digest": digest, "kind": kind, "count": count, "first": first, "last": last,
@@ -571,10 +582,11 @@ class PageTree:
                 [[item[name][width:] if name in {"first", "last"} else item[name]
                   for name in self._CHILD_FIELDS] for item in items])
         payload = {"key_prefix": list(prefix), "entries" if leaf else "children": rows}
-        actual = len(canonical_json_bytes(payload))
+        normalized = json_compatible(payload)
+        actual = len(_native_json_bytes(normalized))
         if state is not None and actual != state.size:
             raise self.integrity_error("owner content pages: compact size accounting differs")
-        return payload, actual
+        return payload, actual, normalized
 
     def _compact_groups(self, items, kind):
         previous, previous_state, current, state = None, None, [], None

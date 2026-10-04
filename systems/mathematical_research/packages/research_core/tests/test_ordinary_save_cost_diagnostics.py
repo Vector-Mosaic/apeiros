@@ -243,6 +243,8 @@ class _IndexSaveProbe:
             "_write", "_mutate_leaf_entries", "replace_live_root", "_object_references")}
         load, lifetime, stored_bytes = packed._load_record, packed._lifetime_row, packed._stored_bytes
         encode = index_fixture.pages_module.canonical_json_bytes
+        native_encode = index_fixture.pages_module._native_json_bytes
+        normalize = index_fixture.pages_module.json_compatible
 
         def many(root, scope, keys):
             outer = scope == engine._scope("events") and self.phase != "event_preimages"
@@ -348,13 +350,13 @@ class _IndexSaveProbe:
             with self.state(encoding_site="full_body"):
                 return original["_write"](kind, references, **payload)
 
-        def encoded(value):
+        def encoded(value, *, encoder=encode):
             site = self.encoding_site
             if site == "row_profile":
                 site = "leaf_value_width" if value is self.profile_value else "key_or_child_width"
             row = self.encoding[self.role + "_" + site]
             started = time.perf_counter()
-            result = encode(value)
+            result = encoder(value)
             row["wall_seconds"] += time.perf_counter() - started
             row["calls"] += 1
             row["encoded_bytes"] += len(result)
@@ -364,6 +366,19 @@ class _IndexSaveProbe:
                     row["closed_membership_calls"] += 1
                     row["same_previous_membership"] += int(member == self.last_membership)
                 self.last_membership = member
+            return result
+
+        def native_encoded(value):
+            if self.encoding_site not in {"final_payload", "full_body"}:
+                return native_encode(value)
+            return encoded(value, encoder=native_encode)
+
+        def normalized(value):
+            row = self.encoding[self.role + "_" + self.encoding_site + "_normalization"]
+            started = time.perf_counter()
+            result = normalize(value)
+            row["wall_seconds"] += time.perf_counter() - started
+            row["calls"] += 1
             return result
 
         replacements = {"_get_many": many, "_edit": edit, "_replace_event_targets": event_targets,
@@ -376,6 +391,8 @@ class _IndexSaveProbe:
             for name, replacement in (("_load_record", loaded), ("_lifetime_row", lifetime_row), ("_stored_bytes", decoded)):
                 patches.enter_context(mock.patch.object(packed, name, new=replacement))
             patches.enter_context(mock.patch.object(index_fixture.pages_module, "canonical_json_bytes", new=encoded))
+            patches.enter_context(mock.patch.object(index_fixture.pages_module, "_native_json_bytes", new=native_encoded))
+            patches.enter_context(mock.patch.object(index_fixture.pages_module, "json_compatible", new=normalized))
             yield
 
     def summary(self):
@@ -733,7 +750,7 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                 def unfused_events(root, targets):
                     # Keep this historical point/batch/encoding comparison on
                     # its original two-pass route in EVERY arm. The separate
-                    # save matrix below isolates the new fused traversal.
+                    # qualified save-matrix evidence separately isolates fusion.
                     return index_fixture._unfused_event_targets(engine, root, targets)
 
                 profiler = cProfile.Profile()
@@ -747,6 +764,7 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                             (engine, "_node", node), (engine, "_rebalance", rebalance),
                             (engine, "_compact_profile", row_profile),
                             (engine.packed, "_load_record", load),
+                            (index_fixture.pages_module, "json_compatible", normalizer),
                             (json_module, "json_compatible", normalizer)):
                         counters.enter_context(mock.patch.object(owner, name, new=replacement))
                     wall, cpu = time.perf_counter(), time.process_time()
@@ -910,24 +928,29 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                 method(value, widths)
         self.assertEqual(set(widths), {True, False})
 
-    def _matched_event_fusion(self, connection, view, rows, original, original_rows, delta, after, observed_rows):
-        """Isolate event fusion; both arms retain current width reuse."""
-        results = {"unfused": [], "fused": []}
-        for mode in ("unfused", "fused", "fused", "unfused"):
+    def _matched_payload_normalization(self, connection, view, rows, original, original_rows, delta, after, observed_rows):
+        """Isolate seal-local reuse; both arms retain width reuse and event fusion."""
+        results = {"duplicate_normalization": [], "seal_local_reuse": []}
+        for mode in ("duplicate_normalization", "seal_local_reuse", "seal_local_reuse", "duplicate_normalization"):
             connection.execute("BEGIN")
             index = view(original)
-            fused = index._engine._replace_event_targets
-            event = {}
-            def replace_targets(root, targets):
-                reads, written = index.node_reads, index.nodes_written
+            original_write = index._engine._write
+            write_cost = {"wall_inclusive_seconds": 0.0, "cpu_inclusive_seconds": 0.0,
+                          "calls": 0, "page_payloads_reused": 0, "page_payloads_renormalized": 0}
+            def write(kind, references=(), *, _normalized_page=None, **payload):
+                reusable = _normalized_page is not None
+                # The control executes the unchanged canonical full-body route,
+                # not the candidate's normalized-envelope branch.
+                reuse = mode == "seal_local_reuse"
                 wall, cpu = time.perf_counter(), time.process_time()
-                result = (index_fixture._unfused_event_targets(index._engine, root, targets)
-                          if mode == "unfused" else fused(root, targets))
-                event.update(wall_inclusive_seconds=time.perf_counter() - wall,
-                    cpu_inclusive_seconds=time.process_time() - cpu, target_keys=len(targets),
-                    page_loads=index.node_reads - reads, pages_written=index.nodes_written - written)
+                result = original_write(kind, references,
+                    _normalized_page=_normalized_page if reuse else None, **payload)
+                write_cost["wall_inclusive_seconds"] += time.perf_counter() - wall
+                write_cost["cpu_inclusive_seconds"] += time.process_time() - cpu
+                write_cost["calls"] += 1
+                write_cost["page_payloads_reused" if reuse else "page_payloads_renormalized"] += int(reusable)
                 return result
-            with mock.patch.object(index._engine, "_replace_event_targets", new=replace_targets), capture_operation_timing() as timings:
+            with mock.patch.object(index._engine, "_write", new=write), capture_operation_timing() as timings:
                 wall, cpu = time.perf_counter(), time.process_time()
                 result = index.apply_delta(delta)
                 elapsed, cpu_elapsed = time.perf_counter() - wall, time.process_time() - cpu
@@ -936,12 +959,15 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
             self.assertTrue(all(value["failed_calls"] == 0 for value in timings.snapshot().values()))
             results[mode].append({"wall_seconds": elapsed, "cpu_seconds": cpu_elapsed,
                 "page_loads": index.node_reads, "pages_written": index.nodes_written,
-                "event_interval": event, "owner_stage_timings": timings.snapshot()})
+                "write_interval": write_cost, "owner_stage_timings": timings.snapshot()})
             connection.rollback()
             self.assertEqual(rows(), original_rows)
-        for reference, fused in zip(results["unfused"], results["fused"]):
-            self.assertEqual(reference["pages_written"], fused["pages_written"])
-            self.assertEqual(reference["event_interval"]["target_keys"], fused["event_interval"]["target_keys"])
+        for reference, reused in zip(results["duplicate_normalization"], results["seal_local_reuse"]):
+            self.assertEqual(reference["pages_written"], reused["pages_written"])
+            self.assertEqual(reference["page_loads"], reused["page_loads"])
+            self.assertEqual(reference["write_interval"]["page_payloads_renormalized"],
+                             reused["write_interval"]["page_payloads_reused"])
+            self.assertGreater(reused["write_interval"]["page_payloads_reused"], 0)
         return {**results, "exact_root_and_rows_equal": 1, "rollback_preserved": 1}
 
     def _index_save_workload(self, *, owner_count, revisions, marker):
@@ -1037,7 +1063,7 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                 connection.rollback()
                 self.assertEqual(rows(), original_rows)
                 self.assertTrue(all(value["failed_calls"] == 0 for value in timings.snapshot().values()))
-                event_matched = self._matched_event_fusion(connection, view, rows, original, original_rows,
+                payload_matched = self._matched_payload_normalization(connection, view, rows, original, original_rows,
                     delta, after, observed_rows)
                 # SourceProjection freezes nested mappings. asdict() tries to
                 # deepcopy those proxies; the canonical Mapping owner already
@@ -1057,7 +1083,7 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                     "cache_items_limit": index._engine.cache_items_limit, "cache_bytes_limit": index._engine.cache_bytes_limit,
                     "peak_cache_items": index._engine.peak_cache_items, "peak_cache_bytes": index._engine.peak_cache_bytes,
                     "owner_stage_timings": timings.snapshot(), "function_profile": _profile_numeric(profiler),
-                    "event_fusion_comparison": event_matched,
+                    "payload_normalization_comparison": payload_matched,
                     "work": work, "audited_memberships": audited_memberships,
                     "exact_root_and_rows_equal": 1, "rollback_preserved": 1,
                     "reachable_pages_and_counts_exact": 1, "literal_queries_equal": 1,
@@ -1073,9 +1099,11 @@ class OrdinarySaveCostDiagnosticsTests(unittest.TestCase):
                 "Successful cold loads are separate from warm node calls and lifetime count acquisitions; zero-crossing direction is explicit.",
                 "Packed rows/candidate pages are work counts, not distinct scientific contributions or newly persisted pages.",
                 "No Host queue, provider, Python startup or production filesystem latency is represented by the in-memory SQLite fixture.",
-                "Event-fusion comparison retains width reuse in both arms; two orders have no profiler/phase probe, and event_interval includes reads plus edits.",
+                "Payload-normalization comparison retains width reuse and event fusion in both arms; ABBA has no profiler/phase probe and measures the full writer interval separately.",
+                "Both arms normalize the finalized page once; the independent control additionally uses canonical full-body normalization, while reuse normalizes only its envelope.",
+                "Previously qualified fusion timing is retained separately, not replayed; candidate normalization and encoding sites are reported separately inside their parent pack stages.",
                 "index_event_preimages remains authentication only: one unfused interval versus multiple disjoint fused branch/leaf intervals, excluding mutation/packing.",
-                "Fused phase loads and matched event_interval totals replace the inapplicable old two-pass event_edit_reloads statistic; absence is not zero.",
+                "Fused phase loads omit the inapplicable old two-pass event_edit_reloads statistic; payload_normalization_comparison reports write_interval, not event traversal timing.",
             ]}, sort_keys=True), flush=True)
         finally:
             connection.close()
