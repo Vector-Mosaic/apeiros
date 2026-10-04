@@ -68,7 +68,7 @@ class _LeafTargetIndex(owner_content_pages.OccurrenceIndex):
     def __init__(self, packed, *, leaf_target_bytes):
         super().__init__(packed, page_bytes=4096, compact_page_keys=True,
                          cache_items_limit=1024, cache_bytes_limit=8 * 1024 * 1024)
-        if leaf_target_bytes not in (4096, 1024, 512):
+        if leaf_target_bytes not in (4096, 2048, 1024, 512):
             raise ValueError("unselected prototype target")
         self.leaf_target_bytes, self._layout_scope = leaf_target_bytes, None
 
@@ -301,7 +301,7 @@ class OwnerContentLayoutPrototypeTests(unittest.TestCase):
             results.append(canonical_json_bytes(page))
         return results
 
-    def _measure_delta(self, connection, original, inventory, delta, expected_inventory, target):
+    def _measure_delta(self, connection, original, inventory, delta, expected_inventory, target, *, retain=False):
         baseline_rows = self._rows(connection)
         connection.execute("BEGIN")
         index = self._index(connection, original, target)
@@ -329,8 +329,13 @@ class OwnerContentLayoutPrototypeTests(unittest.TestCase):
             replay_after = replay.apply_delta(delta)
         self.assertEqual(replay_after, after)
         self.assertEqual(self._rows(connection), observed_rows)
-        connection.rollback()
-        self.assertEqual(self._rows(connection), baseline_rows)
+        if retain:
+            # The separately checked replay becomes the starting graph of the
+            # next measured operation. The timed write already proved rollback.
+            connection.commit()
+        else:
+            connection.rollback()
+            self.assertEqual(self._rows(connection), baseline_rows)
         self.assertTrue(all(item["failed_calls"] == 0 for item in timing.snapshot().values()))
         return {"wall_seconds": elapsed, "cpu_seconds": cpu_elapsed, "page_loads": index.node_reads - reads,
                 "pages_written": index.nodes_written, "owner_stage_timings": timing.snapshot(),
@@ -338,17 +343,49 @@ class OwnerContentLayoutPrototypeTests(unittest.TestCase):
                 "held_cut_readback": cut_queries, "audited_memberships": audited,
                 "same_arm_replay_root_and_rows_equal": 1, "rollback_preserved": 1,
                 "reachable_graph_counts_exact": 1, "old_root_reclaimed": 1,
-                "held_current_cut_after_retirement_equal": 1}, (results, cut_results, held_current)
+                "held_current_cut_after_retirement_equal": 1}, (results, cut_results, held_current), after
+
+    def _measure_existing_layout(self, starting_descriptor, starting_rows, inventory, addition, target):
+        """Two writes through the same original 4096 graph, with no rebuild."""
+        connection = self._connection()
+        try:
+            connection.executemany("INSERT INTO owner_content_index_node VALUES (?,?,?)", starting_rows)
+            connection.commit()
+            self.assertEqual(self._rows(connection), starting_rows)
+            report = {"starting_leaf_target_bytes": 4096, "writer_leaf_target_bytes": target,
+                      "same_starting_page_rows": 1, "initial_storage": self._storage(starting_rows)}
+            first_delta = owner_content_access.OwnerContentDelta(added_current=(addition,), added_retained=(addition,))
+            first_inventory = inventory + (("retained_history", addition), ("current_at_cut", addition))
+            report["first_new_owner"], first_result, first_descriptor = self._measure_delta(
+                connection, starting_descriptor, inventory, first_delta, first_inventory, target, retain=True)
+            first_rows = self._rows(connection)
+            self.assertNotEqual(first_rows, starting_rows)
+            revised = self._source(512, 10, addition.fields["root"]["content"].replace("assumptions", "assumptioΩs", 1))
+            second_delta = owner_content_access.OwnerContentDelta(removed_current=(addition,),
+                added_current=(revised,), added_retained=(revised,))
+            second_inventory = tuple((selected, source) for selected, source in first_inventory
+                if not (selected == "current_at_cut" and source is addition)) + (
+                    ("retained_history", revised), ("current_at_cut", revised))
+            report["subsequent_revision"], second_result, _second_descriptor = self._measure_delta(
+                connection, first_descriptor, first_inventory, second_delta, second_inventory, target)
+            self.assertEqual(self._rows(connection), first_rows)
+            report["first_write_retained_for_second"] = 1
+            return report, (first_result, second_result)
+        finally:
+            connection.close()
 
     def test_paired_leaf_target_cost(self):
-        """Same sources/deltas, independently built layouts; no production result."""
+        """Focused 4096/2048 comparison plus the actual old-layout transition."""
         inventory = self._inventory(64)
         previous = inventory[0][1]
         addition = self._source(512, 9, cost_fixture.OrdinarySaveCostDiagnosticsTests._workload_text(512, 1842))
         revision = self._source(0, 9, previous.fields["root"]["content"].replace("assumptions", "assumptioΩs", 1))
         cases = (("new_owner", addition, False), ("small_revision", revision, True))
-        reports, reference = [], None
-        for target in (4096, 1024, 512):
+        reports, reference, transition_reference = [], None, None
+        starting_descriptor, starting_rows = None, None
+        # Earlier 1024/512 measurements remain retained evidence. Do not repeat
+        # that sweep to answer the newly authorized intermediate-size question.
+        for target in (4096, 2048):
             connection = self._connection()
             try:
                 connection.execute("BEGIN")
@@ -359,6 +396,8 @@ class OwnerContentLayoutPrototypeTests(unittest.TestCase):
                     elapsed, cpu_elapsed = time.perf_counter() - wall, time.process_time() - cpu
                 connection.commit()
                 self._assert_oracles(connection, original, inventory)
+                if target == 4096:
+                    starting_descriptor, starting_rows = original, self._rows(connection)
                 report = {"leaf_target_bytes": target, "maximum_page_bytes": 4096,
                     "branch_target_bytes": 4096, "owner_count": 64, "incoming_content_utf8_bytes":
                     len(addition.fields["root"]["content"].encode("utf-8")),
@@ -372,13 +411,20 @@ class OwnerContentLayoutPrototypeTests(unittest.TestCase):
                     expected = tuple((selected, old) for selected, old in inventory
                         if not (replacement and selected == "current_at_cut" and old is previous)) + (
                             ("retained_history", source), ("current_at_cut", source))
-                    report[name], result = self._measure_delta(connection, original, inventory, delta, expected, target)
+                    report[name], result, _after = self._measure_delta(connection, original, inventory, delta, expected, target)
                     results.append(result)
                 if reference is None:
                     reference = results
                 else:
                     self.assertEqual(results, reference)
                 report["cross_layout_qualified_queries_equal"] = 1
+                report["existing_layout_transition"], transition_results = self._measure_existing_layout(
+                    starting_descriptor, starting_rows, inventory, addition, target)
+                if transition_reference is None:
+                    transition_reference = transition_results
+                else:
+                    self.assertEqual(transition_results, transition_reference)
+                report["cross_transition_qualified_queries_equal"] = 1
                 reports.append(report)
             finally:
                 connection.close()
@@ -394,6 +440,8 @@ class OwnerContentLayoutPrototypeTests(unittest.TestCase):
             "Current and retained-history searches include one/two/long Unicode queries and retained source-origin cut filtering.",
             "Historical-current adapter parity after retirement uses independently selected fixture heads; it is outside timed query readback.",
             "Query readback times include expected-source scans, assertions and result serialization; these are validation batches, not isolated query latency.",
+            "Existing-layout arms copy identical4096 page rows; first new-owner write is retained before revising that owner. No rebuild occurs between these writes.",
+            "Independently built2048 layout and first/subsequent4096-to2048 writes are separate scenarios, not interchangeable speedup estimates.",
             "In-memory SQLite excludes Host queue, provider, process startup and production filesystem latency.",
             "No runtime policy, public schema, migration, cache enlargement or retained overlay/backlog is installed.",
         ]}, sort_keys=True), flush=True)
@@ -409,7 +457,7 @@ class OwnerContentLayoutPrototypeTests(unittest.TestCase):
             original_rows = self._rows(connection)
             previous = inventory[0][1]
             connection.execute("BEGIN")
-            for target, number in ((512, 9), (1024, 10), (4096, 11)):
+            for target, number in ((512, 9), (1024, 10), (2048, 11), (4096, 12)):
                 current = self._source(0, number, previous.fields["root"]["content"] + f" correction{number}")
                 delta = owner_content_access.OwnerContentDelta(removed_current=(previous,),
                     added_current=(current,), added_retained=(current,))
@@ -443,14 +491,14 @@ class OwnerContentLayoutPrototypeTests(unittest.TestCase):
             self.assertEqual(self._rows(connection), original_rows)
             # Existing maximum-size routing entries remain valid, and a truly
             # oversized entry still fails. Raw tree probes are rolled back.
-            for target in (4096, 1024, 512):
+            for target in (4096, 2048, 1024, 512):
                 connection.execute("BEGIN")
                 engine = self._index(connection, target=target)._engine
                 scope = engine._scope("current")
                 with engine.operation():
-                    key = ("project.rh", "mission.save-matrix", "root", "context", "content", "a", "x" * 1800)
+                    key = ("project.rh", "mission.save-matrix", "root", "context", "content", "a", "x" * 2600)
                     page = engine._tree(scope, ((key, {"present": True}),))
-                    self.assertGreater(page["used_bytes"], 1024)
+                    self.assertGreater(page["used_bytes"], 2048)
                     self.assertLessEqual(page["used_bytes"], 4096)
                     self.assertEqual(engine._get(page, scope, key), {"present": True})
                     self.assertIn("overflow", engine._encode("x" * 2000))
