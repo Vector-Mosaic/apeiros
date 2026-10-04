@@ -20,6 +20,8 @@ type HistoryCase = {
 }
 type Oracle = { cases: HistoryCase[]; projection: Record<string, any> }
 const RECEIPT = 'RH_NATIVE_HISTORY_RECEIPT:'
+const COMPLETION_RECEIPT = 'RH_NATIVE_HISTORY_COMPLETION:'
+const COMPLETION_CONTEXT_ID = 'context:native-history-delivery'
 const START_ERROR_RECEIPT = 'RH_NATIVE_HISTORY_START_ERROR:'
 const FAILURE_PHASES = [
   'setup', 'seed_import', 'seed_snapshot', 'seed_initialize', 'seed_authorize', 'seed_bind',
@@ -275,6 +277,7 @@ async function runNativeHistoryDeliveryInner(input: NativeHistoryInput,
   let failure: Error | null = null
   let pendingCall: { callId: string; outputType: string; cellId?: string; outputText: string } | null = null
   let continuations = 0
+  let completionSaved = false
   let checkpointResponseSent = false
   const receipts: JsonObject[] = []
   const controller = new AbortController()
@@ -322,7 +325,7 @@ async function runNativeHistoryDeliveryInner(input: NativeHistoryInput,
           // A slow owner read may legitimately outlive the native exec yield.
           // Resume that exact live cell, never retry the historical operation.
           if (pendingCall.cellId) assert.equal(cellId, pendingCall.cellId)
-          const callId = `history-${selected?.name ?? 'checkpoint'}-wait-${++continuations}`
+          const callId = `history-${selected?.name ?? (completionSaved ? 'checkpoint' : 'completion')}-wait-${++continuations}`
           item = { type: 'function_call', call_id: callId, name: 'wait', arguments: JSON.stringify({
             cell_id: cellId, yield_time_ms: 10000, max_tokens: 10000,
           }) }
@@ -351,20 +354,59 @@ async function runNativeHistoryDeliveryInner(input: NativeHistoryInput,
           delivered++
           pendingCall = null
         } else {
-          // The owner checkpoint usually fences native execution before another
-          // request. A racing terminal receipt needs no additional research call.
-          item = { type: 'message', id: 'history-finished', role: 'assistant',
-            content: [{ type: 'output_text', text: 'Native history delivery fixture finished.' }] }
-          checkpointResponseSent = true
-          pendingCall = null
+          // A rejected checkpoint is not terminal. In particular, the owner
+          // correctly rejects a read-only epoch with no durable current work.
+          const start = outputText.indexOf(COMPLETION_RECEIPT)
+          assert.ok(start >= 0, 'native code mode ended without its completion operation receipt')
+          const result = JSON.parse(outputText.slice(start + COMPLETION_RECEIPT.length).split('\n')[0]!)
+          assert.equal(result.schema_version, 'mathematical_research.mission_semantic_result.v1')
+          assert.equal(result.status, 'completed')
+          assert.equal(result.error, null)
+          if (!completionSaved) {
+            assert.equal(result.operation, 'record_context')
+            assert.equal(result.result.record_id, COMPLETION_CONTEXT_ID)
+            assert.equal(result.result.revision, 1)
+            completionSaved = true
+            pendingCall = null
+          } else {
+            assert.equal(result.operation, 'checkpoint')
+            assert.equal(result.result.state, 'checkpointed')
+            assert.equal(typeof result.result.checkpoint_id, 'string')
+            assert.ok(result.result.checkpoint_id.length > 0)
+            assert.equal(typeof result.result.executive_epoch_id, 'string')
+            assert.ok(result.result.executive_epoch_id.length > 0)
+            // The owner checkpoint usually fences native execution before another
+            // request. A racing terminal receipt needs no additional research call.
+            item = { type: 'message', id: 'history-finished', role: 'assistant',
+              content: [{ type: 'output_text', text: 'Native history delivery fixture finished.' }] }
+            checkpointResponseSent = true
+            pendingCall = null
+          }
         }
       }
       if (!item) {
+        providerPhase = 'completion'
         assert.equal(checkpointResponseSent, false, 'unexpected request after terminal response')
         const selected = oracle.cases[delivered]
-        const callId = selected ? `history-${selected.name}` : 'history-checkpoint'
+        const callId = selected ? `history-${selected.name}` : completionSaved ? 'history-checkpoint' : 'history-completion'
+        // Preserve the actual completed review in this disposable epoch before
+        // requesting its checkpoint. This is fixture delivery evidence, not an
+        // accepted mathematical conclusion or a fabricated Strategy decision.
+        const completionOperation = completionSaved ? { operation: 'checkpoint', input: {} } : {
+          operation: 'record_context', input: {
+            context_id: COMPLETION_CONTEXT_ID,
+            subject: 'Credentialless staging fixture verified exact original arguments and qualifications through native code mode.',
+            question: 'Can the two selected synthetic historical arguments be delivered intact through the actual Host and owner?',
+            material: oracle.cases.map(value => ({
+              id: value.handle.replace(/@1$/, ''),
+              why: `Current owning Candidate for the verified historical selection ${value.handle}; the current head was not the delivery target.`,
+            })),
+            known_omissions: ['Only the two explicitly selected revision-1 fixture arguments were compared; current heads and other history were not evaluated.'],
+            restricted_uses: ['Synthetic transport evidence only; no mathematical acceptance, model understanding or production behavior is established.'],
+          },
+        }
         item = { type: 'custom_tool_call', call_id: callId, name: 'exec', input: selected
-          ? codeFor(selected) : 'text(await tools.rh_mission({operation:"checkpoint",input:{}}));' }
+          ? codeFor(selected) : `const result = JSON.parse(await tools.rh_mission(${JSON.stringify(completionOperation)})); text(${JSON.stringify(COMPLETION_RECEIPT)} + JSON.stringify(result));` }
         pendingCall = { callId, outputType: 'custom_tool_call_output', outputText: '' }
       }
       requests++
@@ -456,6 +498,7 @@ async function runNativeHistoryDeliveryInner(input: NativeHistoryInput,
     if (failure) throw failure
     progress.phase = 'completion'
     assert.equal(delivered, oracle.cases.length)
+    assert.equal(completionSaved, true)
     assert.equal(result.status, 'operator_stopped_after_checkpoint')
     return { status: 'passed', provider: 'credentialless_private_loopback', native_code_mode: true,
       actual_host_and_python_owner: true, requests, continuations, receipts,
