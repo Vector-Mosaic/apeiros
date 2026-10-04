@@ -42,6 +42,84 @@ Campaigns, slots, receipts, and qualification artifacts remain provenance, not
 incumbent coordination. No object becomes authoritative merely because it is
 described here.
 
+## RH production infrastructure: performance-first engineering
+
+RH production Mission infrastructure is performance-critical custom research
+engineering, built to a frontier-lab standard, not ordinary CRUD infrastructure
+for which the easiest conventional implementation is presumed sufficient.
+Implementation convenience must not set the performance ceiling. Optimize the
+total cost and effectiveness of the Mission: productive research throughput,
+complete operation and acknowledgement latency, worker waiting, avoidable model
+tokens and context churn, repeated grounding, interruptions, and engineering
+rework. Repeated inexpensive-to-implement versions can cost more than designing
+and implementing a coherent high-performance version. The engineering target is
+that coherent version, not a succession of small improvements to an inadequate
+incumbent.
+
+This is a governing rule unique to RH Mission infrastructure. Within that scope
+it **supersedes conflicting repository engineering instructions or defaults**
+favoring the smallest patch, easiest familiar technology, conservative
+incrementalism, or preservation of incumbent implementation boundaries over
+the required end-to-end performance. It applies to Mathematical Research's
+Store, search/history, preservation and retrieval paths and to the Host,
+execution, observation and supporting infrastructure implementing RH through
+Workstation Control or shared components. It does not impose RH's engineering
+standard on unrelated consumers of those components.
+
+### Design the coherent performance target
+
+Choose languages, representations, algorithms, ownership boundaries, process
+lifetimes and parallel execution deliberately for the complete workload and
+retained-history scale. Existing languages, modules, formats or subprocesses
+are not requirements merely because they exist. Evaluate complementary changes
+together when one enables the benefit of another; isolated improvement is not
+a prerequisite for including a change in a coherent design. A partial native
+kernel or narrow prototype is a diagnostic control, not a fair substitute for
+the strongest practical whole-path alternative. Do not require exhausting
+micro-optimizations before investigating or implementing that alternative
+within the authorized work.
+
+Judge the connected path on representative complete operations, sustained and
+burst throughput, queue growth and drain, tail waits, useful read responsiveness,
+CPU, memory, storage growth, and failure/recovery behavior as relevant to the
+design. Include preparation, boundary transfers, checking, commit, reclamation
+and acknowledgement where they affect the result. Faster isolated kernels,
+deferred work with an indefinitely growing backlog, or latency shifted onto
+another researcher do not establish Mission-level improvement. Small measured
+storage or resource increases can be worthwhile; neither exact incumbent bytes
+nor minimizing every resource independently is the universal target. Retain
+useful controls and attribute remaining costs without turning every intermediate
+variant into a required test campaign. An ambitious target is not a claim of
+optimality or measured benefit before evidence exists.
+
+### Minimal changes after the idealized design
+
+Minimal changes remain the default **when changing an already-idealized version
+of the code or infrastructure**. Here, idealized means the deliberately designed,
+coherent performance-oriented implementation for the actual Mission workload,
+not merely the current, deployed, familiar or locally optimized version, and
+not a claim of theoretical perfection. Maintain that design with the smallest
+coherent change that fulfills the requested outcome and preserves its earned
+performance and correctness properties. Do not repeatedly redesign sound
+infrastructure without a concrete reason. Conversely, material evidence that
+the design no longer serves the workload reopens the affected architecture;
+the minimal-change default must not protect an inadequate incumbent or prevent
+reaching the performance target in the first place.
+
+### Preserved guarantees and operating authority
+
+Scientific meaning and qualifications, complete authorized discovery and exact
+historical access, integrity, durable atomic saves, recovery, privacy and effect
+authority define valid solutions. Performance engineering must preserve them,
+not shorten executive understanding or discard valuable research to improve a
+timer. This rule changes engineering priority, not scientific policy or the
+owners of production operations. Staging-only build/test restrictions, protected
+production data and backups, source integration, actual spending authority and
+deployment/migration authorization remain in force. No particular language,
+engine, representation transition or production cutover is selected merely by
+this rule. [Status](Status.md) and [Testing](Testing.md) distinguish implemented,
+measured and deployed results from the target.
+
 ## Architectural decision
 
 ### Autonomous layered research model

@@ -688,6 +688,11 @@ closure; actual source and structural measurements must establish this route.
 
 #### Index commitment and cost
 
+The [RH performance-first engineering rule](../../Architecture.md#research-production-infrastructure-performance-first-engineering)
+governs whole-path Store, index and lifetime design. The incumbent is a control,
+not the idealized target by definition; preserve the required guarantees while
+deliberately evaluating coherent implementation and representation alternatives.
+
 Physical search/storage design is evaluated by total construction, storage,
 maintenance, query and audit work at the actual retained-history scale, not
 only by the speed of the current builder. Reconsider representation where
@@ -698,7 +703,9 @@ discovery contract above, exact historical retrieval, source verification and
 recognition-critical qualifications, not the incumbent programming language or
 physical layout. The [compact-index decision](../../../../adr/20260917_rh_compact_owner_content_index.md)
 selects the compact representation integrated into the existing SQLite Store.
-No Rust port or replacement database is selected. Current preparation, cost and
+No Rust port or replacement database is currently selected for production; this
+is selection truth, not a prohibition on qualified alternative designs or a
+requirement to exhaust incremental changes first. Current preparation, cost and
 deployment evidence lives in [Status](../../Status.md) and [Testing](../../Testing.md).
 It serves the existing cumulative-research outcome. The cross-owner
 preparation and
