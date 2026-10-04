@@ -765,8 +765,9 @@ function readPreservedRehearsalDescriptor(filePath: string): PreservedRehearsalD
   return parsed as PreservedRehearsalDescriptor
 }
 
-test('preserved rehearsal descriptor binds current snapshot and explicit runtime without accepting legacy credit', () => {
+test('preserved rehearsal descriptor binds current snapshot and explicit runtime without accepting legacy credit', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rh-preserved-descriptor-'))
+  let harness: Harness | null = null
   const runtimeSha = 'a'.repeat(40)
   const harnessSha = 'b'.repeat(40)
   const source = path.join(root, 'asr0a.checkpoint-fixture')
@@ -804,7 +805,46 @@ test('preserved rehearsal descriptor binds current snapshot and explicit runtime
       oracle_manifest_sha256: '7'.repeat(64), oracle_database_sha256: '8'.repeat(64),
     }
     assert.deepEqual(read(originalTarget), originalTarget)
+    if (process.platform === 'linux') {
+      // Installed H has sealed instruction directories. fs.cp preserves those
+      // modes, unlike the ordinary writable source checkout used by most tests.
+      assert.notEqual(process.getuid?.(), 0, 'sealed-copy teardown must exercise the non-root fixture principal')
+      const sealedSource = path.join(root, 'sealed-instructions')
+      const sourceSection = path.join(sealedSource, 'scientific-grounding')
+      const sourceFile = path.join(sourceSection, 'guide.md')
+      const originalText = 'Keep the original argument and its finite-scope qualification.\n'
+      await fs.promises.mkdir(sourceSection, { recursive: true })
+      await fs.promises.writeFile(sourceFile, originalText)
+      await fs.promises.chmod(sourceFile, 0o444)
+      await fs.promises.chmod(sourceSection, 0o555)
+      await fs.promises.chmod(sealedSource, 0o555)
+      harness = await createHarness([])
+      const copiedInstructions = path.join(harness.root, 'sealed-instruction-copy')
+      await fs.promises.cp(sealedSource, copiedInstructions, { recursive: true })
+      for (const directory of [copiedInstructions, path.join(copiedInstructions, 'scientific-grounding')]) {
+        assert.equal((await fs.promises.lstat(directory)).mode & 0o777, 0o555)
+      }
+      assert.equal(await fs.promises.readFile(path.join(copiedInstructions, 'scientific-grounding', 'guide.md'), 'utf8'), originalText)
+      // Disposal must unlink a link, never relax the protected source it names.
+      await fs.promises.symlink(sealedSource, path.join(harness.root, 'protected-source-link'), 'dir')
+      const harnessRoot = harness.root
+      await cleanup(harness)
+      harness = null
+      assert.equal(fs.existsSync(harnessRoot), false)
+      assert.equal(await fs.promises.readFile(sourceFile, 'utf8'), originalText)
+      assert.equal((await fs.promises.lstat(sourceFile)).mode & 0o777, 0o444)
+      for (const directory of [sealedSource, sourceSection]) {
+        assert.equal((await fs.promises.lstat(directory)).mode & 0o777, 0o555)
+      }
+    }
   } finally {
+    if (harness) {
+      await makeFixtureTreeWritable(harness.root)
+      await cleanup(harness)
+    }
+    // This is the independently created descriptor/source fixture, not an
+    // installed release or the corpus rehearsal's protected source BackupSet.
+    await makeFixtureTreeWritable(root)
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
@@ -5921,12 +5961,16 @@ class FailingNotificationSink implements MissionNotificationSink {
 
 async function cleanup(harness: Harness): Promise<void> {
   immutableCatalogFixtures.delete(harness.config.modelCatalogPath)
+  // A harness may contain instruction copies from a sealed installed release.
+  // Relax only this exact disposable tree, after its consumers have stopped.
+  if (fs.existsSync(harness.root)) await makeFixtureTreeWritable(harness.root)
   await fs.promises.rm(harness.root, { recursive: true, force: true })
 }
 
 async function makeFixtureTreeWritable(root: string): Promise<void> {
   const details = await fs.promises.lstat(root)
-  if (details.isDirectory() && !details.isSymbolicLink()) {
+  if (details.isSymbolicLink()) return
+  if (details.isDirectory()) {
     for (const entry of await fs.promises.readdir(root)) {
       await makeFixtureTreeWritable(path.join(root, entry))
     }

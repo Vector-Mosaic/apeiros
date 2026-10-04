@@ -26,6 +26,7 @@ const FAILURE_PHASES = [
   'seed_inline_first', 'seed_inline_head', 'seed_paged_first', 'seed_paged_head', 'seed_checkpoint',
   'seed_projection', 'seed_process', 'seed_decode', 'config_projection', 'loopback_listen',
   'native_config', 'native_host', 'provider_request', 'provider_receipt', 'provider_websocket',
+  'provider_method', 'provider_path', 'provider_credentials', 'provider_encoding', 'provider_size',
   'provider_model', 'provider_catalog', 'rpc_initialize', 'rpc_config_read', 'rpc_thread_start',
   'rpc_inject_items', 'rpc_goal_set', 'rpc_turn_start', 'rpc_thread_read', 'rpc_other', 'completion', 'cleanup',
 ] as const
@@ -280,17 +281,23 @@ async function runNativeHistoryDeliveryInner(input: NativeHistoryInput,
   const server = http.createServer(async (request, response) => {
     let providerPhase: FailurePhase = 'provider_request'
     try {
+      providerPhase = 'provider_method'
       assert.equal(request.method, 'POST')
+      providerPhase = 'provider_path'
       assert.equal(request.url, '/v1/responses')
+      providerPhase = 'provider_credentials'
       assert.ok(!request.headers.authorization, 'credential unexpectedly reached fixture provider')
+      providerPhase = 'provider_encoding'
       assert.ok(!request.headers['content-encoding'] || request.headers['content-encoding'] === 'identity')
       const chunks: Buffer[] = []
       let bytes = 0
       for await (const chunk of request) {
         bytes += chunk.length
+        providerPhase = 'provider_size'
         assert.ok(bytes < 8 * 1024 * 1024, 'unexpected fixture request size')
         chunks.push(Buffer.from(chunk))
       }
+      providerPhase = 'provider_request'
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
       if (requests === 0) {
         providerPhase = 'provider_model'
