@@ -100,6 +100,16 @@ class FullStoreWorkloadTests(unittest.TestCase):
         self.assertEqual(set(result["not_submitted"]), {
             "fixture.one:evidence", "fixture.one:evidence_context"})
         self.assertEqual(result["load_origin"], "synthetic")
+        self.assertLess(elapsed[0], .04)  # Only indeterminate dependents remain.
+        # An independent request released later must not be mistaken for a
+        # permanently blocked dependency merely because no write is pending.
+        elapsed[0], waiting[:], submitted[:] = 0.0, [], []
+        delayed_schedule = synthetic_schedule([_workload()], cycle_seconds=1,
+            case_offsets=(0, 0, .025, 0, 0, 0))
+        delayed = drive_saves(Adapter(), delayed_schedule, observation_seconds=.06,
+            clock=lambda: elapsed[0], sleep=sleep)
+        self.assertGreaterEqual(dict(submitted)["assignment_capture"], .025)
+        self.assertEqual(len(delayed["unknown_outcomes"]), 1)
         late_clock = [0.0]
 
         class LateAdapter:

@@ -298,6 +298,35 @@ fn load<I: PageIo + ?Sized>(io: &mut I, root: &Root) -> PageResult<Page> {
     Ok(page)
 }
 
+/// Conversion/qualification traversal, never an ordinary save prerequisite.
+/// The caller shares `visited` across roles, so aliases as well as cycles fail.
+/// Rows are delivered in their actual complete order, not point-checked against
+/// an expected list. The external scientific oracle still owns relation truth.
+pub fn audit<I: PageIo + ?Sized, F>(io: &mut I, root: Option<&Root>,
+    visited: &mut BTreeSet<u64>, max_pages: usize, row: &mut F) -> PageResult<u64>
+where F: FnMut(&[u8], &[u8]) -> PageResult<()> {
+    let Some(root) = root else { return Ok(0); };
+    if visited.len() >= max_pages { return Err(fail("complete audit exceeds its explicit page envelope")); }
+    if !visited.insert(root.id) { return Err(fail("complete audit encountered a repeated page ID")); }
+    let page = load(io, root)?;
+    let count = match page {
+        Page::Leaf(rows) => {
+            for (key, value) in &rows { row(key, value)?; }
+            rows.len() as u64
+        },
+        Page::Branch { children, .. } => {
+            let mut count = 0u64;
+            for child in &children {
+                count = count.checked_add(audit(io, Some(child), visited, max_pages, row)?)
+                    .ok_or_else(|| fail("audit row count overflow"))?;
+            }
+            count
+        },
+    };
+    if count != root.count { return Err(fail("complete audit row count differs from authenticated summary")); }
+    Ok(count)
+}
+
 /// Exact read. An out-of-range miss still authenticates the supplied root page.
 pub fn get<I: PageIo + ?Sized>(io: &mut I, root: Option<&Root>, key: &[u8]) -> PageResult<Option<Vec<u8>>> {
     check_key(key)?;
@@ -416,6 +445,30 @@ pub fn scan<I: PageIo + ?Sized>(
     let mut bytes = 0;
     if let Some(root) = root { scan_page(io, root, lower, upper, after, limit, &mut bytes, &mut output)?; }
     Ok(output)
+}
+
+/// Authenticated forward export with caller-owned row/byte budget. Returning
+/// false from `emit` stops before that row; true return means actual exhaustion.
+/// Every intersecting page is loaded once in this invocation, not once per row.
+pub fn visit_after<I:PageIo+?Sized,F:FnMut(&[u8],&[u8])->PageResult<bool>>(
+    io:&mut I,root:Option<&Root>,after:Option<&[u8]>,emit:&mut F,
+)->PageResult<bool> {
+    if let Some(after)=after{check_key(after)?;}
+    let Some(root)=root else{return Ok(true);};
+    if after.is_some_and(|after|root.last.as_slice()<=after){return Ok(true);}
+    match load(io,root)? {
+        Page::Leaf(rows)=>{
+            for(key,value)in rows {
+                if after.is_some_and(|after|key.as_slice()<=after){continue;}
+                if !emit(&key,&value)?{return Ok(false);}
+            }
+        },
+        Page::Branch{children,..}=>{
+            for child in children {
+                if !visit_after(io,Some(&child),after,emit)?{return Ok(false);}
+            }
+        },
+    }Ok(true)
 }
 
 fn row_size(row: &Entry) -> usize { 8 + row.0.len() + row.1.len() }

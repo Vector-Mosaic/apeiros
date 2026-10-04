@@ -16,6 +16,7 @@ unsafe extern "C" {
     fn rx_column_type(stmt: *mut c_void, i: c_int) -> c_int;
     fn rx_errmsg(db: *mut c_void) -> *const c_char;
     fn rx_get_autocommit(db: *mut c_void) -> c_int;
+    fn rx_changes(db: *mut c_void) -> c_int;
 }
 
 #[derive(Clone, Copy)]
@@ -47,6 +48,21 @@ impl Db {
         let mut statement = self.prepare(sql, bindings)?;
         if statement.step()? { return Err("effect statement unexpectedly returned a row".into()); }
         Ok(())
+    }
+    pub fn execute_exact(self, sql: &str, bindings: &[Bind<'_>], expected: u64) -> Result<()> {
+        self.execute(sql, bindings)?;
+        let actual = unsafe { rx_changes(self.0) };
+        if actual < 0 || actual as u64 != expected {
+            return Err(format!("native persistence affected {actual} rows; expected {expected}"));
+        }
+        Ok(())
+    }
+    pub fn count(self, sql: &str) -> Result<u64> {
+        let mut statement = self.prepare(sql, &[])?;
+        if !statement.step()? { return Err("native count query returned no row".into()); }
+        let count = statement.integer(0)?;
+        if statement.step()? { return Err("native count query returned multiple rows".into()); }
+        Ok(count)
     }
 }
 impl Statement {

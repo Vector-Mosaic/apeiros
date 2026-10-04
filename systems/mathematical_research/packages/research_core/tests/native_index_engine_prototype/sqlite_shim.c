@@ -164,7 +164,7 @@ int rx_extension_init(sqlite3 *db, char **error,
         {"rhx_apply_delta", 2, 1}, {"rhx_read", 2, 2},
         {"rhx_finalize", 2, 3}, {"rhx_abort", 0, 4},
         {"rhx_import", 1, 5}, {"rhx_configure", 1, 6},
-        {"rhx_stats", 0, 7}
+        {"rhx_stats", 0, 7}, {"rhx_temporal_guard", 1, 8}
     };
     RhxShared *shared;
     sqlite3_stmt *active;

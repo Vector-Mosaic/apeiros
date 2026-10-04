@@ -27,12 +27,13 @@ EXPERIMENTAL_DDL = json.loads((PACKAGE / "schema.json").read_text(encoding="utf-
 MAIN_DDL = tuple(EXPERIMENTAL_DDL["main"])
 TEMP_DDL = tuple(EXPERIMENTAL_DDL["temp"])
 EXPERIMENTAL_LIMITS = (
-    "First native compile/current/retained unit; not a production index or full Store qualification.",
-    "Historical-current cut-directed membership is explicitly unsupported; retained filtering is not a substitute.",
+    "Experimental native current/retained/temporal index; not a production index or full Store qualification.",
+    "Historical-current reads require an explicitly introduced temporal manifest; non-temporal control imports cannot silently use retained filtering.",
     "Same-connection SQLite extension lifetime is implemented; no persistent service, pool or cross-connection cache is claimed.",
     "Request/source block bound is 64 MiB, page key bound 2048 bytes, page value bound 1000000 bytes; these are experiment limits, not scientific admission changes.",
     "TEMP overlay may spill under SQLite settings; envelope/page/cache sizes are not a process-RSS bound.",
     "Logical-key/prefix compression, compact IDs, complete audit, crash recovery and temporal indexing remain unqualified.",
+    "Qualification graph audit has explicit one-million-page and one-million-block map envelopes; it is not a per-save check or a process-RSS bound.",
 )
 
 
@@ -54,6 +55,24 @@ def validate_descriptor(descriptor, *, projection_profile_digest):
 
 def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def _scientific_cut(value):
+    if type(value) is not int or not 0 <= value <= 2**63 - 1:
+        raise ValueError("native temporal cut must be a nonnegative Store integer")
+    return value
+
+
+def _cut_envelope(value, *, previous_name, target_name):
+    if (not isinstance(value, dict)
+            or set(value) != {"project_id", previous_name, target_name}
+            or not isinstance(value["project_id"], str) or not value["project_id"]):
+        raise ValueError("native temporal cut envelope differs")
+    previous = _scientific_cut(value[previous_name])
+    target = _scientific_cut(value[target_name])
+    if target != previous + 1:
+        raise ValueError("native temporal target must be the next actual Store cut")
+    return dict(value)
 
 
 @lru_cache(maxsize=1)
@@ -125,6 +144,29 @@ def source_envelope(source):
     )}
 
 
+def delta_envelope(delta):
+    """Encode each repeated immutable source reference only once per operation.
+
+    This is an operation-local transport graph, not a retained cache. A source's
+    scientific payload digest is deliberately NOT its interning identity:
+    current/retained qualifications and Capture projection occurrences differ.
+    Equal but distinct SourceProjection objects remain separate records; native
+    preparation may share work only after validating their complete meaning.
+    """
+    records, indices, actions = [], {}, {}
+    for name in ("removed_current", "removed_retained", "added_current", "added_retained"):
+        selected = []
+        for source in getattr(delta, name):
+            identity = id(source)
+            if identity not in indices:
+                indices[identity] = len(records)
+                records.append(source_envelope(source))
+            selected.append(indices[identity])
+        actions[name] = selected
+    return {"source_records": records, "scope_actions": actions,
+            "pending_capture_projection": delta.pending_capture_projection}
+
+
 def _posting(row):
     if row is None:
         return None
@@ -159,19 +201,50 @@ class RustIndexConnection:
     def _call(self, name, *arguments):
         # Closed symbols only; no arbitrary SQL, function or library selector.
         arity = {"rhx_configure": 1, "rhx_import": 1, "rhx_apply_delta": 2,
-            "rhx_read": 2, "rhx_finalize": 2, "rhx_abort": 0, "rhx_stats": 0}
+            "rhx_read": 2, "rhx_finalize": 2, "rhx_abort": 0, "rhx_stats": 0,
+            "rhx_temporal_guard": 1}
         if arity.get(name) != len(arguments):
             raise ValueError("unknown native fixture call")
         sql = f"SELECT {name}({','.join('?' for _ in arguments)})"
         return json.loads(self.connection.execute(sql, tuple(_json(a) for a in arguments)).fetchone()[0])
 
-    def begin_import(self):
-        return self._call("rhx_import", {"action": "begin"})
+    def begin_import(self, *, temporal=None):
+        request = {"action": "begin"}
+        if temporal is not None:
+            request["temporal"] = _cut_envelope(temporal,
+                previous_name="source_cut", target_name="target_cut")
+        return self._call("rhx_import", request)
 
     def import_batch(self, *, retained=(), current=()):
         return self._call("rhx_import", {"action": "append",
             "retained": [source_envelope(s) for s in retained],
             "current": [source_envelope(s) for s in current]})
+
+    def import_temporal_events(self, events):
+        """Receive bounded, independently source-authenticated selection events.
+
+        This transport does not infer a selection timeline from retained source
+        revisions. Native validation owns ordering, exact occurrence resolution
+        and the introduced source horizon; Store owns the timeline's authority.
+        """
+        if not isinstance(events, (list, tuple)) or len(events) > 4096:
+            raise ValueError("native temporal event batch must contain at most 4096 events")
+        prepared = []
+        for event in events:
+            if not isinstance(event, dict) or set(event) != {"cut", "owner", "revision"}:
+                raise ValueError("native temporal event shape differs")
+            _scientific_cut(event["cut"])
+            owner, revision = event["owner"], event["revision"]
+            if (not isinstance(owner, (list, tuple)) or len(owner) != 5
+                    or any(not isinstance(part, str) or not part for part in owner)
+                    or owner[2] not in {"root", "delegated"}
+                    or (revision is not None and (type(revision) is not int or revision < 0))):
+                raise ValueError("native temporal event owner or revision differs")
+            prepared.append({"cut": event["cut"], "owner": list(owner), "revision": revision})
+        return self._call("rhx_import", {"action": "temporal_events", "events": prepared})
+
+    def finish_temporal_import(self):
+        return self._call("rhx_import", {"action": "temporal_finish"})
 
     def finalize(self, previous, successor):
         return self._call("rhx_finalize", previous, successor)
@@ -187,7 +260,10 @@ class RustIndexConnection:
 
 
 class RustOwnerContentIndex:
-    supports_historical_current = False
+    # This is an API capability, not a claim that every imported descriptor has
+    # temporal state. Each native cut operation authenticates that manifest and
+    # rejects a control-only descriptor; it never scans retained candidates.
+    supports_historical_current = True
     def __init__(self, bridge: RustIndexConnection, descriptor):
         self.bridge = bridge
         self.connection = bridge.connection
@@ -215,10 +291,11 @@ class RustOwnerContentIndex:
                 self.bridge.abort()
                 self._previous = None
 
-    def apply_delta(self, delta, *, update_lifetime=True):
-        envelope = {name: [source_envelope(source) for source in getattr(delta, name)]
-            for name in ("removed_current", "removed_retained", "added_current", "added_retained")}
-        envelope["pending_capture_projection"] = delta.pending_capture_projection
+    def apply_delta(self, delta, *, update_lifetime=True, store_cut=None):
+        envelope = delta_envelope(delta)
+        if store_cut is not None:
+            envelope["store_cut"] = _cut_envelope(store_cut,
+                previous_name="previous", target_name="target")
         previous = self.descriptor
         self._previous = previous
         self.descriptor = self.bridge._call("rhx_apply_delta", previous, envelope)
@@ -261,3 +338,42 @@ class RustOwnerContentIndex:
         return self._pages({"op": "search_field", "directory_prefix": list(directory_prefix),
             "query": query, "after": None if after is None else list(after),
             "origin_commit_at_most": origin_commit_at_most, "limit": 128})
+
+    def temporal_info(self):
+        return self.bridge._call("rhx_read", self.descriptor, {"op": "temporal_info"})
+
+    def inventory_at_cut(self, directory, cut, *, after=None):
+        cut = _scientific_cut(cut)
+        if (len(directory) != 6 or directory[0] != "owner_inventory"
+                or directory[3] != "current_at_cut"):
+            raise ValueError("native temporal inventory requires the current-at-cut owner directory")
+        return self._pages({"op": "inventory_at_cut", "directory": list(directory),
+            "cut": cut, "after": None if after is None else list(after), "limit": 128})
+
+    def search_field_at_cut(self, *, directory_prefix, query, after=None, origin_commit_at_most=None):
+        cut = _scientific_cut(origin_commit_at_most)
+        if (len(directory_prefix) != 7 or directory_prefix[0] != "lexical"
+                or directory_prefix[3] != "current_at_cut"):
+            raise ValueError("native temporal lexical read requires the current-at-cut directory")
+        return self._pages({"op": "search_field_at_cut", "directory_prefix": list(directory_prefix),
+            "query": query, "after": None if after is None else list(after),
+            "origin_commit_at_most": cut, "limit": 128})
+
+    def audit_structure(self):
+        return self.bridge._call("rhx_read", self.descriptor, {"op": "audit_structure"})
+
+    def audit_temporal(self, role, *, after=None, limit=128):
+        """Physical intervals/catalogues; scientific history needs its own oracle."""
+        if role not in ("terms", "targets", "fragments"):
+            raise ValueError("unknown temporal audit export role")
+        return self.bridge._call("rhx_read", self.descriptor, {
+            "op": "audit_temporal_" + role, "after": after, "limit": limit})
+
+    def audit_rows(self, role, *, after=None, limit=128):
+        """Complete native relation export; caller owns independent expectations."""
+        return self.bridge._call("rhx_read", self.descriptor, {"op": "audit_rows",
+            "role": role, "after": None if after is None else list(after), "limit": limit})
+
+    def audit_blob(self, digest, *, offset=0, limit_bytes=1048576):
+        return self.bridge._call("rhx_read", self.descriptor, {"op": "audit_blob",
+            "digest": digest, "offset": offset, "limit_bytes": limit_bytes})

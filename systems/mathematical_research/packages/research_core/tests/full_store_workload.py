@@ -395,6 +395,15 @@ def drive_saves(adapter: StoreAdapter, schedule: Sequence[OfferedSave], *,
                                           reason="submission_outcome_unknown"))
             pending[item.operation_id] = (operation, item.release_seconds, submitted, future)
             remaining.remove(item)
+        if remaining and not pending and not any(
+                all(dep in known and known[dep].state == COMMITTED
+                    for dep in item.workload.dependencies(item.case))
+                for item in remaining):
+            # No accepted work can settle another dependency. Future independent
+            # arrivals still keep the loop alive, but indeterminate dependencies
+            # cannot become committed merely by waiting. Preserve UNKNOWN and
+            # unsubmitted identities distinctly; do not retry or infer rejection.
+            break
         if remaining or pending:
             sleep(min(0.001, max(0.0, observation_seconds - (clock() - started))))
     # Pending exact requests are retained for reconciliation. An unsubmitted
