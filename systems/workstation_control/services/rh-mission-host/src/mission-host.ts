@@ -3230,7 +3230,12 @@ export function constructMissionGoalRequest(
       description: (
         'RH Mission owner console. Safe first call: {"operation":"usage","input":{}}. '
         + 'Use targeted usage with input.for_operation for one exact schema and examples. '
-        + 'Usage has no effect; the other nine operations execute immediately. The current '
+        + 'Usage has no effect; other operations perform real work, not previews, and may wait for earlier owner work. '
+        + 'Await the original call and its owner result. If functions.exec yields a running cell, use functions.wait '
+        + 'with that exact cell ID until completion; yield is neither cancellation nor completion. '
+        + 'Keep the turn open for required in-flight work, using commentary rather than a final answer: '
+        + 'an active Goal does not preserve turn-bound replies after the turn ends. After genuine cancellation, '
+        + 'reconcile the exact publication identity before retrying; search absence is not terminal failure. The current '
         + 'Strategy is active direction, and checkpoint is a terminal owner handoff. '
         + 'orient refreshes Mission, independent scientific Context, complete current Strategy, proof attention and formal attention; '
         + 'Strategy references remain exact handles, not automatic owner-body expansion or an all-owner inventory. '

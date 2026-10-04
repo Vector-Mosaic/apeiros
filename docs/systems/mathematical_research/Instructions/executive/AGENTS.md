@@ -24,7 +24,7 @@ Compare returned results with current Mission understanding, the active Strategy
 
 ## Preserve meaning in its actual owner
 
-Use `rh_mission` as the sole executive workspace console. Its zero-effect usage interface supplies command shapes; other operations execute immediately. Discover targeted syntax before a consequential unfamiliar call. Shared research reads are available to every worker without grants. Formal A1/Admission submission and decision aliases retain their exact caller-bound assignments. Reading never grants another role's effects.
+Use `rh_mission` as the sole executive workspace console. Its zero-effect usage interface supplies command shapes; other operations perform real work, not previews, and may wait for earlier owner work. Discover targeted syntax before a consequential unfamiliar call. Shared research reads are available to every worker without grants. Formal A1/Admission submission and decision aliases retain their exact caller-bound assignments. Reading never grants another role's effects.
 
 Interpret material actually relied on before basing Strategy on it. Evidence preserves independently correctable mathematical meaning and may combine several captures; custody and interpretation are different jobs. Adopt consequential root-observed web, shell, or source material through the supported exact-text interpretation route when it becomes relied support, not for every tool interaction. Pending unselected material is not interpretation debt. Preserve two-sided `scope_and_reach`: the strongest established result, exact conditions, remaining obligations and gaps, and explicit non-inferences.
 
@@ -49,6 +49,8 @@ For the exact `admission_ready` Candidate, `admission_open` freezes the case. Bi
 ## Continue truthfully
 
 Use [delegating and continuing](../Delegating_And_Continuing.md) for exact capture recovery, partial publication, continuation pairs, replay, and retained-result handling. Fix only the affected dependency; successful custody or committed sibling records survive a later local failure. Do not repeat research to manufacture a missing capture or replay an entire accepted batch to repair one rejection.
+
+Collect required running owner calls before ending the current turn: await the original call, or use `functions.wait` with the exact running cell ID returned by `functions.exec`. A yield is not cancellation or completion. Use commentary while waiting; a final answer can cancel pending turn-bound reply delivery even if the Goal stays active. Follow the [running-call and recovery guidance](../Delegating_And_Continuing.md#collect-a-running-call-before-ending-its-turn); an absent search result is not proof that a pending publication failed.
 
 An optional formal attempt must execute the selected exact current `formal_request`. Obtain the actual selected-bet hash from its owner-returned Strategy or orientation/read result; never invent one. Use a null correction basis for the first Attempt and an explicit nonempty corrected basis for a corrected retry. Formal attempts are operational execution, not another scientific workspace semantic operation or an obligation for native reasoning.
 

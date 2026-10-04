@@ -22,6 +22,7 @@ type Oracle = { cases: HistoryCase[]; projection: Record<string, any> }
 const RECEIPT = 'RH_NATIVE_HISTORY_RECEIPT:'
 const COMPLETION_RECEIPT = 'RH_NATIVE_HISTORY_COMPLETION:'
 const COMPLETION_CONTEXT_ID = 'context:native-history-delivery'
+const TURN_LIFETIME_PURPOSE = 'Fixture: observe a yielded read reply across a premature final answer.'
 const START_ERROR_RECEIPT = 'RH_NATIVE_HISTORY_START_ERROR:'
 const FAILURE_PHASES = [
   'setup', 'seed_import', 'seed_snapshot', 'seed_initialize', 'seed_authorize', 'seed_bind',
@@ -279,6 +280,24 @@ async function runNativeHistoryDeliveryInner(input: NativeHistoryInput,
   let continuations = 0
   let completionSaved = false
   let checkpointResponseSent = false
+  let turnProbe: 'unstarted' | 'running' | 'final_sent' | 'finished' = 'unstarted'
+  let probeTurnId: string | null = null
+  let probeTurnCompleted = false
+  let probeFailed = false
+  let probeOwnerCalls = 0
+  let probeOwnerSucceeded = false
+  let completionWriteCalls = 0
+  let completionWriteYields = 0
+  let releaseProbeReply!: () => void
+  const probeReplyGate = new Promise<void>(resolve => { releaseProbeReply = resolve })
+  let noteProbeStarted!: () => void
+  const probeStarted = new Promise<void>(resolve => { noteProbeStarted = resolve })
+  let noteProbeFailed!: () => void
+  const probeFailure = new Promise<void>(resolve => { noteProbeFailed = resolve })
+  let noteProbeTurnCompleted!: () => void
+  const probeTurnCompletion = new Promise<void>(resolve => { noteProbeTurnCompleted = resolve })
+  let releaseWriteReply!: () => void
+  const writeReplyGate = new Promise<void>(resolve => { releaseWriteReply = resolve })
   const receipts: JsonObject[] = []
   const controller = new AbortController()
   const server = http.createServer(async (request, response) => {
@@ -315,7 +334,38 @@ async function runNativeHistoryDeliveryInner(input: NativeHistoryInput,
         assert.equal(exec?.type, 'custom', 'actual native code-mode catalog is required')
       }
       let item: JsonObject | null = null
-      if (pendingCall) {
+      if (turnProbe === 'unstarted') {
+        // Hold only this real read's reply, not its authority or the native
+        // lifecycle. This creates the pending condition without a sleep/timeout
+        // or any abandoned write, and leaves native cancellation unchanged.
+        turnProbe = 'running'
+        item = { type: 'custom_tool_call', call_id: 'turn-lifetime-probe', name: 'exec', input:
+          '// @exec: {"yield_time_ms": 1}\n'
+          + `const result = await tools.rh_mission(${JSON.stringify({ operation: 'retrieve', input: {
+            mode: 'history_read', purpose: TURN_LIFETIME_PURPOSE,
+            ids: [oracle.cases[0]!.handle], include_raw_bodies: true,
+          } })}); text(result);` }
+        pendingCall = { callId: 'turn-lifetime-probe', outputType: 'custom_tool_call_output', outputText: '' }
+      } else if (turnProbe === 'running') {
+        providerPhase = 'provider_receipt'
+        assert.ok(pendingCall)
+        const output = returnedOutput(body, pendingCall.callId, pendingCall.outputType)
+        assert.match(output, /^Script running with cell ID [^\r\n]+\r?\n/m)
+        await probeStarted
+        assert.equal(probeOwnerCalls, 1)
+        assert.equal(probeOwnerSucceeded, true, 'the held original read must actually succeed at its owner')
+        turnProbe = 'final_sent'
+        pendingCall = null
+        item = { type: 'message', id: 'turn-lifetime-premature-final', role: 'assistant',
+          content: [{ type: 'output_text', text: 'The fixture intentionally ends this turn with its read still pending; the Goal remains active.' }] }
+      } else if (turnProbe === 'final_sent') {
+        // An active Goal continues, but the preceding turn's yielded reply did
+        // not survive. Do not repeat that call or treat it as a lost write.
+        await Promise.all([probeFailure, probeTurnCompletion])
+        assert.equal(probeTurnCompleted, true)
+        turnProbe = 'finished'
+      }
+      if (!item && pendingCall) {
         providerPhase = 'provider_receipt'
         const selected = oracle.cases[delivered]
         const output = returnedOutput(body, pendingCall.callId, pendingCall.outputType)
@@ -325,6 +375,10 @@ async function runNativeHistoryDeliveryInner(input: NativeHistoryInput,
           // A slow owner read may legitimately outlive the native exec yield.
           // Resume that exact live cell, never retry the historical operation.
           if (pendingCall.cellId) assert.equal(cellId, pendingCall.cellId)
+          if (!selected && !completionSaved) {
+            completionWriteYields++
+            releaseWriteReply()
+          }
           const callId = `history-${selected?.name ?? (completionSaved ? 'checkpoint' : 'completion')}-wait-${++continuations}`
           item = { type: 'function_call', call_id: callId, name: 'wait', arguments: JSON.stringify({
             cell_id: cellId, yield_time_ms: 10000, max_tokens: 10000,
@@ -406,7 +460,8 @@ async function runNativeHistoryDeliveryInner(input: NativeHistoryInput,
           },
         }
         item = { type: 'custom_tool_call', call_id: callId, name: 'exec', input: selected
-          ? codeFor(selected) : `const result = JSON.parse(await tools.rh_mission(${JSON.stringify(completionOperation)})); text(${JSON.stringify(COMPLETION_RECEIPT)} + JSON.stringify(result));` }
+          ? codeFor(selected) : '// @exec: {"yield_time_ms": 1}\n'
+            + `const result = JSON.parse(await tools.rh_mission(${JSON.stringify(completionOperation)})); text(${JSON.stringify(COMPLETION_RECEIPT)} + JSON.stringify(result));` }
         pendingCall = { callId, outputType: 'custom_tool_call_output', outputText: '' }
       }
       requests++
@@ -423,6 +478,10 @@ async function runNativeHistoryDeliveryInner(input: NativeHistoryInput,
       response.end(payload)
     } catch (error) {
       failure = closedFailure(providerPhase, error)
+      releaseProbeReply()
+      releaseWriteReply()
+      noteProbeFailed()
+      noteProbeTurnCompleted()
       response.writeHead(500, { 'Content-Length': 0 }); response.end()
       controller.abort('credentialless fixture failed')
     }
@@ -463,11 +522,56 @@ async function runNativeHistoryDeliveryInner(input: NativeHistoryInput,
           expectedModelProvider: config.expectedModelProvider, expectedModel: config.expectedModel,
           reasoningEffort: config.reasoningEffort, modelCatalogPath: config.modelCatalogPath,
           appServerCwd: config.runtimeDir, protectedRoot: config.codexHome, readOnlyRoots: [config.repoRoot] },
-        trustedMcpServerIds: [], trustedAppIds: [], dynamicToolHandler: callbacks.onDynamicToolCall,
+        trustedMcpServerIds: [], trustedAppIds: [],
+        async dynamicToolHandler(call, context) {
+          const args = call.arguments as JsonObject
+          const operationInput = args.input as JsonObject | undefined
+          if (call.tool === 'rh_mission' && operationInput?.purpose === TURN_LIFETIME_PURPOSE) {
+            probeOwnerCalls++
+            probeTurnId = call.turnId
+            let result
+            try {
+              result = await callbacks.onDynamicToolCall(call, context)
+              probeOwnerSucceeded = result.success
+            } finally {
+              // Do not hide this assertion inside Core's ordinary handler-error
+              // conversion. The provider checks success before sending its final.
+              noteProbeStarted()
+            }
+            await probeReplyGate
+            return result
+          }
+          const result = await callbacks.onDynamicToolCall(call, context)
+          if (call.tool === 'rh_mission' && args.operation === 'record_context'
+            && operationInput?.context_id === COMPLETION_CONTEXT_ID) {
+            completionWriteCalls++
+            // Guarantee that this real write's receipt exercises exact-cell
+            // collection even on an unusually fast staging fixture.
+            await writeReplyGate
+          }
+          return result
+        },
         isIndependentDynamicToolRead: callbacks.isIndependentDynamicToolRead,
         preflightDynamicToolCall: callbacks.preflightDynamicToolCall,
         onGoalEpochDiagnostic: callbacks.onGoalEpochDiagnostic,
         onExecutionObservation(event) {
+          if (event.phase === 'received' && event.source_method === 'turn/completed'
+            && event.identity.turn_id === probeTurnId) {
+            probeTurnCompleted = true
+            noteProbeTurnCompleted()
+          }
+          if (event.phase === 'received' && event.source_method === 'item/completed'
+            && event.kind === 'tool' && event.identity.turn_id === probeTurnId
+            && event.details.tool_name === 'rh_mission'
+            && event.details.status === 'failed' && event.details.success === false) {
+            // This isolated probe turn has exactly one rh_mission call. Native
+            // item IDs and request call IDs are not assumed interchangeable.
+            probeFailed = true
+            // Only the native failure releases the held reply, so scheduling
+            // cannot convert the cancellation probe into a successful delivery.
+            releaseProbeReply()
+            noteProbeFailed()
+          }
           // Retain only closed method/phase here, never native contents.
           const phase = RPC_PHASES[event.source_method]
           if (phase && event.kind === 'lifecycle' && event.phase === 'received' && !rejectedRequestPhase) {
@@ -498,12 +602,24 @@ async function runNativeHistoryDeliveryInner(input: NativeHistoryInput,
     if (failure) throw failure
     progress.phase = 'completion'
     assert.equal(delivered, oracle.cases.length)
+    assert.equal(turnProbe, 'finished')
+    assert.equal(probeOwnerCalls, 1)
+    assert.equal(probeOwnerSucceeded, true)
+    assert.equal(probeFailed, true)
+    assert.equal(probeTurnCompleted, true)
+    assert.equal(completionWriteCalls, 1)
+    assert.ok(completionWriteYields > 0)
     assert.equal(completionSaved, true)
     assert.equal(result.status, 'operator_stopped_after_checkpoint')
     return { status: 'passed', provider: 'credentialless_private_loopback', native_code_mode: true,
       actual_host_and_python_owner: true, requests, continuations, receipts,
+      turn_lifetime: { premature_final_cancelled: probeFailed, goal_continued: true,
+        probe_owner_calls: probeOwnerCalls, completed_write_calls: completionWriteCalls,
+        completed_write_yields: completionWriteYields },
       model_understanding_evaluated: false, production_accessed: false }
   } finally {
+    releaseProbeReply()
+    releaseWriteReply()
     if (priorHome === undefined) delete process.env.CODEX_HOME
     else process.env.CODEX_HOME = priorHome
     try {

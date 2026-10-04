@@ -66,6 +66,14 @@ The optional `scientific_continuation` route supports one Evidence result, one e
 
 If an acknowledgement is lost, use the existing publication-result/readback route or replay the exact original publication identity and body as supported, preserving original revisions rather than rebuilding against new heads. A cross-epoch replay retains the original authoring identity; it is not new authorship by the current epoch. An uncertain effect is reconciled before a potentially duplicating retry. A failed continuation/Context consequence never delays the immediate complete-target Candidate/A1 obligation or erases a committed sibling. Recover actual operation shapes and replay rules from usage rather than guessing them.
 
+### Collect a running call before ending its turn
+
+Await each original owner call and collect its returned result. If `functions.exec` reports `Script running with cell ID ...`, keep that exact cell ID and use `functions.wait` to collect the same execution until it completes. A yield is neither cancellation nor completion, and a still-running call is not a lost acknowledgement. Do not submit the operation again merely because it has yielded or takes time. Useful independent work can proceed while it is pending.
+
+Keep the current turn open while required in-flight publication or other owner work awaits its result. Use commentary for progress updates, not a final answer saying that the next turn will collect it. Native dynamic calls are turn-bound: ending the turn can cancel their reply delivery even when the Goal remains active and automatically continues. This does not change the distinct terminal checkpoint or genuine interruption/stop behavior.
+
+After genuine cancellation or lost reply delivery, do not infer that the owner operation failed or rolled back. Reconcile its exact original publication identity through the existing publication-result/readback route before a potentially duplicating retry. An absent search result or currently absent saved publication does not establish a terminal failure of a still-pending operation; preserve the actual pending or uncertain status and supported recovery rules.
+
 ## Complete-target and executive handoff
 
 A worker encountering a purported complete RH proof or disproof immediately returns its exact claim and already available supporting material up the assigned parent chain. The executive immediately records the unverified proof-neutral complete-target Candidate, pivots the affected claim to independent reconstruction and adversarial A1 review, and preserves the exact identity in causal Strategy and owner handoff. Missing custody repair, confidence, or polish is not a reason to delay triage. The separate frozen [review roles](Restricted_Review.md) and Admission process remain mandatory for their actual case; ordinary exploration or a fresh-context reach review cannot substitute for them.
