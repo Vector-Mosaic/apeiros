@@ -68,6 +68,20 @@ standard on unrelated consumers of those components.
 
 ### Design the coherent performance target
 
+Define the best version we can actually build for the system's requirements
+without bias toward the current implementation. Then design toward that
+destination. A large redesign must not proceed if, even executed perfectly,
+it would still fall short of that achievable idealized version because its
+design is built around accommodating or preserving what currently exists.
+
+Reusing existing components is appropriate when they belong in that best
+design. Their existence is not a reason to choose an inferior destination.
+The objection is not to large redesigns: it is to spending substantial effort
+building a complex compromise whose architectural ceiling is already below
+what we could achieve. Substantial redesign is supported when it is genuinely
+aimed at the strongest achievable system. Once that idealized design exists,
+[minimal changes become the maintenance default](#minimal-changes-after-the-idealized-design).
+
 Choose languages, representations, algorithms, ownership boundaries, process
 lifetimes and parallel execution deliberately for the complete workload and
 retained-history scale. Existing languages, modules, formats or subprocesses
