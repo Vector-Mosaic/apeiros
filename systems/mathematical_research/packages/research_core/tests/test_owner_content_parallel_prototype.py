@@ -17,6 +17,7 @@ from pathlib import Path
 import pickle
 import sys
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -269,6 +270,15 @@ class _ParallelLeafIndex(owner_content_pages.OccurrenceIndex):
             if previous is not None and previous[1] != record[1]:
                 raise self.integrity_error("prototype staged object collision")
             self._pending[digest] = record
+            # These exact bodies were just strict-decoded and bound to their
+            # canonical bytes. Retain that earned provenance in the existing
+            # bounded cache, without promoting any structural validation flag.
+            # Eviction falls back to the conservative ordinary pending route.
+            body, raw, _refs = record
+            cached = SimpleNamespace(body=body, basic=False, children=False, native_json=True,
+                newly_persisted=False, logical_body=None,
+                cache_size=len(raw) + self._VALIDATION_FLAG_BYTES)
+            self._remember(("object", digest, body["kind"]), cached, cached.cache_size)
         allowed_old = {page["digest"] for page in inputs}
         # Derive exact immutable edges from decoded raw bytes through the same
         # owner, not a second worker-supplied body or reference interpretation.
@@ -285,6 +295,8 @@ class _ParallelLeafIndex(owner_content_pages.OccurrenceIndex):
             for reference in self._pending[digest][2]:
                 visit(reference)
         for page in pages:
+            if page["digest"] not in by_digest and page["digest"] not in allowed_old:
+                raise self.integrity_error("prototype returned a root outside its input/output closure")
             self._node(page, scope)
             if page["height"] != old_root["height"]:
                 raise self.integrity_error("prototype returned a different subtree level")
@@ -561,6 +573,60 @@ class OwnerContentParallelPrototypeTests(unittest.TestCase):
             self.assertTrue(changed)
             connection.rollback()
             self.assertEqual(fixture._rows(connection), rows)
+            # Native provenance saves only redundant encoding/counting. It
+            # leaves structural flags cold and charges raw plus expanded bytes.
+            changes = {("key-0001",): ({"present": True}, None)}
+            connection.execute("BEGIN")
+            parallel = self._index(connection, None, pool)._engine
+            remember = parallel._remember
+            admitted_kinds = set()
+            def checked_remember(key, record, size):
+                if key[0] == "object" and record.native_json and key[1] in parallel._pending:
+                    raw = parallel._pending[key[1]][1]
+                    expected_size = len(raw) + parallel._VALIDATION_FLAG_BYTES
+                    if record.logical_body is None:
+                        self.assertFalse(record.basic)
+                        self.assertFalse(record.children)
+                        self.assertFalse(record.newly_persisted)
+                    else:
+                        expected_size += len(owner_content_pages.canonical_json_bytes(record.logical_body))
+                    self.assertEqual(size, expected_size)
+                    admitted_kinds.add(key[2])
+                return remember(key, record, size)
+            with parallel.operation(), mock.patch.object(parallel, "_remember", side_effect=checked_remember):
+                result = parallel._edit(initial, scope, changes)
+                parallel._commit(result)
+                expected = result, fixture._rows(connection)
+                with self.assertRaises(ValueError):
+                    parallel._node({**result, "count": result["count"] + 1}, scope)
+                with self.assertRaises(ValueError):
+                    parallel._node(result, ("wrong", "scope"))
+            self.assertEqual(admitted_kinds, {"range-cell", "range-branch"})
+            connection.rollback()
+            self.assertEqual(fixture._rows(connection), rows)
+            connection.execute("BEGIN")
+            parallel = self._index(connection, None, pool)._engine
+            parallel.cache_bytes_limit = 1
+            with parallel.operation():
+                result = parallel._edit(initial, scope, changes)
+                parallel._commit(result)
+                self.assertEqual((result, fixture._rows(connection)), expected)
+                self.assertLessEqual(parallel.peak_cache_bytes, 1)
+            connection.rollback()
+            self.assertEqual(fixture._rows(connection), rows)
+            # An authentic but unrelated same-scope root is not this job's result.
+            connection.execute("BEGIN")
+            normal = fixture._index(connection)._engine
+            with normal.operation():
+                unrelated = normal._tree(scope, (((f"other-{number:04d}",), {"present": True})
+                                                  for number in range(240)))
+                normal._commit(unrelated)
+            self.assertEqual(unrelated["height"], initial["height"])
+            parallel = self._index(connection, None, pool)._engine
+            with parallel.operation(), self.assertRaisesRegex(ValueError, "outside its input/output closure"):
+                parallel._admit(scope, (0, [unrelated], []), (0, initial, [initial], changes), False)
+            connection.rollback()
+            self.assertEqual(fixture._rows(connection), rows)
             # Event all-negative and partial no-op targets keep exact old roots.
             connection.execute("BEGIN")
             normal = fixture._index(connection)._engine
@@ -630,4 +696,3 @@ class OwnerContentParallelPrototypeTests(unittest.TestCase):
             pool.close()
             self.assertFalse(any(child.is_alive() for child in multiprocessing.active_children()))
             connection.close()
-
