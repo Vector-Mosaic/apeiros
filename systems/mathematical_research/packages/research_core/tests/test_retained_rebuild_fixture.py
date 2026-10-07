@@ -6,15 +6,20 @@ import hashlib
 import os
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import retained_rebuild_fixture as fixture
 import retained_rebuild_fixture_qualify as consumer
+from research_core import retained_rebuild_contract as contract
 from research_core.json_support import canonical_json_bytes, loads_strict_json_object
 from research_core.owner_content_projection import project_root_owner_fields, project_delegated_owner_fields
-from research_core.retained_rebuild_contract import COMPLETION_SCHEMA, RESULT_SCHEMA, request_digest, safe_failure
+from research_core.retained_rebuild_contract import (
+    COMPLETION_SCHEMA, RESULT_SCHEMA, _failure, request_digest, safe_failure,
+)
+from research_core.workspace_recovery import PortableBackupVerificationReport
 from test_retained_rebuild_job import request_fixture
 
 
@@ -28,6 +33,96 @@ class RetainedRebuildFixtureContractTests(unittest.TestCase):
                            ("native_sha256", "c" * 64), ("full_corpus_admitted", True)):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 fixture._check_software_record({**record, key: value}, release, native)
+
+    def test_portable_report_binds_original_manifest_before_request_publication(self):
+        # Exercise the creator's report/manifest boundary without recreating a
+        # Store here. The detached fixture remains the real end-to-end proof.
+        source = request_fixture()["source"]
+        manifest = SimpleNamespace(manifest_sha256=source["manifest_sha256"],
+            sqlite_sha256=source["database_sha256"], created_at=source["captured_at"],
+            store=SimpleNamespace(project_id=source["project_id"], project_commit_id=source["project_commit"],
+                project_root_digest=source["root_digest"], transition_head=source["transition_head_digest"],
+                canonical_authority_digest=source["canonical_authority_digest"]))
+        report = PortableBackupVerificationReport(
+            schema_version="mathematical_research.portable_backup_verification.v1", backup_schema_version=12,
+            backup_id="retained-fixture-source", manifest_sha256=manifest.manifest_sha256,
+            database_sha256=manifest.sqlite_sha256, database_length=4096, source_root_identity="fixture-root",
+            project_id=source["project_id"], project_commit=source["project_commit"],
+            project_root_digest=source["root_digest"], transition_head=source["transition_head_digest"],
+            canonical_path="canonical", canonical_sha256="a" * 64, canonical_source_commit="b" * 40,
+            closure_id="fixture-closure", closure_sha256="c" * 64, cas_object_count=0, cas_total_bytes=0,
+            checkpoint_id=None, checkpoint_sha256=None, checkpoint_project_commit=None,
+            structural_verification_passed=True, semantic_verification_passed=True,
+            read_only_tree_verified=True, capability_bearing_values_returned=False)
+        self.assertFalse(hasattr(report, "manifest"))
+        variants = [report, replace(report, manifest_sha256="f" * 64)]
+        variants.extend(replace(report, **{field: False}) for field in (
+            "structural_verification_passed", "semantic_verification_passed", "read_only_tree_verified"))
+        root = Path("fixed-fixture-contract").resolve()
+        for observed in variants:
+            with self.subTest(report=observed), ExitStack() as stack:
+                store = Mock()
+                for name, value in {
+                    "_prepared_source": {}, "_admitted_filesystem": None, "_claim_fixture_root": None,
+                    "_new_store": (store, object(), "6" * 64), "EvidenceCAS": object(),
+                    "_context": SimpleNamespace(project_commit=4), "_backup_closure": "fixture-closure",
+                    "_late_capture": (15, "capture.fixture", 16), "assert_literal_search": None,
+                    "_cut": {"project_commit": 17, "current_root_digest": "4" * 64},
+                    "create_bound_backup": SimpleNamespace(path=root / "original", manifest=manifest),
+                    "protect_portable_backup_materialization": None, "verify_rebuilt_fixture": None,
+                }.items():
+                    stack.enter_context(patch.object(fixture, name, return_value=value))
+                copy = stack.enter_context(patch.object(fixture.shutil, "copytree"))
+                verify = stack.enter_context(patch.object(fixture, "verify_portable_backup_set", return_value=observed))
+                publish = stack.enter_context(patch.object(fixture, "_durable_json"))
+                arguments = dict(job_id="1" * 32, release_sha="7" * 40, native_sha256="8" * 64,
+                    filesystem_capability_file=root / "filesystem-capability.json",
+                    filesystem_capability_sha256="a" * 64)
+                if observed == report:
+                    result = fixture.create_fixture(root, **arguments)
+                    self.assertEqual(result["request"]["source"], {**source, "backup_root": str(root / "source")})
+                    self.assertEqual(publish.call_args_list[0].args[1]["source_cut"], report.project_commit)
+                    self.assertEqual(publish.call_args_list[-1].args, (root / "request.json", result["request"]))
+                else:
+                    try:
+                        fixture.create_fixture(root, **arguments)
+                    except ValueError as error:
+                        failure = safe_failure(error)
+                    else:
+                        self.fail("unverified portable source published a request")
+                    publish.assert_not_called()
+                    _failure(failure)
+                    self.assertEqual(failure["causes"][0]["frames"][-1]["module"], fixture.__name__)
+                copy.assert_called_once_with(root / "original", root / "source")
+                verify.assert_called_once_with(root / "source")
+
+    def test_safe_fixture_frames_include_runpy_but_exclude_unowned_sources(self):
+        code = "def fail():\n    raise AttributeError('private scientific value')\n"
+        # Match the controller's sealed pure-contract loader: exact compiled
+        # source path and package context, but no __file__ global.
+        contract_path = Path(contract.__file__).resolve()
+        reader = {"__name__": "research_core._fixture_contract_readback", "__package__": "research_core"}
+        exec(compile(contract_path.read_bytes(), str(contract_path), "exec"), reader)
+        for module in (fixture, consumer):
+            for alias in (module.__name__, "__main__", "unrelated_test"):
+                for filename, accepted in ((Path(module.__file__).resolve(), True),
+                        (Path(__file__).resolve().parent / "unowned" / Path(module.__file__).name, False)):
+                    accepted = accepted and alias != "unrelated_test"
+                    with self.subTest(module=module.__name__, alias=alias, accepted=accepted):
+                        namespace = {"__name__": alias}
+                        exec(compile(code, str(filename), "exec"), namespace)
+                        try:
+                            namespace["fail"]()
+                        except AttributeError as error:
+                            failure = safe_failure(error)
+                        retained = loads_strict_json_object(canonical_json_bytes(failure))
+                        reader["_failure"](retained)
+                        frames = retained["causes"][0]["frames"]
+                        self.assertEqual(frames, [{"module": module.__name__, "function": "fail", "line": 2}]
+                            if accepted else [])
+                        encoded = canonical_json_bytes(retained).decode("utf-8")
+                        self.assertNotIn("private scientific", encoded)
+                        self.assertNotIn(str(filename), encoded)
 
     def test_literal_withdrawal_does_not_erase_retained_history(self):
         rows = fixture._search_cases(4, 5, 6)

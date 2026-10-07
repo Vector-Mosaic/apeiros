@@ -404,7 +404,14 @@ def create_fixture(fixture_root: Path, *, job_id: str, release_sha: str, native_
     shutil.copytree(backup.path, source)
     protect_portable_backup_materialization(source, owned_parent=root)
     portable = verify_portable_backup_set(source)
-    manifest = portable.manifest
+    # The portable verifier returns earned byte/custody facts, not a BackupSet.
+    # Reuse the original manifest only after binding it to the verified copy.
+    manifest = backup.manifest
+    if (portable.manifest_sha256 != manifest.manifest_sha256
+            or not portable.structural_verification_passed
+            or not portable.semantic_verification_passed
+            or not portable.read_only_tree_verified):
+        raise ValueError("portable fixture source does not match the verified backup")
     phase("request_binding")
     request = validate_request({
         "schema": REQUEST_SCHEMA, "job_id": job_id,

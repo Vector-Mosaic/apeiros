@@ -11,6 +11,7 @@ readback and never authorize skipping work.
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
 import re
 from typing import Any, Mapping
 
@@ -70,6 +71,7 @@ _SQL_CAUSE = re.compile(
 )
 _TYPE = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,159}\Z")
 _FRAME_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,127}\Z")
+_FIXTURE_FRAME_MODULES = frozenset({"retained_rebuild_fixture", "retained_rebuild_fixture_qualify"})
 FAILURE_REASONS = (
     "unknown", "invalid_format", "invalid_checksum", "binding_mismatch", "invalid_cursor",
     "unsupported_operation", "resource_budget", "invalid_source", "sqlite_error", "internal_error",
@@ -168,6 +170,10 @@ def request_digest(request: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical_json_bytes(validate_request(request))).hexdigest()
 
 
+def _owned_frame_module(owner: str) -> bool:
+    return owner.startswith("research_core.") or owner in _FIXTURE_FRAME_MODULES
+
+
 def _safe_cause(error: BaseException) -> dict[str, Any]:
     """Static repo code identity only: no filename, source line text or locals."""
     kind = type(error)
@@ -187,7 +193,17 @@ def _safe_cause(error: BaseException) -> dict[str, Any]:
         frame = trace.tb_frame
         owner = frame.f_globals.get("__name__", "")
         function = frame.f_code.co_name
-        if (isinstance(owner, str) and owner.startswith("research_core.")
+        if isinstance(owner, str) and (owner == "__main__" or owner in _FIXTURE_FRAME_MODULES):
+            # runpy uses __main__; only these exact repo-owned files may map it
+            # to a public fixture identity. Never expose a filename or locals.
+            # The sealed readback loader compiles this same file without __file__.
+            fixture_root = Path(_safe_cause.__code__.co_filename).resolve().parents[1] / "tests"
+            fixture_path = Path(frame.f_code.co_filename).resolve()
+            fixture_owner = fixture_path.stem
+            owner = (fixture_owner if fixture_owner in _FIXTURE_FRAME_MODULES
+                and fixture_path == fixture_root / f"{fixture_owner}.py"
+                and owner in {"__main__", fixture_owner} else "")
+        if (isinstance(owner, str) and _owned_frame_module(owner)
                 and _FRAME_NAME.fullmatch(owner) is not None
                 and _FRAME_NAME.fullmatch(function) is not None):
             frames.append({"module": owner, "function": function, "line": trace.tb_lineno})
@@ -325,7 +341,7 @@ def _failure(value: Any) -> None:
             frame = _object(frame, ("module", "function", "line"), "failure frame")
             _hex(frame["module"], _FRAME_NAME, "frame module")
             _hex(frame["function"], _FRAME_NAME, "frame function")
-            if not frame["module"].startswith("research_core."):
+            if not _owned_frame_module(frame["module"]):
                 raise RebuildContractError("failure frame outside owned source")
             _natural(frame["line"], "frame line", positive=True)
 
