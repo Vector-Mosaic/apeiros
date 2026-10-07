@@ -9,6 +9,7 @@ corpus, ASR or filesystem-capability qualification. No profile monkeypatch exist
 from __future__ import annotations
 
 from contextlib import closing
+from copy import deepcopy
 from dataclasses import asdict
 import json
 import os
@@ -18,6 +19,7 @@ import sqlite3
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 import uuid
 
@@ -32,10 +34,45 @@ from research_core import native_store_profile as profile
 from research_core import owner_content_access as access
 from research_core import workspace_schema as schema
 from research_core import workspace_store as store_module
+from research_core.owner_content_projection import projection_profile_digest
 from research_core.workspace_paths import WorkspacePaths
 
 
 class NativeDescriptorTests(unittest.TestCase):
+    def test_publication_request_binds_semantic_projection_not_native_physical_profile(self):
+        from research_core.json_support import canonical_json_bytes
+        from research_core.retained_rebuild_contract import request_digest
+        from research_core.retained_rebuild_job import RetainedJob
+        from test_retained_rebuild_job import request_fixture
+
+        request = request_fixture()
+        request["software"]["projection_digest"] = projection_profile_digest()
+        bridge = SimpleNamespace(library_sha256=request["software"]["native_sha256"], profile_digest="b" * 64)
+        self.assertNotEqual(request["software"]["projection_digest"], bridge.profile_digest)
+        source_tail = {key: request["source"][key] for key in (
+            "project_id", "project_commit", "root_digest", "transition_head_digest", "canonical_authority_digest")}
+        with closing(sqlite3.connect(":memory:", isolation_level=None)) as connection:
+            connection.execute("BEGIN")
+            RetainedJob.initialize(connection, request)
+            before = connection.total_changes
+            self.assertEqual(profile._job_request(connection, request_digest(request), source_tail, bridge), request)
+            self.assertEqual(connection.total_changes, before)
+            for field, value in (("projection_digest", bridge.profile_digest),
+                                 ("projection_digest", "0" * 64), ("native_sha256", "0" * 64),
+                                 ("format_id", "another-format")):
+                changed = deepcopy(request)
+                changed["software"][field] = value
+                digest = request_digest(changed)
+                connection.execute("UPDATE rhx_rebuild_job SET request_sha256=?,request_json=? WHERE singleton=1",
+                                   (digest, canonical_json_bytes(changed).decode("utf-8")))
+                before = connection.total_changes
+                # The outer identity is also updated: rejection must reach the
+                # source/software binding rather than merely a stale digest.
+                with self.subTest(field=field, value=value), self.assertRaises(store_module.WorkspaceIntegrityError):
+                    profile._job_request(connection, digest, source_tail, bridge)
+                self.assertEqual(connection.total_changes, before)
+                self.assertFalse(profile.has_profile(connection))
+
     def test_closed_shape_is_not_profile_admission(self):
         value = dict(contract_version=1, prototype="rhx-index-v1",
             projection_profile_digest="1" * 64, generation=1, root_digest="2" * 64)
@@ -153,7 +190,7 @@ class NativeStoreColdOpenTests(unittest.TestCase):
                 transition_head_digest=report.transition_head_digest,
                 canonical_authority_digest=report.canonical_authority_digest, captured_at=report.created_at),
             software=dict(release_sha=release, native_sha256=bridge.library_sha256,
-                format_id=native.FORMAT_ID, projection_digest=bridge.profile_digest,
+                format_id=native.FORMAT_ID, projection_digest=projection_profile_digest(),
                 filesystem_capability_sha256=filesystem_fixture.sha256,
                 algorithm_id="native-cold-open-fixture"),
             resources=dict(workers=1, memory_bytes=16 * 1024 * 1024, disk_reserve_bytes=0,

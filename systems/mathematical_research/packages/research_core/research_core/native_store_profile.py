@@ -21,6 +21,7 @@ import stat
 from .json_support import canonical_json_bytes, loads_strict_json_object
 from . import workspace_schema as schema
 from .native_store import FORMAT_ID, bridge_for, is_native_descriptor, validate_descriptor
+from .owner_content_projection import projection_profile_digest
 
 TAG = "research-core-native-store-v1"
 COMMAND = "native_store_profile_introduction"
@@ -197,7 +198,9 @@ def _job_request(connection, request_sha256, source_tail, bridge):
             or any(request["source"][key] != source_tail[key] for key in (
                 "project_id", "project_commit", "root_digest", "transition_head_digest", "canonical_authority_digest"))
             or request["software"]["native_sha256"] != bridge.library_sha256
-            or request["software"]["projection_digest"] != bridge.profile_digest
+            # The retained request binds semantic projection independently of
+            # the native physical profile carried by its index descriptor.
+            or request["software"]["projection_digest"] != projection_profile_digest()
             or request["software"]["format_id"] != FORMAT_ID):
         _fail("publication request differs from its source or admitted native implementation")
     return request

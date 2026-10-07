@@ -17,7 +17,7 @@ import re
 from typing import Any, Mapping
 
 from .json_support import canonical_json_bytes
-from .native_store import validate_descriptor
+from .native_store import bridge_for, validate_descriptor
 from .retained_rebuild_contract import COMPLETION_SCHEMA, RebuildContractError, validate_completion
 from .retained_rebuild_job import RetainedJob, atomic_snapshot
 from .retained_rebuild_runtime import JobLayout, _plain
@@ -45,10 +45,11 @@ class PublicationStage:
                  descriptor: Mapping[str, Any] | None = None) -> None:
         self.job, self.layout, self.frozen = job, layout, frozen_extraction
         prior = job.state["components"].get("closure")
+        native_profile = bridge_for(job.connection).profile_digest
         if prior is None:
             if descriptor is None:
                 raise RebuildContractError("publication lacks completed native descriptor")
-            descriptor = validate_descriptor(descriptor, job.request["software"]["projection_digest"])
+            descriptor = validate_descriptor(descriptor, native_profile)
             created_at = datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
             def retain(_connection, _budget):
@@ -60,8 +61,10 @@ class PublicationStage:
                 return state
 
             job.run_unit(retain)
-        elif descriptor is not None and prior["descriptor"] != descriptor:
-            raise RebuildContractError("completed native descriptor changed during closure")
+        else:
+            validate_descriptor(prior["descriptor"], native_profile)
+            if descriptor is not None and prior["descriptor"] != descriptor:
+                raise RebuildContractError("completed native descriptor changed during closure")
 
     def step(self) -> bool:
         job = self.job
@@ -126,6 +129,8 @@ class PublicationStage:
                     "source_database_sha256": job.request["source"]["database_sha256"],
                     "source_commit": job.request["source"]["project_commit"], "target_commit": job.request["source"]["project_commit"] + 1,
                     "release_sha": job.request["software"]["release_sha"], "native_sha256": job.request["software"]["native_sha256"],
+                    # Semantic projection stays bound to the request; the
+                    # separate descriptor hash below binds the native profile.
                     "format_id": job.request["software"]["format_id"], "projection_digest": job.request["software"]["projection_digest"],
                     "index_descriptor_sha256": hashlib.sha256(canonical_json_bytes(cursor["descriptor"])).hexdigest(),
                     "index_root_digest": cursor["descriptor"]["root_digest"], "database_relative_path": "workspace/workspace.sqlite3",

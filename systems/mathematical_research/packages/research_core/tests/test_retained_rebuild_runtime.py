@@ -3,18 +3,43 @@
 from __future__ import annotations
 
 from copy import deepcopy
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from research_core.json_support import canonical_json_bytes
+from research_core.native_store import bridge_for
+from research_core.owner_content_projection import projection_profile_digest
 from research_core.retained_rebuild_contract import RebuildContractError
-from research_core.retained_rebuild_runtime import JobLayout, bind_manifest, native_configuration, read_request
+from research_core.retained_rebuild_runtime import JobLayout, bind_manifest, native_configuration, open_target, read_request
 from test_retained_rebuild_job import request_fixture
 
 
 class RetainedRuntimeTests(unittest.TestCase):
+    def test_wrong_semantic_projection_rejects_before_target_effects(self):
+        request = request_fixture()
+        request["software"]["projection_digest"] = "0" * 64
+        self.assertNotEqual(request["software"]["projection_digest"], projection_profile_digest())
+        with tempfile.TemporaryDirectory(prefix="rh-retained-projection-") as temporary:
+            root = Path(temporary).resolve()
+            with self.assertRaisesRegex(RebuildContractError, "semantic projection"):
+                JobLayout.open(root, request, create=True)
+            self.assertEqual(list(root.iterdir()), [])
+            database = root / "workspace.sqlite3"
+            layout = SimpleNamespace(workspace=SimpleNamespace(database=database))
+            with patch.dict(os.environ, {"RH_NATIVE_INDEX_SHA256": request["software"]["native_sha256"]}), \
+                    patch("research_core.retained_rebuild_runtime.connect_working") as connect, \
+                    patch("research_core.retained_rebuild_runtime.attach") as attach:
+                with self.assertRaisesRegex(RebuildContractError, "semantic projection"):
+                    open_target(layout, request, create=True)
+                connect.assert_not_called()
+                attach.assert_not_called()
+            self.assertFalse(database.exists())
+            self.assertEqual(list(database.parent.iterdir()), [])
+
     def test_pool_budgets_partition_aggregate_without_scientific_field_limit(self):
         request = request_fixture()
         request["resources"].update(workers=4, memory_bytes=1024 * 1024 * 1024)
@@ -54,6 +79,7 @@ class RetainedRuntimeTests(unittest.TestCase):
             source = root / "source"
             source.mkdir()
             request = request_fixture()
+            request["software"]["projection_digest"] = projection_profile_digest()
             request["source"]["backup_root"] = str(source)
             path = root / "request.json"
             path.write_bytes(canonical_json_bytes(request))
@@ -66,3 +92,44 @@ class RetainedRuntimeTests(unittest.TestCase):
             path.write_bytes(b" " * (32 * 1024 + 1))
             with self.assertRaises(RebuildContractError):
                 read_request(path)
+
+
+@unittest.skipUnless(os.environ.get("RH_NATIVE_INDEX_LIBRARY") and os.environ.get("RH_NATIVE_INDEX_SHA256"),
+                     "requires the exact staging-admitted native library")
+class RetainedRuntimeNativeTests(unittest.TestCase):
+    def test_native_startup_and_reopen_bind_distinct_semantic_and_physical_profiles(self):
+        request = request_fixture()
+        request["software"].update(native_sha256=os.environ["RH_NATIVE_INDEX_SHA256"],
+                                   projection_digest=projection_profile_digest())
+        with tempfile.TemporaryDirectory(prefix="rh-retained-native-startup-") as temporary:
+            root = Path(temporary).resolve()
+            source, destination = root / "source", root / "job"
+            source.mkdir()
+            destination.mkdir()
+            request["source"]["backup_root"] = str(source)
+            layout = JobLayout.open(destination, request, create=True)
+            connection = open_target(layout, request, create=True)
+            try:
+                bridge = bridge_for(connection)
+                self.assertEqual(bridge.library_sha256, request["software"]["native_sha256"])
+                physical_profile = bridge.profile_digest
+                self.assertNotEqual(physical_profile, request["software"]["projection_digest"])
+                state = tuple(connection.execute("SELECT * FROM rhx_rebuild_job").fetchone())
+                self.assertFalse(connection.in_transaction)
+            finally:
+                connection.close()
+            connection = open_target(layout, request, create=False)
+            try:
+                self.assertEqual(bridge_for(connection).profile_digest, physical_profile)
+                self.assertEqual(tuple(connection.execute("SELECT * FROM rhx_rebuild_job").fetchone()), state)
+                self.assertFalse(connection.in_transaction)
+            finally:
+                connection.close()
+            # Even an actually admitted native physical digest is not a valid
+            # substitute for the request's canonical semantic projection.
+            changed = deepcopy(request)
+            changed["software"]["projection_digest"] = physical_profile
+            with patch("research_core.retained_rebuild_runtime.connect_working") as connect:
+                with self.assertRaisesRegex(RebuildContractError, "semantic projection"):
+                    open_target(layout, changed, create=False)
+                connect.assert_not_called()

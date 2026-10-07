@@ -22,6 +22,7 @@ from typing import Any, Iterator, Mapping
 
 from .json_support import loads_strict_json_bytes
 from .native_store import FORMAT_ID, attach
+from .owner_content_projection import projection_profile_digest
 from .retained_rebuild_contract import (
     MAX_REQUEST_BYTES, NATIVE_SHA256_ENV, RebuildContractError,
     request_digest, validate_request,
@@ -35,6 +36,12 @@ from . import workspace_recovery as recovery
 
 
 ALGORITHM_ID = "native-bulk-v1"
+
+
+def _bind_semantic_projection(request: Mapping[str, Any]) -> None:
+    if request["software"]["projection_digest"] != projection_profile_digest():
+        raise RebuildContractError("selected semantic projection differs from retained request",
+                                   reason="binding_mismatch", operation="request_validate")
 
 
 def connect_working(database: Path, *, create: bool) -> sqlite3.Connection:
@@ -105,6 +112,7 @@ class JobLayout:
 
     @classmethod
     def open(cls, root: Path, request: Mapping[str, Any], *, create: bool) -> "JobLayout":
+        _bind_semantic_projection(request)
         _plain(root, directory=True)
         root = root.resolve(strict=True)
         source = Path(request["source"]["backup_root"])
@@ -218,6 +226,12 @@ def open_target(layout: JobLayout, request: Mapping[str, Any], *, create: bool, 
     if (software["format_id"] != FORMAT_ID or software["algorithm_id"] != ALGORITHM_ID
             or os.environ.get(NATIVE_SHA256_ENV) != software["native_sha256"]):
         raise RebuildContractError("selected implementation differs from retained request")
+    # The request binds the canonical semantic projection contract. The native
+    # descriptor's similarly named profile binds its physical format, Unicode
+    # configuration and schema; it is not this semantic digest. Check semantics
+    # before even creating the target file. attach() admits the exact native
+    # artifact and format; native descriptor consumers bind its physical profile.
+    _bind_semantic_projection(request)
     database = layout.workspace.database
     existed = database.exists()
     if existed:
@@ -229,7 +243,7 @@ def open_target(layout: JobLayout, request: Mapping[str, Any], *, create: bool, 
                   else connect_working(database, create=create))
     try:
         bridge = attach(connection)
-        if bridge.library_sha256 != software["native_sha256"] or bridge.profile_digest != software["projection_digest"]:
+        if bridge.library_sha256 != software["native_sha256"]:
             raise RebuildContractError("loaded native implementation differs from request")
         # Two active SQLite owners plus native workers do not each receive the
         # full aggregate RAM allowance. No corpus-sized TEMP table is introduced.

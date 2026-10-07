@@ -5,6 +5,7 @@ import sqlite3
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from research_core.retained_rebuild_job import RetainedJob, StopControl, StopRequested
 from research_core.retained_rebuild_publish import CONSTRUCTION_TABLES, PublicationStage
@@ -12,6 +13,16 @@ from test_retained_rebuild_job import request_fixture
 
 
 class RetainedPublicationTests(unittest.TestCase):
+    def setUp(self):
+        # These are auxiliary-retirement mechanism tests, not native admission.
+        # Keep the native physical profile deliberately distinct from the
+        # request's semantic projection rather than concealing domain mistakes.
+        self.native_profile = "a" * 64
+        binding = patch("research_core.retained_rebuild_publish.bridge_for",
+                        return_value=SimpleNamespace(profile_digest=self.native_profile))
+        binding.start()
+        self.addCleanup(binding.stop)
+
     def test_only_exact_auxiliary_rows_retire_with_durable_cursor_and_science_unchanged(self):
         with tempfile.TemporaryDirectory(prefix="rh-publication-") as temporary:
             root = Path(temporary).resolve()
@@ -26,7 +37,7 @@ class RetainedPublicationTests(unittest.TestCase):
             connection.executemany("INSERT INTO rhx_bulk_work VALUES(?,?,?)", [(b"s", index.to_bytes(4, "big"), b"x") for index in range(300)])
             connection.execute("COMMIT")
             job = RetainedJob(connection, request, job_root=root, attempt_id="b" * 32, action="build", stop=StopControl())
-            descriptor = {"contract_version": 1, "prototype": "rhx-index-v1", "projection_profile_digest": request["software"]["projection_digest"],
+            descriptor = {"contract_version": 1, "prototype": "rhx-index-v1", "projection_profile_digest": self.native_profile,
                           "generation": 1, "root_digest": "c" * 64}
             layout = SimpleNamespace(require_disk_headroom=lambda request: None)
             publication = PublicationStage(job, layout, None, descriptor)
@@ -57,10 +68,18 @@ class RetainedPublicationTests(unittest.TestCase):
             RetainedJob.initialize(connection, request)
             connection.execute("COMMIT")
             job = RetainedJob(connection, request, job_root=root, attempt_id="d" * 32, action="build", stop=StopControl())
-            descriptor = {"contract_version": 1, "prototype": "rhx-index-v1", "projection_profile_digest": request["software"]["projection_digest"],
+            descriptor = {"contract_version": 1, "prototype": "rhx-index-v1", "projection_profile_digest": self.native_profile,
                           "generation": 1, "root_digest": "e" * 64}
+            wrong = {**descriptor, "projection_profile_digest": request["software"]["projection_digest"]}
+            with self.assertRaisesRegex(ValueError, "profile differs"):
+                PublicationStage(job, None, None, wrong)
+            self.assertNotIn("closure", job.state["components"])
             PublicationStage(job, None, None, descriptor)
             reopened = RetainedJob(connection, request, job_root=root, attempt_id="f" * 32, action="resume", stop=StopControl())
             resumed = PublicationStage(reopened, None, None)
             self.assertEqual(resumed.job.state["components"]["closure"]["descriptor"], descriptor)
             self.assertFalse(reopened.state["built"])
+            with patch("research_core.retained_rebuild_publish.bridge_for",
+                       return_value=SimpleNamespace(profile_digest="b" * 64)):
+                with self.assertRaisesRegex(ValueError, "profile differs"):
+                    PublicationStage(reopened, None, None)

@@ -23,6 +23,7 @@ import stat
 import time
 
 from .json_support import canonical_json_bytes, loads_strict_json_bytes
+from .owner_content_projection import projection_profile_digest
 from .retained_rebuild_verify import RetainedVerifier, VerificationError
 
 
@@ -209,7 +210,8 @@ class RetainedQualification:
                 or source["project_commit"] != binding["source_cut"] or source["project_id"] != binding["project_id"]
                 or row["index_descriptor_sha256"] != _sha(binding["target_descriptor"])
                 or row["index_root_digest"] != binding["target_descriptor"].get("root_digest")
-                or row["projection_digest"] != self.index.bridge.profile_digest
+                or row["projection_digest"] != projection_profile_digest()
+                or binding["target_descriptor"].get("projection_profile_digest") != self.index.bridge.profile_digest
                 or row["native_sha256"] != self.index.bridge.library_sha256):
             _fail("completion differs from the exact request, source or native target")
 
