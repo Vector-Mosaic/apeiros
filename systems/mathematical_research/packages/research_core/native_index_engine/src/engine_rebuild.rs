@@ -171,17 +171,59 @@ struct JsonCursor {
 }
 impl JsonCursor {
     fn new(db: Db, source_id: u64) -> Result<Self> {
-        let mut q=db.prepare("SELECT f.byte_count,f.sha256,g.capture_json FROM rebuild_source.rebuild_source_field f JOIN rebuild_source.rebuild_source_group g ON g.descriptor_source_id=f.source_id WHERE f.source_id=? AND f.field_no=2",
+        let mut q=db.prepare("SELECT f.byte_count,f.sha256,g.capture_json,typeof(f.byte_count),typeof(f.sha256),typeof(g.capture_json),typeof(f.utf8),length(f.utf8) FROM rebuild_source.rebuild_source_field f JOIN rebuild_source.rebuild_source_group g ON g.descriptor_source_id=f.source_id WHERE f.source_id=? AND f.field_no=2",
             &[Bind::Int(source_id)])?;
         if !q.step()? {
-            return Err("Capture descriptor source absent".into());
+            return Err(failure(
+                "invalid_source",
+                "Capture descriptor source absent",
+            ));
         }
-        let total = q.integer(0)?;
-        let digest = q.text(1)?;
-        digest_bytes(&digest)?;
-        let selectors = crate::strict_json::value(q.text(2)?.as_bytes())?;
+        if q.text(3)? != "integer"
+            || q.text(4)? != "text"
+            || q.text(5)? != "text"
+            || q.text(6)? != "blob"
+        {
+            return Err(failure(
+                "invalid_source",
+                "Capture descriptor metadata or retained raw field type differs",
+            ));
+        }
+        let total = q
+            .integer(0)
+            .map_err(|_| failure("invalid_source", "Capture descriptor byte count is invalid"))?;
+        if total == 0 || q.integer(7)? != total {
+            return Err(failure(
+                "invalid_source",
+                "Capture retained raw descriptor byte extent differs",
+            ));
+        }
+        let digest = q.text(1).map_err(|_| {
+            failure(
+                "invalid_source",
+                "Capture descriptor source digest is invalid",
+            )
+        })?;
+        digest_bytes(&digest).map_err(|_| {
+            failure(
+                "invalid_source",
+                "Capture descriptor source digest is invalid",
+            )
+        })?;
+        let selectors = q
+            .text(2)
+            .and_then(|raw| crate::strict_json::value(raw.as_bytes()))
+            .map_err(|_| {
+                failure(
+                    "invalid_source",
+                    "Capture descriptor selector metadata is invalid",
+                )
+            })?;
         if q.step()? {
-            return Err("Capture descriptor source has multiple group bindings".into());
+            return Err(failure(
+                "invalid_source",
+                "Capture descriptor source has multiple group bindings",
+            ));
         }
         Ok(Self {
             source_id,
@@ -206,14 +248,33 @@ fn step_json(io: &mut ReductionIo<'_>, c: &mut JsonCursor) -> Result<bool> {
     }
     if c.offset < c.total {
         let take = (c.total - c.offset).min(blocks::CHUNK_BYTES as u64);
-        let mut q=io.db.prepare("SELECT substr(utf8,?,?) FROM rebuild_source.rebuild_source_field WHERE source_id=? AND field_no=2",
+        let mut q=io.db.prepare("SELECT substr(utf8,?,?),typeof(utf8),length(utf8) FROM rebuild_source.rebuild_source_field WHERE source_id=? AND field_no=2",
             &[Bind::Int(c.offset+1),Bind::Int(take),Bind::Int(c.source_id)])?;
         if !q.step()? {
-            return Err("Capture raw descriptor field disappeared".into());
+            return Err(failure(
+                "invalid_source",
+                "Capture raw descriptor field disappeared",
+            ));
         }
-        let bytes = q.blob(0)?;
+        // This is the original authenticated descriptor, never its folded
+        // lexical projection. NULL/released or coerced text is not usable input.
+        if q.text(1)? != "blob" || q.integer(2)? != c.total {
+            return Err(failure(
+                "invalid_source",
+                "Capture retained raw descriptor type or byte extent differs",
+            ));
+        }
+        let bytes = q.blob(0).map_err(|_| {
+            failure(
+                "invalid_source",
+                "Capture raw descriptor slice is not a BLOB",
+            )
+        })?;
         if bytes.len() as u64 != take {
-            return Err("Capture raw descriptor byte extent changed".into());
+            return Err(failure(
+                "invalid_source",
+                "Capture raw descriptor byte extent changed",
+            ));
         }
         c.builder.append(io, c.offset, &bytes)?;
         c.offset += take;
@@ -222,9 +283,10 @@ fn step_json(io: &mut ReductionIo<'_>, c: &mut JsonCursor) -> Result<bool> {
     if c.reference.is_none() {
         let reference = c.builder.finish(io)?;
         if reference.utf8_bytes != c.total || reference.sha256 != c.digest {
-            return Err(
-                "constructed Capture descriptor differs from authenticated raw field".into(),
-            );
+            return Err(failure(
+                "invalid_source",
+                "constructed Capture descriptor differs from authenticated raw field",
+            ));
         }
         c.reference = Some(reference);
         return Ok(false);

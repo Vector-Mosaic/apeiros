@@ -22,7 +22,7 @@ from .retained_rebuild_input import _identity, _plain
 from .retained_rebuild_native import NativeBulk, sha256_step
 from .retained_rebuild_prepare import FieldPreparer, _cursor
 from .retained_rebuild_runs import RunFiles, _sync_directory
-from .retained_rebuild_source import SourceExtractor, SourceGroupReader
+from .retained_rebuild_source import SourceExtractor, SourceGroupReader, _retains_capture_descriptor
 from . import workspace_recovery as recovery
 from . import workspace_schema as schema
 from . import workspace_store as store
@@ -523,7 +523,7 @@ class ExtractionStage:
         return receipt[4], 0
 
     def _field(self, state: dict[str, Any], available: int) -> tuple[int, int]:
-        row = self.connection.execute("SELECT source_id,field_no,byte_count,next_offset,next_segment,complete,utf8 IS NULL "
+        row = self.connection.execute("SELECT source_id,field_no,byte_count,next_offset,next_segment,complete,typeof(utf8),length(utf8) "
             "FROM rebuild_source_field WHERE (source_id,field_no)>(?,?) ORDER BY source_id,field_no LIMIT 1", tuple(state["field_after"])).fetchone()
         next_prepared = self.connection.execute("SELECT source_id,field FROM rebuild_prepare_field WHERE (source_id,field)>(?,?) "
             "ORDER BY source_id,field LIMIT 1", tuple(state["field_after"])).fetchone()
@@ -532,11 +532,16 @@ class ExtractionStage:
         if row is None:
             self._finish(state)
             return 0, 0
-        source_id, field, size, offset, segments, complete, emptied = row
+        source_id, field, size, offset, segments, complete, storage_type, retained_size = row
         if field not in (0, 1, 2, 3) or self.connection.execute("SELECT 1 FROM rebuild_source_item WHERE source_id=?", (source_id,)).fetchone() is None:
             raise RebuildContractError("prepared field is outside the exact physical source inventory")
         prepared = self.connection.execute("SELECT next_segment,cursor FROM rebuild_prepare_field WHERE source_id=? AND field=?", (source_id, field)).fetchone()
-        if prepared is None or not complete or not emptied or offset != size or prepared[0] != segments or segments < 1:
+        retains_descriptor = _retains_capture_descriptor(self.connection, source_id, field)
+        retained = (storage_type == "blob" and retained_size == size) if retains_descriptor else storage_type == "null"
+        if not retained:
+            raise RebuildContractError("prepared original-field retention differs from its source binding",
+                                       reason="invalid_source", operation="retained_input")
+        if prepared is None or not complete or offset != size or prepared[0] != segments or segments < 1:
             raise RebuildContractError("source and preparation field cursors do not close")
         cursor = _cursor(prepared[1])
         last = self.connection.execute("SELECT segment,byte_end,is_last FROM rebuild_extraction_receipt WHERE source_id=? AND field=? "

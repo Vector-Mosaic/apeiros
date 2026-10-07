@@ -115,6 +115,25 @@ def _quote(identifier: str) -> str:
     return '"' + identifier.replace('"', '""') + '"'
 
 
+def _retains_capture_descriptor(connection: sqlite3.Connection, source_id: int, field_no: int) -> bool:
+    """The original Capture JSON is a later consumer's input, not folded text.
+
+    The authenticated group owns this exact root-source binding. Other source
+    fields are released after emission as before; no corpus lookup is involved.
+    """
+    if field_no != SEARCH_FIELDS.index("content"):
+        return False
+    row = connection.execute(
+        "SELECT g.capture_json,i.kind,i.variant FROM rebuild_source_group g "
+        "LEFT JOIN rebuild_source_item i ON i.source_id=g.descriptor_source_id "
+        "WHERE g.descriptor_source_id=?", (source_id,)).fetchone()
+    if row is None:
+        return False
+    if row[0] is None or tuple(row)[1:] != ("capture", "root"):
+        raise store.WorkspaceIntegrityError("original Capture descriptor source binding differs")
+    return True
+
+
 class SourceGroupReader:
     """Read already-authenticated group inputs in a held construction snapshot."""
 
@@ -601,11 +620,12 @@ class SourceExtractor(SourceGroupReader):
             if not raw:
                 return True, 0, min(4, total - offset)
         last = offset + len(raw) == total
+        release = last and not _retains_capture_descriptor(self.target, source_id, field_no)
         self.target.execute("INSERT INTO rebuild_source_chunk VALUES(?,?,?,?,?,?,?)",
             (source_id, field_no, segment, offset, raw, int(last), state["field_chunks"] + 1))
         self.target.execute("UPDATE rebuild_source_field SET next_offset=?,next_segment=?,complete=?,"
             "utf8=CASE WHEN ? THEN NULL ELSE utf8 END WHERE source_id=? AND field_no=?",
-            (offset + len(raw), segment + 1, int(last), int(last), source_id, field_no))
+            (offset + len(raw), segment + 1, int(last), int(release), source_id, field_no))
         state["field_chunks"] += 1
         state["field_bytes"] += len(raw)
         return True, len(raw), None

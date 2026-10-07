@@ -13,7 +13,8 @@ from research_core.json_support import canonical_json_bytes, loads_strict_json_o
 from research_core.retained_rebuild_contract import (
     REQUEST_SCHEMA, STAGES, WORK_UNITS, MEASUREMENT_OWNERS, MAX_RESULT_BYTES, MAX_PROGRESS_BYTES,
     RebuildContractError, request_digest, safe_failure,
-    validate_progress, validate_request, validate_result,
+    validate_progress, validate_request, validate_result, CONSTRUCTION_PHASES,
+    CONSTRUCTION_ORDINARY_ROLES, construction_checkpoint_phase,
 )
 from research_core.retained_rebuild_job import RetainedJob, StopControl, StopRequested
 
@@ -35,6 +36,12 @@ def request_fixture() -> dict:
                       "disk_reserve_bytes": 1024, "unit_target_ms": 30_000,
                       "stop_timeout_seconds": 60},
     }
+
+
+def construction_fixture() -> dict:
+    return {"phase": "fields", "ordinary_role": None, "fields_completed": 2, "fields_total": 12,
+            "current_field": "relationships", "merge_pass": 1, "completed_pairs": 2, "pairs_total": 3,
+            "temporal_height": None, "history_cut": None, "history_horizon": None}
 
 
 class RetainedRebuildJobTests(unittest.TestCase):
@@ -310,6 +317,55 @@ class RetainedRebuildJobTests(unittest.TestCase):
         self.assertEqual(endpoints["first_observed_checkpoint"]["checkpoint"]["sequence"], 4)
         self.assertEqual(endpoints["last_observed_checkpoint"]["checkpoint"]["sequence"], 5)
 
+    def test_construction_observation_is_atomic_and_bound_to_exact_durable_checkpoint(self):
+        def operation(connection, budget):
+            return {**self.unit(connection, budget), "phase": "ordinary_build"}
+        self.job.run_unit(operation)
+        context = construction_fixture()
+        work = {"unit": "closure_rows", "completed_units": 3, "total_units": 8,
+                "pending_units": 5, "read_bytes": 12, "written_bytes": 9}
+        self.job.observe(work, stage="run_merge", construction=context)
+        self.job.emit("active", force=True)
+        first = loads_strict_json_object((self.root / "progress.json").read_bytes())
+        self.assertEqual(validate_progress(first)["construction"], context)
+        # Caller mutation cannot change the retained snapshot.
+        context["fields_completed"] = 10
+        self.assertEqual(first["construction"]["fields_completed"], 2)
+        newer = {**work, "completed_units": 4, "pending_units": 4}
+        self.job.observe(newer, construction={**context, "fields_total": 1})
+        self.assertEqual(self.job._work, work)
+        self.assertEqual(self.job._construction["fields_completed"], 2)
+        self.assertFalse(self.job.diagnostics_complete)
+        with patch("research_core.retained_rebuild_job.time.time_ns", side_effect=OSError("private")):
+            self.job.observe(newer, construction=context)
+        self.assertEqual(self.job._work, work)
+        self.assertEqual(self.job._construction["fields_completed"], 2)
+        # A genuine later commit with a broken observer must not borrow the old
+        # field/merge position and claim it describes the new durable prefix.
+        def broken():
+            raise RuntimeError("private diagnostic failure")
+        self.job.run_unit(operation, observation=broken)
+        self.job.emit("active", force=True)
+        later = loads_strict_json_object((self.root / "progress.json").read_bytes())
+        self.assertGreater(later["checkpoint"]["sequence"], first["checkpoint"]["sequence"])
+        self.assertIsNone(later["construction"])
+        self.job.observe(newer, construction=context)
+        self.job.checkpoint_verified = False
+        self.job.emit("active", force=True)
+        self.assertIsNone(loads_strict_json_object((self.root / "progress.json").read_bytes())["construction"])
+        self.job.checkpoint_verified = True
+        self.job.observe(newer)  # Non-construction owner clears context.
+        self.job.emit("active", force=True)
+        self.assertIsNone(loads_strict_json_object((self.root / "progress.json").read_bytes())["construction"])
+        malformed = copy.deepcopy(first)
+        for difference in ({"owner": "extraction"}, {"verified": False}, {"phase": "source_extraction"}):
+            malformed["checkpoint"] = {**first["checkpoint"], **difference}
+            with self.assertRaises(RebuildContractError):
+                validate_progress(malformed)
+        missing = {key: value for key, value in first.items() if key != "construction"}
+        with self.assertRaises(RebuildContractError):
+            validate_progress(missing)
+
     def test_maximal_measurements_and_failure_fit_closed_readback(self):
         self.job.run_unit(self.unit)
         result = self.job.result("failed", ValueError("private"))
@@ -349,6 +405,27 @@ class RetainedRebuildJobTests(unittest.TestCase):
         namespace = {"__name__": "research_core._measurement_reader", "__package__": "research_core"}
         exec(compile(path.read_bytes(), str(path), "exec"), namespace)
         self.assertEqual(namespace["validate_result"](loads_strict_json_object(encoded)), result)
+        # Exact source-bound loader, with every reachable assembly/role context
+        # and maximum-width public counters alongside the full timing/failure
+        # envelope. No source IDs or impossible simultaneous field/role labels.
+        for phase in CONSTRUCTION_PHASES:
+            roles = CONSTRUCTION_ORDINARY_ROLES if phase == "ordinary_pages" else (None,)
+            for role in roles:
+                context = {**construction_fixture(), "phase": phase, "ordinary_role": role,
+                    "fields_completed": maximum, "fields_total": maximum,
+                    "current_field": "relationships" if phase == "fields" else None,
+                    "merge_pass": maximum, "completed_pairs": maximum, "pairs_total": maximum,
+                    "temporal_height": maximum if phase == "temporal_pages" else None,
+                    "history_cut": maximum if phase == "temporal_pages" else None,
+                    "history_horizon": maximum if phase in ("temporal_pages", "selection_lifetimes", "temporal_union") else None}
+                broad_phase = construction_checkpoint_phase(phase)
+                progress.update(phase=broad_phase, construction=context,
+                    checkpoint={**progress["checkpoint"], "owner": "target", "phase": broad_phase, "verified": True})
+                raw = canonical_json_bytes(progress)
+                self.assertLessEqual(len(raw), MAX_PROGRESS_BYTES)
+                decoded = loads_strict_json_object(raw)
+                self.assertEqual(validate_progress(decoded), progress)
+                self.assertEqual(namespace["validate_progress"](decoded), progress)
 
     def test_measurement_storage_is_fixed_path_sample_and_malformed_data_fails_closed(self):
         from research_core.retained_rebuild_contract import validate_measurements

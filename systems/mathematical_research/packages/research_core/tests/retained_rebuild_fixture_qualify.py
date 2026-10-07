@@ -83,14 +83,24 @@ def _admit_fixture(request, layout):
     fixture._admitted_filesystem(job / "fixture", job / "filesystem-capability.json",
         request["software"]["filesystem_capability_sha256"], software)
     marker, _ = _read_record(job / "fixture" / "fixture-creation.json", frozen=True)
-    if marker != {"schema": "research_core.retained_rebuild_fixture_creation.v1", "job_id": request["job_id"],
+    expected = {"schema": "research_core.retained_rebuild_fixture_creation.v1", "job_id": request["job_id"],
             "release_sha": request["software"]["release_sha"], "native_sha256": request["software"]["native_sha256"],
-            "purpose": "fixed lifecycle rehearsal only", "automatic_cleanup": False}:
+            "purpose": "fixed lifecycle rehearsal only", "automatic_cleanup": False}
+    binding = {}
+    if "fixture_profile_id" in marker or "fixture_profile_sha256" in marker:
+        profile_id = marker.get("fixture_profile_id")
+        profile = fixture.fixture_profile(profile_id)
+        binding = {"fixture_profile_id": profile_id, "fixture_profile_sha256": fixture.fixture_profile_digest(profile_id)}
+        expected.update(binding)
+        if request["resources"] != profile["resources"]:
+            raise ValueError("fixture resources differ from its selected literal profile")
+    if marker != expected:
         raise ValueError("fixture qualification lacks its literal creator binding")
     oracle, oracle_sha256 = _read_record(job / "fixture" / "oracle.json", frozen=True)
     if (oracle.get("schema") != fixture.ORACLE_SCHEMA or oracle.get("job_id") != request["job_id"]
             or oracle.get("source_cut") != request["source"]["project_commit"]
-            or oracle.get("mission_id") != fixture.MISSION or oracle.get("context_id") != fixture.CONTEXT):
+            or oracle.get("mission_id") != fixture.MISSION or oracle.get("context_id") != fixture.CONTEXT
+            or {key: oracle[key] for key in ("fixture_profile_id", "fixture_profile_sha256") if key in oracle} != binding):
         raise ValueError("fixture oracle differs from the retained request")
     return oracle, oracle_sha256
 

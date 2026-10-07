@@ -257,15 +257,17 @@ class RunPumpFrozenFieldTests(_PumpFixture):
 class NativeRunPumpMergeTests(_PumpFixture):
     native_merge = True
 
-    def merge(self, policy="Reject", *, rollback_first=False):
+    def merge(self, policy="Reject", *, rollback_first=False, max_output_bytes=None):
         source = self.pump.native_source(b"producer", b"records/")
         cursor = None
         self.merge_read_bytes = self.merge_written_bytes = 0
         for index in range(800):
             result = self.unit(lambda: self.pump.merge_step(cursor, source=source, binding=b"b" * 32,
                 pump_id=b"test-merge", duplicate_policy=policy, max_bytes=128, max_rows=1,
-                max_millis=50, should_stop=lambda: False), rollback=rollback_first and index == 0)
+                max_millis=50, should_stop=lambda: False, max_output_bytes=max_output_bytes),
+                rollback=rollback_first and index == 0)
             self.assertEqual(result.bytes, result.read_bytes + result.written_bytes)
+            self.assertLessEqual(result.read_bytes + result.written_bytes, 128)
             self.assertFalse(result.read_bytes and result.written_bytes)
             if not (rollback_first and index == 0):
                 self.merge_read_bytes += result.read_bytes
@@ -296,7 +298,9 @@ class NativeRunPumpMergeTests(_PumpFixture):
                         [(b"c", b"3"), (b"e", b"5")], [(b"b", b"2")], [(b"h", b"8")]):
             self.emit(records)
         self.close()
-        merged = self.merge(rollback_first=True)
+        # Transport's remaining allowance need not shrink the admitted native
+        # output-record envelope; drain/feed still obey their smaller bound.
+        merged = self.merge(rollback_first=True, max_output_bytes=4096)
         self.assertEqual(merged.cursor["result_records"], 8)
         self.assertGreater(self.merge_read_bytes, 0)
         self.assertGreater(self.merge_written_bytes, 0)

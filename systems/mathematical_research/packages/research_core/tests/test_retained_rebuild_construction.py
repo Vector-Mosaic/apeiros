@@ -12,13 +12,20 @@ from pathlib import Path
 import sqlite3
 import tempfile
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from research_core.retained_rebuild_construction import (
     COMPLETED_ROLES, ORDINARY_ROLES, ConstructionStage, _ORDINARY_INPUT, _scope,
     duplicate_policy, feedback_stream,
 )
-from research_core.retained_rebuild_contract import RebuildContractError
+from research_core.retained_rebuild_contract import (
+    RebuildContractError, CONSTRUCTION_PHASES, CONSTRUCTION_FIELDS, validate_construction,
+)
 from research_core.retained_rebuild_native import NativeConstruction
+from research_core.retained_rebuild_job import RetainedJob, StopControl
+from research_core import retained_rebuild_job as job_module
+from research_core.json_support import loads_strict_json_object
+from test_retained_rebuild_job import request_fixture
 
 
 class RetainedConstructionContractTests(unittest.TestCase):
@@ -93,20 +100,31 @@ class RetainedConstructionContractTests(unittest.TestCase):
         with self.assertRaisesRegex(RebuildContractError, "issued frozen extraction"):
             ConstructionStage(None, None, {"complete": True}, None, casefold_digest="1" * 64)
 
-    def _readback(self, active, *, phase="fields", normalization=None, collection=None):
+    def _context_readback(self, active, *, phase="fields", normalization=None, collection=None,
+                          ordinary_index=0, fields_done=7):
         """Exercise counter selection only; do not substitute a native builder."""
         snapshots = []
         stage = object.__new__(ConstructionStage)
-        stage.job = SimpleNamespace(observe=lambda work, *, stage: snapshots.append((stage, work)))
+        stage.job = SimpleNamespace(observe=lambda work, *, stage, construction:
+                                    snapshots.append((stage, work, construction)))
         stage.source_count = 10
+        # Deliberately not 4*physical_sources: readback uses the owned count,
+        # not a guessed product. No fake source is admitted to the builder.
+        stage.field_count = 37
+        stage.horizon, stage.target_cut = 17, 18
         stage._observe({"active": active, "phase": phase, "normalization": normalization,
-                        "collect": collection, "work_units": 900, "read_bytes": 100, "written_bytes": 200})
+                        "collect": collection, "work_units": 900, "read_bytes": 100, "written_bytes": 200,
+                        "ordinary_index": ordinary_index, "fields_done": fields_done})
         return snapshots[-1]
+
+    def _readback(self, active, **values):
+        return self._context_readback(active, **values)[:2]
 
     def test_merge_and_feed_report_their_actual_work_not_finished_producer(self):
         key = b"grams/".hex()
         active = {"readback_input": key, "progress": {"rows": 999}, "inputs": {key: {
-            "merge": {"done": False, "current": {"total_records": 100,
+            "merge": {"done": False, "level": 2, "pair": 1, "input_groups": 5,
+                "current": {"total_records": 100,
                 "progress": {"left_consumed": 23, "right_consumed": 19}}}, "feed": None}}}
         stage, work = self._readback(active)
         self.assertEqual((stage, work["completed_units"], work["total_units"], work["pending_units"]),
@@ -118,7 +136,8 @@ class RetainedConstructionContractTests(unittest.TestCase):
 
     def test_nested_selection_work_does_not_claim_finished_at_input_eof(self):
         progress = {"phase": "selection_intervals", "subphase": "Resolve", "rows": 8,
-                    "sources_resolved": 210, "memberships_processed": 170, "old_memberships_remaining": 30}
+                    "sources_resolved": 210, "memberships_processed": 170, "old_memberships_remaining": 30,
+                    "horizon": 17, "last_cut": 10, "pending_cut": 12}
         active = {"progress": progress, "inputs": {b"input/".hex(): {"merge": {"result_records": 8}}}}
         stage, work = self._readback(active, phase="selection_lifetimes")
         self.assertEqual(stage, "selection_lifetimes")
@@ -137,7 +156,7 @@ class RetainedConstructionContractTests(unittest.TestCase):
                          ("field_grams", 73, 73, 0))
 
     def test_temporal_directory_and_current_height_have_separate_denominators(self):
-        progress = {"kind": "temporal", "phase": "Directory", "events": 200, "height": 1,
+        progress = {"kind": "temporal", "phase": "Directory", "events": 200, "height": 1, "cut": 17,
                     "directory": {"complete": False, "level_rows": 11, "level_expected": 50},
                     "roots": None, "pages": 51}
         active = {"progress": progress, "inputs": {
@@ -156,7 +175,7 @@ class RetainedConstructionContractTests(unittest.TestCase):
                          ("ordinary_pages", 51, None))
 
     def test_temporal_pack_uses_native_carry_extent_and_rejects_missing_counters(self):
-        progress = {"kind": "temporal", "phase": "Pack", "events": 200, "height": 1,
+        progress = {"kind": "temporal", "phase": "Pack", "events": 200, "height": 1, "cut": 17,
                     "directory": None, "roots": None, "pages": 51,
                     "packing": {"consumed": 23, "total": 120, "groups_completed": 1, "groups_total": 4}}
         stage, work = self._readback({"progress": progress}, phase="temporal_pages")
@@ -171,6 +190,78 @@ class RetainedConstructionContractTests(unittest.TestCase):
             progress["packing"] = packing
             with self.subTest(packing=packing), self.assertRaisesRegex(RebuildContractError, "packing progress"):
                 self._readback({"progress": progress}, phase="temporal_pages")
+
+    def test_construction_context_keeps_exact_phase_role_and_owned_field_counts(self):
+        from research_core.owner_content_projection import SEARCH_FIELDS
+        self.assertEqual(CONSTRUCTION_FIELDS, SEARCH_FIELDS)
+        self.assertEqual(len(CONSTRUCTION_PHASES), 26)
+        for phase in CONSTRUCTION_PHASES:
+            _, _, context = self._context_readback(None, phase=phase)
+            self.assertEqual(context["phase"], phase)
+            self.assertEqual((context["fields_completed"], context["fields_total"]), (7, 37))
+            self.assertIsNone(context["current_field"])
+            self.assertIsNone(context["ordinary_role"])
+        for number, field in enumerate(SEARCH_FIELDS):
+            _, _, context = self._context_readback({"field": [193, number]})
+            self.assertEqual(context["current_field"], field)
+            self.assertNotIn("193", str(context))
+        key = b"input/".hex()
+        active = {"readback_input": key, "inputs": {key: {"merge": {
+            "done": False, "level": 3, "pair": 2, "input_groups": 7,
+            "current": {"total_records": 40, "progress": {"left_consumed": 9, "right_consumed": 5}}}}}}
+        for index, role in enumerate(ORDINARY_ROLES):
+            stage, work, context = self._context_readback(active, phase="ordinary_pages", ordinary_index=index)
+            self.assertEqual((stage, work["completed_units"], work["total_units"]), ("run_merge", 14, 40))
+            self.assertEqual((context["phase"], context["ordinary_role"]), ("ordinary_pages", role))
+            self.assertEqual((context["merge_pass"], context["completed_pairs"], context["pairs_total"]), (3, 2, 4))
+        _, _, normalized = self._context_readback(active, phase="ordinary_pages",
+            normalization={"progress": {"rows_removed": 2, "rows_total": 5}})
+        self.assertEqual(normalized["ordinary_role"], "current")
+        self.assertIsNone(normalized["merge_pass"])
+
+    def test_construction_context_distinguishes_source_target_and_unknown_history(self):
+        progress = {"phase": "selection_intervals", "subphase": "Resolve", "sources_resolved": 3,
+            "memberships_processed": 4, "old_memberships_remaining": 0,
+            "horizon": 17, "last_cut": 9, "pending_cut": 12}
+        _, _, context = self._context_readback({"progress": progress}, phase="selection_lifetimes")
+        self.assertEqual((context["history_cut"], context["history_horizon"]), (12, 17))
+        progress["pending_cut"] = None
+        _, _, context = self._context_readback({"progress": progress}, phase="selection_lifetimes")
+        self.assertEqual(context["history_cut"], 9)
+        progress = {"phase": "interval_union", "horizon": (1 << 63) - 1, "rows": 13}
+        _, _, context = self._context_readback({"progress": progress}, phase="retained_union")
+        self.assertIsNone(context["history_horizon"])
+        self.assertIsNone(context["history_cut"])
+        progress["horizon"] = 17
+        _, _, context = self._context_readback({"progress": progress}, phase="temporal_union")
+        self.assertEqual(context["history_horizon"], 17)
+        self.assertIsNone(context["history_cut"])
+        progress = {"kind": "temporal", "phase": "Pack", "cut": 17, "height": 2,
+            "pages": 28, "packing": {"consumed": 13, "total": 80, "groups_completed": 1, "groups_total": 4}}
+        stage, work, context = self._context_readback({"progress": progress}, phase="temporal_pages")
+        self.assertEqual((stage, work["unit"], work["completed_units"], work["total_units"]),
+                         ("temporal_pages", "temporal_records", 13, 80))
+        self.assertEqual((context["temporal_height"], context["history_cut"], context["history_horizon"]), (2, 17, 18))
+        # Completed native construction need not contain an event at B+1.
+        progress.update(phase="Done", complete=True, packing=None)
+        _, _, context = self._context_readback({"progress": progress}, phase="temporal_pages")
+        self.assertEqual(context["history_cut"], 17)
+        _, _, context = self._context_readback(None, phase="complete", fields_done=37)
+        self.assertIsNone(context["history_cut"])
+        self.assertIsNone(context["history_horizon"])
+
+    def test_construction_context_rejects_inconsistent_or_content_bearing_fields(self):
+        _, _, context = self._context_readback(None)
+        invalid = (
+            {"phase": "not_an_assembly_phase"}, {"source_id": 1}, {"current_field": "private"},
+            {"fields_completed": 38}, {"ordinary_role": "current"},
+            {"merge_pass": 0}, {"merge_pass": 0, "completed_pairs": 3, "pairs_total": 2},
+            {"temporal_height": 1}, {"history_cut": 17}, {"history_horizon": (1 << 63) - 1},
+            {"phase": "temporal_pages", "history_cut": 19, "history_horizon": 18},
+        )
+        for difference in invalid:
+            with self.subTest(difference=difference), self.assertRaises(RebuildContractError):
+                validate_construction({**context, **difference})
 
     def test_loaded_manifest_rejects_missing_graph_after_connection_reopen(self):
         """Real native ABI, not a mock profile or self-certified construction."""
@@ -216,6 +307,151 @@ class RetainedConstructionContractTests(unittest.TestCase):
                 connection.close()
             # This empty protocol database contains no computed research build
             # or expensive reconstruction; TemporaryDirectory owns its cleanup.
+
+
+class RetainedConstructionBatchTests(unittest.TestCase):
+    """Real job transactions around scalar substep doubles, not native proof."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="rh-construction-batch-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.database = self.root / "target.sqlite"
+        self.request = request_fixture()
+        self.request["resources"]["unit_target_ms"] = 1000
+        self.connection = sqlite3.connect(self.database, isolation_level=None)
+        self.addCleanup(lambda: self.connection.close())
+        self.connection.execute("BEGIN IMMEDIATE")
+        RetainedJob.initialize(self.connection, self.request)
+        self.connection.execute("CREATE TABLE ordered_output (ordinal INTEGER PRIMARY KEY)")
+        self.connection.execute("COMMIT")
+        self.stop = StopControl()
+        self.job = RetainedJob(self.connection, self.request, job_root=self.root,
+            attempt_id="a" * 32, action="build", stop=self.stop)
+        self.stage = object.__new__(ConstructionStage)
+        self.stage.job, self.stage.connection = self.job, self.connection
+        self.stage.closure_sha256 = "f" * 64
+        self.stage.files = SimpleNamespace(max_segment_bytes=1024)
+        self.stage.field_count, self.stage.source_count = 4, 1
+        self.stage.horizon, self.stage.target_cut = 17, 18
+        self.stage.frozen = SimpleNamespace(validate_open=lambda: None)
+        self.stage.layout = SimpleNamespace(require_disk_headroom=lambda _request: None)
+        state = self.stage._initial()
+        state["phase"] = "fields"
+        self.job.run_unit(lambda _connection, _budget: {**self.job.state,
+            "components": {"assembly": state}, "phase": "ordinary_build", "unit": "closure_rows"})
+        self.sequence = self.job.state["sequence"]
+
+    def _append(self, state, *, rows=1, size=1):
+        ordinal = self.connection.execute("SELECT count(*) FROM ordered_output").fetchone()[0] + 1
+        self.connection.execute("INSERT INTO ordered_output VALUES(?)", (ordinal,))
+        state["work_units"] += rows
+        state["written_bytes"] += size
+
+    def test_batch_shares_deadline_and_aggregate_rows_then_commits_once(self):
+        clock, budgets = [0.0], []
+        def advance(state, bounds):
+            budgets.append(dict(bounds))
+            self.assertTrue(self.connection.in_transaction)
+            self._append(state, rows=64, size=64)
+            state["normalization"] = {"progress": {"rows_removed": len(budgets), "rows_total": 4}}
+            clock[0] += 0.01
+        with patch.object(self.stage, "_advance", side_effect=advance), \
+                patch("research_core.retained_rebuild_job.time.monotonic", side_effect=lambda: clock[0]):
+            self.stage.step()
+        self.assertEqual([item["max_rows"] for item in budgets], [256, 192, 128, 64])
+        self.assertEqual([item["max_bytes"] for item in budgets], [1024, 960, 896, 832])
+        self.assertEqual([item["byte_limit"] for item in budgets], [1024] * 4)
+        self.assertTrue(all(left["max_millis"] > right["max_millis"] for left, right in zip(budgets, budgets[1:])))
+        self.assertEqual(self.job.state["sequence"], self.sequence + 1)
+        self.assertEqual(self.job.state["completed_units"], 256)
+        self.assertEqual(self.connection.execute("SELECT ordinal FROM ordered_output ORDER BY ordinal").fetchall(), [(1,), (2,), (3,), (4,)])
+        self.assertFalse(self.connection.in_transaction)
+        # The transaction is attributed to its entry stage; the retained work
+        # observation is the actual final substage after this same COMMIT.
+        measured = self.job.measurement_snapshot()["stages"]
+        self.assertEqual(measured["field_build"]["calls"], 1)
+        self.assertEqual(measured["run_normalization"]["calls"], 0)
+        progress = loads_strict_json_object((self.root / "progress.json").read_bytes())
+        self.assertEqual((progress["stage"], progress["work"]["completed_units"]), ("run_normalization", 4))
+
+    def test_elapsed_target_and_stop_after_substep_preserve_valid_committed_prefix(self):
+        clock, calls = [0.0], []
+        def advance(state, _bounds):
+            calls.append(1)
+            self._append(state)
+            clock[0] = 2.0
+            self.stop.request()
+        validate = job_module._state
+        def checkpoint(value):
+            # Scheduling/stop SQL handlers must be cleared before this final
+            # scalar boundary, not merely before the following COMMIT.
+            self.connection.execute("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<2000) SELECT sum(x) FROM n").fetchone()
+            return validate(value)
+        with patch.object(self.stage, "_advance", side_effect=advance), \
+                patch.object(job_module, "_state", side_effect=checkpoint), \
+                patch("research_core.retained_rebuild_job.time.monotonic", side_effect=lambda: clock[0]):
+            self.stage.step()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.job.state["sequence"], self.sequence + 1)
+        progress = loads_strict_json_object((self.root / "progress.json").read_bytes())
+        self.assertEqual((progress["status"], progress["checkpoint"]["completed_units"]), ("stopping", 1))
+
+    def test_byte_remainder_yields_legal_record_and_preserves_native_envelope(self):
+        def advance(state, bounds):
+            size = 900 if state["work_units"] == 0 else 200
+            self.assertEqual(self.stage._budget(bounds)["max_output_bytes"], 1024)
+            if size > bounds["max_bytes"]:
+                self.stage._account(state, SimpleNamespace(required_bytes=size), bounds)
+            self._append(state, size=size)
+            if state["work_units"] == 2:
+                state["phase"] = "json"
+        with patch.object(self.stage, "_advance", side_effect=advance):
+            self.stage.step()
+            self.assertEqual((self.job.state["completed_units"], self.job.state["completed_bytes"]), (1, 900))
+            self.stage.step()
+        self.assertEqual((self.job.state["completed_units"], self.job.state["completed_bytes"]), (2, 1100))
+        self.assertEqual(self.job.state["components"]["assembly"]["phase"], "json")
+        with self.assertRaisesRegex(RebuildContractError, "requires 1025 bytes"):
+            self.stage._account({}, SimpleNamespace(required_bytes=1025), {"max_bytes": 124, "byte_limit": 1024})
+
+    def test_failure_rolls_back_entire_batch_and_actual_reopen_replays_prefix(self):
+        original = RuntimeError("fixture original failure")
+        def failed(state, _bounds):
+            self._append(state)
+            if state["work_units"] == 2:
+                raise original
+        with patch.object(self.stage, "_advance", side_effect=failed):
+            with self.assertRaises(RuntimeError) as caught:
+                self.stage.step()
+        self.assertIs(caught.exception, original)
+        self.assertEqual(self.job.state["sequence"], self.sequence)
+        self.connection.close()
+        self.connection = sqlite3.connect(self.database, isolation_level=None)
+        self.job = RetainedJob(self.connection, self.request, job_root=self.root,
+            attempt_id="b" * 32, action="resume", stop=self.stop)
+        self.stage.job, self.stage.connection = self.job, self.connection
+        self.assertEqual(self.connection.execute("SELECT count(*) FROM ordered_output").fetchone()[0], 0)
+        def succeeds(state, _bounds):
+            self._append(state)
+            if state["work_units"] == 2:
+                state["phase"] = "json"
+        with patch.object(self.stage, "_advance", side_effect=succeeds):
+            self.stage.step()
+        self.assertEqual(self.connection.execute("SELECT ordinal FROM ordered_output ORDER BY ordinal").fetchall(), [(1,), (2,)])
+        self.assertEqual(self.job.state["sequence"], self.sequence + 1)
+
+    def test_zero_row_transitions_and_outer_phase_boundary_remain_bounded(self):
+        with patch.object(self.stage, "_advance") as advance, \
+                patch("research_core.retained_rebuild_job.time.monotonic", return_value=0.0):
+            self.stage.step()
+        self.assertEqual(advance.call_count, 256)
+        self.assertEqual(self.job.state["completed_units"], 0)
+        def transition(state, _bounds):
+            state["phase"] = "json"
+        with patch.object(self.stage, "_advance", side_effect=transition) as advance:
+            self.stage.step()
+        self.assertEqual(advance.call_count, 1)
 
 
 if __name__ == "__main__":

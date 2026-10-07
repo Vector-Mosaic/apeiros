@@ -173,6 +173,25 @@ recovery coverage of the new build. No automatic next operation or deletion foll
 success, failure or interruption; accepted backup rotation remains distinct from
 discarding expensive computed output.
 
+A later compatible Python evaluator can examine the same sealed result through
+`retained_rebuild_evaluation`, without replacing the builder's request, completion,
+native library or previous readbacks. The root custodian binds one evaluation ID
+and action to the original request/completion/descriptor, sealed file identity and
+native-library SHA, plus the evaluator's prepared release, contract and its own
+filesystem capability proof. The actual native bridge still validates the
+original physical profile. A new verifier proof does not rewrite the original
+build's proof or claim that a different native library is compatible.
+
+`evaluation-qualify` reuses the independent qualifier with a separately bound
+resumable verification database. `evaluation-inspect` invokes the public sealed
+read-only Store opener and reads project/cut/authority metadata; it is not a full
+integrity audit, tool oracle or performance comparison. Their completion flags
+remain separate. Root-owned immutable evaluation controls sit outside the
+worker-writable `state/` child containing work and retained attempt readbacks.
+Original build state and target stay read-only. The custodian serializes all
+actions on a job; an evaluation-local lease additionally excludes duplicate
+processes. Neither action builds, seals, activates, compares or deletes anything.
+
 Measure scaling using cost-bearing source/field expansion, selection changes,
 intervals, sort passes, page epochs and skew. Estimate the complete critical path
 and peak resources from representative staging evidence before launch; input bytes

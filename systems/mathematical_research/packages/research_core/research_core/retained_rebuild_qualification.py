@@ -90,16 +90,16 @@ class RetainedQualification:
     @classmethod
     def open(cls, source_connection, target_connection, verifier_connection, *, index,
              binding, source_binding, completion, introduction, manifest, target_root, hash_step,
-             frozen_extraction, cas_capability):
+             frozen_extraction, cas_capability, evaluation=None):
         return cls(source_connection, target_connection, verifier_connection, index=index,
                    binding=binding, source_binding=source_binding, completion=completion,
                    introduction=introduction, manifest=manifest, target_root=target_root, hash_step=hash_step,
-                   frozen_extraction=frozen_extraction, cas_capability=cas_capability)
+                   frozen_extraction=frozen_extraction, cas_capability=cas_capability, evaluation=evaluation)
 
     def __init__(self, source_connection, target_connection, verifier_connection, *, index,
                  binding, source_binding, completion, introduction, manifest, target_root, hash_step,
-                 frozen_extraction, cas_capability):
-        from .retained_rebuild_contract import validate_completion
+                 frozen_extraction, cas_capability, evaluation=None):
+        from .retained_rebuild_contract import validate_completion, validate_evaluation_binding
         from .retained_rebuild_source import SourceExtractor
         from .retained_rebuild_graph_verify import RetainedGraphVerifier
         from .workspace_paths import WorkspacePaths
@@ -111,11 +111,16 @@ class RetainedQualification:
             _fail("qualification binding fields differ")
         self.binding, self.source_binding = _load(_raw(binding)), _load(_raw(source_binding))
         self.completion, self.introduction = validate_completion(completion), _load(_raw(introduction))
+        self.evaluation = None if evaluation is None else validate_evaluation_binding(evaluation)
+        self.capability_sha256 = (binding["filesystem_capability_sha256"] if self.evaluation is None
+                                  else self.evaluation["filesystem_capability_sha256"])
+        if self.evaluation is not None:
+            self._bind_evaluation()
         self.paths = WorkspacePaths.from_root(target_root)
         for name in ("request_sha256", "completion_sha256", "target_root_identity", "extraction_closure_sha256",
                      "filesystem_capability_sha256"):
             _digest(binding[name])
-        if _sha(self.cas_capability) != binding["filesystem_capability_sha256"]:
+        if _sha(self.cas_capability) != self.capability_sha256:
             _fail("filesystem capability differs from the independently admitted exact artifact")
         if (type(binding["source_cut"]) is not int or binding["source_cut"] < 0
                 or type(binding["target_cut"]) is not int or binding["target_cut"] != binding["source_cut"] + 1
@@ -133,6 +138,8 @@ class RetainedQualification:
         identity = {"version": VERSION, "binding": self.binding, "source": self.source_binding,
                     "introduction_sha256": _sha(self.introduction), "pins": self._pins,
                     "cas_capability": self.cas_capability}
+        if self.evaluation is not None:
+            identity["evaluation"] = self.evaluation
         self.db.execute("SAVEPOINT retained_qualification_open")
         try:
             self.db.execute("CREATE TABLE IF NOT EXISTS rq_state(singleton INTEGER PRIMARY KEY CHECK(singleton=1),"
@@ -171,6 +178,17 @@ class RetainedQualification:
                 self.db.execute(statement + name)
             except BaseException:
                 primary.add_note("qualification savepoint cleanup failed; caller transaction recovery required")
+
+    def _bind_evaluation(self):
+        row = self.evaluation
+        if (row["action"] != "evaluation-qualify"
+                or row["request_sha256"] != self.binding["request_sha256"]
+                or row["completion_sha256"] != self.binding["completion_sha256"]
+                or row["job_id"] != self.completion["job_id"]
+                or row["index_descriptor_sha256"] != _sha(self.binding["target_descriptor"])
+                or row["native_sha256"] != self.index.bridge.library_sha256
+                or row["format_id"] != self.completion["format_id"]):
+            _fail("independent evaluator differs from the original completed native artifact")
 
     def _guard(self):
         from .retained_rebuild_extraction import FrozenExtraction
@@ -312,7 +330,7 @@ class RetainedQualification:
             binding = {name: self.binding[name] for name in ("request_sha256", "completion_sha256", "target_root_identity")}
             binding["manifest_sha256"] = self.source_binding["manifest_sha256"]
             binding["filesystem_capability"] = self.cas_capability
-            binding["filesystem_capability_sha256"] = self.binding["filesystem_capability_sha256"]
+            binding["filesystem_capability_sha256"] = self.capability_sha256
             self.cas = CasCoverageVerifier(self.db, binding=binding, manifest=self.manifest,
                 target_root=self.paths.root, hash_step=self.hash_step)
             return self.cas.initialize()

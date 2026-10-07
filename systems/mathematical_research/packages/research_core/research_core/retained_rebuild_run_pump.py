@@ -480,7 +480,8 @@ class RunPump:
 
     def merge_step(self, cursor: Mapping[str, Any] | None, *, source: Mapping[str, Any],
                    binding: bytes, pump_id: bytes, duplicate_policy: str, max_bytes: int,
-                   max_rows: int, max_millis: int, should_stop: Callable[[], bool]) -> PumpStep:
+                   max_rows: int, max_millis: int, should_stop: Callable[[], bool],
+                   max_output_bytes: int | None = None) -> PumpStep:
         """One bounded action of a complete external pairwise reduction.
 
         ``cursor['result']`` is an ordered chain only after complete=True. The
@@ -493,6 +494,9 @@ class RunPump:
         _require(duplicate_policy in ("Reject", "RequireIdentical"), "unknown native duplicate policy")
         _positive(max_bytes)
         _positive(max_rows)
+        output_limit = min(max_bytes, 64 * 1024 * 1024) if max_output_bytes is None else _positive(max_output_bytes)
+        _require(min(max_bytes, 64 * 1024 * 1024) <= output_limit <= 64 * 1024 * 1024,
+                 "invalid merge output envelope")
         _require(type(max_millis) is int and 0 < max_millis <= 5000, "invalid native step duration")
         self._source_closed(source)
         identity = hashlib.sha256(canonical_json_bytes(source) + binding + pump_id + duplicate_policy.encode()).hexdigest()
@@ -557,7 +561,7 @@ class RunPump:
                                 read_bytes=fed.read_bytes, written_bytes=fed.written_bytes)
         report = self.native.construct({"action": "step", "scope": list(scope), "binding": list(binding),
             "budget": {"max_units": min(max_rows, 100000), "max_millis": max_millis,
-                       "max_output_bytes": min(max_bytes, 64 * 1024 * 1024)}})
+                       "max_output_bytes": output_limit}})
         current["progress"] = _copy(report["state"])
         completed_pair = False
         if report["state"]["complete"]:

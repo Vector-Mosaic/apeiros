@@ -24,7 +24,7 @@ from .json_support import canonical_json_bytes, loads_strict_json_object
 from .retained_rebuild_contract import (
     ACTIONS, PHASES, STAGES, WORK_UNITS, PROGRESS_SCHEMA, RESULT_SCHEMA, RebuildContractError,
     request_digest, safe_failure, validate_completion, validate_id, validate_progress, validate_request,
-    unavailable_measurements, validate_result,
+    unavailable_measurements, validate_result, validate_construction, construction_checkpoint_phase,
 )
 from .retained_rebuild_measurements import AttemptMeasurements
 from .workspace_paths import _assert_no_reparse_chain
@@ -165,6 +165,8 @@ class RetainedJob:
         self._last_emitted = float("-inf")
         self._work = {"unit": "bytes", "completed_units": 0, "total_units": None, "pending_units": None,
                       "read_bytes": 0, "written_bytes": 0}
+        self._construction: dict[str, Any] | None = None
+        self._construction_checkpoint: dict[str, Any] | None = None
         self.state = self._load()
         self.stage = self.state["phase"]
         self._work["unit"] = self.state["unit"]
@@ -326,7 +328,8 @@ class RetainedJob:
             self.measure_stage()
             self.emit("stopping" if self.stop.requested else "active", force=True)
 
-    def observe(self, work: Mapping[str, Any], *, stage: str | None = None) -> None:
+    def observe(self, work: Mapping[str, Any], *, stage: str | None = None,
+                construction: Mapping[str, Any] | None = None) -> None:
         """Best effort active-unit facts; never mutate checkpoint or query native."""
         try:
             if stage is not None and stage not in STAGES:
@@ -346,6 +349,15 @@ class RetainedJob:
                     raise RebuildContractError("invalid active work count")
             if candidate["total_units"] is not None and candidate["completed_units"] > candidate["total_units"]:
                 raise RebuildContractError("active work exceeds known total")
+            context = validate_construction(construction)
+            checkpoint = self.checkpoint()
+            if context is not None:
+                phase = construction_checkpoint_phase(context["phase"])
+                # Before the first construction commit, the last observed
+                # checkpoint can still belong to extraction. Do not borrow it.
+                if (checkpoint["owner"] != "target" or not checkpoint["verified"]
+                        or checkpoint["phase"] != phase or self.state["phase"] != phase):
+                    context = None
             now = time.time_ns()
             if candidate["completed_units"] > self._work["completed_units"]:
                 self.meaningful_unix_ns = now
@@ -355,6 +367,8 @@ class RetainedJob:
             if stage_changed:
                 self.measure_stage()
             self._work = candidate
+            self._construction = context
+            self._construction_checkpoint = checkpoint if context is not None else None
             if self.measurements is not None:
                 self.measurements.work(self.stage, candidate)
             self.emit("stopping" if self.stop.requested else "active", force=stage_changed)
@@ -370,11 +384,17 @@ class RetainedJob:
             sequence = self.observation_sequence + 1
             resources = self.request["resources"]
             measurements = self.measurement_snapshot()
+            checkpoint = self.checkpoint()
+            # Failed/unknown COMMIT or a later checkpoint without its observer
+            # cannot publish prior context as the new durable work snapshot.
+            context = self._construction if (checkpoint["verified"]
+                and checkpoint == self._construction_checkpoint
+                and self.state["phase"] in ("ordinary_build", "temporal_build")) else None
             value = validate_progress({
                 "schema": PROGRESS_SCHEMA, **self._identity(), "status": status,
                 "phase": self.state["phase"], "stage": self.stage, "observation_sequence": sequence,
                 "observed_unix_ns": time.time_ns(), "meaningful_unix_ns": self.meaningful_unix_ns,
-                "checkpoint": self.checkpoint(), "work": self._work,
+                "checkpoint": checkpoint, "work": self._work, "construction": context,
                 # This connection does not own extraction/verification units.
                 # Its held read transaction is not replayable builder work.
                 "recovery": {"replay_units": int(self.connection.in_transaction)
@@ -391,7 +411,7 @@ class RetainedJob:
         except Exception:
             self.diagnostics_complete = False
 
-    def run_unit(self, operation: Callable[[sqlite3.Connection, Mapping[str, int]], Mapping[str, Any]], *,
+    def run_unit(self, operation: Callable[[sqlite3.Connection, Mapping[str, int | float]], Mapping[str, Any]], *,
                  observation: Callable[[], None] | None = None) -> None:
         """Commit a bounded operation and successor catalog in the same transaction.
 
@@ -419,11 +439,14 @@ class RetainedJob:
             successor = dict(operation(self.connection, {
                 "max_units": 256, "max_bytes": min(resources["memory_bytes"] // 8, 64 * 1024 * 1024),
                 "unit_target_ms": resources["unit_target_ms"],
+                "deadline_monotonic": deadline,
             }))
             if not self.connection.in_transaction:
                 raise RebuildContractError("component committed outside checkpoint owner")
-            if time.monotonic() > deadline:
-                raise RebuildUnitExceeded("rebuild unit exceeded selected execution target")
+            # The deadline stops admission/active SQL work, not a successful
+            # bounded operation that has already returned its valid successor.
+            # Finish the scalar checkpoint even if scheduling time elapsed.
+            self.connection.set_progress_handler(None, 0)
             successor["sequence"] = previous["sequence"] + 1
             successor = _state(successor)
             # Counts may reset only on a declared phase transition.

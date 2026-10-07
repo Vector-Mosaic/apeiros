@@ -214,7 +214,8 @@ def _qualification_observation(job: RetainedJob, status: Mapping[str, Any]) -> N
     job.observe(work, stage=stage)
 
 
-def _qualify(job: RetainedJob, layout: JobLayout) -> None:
+def _qualify(job: RetainedJob, layout: JobLayout, *, evaluation=None,
+             verification_path: Path | None = None, filesystem_capability=None) -> None:
     from .retained_rebuild_extraction import verify_frozen
     from .retained_rebuild_qualification import RetainedQualification
 
@@ -225,7 +226,8 @@ def _qualify(job: RetainedJob, layout: JobLayout) -> None:
     completion = job.state["completion"]
     descriptor = job.state["components"]["closure"]["descriptor"]
     manifest = read_bound_manifest(job.request)
-    capability = read_filesystem_capability(layout, job.request)
+    capability = (read_filesystem_capability(layout, job.request) if evaluation is None
+                  else filesystem_capability)
     reference = job.state["components"]["source"]["frozen"]
     with ExitStack() as stack:
         frozen = stack.enter_context(verify_frozen(reference, job.request))
@@ -234,7 +236,7 @@ def _qualify(job: RetainedJob, layout: JobLayout) -> None:
         source.execute("BEGIN")
         job.connection.execute("PRAGMA query_only=ON")
         job.connection.execute("BEGIN")
-        verification_path = layout.work / "verification.sqlite3"
+        verification_path = layout.work / "verification.sqlite3" if verification_path is None else verification_path
         verifier = stack.enter_context(closing(connect_working(verification_path, create=not verification_path.exists())))
         attach(verifier)
         introduction = loads_strict_json_object(job.connection.execute("SELECT witness_json FROM rhx_store_profile WHERE singleton=1").fetchone()[0])
@@ -261,7 +263,7 @@ def _qualify(job: RetainedJob, layout: JobLayout) -> None:
                     qualifier = RetainedQualification.open(source, job.connection, verifier, index=index, binding=binding,
                         source_binding=job.request["source"], completion=completion, introduction=introduction,
                         manifest=manifest, target_root=layout.workspace.root, hash_step=sha256_step,
-                        frozen_extraction=frozen, cas_capability=capability)
+                        frozen_extraction=frozen, cas_capability=capability, evaluation=evaluation)
                 status = qualifier.step({"max_units": 256, "max_bytes": min(job.request["resources"]["memory_bytes"] // 8, 64 * 1024 * 1024),
                     "deadline_monotonic": deadline, "stop_requested": lambda: job.stop.requested})
                 for connection in (source, job.connection, verifier):

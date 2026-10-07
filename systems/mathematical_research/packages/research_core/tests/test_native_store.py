@@ -143,7 +143,7 @@ class NativeStoreColdOpenTests(unittest.TestCase):
             for table, column in (("project_commit", "commit_no"),
                 ("transition_journal", "project_commit_no"), ("command_result", "project_commit_no"))}
 
-    def frozen_source(self, fixture):
+    def frozen_source(self, fixture, *, before_freeze=None):
         """Real source authentication/preparation, not a fabricated freeze token.
 
         This fixture starts at the Store's verified database export. It does not
@@ -213,9 +213,133 @@ class NativeStoreColdOpenTests(unittest.TestCase):
                 break
         else:
             self.fail("tiny real extraction fixture exceeded its unit bound")
+        if before_freeze is not None:
+            before_freeze(stage)
         frozen = verify_frozen(stage.freeze(), request)
         self.addCleanup(frozen.close)
         return frozen, request
+
+    def test_capture_original_bytes_survive_freeze_and_native_json_rejects_lost_input(self):
+        """Real source/preparation and JSON reducer, not all field assembly.
+
+        This tiny verified-export fixture is not BackupSet/ASR or whole-builder
+        qualification. Corrupt copies below never impersonate a frozen owner.
+        """
+        from research_core import retained_rebuild_extraction as extraction
+        from research_core.retained_rebuild_contract import RebuildContractError, request_digest, safe_failure
+        from research_core.retained_rebuild_native import NativeConstruction
+        from research_core.retained_rebuild_runtime import connect_working
+        fixture = self.fixture()
+        capture_id = fixture._commit_raw_capture(suffix="OriginalCase")
+        self.quiesce(fixture)
+        captured = {}
+
+        def before_freeze(stage):
+            connection = stage.connection
+            row = connection.execute(
+                "SELECT f.source_id,f.utf8,f.byte_count,f.sha256 FROM rebuild_source_field f "
+                "JOIN rebuild_source_group g ON g.descriptor_source_id=f.source_id "
+                "WHERE f.field_no=2").fetchone()
+            self.assertIsNotNone(row)
+            source_id, raw, size, digest = tuple(row)
+            self.assertIs(type(raw), bytes)
+            self.assertEqual(len(raw), size)
+            self.assertNotEqual(raw, raw.decode("utf-8").casefold().encode("utf-8"))
+            self.assertEqual(json.loads(raw)["id"], f"capture:{capture_id}")
+            self.assertEqual(connection.execute(
+                "SELECT count(*) FROM rebuild_source_field f WHERE utf8 IS NOT NULL AND NOT "
+                "(field_no=2 AND EXISTS(SELECT 1 FROM rebuild_source_group g "
+                "WHERE g.descriptor_source_id=f.source_id))").fetchone()[0], 0)
+            captured.update(source_id=source_id, raw=raw, size=size, digest=digest)
+            # Closure must reject released bytes, TEXT coercion and truncation,
+            # even if all preparation receipts and final lexical cursors exist.
+            for value in (None, raw.decode("utf-8"), raw[:-1]):
+                connection.execute("BEGIN IMMEDIATE")
+                try:
+                    connection.execute("UPDATE rebuild_source_field SET utf8=? WHERE source_id=? AND field_no=2",
+                                       (value, source_id))
+                    cursor = extraction._initial_state()
+                    cursor["field_after"] = [source_id, 1]
+                    with self.assertRaises(RebuildContractError):
+                        stage._field(cursor, 1024 * 1024)
+                finally:
+                    connection.execute("ROLLBACK")
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                connection.execute("UPDATE rebuild_source_item SET kind='context' WHERE source_id=?", (source_id,))
+                cursor = extraction._initial_state()
+                cursor["field_after"] = [source_id, 1]
+                with self.assertRaises(store_module.WorkspaceIntegrityError):
+                    stage._field(cursor, 1024 * 1024)
+            finally:
+                connection.execute("ROLLBACK")
+
+        frozen, request = self.frozen_source(fixture, before_freeze=before_freeze)
+        retained = frozen.connection.execute(
+            "SELECT utf8 FROM rebuild_source_field WHERE source_id=? AND field_no=2", (captured["source_id"],)).fetchone()[0]
+        self.assertEqual(retained, captured["raw"])
+        root = Path(fixture.temporary.name)
+        binding, scope = list(bytes.fromhex(request_digest(request))), list(b"capture-json-guard")
+        with closing(connect_working(root / "json-target.sqlite3", create=True)) as connection:
+            native.attach(connection)
+            connection.execute("ATTACH DATABASE ? AS rebuild_source", (frozen.path.as_uri() + "?mode=ro&immutable=1",))
+            connection.execute("BEGIN IMMEDIATE")
+            for statement in profile.declared_schema()["main"]:
+                connection.execute(statement)
+            builder = NativeConstruction(connection)
+            builder.construct({"action": "prepare", "first_page": 1})
+            builder.reduce({"action": "prepare"})
+            # Preserve small emitted edge facts in this test-owned transaction;
+            # this is not final Store publication or a run-pump qualification.
+            connection.execute("CREATE TABLE fixture_json_edges(seq INTEGER PRIMARY KEY,stream BLOB,key BLOB,value BLOB)")
+            initial = builder.reduce({"action": "initialize", "scope": scope, "binding": binding,
+                "initialization": {"kind": "json", "source_id": captured["source_id"]}})
+            self.assertEqual(initial["total_bytes"], captured["size"])
+            connection.execute("COMMIT")
+            for _ in range(64):
+                connection.execute("BEGIN IMMEDIATE")
+                result = builder.reduce({"action": "step", "scope": scope, "binding": binding,
+                    "budget": {"max_units": 1, "max_millis": 1000, "max_output_bytes": 2 * 1024 * 1024}})
+                count = connection.execute("SELECT count(*) FROM rhx_bulk_output").fetchone()[0]
+                self.assertLessEqual(count, 128)
+                connection.execute("INSERT INTO fixture_json_edges SELECT seq,stream,key,value FROM rhx_bulk_output")
+                connection.execute("DELETE FROM rhx_bulk_output")
+                connection.execute("COMMIT")
+                if result["step"]["completed"]:
+                    break
+            else:
+                self.fail("tiny Capture JSON reducer did not finish its bounded steps")
+            reference_raw, receipt = connection.execute(
+                "SELECT reference,receipt FROM rhx_rebuild_json WHERE source_id=?", (captured["source_id"],)).fetchone()
+            reference = json.loads(reference_raw)
+            self.assertEqual((reference["sha256"], reference["utf8_bytes"]), (captured["digest"], captured["size"]))
+            self.assertTrue(receipt)
+            self.assertEqual(frozen.connection.execute(
+                "SELECT utf8 FROM rebuild_source_field WHERE source_id=? AND field_no=2", (captured["source_id"],)).fetchone()[0],
+                captured["raw"])
+            connection.execute("DETACH DATABASE rebuild_source")
+            # A deliberately corrupt small copy tests the native ingress too;
+            # the protected, issued source and its original bytes stay intact.
+            bad_path = root / "json-corrupt-source.sqlite3"
+            with closing(sqlite3.connect(bad_path)) as bad:
+                frozen.connection.backup(bad)
+            for index, value in enumerate((None, captured["raw"].decode("utf-8"), captured["raw"][:-1])):
+                with self.subTest(invalid_input=index):
+                    with closing(sqlite3.connect(bad_path)) as bad:
+                        bad.execute("UPDATE rebuild_source_field SET utf8=? WHERE source_id=? AND field_no=2",
+                                    (value, captured["source_id"]))
+                        bad.commit()
+                    connection.execute("ATTACH DATABASE ? AS rebuild_source", (bad_path.as_uri() + "?mode=ro&immutable=1",))
+                    connection.execute("BEGIN IMMEDIATE")
+                    try:
+                        with self.assertRaises(sqlite3.DatabaseError) as caught:
+                            builder.reduce({"action": "initialize", "scope": list(b"bad-json" + bytes([index])),
+                                "binding": binding, "initialization": {"kind": "json", "source_id": captured["source_id"]}})
+                        cause = safe_failure(caught.exception)["causes"][0]
+                        self.assertEqual((cause["operation"], cause["reason"]), ("rebuild_reduce", "invalid_source"))
+                    finally:
+                        connection.execute("ROLLBACK")
+                        connection.execute("DETACH DATABASE rebuild_source")
 
     def introduce(self, fixture, *, rollback=False, target_paths=None):
         # Test source authentication and timeline are deliberately independent of

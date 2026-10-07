@@ -19,7 +19,11 @@ import sqlite3
 import time
 from typing import Any, Mapping
 
-from .retained_rebuild_contract import RebuildContractError
+from .owner_content_projection import SEARCH_FIELDS
+from .retained_rebuild_contract import (
+    RebuildContractError, CONSTRUCTION_PHASES as _STAGES,
+    CONSTRUCTION_ORDINARY_ROLES as ORDINARY_ROLES, validate_construction, construction_checkpoint_phase,
+)
 from .retained_rebuild_native import NativeConstruction
 from .retained_rebuild_run_pump import RunPump
 from .retained_rebuild_runs import RUN_DDL
@@ -27,24 +31,9 @@ from .retained_rebuild_runs import RUN_DDL
 
 # These are native manifest roles, not arbitrary caller-supplied stages. Source
 # completion is deliberately distinct from the five ordinary serving maps.
-ORDINARY_ROLES = (
-    "current", "events", "heads", "occurrences", "ordinary",
-    "owner_by_digest", "owner_by_id", "owner_full",
-    "target_by_digest", "target_by_id", "target_full",
-    "term_by_canonical", "term_by_id",
-)
 COMPLETED_ROLES = ORDINARY_ROLES + (
     "owner_reduction", "target_reduction", "term_reduction", "temporal",
     "source_closure", "endpoint_closure", "reference_closure",
-)
-_STAGES = (
-    "prepare", "fields", "json", "source_index", "selectors",
-    "selection_lifetimes", "lifetimes", "facts", "endpoint",
-    "temporal_collect", "temporal_union", "retained_union", "retained_events",
-    "candidate_discovery", "dictionary_owner", "dictionary_target",
-    "dictionary_term", "ordinary_pages", "dictionary_context",
-    "candidate_resolution", "temporal_pages", "references", "register",
-    "native_seal", "native_publish", "complete",
 )
 _ORDINARY_INPUT = {
     "current": ("facts", b"role/current/"),
@@ -72,6 +61,10 @@ _READBACK_STAGE = {
 def _require(condition: bool, message: str) -> None:
     if not condition:
         raise RebuildContractError(message)
+
+
+class _BatchFull(Exception):
+    """A legal next transport record needs a fresh transaction byte budget."""
 
 
 def _digest(value: str | bytes) -> bytes:
@@ -149,6 +142,7 @@ class ConstructionStage:
                  "construction source attachment differs from its frozen owner")
         self.closure_sha256 = tail["closure_sha256"]
         self.source_count = closure["work"]["physical_sources"]
+        self.field_count = closure["work"]["field_count"]
         self.field_bytes = closure["work"]["field_bytes"]
         self.native = NativeConstruction(self.connection)
         self.pump = RunPump(self.connection, files, self.native, frozen=self.frozen, source_files=files)
@@ -194,20 +188,38 @@ class ConstructionStage:
         except Exception:
             self.job.diagnostics_complete = False
 
-        def unit(connection: sqlite3.Connection, budget: Mapping[str, int]) -> Mapping[str, Any]:
+        def unit(connection: sqlite3.Connection, budget: Mapping[str, int | float]) -> Mapping[str, Any]:
             _require(connection is self.connection, "construction checkpoint connection changed")
-            deadline = time.monotonic() + budget["unit_target_ms"] / 1000
-            bounds = {"max_bytes": min(budget["max_bytes"], self.files.max_segment_bytes),
-                      "max_rows": min(budget["max_units"], 100000),
-                      # Leave headroom for the surrounding SQLite/file and
-                      # checkpoint boundary, not just the native callback.
-                      "max_millis": max(1, min(5000, budget["unit_target_ms"] // 2)),
-                      "should_stop": lambda: self.job.stop.requested or time.monotonic() >= deadline}
-            self._advance(state, bounds)
+            # One deadline belongs to the real BEGIN/output/checkpoint owner.
+            # Reserve 10% (at most 100ms) for the final scalar checkpoint/COMMIT;
+            # this is scheduling headroom, not a measured latency guarantee.
+            deadline = budget["deadline_monotonic"] - min(100, budget["unit_target_ms"] / 10) / 1000
+            row_limit = min(budget["max_units"], 100000)
+            byte_limit = min(budget["max_bytes"], self.files.max_segment_bytes)
+            first_rows = state["work_units"]
+            first_bytes = state["read_bytes"] + state["written_bytes"]
+            phase = state["phase"]
+            # Transitions can report zero rows; cap those actions too. No global
+            # row/byte allowance is increased to amortize their COMMIT overhead.
+            for _ in range(row_limit):
+                remaining_rows = row_limit - (state["work_units"] - first_rows)
+                remaining_bytes = byte_limit - (state["read_bytes"] + state["written_bytes"] - first_bytes)
+                remaining_ms = int((deadline - time.monotonic()) * 1000)
+                if self.job.stop.requested or min(remaining_rows, remaining_bytes, remaining_ms) <= 0:
+                    break
+                bounds = {"max_bytes": remaining_bytes, "byte_limit": byte_limit,
+                          "max_rows": remaining_rows,
+                          "max_millis": max(1, min(5000, remaining_ms // 2)),
+                          "should_stop": lambda: self.job.stop.requested or time.monotonic() >= deadline}
+                try:
+                    self._advance(state, bounds)
+                except _BatchFull:
+                    break
+                if state["phase"] != phase:
+                    break  # Preserve the outer phase boundary and readback.
             successor = dict(self.job.state)
             successor["components"] = {**successor["components"], "assembly": state}
-            successor.update(phase="temporal_build" if state["phase"] in
-                {"candidate_resolution", "temporal_pages"} else "ordinary_build",
+            successor.update(phase=construction_checkpoint_phase(state["phase"]),
                 unit="closure_rows", completed_units=state["work_units"],
                 completed_bytes=state["written_bytes"])
             return successor
@@ -218,6 +230,51 @@ class ConstructionStage:
         self.job.run_unit(unit, observation=lambda: self._observe(self.job.state["components"]["assembly"]))
         return self.job.state["components"]["assembly"]["phase"] == "complete"
 
+    def _context(self, state: Mapping[str, Any]) -> dict[str, Any]:
+        """Read only the durable assembly's bounded scalars, never source IDs."""
+        active = state["active"] or {}
+        progress = active.get("progress", {})
+        phase = state["phase"]
+        context = {
+            "phase": phase, "ordinary_role": None,
+            "fields_completed": state["fields_done"], "fields_total": self.field_count,
+            "current_field": None, "merge_pass": None, "completed_pairs": None,
+            "pairs_total": None, "temporal_height": None,
+            "history_cut": None, "history_horizon": None,
+        }
+        if phase == "fields" and active.get("field") is not None:
+            field_no = active["field"][1]
+            _require(type(field_no) is int and 0 <= field_no < len(SEARCH_FIELDS),
+                     "invalid diagnostic field ordinal")
+            context["current_field"] = SEARCH_FIELDS[field_no]
+        if phase == "ordinary_pages" and active:
+            index = state["ordinary_index"]
+            _require(0 <= index < len(ORDINARY_ROLES), "invalid diagnostic ordinary role")
+            context["ordinary_role"] = ORDINARY_ROLES[index]
+        # Suppress suspended transport context while normalization/collection
+        # owns the displayed work. A pair count is not a record denominator.
+        transport = active.get("readback_input")
+        if (state["normalization"] is None and state["collect"] is None
+                and transport is not None and transport != "prepared"):
+            merge = active["inputs"][transport]["merge"]
+            if not merge["done"]:
+                context.update(merge_pass=merge["level"], completed_pairs=merge["pair"],
+                               pairs_total=max(1, (merge["input_groups"] + 1) // 2))
+        if phase == "selection_lifetimes" and progress.get("phase") == "selection_intervals":
+            _require(progress["horizon"] == self.horizon, "diagnostic source horizon differs")
+            context["history_horizon"] = self.horizon
+            context["history_cut"] = (progress["pending_cut"] if progress["pending_cut"] is not None
+                                      else progress["last_cut"])
+        elif phase == "temporal_union" and progress.get("phase") == "interval_union":
+            _require(progress["horizon"] == self.horizon, "diagnostic union horizon differs")
+            context["history_horizon"] = self.horizon
+        elif phase == "temporal_pages" and progress.get("kind") == "temporal":
+            context.update(temporal_height=progress["height"], history_cut=progress["cut"],
+                           history_horizon=self.target_cut)
+        # Retained-union's i64 maximum is a revision-domain sentinel, not a
+        # historical horizon. Completion never synthesizes a cut at B or B+1.
+        return validate_construction(context)
+
     def _observe(self, state: Mapping[str, Any]) -> None:
         """Report actual durable native work, not callback count as percentage.
 
@@ -227,6 +284,7 @@ class ConstructionStage:
         this within-stage readback selects the native operation's actual unit.
         """
         active = state["active"] or {}
+        context = self._context(state)
         progress = active.get("progress", {})
         stage = _READBACK_STAGE.get(state["phase"], state["phase"])
         total = None
@@ -348,7 +406,8 @@ class ConstructionStage:
             total = input_total(b"input/")
         self.job.observe({"unit": unit, "completed_units": completed, "total_units": total,
                           "pending_units": None if total is None else total - completed,
-                          "read_bytes": state["read_bytes"], "written_bytes": state["written_bytes"]}, stage=stage)
+                          "read_bytes": state["read_bytes"], "written_bytes": state["written_bytes"]},
+                         stage=stage, construction=context)
 
     def completed_manifest(self) -> Mapping[str, Any]:
         state = self._validate_state(self.job.state["components"].get("assembly"))
@@ -388,8 +447,17 @@ class ConstructionStage:
             state["active"]["inputs"][prefix.hex()] = {
                 "source_scope": source_scope.hex(), "stream": stream.hex(), "merge": None, "feed": None}
 
-    def _account(self, state: dict[str, Any], result: Any) -> None:
+    @staticmethod
+    def _required_bytes(required: int, bounds: Mapping[str, Any]) -> None:
+        if bounds["max_bytes"] < required <= bounds["byte_limit"]:
+            # Feed may have registered its immutable run before discovering
+            # this fixed header. That reference/cursor remains valid at COMMIT;
+            # no record was consumed and a fresh transaction can admit it.
+            raise _BatchFull()
+
+    def _account(self, state: dict[str, Any], result: Any, bounds: Mapping[str, Any]) -> None:
         if result.required_bytes:
+            self._required_bytes(result.required_bytes, bounds)
             raise RebuildContractError(
                 f"construction transport requires {result.required_bytes} bytes in one execution unit",
                 reason="resource_budget", operation="run_read")
@@ -419,6 +487,7 @@ class ConstructionStage:
         drained = self.pump.drain(normalized_scope, catalog_scope=scope,
                                   max_bytes=bounds["max_bytes"], max_rows=bounds["max_rows"])
         if drained["required_bytes"]:
+            self._required_bytes(drained["required_bytes"], bounds)
             raise RebuildContractError(
                 f"normalized record requires {drained['required_bytes']} bytes in one execution unit",
                 reason="resource_budget", operation="run_publish")
@@ -439,7 +508,10 @@ class ConstructionStage:
     @staticmethod
     def _budget(bounds: Mapping[str, Any]) -> dict[str, int]:
         return {"max_units": bounds["max_rows"], "max_millis": bounds["max_millis"],
-                "max_output_bytes": bounds["max_bytes"]}
+                # One bounded native output queue can remain pending across
+                # COMMIT. Do not turn a reduced transport remainder into a new
+                # single-native-record limit; later drain uses that remainder.
+                "max_output_bytes": bounds["byte_limit"]}
 
     def _input(self, state: dict[str, Any], prefix: bytes, bounds: Mapping[str, Any]) -> None:
         active = state["active"]
@@ -453,7 +525,7 @@ class ConstructionStage:
                 should_stop=bounds["should_stop"])
             active["prepared_feed"] = result.cursor
             active["readback_input"] = "prepared"
-            self._account(state, result)
+            self._account(state, result, bounds)
             if result.progressed:
                 active["needed"] = None
             return
@@ -469,14 +541,17 @@ class ConstructionStage:
             source = self.pump.native_source(bytes.fromhex(lane["source_scope"]), bytes.fromhex(lane["stream"]))
             result = self.pump.merge_step(lane["merge"], source=source, binding=self.binding,
                 pump_id=b"route/" + hashlib.sha256(scope + prefix).digest(),
-                duplicate_policy=duplicate_policy(bytes.fromhex(lane["stream"])), **bounds)
+                duplicate_policy=duplicate_policy(bytes.fromhex(lane["stream"])),
+                max_bytes=bounds["max_bytes"], max_rows=bounds["max_rows"],
+                max_millis=bounds["max_millis"], should_stop=bounds["should_stop"],
+                max_output_bytes=bounds["byte_limit"])
             lane["merge"] = result.cursor
-            self._account(state, result)
+            self._account(state, result, bounds)
             return
         result = self.pump.feed(lane["merge"]["result"], lane["feed"], scope=scope, prefix=prefix,
             max_bytes=bounds["max_bytes"], max_rows=bounds["max_rows"], should_stop=bounds["should_stop"])
         lane["feed"] = result.cursor
-        self._account(state, result)
+        self._account(state, result, bounds)
         if result.progressed or result.complete:
             active["needed"] = None
 
@@ -518,7 +593,7 @@ class ConstructionStage:
         result = self.pump.collect_step(saved["cursor"], source_scope=scope, source_stream=stream,
             destination_scope=destination, destination_stream=stream, max_rows=bounds["max_rows"])
         saved["cursor"] = result.cursor
-        self._account(state, result)
+        self._account(state, result, bounds)
         if result.complete:
             saved.update(index=saved["index"] + 1, cursor=None)
         return False

@@ -35,6 +35,26 @@ PHASES = (
     "input_verification", "source_copy", "cas_copy", "authentication", "source_extraction", "preparation", "ordinary_build",
     "temporal_build", "closure", "built", "sealed", "qualification", "qualified",
 )
+# Construction and its source-bound reader share these closed physical labels.
+# They are context, never a percentage or a public scientific identity.
+CONSTRUCTION_PHASES = (
+    "prepare", "fields", "json", "source_index", "selectors",
+    "selection_lifetimes", "lifetimes", "facts", "endpoint",
+    "temporal_collect", "temporal_union", "retained_union", "retained_events",
+    "candidate_discovery", "dictionary_owner", "dictionary_target",
+    "dictionary_term", "ordinary_pages", "dictionary_context",
+    "candidate_resolution", "temporal_pages", "references", "register",
+    "native_seal", "native_publish", "complete",
+)
+CONSTRUCTION_ORDINARY_ROLES = (
+    "current", "events", "heads", "occurrences", "ordinary",
+    "owner_by_digest", "owner_by_id", "owner_full",
+    "target_by_digest", "target_by_id", "target_full",
+    "term_by_canonical", "term_by_id",
+)
+# Diagnostic vocabulary only; the producer uses owner_content_projection's
+# SEARCH_FIELDS for the real ordinal mapping. A guard keeps this enum aligned.
+CONSTRUCTION_FIELDS = ("id", "title", "content", "relationships")
 WORK_UNITS = ("bytes", "journal_rows", "source_rows", "field_bytes", "prepared_chunks", "authentication_units",
               "ordinary_pages", "temporal_records", "closure_rows", "verification_rows", "unknown",
               "consumed_source_projections", "authenticated_journal_rows", "derived_selection_spans",
@@ -430,11 +450,58 @@ def validate_measurements(value: Any) -> dict[str, Any]:
     return dict(row)
 
 
+def construction_checkpoint_phase(phase: str) -> str:
+    if phase not in CONSTRUCTION_PHASES:
+        raise RebuildContractError("invalid construction phase")
+    return "temporal_build" if phase in ("candidate_resolution", "temporal_pages") else "ordinary_build"
+
+
+def validate_construction(value: Any) -> dict[str, Any] | None:
+    """Closed committed assembly context; absent cursors stay unknown."""
+    if value is None:
+        return None
+    row = _object(value, (
+        "phase", "ordinary_role", "fields_completed", "fields_total", "current_field",
+        "merge_pass", "completed_pairs", "pairs_total", "temporal_height",
+        "history_cut", "history_horizon",
+    ), "construction")
+    if row["phase"] not in CONSTRUCTION_PHASES:
+        raise RebuildContractError("invalid construction phase")
+    if row["ordinary_role"] is not None and (
+            row["ordinary_role"] not in CONSTRUCTION_ORDINARY_ROLES or row["phase"] != "ordinary_pages"):
+        raise RebuildContractError("invalid construction ordinary role")
+    if row["current_field"] is not None and (
+            row["current_field"] not in CONSTRUCTION_FIELDS or row["phase"] != "fields"):
+        raise RebuildContractError("invalid construction field")
+    for name in ("fields_completed", "fields_total"):
+        _natural(row[name], name)
+    if row["fields_completed"] > row["fields_total"]:
+        raise RebuildContractError("completed fields exceed owned total")
+    merge = (row["merge_pass"], row["completed_pairs"], row["pairs_total"])
+    if any(item is not None for item in merge):
+        for name in ("merge_pass", "completed_pairs", "pairs_total"):
+            _natural(row[name], name, positive=name == "pairs_total")
+        if row["completed_pairs"] > row["pairs_total"]:
+            raise RebuildContractError("completed merge pairs exceed pass total")
+    for name in ("temporal_height", "history_cut", "history_horizon"):
+        if row[name] is not None:
+            _natural(row[name], name)
+    if row["temporal_height"] is not None and row["phase"] != "temporal_pages":
+        raise RebuildContractError("temporal height outside temporal construction")
+    if row["history_horizon"] is not None and row["phase"] not in (
+            "selection_lifetimes", "temporal_union", "temporal_pages"):
+        raise RebuildContractError("historical horizon outside history construction")
+    if row["history_cut"] is not None and (row["history_horizon"] is None
+            or row["history_cut"] > row["history_horizon"]):
+        raise RebuildContractError("historical cursor exceeds known horizon")
+    return dict(row)
+
+
 def validate_progress(value: Any) -> dict[str, Any]:
     row = _object(value, (
         "schema", "job_id", "attempt_id", "request_sha256", "action", "status",
         "phase", "stage", "observation_sequence", "observed_unix_ns", "meaningful_unix_ns",
-        "checkpoint", "work", "recovery", "diagnostics_complete", "failure", "measurements",
+        "checkpoint", "work", "construction", "recovery", "diagnostics_complete", "failure", "measurements",
     ), "progress")
     if row["schema"] != PROGRESS_SCHEMA or row["status"] not in STATUSES or row["phase"] not in PHASES:
         raise RebuildContractError("invalid progress state")
@@ -442,6 +509,12 @@ def validate_progress(value: Any) -> dict[str, Any]:
         raise RebuildContractError("invalid progress stage")
     _identity(row)
     _checkpoint(row["checkpoint"])
+    construction = validate_construction(row["construction"])
+    if construction is not None:
+        expected_phase = construction_checkpoint_phase(construction["phase"])
+        if (row["phase"] != expected_phase or row["checkpoint"]["phase"] != expected_phase
+                or row["checkpoint"]["owner"] != "target" or not row["checkpoint"]["verified"]):
+            raise RebuildContractError("construction context lacks matching target checkpoint")
     for name in ("observation_sequence", "observed_unix_ns", "meaningful_unix_ns"):
         _natural(row[name], name)
     work = _object(row["work"], ("unit", "completed_units", "total_units", "pending_units",
@@ -508,3 +581,95 @@ def validate_result(value: Any) -> dict[str, Any]:
     if len(canonical_json_bytes(row)) > MAX_RESULT_BYTES:
         raise RebuildContractError("result envelope too large")
     return dict(row)
+
+
+# Evaluation is not a new build request. Its immutable control record binds a
+# later reader to the original completed artifact without rewriting provenance.
+EVALUATION_BINDING_SCHEMA = "research_core.retained_rebuild_evaluation.v1"
+EVALUATION_PROGRESS_SCHEMA = "research_core.retained_rebuild_evaluation_progress.v1"
+EVALUATION_RESULT_SCHEMA = "research_core.retained_rebuild_evaluation_result.v1"
+EVALUATION_ACTIONS = ("evaluation-qualify", "evaluation-inspect")
+MAX_EVALUATION_BYTES = 128 * 1024
+
+
+def validate_evaluation_binding(value: Any) -> dict[str, Any]:
+    row = _object(value, ("schema", "evaluation_id", "action", "job_id", "request_sha256",
+        "completion_sha256", "index_descriptor_sha256", "native_sha256", "format_id",
+        "target_root_identity", "target_file_identity", "evaluator_release_sha",
+        "evaluator_contract_sha256", "filesystem_capability_sha256"), "evaluation binding")
+    if row["schema"] != EVALUATION_BINDING_SCHEMA or row["action"] not in EVALUATION_ACTIONS:
+        raise RebuildContractError("unsupported evaluation binding")
+    for name in ("evaluation_id", "job_id"):
+        validate_id(row[name], name)
+    for name in ("request_sha256", "completion_sha256", "index_descriptor_sha256", "native_sha256",
+                 "evaluator_contract_sha256", "filesystem_capability_sha256"):
+        _hex(row[name], _HEX64, name)
+    _hex(row["evaluator_release_sha"], _HEX40, "evaluator release")
+    _hex(row["format_id"], _SYMBOL, "native format")
+    for name, length in (("target_root_identity", 2), ("target_file_identity", 7)):
+        parts = row[name]
+        # OS identities include unsigned inode values; these are not SQLite
+        # counters or scientific integers and must not be narrowed to int64.
+        if (type(parts) is not list or len(parts) != length
+                or any(type(item) is not int or item < 0 for item in parts)):
+            raise RebuildContractError("invalid evaluation filesystem identity")
+    device, inode, mode, links, size, _mtime, _ctime = row["target_file_identity"]
+    if mode & 0o170000 != 0o100000 or mode & 0o222 or links != 1 or size <= 0:
+        raise RebuildContractError("evaluation target is not a sealed independent file")
+    raw = canonical_json_bytes(row)
+    if len(raw) > MAX_REQUEST_BYTES:
+        raise RebuildContractError("evaluation binding envelope too large")
+    return dict(loads_strict_json_object(raw))
+
+
+def evaluation_binding_digest(value: Mapping[str, Any]) -> str:
+    return hashlib.sha256(canonical_json_bytes(validate_evaluation_binding(value))).hexdigest()
+
+
+def _evaluation_readback(value: Any, *, result: bool) -> dict[str, Any]:
+    row = _object(value, ("schema", "job_id", "request_sha256", "evaluation_id",
+        "evaluation_binding_sha256", "evaluator_release_sha", "attempt_id", "action", "status",
+        "completion_sha256", "qualification_complete", "inspection_complete", "stage",
+        "diagnostics_complete", "failure", "core"), "evaluation readback")
+    expected = EVALUATION_RESULT_SCHEMA if result else EVALUATION_PROGRESS_SCHEMA
+    if row["schema"] != expected or row["action"] not in EVALUATION_ACTIONS:
+        raise RebuildContractError("unsupported evaluation readback")
+    for name in ("job_id", "evaluation_id", "attempt_id"):
+        validate_id(row[name], name)
+    for name in ("request_sha256", "evaluation_binding_sha256", "completion_sha256"):
+        _hex(row[name], _HEX64, name)
+    _hex(row["evaluator_release_sha"], _HEX40, "evaluator release")
+    statuses = ("complete", "stopped", "failed") if result else STATUSES
+    if row["status"] not in statuses:
+        raise RebuildContractError("invalid evaluation status")
+    for name in ("qualification_complete", "inspection_complete", "diagnostics_complete"):
+        if type(row[name]) is not bool:
+            raise RebuildContractError("invalid evaluation outcome")
+    _failure(row["failure"])
+    if (row["status"] == "failed") != (row["failure"] is not None):
+        raise RebuildContractError("evaluation failure differs from status")
+    if row["action"] == "evaluation-qualify":
+        core = validate_result(row["core"]) if result else validate_progress(row["core"])
+        if (any(core[name] != row[name] for name in ("job_id", "request_sha256", "attempt_id", "status", "failure"))
+                or core["action"] != "qualify" or row["inspection_complete"]
+                or row["stage"] not in STAGES
+                or row["qualification_complete"] != bool(result and core["qualified"] and row["status"] == "complete")
+                or result and core["completion_sha256"] != row["completion_sha256"]
+                or row["diagnostics_complete"] and not core["diagnostics_complete"]):
+            raise RebuildContractError("evaluation qualification differs from actual Core result")
+    elif (row["core"] is not None or row["qualification_complete"]
+            or row["stage"] not in ("admission", "open_workspace", "read_metadata", "complete")
+            or row["inspection_complete"] != bool(result and row["status"] == "complete")
+            or row["status"] == "complete" and row["stage"] != "complete"):
+        raise RebuildContractError("evaluation inspection claims unsupported coverage")
+    if len(canonical_json_bytes(row)) > MAX_EVALUATION_BYTES:
+        raise RebuildContractError("evaluation readback envelope too large")
+    return dict(row)
+
+
+def validate_evaluation_progress(value: Any) -> dict[str, Any]:
+    return _evaluation_readback(value, result=False)
+
+
+def validate_evaluation_result(value: Any) -> dict[str, Any]:
+    return _evaluation_readback(value, result=True)

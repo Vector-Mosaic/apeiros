@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+import ast
+import copy
 import hashlib
 import os
 import tempfile
@@ -20,10 +22,195 @@ from research_core.retained_rebuild_contract import (
     COMPLETION_SCHEMA, RESULT_SCHEMA, _failure, request_digest, safe_failure, unavailable_measurements,
 )
 from research_core.workspace_recovery import PortableBackupVerificationReport
+from research_core.retained_rebuild_runtime import ALGORITHM_ID
 from test_retained_rebuild_job import request_fixture
 
 
 class RetainedRebuildFixtureContractTests(unittest.TestCase):
+    def test_closed_profile_registry_is_literal_bounded_and_preserves_tiny(self):
+        tree = ast.parse(Path(fixture.__file__).read_text(encoding="utf-8"))
+        registry = next(node.value for node in tree.body if isinstance(node, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == "FIXTURE_PROFILES" for target in node.targets))
+        self.assertEqual(ast.literal_eval(registry), fixture.FIXTURE_PROFILES)
+        expected = {"tiny-v1": (1, 3, None), "lifecycle-v1": (1, 4, None),
+            "breadth-small-v1": (8, 4, 16384), "breadth-medium-v1": (16, 4, 16384), "skew-v1": (2, 4, 262144)}
+        self.assertEqual(set(fixture.FIXTURE_PROFILES), set(expected))
+        for identity, shape in expected.items():
+            profile = fixture.fixture_profile(identity)
+            self.assertEqual((profile["owners"], profile["revisions_per_owner"], profile["question_bytes"]), shape)
+            self.assertEqual(profile["creator_admission"], "bounded_lifecycle" if identity in {"tiny-v1", "lifecycle-v1"} else "scale_cost_pending")
+            self.assertEqual(fixture.fixture_profile_digest(identity), hashlib.sha256(canonical_json_bytes(profile)).hexdigest())
+            self.assertEqual(profile["resources"]["workers"], 2 if identity == "tiny-v1" else 4)
+            self.assertEqual(profile["resources"]["memory_bytes"], 536870912 if identity == "tiny-v1" else 6442450944)
+            profile["resources"]["workers"] = 99
+            self.assertNotEqual(fixture.fixture_profile(identity)["resources"]["workers"], 99)
+        tiny = fixture.fixture_profile("tiny-v1")
+        self.assertEqual(tiny["resources"], fixture.FIXTURE_RESOURCES)
+        self.assertEqual((tiny["ballast_contexts"], tiny["ballast_text_bytes"]), (8, 256))
+        self.assertEqual(fixture.LONG_TEXT, "x" * 65535 + "Straße" + "y" * 65535 + "Σίσυφος")
+        for identity in ("breadth-large", "../tiny-v1", 1, None):
+            with self.subTest(identity=identity), self.assertRaises(ValueError):
+                fixture.fixture_profile(identity)
+
+    def test_profile_binding_and_scale_cost_gate_precede_creator_effects(self):
+        arguments = dict(job_id="1" * 32, release_sha="2" * 40, native_sha256="3" * 64,
+            filesystem_capability_file=Path("/job/filesystem-capability.json"), filesystem_capability_sha256="4" * 64)
+        for identity, digest in (("lifecycle-v1", None), ("lifecycle-v1", "0" * 64),
+                ("breadth-small-v1", fixture.fixture_profile_digest("breadth-small-v1")),
+                ("breadth-medium-v1", fixture.fixture_profile_digest("breadth-medium-v1")),
+                ("skew-v1", fixture.fixture_profile_digest("skew-v1"))):
+            with self.subTest(identity=identity, digest=digest), patch.object(fixture, "_prepared_source") as prepared, \
+                    patch.object(fixture, "_claim_fixture_root") as claim, self.assertRaises(ValueError):
+                fixture.create_fixture(Path("/job/fixture"), **arguments,
+                    fixture_profile_id=identity, fixture_profile_sha256=digest)
+            prepared.assert_not_called()
+            claim.assert_not_called()
+        self.assertEqual(fixture._profile_binding("tiny-v1", None), {})
+        digest = fixture.fixture_profile_digest("lifecycle-v1")
+        argv = ["--fixture-root", "/job/fixture", "--job-id", "1" * 32, "--release-sha", "2" * 40,
+            "--native-sha256", "3" * 64, "--filesystem-capability-file", "/job/filesystem-capability.json",
+            "--filesystem-capability-sha256", "4" * 64, "--fixture-profile-id", "lifecycle-v1",
+            "--fixture-profile-sha256", digest]
+        with patch.object(fixture, "create_fixture", return_value={"request_sha256": "5" * 64}) as create, \
+                patch.object(fixture, "_durable_json") as publish, patch("builtins.print"):
+            self.assertEqual(fixture.main(argv), 0)
+        self.assertEqual(create.call_args.kwargs["fixture_profile_id"], "lifecycle-v1")
+        self.assertEqual(create.call_args.kwargs["fixture_profile_sha256"], digest)
+        self.assertEqual(publish.call_args.args[1]["fixture_profile_sha256"], digest)
+
+    def test_wave_literals_sizes_scope_and_expected_history_are_authored(self):
+        for identity in ("lifecycle-v1", "breadth-small-v1", "breadth-medium-v1", "skew-v1"):
+            profile = fixture.fixture_profile(identity)
+            size = 0
+            for owner in range(profile["owners"]):
+                for revision in (1, 2, 3, 4):
+                    question = fixture._wave_question(profile, owner, revision)
+                    size += len(question.encode("utf-8"))
+                    self.assertEqual(fixture.TOKEN in question, revision != 2)
+                    self.assertEqual("strasse" in question.casefold(), revision != 2)
+                    self.assertEqual("σίσυφοσ" in question.casefold(), revision != 2)
+                    if profile["question_bytes"] is not None:
+                        self.assertEqual(len(question.encode("utf-8")), profile["question_bytes"])
+                    else:
+                        self.assertEqual(question, "Membership absent at this cut." if revision == 2 else fixture.SHORT_QUESTION)
+            self.assertLessEqual(size, profile["case_bounds"]["wave_question_bytes_upper_bound"])
+            search, inventory = fixture._wave_cases(profile, [3, 4, 5, 6, 7], 8, 12)
+            rows = [row for row in search if row["queries"][0] == fixture.TOKEN and row["revision_scope"] == "current_at_cut"]
+            self.assertEqual([len(row["references"]) for row in rows], [0, profile["owners"], 0, profile["owners"], profile["owners"], profile["owners"]])
+            retained = [row for row in search if row["queries"][0] == fixture.TOKEN and row["revision_scope"] == "retained_history"]
+            self.assertEqual([len(row["references"]) for row in retained], [0, profile["owners"], profile["owners"], 2 * profile["owners"], 3 * profile["owners"], 3 * profile["owners"]])
+            self.assertEqual([ref[2] for ref in retained[-1]["references"] if ref[1] == fixture.CONTEXT], [1, 3, 4])
+            self.assertTrue(all(row["references"] == sorted(row["references"]) for row in search + inventory))
+            self.assertLess(len(canonical_json_bytes({"search_cases": search, "inventory_cases": inventory})), 48 * 1024)
+        reference = {"kind": "context", "identity": fixture.SCOPE_CONTEXT, "revision": 1, "payload_sha256": "a" * 64}
+        document = {"mission_id": fixture.MISSION, "purpose": "fixed scope sentinel", "question": "",
+            "notes": fixture.SCOPE_TOKEN, "restricted_uses": ""}
+        self.assertNotIn(fixture.SCOPE_TOKEN, project_root_owner_fields(reference, document)["content"])
+        self.assertIn(fixture.SCOPE_TOKEN, project_delegated_owner_fields(reference, document)["content"])
+
+    def test_page_oracle_drains_empty_windows_and_rejects_incomplete_or_duplicate_results(self):
+        keys = [["context", "a", 1], ["context", "b", 1], ["context", "c", 1]]
+        item = lambda key: {"reference": dict(zip(("kind", "identity", "revision"), key))}
+        pages = [
+            {"items": [], "has_more": True, "next_after": ["context", "0", 1]},
+            {"items": [item(key) for key in keys[:2]], "has_more": True, "next_after": keys[1]},
+            {"items": [item(keys[2])], "has_more": False, "next_after": None},
+        ]
+        read, check = Mock(side_effect=copy.deepcopy(pages)), Mock()
+        fixture._assert_pages(read, keys, max_pages=4, check=check)
+        self.assertEqual([call.args[0] for call in read.call_args_list], [None, ["context", "0", 1], keys[1]])
+        self.assertEqual(check.call_count, 3)
+        cases = [
+            [{"items": [item(keys[0])], "has_more": False, "next_after": None}],
+            [{"items": [item(keys[0]), item(keys[0])], "has_more": False, "next_after": None}],
+            [{"items": [item(keys[1]), item(keys[0])], "has_more": False, "next_after": None}],
+            [{"items": [item(key) for key in keys] + [item(["context", "extra", 1])], "has_more": False, "next_after": None}],
+            [pages[0], pages[0]],
+            [{"items": [item(key) for key in keys], "has_more": False, "next_after": keys[-1]}],
+            [{"items": [], "has_more": True, "next_after": None}],
+        ]
+        for ordinal, invalid in enumerate(cases):
+            with self.subTest(ordinal=ordinal), self.assertRaises(AssertionError):
+                fixture._assert_pages(Mock(side_effect=invalid), keys, max_pages=4, check=lambda: None)
+        with self.assertRaisesRegex(AssertionError, "work bound"):
+            fixture._assert_pages(Mock(return_value=pages[0]), [], max_pages=1, check=lambda: None)
+        # Legacy expectations no longer silently filter foreign owner matches.
+        store = Mock()
+        store.direct_recovery_read_scope.return_value.__enter__ = Mock()
+        store.direct_recovery_read_scope.return_value.__exit__ = Mock(return_value=False)
+        store.read_owner_content_search_page.return_value = {"items": [item(["context", "foreign", 1])],
+            "has_more": False, "next_after": None}
+        with self.assertRaises(AssertionError):
+            fixture.assert_literal_search(store, [{"cut": 3, "query": fixture.TOKEN,
+                "revision_scope": "current_at_cut", "context_revisions": []}])
+
+    def test_wave_oracle_exercises_complete_search_inventory_and_capture_pages(self):
+        profile = fixture.fixture_profile("lifecycle-v1")
+        search, inventory = fixture._wave_cases(profile, [3, 4, 5, 6, 7], 8, 12)
+        oracle = {"schema": fixture.ORACLE_SCHEMA, "context_id": fixture.CONTEXT, "mission_id": fixture.MISSION,
+            "fixture_profile_id": "lifecycle-v1", "fixture_profile_sha256": fixture.fixture_profile_digest("lifecycle-v1"),
+            "wave_cuts": [3, 4, 5, 6, 7], "scope_cut": 8, "source_cut": 12, "terminal_cut": 9,
+            "empty_string_field": "restricted_uses", "empty_string_value_retained": True,
+            "captures": [{"capture_id": "a", "cut": 10}, {"capture_id": "b", "cut": 11}, {"capture_id": "c", "cut": 12}],
+            "search_cases": search, "inventory_cases": inventory}
+        held, calls = [False], []
+
+        @contextmanager
+        def scope():
+            self.assertFalse(held[0])
+            held[0] = True
+            try:
+                yield
+            finally:
+                held[0] = False
+
+        def owner_page(*, after, page_size, source_project_commit, revision_scope, projection_variant, query=None, **_):
+            self.assertTrue(held[0])
+            self.assertEqual(page_size, 2)
+            calls.append(("owner", after))
+            revision = {3: 0, 4: 1, 5: 2, 6: 3, 7: 4, 12: 4}[source_project_commit]
+            revisions = list(range(1, revision + 1)) if revision_scope == "retained_history" else ([revision] if revision else [])
+            keys = [["context", fixture.CONTEXT, number] for number in revisions if query is None or number != 2]
+            if query == fixture.SCOPE_TOKEN:
+                keys = [["context", fixture.SCOPE_CONTEXT, 1]] if projection_variant == "delegated" else []
+            elif query is None and source_project_commit == 12:
+                keys.append(["context", fixture.SCOPE_CONTEXT, 1])
+            keys = [key for key in sorted(keys) if after is None or key > after]
+            selected = keys[:page_size]
+            return {"items": [{"reference": dict(zip(("kind", "identity", "revision"), key))} for key in selected],
+                "has_more": len(keys) > page_size, "next_after": selected[-1] if len(keys) > page_size else None}
+
+        def capture_page(*, source_project_commit, after, page_size, examination_limit, **_):
+            self.assertTrue(held[0])
+            self.assertEqual((page_size, examination_limit), (2, 2))
+            calls.append(("capture", after))
+            rows = [row for row in oracle["captures"] if after is None or row["capture_id"] > after[1]]
+            examined = rows[:examination_limit]
+            items = [{"id": "capture:" + row["capture_id"], "origin_epoch_id": fixture.EPOCH,
+                "origin_epoch_state": "failed_before_checkpoint", "late_classification": "after_failed_terminal",
+                "cut_relation": "no_checkpoint", "pending_state": "current_pending",
+                "failed_interval_or_late_output": True, "trust_class": "custody_descriptor", "completeness": "descriptor"}
+                for row in examined if row["cut"] <= source_project_commit]
+            return {"items": items, "has_more": len(rows) > examination_limit,
+                "next_after": ["capture", examined[-1]["capture_id"], source_project_commit] if len(rows) > examination_limit else None}
+
+        def revision(identity, number):
+            if identity == fixture.SCOPE_CONTEXT:
+                return {"payload": {"notes": fixture.SCOPE_TOKEN}}
+            return {"payload": {"mission_id": fixture.MISSION, "purpose": f"fixed wave owner 0000 revision {number}",
+                "question": "Membership absent at this cut." if number == 2 else fixture.SHORT_QUESTION, "restricted_uses": ""}}
+
+        store = SimpleNamespace(direct_recovery_read_scope=scope, read_owner_content_search_page=owner_page,
+            read_owner_content_inventory_page=owner_page, read_owner_content_capture_page=capture_page,
+            read_context_revision=revision)
+        check = Mock()
+        fixture.verify_rebuilt_fixture(store, oracle, check=check)
+        self.assertTrue(any(kind == "owner" and after is not None for kind, after in calls))
+        self.assertTrue(any(kind == "capture" and after is not None for kind, after in calls))
+        self.assertEqual(check.call_count, len(calls) + 5)
+        with self.assertRaises(ValueError):
+            fixture.verify_rebuilt_fixture(store, {**oracle, "fixture_profile_sha256": "0" * 64})
+
     def test_prepared_software_binding_is_exact_and_not_full_corpus_authority(self):
         release, native = "a" * 40, "b" * 64
         record = {"schema": "wc.rh_staging_retained_rebuild_software.v1", "status": "prepared",
@@ -59,8 +246,8 @@ class RetainedRebuildFixtureContractTests(unittest.TestCase):
         variants.extend(replace(report, **{field: False}) for field in (
             "structural_verification_passed", "semantic_verification_passed", "read_only_tree_verified"))
         root = Path("fixed-fixture-contract").resolve()
-        for observed in variants:
-            with self.subTest(report=observed), ExitStack() as stack:
+        for observed, profile_id in [(row, "tiny-v1") for row in variants] + [(report, "lifecycle-v1")]:
+            with self.subTest(report=observed, profile_id=profile_id), ExitStack() as stack:
                 store = Mock()
                 for name, value in {
                     "_prepared_source": {}, "_admitted_filesystem": None, "_claim_fixture_root": None,
@@ -75,14 +262,38 @@ class RetainedRebuildFixtureContractTests(unittest.TestCase):
                 copy = stack.enter_context(patch.object(fixture.shutil, "copytree"))
                 verify = stack.enter_context(patch.object(fixture, "verify_portable_backup_set", return_value=observed))
                 publish = stack.enter_context(patch.object(fixture, "_durable_json"))
+                if profile_id == "lifecycle-v1":
+                    writes = stack.enter_context(patch.object(fixture, "_context",
+                        side_effect=[SimpleNamespace(project_commit=cut) for cut in range(4, 9)]))
+                    stack.enter_context(patch.object(fixture, "_cut", side_effect=[{"project_commit": 3},
+                        {"project_commit": 17, "current_root_digest": "4" * 64}]))
+                    stack.enter_context(patch.object(fixture, "_late_capture", return_value=(14, "capture.first", 15)))
+                    captures = stack.enter_context(patch.object(fixture, "_additional_late_capture",
+                        side_effect=[("capture.second", 16), ("capture.third", 17)]))
+                phases = []
                 arguments = dict(job_id="1" * 32, release_sha="7" * 40, native_sha256="8" * 64,
                     filesystem_capability_file=root / "filesystem-capability.json",
-                    filesystem_capability_sha256="a" * 64)
+                    filesystem_capability_sha256="a" * 64, phase=phases.append)
+                if profile_id != "tiny-v1":
+                    arguments.update(fixture_profile_id=profile_id, fixture_profile_sha256=fixture.fixture_profile_digest(profile_id))
                 if observed == report:
                     result = fixture.create_fixture(root, **arguments)
                     self.assertEqual(result["request"]["source"], {**source, "backup_root": str(root / "source")})
                     self.assertEqual(publish.call_args_list[0].args[1]["source_cut"], report.project_commit)
                     self.assertEqual(publish.call_args_list[-1].args, (root / "request.json", result["request"]))
+                    self.assertEqual(result["request"]["resources"], fixture.fixture_profile(profile_id)["resources"])
+                    self.assertEqual(result["request"]["software"]["algorithm_id"], ALGORITHM_ID)
+                    self.assertEqual("source_oracle" in phases, profile_id == "tiny-v1")
+                    self.assertEqual(phases[-2:], ["final_source_oracle", "request_publication"])
+                    if profile_id == "lifecycle-v1":
+                        self.assertEqual(writes.call_count, 5)
+                        self.assertEqual(captures.call_count, 2)
+                        self.assertEqual([call.args[4]["question"] for call in writes.call_args_list],
+                            [fixture.SHORT_QUESTION, "Membership absent at this cut.", fixture.SHORT_QUESTION, fixture.SHORT_QUESTION, ""])
+                        authored = publish.call_args_list[0].args[1]
+                        self.assertEqual(authored["wave_cuts"], [3, 4, 5, 6, 7])
+                        self.assertEqual(authored["fixture_profile_sha256"], fixture.fixture_profile_digest(profile_id))
+                        self.assertEqual(authored["empty_string_field"], "restricted_uses")
                 else:
                     try:
                         fixture.create_fixture(root, **arguments)
@@ -224,6 +435,52 @@ class RetainedFixtureConsumerTests(unittest.TestCase):
             "database_relative_path": "workspace/workspace.sqlite3"}
         self.completion_raw = canonical_json_bytes(self.completion)
         (root / "completion.json").write_bytes(self.completion_raw)
+
+    def test_profile_marker_oracle_and_resources_are_bound_with_legacy_tiny_readback(self):
+        request = copy.deepcopy(self.request)
+        profile = fixture.fixture_profile("lifecycle-v1")
+        request["resources"] = profile["resources"]
+        job = self.layout.root / request["job_id"]
+        layout = SimpleNamespace(root=job / "state")
+        binding = {"fixture_profile_id": "lifecycle-v1", "fixture_profile_sha256": fixture.fixture_profile_digest("lifecycle-v1")}
+        marker = {"schema": "research_core.retained_rebuild_fixture_creation.v1", "job_id": request["job_id"],
+            "release_sha": request["software"]["release_sha"], "native_sha256": request["software"]["native_sha256"],
+            "purpose": "fixed lifecycle rehearsal only", "automatic_cleanup": False, **binding}
+        oracle = {"schema": fixture.ORACLE_SCHEMA, "job_id": request["job_id"],
+            "source_cut": request["source"]["project_commit"], "mission_id": fixture.MISSION,
+            "context_id": fixture.CONTEXT, **binding}
+
+        def admit(selected_request, selected_marker, selected_oracle):
+            with patch.object(consumer, "_read_record", side_effect=[(selected_marker, "b" * 64), (selected_oracle, "c" * 64)]), \
+                    patch.object(consumer.fixture, "_prepared_source", return_value={}), \
+                    patch.object(consumer.fixture, "_admitted_filesystem"):
+                return consumer._admit_fixture(selected_request, layout)
+
+        self.assertEqual(admit(request, marker, oracle), (oracle, "c" * 64))
+        legacy_marker = {key: value for key, value in marker.items() if key not in binding}
+        legacy_oracle = {key: value for key, value in oracle.items() if key not in binding}
+        legacy_request = {**request, "resources": fixture.fixture_profile("tiny-v1")["resources"]}
+        self.assertEqual(admit(legacy_request, legacy_marker, legacy_oracle), (legacy_oracle, "c" * 64))
+        for changed in ({**marker, "fixture_profile_sha256": "0" * 64},
+                {**marker, "fixture_profile_id": "foreign-v1"},
+                {key: value for key, value in marker.items() if key != "fixture_profile_id"},
+                {key: value for key, value in marker.items() if key != "fixture_profile_sha256"}):
+            with self.subTest(marker=changed), self.assertRaises(ValueError):
+                admit(request, changed, oracle)
+        for changed in ({**oracle, "fixture_profile_sha256": "0" * 64},
+                {**oracle, "fixture_profile_id": "tiny-v1"}, legacy_oracle,
+                {key: value for key, value in oracle.items() if key != "fixture_profile_id"},
+                {key: value for key, value in oracle.items() if key != "fixture_profile_sha256"}):
+            with self.subTest(oracle=changed), self.assertRaises(ValueError):
+                admit(request, marker, changed)
+        with self.assertRaises(ValueError):
+            admit({**request, "resources": {**request["resources"], "workers": 3}}, marker, oracle)
+        # Launch eligibility does not forbid inspecting a correctly retained
+        # historical profile after the creator admission policy changes.
+        scale = "breadth-small-v1"
+        scale_binding = {"fixture_profile_id": scale, "fixture_profile_sha256": fixture.fixture_profile_digest(scale)}
+        self.assertEqual(admit({**request, "resources": fixture.fixture_profile(scale)["resources"]},
+            {**marker, **scale_binding}, {**oracle, **scale_binding})[0], {**oracle, **scale_binding})
 
     def result(self, status="complete"):
         return {"schema": RESULT_SCHEMA, "job_id": self.request["job_id"], "attempt_id": self.attempt,
