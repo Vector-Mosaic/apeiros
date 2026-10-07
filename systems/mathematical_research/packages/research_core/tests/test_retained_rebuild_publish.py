@@ -1,0 +1,66 @@
+"""Exact build-table retirement guards; not native construction qualification."""
+
+from pathlib import Path
+import sqlite3
+import tempfile
+from types import SimpleNamespace
+import unittest
+
+from research_core.retained_rebuild_job import RetainedJob, StopControl, StopRequested
+from research_core.retained_rebuild_publish import CONSTRUCTION_TABLES, PublicationStage
+from test_retained_rebuild_job import request_fixture
+
+
+class RetainedPublicationTests(unittest.TestCase):
+    def test_only_exact_auxiliary_rows_retire_with_durable_cursor_and_science_unchanged(self):
+        with tempfile.TemporaryDirectory(prefix="rh-publication-") as temporary:
+            root = Path(temporary).resolve()
+            connection = sqlite3.connect(root / "target.sqlite", isolation_level=None)
+            self.addCleanup(connection.close)
+            connection.execute("BEGIN")
+            request = request_fixture()
+            RetainedJob.initialize(connection, request)
+            connection.execute("CREATE TABLE scientific_rows(id INTEGER PRIMARY KEY, value TEXT)")
+            connection.execute("INSERT INTO scientific_rows VALUES(1,'unchanged')")
+            connection.execute("CREATE TABLE rhx_bulk_work(scope BLOB,key BLOB,value BLOB,PRIMARY KEY(scope,key)) WITHOUT ROWID")
+            connection.executemany("INSERT INTO rhx_bulk_work VALUES(?,?,?)", [(b"s", index.to_bytes(4, "big"), b"x") for index in range(300)])
+            connection.execute("COMMIT")
+            job = RetainedJob(connection, request, job_root=root, attempt_id="b" * 32, action="build", stop=StopControl())
+            descriptor = {"contract_version": 1, "prototype": "rhx-index-v1", "projection_profile_digest": request["software"]["projection_digest"],
+                          "generation": 1, "root_digest": "c" * 64}
+            layout = SimpleNamespace(require_disk_headroom=lambda request: None)
+            publication = PublicationStage(job, layout, None, descriptor)
+            self.assertFalse(publication.step())
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM rhx_bulk_work").fetchone()[0], 44)
+            self.assertEqual(job.state["components"]["closure"]["retired_rows"], 256)
+            self.assertEqual(job.state["components"]["closure"]["table"], 0)
+            self.assertFalse(publication.step())
+            self.assertIsNone(connection.execute("SELECT 1 FROM sqlite_master WHERE name='rhx_bulk_work'").fetchone())
+            self.assertEqual(job.state["components"]["closure"]["table"], 1)
+            self.assertEqual(connection.execute("SELECT value FROM scientific_rows").fetchone()[0], "unchanged")
+            self.assertNotIn("rhx_index_pages", CONSTRUCTION_TABLES)
+            self.assertNotIn("rhx_rebuild_job", CONSTRUCTION_TABLES)
+            self.assertNotIn("sqlite_sequence", CONSTRUCTION_TABLES)
+            self.assertFalse(job.state["built"])
+            job.stop.request()
+            with self.assertRaises(StopRequested):
+                publication.step()
+            self.assertEqual(job.state["components"]["closure"]["table"], 1)
+
+    def test_completed_descriptor_is_persisted_before_any_auxiliary_retirement(self):
+        with tempfile.TemporaryDirectory(prefix="rh-publication-") as temporary:
+            root = Path(temporary).resolve()
+            connection = sqlite3.connect(root / "target.sqlite", isolation_level=None)
+            self.addCleanup(connection.close)
+            request = request_fixture()
+            connection.execute("BEGIN")
+            RetainedJob.initialize(connection, request)
+            connection.execute("COMMIT")
+            job = RetainedJob(connection, request, job_root=root, attempt_id="d" * 32, action="build", stop=StopControl())
+            descriptor = {"contract_version": 1, "prototype": "rhx-index-v1", "projection_profile_digest": request["software"]["projection_digest"],
+                          "generation": 1, "root_digest": "e" * 64}
+            PublicationStage(job, None, None, descriptor)
+            reopened = RetainedJob(connection, request, job_root=root, attempt_id="f" * 32, action="resume", stop=StopControl())
+            resumed = PublicationStage(reopened, None, None)
+            self.assertEqual(resumed.job.state["components"]["closure"]["descriptor"], descriptor)
+            self.assertFalse(reopened.state["built"])

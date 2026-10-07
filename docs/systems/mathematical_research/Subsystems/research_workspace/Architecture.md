@@ -74,6 +74,120 @@ Campaign v4 and Card 11 remain historical provenance only. The direct Mission
 route is the sole current coordinator in local source; no historical
 coordinator may run alongside it or serve as fallback.
 
+## Retained native bulk construction
+
+The accepted October 7 experimental target retains compact current/head indexes,
+immutable qualified source/position blocks and efficient current-at-cut history.
+Its historical leaf records replace repeated full references with compact IDs
+backed by authenticated dictionaries. Full scientific identities and hashes
+remain intact; IDs are internal physical references, never new research identity
+or authorization. The proposed fixed leaf payload is 40 rather than 88 bytes,
+before dictionaries and page overhead. This arithmetic is not a measured
+whole-database saving or selection of a production winner.
+
+Use an explicit format/profile with matching native readers, online writers,
+bulk construction and independent validators. Preserve canonical key ordering
+independently of ID allocation, stable non-reused IDs, exact typed targets and
+failure on missing, wrong-kind or unauthenticated references. Normal scientific
+saves remain atomic source/index/result transactions. Bulk-built output must
+support subsequent ordinary writes, not only read-only demonstrations.
+
+The compatible Core opening path belongs to the runtime release. A new process
+must reopen a retained result without the builder, monkeypatches or test-local
+initialization. The scientific tools keep their semantic identities, permissions,
+source references and current/held-cut meaning. Agents do not need dictionary
+numbers. Any genuine agent-visible change requires corresponding tool/help and
+instruction delivery plus representative tool-use qualification before deployment.
+Backup, restore, observers and other affected consumers are included in actual
+format compatibility; a benchmark alone does not qualify them.
+
+### Construction is a separate algorithm and operation
+
+The builder constructs from a complete immutable, authenticated live-Mission
+snapshot captured immediately before the eventual full rebuild, after tooling,
+recovery and representative scaling qualification. Preserve the database, committed
+external content, exact cut/root/authority, history/schema binding and capture
+time through the existing backup owner. Hold the completed input without keeping
+a production pending-backup claim open throughout construction or obstructing
+ordinary protected backup rotation. A stale previous corpus is not the input for
+the next full rebuild. Existing frozen evidence remains protected.
+
+The staged algorithm is:
+
+1. Authenticate and extract source records and actual historical selection events
+   in bounded resumable streams, preserving scientific bytes and journal meanings.
+2. Prepare qualified blocks, lexical data, positions and sorted runs once using
+   persistent native workers. Share immutable work, reuse prepared statements and
+   use bounded binary batches rather than per-page cross-language calls. Stream
+   oversized fields/groups without adding scientific-content limits; preserve
+   casefold positions and cross-chunk short grams.
+3. Derive head and membership intervals from actual selection history, not retained
+   revision order. Coalesce only continuous unchanged membership. Preserve gaps,
+   withdrawals, reintroductions, scope variants and still-open intervals.
+4. Pack ordinary maps bottom-up from sorted streams. Construct temporal pages with
+   a dedicated offline lifetime sweep and then their parent levels/root-at-cut
+   selection. Preserve density, routing, exact child lifetime coverage and efficient
+   held-cut lookup. This is not repeated ordinary Store updates or a scan through
+   all retired matches. Checkpoint partial-cut construction without publishing an
+   incomplete scientific view.
+5. Complete hashing, directories, reference accounting and writeback as observable
+   bounded stages. A small final publication marks the retained artifact
+   **construction complete; independent qualification pending** and stops there.
+
+Do not copy obsolete physical indexes merely to delete them later. Determine their
+actual scientific, historical-reader, hook/Capture, audit and recovery dependencies
+before excluding them. Retain required history and evidence; an original snapshot
+alone is not a substitute for required interpretation in the resulting database.
+
+### Resources, progress and recovery
+
+The existing `staging.example.invalid` is dedicated to this work. Use all useful CPU, memory
+and I/O with no competing job or artificial fair-share reservation. Preserve only
+necessary OS/control/checkpoint/recovery headroom. One aggregate memory and worker
+budget, bounded queues and spillable sorting/frontiers prevent oversubscription,
+swap thrashing and unbounded memory. Ordered assembly may remain; improve its
+algorithm rather than add idle workers. Account simultaneously for input, output,
+merge inputs/output, workspace, transaction logs and safe-stop reserve. Later
+qualification and comparison have their own capacity admission.
+
+Durable work and its authoritative resume cursor are committed together. SQLite
+output/cursor share one transaction; external catalogs are reconstructible, not
+claims of cross-database atomicity. Immutable file contents and directory entries
+are durable before a manifest references them. Bind checkpoints to source,
+software, native binary, format, projection and algorithm parameters. Reject
+incompatible resumes rather than silently reset. A changed binary needs proven
+checkpoint compatibility. Progress logs are observations, not recovery state.
+
+[Private operational or separate-project material omitted.]
+
+### Independent qualification and later use
+
+Construction, independent qualification, comparison and production transition have
+separate invocation, result and retention boundaries. Qualification reads the sealed
+target with its own resumable workspace and independently derives expectations
+from authenticated source/journals, supplemented by literal source-authored
+timelines. Do not mistake a shared history derivation for a fully independent oracle.
+The later comparison uses writable derivatives of the retained qualified target
+and the same fresh snapshot under the existing engine. Neither consumes the sole
+recovery coverage of the new build. No automatic next operation or deletion follows
+success, failure or interruption; accepted backup rotation remains distinct from
+discarding expensive computed output.
+
+Measure scaling using cost-bearing source/field expansion, selection changes,
+intervals, sort passes, page epochs and skew. Estimate the complete critical path
+and peak resources from representative staging evidence before launch; input bytes
+and tiny fixtures alone do not establish practical completion. The repository's
+[duration-first and recovery requirements](../../../../instructions/practice/verifying_work.md#estimate-duration-first-and-qualify-jobs-over-one-hour)
+apply to construction and later substantial operations separately.
+
+Fresh input does not provide live catch-up. Deployment remains a later,
+conditionally authorized decision requiring a demonstrated whole-save improvement,
+actual runtime/tool integration, protected rollback-compatible recovery and a
+qualified transition for subsequent live changes. No full rebuild, production
+capture or deployment follows merely from this accepted design. Implementation
+and qualification are in progress; no new-format readiness or measured speedup is
+established by this architecture section.
+
 ## Ownership
 
 ### Mathematical Research

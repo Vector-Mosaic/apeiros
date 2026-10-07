@@ -1,0 +1,408 @@
+"""Closed, content-free public contract for retained workspace rebuilds.
+
+The request binds a frozen input and implementation.  It does not authorize a
+production capture, activation, or deletion.  Capabilities describe source
+mechanisms, not tested readiness; staging admission owns qualification evidence.
+The owning component database is its checkpoint authority. JSON files and the
+target's summaries of separate extraction/verification work are reconstructible
+readback and never authorize skipping work.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from typing import Any, Mapping
+
+from .json_support import canonical_json_bytes, loads_strict_json_object
+
+REQUEST_SCHEMA = "research_core.retained_rebuild_request.v1"
+CAPABILITY_SCHEMA = "research_core.retained_rebuild_capability.v1"
+PROGRESS_SCHEMA = "research_core.retained_rebuild_progress.v1"
+RESULT_SCHEMA = "research_core.retained_rebuild_result.v1"
+COMPLETION_SCHEMA = "research_core.retained_rebuild_completion.v1"
+CONTRACT_VERSION = 1
+RECOVERY_VERSION = 1
+MAX_REQUEST_BYTES = 32 * 1024
+MAX_PROGRESS_BYTES = 32 * 1024
+MAX_RESULT_BYTES = 32 * 1024
+MAX_COMPLETION_BYTES = 64 * 1024
+ACTIONS = ("build", "resume", "seal", "qualify")
+PHASES = (
+    "input_verification", "source_copy", "cas_copy", "authentication", "source_extraction", "preparation", "ordinary_build",
+    "temporal_build", "closure", "built", "sealed", "qualification", "qualified",
+)
+WORK_UNITS = ("bytes", "journal_rows", "source_rows", "field_bytes", "prepared_chunks", "authentication_units",
+              "ordinary_pages", "temporal_records", "closure_rows", "verification_rows", "unknown",
+              "consumed_source_projections", "authenticated_journal_rows", "derived_selection_spans",
+              "compared_relation_rows", "compared_content_items", "observed_timeline_rows", "compared_intervals",
+              "checked_graph_objects", "checked_temporal_edges", "checked_inventory_pages", "checked_inventory_blobs",
+              "compared_scientific_cells", "hashed_cas_files", "compared_fence_bytes", "observed_cas_files",
+              "qualified_artifacts", "authenticated_source_units", "replayed_capture_units",
+              "rechecked_cas_objects", "consumed_cas_inventory_records", "consumed_fence_digests")
+STAGES = PHASES + (
+    "source_journal", "source_authentication", "capture_replay", "source_projection", "field_preparation",
+    "preparation_receipts", "preparation_catalog", "preparation_outputs", "preparation_fields",
+    "field_build", "json_build", "source_index", "selectors", "selection_lifetimes", "lifetimes",
+    "facts", "endpoint", "temporal_union", "retained_union", "retained_events", "candidate_discovery",
+    "dictionary_owner", "dictionary_target", "dictionary_term", "ordinary_pages", "candidate_resolution",
+    "temporal_pages", "references", "native_manifest", "build_cleanup", "publication",
+    "seal_checkpoint", "seal_protection", "verify_input", "verify_derive", "verify_relation",
+    "verify_content", "verify_timeline", "verify_graph", "verify_preservation", "verify_cas",
+    "field_text", "field_grams", "run_normalization", "run_merge", "run_feed",
+    "temporal_leaves", "temporal_events", "temporal_directory", "temporal_roots",
+    "verify_input_journals", "verify_input_authentication", "verify_input_captures", "verify_input_fields",
+    "verify_timeline_terms", "verify_timeline_targets", "verify_timeline_fragments", "verify_timeline_compare",
+    "verify_graph_walk", "verify_graph_coverage", "verify_graph_pages", "verify_graph_blobs",
+    "verify_cas_inventory", "verify_cas_hash", "verify_cas_fence",
+    "verify_cas_closure", "verify_cas_expectations", "verify_cas_directives",
+)
+STATUSES = ("active", "stopping", "stopped", "failed", "complete")
+NATIVE_LIBRARY_ENV = "RH_NATIVE_INDEX_LIBRARY"
+NATIVE_SHA256_ENV = "RH_NATIVE_INDEX_SHA256"
+_HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+_HEX40 = re.compile(r"[0-9a-f]{40}\Z")
+_ID = re.compile(r"[0-9a-f]{32}\Z")
+_SYMBOL = re.compile(r"[a-z][a-z0-9_.-]{0,95}\Z")
+_SQL_CAUSE = re.compile(
+    r"native SQLite (prepare|reset|clear_bindings|bind|step): "
+    r"code=([0-9]{1,10}) extended=([0-9]{1,10}) query=([0-9a-f]{64})"
+)
+_TYPE = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,159}\Z")
+_FRAME_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,127}\Z")
+FAILURE_REASONS = (
+    "unknown", "invalid_format", "invalid_checksum", "binding_mismatch", "invalid_cursor",
+    "unsupported_operation", "resource_budget", "invalid_source", "sqlite_error", "internal_error",
+)
+FAILURE_OPERATIONS = (
+    "unknown", "request_validate", "retained_checkpoint", "retained_input", "run_publish", "run_read",
+    "frame_decode", "configure", "bulk_control", "bulk_prepare", "bulk_construct", "rebuild_reduce",
+    "sha256_step", "read", "apply_delta", "finalize", "abort", "audit_graph", "temporal_guard",
+    "import", "statistics", "save_content", "rebuild_manifest",
+)
+_NATIVE_CAUSE = re.compile(r"\Anative operation=([a-z_]+) reason=([a-z_]+)(?:;|\Z)")
+
+
+class RebuildContractError(ValueError):
+    """An unrecognized or incompatible closed contract, never input contents."""
+
+    def __init__(self, message: str, *, reason: str = "unknown", operation: str = "unknown") -> None:
+        super().__init__(message)
+        self.rebuild_reason = reason if reason in FAILURE_REASONS else "unknown"
+        self.rebuild_operation = operation if operation in FAILURE_OPERATIONS else "unknown"
+
+
+def _object(value: Any, keys: tuple[str, ...], label: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping) or set(value) != set(keys):
+        raise RebuildContractError(f"invalid {label} fields")
+    return value
+
+
+def _text(value: Any, maximum: int, label: str) -> str:
+    if (not isinstance(value, str) or not value or len(value) > maximum
+            or any(ord(char) < 32 for char in value)):
+        raise RebuildContractError(f"invalid {label}")
+    return value
+
+
+def _hex(value: Any, pattern: re.Pattern[str], label: str) -> str:
+    if not isinstance(value, str) or pattern.fullmatch(value) is None:
+        raise RebuildContractError(f"invalid {label}")
+    return value
+
+
+def _natural(value: Any, label: str, *, positive: bool = False) -> int:
+    # Runtime counters/limits only. Scientific integers are not narrowed here.
+    if type(value) is not int or value < int(positive) or value > (1 << 63) - 1:
+        raise RebuildContractError(f"invalid {label}")
+    return value
+
+
+def validate_id(value: Any, label: str = "job identity") -> str:
+    return _hex(value, _ID, label)
+
+
+def validate_request(value: Any) -> dict[str, Any]:
+    request = _object(value, ("schema", "job_id", "source", "software", "resources"), "request")
+    if request["schema"] != REQUEST_SCHEMA:
+        raise RebuildContractError("unsupported request schema")
+    validate_id(request["job_id"])
+    source = _object(request["source"], (
+        "backup_root", "manifest_sha256", "database_sha256", "project_id",
+        "project_commit", "root_digest", "transition_head_digest",
+        "canonical_authority_digest", "captured_at",
+    ), "source")
+    _text(source["backup_root"], 4096, "backup root")
+    _text(source["project_id"], 256, "project identity")
+    _text(source["captured_at"], 64, "capture timestamp")
+    if type(source["project_commit"]) is not int or source["project_commit"] < 0:
+        raise RebuildContractError("invalid source commit")
+    for name in ("manifest_sha256", "database_sha256", "root_digest", "canonical_authority_digest"):
+        _hex(source[name], _HEX64, name)
+    if source["transition_head_digest"] is not None:
+        _hex(source["transition_head_digest"], _HEX64, "transition head")
+    software = _object(request["software"], (
+        "release_sha", "native_sha256", "format_id", "projection_digest", "algorithm_id", "filesystem_capability_sha256",
+    ), "software")
+    _hex(software["release_sha"], _HEX40, "release identity")
+    for name in ("native_sha256", "projection_digest", "filesystem_capability_sha256"):
+        _hex(software[name], _HEX64, name)
+    for name in ("format_id", "algorithm_id"):
+        _hex(software[name], _SYMBOL, name)
+    resources = _object(request["resources"], (
+        "workers", "memory_bytes", "disk_reserve_bytes", "unit_target_ms",
+        "stop_timeout_seconds",
+    ), "resources")
+    for name in resources:
+        _natural(resources[name], name, positive=name != "disk_reserve_bytes")
+    # These are agreed execution-unit targets, not limits on scientific inputs.
+    if resources["unit_target_ms"] > 30_000 or resources["stop_timeout_seconds"] > 60:
+        raise RebuildContractError("rebuild recovery target exceeds selected design")
+    encoded = canonical_json_bytes(request)
+    if len(encoded) > MAX_REQUEST_BYTES:
+        raise RebuildContractError("request envelope too large")
+    return dict(loads_strict_json_object(encoded))
+
+
+def request_digest(request: Mapping[str, Any]) -> str:
+    return hashlib.sha256(canonical_json_bytes(validate_request(request))).hexdigest()
+
+
+def _safe_cause(error: BaseException) -> dict[str, Any]:
+    """Static repo code identity only: no filename, source line text or locals."""
+    kind = type(error)
+    module = kind.__module__
+    name = f"{module}.{kind.__name__}"
+    if (not (module in {"builtins", "sqlite3"} or module.startswith("research_core."))
+            or _TYPE.fullmatch(name) is None):
+        name = "unknown.Exception"
+    reason = getattr(error, "rebuild_reason", "unknown")
+    operation = getattr(error, "rebuild_operation", "unknown")
+    number = getattr(error, "errno", None)
+    frames = []
+    trace = error.__traceback__
+    for _ in range(64):
+        if trace is None:
+            break
+        frame = trace.tb_frame
+        owner = frame.f_globals.get("__name__", "")
+        function = frame.f_code.co_name
+        if (isinstance(owner, str) and owner.startswith("research_core.")
+                and _FRAME_NAME.fullmatch(owner) is not None
+                and _FRAME_NAME.fullmatch(function) is not None):
+            frames.append({"module": owner, "function": function, "line": trace.tb_lineno})
+            frames = frames[-8:]
+        trace = trace.tb_next
+    return {"type": name, "errno": number if type(number) is int and 0 <= number < 2**31 else None,
+            "reason": reason if reason in FAILURE_REASONS else "unknown",
+            "operation": operation if operation in FAILURE_OPERATIONS else "unknown", "frames": frames}
+
+
+def safe_failure(error: BaseException) -> dict[str, Any]:
+    """Bounded typed causes/locations, never arbitrary messages or bindings."""
+    result: dict[str, Any] = {
+        "category": "operation_error", "sqlite_code": None,
+        "sqlite_extended_code": None, "statement_sha256": None,
+        "native_action": None, "causes": [],
+    }
+    current: BaseException | None = error
+    seen: set[int] = set()
+    for _ in range(8):
+        if current is None or id(current) in seen:
+            break
+        seen.add(id(current))
+        try:
+            cause = _safe_cause(current)
+        except Exception:
+            cause = {"type": "unknown.Exception", "errno": None, "reason": "unknown", "operation": "unknown", "frames": []}
+        try:
+            rendered = str(current)
+            match = _SQL_CAUSE.search(rendered)
+            native = _NATIVE_CAUSE.match(rendered)
+        except Exception:
+            match = native = None
+        if native is not None:
+            if native[1] in FAILURE_OPERATIONS:
+                cause["operation"] = native[1]
+            if native[2] in FAILURE_REASONS:
+                cause["reason"] = native[2]
+        result["causes"].append(cause)
+        if match is not None:
+            result.update(category="native_sqlite_error", native_action=match[1],
+                          sqlite_code=int(match[2]), sqlite_extended_code=int(match[3]),
+                          statement_sha256=match[4])
+            cause["reason"] = "sqlite_error"
+        try:
+            code = getattr(current, "sqlite_errorcode", None)
+        except Exception:
+            code = None
+        if match is None and type(code) is int and code >= 0 and result["sqlite_code"] is None:
+            result.update(category="sqlite_error", sqlite_code=code & 255,
+                          sqlite_extended_code=code)
+        elif isinstance(current, RebuildContractError) and result["category"] == "operation_error":
+            result["category"] = "contract_error"
+        elif isinstance(current, OSError) and result["category"] == "operation_error":
+            result["category"] = "io_error"
+        current = current.__cause__ or current.__context__
+    return result
+
+
+def validate_completion(value: Any) -> dict[str, Any]:
+    """A closed build identity, not an independent qualification certificate."""
+    row = _object(value, (
+        "schema", "job_id", "request_sha256", "source_manifest_sha256",
+        "source_database_sha256", "source_commit", "target_commit",
+        "release_sha", "native_sha256", "format_id", "projection_digest",
+        "index_descriptor_sha256", "index_root_digest", "database_relative_path",
+    ), "completion")
+    if row["schema"] != COMPLETION_SCHEMA or row["database_relative_path"] != "workspace/workspace.sqlite3":
+        raise RebuildContractError("invalid completion schema or artifact path")
+    validate_id(row["job_id"])
+    for name in ("request_sha256", "source_manifest_sha256", "source_database_sha256",
+                 "native_sha256", "projection_digest", "index_descriptor_sha256", "index_root_digest"):
+        _hex(row[name], _HEX64, name)
+    _hex(row["release_sha"], _HEX40, "completion release")
+    _hex(row["format_id"], _SYMBOL, "completion format")
+    for name in ("source_commit", "target_commit"):
+        if type(row[name]) is not int or row[name] < 0:
+            raise RebuildContractError("invalid completion cut")
+    if row["target_commit"] != row["source_commit"] + 1:
+        raise RebuildContractError("completion introduction cut differs")
+    if len(canonical_json_bytes(row)) > MAX_COMPLETION_BYTES:
+        raise RebuildContractError("completion envelope too large")
+    return dict(row)
+
+
+def _identity(value: Mapping[str, Any]) -> None:
+    validate_id(value["job_id"])
+    validate_id(value["attempt_id"], "attempt identity")
+    _hex(value["request_sha256"], _HEX64, "request digest")
+    if value["action"] not in ACTIONS:
+        raise RebuildContractError("invalid rebuild action")
+
+
+def _checkpoint(value: Any) -> None:
+    row = _object(value, ("owner", "sequence", "phase", "completed_units", "completed_bytes", "verified"), "checkpoint")
+    if row["owner"] not in ("target", "extraction", "verification"):
+        raise RebuildContractError("invalid checkpoint owner")
+    if type(row["verified"]) is not bool:
+        raise RebuildContractError("invalid checkpoint certainty")
+    if row["phase"] not in PHASES:
+        raise RebuildContractError("invalid checkpoint phase")
+    for name in ("sequence", "completed_units", "completed_bytes"):
+        if name == "completed_bytes" and row[name] is None and row["owner"] != "target":
+            continue
+        _natural(row[name], name)
+
+
+def _failure(value: Any) -> None:
+    if value is None:
+        return
+    row = _object(value, ("category", "sqlite_code", "sqlite_extended_code",
+                          "statement_sha256", "native_action", "causes"), "failure")
+    if row["category"] not in ("operation_error", "native_sqlite_error", "sqlite_error",
+                                "contract_error", "io_error"):
+        raise RebuildContractError("invalid failure category")
+    for name in ("sqlite_code", "sqlite_extended_code"):
+        if row[name] is not None:
+            _natural(row[name], name)
+    if row["statement_sha256"] is not None:
+        _hex(row["statement_sha256"], _HEX64, "statement identity")
+    if row["native_action"] not in (None, "prepare", "reset", "clear_bindings", "bind", "step"):
+        raise RebuildContractError("invalid native action")
+    if not isinstance(row["causes"], list) or not 1 <= len(row["causes"]) <= 8:
+        raise RebuildContractError("invalid failure cause count")
+    for cause in row["causes"]:
+        cause = _object(cause, ("type", "errno", "reason", "operation", "frames"), "failure cause")
+        _hex(cause["type"], _TYPE, "failure type")
+        if cause["errno"] is not None:
+            _natural(cause["errno"], "failure errno")
+        if cause["reason"] not in FAILURE_REASONS or cause["operation"] not in FAILURE_OPERATIONS:
+            raise RebuildContractError("invalid typed failure reason")
+        if not isinstance(cause["frames"], list) or len(cause["frames"]) > 8:
+            raise RebuildContractError("invalid failure frame count")
+        for frame in cause["frames"]:
+            frame = _object(frame, ("module", "function", "line"), "failure frame")
+            _hex(frame["module"], _FRAME_NAME, "frame module")
+            _hex(frame["function"], _FRAME_NAME, "frame function")
+            if not frame["module"].startswith("research_core."):
+                raise RebuildContractError("failure frame outside owned source")
+            _natural(frame["line"], "frame line", positive=True)
+
+
+def validate_progress(value: Any) -> dict[str, Any]:
+    row = _object(value, (
+        "schema", "job_id", "attempt_id", "request_sha256", "action", "status",
+        "phase", "stage", "observation_sequence", "observed_unix_ns", "meaningful_unix_ns",
+        "checkpoint", "work", "recovery", "diagnostics_complete", "failure",
+    ), "progress")
+    if row["schema"] != PROGRESS_SCHEMA or row["status"] not in STATUSES or row["phase"] not in PHASES:
+        raise RebuildContractError("invalid progress state")
+    if row["stage"] not in STAGES:
+        raise RebuildContractError("invalid progress stage")
+    _identity(row)
+    _checkpoint(row["checkpoint"])
+    for name in ("observation_sequence", "observed_unix_ns", "meaningful_unix_ns"):
+        _natural(row[name], name)
+    work = _object(row["work"], ("unit", "completed_units", "total_units", "pending_units",
+                                  "read_bytes", "written_bytes"), "work")
+    if work["unit"] not in WORK_UNITS:
+        raise RebuildContractError("invalid work unit")
+    for name in work:
+        if name == "unit":
+            continue
+        if work[name] is None and name in ("total_units", "pending_units", "read_bytes", "written_bytes"):
+            continue
+        _natural(work[name], name)
+    if work["total_units"] is not None and work["completed_units"] > work["total_units"]:
+        raise RebuildContractError("completed work exceeds known total")
+    recovery = _object(row["recovery"], ("replay_units", "unit_target_ms", "stop_timeout_seconds"), "recovery")
+    for name in recovery:
+        if name == "replay_units" and recovery[name] is None:
+            continue
+        _natural(recovery[name], name)
+    if type(row["diagnostics_complete"]) is not bool:
+        raise RebuildContractError("invalid diagnostic completeness")
+    _failure(row["failure"])
+    if (row["status"] == "failed") != (row["failure"] is not None):
+        raise RebuildContractError("failure does not match progress status")
+    if len(canonical_json_bytes(row)) > MAX_PROGRESS_BYTES:
+        raise RebuildContractError("progress envelope too large")
+    return dict(row)
+
+
+def validate_result(value: Any) -> dict[str, Any]:
+    row = _object(value, (
+        "schema", "job_id", "attempt_id", "request_sha256", "action", "status",
+        "checkpoint", "built", "sealed", "qualified", "completion_sha256", "qualification_sha256",
+        "diagnostics_complete", "failure",
+    ), "result")
+    if row["schema"] != RESULT_SCHEMA or row["status"] not in ("complete", "stopped", "failed"):
+        raise RebuildContractError("invalid result status")
+    _identity(row)
+    _checkpoint(row["checkpoint"])
+    for name in ("built", "sealed", "qualified", "diagnostics_complete"):
+        if type(row[name]) is not bool:
+            raise RebuildContractError("invalid result flag")
+    if row["sealed"] and not row["built"] or row["qualified"] and not row["sealed"]:
+        raise RebuildContractError("invalid result closure")
+    if row["completion_sha256"] is not None:
+        _hex(row["completion_sha256"], _HEX64, "completion digest")
+    if row["built"] != (row["completion_sha256"] is not None):
+        raise RebuildContractError("built result lacks completion binding")
+    if row["qualification_sha256"] is not None:
+        _hex(row["qualification_sha256"], _HEX64, "qualification digest")
+    if row["qualified"] != (row["qualification_sha256"] is not None):
+        raise RebuildContractError("qualified result lacks independent closure binding")
+    _failure(row["failure"])
+    if (row["status"] == "failed") != (row["failure"] is not None):
+        raise RebuildContractError("failure does not match result status")
+    if row["status"] == "complete":
+        if not row["checkpoint"]["verified"]:
+            raise RebuildContractError("completion lacks verified durable state")
+        required = {"build": "built", "resume": "built", "seal": "sealed", "qualify": "qualified"}
+        if not row[required[row["action"]]]:
+            raise RebuildContractError("action complete without its closure")
+    if len(canonical_json_bytes(row)) > MAX_RESULT_BYTES:
+        raise RebuildContractError("result envelope too large")
+    return dict(row)

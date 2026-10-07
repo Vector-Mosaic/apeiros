@@ -89,6 +89,20 @@ class RustIndexEnginePrototypeTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(output).hexdigest(), digest)
         return json.loads(output)
 
+    def _read_audit_content(self, index, source, kind, *, field=None):
+        # Deliberately tiny fixture-only assembly. Production verification uses
+        # durable cursors and compares these bounded pages without reassembly.
+        rows, after = [], None
+        while True:
+            page = index.audit_content(source, kind, field=field, after=after, limit_bytes=17)
+            rows.extend(page["items"])
+            if not page["has_more"]:
+                self.assertIsNone(page["next_after"])
+                return rows
+            self.assertTrue(page["items"])
+            self.assertNotEqual(page["next_after"], after)
+            after = page["next_after"]
+
     def _audit_contract_and_corruption(self):
         with tempfile.TemporaryDirectory(prefix="rhx-audit-") as directory:
             connection, bridge = self._connection(Path(directory) / "fixture.sqlite3")
@@ -161,7 +175,12 @@ class RustIndexEnginePrototypeTests(unittest.TestCase):
                 block = self._read_audit_blob(index, binding["source"])
                 metadata = source_envelope(source)
                 metadata.pop("document"); metadata.pop("fields"); metadata["variant"] = key[2]
-                self.assertEqual(block["metadata"], metadata)
+                metadata_rows = self._read_audit_content(index, binding["source"], "metadata")
+                metadata_bytes = bytearray()
+                for row in metadata_rows:
+                    self.assertEqual(row["offset"], len(metadata_bytes))
+                    metadata_bytes.extend(bytes.fromhex(row["body_hex"]))
+                self.assertEqual(json.loads(metadata_bytes), metadata)
                 for scope, block_name in (("retained_history", "ordinary_retained"), ("current_at_cut", "ordinary_current")):
                     ordinary = {}
                     for directory_key, posting in source_descriptor_entries(source, scope):
@@ -169,19 +188,34 @@ class RustIndexEnginePrototypeTests(unittest.TestCase):
                             "root" if "root" in source.fields else sorted(source.fields)[0])
                         if variant == key[2]:
                             ordinary[(directory_key, posting.key)] = posting.to_mapping()
-                    self.assertEqual({(tuple(directory_key), tuple(posting_key)): value
-                        for directory_key, posting_key, value in block[block_name]}, ordinary)
+                    ordinary_bytes = {}
+                    for row in self._read_audit_content(index, binding["source"], block_name):
+                        key_parts = (tuple(row["directory"]), tuple(row["key"]))
+                        body = ordinary_bytes.setdefault(key_parts, bytearray())
+                        self.assertEqual(row["offset"], len(body))
+                        body.extend(bytes.fromhex(row["body_hex"]))
+                    self.assertEqual({k: json.loads(v) for k, v in ordinary_bytes.items()}, ordinary)
                 self.assertEqual(set(block["fields"]), set(source.fields[key[2]]))
                 for name, digest in block["fields"].items():
                     field = self._read_audit_blob(index, digest)
                     text = source.fields[key[2]][name].casefold()
-                    self.assertEqual(field["text"], text)
-                    self.assertEqual(field["short_grams"], sorted({text[n:n + width]
+                    self.assertEqual(field["type"], "field-v2")
+                    actual_text = ""
+                    for row in self._read_audit_content(index, binding["source"], "text", field=name):
+                        self.assertEqual(row["offset"], len(actual_text.encode("utf-8")))
+                        self.assertEqual(row["scalar_offset"], len(actual_text))
+                        actual_text += bytes.fromhex(row["body_hex"]).decode("utf-8")
+                    self.assertEqual(actual_text, text)
+                    self.assertEqual([r["gram"] for r in self._read_audit_content(
+                        index, binding["source"], "short_grams", field=name)], sorted({text[n:n + width]
                         for width in (1, 2) for n in range(len(text) - width + 1)}))
                     positions = {}
                     for offset in range(len(text) - 2):
                         positions.setdefault(text[offset:offset + 3], []).append(offset)
-                    self.assertEqual(field["positions"], positions)
+                    actual_positions = {}
+                    for row in self._read_audit_content(index, binding["source"], "positions", field=name):
+                        actual_positions.setdefault(row["gram"], []).append(row["position"])
+                    self.assertEqual(actual_positions, positions)
             self.assertEqual(snapshot, {table: connection.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
                 for table in snapshot})
             # These are deliberate disposable corruption injections, not an
@@ -221,7 +255,8 @@ class RustIndexEnginePrototypeTests(unittest.TestCase):
             old, new = _source("unchanged-fields", 1, text), _source("unchanged-fields", 2, text)
             descriptor = self._import(connection, bridge, [old], [old])
             bodies = dict(connection.execute("SELECT digest,body FROM rhx_index_blobs"))
-            fields = {digest: body for digest, body in bodies.items() if json.loads(body)["type"] == "field"}
+            fields = {digest: body for digest, body in bodies.items()
+                if body.startswith(b"{") and json.loads(body)["type"] == "field-v2"}
             self.assertGreater(max(map(len, fields.values())), 16384)
             before = bridge.stats()["counters"]
             connection.execute("BEGIN IMMEDIATE")
@@ -232,7 +267,7 @@ class RustIndexEnginePrototypeTests(unittest.TestCase):
             staged_reused_bytes = sum(len(body) for digest, body in staged.items() if digest in bodies)
             self.assertEqual(staged_reused_bytes, 0)
             self.assertTrue(staged)
-            self.assertTrue(all(json.loads(body)["type"] == "source" for body in staged.values()))
+            self.assertTrue(all(body.startswith(b"{") and json.loads(body)["type"] == "source-v2" for body in staged.values()))
             self.assertTrue(set(fields).issubset(dict(connection.execute("SELECT digest,refs FROM temp.rhx_stage_blob_refs"))))
             staged_bytes = sum(map(len, staged.values()))
             middle = bridge.stats()["counters"]
@@ -424,64 +459,78 @@ class RustIndexEnginePrototypeTests(unittest.TestCase):
             connection, bridge = self._connection(Path(directory) / "fixture.sqlite3")
             connection.execute("CREATE TABLE scientific_records(revision INTEGER PRIMARY KEY)")
             old = _source("stable", 1, "old exact value")
-            descriptor = self._import(connection, bridge, [old], [old])
+            connection.execute("BEGIN IMMEDIATE")
+            bridge.begin_import()
+            # Empty and first-insert scratch lookups must return absence without
+            # stepping again after SQLITE_DONE or replaying a bound statement.
+            empty_descriptor = bridge.import_batch()
+            self.assertEqual(_keys(bridge.index(empty_descriptor)), [])
+            retained_descriptor = bridge.import_batch(retained=[old])
+            self.assertEqual(_keys(bridge.index(retained_descriptor)), [])
+            self.assertEqual(_keys(bridge.index(retained_descriptor), "retained_history"),
+                [("context", "stable", 1)])
+            descriptor = bridge.import_batch(current=[old])
+            self.assertEqual(_keys(bridge.index(descriptor)), [("context", "stable", 1)])
+            bridge.finalize(None, descriptor)
+            connection.execute("COMMIT")
             initial_rows = {table: connection.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
                 for table in ("rhx_index_meta", "rhx_index_pages", "rhx_index_blobs", "rhx_index_blob_refs")}
             connection.execute("INSERT INTO scientific_records VALUES(1)")
             new = _source("stable", 2, "new exact value")
             delta = OwnerContentDelta(removed_current=(old,), added_current=(new,), added_retained=(new,))
-            with patch.object(adapter_module, "source_envelope", wraps=source_envelope) as encode:
-                shared = adapter_module.delta_envelope(delta)
-            self.assertEqual(encode.call_count, 2)
-            self.assertEqual(shared["source_records"], [source_envelope(old), source_envelope(new)])
-            self.assertEqual(shared["scope_actions"], {"removed_current": [0], "removed_retained": [],
-                "added_current": [1], "added_retained": [1]})
-            self.assertFalse(shared["pending_capture_projection"])
-            # Distinct qualified source values are not collapsed by a shared
-            # scientific digest, even when one is an equal immutable clone.
-            equal = replace(new)
             qualified = replace(new, selected_at_commit=3)
-            sources = adapter_module.delta_envelope(OwnerContentDelta(
-                added_current=(new,), added_retained=(equal, qualified)))
-            self.assertEqual(len(sources["source_records"]), 3)
-            self.assertEqual(sources["source_records"][0], sources["source_records"][1])
-            self.assertNotEqual(sources["source_records"][1], sources["source_records"][2])
-            self.assertEqual(sources["scope_actions"]["added_retained"], [1, 2])
+            raw_save = bridge.save_content
             for bad_index in (2, True):
-                changed = json.loads(json.dumps(shared))
-                changed["scope_actions"]["added_current"] = [bad_index]
+                def wrong_index(previous, control, chunk=b""):
+                    if control.get("scope_action") == "added_current":
+                        control = {**control, "source": bad_index}
+                    return raw_save(previous, control, chunk)
                 connection.execute("BEGIN IMMEDIATE")
-                with self.assertRaises(sqlite3.DatabaseError):
-                    bridge._call("rhx_apply_delta", descriptor, changed)
+                with patch.object(bridge, "save_content", side_effect=wrong_index):
+                    with self.assertRaises(sqlite3.DatabaseError):
+                        bridge.index(descriptor).apply_delta(delta, update_lifetime=False)
                 connection.execute("ROLLBACK")
                 bridge.abort()
                 self.assertEqual(initial_rows, {table: connection.execute(
                     f"SELECT * FROM {table} ORDER BY 1").fetchall() for table in initial_rows})
-            duplicated = json.loads(json.dumps(shared))
-            duplicated["scope_actions"]["added_current"] = [1, 1]
-            disagreement = adapter_module.delta_envelope(OwnerContentDelta(
-                removed_current=(old,), added_current=(new,), added_retained=(qualified,)))
-            unreferenced = json.loads(json.dumps(shared))
-            unreferenced["source_records"].append(source_envelope(_source("unused", 1, "not an action")))
-            for invalid in (duplicated, disagreement, unreferenced):
+            duplicated = OwnerContentDelta(removed_current=(old,), added_current=(new, new), added_retained=(new,))
+            disagreement = OwnerContentDelta(removed_current=(old,), added_current=(new,), added_retained=(qualified,))
+            for invalid in (duplicated, disagreement):
                 connection.execute("BEGIN IMMEDIATE")
                 with self.assertRaises(sqlite3.DatabaseError):
-                    bridge._call("rhx_apply_delta", descriptor, invalid)
+                    bridge.index(descriptor).apply_delta(invalid, update_lifetime=False)
                 connection.execute("ROLLBACK")
                 bridge.abort()
                 self.assertEqual(initial_rows, {table: connection.execute(
                     f"SELECT * FROM {table} ORDER BY 1").fetchall() for table in initial_rows})
                 self.assertEqual(_keys(bridge.index(descriptor)), [("context", "stable", 1)])
+            unused = _source("unused", 1, "not an action")
+            unreferenced = OwnerContentDelta(removed_current=(old,), added_current=(new,), added_retained=(new, unused))
+            def leave_unused(previous, control, chunk=b""):
+                if control.get("action") == "scope_action" and control["source"] == 2:
+                    control = {**control, "source": 0}  # harmless old-retained replay; source2 stays unused
+                return raw_save(previous, control, chunk)
+            connection.execute("BEGIN IMMEDIATE")
+            with patch.object(bridge, "save_content", side_effect=leave_unused):
+                with self.assertRaises(sqlite3.DatabaseError):
+                    bridge.index(descriptor).apply_delta(unreferenced, update_lifetime=False)
+            connection.execute("ROLLBACK")
+            bridge.abort()
+            self.assertEqual(initial_rows, {table: connection.execute(
+                f"SELECT * FROM {table} ORDER BY 1").fetchall() for table in initial_rows})
             connection.execute("BEGIN IMMEDIATE")
             connection.execute("INSERT INTO scientific_records VALUES(2)")
             successor = bridge.index(descriptor)
             before_work = bridge.stats()["counters"]
-            successor.apply_delta(delta, update_lifetime=False)
+            with patch.object(bridge, "save_content", wraps=raw_save) as transport:
+                successor.apply_delta(delta, update_lifetime=False)
             after_work = bridge.stats()["counters"]
-            self.assertEqual(after_work.get("qualified_input_records", 0)
-                - before_work.get("qualified_input_records", 0), 2)
-            self.assertGreater(after_work.get("prepared_field_graph_reuses", 0)
-                - before_work.get("prepared_field_graph_reuses", 0), 0)
+            controls = [call.args[1] for call in transport.call_args_list]
+            self.assertEqual([c["source"] for c in controls if c["action"] == "source_begin"], [0, 1])
+            self.assertEqual([(c["scope_action"], c["source"]) for c in controls if c["action"] == "scope_action"],
+                [("removed_current", 0), ("added_current", 1), ("added_retained", 1)])
+            self.assertGreater(after_work.get("blob_body_bytes_reused", 0)
+                - before_work.get("blob_body_bytes_reused", 0), 0)
             self.assertEqual(_keys(bridge.index(descriptor)), [("context", "stable", 1)])
             self.assertEqual(initial_rows, {table: connection.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
                 for table in initial_rows})
@@ -497,16 +546,24 @@ class RustIndexEnginePrototypeTests(unittest.TestCase):
             self.assertEqual(_keys(bridge.index(descriptor)), [("context", "stable", 1)])
             self.assertEqual(initial_rows, {table: connection.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
                 for table in initial_rows})
-            # The retained direct-envelope control enters the SAME native work
-            # graph. Source sharing changes neither physical bytes nor roots.
-            legacy = {name: [source_envelope(source) for source in getattr(delta, name)]
-                for name in ("removed_current", "removed_retained", "added_current", "added_retained")}
-            legacy["pending_capture_projection"] = False
+            # A minimum apply budget changes continuation granularity, not the
+            # scientific result or physical root. There is no second save path.
+            def tiny_steps(previous, control, chunk=b""):
+                if control["action"] == "apply_step":
+                    control = {**control, "budget": 1}
+                return raw_save(previous, control, chunk)
             connection.execute("BEGIN IMMEDIATE")
             connection.execute("INSERT INTO scientific_records VALUES(2)")
-            legacy_descriptor = bridge._call("rhx_apply_delta", descriptor, legacy)
-            bridge.finalize(descriptor, legacy_descriptor)
-            self.assertEqual(legacy_descriptor, shared_descriptor)
+            repeated = bridge.index(descriptor)
+            equal_clone = OwnerContentDelta(removed_current=(old,), added_current=(new,), added_retained=(replace(new),))
+            with patch.object(bridge, "save_content", side_effect=tiny_steps) as transport:
+                repeated.apply_delta(equal_clone, update_lifetime=False)
+            headers = [call.args[1]["native_header"] for call in transport.call_args_list
+                if call.args[1]["action"] == "source_begin"]
+            self.assertEqual(len(headers), 3)  # equal but distinct qualified objects stay distinct inputs
+            self.assertEqual(headers[1], headers[2])
+            repeated.retire_previous_root(descriptor)
+            self.assertEqual(repeated.descriptor, shared_descriptor)
             self.assertEqual(shared_rows, {table: connection.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall()
                 for table in initial_rows})
             connection.execute("ROLLBACK")
@@ -628,13 +685,13 @@ class RustIndexEnginePrototypeTests(unittest.TestCase):
             expected_entries = {}
             with self.assertRaises(ValueError):
                 _source("invalid", -1, "not a query")
-            invalid_source = source_envelope(retained[0])
-            invalid_source["revision"] = -1
+            from research_core.native_store import _native_header
+            invalid_source = _native_header(retained[0])
+            invalid_source["qualification"]["revision"] = -1
             connection.execute("BEGIN IMMEDIATE")
+            bridge.save_content(descriptor, {"action": "begin", "store_cut": None, "pending_capture_projection": False})
             with self.assertRaises(sqlite3.DatabaseError):
-                bridge._call("rhx_apply_delta", descriptor, {"removed_current": [], "added_current": [],
-                    "removed_retained": [], "added_retained": [invalid_source],
-                    "pending_capture_projection": False})
+                bridge.save_content(descriptor, {"action": "source_begin", "source": 0, "native_header": invalid_source})
             connection.execute("ROLLBACK")
             bridge.abort()
             for scope, sources in (("retained_history", retained), ("current_at_cut", current)):
@@ -693,3 +750,71 @@ class RustIndexEnginePrototypeTests(unittest.TestCase):
         self._intersection_run_edges()
         self._audit_contract_and_corruption()
         self._immutable_blob_count_separation()
+
+    def test_incumbent_long_scope_parity_reopen_and_held_cuts(self):
+        """A concrete old-supported scope, not a claim of infinite key sizes."""
+        from research_core.owner_content_index import OwnerContentIndex
+
+        project = "p" * 2100
+        def source(identity, revision, body, origin):
+            original = _source(identity, revision, body, origin=origin)
+            return replace(original, project_id=project, fields={"root": dict(original.fields["root"])})
+        old = source("owner-00", 1, "shared old", 0)
+        new = source("owner-00", 2, "shared new", 2)
+        peers = [source(f"owner-{i:02d}", 1, "shared peer", 0) for i in range(1, 12)]
+        retained, current = [old, new, *peers], [new, *peers]
+        inventory = ("owner_inventory", project, "mission", "current_at_cut", "root", "context")
+        lexical = ("lexical", project, "mission", "current_at_cut", "root", "context", "content")
+        with tempfile.TemporaryDirectory(prefix="rhx-long-scope-") as directory:
+            path = Path(directory) / "native.sqlite3"
+            connection, bridge = self._connection(path)
+            baseline = sqlite3.connect(":memory:", isolation_level=None)
+            self.addCleanup(baseline.close)
+            baseline.execute("CREATE TABLE owner_content_index_node (node_digest TEXT PRIMARY KEY, node_kind TEXT, node_json TEXT)")
+            reference = OwnerContentIndex(baseline, bridge.profile_digest, integrity_error=ValueError)
+            baseline.execute("BEGIN IMMEDIATE")
+            reference.bootstrap([("retained_history", s) for s in retained]
+                + [("current_at_cut", s) for s in current])
+            baseline.execute("COMMIT")
+
+            connection.execute("BEGIN IMMEDIATE")
+            bridge.begin_import(temporal={"project_id": project, "source_cut": 2, "target_cut": 3})
+            for item in retained:
+                bridge.import_batch(retained=[item])
+            bridge.import_batch(current=current)
+            events = [{"cut": s.origin_commit, "owner": [project, "mission", "root", "context", s.identity],
+                       "revision": s.revision} for s in retained]
+            events.sort(key=lambda event: (event["cut"], event["owner"]))
+            bridge.import_temporal_events(events)
+            descriptor = bridge.finish_temporal_import()
+            bridge.finalize(None, descriptor)
+            connection.execute("COMMIT")
+            connection.close()
+            connection, bridge = self._connection(path)
+            index = bridge.index(descriptor)
+            self.assertEqual([p.to_mapping() for p in index.postings(inventory)],
+                [p.to_mapping() for p in reference.postings(inventory)])
+            for cut, expected in ((0, [old, *peers]), (2, current), (3, current)):
+                keys = sorted((s.kind, s.identity, s.revision) for s in expected)
+                self.assertEqual([p.key for p in index.inventory_at_cut(inventory, cut)], keys)
+                self.assertEqual([p.key for p in index.search_field_at_cut(
+                    directory_prefix=lexical, query="shared", origin_commit_at_most=cut)], keys)
+            # Default CPython strict JSON accepts these 4,097-digit query-only
+            # bounds; the former 4,096-digit native guard rejected them.
+            huge = int("9" * 4097)
+            expected = sorted(p.key for p in reference.postings(inventory))
+            for revision in (-huge, huge):
+                bound = ("context", "owner-00", revision)
+                self.assertEqual([p.key for p in index.postings(inventory, after=bound)],
+                    [key for key in expected if key > bound])
+            third = source("owner-00", 3, "shared third", 4)
+            delta = OwnerContentDelta(removed_current=(new,), added_current=(third,), added_retained=(third,))
+            connection.execute("BEGIN IMMEDIATE")
+            index.apply_delta(delta, update_lifetime=False,
+                store_cut={"project_id": project, "previous": 3, "target": 4})
+            index.retire_previous_root(descriptor)
+            connection.execute("COMMIT")
+            self.assertEqual([p.key for p in index.inventory_at_cut(inventory, 0)],
+                sorted((s.kind, s.identity, s.revision) for s in [old, *peers]))
+            self.assertEqual([p.key for p in index.inventory_at_cut(inventory, 4)],
+                sorted((s.kind, s.identity, s.revision) for s in [third, *peers]))

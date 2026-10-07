@@ -117,7 +117,12 @@ class SourceProjection:
 
 def _index(connection: sqlite3.Connection, descriptor: Mapping[str, Any] | None = None,
            *, compressed_storage: bool | None = None,
-           current_root_storage: bool | None = None):
+           current_root_storage: bool | None = None,
+           source_cut: int | None = None):
+    from .native_store import is_native_descriptor
+    if is_native_descriptor(descriptor):
+        from .native_store_profile import index
+        return index(connection, descriptor, source_cut=source_cut)
     from .owner_content_index import OwnerContentIndex
     from .workspace_schema import owner_content_compressed_storage, owner_content_current_root_storage
     from .workspace_store import WorkspaceIntegrityError
@@ -230,7 +235,7 @@ def apply_owner_content_delta(
         _integrity("owner-content transaction has not completed its root Capture projection")
     if index is None:
         index = _index(connection, descriptor)
-    elif (index.connection is not connection or index.profile_digest != PROFILE_DIGEST
+    elif (index.connection is not connection or index.profile_digest != descriptor["projection_profile_digest"]
           or index.descriptor != descriptor):
         _integrity("owner-content update view differs from the exact transaction and descriptor")
     return index.apply_delta(delta, update_lifetime=update_lifetime)
@@ -320,8 +325,13 @@ def query_index_candidates(
     after_key = None if after is None else tuple(after)
     if after_key is not None and (len(after_key) != 3 or not all(isinstance(x, str) for x in after_key[:2]) or type(after_key[2]) is not int):
         raise ValueError("search continuation must be one exact ordered posting key")
-    index = _index(connection, descriptor)
+    index = _index(connection, descriptor, source_cut=source_project_commit)
     with index.operation(), ExitStack() as operations:
+        # Native current-at-cut uses its authenticated temporal relation. Keep
+        # the same outer source, privacy, substring and continuation checks; do
+        # not substitute incumbent retained-history candidate filtering.
+        if getattr(index, "supports_historical_current", False):
+            historical_current = False
         scope = "retained_history" if historical_current else revision_scope
         heap: list[Any] = []
         streams: list[Iterator[Any]] = []

@@ -5,7 +5,7 @@ of complete native audit. The prepared extension is required; no local build.
 """
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 import json
 import sqlite3
@@ -244,47 +244,103 @@ class RustStoreProfileTests(unittest.TestCase):
                     connection.execute("RELEASE guard")
 
     def test_real_store_finalize_failure_rolls_back_all_domains(self):
-        fixture = self._fixture()
-        with ExperimentalStoreProfile(fixture.store.paths.database) as profile:
-            self._introduce(fixture, profile)
-            with fixture.store.snapshot_connection() as connection:
-                before = self._rows(connection)
-            actual_finalize = RustIndexConnection.finalize
-            cuts = []
-            def fail_after_finalize(bridge, previous, successor):
-                result = actual_finalize(bridge, previous, successor)
-                metadata = bridge.connection.execute("SELECT * FROM workspace_metadata WHERE singleton=1").fetchone()
+        from research_core import native_store as native
+        from test_native_store import NativeStoreColdOpenTests
+
+        # Use the real production witness/admission owner, not the obsolete
+        # experimental profile's monkeypatched schema and fixture-only bridge.
+        setup = NativeStoreColdOpenTests(methodName="runTest")
+        self.addCleanup(setup.doCleanups)
+        fixture = setup.fixture()
+        setup.quiesce(fixture)
+        setup.introduce(fixture)
+        fixture.store = store_module.WorkspaceStore.open(fixture.store.paths,
+            expected_project_id=fixture.store.project_id)
+        metadata = fixture.store.read_metadata()
+        fixture.lease = fixture.store.claim_writer(owner="successor-writer-test",
+            creation_basis="native-rollback-test",
+            expected_project_commit=metadata["current_project_commit"],
+            expected_root_digest=metadata["current_root_digest"],
+            expected_canonical_authority_digest=metadata["canonical_authority_digest"])
+        with fixture.store.snapshot_connection() as connection:
+            before = self._rows(connection)
+            before_cut = connection.execute(
+                "SELECT current_project_commit FROM workspace_metadata WHERE singleton=1").fetchone()[0]
+            self.assertIsInstance(native.bridge_for(connection), native.NativeConnection)
+
+        # These wrappers observe actual production calls and inject only after
+        # native finalization. They do not replace profile or source admission.
+        failed_work = NativeStoreWork()
+        actual_apply = native.NativeIndex.apply_delta
+        actual_retire = native.NativeIndex.retire_previous_root
+        actual_call = native.NativeConnection.call
+        actual_connection = store_module.WorkspaceStore._connection
+        cuts = []
+
+        def observe_apply(index, *args, **kwargs):
+            observed = SimpleNamespace(connection=index.connection,
+                stats=lambda: index.bridge.call("rhx_stats"))
+            failed_work.begin_apply(observed)
+            return actual_apply(index, *args, **kwargs)
+
+        def observe_retire(index, previous):
+            self.assertIs(index.connection, failed_work.bridge.connection)
+            result = actual_retire(index, previous)
+            failed_work.finalized(failed_work.bridge)
+            return result
+
+        def fail_after_finalize(bridge, name, *arguments):
+            result = actual_call(bridge, name, *arguments)
+            if name == "rhx_finalize":
+                self.assertTrue(bridge.connection.in_transaction)
+                metadata = bridge.connection.execute(
+                    "SELECT * FROM workspace_metadata WHERE singleton=1").fetchone()
                 cuts.append(metadata["current_project_commit"])
                 raise RuntimeError("injected after native finalization before Store COMMIT")
-            with (profile.capture_work() as failed_work,
-                  patch.object(RustIndexConnection, "finalize", fail_after_finalize)):
-                with self.assertRaisesRegex(RuntimeError, "injected after native"):
-                    fixture._commit_context(context_id="context.native-rollback",
-                        payload={"purpose": "must be wholly rolled back"}, command_id="native.rollback",
-                        expected_revision=None, expected_digest=None)
-            partial = failed_work.snapshot()
-            self.assertEqual(partial["apply_calls"], 1)
-            self.assertEqual(partial["successful_finalizations"], 0)
-            self.assertEqual(partial["stats_snapshots"], 1)
-            self.assertEqual(partial["observation_errors"], 0)
-            self.assertEqual(partial["connection_in_transaction"], 0)
-            self.assertGreater(partial["counters"]["page_bytes_staged"], 0)
-            self.assertEqual(len(cuts), 1)
-            with fixture.store.snapshot_connection() as connection:
-                self.assertEqual(self._rows(connection), before)
-                profile.verify_schema_contract(connection)
-                self.assertFalse(profile.bridge(connection).stats()["staged"])
-            # Reconciliation established exact rollback; this is a controlled
-            # fixture retry, not automatic retry of an unknown remote outcome.
-            result = fixture._commit_context(context_id="context.native-rollback",
-                payload={"purpose": "must be wholly rolled back"}, command_id="native.rollback",
-                expected_revision=None, expected_digest=None)
-            replay = fixture._commit_context(context_id="context.native-rollback",
-                payload={"purpose": "must be wholly rolled back"}, command_id="native.rollback",
-                expected_revision=None, expected_digest=None)
-            self.assertFalse(result.replayed)
-            self.assertTrue(replay.replayed)
-            self.assertEqual(result.project_commit, replay.project_commit)
+            return result
+
+        @contextmanager
+        def observe_connection(store, *args, **kwargs):
+            borrowed = (store._checkpoint_write_connection.get() is not None
+                        or store._direct_recovery_read_connection.get() is not None)
+            with actual_connection(store, *args, **kwargs) as connection:
+                try:
+                    yield connection
+                finally:
+                    if not borrowed:
+                        failed_work.closing_connection(connection)
+
+        with (patch.object(native.NativeIndex, "apply_delta", observe_apply),
+              patch.object(native.NativeIndex, "retire_previous_root", observe_retire),
+              patch.object(native.NativeConnection, "call", fail_after_finalize),
+              patch.object(store_module.WorkspaceStore, "_connection", observe_connection)):
+            with self.assertRaisesRegex(RuntimeError, "injected after native"):
+                fixture._commit_context(context_id="context.native-rollback",
+                    payload={"purpose": "must be wholly rolled back"}, command_id="native.rollback",
+                    expected_revision=None, expected_digest=None)
+        partial = failed_work.snapshot()
+        self.assertEqual(partial["apply_calls"], 1)
+        self.assertEqual(partial["successful_finalizations"], 0)
+        self.assertEqual(partial["stats_snapshots"], 1)
+        self.assertEqual(partial["observation_errors"], 0)
+        self.assertEqual(partial["connection_in_transaction"], 0)
+        self.assertGreater(partial["counters"]["page_bytes_staged"], 0)
+        self.assertEqual(cuts, [before_cut + 1])
+        with fixture.store.snapshot_connection() as connection:
+            self.assertEqual(self._rows(connection), before)
+            schema.verify_schema_contract(connection)
+            self.assertFalse(native.bridge_for(connection).call("rhx_stats")["staged"])
+        # Reconciliation established exact rollback; this is a controlled
+        # fixture retry, not automatic retry of an unknown remote outcome.
+        result = fixture._commit_context(context_id="context.native-rollback",
+            payload={"purpose": "must be wholly rolled back"}, command_id="native.rollback",
+            expected_revision=None, expected_digest=None)
+        replay = fixture._commit_context(context_id="context.native-rollback",
+            payload={"purpose": "must be wholly rolled back"}, command_id="native.rollback",
+            expected_revision=None, expected_digest=None)
+        self.assertFalse(result.replayed)
+        self.assertTrue(replay.replayed)
+        self.assertEqual(result.project_commit, replay.project_commit)
 
 
 class NativeStoreWorkTests(unittest.TestCase):

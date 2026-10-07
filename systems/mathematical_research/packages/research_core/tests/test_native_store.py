@@ -1,0 +1,458 @@
+"""Production profile/cold-open tests; execute only on the RH staging owner.
+
+The small fixture uses the native import control to populate index facts. This
+tests profile publication and ordinary runtime consumers, not resumable bulk
+construction or independent source qualification. Its real authenticated freeze
+starts from a sealed verified database export, not BackupSet/materializer, Capture
+corpus, ASR or filesystem-capability qualification. No profile monkeypatch exists.
+"""
+from __future__ import annotations
+
+from contextlib import closing
+from dataclasses import asdict
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import sys
+import tempfile
+import time
+import unittest
+import uuid
+
+PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+TEST_ROOT = Path(__file__).resolve().parent
+for path in (PACKAGE_ROOT, TEST_ROOT):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
+
+from research_core import native_store as native
+from research_core import native_store_profile as profile
+from research_core import owner_content_access as access
+from research_core import workspace_schema as schema
+from research_core import workspace_store as store_module
+from research_core.workspace_paths import WorkspacePaths
+
+
+class NativeDescriptorTests(unittest.TestCase):
+    def test_closed_shape_is_not_profile_admission(self):
+        value = dict(contract_version=1, prototype="rhx-index-v1",
+            projection_profile_digest="1" * 64, generation=1, root_digest="2" * 64)
+        self.assertEqual(native.validate_descriptor(value), value)
+        with self.assertRaises(ValueError):
+            native.validate_descriptor(value, "3" * 64)
+        for change in ({"generation": True}, {"generation": 0}, {"extra": 1}, {"root_digest": ""}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                native.validate_descriptor({**value, **change})
+        with closing(sqlite3.connect(":memory:")) as connection:
+            with self.assertRaisesRegex(store_module.WorkspaceIntegrityError, "no persisted"):
+                profile.index(connection, value)
+
+    def test_schema_omits_only_the_derived_index_and_is_closed(self):
+        scientific = profile.scientific_schema_objects()
+        self.assertFalse(any(row["name"].startswith("rhx_") for row in scientific))
+        scientific[0]["sql"] = "caller mutation"
+        self.assertNotEqual(profile.scientific_schema_objects()[0]["sql"], "caller mutation")
+        main, temporary = profile.expected_schema_objects()
+        names = {row["name"] for row in main}
+        self.assertNotIn("owner_content_index_node", names)
+        self.assertIn("transition_journal", names)
+        self.assertIn("rhx_store_profile", names)
+        self.assertIn("rhx_rebuild_job", names)
+        self.assertEqual({row["name"] for row in temporary}, {
+            "rhx_stage_control", "rhx_stage_pages", "rhx_stage_blobs", "rhx_stage_blob_refs",
+            "rhx_temporal_events", "rhx_temporal_scratch", "rhx_save_scratch"})
+
+    def test_experimental_witness_is_not_production_runtime_admission(self):
+        with closing(sqlite3.connect(":memory:")) as connection:
+            connection.execute(profile.WITNESS_DDL)
+            connection.execute("INSERT INTO rhx_store_profile VALUES(1,?,?)",
+                ('{"prototype":"rhx-store-profile-v1"}', "0" * 64))
+            self.assertTrue(profile.has_profile(connection))
+            self.assertFalse(profile.requires_runtime(connection))
+            with self.assertRaises(ValueError):
+                native.bridge_for(connection)
+            connection.execute("UPDATE rhx_store_profile SET witness_json=?",
+                (json.dumps({"profile": profile.TAG}),))
+            self.assertTrue(profile.requires_runtime(connection))
+            # A routing hint never installs a bridge or authenticates the Store.
+            with self.assertRaises(ValueError):
+                native.bridge_for(connection)
+
+
+@unittest.skipUnless(os.environ.get("RH_NATIVE_INDEX_LIBRARY") and os.environ.get("RH_NATIVE_INDEX_SHA256"),
+                     "requires the exact staging-admitted native library")
+class NativeStoreColdOpenTests(unittest.TestCase):
+    def fixture(self):
+        from test_workspace_store_successor_writes import SuccessorWorkspaceWriterTests
+        fixture = SuccessorWorkspaceWriterTests(methodName="runTest")
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        return fixture
+
+    @staticmethod
+    def quiesce(fixture):
+        metadata = fixture.store.read_metadata()
+        fixture.store.release_writer(fixture.lease,
+            expected_project_commit=metadata["current_project_commit"],
+            expected_root_digest=metadata["current_root_digest"],
+            expected_canonical_authority_digest=metadata["canonical_authority_digest"])
+
+    @staticmethod
+    def history_rows(connection, cut):
+        return {table: tuple(tuple(row) for row in connection.execute(
+            f"SELECT * FROM {table} WHERE {column}<=? ORDER BY {column}", (cut,)))
+            for table, column in (("project_commit", "commit_no"),
+                ("transition_journal", "project_commit_no"), ("command_result", "project_commit_no"))}
+
+    def frozen_source(self, fixture):
+        """Real source authentication/preparation, not a fabricated freeze token.
+
+        This fixture starts at the Store's verified database export. It does not
+        qualify BackupSet admission or the retained bulk builder: manifest_sha256
+        binds a clearly named test export envelope, not a BackupSet manifest.
+        The filesystem capability pin likewise binds a fixture-only declaration,
+        not a passed capability; this request is never used by the CLI or CAS
+        materializer. Source authentication and native preparation are real.
+        """
+        from research_core import workspace_recovery as recovery
+        from research_core.retained_rebuild_contract import REQUEST_SCHEMA, request_digest
+        from research_core.retained_rebuild_extraction import ExtractionStage, verify_frozen
+        from research_core.retained_rebuild_input import _identity, _plain
+        from research_core.retained_rebuild_native import NativeBulk
+        from research_core.retained_rebuild_runs import RunFiles
+        # Reuse the existing staging-bound fixture seam. The runner authenticates
+        # this module's exact archive path and supplies its admitted release SHA;
+        # ordinary checkout use retains the owner's Git/bundle verification.
+        from test_workspace_recovery import resolve_verified_test_source_commit
+        root = Path(tempfile.mkdtemp(prefix="native-freeze-", dir=fixture.temporary.name))
+        self.addCleanup(recovery._remove_tree, root, owned_parent=Path(fixture.temporary.name), ignore_errors=True)
+        source_root = root / "verified-export"
+        source_root.mkdir()
+        source_database = source_root / "workspace.sqlite3"
+        report = fixture.store.export_verified_backup(source_database)
+        recovery._make_owner_read_only(source_database)
+        recovery._apply_windows_write_deny(source_database, deny_delete=False)
+        exported = asdict(report)
+        exported["target"] = str(report.target)
+        envelope = store_module.canonical_payload({"schema": "native-store-test-verified-export.v1", "export": exported})
+        filesystem_fixture = store_module.canonical_payload({
+            "schema": "native-store-test-no-filesystem-qualification.v1",
+            "scope": "export-only-profile-fixture",
+            "filesystem_capability_qualified": False,
+        })
+        working = schema._connect_workspace(root / "extraction.sqlite3")
+        self.addCleanup(working.close)
+        bridge = native.attach(working)
+        release, _ = resolve_verified_test_source_commit(PACKAGE_ROOT.parents[3])
+        request = dict(schema=REQUEST_SCHEMA, job_id=uuid.uuid4().hex,
+            source=dict(backup_root=str(source_root), manifest_sha256=envelope.sha256,
+                database_sha256=report.backup_sha256, project_id=report.project_id,
+                project_commit=report.project_commit, root_digest=report.root_digest,
+                transition_head_digest=report.transition_head_digest,
+                canonical_authority_digest=report.canonical_authority_digest, captured_at=report.created_at),
+            software=dict(release_sha=release, native_sha256=bridge.library_sha256,
+                format_id=native.FORMAT_ID, projection_digest=bridge.profile_digest,
+                filesystem_capability_sha256=filesystem_fixture.sha256,
+                algorithm_id="native-cold-open-fixture"),
+            resources=dict(workers=1, memory_bytes=16 * 1024 * 1024, disk_reserve_bytes=0,
+                unit_target_ms=1000, stop_timeout_seconds=10))
+        bulk = NativeBulk(working, dict(build_digest=request_digest(request), workers=1, max_inflight=2,
+            memory_bytes=request["resources"]["memory_bytes"], max_chunk_bytes=4096,
+            max_frame_payload=1024 * 1024, max_batch_input=1024 * 1024,
+            max_batch_frames=2, max_response_bytes=2 * 1024 * 1024, max_call_ms=50))
+        stage = ExtractionStage(source_database, working, request,
+            source_file_identity=_identity(_plain(source_database, protected=True)), native=bulk,
+            files=RunFiles(root / "runs", max_segment_bytes=2 * 1024 * 1024),
+            initialize=True, field_chunk_bytes=4096)
+        self.addCleanup(stage.close)
+        deadline = time.monotonic() + 120
+        for _ in range(10000):
+            self.assertLess(time.monotonic(), deadline, "tiny real extraction fixture exceeded its time bound")
+            progress = stage.step({"max_units": 128, "max_bytes": 8 * 1024 * 1024})
+            self.assertLessEqual(progress["required_bytes"], 8 * 1024 * 1024)
+            if progress["complete"]:
+                break
+        else:
+            self.fail("tiny real extraction fixture exceeded its unit bound")
+        frozen = verify_frozen(stage.freeze(), request)
+        self.addCleanup(frozen.close)
+        return frozen, request
+
+    def introduce(self, fixture, *, rollback=False, target_paths=None):
+        # Test source authentication and timeline are deliberately independent of
+        # production profile discovery. The scope never installs global patches.
+        from rust_store_profile import authenticated_source_scope
+        from rust_store_temporal_source import TemporalSourceHistory
+        frozen, request = self.frozen_source(fixture)
+        paths = target_paths or fixture.store.paths
+        with closing(schema._connect_workspace(paths.database)) as connection:
+            bridge = native.attach(connection)
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                fixture.store._verify_current_boundary(connection)
+                metadata = dict(connection.execute("SELECT * FROM workspace_metadata WHERE singleton=1").fetchone())
+                old_schema = schema.verify_schema_contract(connection)
+                old_rows = self.history_rows(connection, metadata["current_project_commit"])
+                def send(payload):
+                    return json.loads(connection.execute("SELECT rhx_import(?)", (json.dumps(payload),)).fetchone()[0])
+                with authenticated_source_scope(connection, project_id=fixture.store.project_id, verified_schema=old_schema), closing(sqlite3.connect(":memory:")) as history_db:
+                    history = TemporalSourceHistory(history_db, project_id=fixture.store.project_id,
+                        cut=metadata["current_project_commit"])
+                    send({"action": "begin", "temporal": {"project_id": fixture.store.project_id,
+                        "source_cut": metadata["current_project_commit"], "target_cut": metadata["current_project_commit"] + 1}})
+                    for scope, lane in (("retained_history", "retained"), ("current_at_cut", "current")):
+                        for source in access.iter_authenticated_sources(connection, project_id=fixture.store.project_id,
+                                source_project_commit=metadata["current_project_commit"], revision_scope=scope):
+                            history.add_source(source, current=lane == "current")
+                            send({"action": "append", "retained": [], "current": [], lane: [native._source(source)]})
+                    history.add_journals(connection, store_module._ACTIVE_AUDIT_JOURNAL_INDEX.get().journals)
+                    history.build()
+                    for event in history.events():
+                        send({"action": "temporal_events", "events": [event]})
+                    descriptor = send({"action": "temporal_finish"})
+                bridge.call("rhx_finalize", None, descriptor)
+                connection.execute("DROP TABLE owner_content_index_node")
+                for statement in profile.declared_schema()["store"]:
+                    connection.execute(statement)
+                request_payload = store_module.canonical_payload(request)
+                connection.execute("INSERT INTO rhx_rebuild_job VALUES(1,?,?,?)", (request_payload.sha256, request_payload.text, "{}"))
+                next_epoch = connection.execute("SELECT COALESCE(MAX(epoch),0)+1 FROM writer_epoch").fetchone()[0]
+                value = profile.publish_profile(connection, source_metadata=metadata, source_schema=old_schema,
+                    frozen_extraction=frozen, descriptor=descriptor, command_id="native.production.introduction",
+                    actor="native-retained-test-publication", writer_epoch=next_epoch, created_at="2026-10-07T00:00:00+00:00",
+                    target_paths=target_paths)
+                self.assertEqual(self.history_rows(connection, metadata["current_project_commit"]), old_rows)
+                if rollback:
+                    connection.execute("ROLLBACK")
+                else:
+                    connection.execute("COMMIT")
+                return value
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+
+    def copy_fixture(self, fixture):
+        # Real SQLite backup and immutable payload copy, confined to this small
+        # staging fixture. No runtime factory or physical identity is patched.
+        root = Path(fixture.temporary.name) / "native-copy"
+        root.mkdir()
+        paths = WorkspacePaths.from_root(root)
+        with fixture.store.snapshot_connection() as source, closing(sqlite3.connect(paths.database)) as target:
+            source.backup(target)
+        shutil.copytree(fixture.store.paths.cas_sha256, paths.cas_sha256)
+        return paths
+
+    def seal_fixture(self, paths):
+        from research_core import workspace_recovery as recovery
+        with closing(schema._connect_workspace(paths.database)) as connection:
+            result = tuple(connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone())
+            self.assertEqual(result[0], 0)
+            self.assertEqual(result[1], result[2])
+            self.assertEqual(connection.execute("PRAGMA journal_mode=DELETE").fetchone()[0], "delete")
+        recovery._make_owner_read_only(paths.database)
+        recovery._apply_windows_write_deny(paths.database, deny_delete=False)
+        def unprotect():
+            recovery._remove_windows_write_deny(paths.database)
+            recovery._make_owner_writable(paths.database)
+        self.addCleanup(unprotect)
+        self.assertFalse(any(os.path.lexists(str(paths.database) + suffix)
+                             for suffix in ("-wal", "-shm", "-journal")))
+
+    def test_explicit_sealed_reader_uses_public_reads_and_rejects_writes(self):
+        fixture = self.fixture()
+        fixture._commit_context(context_id="context.sealed", payload={"purpose": "sealed needle"},
+            command_id="native.sealed.original", expected_revision=None, expected_digest=None)
+        prior = fixture.store.read_context_revision("context.sealed")
+        self.quiesce(fixture)
+        introduction = self.introduce(fixture)
+        paths = fixture.store.paths
+        with self.assertRaisesRegex(store_module.WorkspaceIntegrityError, "protected read-only"):
+            store_module.WorkspaceStore.open_sealed_read_only(paths)
+        self.seal_fixture(paths)
+        with self.assertRaisesRegex(store_module.WorkspaceIntegrityError, "WAL"):
+            store_module.WorkspaceStore.open(paths)
+        sealed = store_module.WorkspaceStore.open_sealed_read_only(paths,
+            expected_project_id=fixture.store.project_id)
+        self.assertEqual(sealed.read_context_revision("context.sealed"), prior)
+        metadata = sealed.read_metadata()
+        with sealed.direct_recovery_read_scope():
+            from research_core.evidence_store import EvidenceCAS
+            with sealed.snapshot_connection() as held:
+                self.assertTrue(held.in_transaction)
+                with self.assertRaisesRegex(store_module.WorkspaceIntegrityError, "Evidence head is absent"):
+                    sealed.read_verified_evidence_revision(cas=EvidenceCAS(paths), evidence_id="evidence.absent")
+                self.assertTrue(held.in_transaction)
+                self.assertEqual(sealed.read_context_revision("context.sealed"), prior)
+            page = sealed.read_owner_content_search_page(mission_id=fixture.mission_id,
+                projection_variant="root", kinds=("context",), fields=("content",), query="needle",
+                source_project_commit=introduction["source_project_commit"], revision_scope="current_at_cut")
+        self.assertEqual([item["reference"]["identity"] for item in page["items"]], ["context.sealed"])
+        with sealed.snapshot_connection() as connection:
+            self.assertEqual(connection.execute("PRAGMA query_only").fetchone()[0], 1)
+            self.assertTrue(connection._workspace_immutable_snapshot)
+            with self.assertRaises(sqlite3.OperationalError):
+                connection.execute("UPDATE workspace_metadata SET updated_at='forbidden'")
+        before = tuple(sorted(str(path) for path in paths.root.parent.iterdir()))
+        with self.assertRaisesRegex(store_module.WorkspaceIntegrityError, "read-only Store rejects"):
+            sealed.claim_writer(owner="forbidden", creation_basis="forbidden",
+                expected_project_commit=metadata["current_project_commit"],
+                expected_root_digest=metadata["current_root_digest"],
+                expected_canonical_authority_digest=metadata["canonical_authority_digest"])
+        self.assertEqual(tuple(sorted(str(path) for path in paths.root.parent.iterdir())), before)
+        for scope in (sealed._connection(), sealed.direct_checkpoint_write_scope()):
+            with self.assertRaisesRegex(store_module.WorkspaceIntegrityError, "read-only Store rejects"):
+                with scope:
+                    self.fail("sealed writer scope was entered")
+        export = paths.root / "forbidden-export.sqlite3"
+        with self.assertRaisesRegex(store_module.WorkspaceIntegrityError, "read-only Store rejects"):
+            sealed.export_verified_backup(export)
+        self.assertFalse(export.exists())
+        self.assertEqual(sealed.read_metadata(), metadata)
+
+    def test_sealed_reader_rejects_identity_protection_and_sidecar_changes(self):
+        from research_core import workspace_recovery as recovery
+        fixture = self.fixture()
+        self.quiesce(fixture)
+        self.introduce(fixture)
+        paths = fixture.store.paths
+        self.seal_fixture(paths)
+        with self.assertRaisesRegex(store_module.WorkspaceIntegrityError, "project identity"):
+            store_module.WorkspaceStore.open_sealed_read_only(paths, expected_project_id="another-project")
+        sealed = store_module.WorkspaceStore.open_sealed_read_only(paths)
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = Path(str(paths.database) + suffix)
+            sidecar.touch()
+            try:
+                with self.assertRaisesRegex(store_module.WorkspaceIntegrityError, "sidecars"):
+                    store_module.WorkspaceStore.open_sealed_read_only(paths)
+                with self.assertRaisesRegex(store_module.WorkspaceIntegrityError, "sidecars"):
+                    sealed.read_metadata()
+            finally:
+                sidecar.unlink()
+        marker = paths.root / store_module._TAKEOVER_UNSEAL_MARKER
+        marker.touch()
+        try:
+            with self.assertRaisesRegex(store_module.WorkspaceIntegrityError, "incomplete takeover"):
+                store_module.WorkspaceStore.open_sealed_read_only(paths)
+        finally:
+            marker.unlink()
+        recovery._remove_windows_write_deny(paths.database)
+        recovery._make_owner_writable(paths.database)
+        with self.assertRaisesRegex(store_module.WorkspaceIntegrityError, "protected read-only"):
+            sealed.read_metadata()
+
+    def test_side_by_side_publication_cold_opens_without_source_or_writer_change(self):
+        fixture = self.fixture()
+        fixture._commit_context(context_id="context.native-copy", payload={"purpose": "retained copy"},
+            command_id="native.copy.original", expected_revision=None, expected_digest=None)
+        self.quiesce(fixture)
+        original = fixture.store.read_metadata()
+        paths = self.copy_fixture(fixture)
+        with fixture.store.snapshot_connection() as source:
+            writer_rows = tuple(tuple(row) for row in source.execute("SELECT * FROM writer_epoch ORDER BY epoch"))
+        with self.assertRaisesRegex(store_module.WorkspaceIntegrityError, "root identity"):
+            store_module.WorkspaceStore.open(paths)
+        introduction = self.introduce(fixture, target_paths=paths)
+        reopened = store_module.WorkspaceStore.open(paths, expected_project_id=fixture.store.project_id)
+        copied = reopened.read_metadata()
+        self.assertEqual(copied["root_identity"], paths.root_identity)
+        self.assertIsNone(copied["current_writer_epoch"])
+        self.assertEqual(copied["lifecycle"], "quiesced")
+        self.assertEqual(introduction["source_root_digest"], original["current_root_digest"])
+        self.assertEqual(reopened.read_context_revision("context.native-copy"),
+                         fixture.store.read_context_revision("context.native-copy"))
+        self.assertEqual(fixture.store.read_metadata(), original)
+        with reopened.snapshot_connection() as connection:
+            copied_writers = tuple(connection.execute("SELECT * FROM writer_epoch ORDER BY epoch"))
+            self.assertEqual(tuple(tuple(row) for row in copied_writers[:-1]), writer_rows)
+            self.assertEqual(len(copied_writers), len(writer_rows) + 1)
+            self.assertEqual(copied_writers[-1]["epoch"], introduction["writer_epoch"])
+            self.assertEqual(copied_writers[-1]["owner"], introduction["actor"])
+            self.assertEqual(copied_writers[-1]["lifecycle"], "quiesced")
+            self.assertEqual(copied_writers[-1]["closed_at"], introduction["created_at"])
+        from research_core.mission_interface import MissionInterface
+        self.assertIsNotNone(MissionInterface.open(paths.root, fixture.store.project_id,
+            fixture.mission_id, canonical_snapshot=fixture.canonical_snapshot))
+
+    def test_side_by_side_publication_rejects_active_source_and_rolls_back(self):
+        fixture = self.fixture()
+        original = fixture.store.read_metadata()
+        paths = self.copy_fixture(fixture)
+        with self.assertRaisesRegex(store_module.WorkspaceIntegrityError, "no current writer"):
+            self.introduce(fixture, target_paths=paths)
+        self.assertEqual(fixture.store.read_metadata(), original)
+        with closing(schema._connect_workspace(paths.database)) as connection:
+            self.assertFalse(profile.has_profile(connection))
+            self.assertEqual(dict(connection.execute("SELECT * FROM workspace_metadata WHERE singleton=1").fetchone()), original)
+
+    def test_fresh_open_real_write_and_historical_current_without_profile_scope(self):
+        fixture = self.fixture()
+        fixture._commit_context(context_id="context.native-cold", payload={"purpose": "native original casefold Straße"},
+            command_id="native.cold.original", expected_revision=None, expected_digest=None)
+        prior = fixture.store.read_context_revision("context.native-cold")
+        self.quiesce(fixture)
+        introduction = self.introduce(fixture)
+        cut = introduction["source_project_commit"]
+        fixture.store = store_module.WorkspaceStore.open(fixture.store.paths, expected_project_id=fixture.store.project_id)
+        self.assertEqual(fixture.store.read_context_revision("context.native-cold"), prior)
+        metadata = fixture.store.read_metadata()
+        fixture.lease = fixture.store.claim_writer(owner="successor-writer-test", creation_basis="native-post-introduction-test",
+            expected_project_commit=metadata["current_project_commit"], expected_root_digest=metadata["current_root_digest"],
+            expected_canonical_authority_digest=metadata["canonical_authority_digest"])
+        fixture._commit_context(context_id="context.native-cold", payload={"purpose": "native replacement"},
+            command_id="native.cold.replacement", expected_revision=prior["revision"], expected_digest=prior["payload_digest"])
+        # Close/reopen again; neither original bridge nor a test context survives.
+        reopened = store_module.WorkspaceStore.open(fixture.store.paths)
+        from research_core.mission_interface import MissionInterface
+        self.assertIsNotNone(MissionInterface.open(fixture.store.paths.root,
+            fixture.store.project_id, fixture.mission_id, canonical_snapshot=fixture.canonical_snapshot))
+        with reopened.direct_recovery_read_scope():
+            page = reopened.read_owner_content_search_page(mission_id=fixture.mission_id,
+                projection_variant="root", kinds=("context",), fields=("content",), query="strasse",
+                source_project_commit=cut, revision_scope="current_at_cut")
+        self.assertEqual([item["reference"]["identity"] for item in page["items"]], ["context.native-cold"])
+        with reopened.snapshot_connection() as connection:
+            verified = schema.verify_schema_contract(connection)
+            selected = store_module._root6_schema_contract_at_cut(connection, project_commit_no=cut, physical_schema=verified)
+            self.assertEqual(selected, introduction["source_schema_contract"])
+            self.assertFalse(native.bridge_for(connection).call("rhx_stats")["staged"])
+
+    def test_publication_rolls_back_and_extra_schema_is_rejected(self):
+        fixture = self.fixture()
+        self.quiesce(fixture)
+        before = fixture.store.read_metadata()
+        self.introduce(fixture, rollback=True)
+        self.assertEqual(fixture.store.read_metadata(), before)
+        with fixture.store.snapshot_connection() as connection:
+            self.assertFalse(profile.has_profile(connection))
+        self.introduce(fixture)
+        with closing(schema._connect_workspace(fixture.store.paths.database)) as connection:
+            # '_' is a LIKE wildcard; a sqliteX name is not SQLite-internal.
+            connection.execute("CREATE TABLE sqliteXundeclared_native_state(value TEXT)")
+        with self.assertRaisesRegex(store_module.WorkspaceIntegrityError, "physical schema"):
+            store_module.WorkspaceStore.open(fixture.store.paths)
+
+    def test_matched_positions_continue_through_bounded_native_pages(self):
+        fixture = self.fixture()
+        fixture._commit_context(context_id="context.native-positions", payload={"purpose": "needle " * 1200},
+            command_id="native.positions.original", expected_revision=None, expected_digest=None)
+        self.quiesce(fixture)
+        introduction = self.introduce(fixture)
+        reopened = store_module.WorkspaceStore.open(fixture.store.paths)
+        with reopened.snapshot_connection() as connection:
+            index = profile.index(connection, introduction["initial_index_descriptor"],
+                source_cut=introduction["source_project_commit"])
+            postings = tuple(index.search_field(
+                directory_prefix=("lexical", fixture.store.project_id, fixture.mission_id,
+                                  "current_at_cut", "root", "context", "content"),
+                query="needle", origin_commit_at_most=introduction["source_project_commit"]))
+        self.assertEqual(len(postings), 1)
+        self.assertEqual(len(postings[0].positions), 1200)
+        self.assertEqual(postings[0].positions, tuple(sorted(set(postings[0].positions))))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -22,8 +22,9 @@ import unicodedata
 from research_core.owner_content_index import Posting
 from research_core.research_model import deep_thaw
 
-PACKAGE = Path(__file__).parent / "native_index_engine_prototype"
-EXPERIMENTAL_DDL = json.loads((PACKAGE / "schema.json").read_text(encoding="utf-8"))
+PACKAGE = Path(__file__).parent.parent / "native_index_engine"
+STORE_SCHEMA = Path(__file__).parents[1] / "research_core/native_store_schema.json"
+EXPERIMENTAL_DDL = json.loads(STORE_SCHEMA.read_text(encoding="utf-8"))
 MAIN_DDL = tuple(EXPERIMENTAL_DDL["main"])
 TEMP_DDL = tuple(EXPERIMENTAL_DDL["temp"])
 _IMPORT_JSON_BYTES = 64 * 1024 * 1024
@@ -32,7 +33,7 @@ EXPERIMENTAL_LIMITS = (
     "Experimental native current/retained/temporal index; not a production index or full Store qualification.",
     "Historical-current reads require an explicitly introduced temporal manifest; non-temporal control imports cannot silently use retained filtering.",
     "Same-connection SQLite extension lifetime is implemented; no persistent service, pool or cross-connection cache is claimed.",
-    "Request/source block bound is 64 MiB, page key bound 2048 bytes, page value bound 1000000 bytes; these are experiment limits, not scientific admission changes.",
+    "Request/source block bound is 64 MiB; finite native key envelope 16384 bytes covers the incumbent 4 KiB tuple-page profile, including flattened directory/posting keys. Large Capture descriptors and fields use authenticated chunks, not larger inline-page values.",
     "TEMP overlay may spill under SQLite settings; envelope/page/cache sizes are not a process-RSS bound.",
     "Logical-key/prefix compression, compact IDs, complete audit, crash recovery and temporal indexing remain unqualified.",
     "Qualification graph audit has explicit one-million-page and one-million-block map envelopes; it is not a per-save check or a process-RSS bound.",
@@ -121,7 +122,7 @@ def _admitted_library():
         raise ValueError("prototype library is not sealed read-only")
     if hashlib.sha256(library.read_bytes()).hexdigest() != receipt["library_sha256"]:
         raise ValueError("prototype library digest differs")
-    package = Path(__file__).parent / "native_index_engine_prototype"
+    package = Path(__file__).parent.parent / "native_index_engine"
     for filename, field in (("Cargo.toml", "manifest_sha256"), ("Cargo.lock", "lock_sha256")):
         if hashlib.sha256((package / filename).read_bytes()).hexdigest() != receipt[field]:
             raise ValueError("prototype library manifest/lock differs from selected test source")
@@ -132,6 +133,11 @@ def _admitted_library():
         if source.is_file():
             raw = source.read_bytes()
             entries.append([source.relative_to(package).as_posix(), len(raw), hashlib.sha256(raw).hexdigest()])
+    if (STORE_SCHEMA.is_symlink() or not STORE_SCHEMA.is_file()
+            or STORE_SCHEMA.stat().st_nlink != 1 or STORE_SCHEMA.stat().st_size > 2 * 1024 * 1024):
+        raise ValueError("native canonical schema is absent or redirected")
+    raw = STORE_SCHEMA.read_bytes()
+    entries.append(["@research_core/native_store_schema.json", len(raw), hashlib.sha256(raw).hexdigest()])
     encoded = json.dumps(entries, separators=(",", ":"), ensure_ascii=True).encode()
     if hashlib.sha256(encoded).hexdigest() != receipt["input_sha256"]:
         raise ValueError("prototype library source closure differs from selected tests")
@@ -144,29 +150,6 @@ def source_envelope(source):
         "origin_commit", "document", "fields", "source_origin_commit",
         "selected_at_commit", "retired_at_commit", "inventory_metadata",
     )}
-
-
-def delta_envelope(delta):
-    """Encode each repeated immutable source reference only once per operation.
-
-    This is an operation-local transport graph, not a retained cache. A source's
-    scientific payload digest is deliberately NOT its interning identity:
-    current/retained qualifications and Capture projection occurrences differ.
-    Equal but distinct SourceProjection objects remain separate records; native
-    preparation may share work only after validating their complete meaning.
-    """
-    records, indices, actions = [], {}, {}
-    for name in ("removed_current", "removed_retained", "added_current", "added_retained"):
-        selected = []
-        for source in getattr(delta, name):
-            identity = id(source)
-            if identity not in indices:
-                indices[identity] = len(records)
-                records.append(source_envelope(source))
-            selected.append(indices[identity])
-        actions[name] = selected
-    return {"source_records": records, "scope_actions": actions,
-            "pending_capture_projection": delta.pending_capture_projection}
 
 
 def _posting(row):
@@ -205,13 +188,22 @@ class RustIndexConnection:
 
     def _call_serialized(self, name, *arguments):
         # Closed symbols only; no arbitrary SQL, function or library selector.
-        arity = {"rhx_configure": 1, "rhx_import": 1, "rhx_apply_delta": 2,
+        arity = {"rhx_configure": 1, "rhx_import": 1,
             "rhx_read": 2, "rhx_finalize": 2, "rhx_abort": 0, "rhx_stats": 0,
             "rhx_temporal_guard": 1}
         if arity.get(name) != len(arguments) or any(type(argument) is not str for argument in arguments):
             raise ValueError("unknown native fixture call")
         sql = f"SELECT {name}({','.join('?' for _ in arguments)})"
         return json.loads(self.connection.execute(sql, arguments).fetchone()[0])
+
+    def save_content(self, previous, control, chunk=b""):
+        """The production framed transport over this fixture-owned connection."""
+        if type(control) is not dict or type(chunk) is not bytes or len(chunk) > 65536:
+            raise ValueError("native save control/chunk transport differs")
+        return json.loads(self.connection.execute(
+            "SELECT rhx_save_content(?,?,?)",
+            (_json(previous), _json(control), chunk),
+        ).fetchone()[0])
 
     def begin_import(self, *, temporal=None):
         request = {"action": "begin"}
@@ -328,13 +320,20 @@ class RustOwnerContentIndex:
                 self._previous = None
 
     def apply_delta(self, delta, *, update_lifetime=True, store_cut=None):
-        envelope = delta_envelope(delta)
-        if store_cut is not None:
-            envelope["store_cut"] = _cut_envelope(store_cut,
-                previous_name="previous", target_name="target")
+        # Exercise the SAME ordinary-save producer as serving, including bounded
+        # field chunks and native source/phase admission. Only the fixture's
+        # external transaction/cut owner differs; no native test-mode bypass.
+        from research_core.native_store import _apply_delta_stream
+        if not self.connection.in_transaction:
+            raise ValueError("native save requires the caller's Store transaction")
+        cut = None if store_cut is None else _cut_envelope(store_cut,
+            previous_name="previous", target_name="target")
         previous = self.descriptor
         self._previous = previous
-        self.descriptor = self.bridge._call("rhx_apply_delta", previous, envelope)
+        self.descriptor = validate_descriptor(
+            _apply_delta_stream(self.bridge.save_content, previous, delta, store_cut=cut),
+            projection_profile_digest=self.profile_digest,
+        )
         if update_lifetime:
             self.retire_previous_root(previous)
         return self.descriptor
@@ -349,23 +348,74 @@ class RustOwnerContentIndex:
         while True:
             page = self.bridge._call("rhx_read", self.descriptor, request)
             for row in page["items"]:
-                yield _posting(row)
+                yield self._posting(row)
             if not page["has_more"]:
                 return
             if not page["items"] or page["next_after"] is None:
                 raise ValueError("native continuation failed to advance")
             request = {**request, "after": page["next_after"]}
 
+    def _posting(self, row):
+        """Hydrate private physical continuations at the existing Posting boundary.
+
+        Native transport stays bounded. The public Posting contract already owns
+        the returned position tuple/metadata object; internal refs never escape.
+        """
+        if row is None:
+            return None
+        value = dict(row["value"])
+        value["metadata"] = dict(value["metadata"])
+        reference = value["metadata"].get("capture_descriptor")
+        if reference is not None:
+            if not isinstance(reference, dict) or reference.get("type") != "json-value-v2":
+                raise ValueError("native Capture descriptor reference differs")
+            body, offset, digest = bytearray(), 0, hashlib.sha256()
+            while True:
+                page = self.bridge._call("rhx_read", self.descriptor, {
+                    "op": "json_value", "reference": reference,
+                    "offset": offset, "limit_bytes": 65536})
+                raw = bytes.fromhex(page["body_hex"])
+                if (page["offset"] != offset or page["total_bytes"] != reference["utf8_bytes"]
+                        or page["sha256"] != reference["sha256"] or not raw):
+                    raise ValueError("native Capture descriptor page differs")
+                digest.update(raw)
+                body.extend(raw)
+                offset += len(raw)
+                if not page["has_more"]:
+                    break
+                if page["next_offset"] != offset:
+                    raise ValueError("native Capture descriptor cursor differs")
+            if offset != reference["utf8_bytes"] or digest.hexdigest() != reference["sha256"]:
+                raise ValueError("native Capture descriptor commitment differs")
+            value["metadata"]["capture_descriptor"] = json.loads(body)
+        continuation = row.get("native_positions")
+        if continuation is not None:
+            positions = list(value["positions"])
+            request = {"op": "field_positions", **continuation}
+            while True:
+                page = self.bridge._call("rhx_read", self.descriptor, request)
+                if positions and page["positions"] and page["positions"][0] <= positions[-1]:
+                    raise ValueError("native positional page did not advance")
+                positions.extend(page["positions"])
+                if not page["has_more"]:
+                    break
+                after = page["next_after"]
+                if type(after) is not int or (request["after"] is not None and after <= request["after"]):
+                    raise ValueError("native positional cursor did not advance")
+                request = {**request, "after": after}
+            value["positions"] = positions
+        return _posting({"key": row["key"], "value": value})
+
     def postings(self, directory, *, after=None, reverse=False):
         return self._pages({"op": "postings", "directory": list(directory),
             "after": None if after is None else list(after), "reverse": reverse, "limit": 128})
 
     def posting(self, directory, key):
-        return _posting(self.bridge._call("rhx_read", self.descriptor,
+        return self._posting(self.bridge._call("rhx_read", self.descriptor,
             {"op": "posting", "directory": list(directory), "key": list(key)})["item"])
 
     def posting_at_or_before(self, directory, key):
-        return _posting(self.bridge._call("rhx_read", self.descriptor,
+        return self._posting(self.bridge._call("rhx_read", self.descriptor,
             {"op": "posting_at_or_before", "directory": list(directory), "key": list(key)})["item"])
 
     def search_field(self, *, directory_prefix, query, after=None, origin_commit_at_most=None):
@@ -413,3 +463,8 @@ class RustOwnerContentIndex:
     def audit_blob(self, digest, *, offset=0, limit_bytes=1048576):
         return self.bridge._call("rhx_read", self.descriptor, {"op": "audit_blob",
             "digest": digest, "offset": offset, "limit_bytes": limit_bytes})
+
+    def audit_content(self, source, kind, *, field=None, after=None, limit_bytes=65536):
+        return self.bridge._call("rhx_read", self.descriptor, {"op": "audit_content",
+            "source": source, "kind": kind, "field": field, "after": after,
+            "limit_bytes": limit_bytes})

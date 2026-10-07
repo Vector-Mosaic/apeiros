@@ -428,6 +428,16 @@ def _connect_workspace(
             connection.close()
             raise WorkspaceSchemaError(f"workspace requires WAL journal mode, received {mode}")
         connection.execute("PRAGMA synchronous = FULL")
+    # Physical profile presence routes loading only. Authentication remains the
+    # exact schema/witness check inside the caller's held snapshot.
+    try:
+        from .native_store_profile import requires_runtime
+        if requires_runtime(connection):
+            from .native_store import attach
+            attach(connection)
+    except BaseException:
+        connection.close()
+        raise
     return connection
 
 
@@ -976,6 +986,10 @@ def verify_schema_contract(
 ) -> SchemaContractVerification:
     """Check the fixed registered schema contract without scanning Store rows."""
 
+    from .native_store_profile import has_profile, verify_schema_contract as verify_native
+    if has_profile(connection):
+        return verify_native(connection, allow_sealed_delete=allow_sealed_delete,
+                             schema_version=schema_version)
     databases = tuple(connection.execute("PRAGMA database_list"))
     if any(str(row[1]) not in {"main", "temp"} for row in databases):
         raise WorkspaceSchemaError("workspace connection has an attached database")

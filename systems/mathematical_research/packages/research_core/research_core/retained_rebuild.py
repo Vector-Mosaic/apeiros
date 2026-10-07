@@ -1,0 +1,358 @@
+"""Retained source-bound native rebuild command; never capture or activation.
+
+Each long component resumes its own committed SQLite work. The serving target
+is sealed before independent qualification, whose cursor lives in another DB.
+No exit path removes a database, run, or input. Runtime and scale readiness are
+external staging evidence, not a capability flag emitted by this command.
+"""
+
+from __future__ import annotations
+
+import argparse
+from contextlib import ExitStack, closing
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+import sys
+import time
+from typing import Any, Mapping
+
+from .json_support import canonical_json_bytes, loads_strict_json_object
+from .native_store import FORMAT_ID, NativeIndex, attach, bridge_for
+from .retained_rebuild_contract import ACTIONS, CAPABILITY_SCHEMA, CONTRACT_VERSION, RECOVERY_VERSION, RebuildContractError, safe_failure
+from .retained_rebuild_job import RetainedJob, RebuildUnitExceeded, StopControl, StopRequested
+from .retained_rebuild_native import NativeBulk, sha256_step
+from .retained_rebuild_publish import PublicationStage, seal_target, verify_sealed
+from .retained_rebuild_runs import RunFiles
+from .retained_rebuild_runtime import (
+    ALGORITHM_ID, JobLayout, MaterializationStage, held_attempt, native_configuration,
+    connect_working, open_target, read_bound_manifest, read_filesystem_capability, read_request,
+)
+from . import workspace_schema as schema
+
+
+def capabilities() -> dict[str, Any]:
+    return {"schema": CAPABILITY_SCHEMA, "contract_version": CONTRACT_VERSION, "recovery_version": RECOVERY_VERSION,
+        "format_id": FORMAT_ID, "algorithm_id": ALGORITHM_ID, "actions": list(ACTIONS),
+        "stop_signals": ["SIGTERM", "SIGINT"], "checkpoint_owners": ["target", "extraction", "verification"],
+        "progress_file": "progress.json", "result_file": "result.json", "completion_file": "completion.json",
+        "runtime_qualified": False, "qualification_evidence": None,
+        "required_evidence": ["same_filesystem_cursor_resume", "source_authentication", "native_construction",
+            "independent_qualification", "cold_open_semantic_tools", "ordinary_write_recovery",
+            "signal_stop_resume", "actual_reader_progress", "representative_scale_feasibility"]}
+
+
+def _files(layout: JobLayout, request: Mapping[str, Any]) -> RunFiles:
+    return RunFiles(layout.runs, max_segment_bytes=min(request["resources"]["memory_bytes"] // 8, 64 * 1024 * 1024) + 16)
+
+
+def _close_component(component: Any, job: RetainedJob) -> None:
+    primary = sys.exc_info()[0]
+    try:
+        component.close()
+    except Exception:
+        job.diagnostics_complete = False
+        if primary is None:
+            raise
+
+
+def _extraction_observation(job: RetainedJob, progress: Mapping[str, Any]) -> None:
+    phase, stage, unit, completed, total = "source_extraction", "source_projection", "source_rows", progress["source_rows"], None
+    source_phase = progress["source_phase"]
+    if progress["phase"] in {"receipts", "catalog", "outputs", "fields"}:
+        suffix = progress["phase"]
+        phase, stage, unit = "preparation", "preparation_" + suffix, "closure_rows"
+        completed = progress[{"receipts": "receipts_checked", "catalog": "catalog_checked", "outputs": "outputs_checked", "fields": "fields_checked"}[suffix]]
+    elif source_phase == "journals":
+        phase, stage, unit = "authentication", "source_journal", "journal_rows"
+        completed, total = progress["authenticated_journal_prefix"], progress["journal_total"]
+    elif source_phase == "source_authentication":
+        phase, stage, unit, completed = "authentication", "source_authentication", "authentication_units", progress["authentication_units"]
+    elif source_phase == "captures":
+        phase, stage, unit, completed = "source_extraction", "capture_replay", "replayed_capture_units", progress["capture_units_completed"]
+    elif source_phase in {"final_fields", "complete"}:
+        phase, stage, unit, completed = "preparation", "field_preparation", "prepared_chunks", progress["prepared_chunks"]
+    job.component_checkpoint(owner="extraction", sequence=progress["checkpoint_sequence"], phase=phase,
+        completed_units=completed, completed_bytes=progress["bytes"], unit=unit)
+    job.observe({"unit": unit, "completed_units": completed, "total_units": total, "pending_units": None,
+        "read_bytes": progress["authentication_bytes"] + progress["prepared_raw_bytes"] + progress["capture_bytes_completed"],
+        "written_bytes": progress["prepared_folded_bytes"]}, stage=stage)
+    if not progress["diagnostics_complete"]:
+        job.diagnostics_complete = False
+
+
+def _extract(job: RetainedJob, layout: JobLayout, files: RunFiles) -> Mapping[str, Any]:
+    from .retained_rebuild_extraction import ExtractionStage, recover_frozen
+
+    previous = job.state["components"].get("source", {}).get("frozen")
+    if previous is not None:
+        return previous
+    database = layout.work / "sources.sqlite3"
+    if database.exists() and not database.stat().st_mode & 0o222:
+        reference = recover_frozen(database, job.request)
+    else:
+        connection = connect_working(database, create=not database.exists())
+        stage = None
+        try:
+            present = connection.execute("SELECT 1 FROM sqlite_master WHERE name='rebuild_extraction_stage'").fetchone()
+            closed = present and loads_strict_json_object(connection.execute(
+                "SELECT state_json FROM rebuild_extraction_stage WHERE singleton=1").fetchone()[0])["phase"] == "closed"
+            if closed:
+                connection.close()
+                reference = recover_frozen(database, job.request)
+            else:
+                attach(connection)
+                config = native_configuration(job.request)
+                connection.execute(f"PRAGMA cache_size=-{max(1, job.request['resources']['memory_bytes'] // 16 // 1024)}")
+                native = NativeBulk(connection, config)
+                identity = job.state["components"]["input"]["binding"]["database_file"]
+                stage = ExtractionStage(Path(job.request["source"]["backup_root"]) / "workspace.sqlite3", connection,
+                    job.request, source_file_identity=identity, native=native, files=files,
+                    initialize=not bool(present), observe=lambda work: job.observe(work, stage="field_preparation"))
+                while True:
+                    job.stop.check()
+                    layout.require_disk_headroom(job.request)
+                    progress = stage.step({"max_units": 256, "max_bytes": min(job.request["resources"]["memory_bytes"] // 8, 64 * 1024 * 1024),
+                        "deadline_monotonic": time.monotonic() + job.request["resources"]["unit_target_ms"] / 1000,
+                        "stop_requested": lambda: job.stop.requested})
+                    _extraction_observation(job, progress)
+                    if progress["required_bytes"]:
+                        raise RebuildContractError("source unit needs a larger admitted resource envelope", reason="resource_budget", operation="retained_input")
+                    if progress["complete"]:
+                        break
+                    job.stop.check()
+                reference = stage.freeze()
+        finally:
+            if stage is not None:
+                _close_component(stage, job)
+            else:
+                _close_component(connection, job)
+
+    def acknowledge(_connection, _budget):
+        state = dict(job.state)
+        state["components"] = {**state["components"], "source": {"frozen": reference}}
+        state.update(phase="ordinary_build", unit="ordinary_pages", completed_units=0, completed_bytes=0)
+        return state
+
+    job.run_unit(acknowledge)  # Downstream acknowledgment, not extraction authority.
+    return reference
+
+
+def _build(job: RetainedJob, layout: JobLayout) -> None:
+    if job.state["built"]:
+        return
+    if job.state["components"].get("input", {}).get("phase") != "done":
+        stage = MaterializationStage(job, layout)
+        try:
+            while job.state["components"].get("input", {}).get("phase") != "done":
+                job.stop.check()
+                job.set_stage(job.state["phase"])
+                stage.step()
+        finally:
+            _close_component(stage, job)
+    files = _files(layout, job.request)
+    reference = _extract(job, layout, files)
+    from .retained_rebuild_extraction import verify_frozen
+    from .retained_rebuild_construction import ConstructionStage
+
+    with verify_frozen(reference, job.request) as frozen:
+        if job.state["components"].get("closure") is None:
+            frozen.validate_open()
+            if any(row[1] not in {"main", "temp"} for row in job.connection.execute("PRAGMA database_list")):
+                raise RebuildContractError("target has an unexpected construction attachment")
+            job.connection.execute("ATTACH DATABASE ? AS rebuild_source", (frozen.path.as_uri() + "?mode=ro&immutable=1",))
+            construction = ConstructionStage(job, layout, frozen, files,
+                casefold_digest=frozen.construction_binding()["casefold_digest"])
+            while not construction.step():
+                job.stop.check()
+                layout.require_disk_headroom(job.request)
+            descriptor = construction.completed_manifest()
+        else:
+            descriptor = None  # Durable closure already retained this descriptor.
+        publication = PublicationStage(job, layout, frozen, descriptor)
+        while not publication.step():
+            job.stop.check()
+
+
+def _qualification_observation(job: RetainedJob, status: Mapping[str, Any]) -> None:
+    # The composer returns actual active component work separately from its
+    # checkpoint sequence; successful calls alone are not useful work counts.
+    work = status["work"]
+    stage = "qualified" if status["qualification_complete"] else "verify_" + status["phase"]
+    stage = {
+        ("input", "journals"): "verify_input_journals",
+        ("input", "source_authentication"): "verify_input_authentication",
+        ("input", "captures"): "verify_input_captures",
+        ("input", "final_fields"): "verify_input_fields",
+        ("timeline", "terms"): "verify_timeline_terms",
+        ("timeline", "targets"): "verify_timeline_targets",
+        ("timeline", "fragments"): "verify_timeline_fragments",
+        ("timeline", "compare"): "verify_timeline_compare",
+        ("graph", "walk"): "verify_graph_walk",
+        ("graph", "coverage"): "verify_graph_coverage",
+        ("graph", "inventory:pages"): "verify_graph_pages",
+        ("graph", "inventory:blobs"): "verify_graph_blobs",
+        ("cas", "inventory"): "verify_cas_inventory",
+        ("cas", "hash"): "verify_cas_hash",
+        ("cas", "fence"): "verify_cas_fence",
+        ("cas", "closure"): "verify_cas_closure",
+        ("cas", "expectations"): "verify_cas_expectations",
+        ("cas", "directives"): "verify_cas_directives",
+    }.get((status["phase"], status["subphase"]), stage)
+    if status["phase"] == "cas" and status["subphase"].startswith("directives:"):
+        stage = "verify_cas_directives"
+    if status["phase"] == "input":
+        if status["subphase"].startswith("source_authentication:"):
+            stage = "verify_input_authentication"
+        elif status["subphase"].startswith("captures:"):
+            stage = "verify_input_captures"
+    job.component_checkpoint(owner="verification", sequence=status["checkpoint_sequence"],
+        phase="qualified" if status["qualification_complete"] else "qualification",
+        completed_units=work["completed_units"], completed_bytes=work["written_bytes"], unit=work["unit"])
+    job.observe(work, stage=stage)
+
+
+def _qualify(job: RetainedJob, layout: JobLayout) -> None:
+    from .retained_rebuild_extraction import verify_frozen
+    from .retained_rebuild_qualification import RetainedQualification
+
+    if not job.state["built"]:
+        raise RebuildContractError("qualification requires a built artifact")
+    verify_sealed(layout)
+    job.state = {**job.state, "sealed": True}
+    completion = job.state["completion"]
+    descriptor = job.state["components"]["closure"]["descriptor"]
+    manifest = read_bound_manifest(job.request)
+    capability = read_filesystem_capability(layout, job.request)
+    reference = job.state["components"]["source"]["frozen"]
+    with ExitStack() as stack:
+        frozen = stack.enter_context(verify_frozen(reference, job.request))
+        source = stack.enter_context(closing(schema.open_immutable_snapshot_connection(Path(job.request["source"]["backup_root"]) / "workspace.sqlite3")))
+        source.execute("PRAGMA query_only=ON")
+        source.execute("BEGIN")
+        job.connection.execute("PRAGMA query_only=ON")
+        job.connection.execute("BEGIN")
+        verification_path = layout.work / "verification.sqlite3"
+        verifier = stack.enter_context(closing(connect_working(verification_path, create=not verification_path.exists())))
+        attach(verifier)
+        introduction = loads_strict_json_object(job.connection.execute("SELECT witness_json FROM rhx_store_profile WHERE singleton=1").fetchone()[0])
+        index = NativeIndex(bridge_for(job.connection), descriptor)
+        binding = {"request_sha256": job.request_sha256,
+            "completion_sha256": hashlib.sha256(canonical_json_bytes(completion)).hexdigest(),
+            "target_descriptor": descriptor, "project_id": job.request["source"]["project_id"],
+            "source_cut": job.request["source"]["project_commit"], "target_cut": completion["target_commit"],
+            "target_root_identity": layout.workspace.root_identity, "extraction_closure_sha256": reference["closure_sha256"],
+            "filesystem_capability_sha256": job.request["software"]["filesystem_capability_sha256"]}
+        qualifier = None
+        while True:
+            job.stop.check()
+            layout.require_disk_headroom(job.request)
+            deadline = time.monotonic() + job.request["resources"]["unit_target_ms"] / 1000
+            interrupted = lambda: int(job.stop.requested or time.monotonic() >= deadline)
+            verifier.execute("BEGIN IMMEDIATE")
+            for connection in (source, job.connection, verifier):
+                connection.set_progress_handler(interrupted, 10000)
+            try:
+                if qualifier is None:
+                    qualifier = RetainedQualification.open(source, job.connection, verifier, index=index, binding=binding,
+                        source_binding=job.request["source"], completion=completion, introduction=introduction,
+                        manifest=manifest, target_root=layout.workspace.root, hash_step=sha256_step,
+                        frozen_extraction=frozen, cas_capability=capability)
+                status = qualifier.step({"max_units": 256, "max_bytes": min(job.request["resources"]["memory_bytes"] // 8, 64 * 1024 * 1024),
+                    "deadline_monotonic": deadline, "stop_requested": lambda: job.stop.requested})
+                for connection in (source, job.connection, verifier):
+                    connection.set_progress_handler(None, 0)
+                verifier.execute("COMMIT")
+            except BaseException as error:
+                for connection in (source, job.connection, verifier):
+                    try:
+                        connection.set_progress_handler(None, 0)
+                    except Exception:
+                        job.diagnostics_complete = False
+                try:
+                    if verifier.in_transaction:
+                        verifier.execute("ROLLBACK")
+                except Exception:
+                    job.checkpoint_verified = False
+                    job.diagnostics_complete = False
+                if isinstance(error, sqlite3.OperationalError) and getattr(error, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+                    if job.stop.requested:
+                        raise StopRequested() from error
+                    raise RebuildUnitExceeded("qualification unit exceeded selected execution target") from error
+                raise
+            _qualification_observation(job, status)
+            if status["qualification_complete"]:
+                job.qualification_sha256 = status["qualification_sha256"]
+                job.state = {**job.state, "qualified": True, "phase": "qualified"}
+                return
+
+
+def execute(action: str, request_path: Path, job_root: Path, attempt_id: str,
+            *, stop: StopControl | None = None) -> dict[str, Any]:
+    request = read_request(request_path)
+    layout = JobLayout.open(job_root, request, create=action in {"build", "resume"})
+    # A composing caller may retain the same requested state across a later
+    # read-only check. Nested handler installation never resets this control.
+    stop = StopControl() if stop is None else stop
+    with held_attempt(layout, request, stop):
+        layout.require_disk_headroom(request)
+        connection = open_target(layout, request, create=action in {"build", "resume"}, read_only=action == "qualify")
+        job = None
+        try:
+            job = RetainedJob(connection, request, job_root=layout.root, attempt_id=attempt_id, action=action, stop=stop)
+            if not layout.workspace.database.stat().st_mode & 0o222:
+                verify_sealed(layout)
+                job.state = {**job.state, "sealed": True}
+            job.emit("active", force=True)
+            job.stop.check()
+            if action in {"build", "resume"}:
+                _build(job, layout)
+            elif action == "seal":
+                seal_target(job, layout)
+            elif action == "qualify":
+                _qualify(job, layout)
+            return job.result("complete")
+        except StopRequested:
+            if job is None:
+                raise
+            return job.result("stopped")
+        except BaseException as error:
+            if job is None:
+                raise
+            return job.result("failed", error)
+        finally:
+            # Close task-owned handles only. There is intentionally no deletion.
+            try:
+                if job is not None and job.connection is not connection:
+                    job.connection.close()
+                connection.close()
+            except Exception:
+                pass  # Never replace the primary result/failure during close.
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=(*ACTIONS, "capabilities"))
+    parser.add_argument("--request", type=Path)
+    parser.add_argument("--job-root", type=Path)
+    parser.add_argument("--attempt-id")
+    arguments = parser.parse_args(argv)
+    if arguments.action == "capabilities":
+        print(canonical_json_bytes(capabilities()).decode())
+        return 0
+    if arguments.request is None or arguments.job_root is None or arguments.attempt_id is None:
+        parser.error("operation requires --request, --job-root and --attempt-id")
+    try:
+        result = execute(arguments.action, arguments.request, arguments.job_root, arguments.attempt_id)
+    except BaseException as error:
+        # Startup may precede a safely opened job. Still retain bounded useful
+        # facts on the supervisor's stderr, never raw traceback/source contents.
+        print(json.dumps({"schema": "research_core.retained_rebuild_startup_failure.v1", "failure": safe_failure(error)}, separators=(",", ":")), file=sys.stderr)
+        return 2
+    print(canonical_json_bytes(result).decode())
+    return 1 if result["status"] == "failed" else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -274,6 +274,36 @@ migration and corresponding schema/digest update.
 The inactive `.6` upgrade preserves those bytes and records while constructing
 the complete successor. Retention is not a compatibility lane.
 
+## Retained native rebuild artifacts
+
+[Private operational or separate-project material omitted.]
+
+The target preserves source science and original journal history, records a
+truthful native-index introduction at original cut B+1, and uses a distinct closed
+destination writer epoch without acquiring live source authority. The public
+Store and semantic tools retain their existing meanings; compact native IDs are
+physical custody, not new agent-visible owner references. The profile witness
+binds the request and authenticated source closure. Normal cold-open validates
+the fixed scalar predecessor/introduction boundary, while complete independent
+source, timeline, graph, scientific-preservation and CAS checks remain separate.
+
+Construction-only tables are drained in bounded key batches and their exact
+empty schemas dropped before Store publication; the serving pages, scientific
+rows and small retained job/provenance catalog remain. This does not perform a
+whole-target VACUUM or remove the working databases, immutable runs or input.
+Sealing is a separate main-file checkpoint/protection operation. Qualification
+opens the sealed target read-only and keeps its cursor in its own working DB.
+The filesystem continuation capability is a controller-admitted, exact-hash-bound
+fixture result for the selected filesystem and kernel, not a caller assertion.
+
+Build, seal and qualification results are distinct. Failure or interruption
+retains all databases and runs; this command has no capture, activation or
+disposal operation. Subsequent disposition remains governed by the
+[database recovery-coverage rule](../../../../instructions/practice/verifying_work.md#preserve-database-recovery-coverage).
+These are implemented source boundaries, not evidence that the new path is
+qualified or deployed; [Testing](Testing.md#retained-native-rebuild-qualification)
+owns the remaining checks.
+
 ## Current boundary
 
 Current implementation and deployment evidence lives in [Status](Status.md)

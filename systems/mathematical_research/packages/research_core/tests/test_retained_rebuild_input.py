@@ -1,0 +1,223 @@
+"""Retained input units; run native/Store fixtures only on admitted RH staging.
+
+These fixtures do not qualify full-corpus duration or independent source
+semantics. They exercise exact byte hashing, transaction-coupled row progress,
+and a file rename whose final catalog write was lost. No mock runtime profile.
+"""
+from __future__ import annotations
+
+from contextlib import closing
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import stat
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+PACKAGE_ROOT = Path(__file__).resolve().parents[1]
+TEST_ROOT = Path(__file__).resolve().parent
+for path in (PACKAGE_ROOT, TEST_ROOT):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
+
+from research_core.retained_rebuild_input import InputMaterializationError, InputMaterializer
+
+
+class InputCopyUnitTests(unittest.TestCase):
+    def test_sql_row_copy_keeps_exact_values_and_row_cursor_in_one_transaction(self):
+        with TemporaryDirectory() as directory, closing(sqlite3.connect(":memory:", isolation_level=None)) as output:
+            source = Path(directory) / "input.sqlite3"
+            with closing(sqlite3.connect(source)) as original:
+                original.execute("CREATE TABLE science(id TEXT PRIMARY KEY, body TEXT, raw BLOB, n INTEGER)")
+                original.execute("INSERT INTO science(rowid,id,body,raw,n) VALUES(?,?,?,?,?)",
+                                 (-8, "first", "δ\x00🙂" * 8192, b"\x00\xff", None))
+                original.execute("INSERT INTO science(rowid,id,body,raw,n) VALUES(?,?,?,?,?)",
+                                 (7, "second", "", None, 2**62))
+                original.commit()
+            output.execute("ATTACH DATABASE ? AS retained_input", (source.as_uri() + "?mode=ro&immutable=1",))
+            instance = object.__new__(InputMaterializer)
+            instance.connection, instance._attached = output, True
+            instance._objects = ({"type": "table", "name": "science", "table": "science",
+                                  "sql": "CREATE TABLE science(id TEXT PRIMARY KEY, body TEXT, raw BLOB, n INTEGER)"},)
+            cursor = dict(object=0, table=0, after=None, rows=0, row_bytes=0, largest_row_bytes=0)
+            output.execute("BEGIN")
+            instance._science_step(cursor, 32, 100, lambda: False)
+            output.commit()
+            saved = dict(cursor)
+            output.execute("BEGIN")
+            instance._science_step(cursor, 32, 100, lambda: False)
+            self.assertEqual(cursor["rows"], 1)
+            self.assertGreater(cursor["largest_row_bytes"], 32)
+            output.rollback()
+            self.assertEqual(output.execute("SELECT count(*) FROM science").fetchone()[0], 0)
+            cursor = saved
+            output.execute("BEGIN")
+            instance._science_step(cursor, 32, 100, lambda: False)
+            output.commit()
+            self.assertEqual(cursor["after"], -8)
+            output.execute("BEGIN")
+            instance._science_step(cursor, 32, 100, lambda: False)
+            output.commit()
+            self.assertEqual(cursor["rows"], 2)
+            self.assertEqual(tuple(output.execute("SELECT rowid,* FROM science ORDER BY rowid")),
+                             tuple(output.execute("SELECT rowid,* FROM retained_input.science ORDER BY rowid")))
+
+    def test_file_checkpoint_recovers_uncommitted_tail_and_final_rename(self):
+        with TemporaryDirectory() as directory:
+            instance = object.__new__(InputMaterializer)
+            instance.target = Path(directory)
+            cursor = dict(target_identity=None)
+            relative = "cas/sha256/ab/" + "c" * 62
+            instance._open_part(relative, cursor)
+            identity = list(cursor["target_identity"])
+            instance._write_chunk(relative, cursor, b"prefix", 0, final=False)
+            # The file effect occurred, but the corresponding offset commit did
+            # not. Reusing offset zero trims only that exact identified part.
+            instance._write_chunk(relative, cursor, b"prefix", 0, final=False)
+            instance._write_chunk(relative, cursor, b"tail", 6, final=True)
+            self.assertEqual((instance.target / relative).read_bytes(), b"prefixtail")
+            # Lost final database commit: final path is accepted only with the
+            # same inode and exact expected tail, not as a caller-verified flag.
+            instance._write_chunk(relative, {"target_identity": identity}, b"tail", 6, final=True)
+            with self.assertRaises(InputMaterializationError):
+                instance._write_chunk(relative, cursor, b"fail", 6, final=True)
+            os.chmod(instance.target / relative, stat.S_IRUSR | stat.S_IWUSR)
+
+    def test_unbound_nonempty_part_is_not_overwritten(self):
+        with TemporaryDirectory() as directory:
+            instance = object.__new__(InputMaterializer)
+            instance.target = Path(directory)
+            part = instance.target / "deletion_fence.json.retained-part"
+            part.write_bytes(b"unowned")
+            with self.assertRaises(InputMaterializationError):
+                instance._open_part("deletion_fence.json", {"target_identity": None})
+            self.assertEqual(part.read_bytes(), b"unowned")
+
+    def test_final_read_only_part_finishes_rename_without_reopening_writable(self):
+        with TemporaryDirectory() as directory:
+            instance = object.__new__(InputMaterializer)
+            instance.target = Path(directory)
+            cursor = dict(target_identity=None)
+            relative = "deletion_fence.json"
+            instance._open_part(relative, cursor)
+            instance._write_chunk(relative, cursor, b"prefixtail", 0, final=False)
+            part = instance._part(relative)
+            os.chmod(part, stat.S_IRUSR)
+            instance._write_chunk(relative, cursor, b"tail", 6, final=True)
+            self.assertFalse(part.exists())
+            self.assertEqual((instance.target / relative).read_bytes(), b"prefixtail")
+            os.chmod(instance.target / relative, stat.S_IRUSR | stat.S_IWUSR)
+
+
+@unittest.skipUnless(os.environ.get("RH_NATIVE_INDEX_LIBRARY") and os.environ.get("RH_NATIVE_INDEX_SHA256"),
+                     "requires the exact staging-admitted native library")
+class NativeInputMaterializationTests(unittest.TestCase):
+    def fixture(self):
+        from test_workspace_recovery import WorkspaceRecoveryTests
+        fixture = WorkspaceRecoveryTests(methodName="runTest")
+        self.addCleanup(fixture.doCleanups)
+        fixture.setUp()
+        backup = fixture.create_backup("retained-input-unit")
+        target = fixture.root / "retained-target"
+        target.mkdir()
+        from research_core.workspace_recovery import _remove_tree
+        self.addCleanup(_remove_tree, target, owned_parent=fixture.root, ignore_errors=True)
+        return fixture, backup, target
+
+    def connect(self, target):
+        from research_core import native_store, workspace_schema
+        connection = workspace_schema._connect_workspace(target / "workspace.sqlite3")
+        native_store.attach(connection)
+        connection.execute("CREATE TABLE IF NOT EXISTS input_test_cursor(singleton INTEGER PRIMARY KEY, body TEXT)")
+        connection.execute("INSERT OR IGNORE INTO input_test_cursor VALUES(1,'null')")
+        return connection
+
+    @staticmethod
+    def cursor(connection):
+        return json.loads(connection.execute("SELECT body FROM input_test_cursor WHERE singleton=1").fetchone()[0])
+
+    def advance(self, instance, *, budget=16384, rollback=False, stop=False):
+        connection = instance.connection
+        cursor = self.cursor(connection)
+        instance.prepare(cursor)
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            result = instance.step(cursor, byte_budget=budget, row_budget=8, should_stop=lambda: stop)
+            connection.execute("UPDATE input_test_cursor SET body=? WHERE singleton=1", (json.dumps(result.cursor),))
+            connection.rollback() if rollback else connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+        return result
+
+    def test_complete_copy_reopens_checkpoint_without_rehashing_prior_bytes(self):
+        from research_core.native_store_profile import scientific_schema_objects
+        fixture, backup, target = self.fixture()
+        connection = self.connect(target)
+        instance = InputMaterializer(connection, backup_root=backup.path,
+                                     manifest_sha256=backup.manifest.manifest_sha256, target_root=target)
+        self.assertEqual(self.advance(instance, stop=True).cursor["verified_bytes"], 0)
+        self.advance(instance)
+        first = self.cursor(connection)
+        self.assertGreater(first["offset"], 0)
+        self.advance(instance, rollback=True)
+        self.assertEqual(self.cursor(connection), first)
+        instance.close()
+        connection.close()
+        connection = self.connect(target)
+        try:
+            instance = InputMaterializer(connection, backup_root=backup.path,
+                                         manifest_sha256=backup.manifest.manifest_sha256, target_root=target)
+            self.assertEqual(self.cursor(connection), first)
+            for _ in range(10000):
+                result = self.advance(instance)
+                if result.done:
+                    break
+            else:
+                self.fail("bounded fixture did not complete within its unit bound")
+            instance.close()
+            self.assertEqual(result.cursor["verified_bytes"], result.counters["input_bytes"])
+            self.assertEqual(connection.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+            self.assertEqual(tuple(connection.execute("PRAGMA foreign_key_check")), ())
+            self.assertIsNone(connection.execute("SELECT 1 FROM sqlite_master WHERE name='owner_content_index_node'").fetchone())
+            with closing(sqlite3.connect(backup.path.joinpath("workspace.sqlite3").as_uri() + "?mode=ro&immutable=1", uri=True)) as source:
+                for item in scientific_schema_objects():
+                    if item["type"] == "table":
+                        table = '"' + item["name"].replace('"', '""') + '"'
+                        self.assertEqual(tuple(tuple(row) for row in connection.execute(f"SELECT rowid,* FROM {table} ORDER BY rowid")),
+                                         tuple(source.execute(f"SELECT rowid,* FROM {table} ORDER BY rowid")), item["name"])
+            for record in backup.manifest.evidence_inventory:
+                if record.sha256 in instance.restorable:
+                    self.assertEqual(hashlib.sha256((target / record.logical_path).read_bytes()).hexdigest(), record.sha256)
+                else:
+                    self.assertFalse((target / record.logical_path).exists())
+            self.assertEqual((target / "deletion_fence.json").read_bytes(), instance.fence)
+        finally:
+            connection.close()
+
+    def test_resume_rejects_changed_source_custody_and_wrong_pin(self):
+        _, backup, target = self.fixture()
+        with closing(self.connect(target)) as connection:
+            with self.assertRaises(InputMaterializationError):
+                InputMaterializer(connection, backup_root=backup.path,
+                                  manifest_sha256="0" * 64, target_root=target)
+            instance = InputMaterializer(connection, backup_root=backup.path,
+                                         manifest_sha256=backup.manifest.manifest_sha256, target_root=target)
+            self.advance(instance)
+            cursor = self.cursor(connection)
+            changed = dict(cursor)
+            changed["binding"] = {**cursor["binding"], "source_path": str(target)}
+            with self.assertRaises(InputMaterializationError):
+                instance.prepare(changed)
+            changed = dict(cursor)
+            changed["offset"] += 1
+            with self.assertRaises(InputMaterializationError):
+                instance.prepare(changed)
+            instance.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

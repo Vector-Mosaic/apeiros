@@ -135,6 +135,7 @@ from .workspace_schema import (
     migration_set_digest,
     owner_content_compressed_storage,
     owner_content_current_root_storage,
+    open_immutable_snapshot_connection,
     open_snapshot_connection,
     schema_object_digest,
     verify_schema_contract,
@@ -4287,16 +4288,14 @@ def _current_mission_unresolved_owner_facts_from_connection(
 
     metadata = connection.execute("SELECT * FROM workspace_metadata WHERE singleton = 1").fetchone()
     if metadata is not None and int(metadata["schema_version"]) == 12:
-        from .owner_content_index import OwnerContentIndex, presence_directory_key
-        from .owner_content_projection import PROFILE_SHA256
-
+        from .owner_content_index import presence_directory_key
+        from .owner_content_access import _index
         binding = _owner_content_binding_at_cut(
             connection, project_id=str(metadata["project_id"]),
             source_project_commit=int(metadata["current_project_commit"]),
         )
-        index = OwnerContentIndex(
-            connection, PROFILE_SHA256, binding["owner_content_index"],
-            integrity_error=WorkspaceIntegrityError,
+        index = _index(
+            connection, binding["owner_content_index"],
             compressed_storage=owner_content_compressed_storage(str(metadata["application_version"])),
             current_root_storage=owner_content_current_root_storage(str(metadata["application_version"])),
         )
@@ -9301,9 +9300,8 @@ def _schema12_typed_source_inventory(
 ) -> tuple[Any, tuple[str, ...]]:
     """Open the existing sealed inventory in one explicitly routed scope."""
 
-    from .owner_content_index import OwnerContentIndex, inventory_directory_key
-    from .owner_content_projection import PROFILE_SHA256
-
+    from .owner_content_index import inventory_directory_key
+    from .owner_content_access import _index
     current_commit = int(metadata["current_project_commit"])
     bindings = _root6_transition_bindings_at_cut(
         connection, project_id=project_id, project_commit_no=current_commit,
@@ -9312,9 +9310,8 @@ def _schema12_typed_source_inventory(
         raise WorkspaceIntegrityError(
             "schema12 historical typed origin lacks its sealed inventory"
         )
-    index = OwnerContentIndex(
-        connection, PROFILE_SHA256, bindings.owner_content_index,
-        integrity_error=WorkspaceIntegrityError,
+    index = _index(
+        connection, bindings.owner_content_index,
         compressed_storage=owner_content_compressed_storage(str(metadata["application_version"])),
         current_root_storage=owner_content_current_root_storage(str(metadata["application_version"])),
     )
@@ -11342,9 +11339,11 @@ def _require_root_hook_index_origin_binding(
             descriptor, index_family=index_family,
         )
     )
-    schema = verify_schema_contract(
-        connection, schema_version=int(connection.execute("PRAGMA user_version").fetchone()[0]),
-    )
+    schema = _active_audit_verified_schema(connection, project_id=project_id)
+    if schema is None:
+        schema = verify_schema_contract(
+            connection, schema_version=int(connection.execute("PRAGMA user_version").fetchone()[0]),
+        )
     bindings = _root6_transition_bindings_at_cut(
         connection,
         project_id=project_id,
@@ -18004,7 +18003,9 @@ def _owner_content_descriptor_from_journal(
     try:
         raw = str(row["owner_content_index_json"])
         value = loads_strict_json_object(raw)
-        value = validate_descriptor(value, PROFILE_SHA256)
+        from .native_store import is_native_descriptor, validate_descriptor as validate_native
+        value = (validate_native(value) if is_native_descriptor(value)
+                 else validate_descriptor(value, PROFILE_SHA256))
         if canonical_json_bytes(value).decode("utf-8") != raw:
             raise ValueError("descriptor fields or canonical encoding differ")
     except (KeyError, TypeError, ValueError, UnicodeDecodeError) as exc:
@@ -18025,6 +18026,9 @@ def _root6_schema_contract_at_cut(
     schema contract. Physical schema validation remains a separate prerequisite.
     """
 
+    from .native_store_profile import has_profile, schema_at_cut
+    if has_profile(connection):
+        physical_schema = schema_at_cut(connection, project_commit_no, physical_schema)
     version = physical_schema.schema_version
     if version not in {10, 12}:
         raise WorkspaceIntegrityError("root6 schema proof names another generation")
@@ -18286,6 +18290,8 @@ def _root6_transition_bindings_at_cut(
         )
     row = rows[0]
     owner_content_index = _owner_content_descriptor_from_journal(row)
+    from .native_store_profile import validate_cut_descriptor
+    validate_cut_descriptor(connection, project_commit_no, owner_content_index)
     if (owner_content_index is not None) != (schema_contract["schema_version"] == 12):
         raise WorkspaceIntegrityError("owner-content index binding differs from its schema cut")
     try:
@@ -27219,6 +27225,7 @@ class WorkspaceStore:
     ) -> None:
         self.paths = paths
         self.project_id = _require_text(project_id, "project_id")
+        self._sealed_read_only_identity: tuple[int, ...] | None = None
         self._clock = clock
         self._observer = observer
         self._observation_environment = ObservationEnvironment(observation_environment)
@@ -27524,6 +27531,8 @@ class WorkspaceStore:
         """
         try:
             if schema is None:
+                schema = _active_audit_verified_schema(connection, project_id=self.project_id)
+            if schema is None:
                 schema = verify_schema_contract(
                     connection, schema_version=int(connection.execute("PRAGMA user_version").fetchone()[0]),
                 )
@@ -27808,6 +27817,8 @@ class WorkspaceStore:
 
         try:
             if schema is None:
+                schema = _active_audit_verified_schema(connection, project_id=self.project_id)
+            if schema is None:
                 physical_schema_version = int(
                     connection.execute("PRAGMA user_version").fetchone()[0]
                 )
@@ -27912,6 +27923,60 @@ class WorkspaceStore:
         finally:
             connection.close()
         return store
+
+    @classmethod
+    def open_sealed_read_only(
+        cls,
+        paths: WorkspacePaths,
+        *,
+        expected_project_id: str | None = None,
+        expected_canonical_authority: Mapping[str, Any] | None = None,
+        clock: Callable[[], str] = _utc_now,
+        observer: WorkspaceObserver = NOOP_WORKSPACE_OBSERVER,
+        observation_environment: ObservationEnvironment = ObservationEnvironment.LOCAL,
+    ) -> "WorkspaceStore":
+        """Open a protected native DELETE image without activation or migration.
+
+        Only the current-generation scalar boundary is authenticated here, not
+        all retained history. Ordinary reads retain their own exact proofs. The
+        returned Store cannot claim a writer, unseal, or open a write connection.
+        """
+        from . import native_store_profile as native_profile
+        identity = native_profile.sealed_file_identity(paths)
+        marker = paths.root / _TAKEOVER_UNSEAL_MARKER
+        if os.path.lexists(marker):
+            raise WorkspaceIntegrityError("workspace has an incomplete takeover activation")
+        connection = open_immutable_snapshot_connection(paths.database)
+        schema_token = None
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("BEGIN")
+            if not native_profile.requires_runtime(connection):
+                raise WorkspaceIntegrityError("sealed read-only opening requires the native Store profile")
+            verified = native_profile.verify_schema_contract(connection, allow_sealed_delete=True)
+            row = connection.execute("SELECT * FROM workspace_metadata WHERE singleton=1").fetchone()
+            if row is None:
+                raise WorkspaceIntegrityError("workspace metadata is missing")
+            project_id = row["project_id"]
+            if expected_project_id is not None and project_id != expected_project_id:
+                raise WorkspaceIntegrityError("workspace project identity mismatch")
+            if expected_canonical_authority is not None and row["canonical_authority_digest"] != canonical_payload(expected_canonical_authority).sha256:
+                raise WorkspaceIntegrityError("workspace canonical authority binding mismatch")
+            if (row["schema_version"], row["root_digest_version"], row["operating_mode"]) != (12, 6, "mission_runtime") or (
+                row["current_writer_epoch"] is not None or row["lifecycle"] not in {"offline", "quiesced"}
+            ):
+                raise WorkspaceIntegrityError("sealed native Store requires an inactive current generation")
+            store = cls(paths, project_id, clock=clock, observer=observer,
+                        observation_environment=observation_environment)
+            store._sealed_read_only_identity = identity
+            schema_token = _ACTIVE_SEALED_READ_SCHEMA.set((connection, project_id, verified))
+            store._verify_native_root6_retrieval_boundary(connection, row)
+            store._require_sealed_read_only_identity()
+            return store
+        finally:
+            if schema_token is not None:
+                _ACTIVE_SEALED_READ_SCHEMA.reset(schema_token)
+            connection.close()
 
     @classmethod
     def open_takeover_target(
@@ -28070,6 +28135,24 @@ class WorkspaceStore:
                 )
             yield recovery_bound
             return
+        if self._sealed_read_only_identity is not None:
+            from .native_store_profile import verify_schema_contract as verify_native_schema
+            self._require_sealed_read_only_identity()
+            connection = open_immutable_snapshot_connection(self.paths.database)
+            schema_token = None
+            try:
+                connection.execute("PRAGMA query_only=ON")
+                connection.execute("BEGIN")
+                verified = verify_native_schema(connection, allow_sealed_delete=True)
+                schema_token = _ACTIVE_SEALED_READ_SCHEMA.set((connection, self.project_id, verified))
+                self._require_sealed_read_only_identity()
+                yield connection
+                self._require_sealed_read_only_identity()
+            finally:
+                if schema_token is not None:
+                    _ACTIVE_SEALED_READ_SCHEMA.reset(schema_token)
+                connection.close()
+            return
         self.paths.revalidate_physical(require_root=True, require_database=True)
         connection = (
             open_snapshot_connection(self.paths.database)
@@ -28081,7 +28164,19 @@ class WorkspaceStore:
         finally:
             connection.close()
 
+    def _require_writable(self) -> None:
+        if self._sealed_read_only_identity is not None:
+            raise WorkspaceIntegrityError("sealed read-only Store rejects writable operations")
+
+    def _require_sealed_read_only_identity(self) -> None:
+        from .native_store_profile import sealed_file_identity
+        if os.path.lexists(self.paths.root / _TAKEOVER_UNSEAL_MARKER):
+            raise WorkspaceIntegrityError("workspace has an incomplete takeover activation")
+        if sealed_file_identity(self.paths) != self._sealed_read_only_identity:
+            raise WorkspaceIntegrityError("sealed read-only Store physical identity changed")
+
     def _require_no_incomplete_takeover(self) -> None:
+        self._require_writable()
         marker = self.paths.root / _TAKEOVER_UNSEAL_MARKER
         if (
             (marker.exists() or marker.is_symlink())
@@ -28141,16 +28236,18 @@ class WorkspaceStore:
                 "direct recovery read scope cannot be nested or overlap checkpoint writing"
             )
         self.paths.revalidate_physical(require_root=True, require_database=True)
-        connection = open_snapshot_connection(self.paths.database)
+        read_scope = ExitStack()
+        connection = read_scope.enter_context(self._connection(read_only=True))
         token = None
         history_cache_token = None
         commit_cache_token = None
         try:
-            if connection.in_transaction:
+            if connection.in_transaction and self._sealed_read_only_identity is None:
                 raise WorkspaceIntegrityError(
                     "direct recovery snapshot opened with an unexpected transaction"
                 )
-            connection.execute("BEGIN")
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
             connection.execute(
                 "SELECT current_project_commit FROM workspace_metadata WHERE singleton = 1"
             ).fetchone()
@@ -28171,7 +28268,7 @@ class WorkspaceStore:
                 _ACTIVE_EXPLICIT_HISTORY_READ_CACHE.reset(history_cache_token)
             if token is not None:
                 self._direct_recovery_read_connection.reset(token)
-            connection.close()
+            read_scope.close()
 
     def read_direct_recovery_facts(
         self,
@@ -28306,9 +28403,11 @@ class WorkspaceStore:
         """Authenticate the native current cut without replaying its large delta."""
 
         try:
-            schema = verify_schema_contract(
-                connection, schema_version=int(connection.execute("PRAGMA user_version").fetchone()[0]),
-            )
+            schema = _active_audit_verified_schema(connection, project_id=self.project_id)
+            if schema is None:
+                schema = verify_schema_contract(
+                    connection, schema_version=int(connection.execute("PRAGMA user_version").fetchone()[0]),
+                )
             if any(type(metadata[key]) is not int for key in (
                 "singleton",
                 "schema_version",
@@ -30780,6 +30879,7 @@ class WorkspaceStore:
         snapshot attempt as skipped.
         """
 
+        self._require_writable()
         self.paths.revalidate_physical(require_root=True, require_database=True)
         takeover_marker = self.paths.root / _TAKEOVER_UNSEAL_MARKER
         if (
@@ -30861,6 +30961,9 @@ class WorkspaceStore:
 
         def require_stopped_cut(connection: sqlite3.Connection) -> sqlite3.Row:
             nonlocal report, writer_baseline
+            from .native_store_profile import has_profile
+            if has_profile(connection):
+                raise WorkspaceIntegrityError("legacy owner-content storage maintenance is not a native-format operation")
             metadata = self._metadata(connection)
             try:
                 _expected_state(
@@ -35152,6 +35255,7 @@ class WorkspaceStore:
     ) -> tuple[tuple[AuxiliaryWrite, ...], tuple[EvidenceHeadAdvance, ...]]:
         """Install bytes and prepare the exact preservation-first A1 projection."""
 
+        self._require_writable()
         from .evidence_store import (
             ClosureMember,
             ClosureReference,
@@ -38590,6 +38694,7 @@ class WorkspaceStore:
     def export_verified_backup(self, target: Path) -> WorkspaceBackupReport:
         """Create one integrity-verified online SQLite snapshot through store ownership."""
 
+        self._require_writable()
         target = Path(target).expanduser().absolute()
         if target.exists() or target.is_symlink():
             raise FileExistsError(f"backup target already exists: {target}")
@@ -42047,7 +42152,8 @@ class WorkspaceStore:
                 connection,
                 operation="ordinary Evidence revision reads",
             )
-            if not connection.in_transaction:
+            owns_read_transaction = not connection.in_transaction
+            if owns_read_transaction:
                 connection.execute("BEGIN")
             try:
                 metadata = self._metadata(connection)
@@ -42417,7 +42523,7 @@ class WorkspaceStore:
                     independence_disclosures=disclosures,
                 )
             finally:
-                if connection.in_transaction:
+                if owns_read_transaction and connection.in_transaction:
                     connection.execute("ROLLBACK")
         return value
 
@@ -42819,7 +42925,9 @@ class WorkspaceStore:
                     schema = verify_schema(
                         connection,
                         schema_version=observed_schema_version,
-                        allow_sealed_delete=_allow_sealed_delete,
+                        allow_sealed_delete=(
+                            _allow_sealed_delete or self._sealed_read_only_identity is not None
+                        ),
                     )
                 if _connection_override is None and not connection.in_transaction:
                     connection.execute("BEGIN")

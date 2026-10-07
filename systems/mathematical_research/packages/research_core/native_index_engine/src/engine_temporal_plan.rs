@@ -1,0 +1,657 @@
+//! Same-transaction, disk-backed temporal change planning. These private TEMP
+//! namespaces are scratch, not canonical facts and not temporal batch scratch.
+//! A complete cut is planned before its one temporal mutation is published.
+use super::*;
+
+const TERMS: &[u8] = b"temporal.plan/terms";
+const TERM_IDS: &[u8] = b"temporal.plan/term_ids";
+const IDS_TERMS: &[u8] = b"temporal.plan/ids_terms";
+const ROWS: &[u8] = b"temporal.plan/rows";
+const TARGETS: &[u8] = b"temporal.plan/targets";
+const TARGET_ORDER: &[u8] = b"temporal.plan/target_order";
+const OWNERS: &[u8] = b"temporal.plan/owners";
+const OWNER_ORDER: &[u8] = b"temporal.plan/owner_order";
+const DELTA: &[u8] = b"temporal.plan/delta";
+const NAMESPACES: &[&[u8]] = &[
+    TERMS,
+    TERM_IDS,
+    IDS_TERMS,
+    ROWS,
+    TARGETS,
+    TARGET_ORDER,
+    OWNERS,
+    OWNER_ORDER,
+    DELTA,
+];
+const CHUNK_ROWS: usize = 128;
+const CHUNK_BYTES: usize = 2 * 1024 * 1024;
+// Per-record transport bounds are derived from the existing page/owner codecs;
+// they are not limits on the number of sources, facts or changes in a cut.
+const MAX_PLAN_KEY: usize =
+    2 * (pages::MAX_VALUE_BYTES + crate::temporal_codec::MAX_OWNER_BYTES) + 4;
+const MAX_PLAN_VALUE: usize = pages::MAX_VALUE_BYTES + 1;
+
+fn record_shape(key: &[u8], value: &[u8]) -> Result<()> {
+    if key.is_empty() || key.len() > MAX_PLAN_KEY || value.len() > MAX_PLAN_VALUE {
+        return Err("temporal plan record exceeds existing identity transport envelope".into());
+    }
+    Ok(())
+}
+
+fn get(db: Db, namespace: &[u8], key: &[u8]) -> Result<Option<Vec<u8>>> {
+    let mut q = db.prepare(
+        "SELECT value FROM temp.rhx_save_scratch WHERE namespace=? AND key=?",
+        &[Bind::Blob(namespace), Bind::Blob(key)],
+    )?;
+    if !q.step()? {
+        return Ok(None);
+    }
+    let value = q.blob(0)?;
+    if q.step()? {
+        return Err("temporal plan exact row duplicated".into());
+    }
+    Ok(Some(value))
+}
+fn insert(db: Db, namespace: &[u8], key: &[u8], value: &[u8]) -> Result<()> {
+    record_shape(key, value)?;
+    db.execute_exact(
+        "INSERT INTO temp.rhx_save_scratch(namespace,key,value) VALUES(?,?,?)",
+        &[Bind::Blob(namespace), Bind::Blob(key), Bind::Blob(value)],
+        1,
+    )
+}
+fn replace(db: Db, namespace: &[u8], key: &[u8], value: &[u8]) -> Result<()> {
+    record_shape(key, value)?;
+    db.execute_exact(
+        "INSERT OR REPLACE INTO temp.rhx_save_scratch(namespace,key,value) VALUES(?,?,?)",
+        &[Bind::Blob(namespace), Bind::Blob(key), Bind::Blob(value)],
+        1,
+    )
+}
+fn ordered(db: Db, namespace: &[u8]) -> Result<crate::sql::Statement> {
+    db.prepare(
+        "SELECT key,value FROM temp.rhx_save_scratch WHERE namespace=? ORDER BY key",
+        &[Bind::Blob(namespace)],
+    )
+}
+fn assert_empty(db: Db) -> Result<()> {
+    for namespace in NAMESPACES {
+        let mut q = db.prepare(
+            "SELECT 1 FROM temp.rhx_save_scratch WHERE namespace=? LIMIT 1",
+            &[Bind::Blob(namespace)],
+        )?;
+        if q.step()? {
+            return Err("temporal plan found unreconciled owned scratch".into());
+        }
+    }
+    Ok(())
+}
+fn clear(db: Db) -> Result<()> {
+    for namespace in NAMESPACES {
+        loop {
+            let mut q = db.prepare(
+                "SELECT key FROM temp.rhx_save_scratch WHERE namespace=? ORDER BY key LIMIT 128",
+                &[Bind::Blob(namespace)],
+            )?;
+            let mut keys = Vec::new();
+            let mut bytes = 0usize;
+            while bytes < CHUNK_BYTES && q.step()? {
+                let key = q.blob(0)?;
+                record_shape(&key, &[])?;
+                bytes = bytes
+                    .checked_add(key.len())
+                    .ok_or("temporal cleanup chunk overflow")?;
+                keys.push(key);
+            }
+            drop(q);
+            if keys.is_empty() {
+                break;
+            }
+            // Do not mutate a namespace while its ordered cursor is active.
+            // Each exact delete is bounded; the entire cleanup still belongs
+            // to the same callback/transaction, not a durable resume boundary.
+            for key in keys {
+                db.execute_exact(
+                    "DELETE FROM temp.rhx_save_scratch WHERE namespace=? AND key=?",
+                    &[Bind::Blob(namespace), Bind::Blob(&key)],
+                    1,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+fn required(raw: &[u8]) -> Result<bool> {
+    match raw {
+        [0] => Ok(false),
+        [1] => Ok(true),
+        _ => Err("temporal plan requirement flag differs".into()),
+    }
+}
+fn need(db: Db, namespace: &[u8], key: &[u8], must_exist: bool) -> Result<bool> {
+    match get(db, namespace, key)? {
+        Some(old) => {
+            let prior = required(&old)?;
+            if must_exist && !prior {
+                replace(db, namespace, key, &[1])?;
+            }
+            Ok(false)
+        }
+        None => {
+            insert(db, namespace, key, &[u8::from(must_exist)])?;
+            Ok(true)
+        }
+    }
+}
+// Prefix-free tuple framing preserves byte order without repeating full owners
+// in an in-memory map. Two fields are decoded from each bounded row on demand.
+fn pair(first: &[u8], second: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(first.len() + second.len() + 4);
+    for field in [first, second] {
+        for byte in field {
+            out.push(*byte);
+            if *byte == 0 {
+                out.push(255);
+            }
+        }
+        out.extend_from_slice(&[0, 0]);
+    }
+    out
+}
+fn unpair(raw: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    let mut at = 0usize;
+    let mut take = || -> Result<Vec<u8>> {
+        let mut value = Vec::new();
+        loop {
+            let b = *raw.get(at).ok_or("temporal plan tuple truncated")?;
+            at += 1;
+            if b != 0 {
+                value.push(b);
+                continue;
+            }
+            match raw.get(at) {
+                Some(255) => {
+                    value.push(0);
+                    at += 1;
+                }
+                Some(0) => {
+                    at += 1;
+                    return Ok(value);
+                }
+                _ => return Err("temporal plan tuple escape differs".into()),
+            }
+        }
+    };
+    let first = take()?;
+    let second = take()?;
+    if at != raw.len() {
+        return Err("temporal plan tuple has trailing bytes".into());
+    }
+    Ok((first, second))
+}
+fn values(expected: Option<[u8; 32]>, new: Option<[u8; 32]>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(66);
+    for value in [expected, new] {
+        out.push(u8::from(value.is_some()));
+        if let Some(value) = value {
+            out.extend_from_slice(&value);
+        }
+    }
+    out
+}
+fn decode_values(raw: &[u8]) -> Result<(Option<[u8; 32]>, Option<[u8; 32]>)> {
+    let mut at = 0usize;
+    let mut take = || -> Result<Option<[u8; 32]>> {
+        match raw.get(at) {
+            Some(0) => {
+                at += 1;
+                Ok(None)
+            }
+            Some(1) => {
+                at += 1;
+                let value = raw
+                    .get(at..at + 32)
+                    .ok_or("temporal plan value truncated")?
+                    .try_into()
+                    .unwrap();
+                at += 32;
+                Ok(Some(value))
+            }
+            _ => Err("temporal plan value tag differs".into()),
+        }
+    };
+    let expected = take()?;
+    let new = take()?;
+    if at != raw.len() {
+        return Err("temporal plan value trailing bytes".into());
+    }
+    Ok((expected, new))
+}
+fn identity(
+    db: Db,
+    namespace: &[u8],
+    order: &[u8],
+    raw: &[u8],
+    digest: [u8; 32],
+    must_exist: bool,
+) -> Result<bool> {
+    if raw.len() > pages::MAX_VALUE_BYTES {
+        return Err("temporal identity exceeds existing page value envelope".into());
+    }
+    if let Some(prior) = get(db, namespace, &digest)? {
+        if prior.get(1..) != Some(raw) {
+            return Err("temporal planned identity digest collision".into());
+        }
+        let prior_required = required(&prior[..1])?;
+        if must_exist && !prior_required {
+            let mut next = vec![1];
+            next.extend_from_slice(raw);
+            replace(db, namespace, &digest, &next)?;
+        }
+        return Ok(false);
+    }
+    let mut value = vec![u8::from(must_exist)];
+    value.extend_from_slice(raw);
+    insert(db, namespace, &digest, &value)?;
+    insert(db, order, raw, &digest)?;
+    Ok(true)
+}
+
+pub(super) struct Plan {
+    db: Db,
+    rows: u64,
+    bytes: u64,
+    terms: u64,
+    targets: u64,
+    owners: u64,
+}
+impl Plan {
+    pub(super) fn new(view: &mut View<'_>) -> Result<Self> {
+        if !view.overlay || !view.db.in_transaction() {
+            return Err("temporal plan requires active Store transaction".into());
+        }
+        assert_empty(view.db)?;
+        Ok(Self {
+            db: view.db,
+            rows: 0,
+            bytes: 0,
+            terms: 0,
+            targets: 0,
+            owners: 0,
+        })
+    }
+    fn row(
+        &mut self,
+        term: Vec<u8>,
+        owner: &[u8],
+        expected: Option<[u8; 32]>,
+        new: Option<[u8; 32]>,
+    ) -> Result<()> {
+        if term.len() > pages::MAX_KEY_BYTES || owner.len() > crate::temporal_codec::MAX_OWNER_BYTES
+        {
+            return Err("temporal term/owner exceeds existing codec envelope".into());
+        }
+        if need(self.db, TERMS, &term, expected.is_some())? {
+            self.terms = self
+                .terms
+                .checked_add(1)
+                .ok_or("temporal term count overflow")?;
+        }
+        let key = pair(&term, owner);
+        let value = values(expected, new);
+        if get(self.db, ROWS, &key)?.is_some() {
+            return Err("duplicate temporal term-owner transition".into());
+        }
+        insert(self.db, ROWS, &key, &value)?;
+        self.rows = self
+            .rows
+            .checked_add(1)
+            .ok_or("temporal transition count overflow")?;
+        self.bytes = self
+            .bytes
+            .checked_add((key.len() + value.len()) as u64)
+            .ok_or("temporal plan byte count overflow")?;
+        Ok(())
+    }
+    fn target(&mut self, owner: &[Value], revision: &Value, must_exist: bool) -> Result<[u8; 32]> {
+        if !natural(revision) {
+            return Err("temporal selected revision is not a natural integer".into());
+        }
+        let raw = model::encode_key(&[owner, &[revision.clone()]].concat())?;
+        let digest = hash(&raw);
+        if identity(self.db, TARGETS, TARGET_ORDER, &raw, digest, must_exist)? {
+            self.targets = self
+                .targets
+                .checked_add(1)
+                .ok_or("temporal target count overflow")?;
+        }
+        Ok(digest)
+    }
+    pub(super) fn push(&mut self, state: &TemporalState, change: &OwnerTransition) -> Result<()> {
+        owner_check(&change.owner, &state.project_id)?;
+        let owner = one_owner(&change.owner)?;
+        if owner.len() > crate::temporal_codec::MAX_OWNER_BYTES {
+            return Err("temporal owner exceeds existing codec envelope".into());
+        }
+        let prior_rows = self.rows;
+        if change.before != change.after {
+            let expected = change
+                .before
+                .as_ref()
+                .map(|r| self.target(&change.owner, r, true))
+                .transpose()?;
+            let new = change
+                .after
+                .as_ref()
+                .map(|r| self.target(&change.owner, r, false))
+                .transpose()?;
+            self.row(
+                model::encode_key(&head_term(&change.owner))?,
+                &owner,
+                expected,
+                new,
+            )?;
+        }
+        if !Arc::ptr_eq(&change.before_facts, &change.after_facts) {
+            for pair in change
+                .before_facts
+                .symmetric_difference(&change.after_facts)?
+            {
+                let (field, gram) = pair?;
+                let pair = (field.clone(), gram.clone());
+                let expected = change.before_facts.contains(&pair)?.then_some(PRESENT);
+                let new = change.after_facts.contains(&pair)?.then_some(PRESENT);
+                self.row(
+                    model::encode_key(&lexical_term(&change.owner, &field, &gram))?,
+                    &owner,
+                    expected,
+                    new,
+                )?;
+            }
+        }
+        if self.rows != prior_rows {
+            let must_exist = change.before.is_some() || !change.before_facts.is_empty()?;
+            if identity(
+                self.db,
+                OWNERS,
+                OWNER_ORDER,
+                &owner,
+                temporal::owner_key_digest(&owner),
+                must_exist,
+            )? {
+                self.owners = self
+                    .owners
+                    .checked_add(1)
+                    .ok_or("temporal owner count overflow")?;
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn seal(self, view: &mut View<'_>, state: &mut TemporalState) -> Result<Prepared> {
+        view.count("temporal_catalogue_terms_selected", self.terms);
+        view.count("temporal_catalogue_targets_selected", self.targets);
+        view.count("temporal_catalogue_owner_keys_selected", self.owners);
+        view.count("temporal_transition_memberships", self.rows);
+        view.count("temporal_transition_plan_spilled_bytes", self.bytes);
+        let loads = view.metrics.get("page_loads").copied().unwrap_or(0);
+        let writes = view.metrics.get("page_writes_staged").copied().unwrap_or(0);
+        admit_terms(view, state, self.db)?;
+        admit_identities(view, state, self.db, false)?;
+        admit_identities(view, state, self.db, true)?;
+        let mut rows = ordered(self.db, ROWS)?;
+        while rows.step()? {
+            let (term, owner) = unpair(&rows.blob(0)?)?;
+            let id = get(self.db, TERM_IDS, &term)?.ok_or("planned term ID absent")?;
+            if id.len() != 8 {
+                return Err("planned term ID width differs".into());
+            }
+            let mut key = id;
+            key.extend_from_slice(&owner);
+            let value = rows.blob(1)?;
+            decode_values(&value)?;
+            insert(self.db, DELTA, &key, &value)?;
+        }
+        drop(rows);
+        view.count(
+            "temporal_catalogue_page_loads",
+            view.metrics.get("page_loads").copied().unwrap_or(0) - loads,
+        );
+        view.count(
+            "temporal_catalogue_page_writes_staged",
+            view.metrics.get("page_writes_staged").copied().unwrap_or(0) - writes,
+        );
+        Ok(Prepared { db: self.db })
+    }
+}
+fn admit_terms(view: &mut View<'_>, state: &mut TemporalState, db: Db) -> Result<()> {
+    let mut selected = ordered(db, TERMS)?;
+    let mut finished = false;
+    let mut next_term = state.next_term;
+    while !finished {
+        let mut chunk = Vec::new();
+        let mut bytes = 0usize;
+        while chunk.len() < CHUNK_ROWS && bytes < CHUNK_BYTES {
+            if !selected.step()? {
+                finished = true;
+                break;
+            }
+            let key = selected.blob(0)?;
+            let must_exist = required(&selected.blob(1)?)?;
+            bytes = bytes
+                .checked_add(key.len() + 16)
+                .ok_or("temporal catalogue chunk overflow")?;
+            chunk.push((key, must_exist));
+        }
+        if chunk.is_empty() {
+            break;
+        }
+        let keys = chunk.iter().map(|p| p.0.as_slice()).collect::<Vec<_>>();
+        let mut plans = chunk.iter();
+        let mut edits = Vec::new();
+        pages::visit_keys(view, state.terms.as_ref(), &keys, &mut |key, prior| {
+            let (_, must_exist) = plans.next().ok_or("temporal term plan missing")?;
+            let id = if let Some(raw) = prior {
+                let id = u64::from_be_bytes(
+                    raw.try_into()
+                        .map_err(|_| "temporal term catalogue value differs")?,
+                );
+                if id == 0 || id >= state.next_term {
+                    return Err("temporal term ID outside allocator".into());
+                }
+                id
+            } else {
+                if *must_exist {
+                    return Err("temporal predecessor term absent".into());
+                }
+                let id = next_term;
+                next_term = next_term
+                    .checked_add(1)
+                    .ok_or("temporal term allocator overflow")?;
+                edits.push(pages::Change {
+                    key: key.to_vec(),
+                    expected: None,
+                    new: Some(id.to_be_bytes().to_vec()),
+                });
+                id
+            };
+            if let Some(other) = get(db, IDS_TERMS, &id.to_be_bytes())? {
+                if other != key {
+                    return Err("temporal catalogue aliases selected terms".into());
+                }
+            }
+            insert(db, TERM_IDS, key, &id.to_be_bytes())?;
+            insert(db, IDS_TERMS, &id.to_be_bytes(), key)?;
+            Ok(())
+        })?;
+        if !edits.is_empty() {
+            state.terms = pages::edit(view, state.terms.as_ref(), &edits)?;
+            let reverse = edits
+                .iter()
+                .map(|e| pages::Change {
+                    key: e.new.clone().unwrap(),
+                    expected: None,
+                    new: Some(e.key.clone()),
+                })
+                .collect::<Vec<_>>();
+            state.compact.terms_by_id =
+                pages::edit(view, state.compact.terms_by_id.as_ref(), &reverse)?;
+        }
+        view.count("temporal_catalogue_terms_inserted", edits.len() as u64);
+    }
+    state.next_term = next_term;
+    Ok(())
+}
+fn admit_identities(
+    view: &mut View<'_>,
+    state: &mut TemporalState,
+    db: Db,
+    owners: bool,
+) -> Result<()> {
+    let namespace = if owners { OWNERS } else { TARGETS };
+    let mut selected = ordered(db, namespace)?;
+    let mut finished = false;
+    while !finished {
+        let mut chunk = Vec::new();
+        let mut bytes = 0usize;
+        while chunk.len() < CHUNK_ROWS && bytes < CHUNK_BYTES {
+            if !selected.step()? {
+                finished = true;
+                break;
+            }
+            let key = selected.blob(0)?;
+            let value = selected.blob(1)?;
+            if key.len() != 32 || value.is_empty() {
+                return Err("planned identity shape differs".into());
+            }
+            let must_exist = required(&value[..1])?;
+            let raw = value[1..].to_vec();
+            let actual = if owners {
+                temporal::owner_key_digest(&raw)
+            } else {
+                hash(&raw)
+            };
+            if key != actual {
+                return Err("planned identity hash differs".into());
+            }
+            bytes = bytes
+                .checked_add(key.len() + raw.len() + 16)
+                .ok_or("temporal identity chunk overflow")?;
+            chunk.push((key, raw, must_exist));
+        }
+        if chunk.is_empty() {
+            break;
+        }
+        let keys = chunk.iter().map(|p| p.0.as_slice()).collect::<Vec<_>>();
+        let mut plans = chunk.iter();
+        let mut edits = Vec::new();
+        let root = if owners {
+            &state.owner_keys
+        } else {
+            &state.targets
+        };
+        pages::visit_keys(view, root.as_ref(), &keys, &mut |key, prior| {
+            let (_, raw, must_exist) = plans.next().ok_or("temporal identity plan absent")?;
+            match prior {
+                Some(prior) if prior != raw => {
+                    return Err("temporal identity digest collision".into())
+                }
+                Some(_) => (),
+                None if *must_exist => return Err("temporal predecessor identity absent".into()),
+                None => edits.push(pages::Change {
+                    key: key.to_vec(),
+                    expected: None,
+                    new: Some(raw.clone()),
+                }),
+            }
+            Ok(())
+        })?;
+        if !edits.is_empty() {
+            if owners {
+                state.owner_keys = pages::edit(view, state.owner_keys.as_ref(), &edits)?;
+            } else {
+                state.targets = pages::edit(view, state.targets.as_ref(), &edits)?;
+            }
+        }
+        view.count(
+            if owners {
+                "temporal_catalogue_owner_keys_inserted"
+            } else {
+                "temporal_catalogue_targets_inserted"
+            },
+            edits.len() as u64,
+        );
+    }
+    drop(selected);
+    // IDs are allocated by complete canonical raw-key order, never digest order
+    // or batch/worker completion order. Chunk boundaries do not change IDs.
+    let mut selected = ordered(db, if owners { OWNER_ORDER } else { TARGET_ORDER })?;
+    let mut finished = false;
+    while !finished {
+        let mut chunk = Vec::new();
+        let mut bytes = 0usize;
+        while chunk.len() < CHUNK_ROWS && bytes < CHUNK_BYTES {
+            if !selected.step()? {
+                finished = true;
+                break;
+            }
+            let raw = selected.blob(0)?;
+            let digest: [u8; 32] = selected
+                .blob(1)?
+                .try_into()
+                .map_err(|_| "planned compact digest width differs")?;
+            bytes = bytes
+                .checked_add(raw.len() + 32)
+                .ok_or("compact identity chunk overflow")?;
+            chunk.push((raw, digest));
+        }
+        if chunk.is_empty() {
+            break;
+        }
+        let rows = chunk
+            .iter()
+            .map(|(raw, digest)| (raw.as_slice(), *digest))
+            .collect::<Vec<_>>();
+        if owners {
+            state.compact.owners.admit(view, &rows)?;
+        } else {
+            state.compact.targets.admit(view, &rows)?;
+        }
+    }
+    Ok(())
+}
+pub(super) struct Prepared {
+    db: Db,
+}
+impl Prepared {
+    pub(super) fn cursor(&self) -> Result<DeltaCursor> {
+        Ok(DeltaCursor {
+            rows: ordered(self.db, DELTA)?,
+        })
+    }
+    pub(super) fn close(self) -> Result<()> {
+        clear(self.db)
+    }
+}
+pub(super) struct DeltaCursor {
+    rows: crate::sql::Statement,
+}
+impl DeltaCursor {
+    pub(super) fn next(&mut self) -> Result<Option<temporal::Change>> {
+        if !self.rows.step()? {
+            return Ok(None);
+        }
+        let key = self.rows.blob(0)?;
+        if key.len() < 9 {
+            return Err("planned delta key differs".into());
+        }
+        let term = u64::from_be_bytes(key[..8].try_into().unwrap());
+        let owner = key[8..].to_vec();
+        let (expected, new) = decode_values(&self.rows.blob(1)?)?;
+        Ok(Some(temporal::Change {
+            term,
+            owner,
+            expected,
+            new,
+        }))
+    }
+}

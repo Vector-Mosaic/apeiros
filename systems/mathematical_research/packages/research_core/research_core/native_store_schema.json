@@ -1,0 +1,20 @@
+{
+  "main": [
+    "CREATE TABLE rhx_index_meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1), manifest BLOB NOT NULL, next_page INTEGER NOT NULL)",
+    "CREATE TABLE rhx_index_pages(id INTEGER PRIMARY KEY, body BLOB NOT NULL)",
+    "CREATE TABLE rhx_index_blobs(digest TEXT PRIMARY KEY, body BLOB NOT NULL) WITHOUT ROWID",
+    "CREATE TABLE rhx_index_blob_refs(digest TEXT PRIMARY KEY, refs INTEGER NOT NULL CHECK(refs>0)) WITHOUT ROWID"
+  ],
+  "store": [
+    "CREATE TABLE rhx_rebuild_job (singleton INTEGER PRIMARY KEY CHECK(singleton=1), request_sha256 TEXT NOT NULL, request_json TEXT NOT NULL, state_json TEXT NOT NULL)"
+  ],
+  "temp": [
+    "CREATE TEMP TABLE IF NOT EXISTS rhx_stage_control(token INTEGER PRIMARY KEY)",
+    "CREATE TEMP TABLE IF NOT EXISTS rhx_stage_pages(id INTEGER PRIMARY KEY, body BLOB NOT NULL, removed INTEGER NOT NULL)",
+    "CREATE TEMP TABLE IF NOT EXISTS rhx_stage_blobs(digest TEXT PRIMARY KEY, body BLOB NOT NULL) WITHOUT ROWID",
+    "CREATE TEMP TABLE IF NOT EXISTS rhx_stage_blob_refs(digest TEXT PRIMARY KEY, refs INTEGER NOT NULL CHECK(refs>=0)) WITHOUT ROWID",
+    "CREATE TEMP TABLE IF NOT EXISTS rhx_temporal_events(cut INTEGER NOT NULL, owner BLOB NOT NULL, revision BLOB NOT NULL, PRIMARY KEY(cut,owner)) WITHOUT ROWID",
+    "CREATE TEMP TABLE IF NOT EXISTS rhx_temporal_scratch(key BLOB PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID",
+    "CREATE TEMP TABLE IF NOT EXISTS rhx_save_scratch(namespace BLOB NOT NULL,key BLOB NOT NULL,value BLOB NOT NULL,PRIMARY KEY(namespace,key)) WITHOUT ROWID"
+  ]
+}
