@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import copy
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from research_core.json_support import loads_strict_json_object
+from research_core.json_support import canonical_json_bytes, loads_strict_json_object
 from research_core.retained_rebuild_contract import (
-    REQUEST_SCHEMA, RebuildContractError, request_digest, safe_failure,
+    REQUEST_SCHEMA, STAGES, WORK_UNITS, MEASUREMENT_OWNERS, MAX_RESULT_BYTES, MAX_PROGRESS_BYTES,
+    RebuildContractError, request_digest, safe_failure,
     validate_progress, validate_request, validate_result,
 )
 from research_core.retained_rebuild_job import RetainedJob, StopControl, StopRequested
@@ -222,6 +224,161 @@ class RetainedRebuildJobTests(unittest.TestCase):
         self.assertEqual(safe_failure(native)["causes"][0]["reason"], "invalid_checksum")
         unknown = RuntimeError("not a typed native failure private body")
         self.assertEqual(safe_failure(unknown)["causes"][0]["reason"], "unknown")
+
+    def test_attempt_measurements_retain_commit_rollback_and_fresh_resume_baseline(self):
+        self.job.run_unit(self.unit)
+        original = ValueError("private failure")
+        with self.assertRaises(ValueError):
+            self.job.run_unit(lambda _connection, _budget: (_ for _ in ()).throw(original))
+        first = self.job.result("failed", original)
+        retained = self.root / "attempt-results" / ("a" * 32 + ".json")
+        self.assertEqual(validate_result(loads_strict_json_object(retained.read_bytes())), first)
+        row = first["measurements"]["transactions"]["target"]
+        self.assertEqual((row["calls"], row["committed"], row["rolled_back"], row["unknown"]), (2, 1, 1, 0))
+        self.assertEqual((row["timed_calls"], row["commit_calls"], row["commit_timed_calls"]), (2, 1, 1))
+        self.assertLessEqual(row["commit_elapsed_ns"], row["elapsed_ns"])
+        prior = retained.read_bytes()
+        resumed = RetainedJob(self.connection, request_fixture(), job_root=self.root,
+            attempt_id="b" * 32, action="resume", stop=StopControl())
+        result = resumed.result("stopped")
+        fresh = result["measurements"]["transactions"]["target"]
+        self.assertEqual(fresh["calls"], 0)
+        self.assertEqual(fresh["first_observed_checkpoint"]["checkpoint"]["sequence"], 1)
+        self.assertEqual(retained.read_bytes(), prior)
+        self.assertTrue((self.root / "attempt-results" / ("b" * 32 + ".json")).is_file())
+
+    def test_measurement_clock_recorder_and_sample_failure_preserve_primary_outcome(self):
+        with patch("research_core.retained_rebuild_measurements._clock", side_effect=ValueError("private clock")):
+            self.job.run_unit(self.unit)
+        self.assertEqual(self.job.checkpoint()["sequence"], 1)
+        original = ValueError("original source error")
+        with patch.object(self.job.measurements, "event", side_effect=RuntimeError("private recorder")):
+            with self.assertRaises(ValueError) as caught:
+                self.job.run_unit(lambda _connection, _budget: (_ for _ in ()).throw(original))
+        self.assertIs(caught.exception, original)
+        with patch.object(self.job.measurements, "snapshot", side_effect=OSError("private sample")):
+            result = self.job.result("failed", original)
+        self.assertFalse(result["diagnostics_complete"])
+        self.assertFalse(result["measurements"]["complete"])
+        self.assertIsNone(result["measurements"]["elapsed_ns"])
+        self.assertEqual(self.connection.execute("SELECT count(*) FROM built_output").fetchone()[0], 1)
+
+    def test_commit_exception_is_unknown_and_reset_work_is_not_summed(self):
+        connection = self.connection
+        original = sqlite3.OperationalError("private exceptional commit")
+        class ExceptionalCommit:
+            def __getattr__(self, name):
+                return getattr(connection, name)
+            def execute(self, statement, *args):
+                result = connection.execute(statement, *args)
+                if statement == "COMMIT":
+                    raise original
+                return result
+        self.job.connection = ExceptionalCommit()
+        with self.assertRaises(sqlite3.OperationalError) as caught:
+            self.job.run_unit(self.unit)
+        self.assertIs(caught.exception, original)
+        # Actual durable reread sees the commit, but a timing observer cannot
+        # turn an exceptional COMMIT into an observed successful one.
+        self.assertEqual(self.job.checkpoint()["sequence"], 1)
+        for completed in (9, 2):
+            self.job.observe({"unit": "closure_rows", "completed_units": completed, "total_units": None,
+                "pending_units": None, "read_bytes": None, "written_bytes": None}, stage="facts")
+        result = self.job.result("failed", original)
+        row = result["measurements"]["transactions"]["target"]
+        self.assertEqual((row["committed"], row["rolled_back"], row["unknown"]), (0, 0, 1))
+        facts = result["measurements"]["stages"]["facts"]
+        self.assertEqual(facts["first_work"]["completed_units"], 9)
+        self.assertEqual(facts["last_work"]["completed_units"], 2)
+        self.assertIsNone(facts["last_work"]["total_units"])
+        # Extraction has a different authoritative connection. Even if its
+        # COMMIT callback's timing fails, the previous read is no longer a
+        # verified latest checkpoint until the actual owner is read again.
+        self.job.component_checkpoint(owner="extraction", sequence=4, phase="authentication",
+            completed_units=7, completed_bytes=11, unit="journal_rows")
+        self.job.measure_transaction("extraction", "begin")
+        with patch.object(self.job.measurements, "event", side_effect=ValueError("private clock")):
+            self.job.measure_transaction("extraction", "commit_start")
+        self.assertFalse(self.job.checkpoint()["verified"])
+        self.assertFalse(self.job.measurements.complete)
+        self.job.measure_transaction("extraction", "end")
+        self.assertIsNone(result["measurements"]["transactions"]["extraction"]["first_observed_checkpoint"])
+        self.job.component_checkpoint(owner="extraction", sequence=5, phase="authentication",
+            completed_units=8, completed_bytes=12, unit="journal_rows")
+        self.assertTrue(self.job.checkpoint()["verified"])
+        endpoints = self.job.measurement_snapshot()["transactions"]["extraction"]
+        self.assertEqual(endpoints["first_observed_checkpoint"]["checkpoint"]["sequence"], 4)
+        self.assertEqual(endpoints["last_observed_checkpoint"]["checkpoint"]["sequence"], 5)
+
+    def test_maximal_measurements_and_failure_fit_closed_readback(self):
+        self.job.run_unit(self.unit)
+        result = self.job.result("failed", ValueError("private"))
+        measure = result["measurements"]
+        maximum = (1 << 63) - 1
+        endpoint = {"unit": max(WORK_UNITS, key=len), "completed_units": maximum, "total_units": maximum}
+        phase = {"calls": maximum, "timed_calls": maximum, "elapsed_ns": maximum,
+            "max_ns": maximum, "wall_ns": maximum, "entries": maximum,
+            "first_work": endpoint, "last_work": endpoint}
+        measure["stages"] = {name: copy.deepcopy(phase) for name in STAGES}
+        for name in MEASUREMENT_OWNERS:
+            row = measure["transactions"][name]
+            for key in row:
+                if key not in ("first_observed_checkpoint", "last_observed_checkpoint"):
+                    row[key] = maximum
+            row.update(rolled_back=0, unknown=0)
+            checkpoint = {"owner": name, "sequence": maximum, "phase": "qualification",
+                "completed_units": maximum, "completed_bytes": maximum, "verified": True}
+            row.update(first_observed_checkpoint={"checkpoint": checkpoint, "unit": endpoint["unit"]},
+                last_observed_checkpoint={"checkpoint": checkpoint, "unit": endpoint["unit"]})
+        frame = {"module": "research_core." + "m" * (128 - len("research_core.")),
+            "function": "f" * 128, "line": maximum}
+        cause = {"type": "T" * 128, "errno": maximum, "reason": "unsupported_operation",
+            "operation": "retained_checkpoint", "frames": [copy.deepcopy(frame) for _ in range(8)]}
+        result["failure"]["causes"] = [copy.deepcopy(cause) for _ in range(8)]
+        encoded = canonical_json_bytes(result)
+        self.assertLessEqual(len(encoded), MAX_RESULT_BYTES)
+        self.assertEqual(validate_result(loads_strict_json_object(encoded)), result)
+        progress = loads_strict_json_object((self.root / "progress.json").read_bytes())
+        progress.update(measurements=measure, failure=result["failure"])
+        raw = canonical_json_bytes(progress)
+        self.assertLessEqual(len(raw), MAX_PROGRESS_BYTES)
+        self.assertEqual(validate_progress(loads_strict_json_object(raw)), progress)
+        # The privileged reader executes the authenticated contract without __file__.
+        from research_core import retained_rebuild_contract as contract
+        path = Path(contract.__file__).resolve()
+        namespace = {"__name__": "research_core._measurement_reader", "__package__": "research_core"}
+        exec(compile(path.read_bytes(), str(path), "exec"), namespace)
+        self.assertEqual(namespace["validate_result"](loads_strict_json_object(encoded)), result)
+
+    def test_measurement_storage_is_fixed_path_sample_and_malformed_data_fails_closed(self):
+        from research_core.retained_rebuild_contract import validate_measurements
+        workspace = self.root / "workspace"
+        workspace.mkdir()
+        (workspace / "workspace.sqlite3").write_bytes(b"x" * 31)
+        (workspace / "workspace.sqlite3-wal").write_bytes(b"y" * 7)
+        (self.root / "unrelated-run").write_bytes(b"z" * 100)
+        with patch.object(Path, "rglob", side_effect=AssertionError("no recursive sampling")):
+            measured = self.job.measurement_snapshot()
+        self.assertEqual(measured["storage"]["known_files_bytes"], 38)
+        self.assertEqual(measured["storage"]["known_files_peak_bytes"], 38)
+        (workspace / "workspace.sqlite3-wal").unlink()
+        smaller = self.job.measurement_snapshot()
+        self.assertEqual(smaller["storage"]["known_files_bytes"], 31)
+        self.assertEqual(smaller["storage"]["known_files_peak_bytes"], 38)
+        for malformed in ({**smaller, "elapsed_ns": -1},
+                {**smaller, "stages": {"unowned": {}}},
+                {**smaller, "storage": {**smaller["storage"], "samples": 0}},
+                {**smaller, "storage": {**smaller["storage"], "known_files_peak_bytes": 0}}):
+            with self.assertRaises(RebuildContractError):
+                validate_measurements(malformed)
+        missing_timing = copy.deepcopy(smaller)
+        missing_timing["transactions"]["target"].update(calls=1, committed=1, commit_calls=1)
+        with self.assertRaises(RebuildContractError):
+            validate_measurements(missing_timing)
+        with patch("research_core.retained_rebuild_measurements.shutil.disk_usage", side_effect=OSError("private")):
+            failed = self.job.measurement_snapshot()
+        self.assertFalse(failed["complete"])
+        self.assertEqual(failed["storage"]["known_files_peak_bytes"], 38)
 
 
 if __name__ == "__main__":

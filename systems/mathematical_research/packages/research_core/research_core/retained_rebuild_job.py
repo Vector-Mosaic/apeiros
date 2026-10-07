@@ -24,8 +24,9 @@ from .json_support import canonical_json_bytes, loads_strict_json_object
 from .retained_rebuild_contract import (
     ACTIONS, PHASES, STAGES, WORK_UNITS, PROGRESS_SCHEMA, RESULT_SCHEMA, RebuildContractError,
     request_digest, safe_failure, validate_completion, validate_id, validate_progress, validate_request,
-    validate_result,
+    unavailable_measurements, validate_result,
 )
+from .retained_rebuild_measurements import AttemptMeasurements
 from .workspace_paths import _assert_no_reparse_chain
 
 
@@ -168,6 +169,86 @@ class RetainedJob:
         self.stage = self.state["phase"]
         self._work["unit"] = self.state["unit"]
         self._work["completed_units"] = self.state["completed_units"]
+        self._attempt_paths: dict[str, Path] | None = None
+        self.measurements = None
+        try:
+            self.measurements = AttemptMeasurements(job_root)
+            self.measurements.stage(self.stage)
+            self.measure_checkpoint("target", self.checkpoint(), self.state["unit"])
+        except Exception:
+            self.diagnostics_complete = False
+
+    def measure_transaction(self, owner: str, event: str) -> None:
+        if owner in {"extraction", "verification"} and event == "commit_start":
+            # Only the next actual owner read can verify its checkpoint. A
+            # COMMIT may take effect and then raise; diagnostic failure below
+            # must not leave the previous component observation authoritative.
+            self.checkpoint_verified = False
+        try:
+            if self.measurements is not None:
+                self.measurements.event(owner, event, self.stage)
+                if not self.measurements.complete:
+                    self.diagnostics_complete = False
+        except Exception:
+            self.diagnostics_complete = False
+            if self.measurements is not None:
+                self.measurements.complete = False
+
+    def measure_checkpoint(self, owner: str, checkpoint: Mapping[str, Any], unit: str) -> None:
+        try:
+            if self.measurements is not None:
+                self.measurements.checkpoint(owner, checkpoint, unit)
+        except Exception:
+            self.diagnostics_complete = False
+            if self.measurements is not None:
+                self.measurements.complete = False
+
+    def measure_stage(self) -> None:
+        try:
+            if self.measurements is not None:
+                self.measurements.stage(self.stage)
+        except Exception:
+            self.diagnostics_complete = False
+            if self.measurements is not None:
+                self.measurements.complete = False
+
+    def measurement_snapshot(self) -> dict[str, Any]:
+        try:
+            if self.measurements is not None:
+                value = self.measurements.snapshot()
+                if not value["complete"]:
+                    self.diagnostics_complete = False
+                return value
+        except Exception:
+            pass
+        self.diagnostics_complete = False
+        return unavailable_measurements()
+
+    def _readback(self, kind: str, value: dict[str, Any]) -> None:
+        """Retain each attempt; publication is diagnostic, never a checkpoint."""
+        try:
+            if self._attempt_paths is None:
+                paths = {}
+                for name in ("progress", "result"):
+                    directory = self.job_root / ("attempt-progress" if name == "progress" else "attempt-results")
+                    _assert_no_reparse_chain(directory)
+                    directory.mkdir(mode=0o700, exist_ok=True)
+                    if not stat.S_ISDIR(directory.lstat().st_mode):
+                        raise RebuildContractError("attempt readback directory is not ordinary")
+                    path = directory / (self.attempt_id + ".json")
+                    if path.exists() or path.is_symlink():
+                        raise RebuildContractError("attempt readback identity is already retained")
+                    paths[name] = path
+                self._attempt_paths = paths
+            atomic_snapshot(self._attempt_paths[kind], value)
+        except Exception:
+            self.diagnostics_complete = False
+            value["diagnostics_complete"] = False
+        try:
+            atomic_snapshot(self.job_root / (kind + ".json"), value)
+        except Exception:
+            self.diagnostics_complete = False
+            value["diagnostics_complete"] = False
 
     @classmethod
     def initialize(cls, connection: sqlite3.Connection, request: Mapping[str, Any]) -> None:
@@ -228,6 +309,7 @@ class RetainedJob:
                 self.diagnostics_complete = False
         self._work = {"unit": unit, "completed_units": completed_units, "total_units": None,
                       "pending_units": None, "read_bytes": None, "written_bytes": completed_bytes}
+        self.measure_checkpoint(owner, candidate, unit)
 
     def _identity(self) -> dict[str, str]:
         return {
@@ -241,6 +323,7 @@ class RetainedJob:
             raise RebuildContractError("invalid retained operation stage")
         if stage != self.stage:
             self.stage = stage
+            self.measure_stage()
             self.emit("stopping" if self.stop.requested else "active", force=True)
 
     def observe(self, work: Mapping[str, Any], *, stage: str | None = None) -> None:
@@ -269,7 +352,11 @@ class RetainedJob:
             stage_changed = stage is not None and stage != self.stage
             if stage is not None:
                 self.stage = stage
+            if stage_changed:
+                self.measure_stage()
             self._work = candidate
+            if self.measurements is not None:
+                self.measurements.work(self.stage, candidate)
             self.emit("stopping" if self.stop.requested else "active", force=stage_changed)
         except Exception:
             self.diagnostics_complete = False
@@ -282,6 +369,7 @@ class RetainedJob:
                 return
             sequence = self.observation_sequence + 1
             resources = self.request["resources"]
+            measurements = self.measurement_snapshot()
             value = validate_progress({
                 "schema": PROGRESS_SCHEMA, **self._identity(), "status": status,
                 "phase": self.state["phase"], "stage": self.stage, "observation_sequence": sequence,
@@ -295,8 +383,9 @@ class RetainedJob:
                              "stop_timeout_seconds": resources["stop_timeout_seconds"]},
                 "diagnostics_complete": self.diagnostics_complete,
                 "failure": safe_failure(failure) if failure is not None else None,
+                "measurements": measurements,
             })
-            atomic_snapshot(self.job_root / "progress.json", value)
+            self._readback("progress", value)
             self.observation_sequence = sequence
             self._last_emitted = now
         except Exception:
@@ -323,9 +412,10 @@ class RetainedJob:
             expired = time.monotonic() >= deadline
             return int(self.stop.requested or expired)
 
-        self.connection.execute("BEGIN IMMEDIATE")
-        self.connection.set_progress_handler(interrupt_sql, 10_000)
+        self.measure_transaction("target", "begin")
         try:
+            self.connection.execute("BEGIN IMMEDIATE")
+            self.connection.set_progress_handler(interrupt_sql, 10_000)
             successor = dict(operation(self.connection, {
                 "max_units": 256, "max_bytes": min(resources["memory_bytes"] // 8, 64 * 1024 * 1024),
                 "unit_target_ms": resources["unit_target_ms"],
@@ -350,15 +440,19 @@ class RetainedJob:
             # a half-output/half-cursor checkpoint.  The commit cost is measured
             # by route qualification, not concealed behind an async cancel.
             self.connection.set_progress_handler(None, 0)
+            self.measure_transaction("target", "commit_start")
             self.connection.execute("COMMIT")
+            self.measure_transaction("target", "committed")
             self.state = successor
             self._component_checkpoint = None
             self.checkpoint_verified = True
+            self.measure_checkpoint("target", self.checkpoint(), successor["unit"])
         except BaseException as error:
             try:
                 self.connection.set_progress_handler(None, 0)
                 if self.connection.in_transaction:
                     self.connection.execute("ROLLBACK")
+                    self.measure_transaction("target", "rolled_back")
                 self.state = self._load()
                 self.checkpoint_verified = True
             except Exception:
@@ -377,6 +471,7 @@ class RetainedJob:
                 self.connection.set_progress_handler(None, 0)
             except Exception:
                 self.diagnostics_complete = False
+            self.measure_transaction("target", "end")
         try:
             if {key: value for key, value in successor.items() if key != "sequence"} != {
                 key: value for key, value in previous.items() if key != "sequence"
@@ -397,6 +492,7 @@ class RetainedJob:
 
     def result(self, status: str, failure: BaseException | None = None) -> dict[str, Any]:
         completion = self.state["completion"]
+        measurements = self.measurement_snapshot()
         value = validate_result({
             "schema": RESULT_SCHEMA, **self._identity(), "status": status,
             "checkpoint": self.checkpoint(), "built": self.state["built"],
@@ -406,12 +502,10 @@ class RetainedJob:
             "qualification_sha256": self.qualification_sha256,
             "diagnostics_complete": self.diagnostics_complete,
             "failure": safe_failure(failure) if failure is not None else None,
+            "measurements": measurements,
         })
         self.emit(status, failure=failure, force=True)
+        value["measurements"] = self.measurement_snapshot()
         value["diagnostics_complete"] = self.diagnostics_complete
-        try:
-            atomic_snapshot(self.job_root / "result.json", value)
-        except Exception:
-            self.diagnostics_complete = False
-            value["diagnostics_complete"] = False
+        self._readback("result", value)
         return value

@@ -17,7 +17,7 @@ from research_core import retained_rebuild_contract as contract
 from research_core.json_support import canonical_json_bytes, loads_strict_json_object
 from research_core.owner_content_projection import project_root_owner_fields, project_delegated_owner_fields
 from research_core.retained_rebuild_contract import (
-    COMPLETION_SCHEMA, RESULT_SCHEMA, _failure, request_digest, safe_failure,
+    COMPLETION_SCHEMA, RESULT_SCHEMA, _failure, request_digest, safe_failure, unavailable_measurements,
 )
 from research_core.workspace_recovery import PortableBackupVerificationReport
 from test_retained_rebuild_job import request_fixture
@@ -233,7 +233,7 @@ class RetainedFixtureConsumerTests(unittest.TestCase):
             "built": True, "sealed": True, "qualified": status == "complete",
             "completion_sha256": hashlib.sha256(self.completion_raw).hexdigest(),
             "qualification_sha256": "e" * 64 if status == "complete" else None,
-            "diagnostics_complete": True,
+            "diagnostics_complete": False, "measurements": unavailable_measurements(),
             "failure": safe_failure(ValueError("private scientific failure")) if status == "failed" else None}
 
     def run_wrapper(self, result, *, oracle_error=None, stop_at=None, delivery_error=False, changed_record=False):

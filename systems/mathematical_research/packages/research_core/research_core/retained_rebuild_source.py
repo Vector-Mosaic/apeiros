@@ -581,8 +581,15 @@ class SourceExtractor(SourceGroupReader):
         size = min(self.field_chunk_bytes, available_bytes, total - offset)
         if total > offset and size == 0:
             return True, 0, 1
-        raw = self.target.execute("SELECT substr(utf8,?,?) FROM rebuild_source_field WHERE source_id=? AND field_no=?",
-            (offset + 1, size, source_id, field_no)).fetchone()[0]
+        if total == 0:
+            # SQLite's empty-BLOB substr can return NULL. An actual retained
+            # empty BLOB still emits one final chunk; missing bytes do not.
+            retained = self.target.execute("SELECT typeof(utf8),length(utf8) FROM rebuild_source_field "
+                "WHERE source_id=? AND field_no=?", (source_id, field_no)).fetchone()
+            raw = b"" if offset == segment == 0 and retained is not None and tuple(retained) == ("blob", 0) else None
+        else:
+            raw = self.target.execute("SELECT substr(utf8,?,?) FROM rebuild_source_field WHERE source_id=? AND field_no=?",
+                (offset + 1, size, source_id, field_no)).fetchone()[0]
         if raw is None or len(raw) != size:
             raise store.WorkspaceIntegrityError("field emission lost its retained UTF-8 bytes")
         try:

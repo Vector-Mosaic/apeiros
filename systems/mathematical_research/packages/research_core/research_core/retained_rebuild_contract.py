@@ -22,11 +22,13 @@ CAPABILITY_SCHEMA = "research_core.retained_rebuild_capability.v1"
 PROGRESS_SCHEMA = "research_core.retained_rebuild_progress.v1"
 RESULT_SCHEMA = "research_core.retained_rebuild_result.v1"
 COMPLETION_SCHEMA = "research_core.retained_rebuild_completion.v1"
+MEASUREMENT_SCHEMA = "research_core.retained_rebuild_measurements.v1"
+MEASUREMENT_OWNERS = ("target", "extraction", "verification")
 CONTRACT_VERSION = 1
 RECOVERY_VERSION = 1
 MAX_REQUEST_BYTES = 32 * 1024
-MAX_PROGRESS_BYTES = 32 * 1024
-MAX_RESULT_BYTES = 32 * 1024
+MAX_PROGRESS_BYTES = 64 * 1024
+MAX_RESULT_BYTES = 64 * 1024
 MAX_COMPLETION_BYTES = 64 * 1024
 ACTIONS = ("build", "resume", "seal", "qualify")
 PHASES = (
@@ -69,7 +71,7 @@ _SQL_CAUSE = re.compile(
     r"native SQLite (prepare|reset|clear_bindings|bind|step): "
     r"code=([0-9]{1,10}) extended=([0-9]{1,10}) query=([0-9a-f]{64})"
 )
-_TYPE = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,159}\Z")
+_TYPE = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,127}\Z")
 _FRAME_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,127}\Z")
 _FIXTURE_FRAME_MODULES = frozenset({"retained_rebuild_fixture", "retained_rebuild_fixture_qualify"})
 FAILURE_REASONS = (
@@ -346,11 +348,93 @@ def _failure(value: Any) -> None:
             _natural(frame["line"], "frame line", positive=True)
 
 
+def unavailable_measurements() -> dict[str, Any]:
+    return {"schema": MEASUREMENT_SCHEMA, "complete": False, "elapsed_ns": None,
+        "process_cpu_ns": None, "process_peak_rss_bytes": None, "transactions": {}, "stages": {},
+        "storage": {"samples": 0, "known_files_bytes": None, "known_files_peak_bytes": None,
+            "filesystem_free_bytes": None, "filesystem_min_free_bytes": None}}
+
+
+def validate_measurements(value: Any) -> dict[str, Any]:
+    """Content-free attempt diagnostics; never evidence of a durable cursor."""
+    row = _object(value, ("schema", "complete", "elapsed_ns", "process_cpu_ns", "process_peak_rss_bytes",
+        "transactions", "stages", "storage"), "measurements")
+    if row["schema"] != MEASUREMENT_SCHEMA or type(row["complete"]) is not bool:
+        raise RebuildContractError("invalid measurement identity")
+    for field in ("elapsed_ns", "process_cpu_ns", "process_peak_rss_bytes"):
+        if row[field] is not None:
+            _natural(row[field], field)
+    owners = row["transactions"]
+    if not isinstance(owners, dict) or not set(owners).issubset(MEASUREMENT_OWNERS):
+        raise RebuildContractError("invalid measurement owners")
+    if row["complete"] and (set(owners) != set(MEASUREMENT_OWNERS)
+            or row["elapsed_ns"] is None or row["process_cpu_ns"] is None):
+        raise RebuildContractError("complete measurement lacks observations")
+    counters = ("calls", "committed", "rolled_back", "unknown", "timed_calls", "elapsed_ns", "max_ns",
+        "commit_calls", "commit_timed_calls", "commit_elapsed_ns", "commit_max_ns")
+    for owner, raw in owners.items():
+        measured = _object(raw, (*counters, "first_observed_checkpoint", "last_observed_checkpoint"), "transaction measurement")
+        for field in counters:
+            _natural(measured[field], field)
+        # An active call can lack an outcome; unknown is explicit, never rollback.
+        if (sum(measured[field] for field in ("committed", "rolled_back", "unknown")) > measured["calls"]
+                or measured["timed_calls"] > measured["calls"]
+                or measured["commit_timed_calls"] > measured["commit_calls"]
+                or measured["commit_calls"] > measured["calls"]
+                or measured["max_ns"] > measured["elapsed_ns"]
+                or measured["commit_max_ns"] > measured["commit_elapsed_ns"]):
+            raise RebuildContractError("invalid transaction measurement counts")
+        if row["complete"] and (measured["unknown"]
+                or measured["timed_calls"] != measured["committed"] + measured["rolled_back"]
+                or measured["commit_timed_calls"] != measured["committed"]):
+            raise RebuildContractError("complete measurement lacks finished transaction timing")
+        for field in ("first_observed_checkpoint", "last_observed_checkpoint"):
+            if measured[field] is not None:
+                endpoint = _object(measured[field], ("checkpoint", "unit"), "measurement checkpoint")
+                _checkpoint(endpoint["checkpoint"])
+                if endpoint["checkpoint"]["owner"] != owner or endpoint["unit"] not in WORK_UNITS:
+                    raise RebuildContractError("measurement checkpoint owner differs")
+    stages = row["stages"]
+    if not isinstance(stages, dict) or not set(stages).issubset(STAGES):
+        raise RebuildContractError("invalid measured stages")
+    for measured in stages.values():
+        measured = _object(measured, ("calls", "timed_calls", "elapsed_ns", "max_ns", "wall_ns", "entries", "first_work", "last_work"), "stage measurement")
+        for field in ("calls", "timed_calls", "elapsed_ns", "max_ns", "wall_ns", "entries"):
+            _natural(measured[field], field)
+        if measured["timed_calls"] > measured["calls"] or measured["max_ns"] > measured["elapsed_ns"]:
+            raise RebuildContractError("invalid stage measurement counts")
+        for field in ("first_work", "last_work"):
+            if measured[field] is not None:
+                work = _object(measured[field], ("unit", "completed_units", "total_units"), "measured work")
+                if work["unit"] not in WORK_UNITS:
+                    raise RebuildContractError("invalid measured work unit")
+                _natural(work["completed_units"], "completed units")
+                if work["total_units"] is not None:
+                    _natural(work["total_units"], "total units")
+                    if work["completed_units"] > work["total_units"]:
+                        raise RebuildContractError("measured work exceeds known total")
+    storage = _object(row["storage"], ("samples", "known_files_bytes", "known_files_peak_bytes",
+        "filesystem_free_bytes", "filesystem_min_free_bytes"), "measurement storage")
+    _natural(storage["samples"], "storage samples")
+    for field in storage:
+        if field != "samples" and storage[field] is not None:
+            _natural(storage[field], field)
+    if row["complete"] and (not storage["samples"] or any(value is None for value in storage.values())):
+        raise RebuildContractError("complete measurement lacks storage sample")
+    if (storage["known_files_bytes"] is not None and (storage["known_files_peak_bytes"] is None
+            or storage["known_files_peak_bytes"] < storage["known_files_bytes"])):
+        raise RebuildContractError("invalid sampled file peak")
+    if (storage["filesystem_free_bytes"] is not None and (storage["filesystem_min_free_bytes"] is None
+            or storage["filesystem_min_free_bytes"] > storage["filesystem_free_bytes"])):
+        raise RebuildContractError("invalid sampled filesystem minimum")
+    return dict(row)
+
+
 def validate_progress(value: Any) -> dict[str, Any]:
     row = _object(value, (
         "schema", "job_id", "attempt_id", "request_sha256", "action", "status",
         "phase", "stage", "observation_sequence", "observed_unix_ns", "meaningful_unix_ns",
-        "checkpoint", "work", "recovery", "diagnostics_complete", "failure",
+        "checkpoint", "work", "recovery", "diagnostics_complete", "failure", "measurements",
     ), "progress")
     if row["schema"] != PROGRESS_SCHEMA or row["status"] not in STATUSES or row["phase"] not in PHASES:
         raise RebuildContractError("invalid progress state")
@@ -380,6 +464,7 @@ def validate_progress(value: Any) -> dict[str, Any]:
     if type(row["diagnostics_complete"]) is not bool:
         raise RebuildContractError("invalid diagnostic completeness")
     _failure(row["failure"])
+    validate_measurements(row["measurements"])
     if (row["status"] == "failed") != (row["failure"] is not None):
         raise RebuildContractError("failure does not match progress status")
     if len(canonical_json_bytes(row)) > MAX_PROGRESS_BYTES:
@@ -391,7 +476,7 @@ def validate_result(value: Any) -> dict[str, Any]:
     row = _object(value, (
         "schema", "job_id", "attempt_id", "request_sha256", "action", "status",
         "checkpoint", "built", "sealed", "qualified", "completion_sha256", "qualification_sha256",
-        "diagnostics_complete", "failure",
+        "diagnostics_complete", "failure", "measurements",
     ), "result")
     if row["schema"] != RESULT_SCHEMA or row["status"] not in ("complete", "stopped", "failed"):
         raise RebuildContractError("invalid result status")
@@ -411,6 +496,7 @@ def validate_result(value: Any) -> dict[str, Any]:
     if row["qualified"] != (row["qualification_sha256"] is not None):
         raise RebuildContractError("qualified result lacks independent closure binding")
     _failure(row["failure"])
+    validate_measurements(row["measurements"])
     if (row["status"] == "failed") != (row["failure"] is not None):
         raise RebuildContractError("failure does not match result status")
     if row["status"] == "complete":

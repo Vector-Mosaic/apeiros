@@ -300,6 +300,14 @@ Build, seal and qualification results are distinct. Failure or interruption
 retains all databases and runs; this command has no capture, activation or
 disposal operation. Subsequent disposition remains governed by the
 [database recovery-coverage rule](../../../../instructions/practice/verifying_work.md#preserve-database-recovery-coverage).
+The existing public progress/result records also retain bounded measurements of
+each attempt in `attempt-progress/<attempt-id>.json` and
+`attempt-results/<attempt-id>.json`; starting another attempt does not overwrite
+those prior records. They contain fixed numeric summaries and closed labels,
+not source content or recovery cursors. Latest-file or per-attempt delivery loss
+marks diagnostics incomplete without changing the scientific result. Measurement
+scope, inclusive clocks and sampled-resource limitations are defined in
+[Testing](Testing.md#retained-attempt-measurements).
 These are implemented source boundaries, not evidence that the new path is
 qualified or deployed; [Testing](Testing.md#retained-native-rebuild-qualification)
 owns the remaining checks.

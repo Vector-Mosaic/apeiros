@@ -234,6 +234,35 @@ class RetainedRebuildSourceTests(unittest.TestCase):
         self.assertEqual(self.extractor.acknowledge_chunks(chunks, run_reference={"fixture_run": 1}), receipt)
         self.assertEqual(self.extractor.ready_chunks({"max_units": 1, "max_bytes": 5})["chunks"], [])
 
+    def test_empty_field_emits_once_and_rejects_missing_or_inconsistent_bytes(self):
+        fields = {name: "" for name in ("id", "title", "content", "relationships")}
+        source = SourceProjection("project", "mission", "context", "context.fixture", 1,
+            "1" * 64, 1, {}, {"root": fields}, selected_at_commit=1)
+        self.assertEqual(self.extractor._emit_source(source, current=False), (1,))
+        for raw, segment in ((None, 0), (b"x", 0), ("", 0), (b"", 1)):
+            with self.subTest(raw_type=type(raw).__name__, segment=segment):
+                self.target.execute("UPDATE rebuild_source_field SET utf8=?,next_segment=? "
+                    "WHERE source_id=1 AND field_no=0", (raw, segment))
+                with self.assertRaisesRegex(store.WorkspaceIntegrityError, "retained UTF-8 bytes"):
+                    self.extractor.step({"max_units": 1, "max_bytes": 5})
+                self.assertEqual(self.target.execute("SELECT count(*) FROM rebuild_source_chunk").fetchone()[0], 0)
+                self.assertEqual(self.extractor._load_state()["field_chunks"], 0)
+        self.target.execute("UPDATE rebuild_source_field SET utf8=?,next_segment=0 WHERE source_id=1 AND field_no=0", (b"",))
+        result = self.extractor.step({"max_units": 1, "max_bytes": 5})
+        self.assertEqual((result["units"], result["bytes"]), (1, 0))
+        first = self.extractor.ready_chunks({"max_units": 1, "max_bytes": 5})["chunks"]
+        self.assertEqual(first, [{"source_id": 1, "field": 0, "segment": 0, "offset": 0,
+            "end": 0, "utf8": b"", "is_last": True}])
+        self.assertEqual(tuple(self.target.execute("SELECT utf8,next_offset,next_segment,complete FROM rebuild_source_field "
+            "WHERE source_id=1 AND field_no=0").fetchone()), (None, 0, 1, 1))
+        self.extractor.acknowledge_chunks(first, run_reference={"fixture_run": 1})
+        self.target.commit()
+        self.target.execute("BEGIN")
+        reopened = SourceExtractor(self.source, self.target, self.binding)
+        reopened.step({"max_units": 1, "max_bytes": 5})
+        second = reopened.ready_chunks({"max_units": 1, "max_bytes": 5})["chunks"]
+        self.assertEqual([(row["field"], row["segment"], row["utf8"], row["is_last"]) for row in second], [(1, 0, b"", True)])
+
     def test_parallel_ready_batch_has_one_chunk_per_field_and_stable_fifo_prefix(self):
         self.extractor._emit_source(self._projected(), current=False)
         self.extractor.step({"max_units": 4, "max_bytes": 20})

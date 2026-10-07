@@ -44,6 +44,59 @@ class FieldPreparer:
         self.connection, self.extractor, self.native, self.files = connection, extractor, native, files
         self.observe = observe
         self.diagnostics_complete = True
+        # Bounded, disposable native results, never a recovery authority. The
+        # source queue and lexical cursor advance only with their outer COMMIT.
+        self._batch: dict[str, Any] | None = None
+        self._staged: Prepared | None = None
+
+    @property
+    def has_pending(self) -> bool:
+        return self._batch is not None
+
+    def _observe(self) -> None:
+        batch = self._batch
+        if batch is None or self.observe is None:
+            return
+        try:
+            # Completed means committed prefix frames, not native emissions.
+            self.observe({"unit": "prepared_chunks", "completed_units": batch["committed"],
+                "total_units": len(batch["chunks"]), "pending_units": len(batch["chunks"]) - batch["committed"],
+                "read_bytes": batch["raw_bytes"], "written_bytes": batch["folded_bytes"]})
+        except Exception:
+            self.diagnostics_complete = False
+
+    def committed(self) -> None:
+        """Called by ExtractionStage only after its actual successful COMMIT."""
+        item = self._staged
+        if item is None:
+            return
+        batch = self._batch
+        assert batch is not None
+        batch["frames"].pop(item.frame.unit)
+        batch["committed"] += 1
+        batch["folded_bytes"] += len(item.folded_utf8)
+        self._staged = None
+        self._observe()
+        if batch["committed"] == len(batch["chunks"]):
+            self._batch = None
+
+    def _receive(self, frames: bytes = b"") -> None:
+        batch = self._batch
+        assert batch is not None
+        output, state = self.native.prepare_raw(frames)
+        for frame in output:
+            if frame.unit in batch["seen"] or frame.unit not in batch["pending"]:
+                raise RebuildContractError("native prepared an unexpected or duplicate unit")
+            batch["seen"].add(frame.unit)
+            batch["frames"][frame.unit] = frame
+        if state["failed_total"]:
+            raise RebuildContractError("native preparation returned failed outcomes")
+        batch["native_pending"] = state["pending"]
+        if state["pending"] != len(batch["pending"]) - len(batch["seen"]):
+            raise RebuildContractError("native pending count differs from submitted batch")
+        if not state["pending"] and batch["seen"] != set(batch["pending"]):
+            raise RebuildContractError("native response omitted a submitted unit")
+        self._observe()
 
     def initialize(self) -> None:
         if not self.connection.in_transaction:
@@ -58,6 +111,85 @@ class FieldPreparer:
              stop_requested: Callable[[], bool]) -> Mapping[str, int]:
         if not self.connection.in_transaction:
             raise RebuildContractError("preparation requires work transaction")
+        if self._staged is not None:
+            raise RebuildContractError("prepared frame awaits its owning COMMIT")
+        if type(max_chunks) is not int or max_chunks < 1 or type(max_bytes) is not int or max_bytes < 1:
+            raise RebuildContractError("preparation requires a positive work envelope", reason="resource_budget", operation="bulk_prepare")
+        empty = {"chunks": 0, "raw_bytes": 0, "folded_bytes": 0, "gram_rows": 0, "required_bytes": 0}
+        if stop_requested():
+            raise StopRequested()
+        if time.monotonic() >= deadline_monotonic:
+            return empty
+        # One call decodes/publishes at most ONE prefix frame. Parallel native
+        # submission remains bounded by its configured batch/inflight envelope.
+        try:
+            if self._batch is None:
+                selected = self._submit(max_chunks=max_chunks, max_bytes=max_bytes)
+                if selected is not None:
+                    return {**empty, "required_bytes": selected}
+            batch = self._batch
+            assert batch is not None
+            unit = batch["first_unit"] + batch["committed"]
+            while unit not in batch["frames"]:
+                if stop_requested():
+                    raise StopRequested()
+                if time.monotonic() >= deadline_monotonic:
+                    return empty
+                self._receive()
+            if stop_requested():
+                raise StopRequested()
+            # Receiving a complete batch is not permission to start its costly
+            # decoding/publication after the scheduling budget has expired.
+            if time.monotonic() >= deadline_monotonic:
+                return empty
+            row, previous, digest = batch["pending"][unit]
+            if len(row["utf8"]) > max_bytes:
+                return {**empty, "required_bytes": len(row["utf8"])}
+            current = self.connection.execute("SELECT next_unit FROM rebuild_prepare_state WHERE singleton=1").fetchone()
+            if current is None or current[0] != unit:
+                raise RebuildContractError("native batch cache differs from committed prefix")
+            lexical = self.connection.execute(
+                "SELECT next_segment,cursor FROM rebuild_prepare_field WHERE source_id=? AND field=?",
+                (row["source_id"], row["field"])).fetchone()
+            if ((lexical is None and (row["segment"] != 0 or previous != FoldCursor()))
+                    or (lexical is not None and (lexical[0] != row["segment"] or _cursor(lexical[1]) != previous))):
+                raise RebuildContractError("cached lexical cursor differs from committed field")
+            item = self.native.codec.prepared(batch["frames"][unit])
+            if (item.request_digest != digest
+                    or (item.source, item.field, item.segment) != (row["source_id"], row["field"], row["segment"])
+                    or item.cursor.raw_bytes != row["end"]
+                    or item.cursor.folded_scalars < previous.folded_scalars
+                    or item.cursor.finished != bool(row["is_last"])):
+                raise RebuildContractError("native prepared cursor does not bind exact source chunk")
+            # Once this bounded frame starts, finish its durable publication and
+            # scalar cursor update. A scheduling target is not a rollback timer.
+            # The caller closes the tiny outer checkpoint/COMMIT immediately.
+            reference = self.files.publish(((struct.pack(">QIQ", item.source, item.field, item.segment), bytes(item.frame.raw)),))
+            register_run(self.connection, scope=self.native.codec.build, stream=b"prepared", reference=reference)
+            public = {**reference, "first_key": reference["first_key"].hex(), "last_key": reference["last_key"].hex()}
+            self.connection.execute(
+                "INSERT INTO rebuild_prepare_field VALUES(?,?,?,?) ON CONFLICT(source_id,field) "
+                "DO UPDATE SET next_segment=excluded.next_segment,cursor=excluded.cursor",
+                (item.source, item.field, item.segment + 1, item.cursor.encode()))
+            self.connection.execute("INSERT INTO rebuild_prepare_output VALUES(?,?,?,?,?,?)",
+                (item.source, item.field, item.segment, item.frame.unit, item.request_digest, reference["run_id"]))
+            self.extractor.acknowledge_chunks([row], run_reference={"segments": [public], "kind": "prepared_field_chunks.v1"})
+            raw_bytes, folded_bytes = len(row["utf8"]), len(item.folded_utf8)
+            self.connection.execute(
+                "UPDATE rebuild_prepare_state SET next_unit=?,completed_chunks=completed_chunks+1,"
+                "raw_bytes=raw_bytes+?,folded_bytes=folded_bytes+?,gram_rows=gram_rows+? WHERE singleton=1",
+                (unit + 1, raw_bytes, folded_bytes, item.gram_count))
+            self._staged = item  # Cache does not advance before outer COMMIT.
+            return {"chunks": 1, "raw_bytes": raw_bytes, "folded_bytes": folded_bytes,
+                "gram_rows": item.gram_count, "required_bytes": 0}
+        except BaseException:
+            try:
+                self.native.cancel()
+            except Exception:
+                self.diagnostics_complete = False
+            raise
+
+    def _submit(self, *, max_chunks: int, max_bytes: int) -> int | None:
         # Reserve exact conservative header/cursor overhead before selecting
         # source chunks. A caller's row budget cannot over-admit the pool or
         # batch envelope; legal long fields continue through subsequent chunks.
@@ -68,8 +200,7 @@ class FieldPreparer:
         selected = self.extractor.ready_chunks({"max_units": max_chunks, "max_bytes": max_bytes})
         chunks = selected["chunks"]
         if not chunks:
-            return {"chunks": 0, "raw_bytes": 0, "folded_bytes": 0, "gram_rows": 0,
-                    "required_bytes": selected.get("required_bytes") or 0}
+            return selected.get("required_bytes") or 0
         if len({(row["source_id"], row["field"]) for row in chunks}) != len(chunks):
             raise RebuildContractError("one batch contains dependent chunks of the same field")
         state = self.connection.execute("SELECT next_unit FROM rebuild_prepare_state WHERE singleton=1").fetchone()
@@ -94,74 +225,8 @@ class FieldPreparer:
             pending[unit] = row, cursor, frame[96:128]
         if sum(map(len, frames)) > self.native.config["max_batch_input"]:
             raise RebuildContractError("prepared batch framing exceeds admitted bytes", reason="resource_budget", operation="bulk_prepare")
-        results: dict[int, Prepared] = {}
-        # A rollback invalidates all in-flight results. This driver is cancelled
-        # on any error; a resume creates a new connection/pool from saved cursors.
-        try:
-            output, batch = self.native.prepare(b"".join(frames))
-            while True:
-                for item in output:
-                    if item.frame.unit in results or item.frame.unit not in pending:
-                        raise RebuildContractError("native prepared an unexpected or duplicate unit")
-                    row, previous, digest = pending[item.frame.unit]
-                    if (item.request_digest != digest
-                            or (item.source, item.field, item.segment) != (row["source_id"], row["field"], row["segment"])
-                            or item.cursor.raw_bytes != row["end"]
-                            or item.cursor.folded_scalars < previous.folded_scalars
-                            or item.cursor.finished != bool(row["is_last"])):
-                        raise RebuildContractError("native prepared cursor does not bind exact source chunk")
-                    results[item.frame.unit] = item
-                if batch["failed_total"]:
-                    raise RebuildContractError("native preparation returned failed outcomes")
-                if self.observe is not None:
-                    try:
-                        self.observe({"unit": "prepared_chunks", "completed_units": len(results),
-                                      "total_units": len(chunks), "pending_units": len(chunks) - len(results),
-                                      "read_bytes": sum(len(row["utf8"]) for row in chunks), "written_bytes": 0})
-                    except Exception:
-                        # This callback is diagnostic only. Durable state remains
-                        # authoritative and the parent tracks delivery health.
-                        self.diagnostics_complete = False
-                if stop_requested():
-                    raise StopRequested()
-                if time.monotonic() >= deadline_monotonic:
-                    raise RebuildContractError("native preparation exceeded selected unit deadline")
-                if batch["pending"] == 0:
-                    break
-                output, batch = self.native.prepare()
-            if set(results) != set(pending):
-                raise RebuildContractError("native response omitted a submitted unit")
-            # One prepared frame is a bounded block. Multiple worker results do
-            # not become one unbounded file or one complete scientific field.
-            references: list[Mapping[str, Any]] = []
-            for item in results.values():
-                reference = self.files.publish(((struct.pack(">QIQ", item.source, item.field, item.segment),
-                                                 bytes(item.frame.raw)),))
-                register_run(self.connection, scope=self.native.codec.build, stream=b"prepared", reference=reference)
-                references.append({**reference, "first_key": reference["first_key"].hex(),
-                                   "last_key": reference["last_key"].hex()})
-                self.connection.execute(
-                    "INSERT INTO rebuild_prepare_field VALUES(?,?,?,?) ON CONFLICT(source_id,field) "
-                    "DO UPDATE SET next_segment=excluded.next_segment,cursor=excluded.cursor",
-                    (item.source, item.field, item.segment + 1, item.cursor.encode()),
-                )
-                self.connection.execute("INSERT INTO rebuild_prepare_output VALUES(?,?,?,?,?,?)",
-                    (item.source, item.field, item.segment, item.frame.unit, item.request_digest, reference["run_id"]))
-            public_reference = {"segments": references, "kind": "prepared_field_chunks.v1"}
-            self.extractor.acknowledge_chunks(chunks, run_reference=public_reference)
-            raw_bytes = sum(len(row["utf8"]) for row in chunks)
-            folded_bytes = sum(len(item.folded_utf8) for item in results.values())
-            gram_rows = sum(item.gram_count for item in results.values())
-            self.connection.execute(
-                "UPDATE rebuild_prepare_state SET next_unit=?,completed_chunks=completed_chunks+?,"
-                "raw_bytes=raw_bytes+?,folded_bytes=folded_bytes+?,gram_rows=gram_rows+? WHERE singleton=1",
-                (next_unit + len(chunks), len(chunks), raw_bytes, folded_bytes, gram_rows),
-            )
-            return {"chunks": len(chunks), "raw_bytes": raw_bytes, "folded_bytes": folded_bytes,
-                    "gram_rows": gram_rows, "required_bytes": 0}
-        except BaseException:
-            try:
-                self.native.cancel()
-            except Exception:
-                self.diagnostics_complete = False  # Never replace the original failure.
-            raise
+        self._batch = {"chunks": chunks, "first_unit": next_unit, "pending": pending,
+            "frames": {}, "seen": set(), "committed": 0, "native_pending": len(chunks),
+            "raw_bytes": sum(len(row["utf8"]) for row in chunks), "folded_bytes": 0}
+        self._receive(b"".join(frames))
+        return None

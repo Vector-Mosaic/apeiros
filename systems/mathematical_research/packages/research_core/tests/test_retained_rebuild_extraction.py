@@ -54,6 +54,10 @@ class _EmptyFieldNative:
         self.fail = None
 
     def prepare(self, frames=b""):
+        output, state = self.prepare_raw(frames)
+        return tuple(self.codec.prepared(frame) for frame in output), state
+
+    def prepare_raw(self, frames=b""):
         if self.fail is not None:
             raise self.fail
         if self.cancelled:
@@ -70,7 +74,7 @@ class _EmptyFieldNative:
             cursor = FoldCursor(finished=True)
             payload = frame.digest + struct.pack("<QIQ", source, field, segment) + cursor.encode() + struct.pack("<QQ", 0, 0)
             issued, = self.codec.frames(self.codec.encode(PREPARED_CHUNK, frame.unit, payload))
-            results.append(self.codec.prepared(issued))
+            results.append(issued)
         self.total += len(results)
         return tuple(results), {"pending": 0, "failed_total": 0, "accepted_total": self.total,
             "emitted_total": self.total, "accepted_this_call": len(results)}
@@ -119,11 +123,12 @@ class RetainedExtractionStageTests(unittest.TestCase):
                 os.chmod(path, 0o600)
         self.temporary.cleanup()
 
-    def _open(self, *, initialize=True):
+    def _open(self, *, initialize=True, transaction_observer=None):
         with patch.object(extraction, "SourceExtractor", _ProtocolSource):
             self.stage = extraction.ExtractionStage(self.source_path, self.connection, self.request,
                 source_file_identity=extraction._identity(extraction._plain(self.source_path, protected=True)),
-                native=self.native, files=self.files, initialize=initialize, field_chunk_bytes=64)
+                native=self.native, files=self.files, initialize=initialize, field_chunk_bytes=64,
+                transaction_observer=transaction_observer)
         return self.stage
 
     def _tail(self):
@@ -195,6 +200,152 @@ class RetainedExtractionStageTests(unittest.TestCase):
         finally:
             reopened.close()
         self.assertTrue(self.database.exists())
+
+    def test_measurement_observer_sees_real_commit_and_cannot_replace_failure(self):
+        events = []
+        def observe(event):
+            events.append((event, self.connection.in_transaction))
+        self._open(transaction_observer=observe)
+        self.assertEqual(events, [("begin", False), ("commit_start", True), ("committed", False), ("end", False)])
+        events.clear()
+        self._step()
+        self.assertEqual(events, [("begin", False), ("commit_start", True), ("committed", False), ("end", False)])
+        failure = RuntimeError("original native error")
+        self.native.fail = failure
+        def broken_observer(event):
+            observe(event)
+            raise ValueError("private diagnostic failure")
+        self.stage.transaction_observer = broken_observer
+        events.clear()
+        with self.assertRaises(RuntimeError) as caught:
+            self._step()
+        self.assertIs(caught.exception, failure)
+        self.assertEqual(events, [("begin", False), ("rolled_back", False), ("end", False)])
+        self.assertFalse(self.stage.diagnostics_complete)
+
+    def test_parallel_receive_yields_then_publishes_one_committed_prefix_across_deadline(self):
+        self._open()
+        budget = {"max_units": 4, "max_bytes": 1024 * 1024,
+            "deadline_monotonic": 10.0, "stop_requested": lambda: requested[0]}
+        clock = [0.0]
+        requested = [False]
+        observations = []
+        self.stage.preparer.observe = lambda value: observations.append((dict(value), self.connection.in_transaction))
+        with patch("research_core.retained_rebuild_prepare.time.monotonic", side_effect=lambda: clock[0]), \
+                patch.object(self.stage, "_source_tail", side_effect=self._tail):
+            # Source extraction commits on its own; no native work shares its
+            # possibly exhausted scheduling budget.
+            self.stage.step(budget)
+            self.assertEqual(self.connection.execute("SELECT count(*) FROM rebuild_source_chunk").fetchone()[0], 4)
+            self.assertEqual(self.native.total, 0)
+            receive = self.native.prepare_raw
+            def reversed_receive(frames=b""):
+                output, state = receive(frames)
+                clock[0] = 11.0
+                return tuple(reversed(output)), state
+            with patch.object(self.native, "prepare_raw", side_effect=reversed_receive):
+                progress = self.stage.step(budget)
+            self.assertEqual(progress["prepared_chunks"], 0)
+            self.assertEqual(self.native.total, 4)  # Received != durable completion.
+            self.assertEqual(observations[-1][0]["completed_units"], 0)
+            self.assertEqual(observations[-1][0]["pending_units"], 4)
+            self.assertIsNone(self.stage.preparer._staged)
+            clock[0] = 12.0
+            budget["deadline_monotonic"] = 13.0
+            publish = self.files.publish
+            def crosses_target(records):
+                reference = publish(records)
+                clock[0] = 14.0
+                requested[0] = True
+                # An expired SQLite scheduling handler would interrupt this;
+                # finishing the bounded frame/checkpoint must remain possible.
+                self.connection.execute("WITH RECURSIVE n(v) AS (VALUES(0) UNION ALL SELECT v+1 FROM n WHERE v<2000) SELECT sum(v) FROM n").fetchone()
+                return reference
+            with patch.object(self.files, "publish", side_effect=crosses_target), \
+                    patch.object(self.native, "prepare_raw", side_effect=AssertionError("do not receive another batch")):
+                progress = self.stage.step(budget)
+            self.assertEqual(progress["prepared_chunks"], 1)
+            self.assertTrue(progress["stopped"])
+            self.assertEqual(tuple(self.connection.execute("SELECT next_unit,completed_chunks FROM rebuild_prepare_state").fetchone()), (2, 1))
+            self.assertEqual(tuple(self.connection.execute("SELECT field,unit FROM rebuild_prepare_output").fetchone()), (0, 1))
+            self.assertEqual(self.connection.execute("SELECT count(*) FROM rebuild_source_chunk").fetchone()[0], 3)
+            self.assertEqual(observations[-1][0]["completed_units"], 1)
+            self.assertFalse(observations[-1][1])
+            self.assertEqual(self.stage.preparer._batch["committed"], 1)
+        # Lost process cache is not a checkpoint. Reopen reconstructs only the
+        # remaining prefix, retaining contiguous IDs and the committed frame.
+        self.stage.close()
+        self.connection = sqlite3.connect(self.database, isolation_level=None)
+        self.connection.row_factory = sqlite3.Row
+        self.native = _EmptyFieldNative(self.connection, self.request)
+        self._open(initialize=False)
+        progress = self._complete()
+        self.assertEqual(progress["prepared_chunks"], 4)
+        self.assertEqual(self.native.total, 3)
+        self.assertEqual([row[0] for row in self.connection.execute("SELECT unit FROM rebuild_prepare_output ORDER BY unit")], [1, 2, 3, 4])
+
+    def test_prepared_prefix_exceptional_commit_and_stop_reopen_without_duplicate_output(self):
+        self._open()
+        self._step()  # Retain one queued source chunk before preparation.
+        actual = self.connection
+        failure = sqlite3.OperationalError("fixture exceptional commit")
+        class CommitThenRaise:
+            def __getattr__(self, name):
+                return getattr(actual, name)
+            def execute(self, statement, *args):
+                answer = actual.execute(statement, *args)
+                if statement == "COMMIT":
+                    raise failure
+                return answer
+        self.stage.connection = CommitThenRaise()
+        with self.assertRaises(sqlite3.OperationalError) as caught:
+            self._step()
+        self.assertIs(caught.exception, failure)
+        self.assertTrue(self.stage.closed)
+        self.assertEqual(self.stage.preparer._batch["committed"], 0)
+        self.assertIsNotNone(self.stage.preparer._staged)
+        self.connection = sqlite3.connect(self.database, isolation_level=None)
+        self.connection.row_factory = sqlite3.Row
+        self.native = _EmptyFieldNative(self.connection, self.request)
+        self._open(initialize=False)
+        self.assertEqual(self.stage.progress()["prepared_chunks"], 1)
+        with patch.object(self.native, "prepare_raw", side_effect=AssertionError("stop cannot submit")):
+            stopped = self.stage.step({"max_units": 4, "max_bytes": 1024 * 1024,
+                "deadline_monotonic": time.monotonic() + 30, "stop_requested": lambda: True})
+        self.assertTrue(stopped["stopped"])
+        self.assertEqual(stopped["prepared_chunks"], 1)
+        completed = self._complete()
+        self.assertEqual(completed["prepared_chunks"], 4)
+        self.assertEqual(self.connection.execute("SELECT count(*) FROM rebuild_prepare_output WHERE unit=1").fetchone()[0], 1)
+
+    def test_cached_preparation_honors_smaller_budget_and_rejects_changed_unit(self):
+        self._open()
+        self._step()
+        self.connection.execute("BEGIN IMMEDIATE")
+        try:
+            preparer = self.stage.preparer
+            # Submission selects real source/lexical state, but no output or
+            # source cursor has yet been made authoritative by this cache.
+            preparer._submit(max_chunks=1, max_bytes=1024)
+            row, _, _ = preparer._batch["pending"][1]
+            with patch.dict(row, utf8=b"xx"):
+                limited = preparer.step(max_chunks=1, max_bytes=1,
+                    deadline_monotonic=time.monotonic() + 30, stop_requested=lambda: False)
+            self.assertEqual(limited["required_bytes"], 2)
+            self.assertEqual(limited["chunks"], 0)
+            self.assertEqual(preparer._batch["committed"], 0)
+            self.assertEqual(self.connection.execute("SELECT count(*) FROM rebuild_prepare_output").fetchone()[0], 0)
+            # A duplicate response cannot overwrite a previously received frame.
+            frame = preparer._batch["frames"][1]
+            with patch.object(self.native, "prepare_raw", return_value=((frame,), {"pending": 0, "failed_total": 0})):
+                with self.assertRaisesRegex(RebuildContractError, "duplicate unit"):
+                    preparer._receive()
+            self.connection.execute("UPDATE rebuild_prepare_state SET next_unit=2")
+            with self.assertRaisesRegex(RebuildContractError, "committed prefix"):
+                preparer.step(max_chunks=1, max_bytes=1024,
+                    deadline_monotonic=time.monotonic() + 30, stop_requested=lambda: False)
+        finally:
+            self.connection.execute("ROLLBACK")
 
     def test_final_empty_field_cursor_is_required(self):
         self._open()

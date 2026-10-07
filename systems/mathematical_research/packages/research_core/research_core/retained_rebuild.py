@@ -109,7 +109,8 @@ def _extract(job: RetainedJob, layout: JobLayout, files: RunFiles) -> Mapping[st
                 identity = job.state["components"]["input"]["binding"]["database_file"]
                 stage = ExtractionStage(Path(job.request["source"]["backup_root"]) / "workspace.sqlite3", connection,
                     job.request, source_file_identity=identity, native=native, files=files,
-                    initialize=not bool(present), observe=lambda work: job.observe(work, stage="field_preparation"))
+                    initialize=not bool(present), observe=lambda work: job.observe(work, stage="field_preparation"),
+                    transaction_observer=lambda event: job.measure_transaction("extraction", event))
                 while True:
                     job.stop.check()
                     layout.require_disk_headroom(job.request)
@@ -250,10 +251,12 @@ def _qualify(job: RetainedJob, layout: JobLayout) -> None:
             layout.require_disk_headroom(job.request)
             deadline = time.monotonic() + job.request["resources"]["unit_target_ms"] / 1000
             interrupted = lambda: int(job.stop.requested or time.monotonic() >= deadline)
-            verifier.execute("BEGIN IMMEDIATE")
-            for connection in (source, job.connection, verifier):
-                connection.set_progress_handler(interrupted, 10000)
+            job.measure_transaction("verification", "begin")
+            commit_attempted = False
             try:
+                verifier.execute("BEGIN IMMEDIATE")
+                for connection in (source, job.connection, verifier):
+                    connection.set_progress_handler(interrupted, 10000)
                 if qualifier is None:
                     qualifier = RetainedQualification.open(source, job.connection, verifier, index=index, binding=binding,
                         source_binding=job.request["source"], completion=completion, introduction=introduction,
@@ -263,8 +266,15 @@ def _qualify(job: RetainedJob, layout: JobLayout) -> None:
                     "deadline_monotonic": deadline, "stop_requested": lambda: job.stop.requested})
                 for connection in (source, job.connection, verifier):
                     connection.set_progress_handler(None, 0)
+                commit_attempted = True
+                job.measure_transaction("verification", "commit_start")
                 verifier.execute("COMMIT")
+                job.measure_transaction("verification", "committed")
             except BaseException as error:
+                if commit_attempted:
+                    # An exceptional COMMIT needs a fresh durable-owner read;
+                    # no-active-transaction alone proves neither outcome.
+                    job.checkpoint_verified = False
                 for connection in (source, job.connection, verifier):
                     try:
                         connection.set_progress_handler(None, 0)
@@ -273,6 +283,7 @@ def _qualify(job: RetainedJob, layout: JobLayout) -> None:
                 try:
                     if verifier.in_transaction:
                         verifier.execute("ROLLBACK")
+                        job.measure_transaction("verification", "rolled_back")
                 except Exception:
                     job.checkpoint_verified = False
                     job.diagnostics_complete = False
@@ -281,6 +292,8 @@ def _qualify(job: RetainedJob, layout: JobLayout) -> None:
                         raise StopRequested() from error
                     raise RebuildUnitExceeded("qualification unit exceeded selected execution target") from error
                 raise
+            finally:
+                job.measure_transaction("verification", "end")
             _qualification_observation(job, status)
             if status["qualification_complete"]:
                 job.qualification_sha256 = status["qualification_sha256"]

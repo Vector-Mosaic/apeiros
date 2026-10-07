@@ -1,18 +1,80 @@
 """Command/control guards, not a replacement for the loaded lifecycle fixture."""
 
 import unittest
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 import signal
+import sqlite3
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from research_core.retained_rebuild import _close_component, capabilities
 from research_core import retained_rebuild as command
 from research_core.retained_rebuild_job import StopControl
+from research_core.retained_rebuild_measurements import AttemptMeasurements
+from test_retained_rebuild_job import request_fixture
 
 
 class RetainedCommandTests(unittest.TestCase):
+    def test_verification_measurements_surround_actual_commit_and_exception_is_unknown(self):
+        from research_core import retained_rebuild_extraction as extraction
+        from research_core import retained_rebuild_qualification as qualification
+        for failed_commit in (False, True):
+            with self.subTest(failed_commit=failed_commit), tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
+                root = Path(directory)
+                original = sqlite3.OperationalError("private commit outcome")
+                class Verifier(sqlite3.Connection):
+                    def execute(self, statement, *args):
+                        result = super().execute(statement, *args)
+                        if statement == "COMMIT" and failed_commit:
+                            raise original
+                        return result
+                verifier = sqlite3.connect(root / "verification.sqlite3", isolation_level=None, factory=Verifier)
+                verifier.execute("CREATE TABLE done (n INTEGER)")
+                target = sqlite3.connect(":memory:", isolation_level=None)
+                stack.callback(target.close)
+                target.execute("CREATE TABLE rhx_store_profile (singleton INTEGER, witness_json TEXT)")
+                target.execute("INSERT INTO rhx_store_profile VALUES(1,'{}')")
+                source = sqlite3.connect(":memory:", isolation_level=None)
+                request = request_fixture()
+                measured = AttemptMeasurements(root)
+                job = SimpleNamespace(connection=target, request=request, request_sha256="a" * 64,
+                    state={"built": True, "completion": {"target_commit": 18}, "components": {
+                        "closure": {"descriptor": {}}, "source": {"frozen": {"closure_sha256": "b" * 64}}}},
+                    stop=StopControl(), diagnostics_complete=True, checkpoint_verified=True,
+                    measure_transaction=lambda owner, event: measured.event(owner, event, "verify_input"))
+                layout = SimpleNamespace(work=root, workspace=SimpleNamespace(root=root, root_identity="fixture"),
+                    require_disk_headroom=lambda _request: None)
+                def step(_budget):
+                    self.assertTrue(verifier.in_transaction)
+                    verifier.execute("INSERT INTO done VALUES(1)")
+                    return {"qualification_complete": True, "qualification_sha256": "c" * 64}
+                qualifier = SimpleNamespace(step=step)
+                for name in ("verify_sealed", "read_bound_manifest", "read_filesystem_capability", "attach", "bridge_for", "NativeIndex"):
+                    stack.enter_context(patch.object(command, name, return_value=None))
+                stack.enter_context(patch.object(extraction, "verify_frozen", return_value=nullcontext(object())))
+                stack.enter_context(patch.object(command.schema, "open_immutable_snapshot_connection", return_value=source))
+                stack.enter_context(patch.object(command, "connect_working", return_value=verifier))
+                stack.enter_context(patch.object(qualification.RetainedQualification, "open", return_value=qualifier))
+                observed = stack.enter_context(patch.object(command, "_qualification_observation",
+                    side_effect=lambda *_args: self.assertFalse(verifier.in_transaction)))
+                if failed_commit:
+                    with self.assertRaises(sqlite3.OperationalError) as caught:
+                        command._qualify(job, layout)
+                    self.assertIs(caught.exception, original)
+                    self.assertFalse(job.checkpoint_verified)
+                    observed.assert_not_called()
+                else:
+                    command._qualify(job, layout)
+                    observed.assert_called_once()
+                    self.assertTrue(job.state["qualified"])
+                row = measured.snapshot()["transactions"]["verification"]
+                self.assertEqual(row["calls"], 1)
+                self.assertEqual(row["committed"], int(not failed_commit))
+                self.assertEqual(row["unknown"], int(failed_commit))
+                self.assertEqual(row["rolled_back"], 0)
+
     def test_shared_stop_survives_nested_handler_handoff_and_prevents_qualification(self):
         stop = StopControl()
         original = signal.getsignal(signal.SIGTERM)

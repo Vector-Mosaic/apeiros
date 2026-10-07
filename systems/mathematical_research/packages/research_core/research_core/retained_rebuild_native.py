@@ -282,16 +282,26 @@ class NativeBulk(NativeConstruction):
         return loads_strict_json_object(raw)
 
     def prepare(self, frames: bytes = b"") -> tuple[tuple[Prepared, ...], Mapping[str, Any]]:
+        output, state = self.prepare_raw(frames)
+        return tuple(self.codec.prepared(frame) for frame in output), state
+
+    def prepare_raw(self, frames: bytes = b"") -> tuple[tuple[Frame, ...], Mapping[str, Any]]:
+        """Receive a bounded response without serially decoding every gram.
+
+        Envelope binding, extent, checksum and terminal-state checks stay here.
+        Each Prepared body still requires codec.prepared before publication;
+        the extraction owner can schedule those bounded frames separately.
+        """
         raw = self.connection.execute("SELECT rhx_bulk_prepare(?)", (frames,)).fetchone()[0]
         if type(raw) is not bytes or len(raw) > self.max_response_bytes:
             raise RebuildContractError("invalid native bulk response extent")
-        prepared: list[Prepared] = []
+        prepared: list[Frame] = []
         state = None
         for frame in self.codec.frames(raw):
             if state is not None:
                 raise RebuildContractError("native state is not the final frame")
             if frame.kind == PREPARED_CHUNK:
-                prepared.append(self.codec.prepared(frame))
+                prepared.append(frame)
             elif frame.kind == BATCH_STATE:
                 state = self.codec.batch_state(frame)
             elif frame.kind == UNIT_ERROR:

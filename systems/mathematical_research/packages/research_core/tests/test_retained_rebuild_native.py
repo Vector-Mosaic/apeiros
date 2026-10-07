@@ -51,12 +51,15 @@ class RetainedNativeFrameTests(unittest.TestCase):
         for ordinal, part in enumerate(parts):
             request = bulk.codec.field_chunk(unit=ordinal + 1, source=4, field=2,
                 segment=ordinal, cursor=cursor, final=ordinal == len(parts) - 1, data=part)
-            prepared, state = bulk.prepare(request)
+            # The retained scheduler receives checked raw frames first, then
+            # performs full gram/body validation one publication unit at a time.
+            frames, state = bulk.prepare_raw(request)
             deadline = time.monotonic() + 10
             while state["pending"]:
                 self.assertLess(time.monotonic(), deadline, "bounded preparation did not finish")
-                more, state = bulk.prepare()
-                prepared += more
+                more, state = bulk.prepare_raw()
+                frames += more
+            prepared = tuple(bulk.codec.prepared(frame) for frame in frames)
             self.assertEqual(state["failed_total"], 0)
             self.assertEqual(len(prepared), 1)
             item = prepared[0]

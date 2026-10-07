@@ -308,7 +308,8 @@ class ExtractionStage:
     def __init__(self, source_database: Path, working_connection: sqlite3.Connection,
                  request: Mapping[str, Any], *, source_file_identity: list[int], native: NativeBulk,
                  files: RunFiles, initialize: bool = False, field_chunk_bytes: int | None = None,
-                 observe: Callable[[Mapping[str, Any]], None] | None = None):
+                 observe: Callable[[Mapping[str, Any]], None] | None = None,
+                 transaction_observer: Callable[[str], None] | None = None):
         self.request = validate_request(request)
         self.request_sha256 = request_digest(self.request)
         self.connection, self.native, self.files = working_connection, native, files
@@ -328,6 +329,7 @@ class ExtractionStage:
         self.source_identity = list(source_file_identity)
         self.closed = False
         self.diagnostics_complete = True
+        self.transaction_observer = transaction_observer
         self.source = schema.open_immutable_snapshot_connection(source_database)
         try:
             self.source.execute("BEGIN")
@@ -335,6 +337,7 @@ class ExtractionStage:
                 "working_database": str(self.path), "run_root": str(files.root), "field_chunk_bytes": field_chunk_bytes,
                 "max_segment_bytes": files.max_segment_bytes, "casefold_sha256": native.codec.casefold.hex(),
                 "max_frame_payload": native.codec.max_payload}
+            self._measure_transaction("begin")
             working_connection.execute("BEGIN IMMEDIATE")
             if initialize:
                 if working_connection.execute("SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' LIMIT 1").fetchone() is not None:
@@ -355,15 +358,27 @@ class ExtractionStage:
             self.preparer = FieldPreparer(working_connection, self.extractor, native, files, observe=observe)
             self.preparer.initialize()
             _state(working_connection)
+            self._measure_transaction("commit_start")
             working_connection.execute("COMMIT")
+            self._measure_transaction("committed")
         except BaseException:
             try:
                 if working_connection.in_transaction:
                     working_connection.execute("ROLLBACK")
+                    self._measure_transaction("rolled_back")
                 self.source.close()
             except Exception:
                 self.diagnostics_complete = False
             raise
+        finally:
+            self._measure_transaction("end")
+
+    def _measure_transaction(self, event: str) -> None:
+        try:
+            if self.transaction_observer is not None:
+                self.transaction_observer(event)
+        except Exception:
+            self.diagnostics_complete = False
 
     def _source_tail(self) -> dict[str, Any]:
         source = self.request["source"]
@@ -593,35 +608,50 @@ class ExtractionStage:
             raise RebuildContractError("immutable extraction input identity changed")
         used = units = required = 0
         stopped = False
-        self.connection.execute("BEGIN IMMEDIATE")
+        self._measure_transaction("begin")
         interrupted = lambda: int(stop() or time.monotonic() >= deadline)
-        self.connection.set_progress_handler(interrupted, 10000)
-        self.source.set_progress_handler(interrupted, 10000)
         try:
+            self.connection.execute("BEGIN IMMEDIATE")
+            self.connection.set_progress_handler(interrupted, 10000)
+            self.source.set_progress_handler(interrupted, 10000)
             state = _state(self.connection)
             while units < maximum and used < byte_budget and state["phase"] != "closed":
                 if stop() or time.monotonic() >= deadline:
                     stopped = True
                     break
                 if state["phase"] == "running":
-                    result = self.extractor.step({"max_units": maximum - units, "max_bytes": byte_budget - used,
-                        "deadline_monotonic": deadline, "stop_requested": stop})
-                    units += result["units"]
-                    used += result["bytes"]
-                    replay = result.get("capture_replay")
-                    if replay is not None:
-                        state["capture_units_completed"] += _natural(replay["units"])
-                        state["capture_bytes_completed"] += _natural(replay["bytes"])
-                    required = result.get("required_bytes", 0)
-                    for key in ("source_authentication", "capture_replay"):
-                        required = max(required, (result.get(key) or {}).get("required_bytes") or 0)
-                    if units < maximum and used < byte_budget and not stop() and time.monotonic() < deadline:
+                    queued = self.connection.execute("SELECT 1 FROM rebuild_source_chunk LIMIT 1").fetchone() is not None
+                    if self.preparer.has_pending or queued:
+                        # Preparation owns a fresh scheduling unit, not the
+                        # leftover time after source/authentication work. Its
+                        # native receive is bounded; one frame decode+fsync+
+                        # ack then completes atomically even across the target.
+                        self.connection.set_progress_handler(None, 0)
+                        self.source.set_progress_handler(None, 0)
                         prepared = self.preparer.step(max_chunks=maximum - units, max_bytes=byte_budget - used,
                             deadline_monotonic=deadline, stop_requested=stop)
                         units += prepared["chunks"]
                         used += prepared["raw_bytes"]
                         required = max(required, prepared["required_bytes"])
-                    if result["complete"] and self.connection.execute("SELECT 1 FROM rebuild_source_chunk LIMIT 1").fetchone() is None:
+                        source_complete = self.extractor._load_state()["phase"] == "complete"
+                    else:
+                        result = self.extractor.step({"max_units": maximum - units, "max_bytes": byte_budget - used,
+                            "deadline_monotonic": deadline, "stop_requested": stop})
+                        units += result["units"]
+                        used += result["bytes"]
+                        replay = result.get("capture_replay")
+                        if replay is not None:
+                            state["capture_units_completed"] += _natural(replay["units"])
+                            state["capture_bytes_completed"] += _natural(replay["bytes"])
+                        required = result.get("required_bytes", 0)
+                        for key in ("source_authentication", "capture_replay"):
+                            required = max(required, (result.get(key) or {}).get("required_bytes") or 0)
+                        source_complete = result["complete"]
+                    # Do not let an expired scheduling handler discard finished
+                    # component work while recording its scalar checkpoint.
+                    self.connection.set_progress_handler(None, 0)
+                    self.source.set_progress_handler(None, 0)
+                    if source_complete and self.connection.execute("SELECT 1 FROM rebuild_source_chunk LIMIT 1").fetchone() is None:
                         state["phase"] = "receipts"
                     break
                 operation = {"receipts": self._receipt, "catalog": self._catalog, "outputs": self._output, "fields": self._field}[state["phase"]]
@@ -633,10 +663,13 @@ class ExtractionStage:
             state["units"] += units
             state["bytes"] += used
             state["checkpoint_sequence"] += 1
-            self.connection.execute("UPDATE rebuild_extraction_stage SET state_json=? WHERE singleton=1", (_json(state),))
             self.connection.set_progress_handler(None, 0)
             self.source.set_progress_handler(None, 0)
+            self.connection.execute("UPDATE rebuild_extraction_stage SET state_json=? WHERE singleton=1", (_json(state),))
+            self._measure_transaction("commit_start")
             self.connection.execute("COMMIT")
+            self._measure_transaction("committed")
+            self.preparer.committed()
         except BaseException:
             # Native continuation and memory results cannot survive rollback.
             # Retained DB/runs stay; this instance must be discarded and reopened.
@@ -645,13 +678,16 @@ class ExtractionStage:
                 self.source.set_progress_handler(None, 0)
                 if self.connection.in_transaction:
                     self.connection.execute("ROLLBACK")
+                    self._measure_transaction("rolled_back")
             except Exception:
                 self.diagnostics_complete = False
+            self._measure_transaction("end")
             try:
                 self.close()
             except Exception:
                 self.diagnostics_complete = False
             raise
+        self._measure_transaction("end")
         result = self.progress()
         result.update(required_bytes=required, stopped=stopped or bool(stop()))
         return result
